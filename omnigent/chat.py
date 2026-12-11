@@ -11,15 +11,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -53,7 +55,12 @@ from omnigent._wrapper_labels import (
 from omnigent._wrapper_labels import (
     WRAPPER_LABEL_KEY as _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
 )
-from omnigent.cli_diagnostics import printable
+from omnigent.cli_auth import open_sdk_client
+from omnigent.cli_diagnostics import (
+    SUPPRESS_RECOVERY_HINT_ATTR,
+    printable,
+    suppresses_recovery_hint,
+)
 from omnigent.cli_invocation import cli_invocation
 from omnigent.conversation_browser import (
     announce_conversation_url,
@@ -80,7 +87,12 @@ from omnigent.process_logging import (
     process_log_dir_reference,
 )
 from omnigent.remote_launch import REMOTE_LAUNCH_MESSAGE
-from omnigent.session_host import get_session_host, route_session_request, set_session_host
+from omnigent.server_rejection import (
+    ServerRejectionError,
+    send_waiting_out_rate_limits,
+    server_rejection,
+)
+from omnigent.session_host import set_session_host
 from omnigent.spec import load as load_spec
 from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
 from omnigent.spec.parser import discover_host_skills
@@ -137,8 +149,8 @@ _RECONCILE_ITEMS_LIMIT = 100
 # Module-level so tests can patch it.
 _PER_TURN_TIMEOUT_S = 120.0
 
-# Overall budget for following one headless ``-p`` session to idle
-# (first-turn recovery and the extra-turns loop share it).
+# Default budget for headless first-turn recovery and extra-turn waits.
+# Override per invocation with OMNIGENT_HEADLESS_TIMEOUT_S.
 _LOOP_TIMEOUT_S = 1800.0  # 30 min total
 # Snapshot statuses that keep a headless ``-p`` run going. The server reports any
 # ``waiting`` (an async orchestrator's, or a claude-native turn's background-agent
@@ -702,7 +714,7 @@ def _remote_headers(
          (populated by ``omnigent login <apps-url>``) — mints a
          fresh workspace OAuth token via the SDK
       4. ambient Databricks CLI / ``~/.databrickscfg`` credentials
-         (the SDK's default resolution; no profile is threaded)
+         (only when no workspace pairing is stored for the server)
 
     This lets ``omnigent run --server <apps-url>`` work against
     Databricks Apps after a one-time ``omnigent login <apps-url>``,
@@ -745,10 +757,13 @@ def _remote_headers(
             if record_token:
                 headers["Authorization"] = f"Bearer {record_token}"
     if "Authorization" not in headers:
-        # 4. Ambient ~/.databrickscfg credentials.
-        creds = _read_databrickscfg(None)
-        if creds is not None and creds.token:
-            headers["Authorization"] = f"Bearer {creds.token}"
+        from omnigent.cli_auth import load_databricks_workspace_host
+
+        # A saved workspace stays authoritative when its credentials cannot mint.
+        if not server_url or load_databricks_workspace_host(server_url) is None:
+            creds = _read_databrickscfg(None)
+            if creds is not None and creds.token:
+                headers["Authorization"] = f"Bearer {creds.token}"
     # Workspace routing: when a ?o= selector was recorded at login, name the
     # workspace or the request routes to the account. Merged onto the result
     # because these ad-hoc requests carry no httpx Auth. ``host_id`` pins a
@@ -867,20 +882,12 @@ class _DatabricksTokenAuth(httpx.Auth):
          Databricks CLI near expiry (not on every request).
     """
 
-    def __init__(
-        self,
-        server_url: str | None = None,
-        *,
-        session_id: str | None = None,
-    ) -> None:
+    def __init__(self, server_url: str | None = None) -> None:
         """
         :param server_url: Remote server URL for looking up stored
             OIDC tokens, e.g. ``"http://localhost:6767"``.
-        :param session_id: Session whose traffic is pinned to its host replica.
-            Discovery requests use the default workspace routing.
         """
         self._server_url = server_url
-        self._session_id = session_id
         raw = os.environ.get(_REMOTE_AUTH_TOKEN_ENV)
         self._static_token = raw.strip() if raw else None
         # Lazily-resolved, then reused, SDK auth (one Config → one token
@@ -888,19 +895,6 @@ class _DatabricksTokenAuth(httpx.Auth):
         # the Databricks CLI (~0.5s) every time — a heavy tax on the
         # long-lived transcript-forwarder client that posts reply items.
         self._sdk_token_source = _shared_token_source(server_url)
-
-    def pin_session(self, session_id: str | None) -> None:
-        """Repoint this auth at a different session's host.
-
-        ``auth_flow`` reads ``get_session_host(self._session_id)`` per request,
-        so changing the pinned session id changes which host replica the slice
-        key routes to — without rebuilding the client. Used when a client
-        outlives the session it was built for (e.g. a ``--fork`` in the REPL
-        resumes under a new conversation id on a new host).
-
-        :param session_id: The session id to pin to, or ``None`` to unpin.
-        """
-        self._session_id = session_id
 
     def _sdk_token(self) -> str | None:
         """
@@ -932,21 +926,38 @@ class _DatabricksTokenAuth(httpx.Auth):
         :param request: The outgoing httpx request.
         :yields: The request with auth header set.
         """
+        self._apply_headers(request)
+        yield request
+
+    def sync_auth_flow(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response, None]:
+        """Authenticate *request*, re-sending it unkeyed once after a ``wrong_replica`` miss."""
+        self._apply_headers(request)
+        response = yield request
+        if _keyed_wrong_replica_candidate(request, response):
+            response.read()
+            if _is_wrong_replica(response):
+                yield _unkeyed(request)
+
+    async def async_auth_flow(
+        self, request: httpx.Request
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        """Async twin of :meth:`sync_auth_flow`."""
+        self._apply_headers(request)
+        response = yield request
+        if _keyed_wrong_replica_candidate(request, response):
+            await response.aread()
+            if _is_wrong_replica(response):
+                yield _unkeyed(request)
+
+    def _apply_headers(self, request: httpx.Request) -> None:
+        """Set the routing and ``Authorization`` headers on *request*."""
         if self._server_url:
             from omnigent.cli_auth import databricks_request_headers
 
-            session_path = f"{httpx.URL(self._server_url).path.rstrip('/')}/v1/sessions/"
-            session_host = (
-                get_session_host(self._session_id)
-                if self._session_id and request.url.path.startswith(session_path)
-                else None
-            )
-            request.headers.update(
-                databricks_request_headers(
-                    self._server_url,
-                    host_id=session_host,
-                )
-            )
+            # The default key; a session routing transport re-keys session requests.
+            request.headers.update(databricks_request_headers(self._server_url))
         if self._static_token:
             request.headers["Authorization"] = f"Bearer {self._static_token}"
         else:
@@ -963,7 +974,35 @@ class _DatabricksTokenAuth(httpx.Auth):
                 token = self._sdk_token()
                 if token:
                     request.headers["Authorization"] = f"Bearer {token}"
-        yield request
+
+
+def _keyed_wrong_replica_candidate(request: httpx.Request, response: httpx.Response) -> bool:
+    # Only a 400 can be wrong_replica; reading other bodies would buffer streams.
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER, UNKEYED_REQUEST_EXTENSION
+
+    return (
+        response.status_code == 400
+        and OMNIGENT_SLICE_KEY_HEADER in request.headers
+        and not request.extensions.get(UNKEYED_REQUEST_EXTENSION)
+    )
+
+
+def _is_wrong_replica(response: httpx.Response) -> bool:
+    from omnigent.runner.session_requests import is_wrong_replica
+
+    return is_wrong_replica(response)
+
+
+def _unkeyed(request: httpx.Request) -> httpx.Request:
+    """*request* re-addressed without a slice key, reaching the default replica.
+
+    A host whose tunnels connected without a key is only reachable there.
+    """
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER, UNKEYED_REQUEST_EXTENSION
+
+    request.headers.pop(OMNIGENT_SLICE_KEY_HEADER, None)
+    request.extensions[UNKEYED_REQUEST_EXTENSION] = True
+    return request
 
 
 def _server_headers(
@@ -982,17 +1021,16 @@ def _server_headers(
         already threaded the value here; runner affinity is now
         persisted through ``PATCH /v1/sessions/{id}``, not a
         request header.
-    :returns: Static headers for ``httpx`` / ``OmnigentClient``.
+    :returns: Static headers for ``httpx`` / ``OmnigentClient``: the client
+        identity ``User-Agent``, so an unauthenticated CLI isn't reported as the SDK.
     """
+    from omnigent.telemetry.request_headers import client_identity_headers
+
     del runner_id
-    return {}
+    return client_identity_headers()
 
 
-def _server_auth(
-    server_url: str | None = None,
-    *,
-    session_id: str | None,
-) -> httpx.Auth | None:
+def _server_auth(server_url: str | None = None) -> httpx.Auth | None:
     """
     Build an httpx Auth for a remote Omnigent server client.
 
@@ -1004,29 +1042,21 @@ def _server_auth(
 
     :param server_url: Optional remote server URL for looking up
         stored OIDC tokens.
-    :param session_id: The single session this client drives, e.g.
-        ``"conv_abc123"``. When set, the auth pins every request to the
-        replica holding that session's runner tunnel (its host, looked up
-        in the session→host map). Required-keyword with no default so every
-        caller consciously decides: pass the session when known so its
-        traffic co-locates, or ``None`` before a session exists / for a
-        host-less client (the slice key then falls back to the runner-env
-        or CLI-own-host id inside ``databricks_request_headers``).
     :returns: Auth instance, or ``None``.
     """
     raw = os.environ.get(_REMOTE_AUTH_TOKEN_ENV)
     if raw and raw.strip():
-        return _DatabricksTokenAuth(server_url=server_url, session_id=session_id)
+        return _DatabricksTokenAuth(server_url=server_url)
     # Check stored `omnigent login` records: a session JWT or a
     # Databricks Apps pointer record.
     if server_url:
         from omnigent.cli_auth import load_databricks_workspace_host, load_token
 
         if load_token(server_url) or load_databricks_workspace_host(server_url):
-            return _DatabricksTokenAuth(server_url=server_url, session_id=session_id)
+            return _DatabricksTokenAuth(server_url=server_url)
     creds = _read_databrickscfg(None)
     if creds is not None and creds.token:
-        return _DatabricksTokenAuth(server_url=server_url, session_id=session_id)
+        return _DatabricksTokenAuth(server_url=server_url)
     return None
 
 
@@ -1319,7 +1349,7 @@ def _finish_native_redirect_progress(
     )
 
 
-def _server_get(url: str, **kwargs: Any) -> httpx.Response:
+def _server_get(url: str, *, wait_out_rate_limits: bool = False, **kwargs: Any) -> httpx.Response:
     """
     ``httpx.get`` that never routes a loopback target through the env proxy.
 
@@ -1331,11 +1361,16 @@ def _server_get(url: str, **kwargs: Any) -> httpx.Response:
     keep httpx's default proxy handling.
 
     :param url: Absolute request URL, e.g. ``"http://127.0.0.1:6767/v1/info"``.
+    :param wait_out_rate_limits: Wait out a 429 and send again, as the CLI's other
+        clients do, until the retry budget is spent. For lookups a command needs
+        before it can go on; polls keep their own pace.
     :param kwargs: Extra ``httpx.get`` keyword arguments.
     :returns: The HTTP response.
     """
     if is_loopback_url(url):
         kwargs["trust_env"] = False
+    if wait_out_rate_limits:
+        return send_waiting_out_rate_limits(lambda: httpx.get(url, **kwargs))
     return httpx.get(url, **kwargs)
 
 
@@ -1347,9 +1382,9 @@ def _wrapper_label_for_conversation(
     """
     Return a conversation's wrapper label, if it can be read.
 
-    Single-shot ``GET /v1/sessions/{id}`` against *base_url*, inspecting
-    the response's ``labels.omnigent.wrapper`` field. ``None`` on any
-    transport / parse error so a flaky server doesn't silently misroute
+    ``GET /v1/sessions/{id}`` against *base_url* (waiting out a 429),
+    inspecting the response's ``labels.omnigent.wrapper`` field. ``None`` on
+    any transport / parse error so a flaky server doesn't silently misroute
     the resume — the caller falls back to the normal Omnigent REPL path and
     surfaces a clear failure there.
 
@@ -1357,12 +1392,15 @@ def _wrapper_label_for_conversation(
     :param conversation_id: Omnigent conversation id,
         e.g. ``"conv_abc123"``.
     :returns: Wrapper label value, or ``None``.
+    :raises ServerRejectionError: If the server still rate limits the lookup once
+        the retry budget is spent, or the user is banned.
     """
     try:
         resp = _server_get(
             f"{base_url}/v1/sessions/{conversation_id}",
             headers=_remote_headers(server_url=base_url, host_id=None),
             timeout=10.0,
+            wait_out_rate_limits=True,
         )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning(
@@ -1372,6 +1410,9 @@ def _wrapper_label_for_conversation(
             exc,
         )
         return None
+    if (rejection := server_rejection(resp)) is not None:
+        # Guessing "no wrapper" here could resume a native session on the wrong surface.
+        raise ServerRejectionError(rejection)
     if resp.status_code != 200:
         logger.warning(
             "wrapper-label probe got %s for %s on %s; treating as no wrapper",
@@ -1440,11 +1481,13 @@ def _attach_session_info(
     because that endpoint intentionally reports other users' runners as
     offline, while attach must support cross-user co-drive on shared sessions.
     A missing/unreachable session yields all-empty facts and the caller fails
-    loud.
+    loud. A 429 is waited out first.
 
     :param base_url: Omnigent server base URL, e.g. ``"http://127.0.0.1:6767"``.
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
-    :returns: The session facts; ``runner_online=False`` on any failure.
+    :returns: The session facts; ``runner_online=False`` on any other failure.
+    :raises ServerRejectionError: If the server still rate limits the lookup once
+        the retry budget is spent, or the user is banned.
     """
     empty = _AttachSessionInfo(runner_online=False, agent_name=None, harness=None)
     try:
@@ -1452,10 +1495,14 @@ def _attach_session_info(
             f"{base_url}/v1/sessions/{conversation_id}",
             headers=_remote_headers(server_url=base_url, host_id=None),
             timeout=10.0,
+            wait_out_rate_limits=True,
         )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning("session probe failed for %s on %s: %s", conversation_id, base_url, exc)
         return empty
+    if (rejection := server_rejection(resp)) is not None:
+        # Empty facts would read as an offline host and send the user to reconnect it.
+        raise ServerRejectionError(rejection)
     if resp.status_code != 200:
         return empty
     try:
@@ -1531,6 +1578,7 @@ def _discovery_get(
             headers=_remote_headers(server_url=base_url, host_id=None),
             params=params,
             timeout=10.0,
+            wait_out_rate_limits=True,
         )
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.InvalidURL) as exc:
         # No connection was ever established — a stale/unreachable server URL
@@ -1884,8 +1932,6 @@ async def _prepare_chat_session_via_daemon(
     :raises click.ClickException: If the server is unreachable, or session
         create/fork or runner launch fails.
     """
-    from omnigent_client import OmnigentClient
-
     from omnigent._runner_startup import (
         STARTUP_PHASE_CONNECTING,
         STARTUP_PHASE_LAUNCHING_AGENT,
@@ -1904,7 +1950,7 @@ async def _prepare_chat_session_via_daemon(
         :returns: The session id and whether it was created just now.
         :raises click.ClickException: If the server rejects the create/fork.
         """
-        async with OmnigentClient(base_url=base_url, headers=headers, auth=auth) as sdk:
+        async with open_sdk_client(base_url, headers=headers, auth=auth) as sdk:
             try:
                 if fork_session_id is not None:
                     fork_result = await sdk.sessions.fork(fork_session_id)
@@ -2079,7 +2125,7 @@ def _chat_via_daemon(
             _await_accounts_first_run_setup(base_url, progress=progress)
 
             headers = _remote_headers(server_url=base_url, host_id=None)
-            auth = _server_auth(server_url=base_url, session_id=None)
+            auth = _server_auth(server_url=base_url)
             host_id = load_or_create_host_identity().host_id
             workspace = str(Path.cwd().resolve())
 
@@ -2405,12 +2451,13 @@ def _chat_local(
             raise click.ClickException(str(exc)) from exc
         agent_name = agent_spec.name or _fallback_label(spec_path)
         all_skills = _merge_host_skills(agent_spec, spec_path)
-        port = _find_free_port()
-        server = _start_local_server(
-            spec_path,
-            port,
-            ephemeral=ephemeral,
-        )
+        with (
+            socket.create_server(("127.0.0.1", 0))
+            if os.name == "posix"
+            else contextlib.nullcontext()
+        ) as listener:
+            port = int(listener.getsockname()[1]) if listener is not None else _find_free_port()
+            server = _start_local_server(spec_path, port, ephemeral=ephemeral, listener=listener)
 
         try:
             _wait_for_server(port, server)
@@ -2478,12 +2525,13 @@ def _run_local_headless_prompt(
         _validate_agent_spec(spec_path)
 
         agent_name = _extract_agent_name(spec_path)
-        port = _find_free_port()
-        server = _start_local_server(
-            spec_path,
-            port,
-            ephemeral=ephemeral,
-        )
+        with (
+            socket.create_server(("127.0.0.1", 0))
+            if os.name == "posix"
+            else contextlib.nullcontext()
+        ) as listener:
+            port = int(listener.getsockname()[1]) if listener is not None else _find_free_port()
+            server = _start_local_server(spec_path, port, ephemeral=ephemeral, listener=listener)
 
         try:
             _wait_for_server(port, server)
@@ -2537,11 +2585,10 @@ def _run_headless_prompt(
     """
 
     async def _main() -> None:
-        async with OmnigentClient(
-            base_url=base_url,
+        async with open_sdk_client(
+            base_url,
             headers=_server_headers(runner_id=runner_id),
-            auth=_server_auth(server_url=base_url, session_id=None),
-            request_hooks=[route_session_request],
+            auth=_server_auth(server_url=base_url),
         ) as client:
             # Both a local bundle and a remote registered agent go through
             # the sessions API; _query_sessions_once picks the create route
@@ -2655,10 +2702,21 @@ async def _query_sessions_once(
         else:
             agent = agent or await _resolve_remote_agent(client, agent_name)
             harness = agent.harness
-        runner_id = await client.sessions.resolve_online_runner(
-            harness=harness,
-            canonicalize=lambda name: canonicalize_harness(name) or name,
-        )
+        resumed_host_id = getattr(resumed, "host_id", None)
+        resumed_runner_id = getattr(resumed, "runner_id", None)
+        if (
+            resumed_host_id
+            and resumed_runner_id
+            and await client.sessions.host_online(resumed_host_id)
+        ):
+            # The session's host is online and owns its runner: post to it, as the web does.
+            # The server holds the turn while the runner reconnects, or relaunches it.
+            runner_id = resumed_runner_id
+        else:
+            runner_id = await client.sessions.resolve_online_runner(
+                harness=harness,
+                canonicalize=lambda name: canonicalize_harness(name) or name,
+            )
         if runner_id is None and agent is not None:
             # No runner yet: have the server launch one on this machine's host.
             try:
@@ -2687,7 +2745,8 @@ async def _query_sessions_once(
         )
     elif resume_conversation_id is not None:
         bound = resumed or await client.sessions.get(resume_conversation_id)
-        await client.sessions.bind_runner(resume_conversation_id, runner_id=runner_id)
+        if getattr(bound, "runner_id", None) != runner_id:
+            await client.sessions.bind_runner(resume_conversation_id, runner_id=runner_id)
     else:
         # Record CLI cwd so the Web UI can show "ran locally in
         # <workspace>" for one-shot sessions; an adopted runner's session
@@ -2730,6 +2789,19 @@ async def _stop_launched_session(client: OmnigentClient, session_id: str) -> Non
         logger.debug("could not stop session %s after one-shot run", session_id, exc_info=True)
 
 
+def _headless_timeout_s() -> float:
+    """Read the per-invocation budget without changing interactive or runtime limits."""
+    try:
+        timeout = float(os.environ.get("OMNIGENT_HEADLESS_TIMEOUT_S", str(_LOOP_TIMEOUT_S)))
+        if math.isfinite(timeout) and timeout > 0:
+            return timeout
+    except ValueError:
+        pass
+    raise click.ClickException(
+        "OMNIGENT_HEADLESS_TIMEOUT_S must be a positive finite number of seconds"
+    )
+
+
 async def _run_bound_turn(
     *,
     client: OmnigentClient,
@@ -2738,9 +2810,29 @@ async def _run_bound_turn(
     tool_callables: dict[str, ToolCallable] | None,
 ) -> str | None:
     """Send one prompt on a bound session and return the final assistant text."""
-    from omnigent_client import SessionsChat
+    from omnigent_client import SessionsChat, StreamHooks
+    from omnigent_client._tool_handler import ResponseEndCtx
 
+    loop_timeout_s = _headless_timeout_s()
     session_files = client.files.for_session(bound.id)
+    # ``SessionsChat.query`` ends quietly on ``response.failed`` and returns
+    # whatever text streamed before it, so a turn that failed after emitting an
+    # error as text (the Claude CLI's "apiKeyHelper script is failing") would
+    # print as a reply and exit 0. Record the turn's own failure to raise it.
+    turn_failures: list[ClientOmnigentError] = []
+
+    def _note_failed_turn(ctx: ResponseEndCtx) -> None:
+        if ctx.status != "failed":
+            return
+        error = ctx.response.error
+        failure = ClientOmnigentError(
+            error.message if error is not None and error.message else "turn failed",
+            code=error.code if error is not None else None,
+        )
+        # The runner ran the turn, so `omnigent stop` cannot fix this failure.
+        setattr(failure, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        turn_failures.append(failure)
+
     chat = SessionsChat(
         namespace=client.sessions,
         files_uploader=session_files.upload,
@@ -2748,6 +2840,7 @@ async def _run_bound_turn(
         session=bound,
         tool_callables=tool_callables,
         agent_tools_getter=client._fetch_agent_tools,
+        hooks=StreamHooks(on_response_end=_note_failed_turn),
     )
     # A transport-level runner disconnect publishes ``session.status:
     # failed`` for every session pinned to that runner (server
@@ -2803,7 +2896,7 @@ async def _run_bound_turn(
         # An async orchestrator stays ``running`` until its sub-agents
         # and synthesis finish, so this also follows those to idle.
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(_LOOP_TIMEOUT_S):
+            async with asyncio.timeout(loop_timeout_s):
                 while True:
                     await chat.refresh()
                     if chat.status not in _HEADLESS_UNFINISHED_STATUSES:
@@ -2818,6 +2911,10 @@ async def _run_bound_turn(
             "(subscribe-after-post race: the terminal event was lost and "
             "the runner appears not to have completed either)."
         ) from None
+    if turn_failures:
+        # Not reconciled: the transcript can hold the failed turn's error text
+        # as a completed assistant item, which would read as a reply.
+        raise turn_failures[0]
     all_text_parts: list[str] = []
     if result.text:
         all_text_parts.append(result.text)
@@ -2863,8 +2960,7 @@ async def _run_bound_turn(
     # even when await_turn times out (sub-agents still running), unlike the
     # last_turn_saw_waiting flag which would incorrectly exit on timeout.
     _STATUS_PROBE_TIMEOUT_S = 5.0  # brief window; status events arrive fast
-    # ``_PER_TURN_TIMEOUT_S`` / ``_LOOP_TIMEOUT_S`` are module-level;
-    # they also guard the first-turn query above.
+    # Recovery and draining use the same configured wait budget.
 
     async def _drain_extra_turns() -> None:
         # Probe: collect synthesis text or status events that arrive quickly.
@@ -2893,12 +2989,12 @@ async def _run_bound_turn(
         )
 
     try:
-        async with asyncio.timeout(_LOOP_TIMEOUT_S):
+        async with asyncio.timeout(loop_timeout_s):
             await _drain_extra_turns()
     except TimeoutError:
         logger.warning(
             "headless -p timed out after %.0fs waiting for session %s to complete",
-            _LOOP_TIMEOUT_S,
+            loop_timeout_s,
             bound.id,
         )
 
@@ -3188,7 +3284,7 @@ def _assert_resume_conversation_exists(
     """
 
     async def _lookup() -> None:
-        async with OmnigentClient(base_url=base_url, headers=headers) as client:
+        async with open_sdk_client(base_url, headers=headers) as client:
             await client.sessions.get(conversation_id)
 
     try:
@@ -3231,7 +3327,7 @@ def _run_picker(
     from omnigent.repl._resume_picker import pick_conversation_from_sdk
 
     async def _lookup() -> str | None:
-        async with OmnigentClient(base_url=base_url, headers=headers) as client:
+        async with open_sdk_client(base_url, headers=headers) as client:
             # Multipart ``omnigent run <yaml>`` uploads now create a
             # fresh session-scoped agent for every session so users who
             # choose the same YAML ``name:`` never share a bundle. Resume
@@ -3279,7 +3375,7 @@ def _resolve_latest_conversation_id(
     """
 
     async def _lookup() -> str | None:
-        async with OmnigentClient(base_url=base_url, headers=headers) as client:
+        async with open_sdk_client(base_url, headers=headers) as client:
             return await _resolve_latest_conversation_id_async(
                 client=client,
                 agent_name=agent_name,
@@ -3925,6 +4021,7 @@ def _start_local_server(
     port: int,
     *,
     ephemeral: bool = False,
+    listener: socket.socket | None = None,
 ) -> LocalServer:
     """
     Launch a local Omnigent server.
@@ -3954,6 +4051,7 @@ def _start_local_server(
         ``~/.omnigent`` location. Used for ``--no-session``
         runs and for tests that want isolation between
         invocations.
+    :param listener: An already-owned listener to transfer to the server.
     :returns: The server handle bundling the subprocess and
         the path to its captured stdout/stderr log file.
     """
@@ -3975,6 +4073,7 @@ def _start_local_server(
     # explicit close beats GC ordering for fd lifetime management.
     from omnigent.cli import _start_cli_runner_process
     from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server_listener import spawn_server_process
 
     # Generate a binding token and derive the runner_id from it.
     # Both the server and runner receive the token so the server's
@@ -4032,7 +4131,7 @@ def _start_local_server(
 
     try:
         with child_logging_popen_kwargs(child_env) as logging_kwargs:
-            server_proc: subprocess.Popen[bytes] = subprocess.Popen(
+            server_proc: subprocess.Popen[bytes] = spawn_server_process(
                 [
                     sys.executable,
                     "-P",
@@ -4050,6 +4149,7 @@ def _start_local_server(
                     "--agent",
                     str(agent_path),
                 ],
+                listener=listener,
                 env=child_env,
                 stdout=log_fh,
                 stderr=log_fh,
@@ -4430,14 +4530,10 @@ def _run_repl(
         if attach_harness is not None:
             launch_harness = attach_harness
 
-        # Named so a --fork below can repoint it: the auth pins the slice key
-        # to whichever session it names, and a fork lands under a new id.
-        server_auth = _server_auth(server_url=base_url, session_id=resume_conversation_id)
-        async with OmnigentClient(
-            base_url=base_url,
+        async with open_sdk_client(
+            base_url,
             headers=_server_headers(runner_id=runner_id),
-            auth=server_auth,
-            request_hooks=[route_session_request],
+            auth=_server_auth(server_url=base_url),
         ) as client:
             # When --fork is set, call the fork endpoint before
             # entering the REPL so the user lands in the fork.
@@ -4448,17 +4544,13 @@ def _run_repl(
                 except Exception as exc:
                     raise click.ClickException(f"Fork failed: {exc}") from exc
                 effective_resume_id = fork_result["id"]
-                # The fork is a fresh session on (possibly) a different host.
-                # Record its host and repoint the auth from the source session
-                # to the fork, so this client's requests route to the fork's
-                # replica instead of the source's for the rest of the REPL.
+                # The fork is a fresh session on (possibly) a different host;
+                # recording it routes this client's fork requests there.
                 fork_host = fork_result.get("host_id")
                 set_session_host(
                     effective_resume_id,
                     fork_host if isinstance(fork_host, str) and fork_host else None,
                 )
-                if isinstance(server_auth, _DatabricksTokenAuth):
-                    server_auth.pin_session(effective_resume_id)
                 click.echo(
                     f"Conversation forked. To return to the previous "
                     f"conversation, run --resume {fork_session_id}",
@@ -4538,10 +4630,10 @@ def _run_one_shot(
 
     async def _main() -> None:
         """Run the one-shot SDK query inside an async client context."""
-        async with OmnigentClient(
-            base_url=base_url,
+        async with open_sdk_client(
+            base_url,
             headers=_server_headers(runner_id=runner_id),
-            auth=_server_auth(server_url=base_url, session_id=resume_conversation_id),
+            auth=_server_auth(server_url=base_url),
         ) as client:
             # Both a local bundle and a remote registered agent go through
             # the sessions API; _query_sessions_once picks the create route
@@ -4577,7 +4669,10 @@ def _run_one_shot(
         # raises as an OmnigentError. Surface its message as a clean
         # CLI error instead of an opaque traceback so ``-p`` users see
         # why the turn produced no output.
-        raise click.ClickException(str(exc)) from exc
+        error = click.ClickException(str(exc))
+        if suppresses_recovery_hint(exc):
+            setattr(error, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        raise error from exc
 
 
 # ---------------------------------------------------------------------------

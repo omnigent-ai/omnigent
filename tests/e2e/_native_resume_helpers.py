@@ -225,6 +225,8 @@ class PtyHandle:
     _buf: list[bytes] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _stop: threading.Event = field(default_factory=threading.Event)
+    _drain_thread: threading.Thread | None = field(default=None, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     def output(self) -> str:
         """
@@ -244,12 +246,19 @@ class PtyHandle:
 
         :returns: None.
         """
+        if self._closed:
+            return
         self._stop.set()
         with contextlib.suppress(ProcessLookupError):
             os.kill(self.pid, signal.SIGKILL)
         _reap(self.pid)
+        # The next subprocess may reuse this descriptor for its captured stdout.
+        if self._drain_thread is not None:
+            self._drain_thread.join(timeout=5)
+            assert not self._drain_thread.is_alive(), "The PTY drain thread did not stop."
         with contextlib.suppress(OSError):
             os.close(self.fd)
+        self._closed = True
 
 
 def spawn_cli_background(
@@ -299,7 +308,8 @@ def spawn_cli_background(
             with handle._lock:
                 handle._buf.append(data)
 
-    threading.Thread(target=_drain, name=f"pty-drain-{pid}", daemon=True).start()
+    handle._drain_thread = threading.Thread(target=_drain, name=f"pty-drain-{pid}", daemon=True)
+    handle._drain_thread.start()
     return handle
 
 

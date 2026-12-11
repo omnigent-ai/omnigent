@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import random
 import re
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -13,9 +16,21 @@ from omnigent.server.scheduled.rrule import (
     RRuleSearchError,
     RRuleValidationError,
     get_next_fire_time,
+    is_one_time_rule,
 )
 
 _logger = logging.getLogger(__name__)
+
+
+def task_timezone(task: ScheduledTask) -> ZoneInfo:
+    """The task's IANA timezone, or UTC when it is missing or unknown."""
+    try:
+        return ZoneInfo(task.timezone or "UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        _logger.warning(
+            "Unknown timezone %r for task %s; defaulting to UTC", task.timezone, task.id
+        )
+        return ZoneInfo("UTC")
 
 
 def next_scheduled_time(task: ScheduledTask, after: int) -> int | None:
@@ -25,13 +40,13 @@ def next_scheduled_time(task: ScheduledTask, after: int) -> int | None:
     """
     if task.state != "active" or task.rrule is None:
         return None
-    try:
-        timezone = ZoneInfo(task.timezone or "UTC")
-    except (ZoneInfoNotFoundError, ValueError):
-        _logger.warning(
-            "Unknown timezone %r for task %s; defaulting to UTC", task.timezone, task.id
-        )
-        timezone = ZoneInfo("UTC")
+    if task.kind == "timer":
+        try:
+            return next_timer_time(task, after)
+        except RRuleValidationError:
+            _logger.warning("Invalid timer schedule for task %s", task.id, exc_info=True)
+            return None
+    timezone = task_timezone(task)
     try:
         occurrence = get_next_fire_time(
             task.rrule,
@@ -45,6 +60,72 @@ def next_scheduled_time(task: ScheduledTask, after: int) -> int | None:
         _logger.warning("Invalid schedule for task %s", task.id, exc_info=True)
         return None
     return int(occurrence.timestamp()) if occurrence is not None else None
+
+
+# A timer saves its whole-second interval, plus COUNT=1 when it fires once.
+_TIMER_RULE = re.compile(r"FREQ=SECONDLY;INTERVAL=([1-9][0-9]*)(;COUNT=1)?")
+
+
+def timer_rule(interval_seconds: int, *, repeat: bool) -> str:
+    """
+    The rule a timer saves, e.g. ``"FREQ=SECONDLY;INTERVAL=120"``.
+
+    :param interval_seconds: Whole seconds between firings, e.g. ``120``.
+    :param repeat: ``False`` adds ``COUNT=1``, so the timer fires once.
+    :returns: The rule string :func:`timer_interval` and :func:`next_timer_time` read.
+    """
+    return f"FREQ=SECONDLY;INTERVAL={interval_seconds}" + ("" if repeat else ";COUNT=1")
+
+
+def timer_interval(rule: str) -> int:
+    """
+    A timer rule's interval in whole seconds.
+
+    :param rule: A rule from :func:`timer_rule`, e.g. ``"FREQ=SECONDLY;INTERVAL=120"``.
+    :returns: The interval, e.g. ``120``.
+    :raises RRuleValidationError: If *rule* is not a timer rule within the timer limit.
+    """
+    from omnigent.tools.builtins.timer import MAX_TIMER_SECONDS
+
+    match = _TIMER_RULE.fullmatch(rule)
+    if match is None or int(match.group(1)) > MAX_TIMER_SECONDS:
+        raise RRuleValidationError(f"Invalid timer rule {rule!r}")
+    return int(match.group(1))
+
+
+# A timer's name says which client set it: the web composer's /loop saves
+# ``Loop: <prompt>``; an agent's sys_timer_set saves ``Timer: <note>``.
+LOOP_TIMER_NAME = "Loop"
+# The longest interval a /loop repeats at: seven days, as the composer offers.
+LOOP_MAX_INTERVAL_SECONDS = 7 * 24 * 60 * 60
+
+
+def timer_origin(name: str) -> str:
+    """``"loop"`` for a timer the composer's ``/loop`` set, else ``"agent"``."""
+    return "loop" if name.startswith(f"{LOOP_TIMER_NAME}: ") else "agent"
+
+
+def next_timer_time(task: ScheduledTask, after: int) -> int | None:
+    """
+    A timer's next firing strictly after *after*, skipping firings already missed.
+
+    Firings fall at ``created_at + k * interval`` for ``k >= 1``, so a repeating
+    timer keeps its phase across restarts; a one-shot timer has only the first.
+
+    :param task: A ``kind="timer"`` task; ``created_at`` is its schedule anchor.
+    :param after: Unix epoch seconds, e.g. the time of the claim being made.
+    :returns: Unix epoch seconds of the next firing, or ``None`` once a one-shot fired.
+    :raises RRuleValidationError: If the task's rule is not a timer rule.
+    """
+    if task.rrule is None:
+        raise RRuleValidationError("Invalid timer rule None")
+    interval = timer_interval(task.rrule)
+    first = task.created_at + interval
+    if after < first:
+        return first
+    if is_one_time_rule(task.rrule):
+        return None
+    return first + ((after - first) // interval + 1) * interval
 
 
 def scheduled_trigger_key(scheduled_at: int) -> str:
@@ -74,15 +155,138 @@ def is_event_trigger_key(trigger_key: str | None) -> bool:
     return trigger_key is not None and trigger_key.startswith(EVENT_TRIGGER_KEY_PREFIX)
 
 
-def manual_trigger_key() -> str:
+def fire_offset_seconds(task_id: str, window_s: float) -> int:
+    """A task's stable fire-stagger delay within *window_s* seconds; 0 when it is 0.
+
+    The sha256 of the task ID keeps one task's offset identical across
+    processes and replicas; ``hash()`` is randomized per process and must not
+    be used. Callers clamp *window_s* so an offset never reaches the task's
+    next occurrence.
+    """
+    window = int(window_s)
+    if window <= 0:
+        return 0
+    return int.from_bytes(hashlib.sha256(task_id.encode("utf-8")).digest()[:8], "big") % window
+
+
+def manual_trigger_key(authorized_session_id: str | None = None) -> str:
     """A fresh key for one Run now request; each request is its own occurrence."""
-    return f"manual:{uuid.uuid4().hex}"
+    key = f"manual:{uuid.uuid4().hex}"
+    return f"{key}:session:{authorized_session_id}" if authorized_session_id else key
+
+
+_RETRY_TRIGGER_PREFIX = "retry:"
+
+
+def is_queued_trigger_key(trigger_key: str | None) -> bool:
+    """Whether a pending run keyed *trigger_key* is an occurrence queued behind its previous run.
+
+    Only a task whose ``overlap_mode`` is ``queue`` leaves a scheduled occurrence pending;
+    every other occurrence is claimed or skipped when it comes due.
+    """
+    return trigger_key is not None and trigger_key.startswith("schedule:")
+
+
+# Executor failures from before the prompt could reach the agent that a later attempt
+# can get past. Ones a retry would repeat, such as a rejected permission mode, are left out.
+RETRYABLE_STARTUP_ERROR_CODES = frozenset(
+    {
+        "host_offline",
+        "no_online_host",
+        "host_registry_unavailable",
+        "default_workspace_unresolved",
+        "owner_identity_unavailable",
+        "owner_grant_failed",
+        "session_create_failed",
+        "worktree_create_failed",
+        "managed_sandbox_unavailable",
+        "sandbox_create_failed",
+        "sandbox_registration_timeout",
+        "launch_failed",
+        "session_cleanup_failed",
+        "rate_limited",
+    }
+)
+
+# A startup whose runner launched but couldn't connect while its host reported it alive,
+# as under a rate limit. It never started, so it is deferred with backoff, not dropped.
+RATE_LIMITED_STARTUP_ERROR_CODE = "rate_limited"
+# Jittered waits before each deferred start, and how long after the occurrence they stop.
+DEFERRED_START_STEPS_S = (30, 60, 120, 240, 300)
+DEFERRED_START_DEADLINE_S = 30 * 60
+
+
+def deferred_start_delay_s(attempt: int, *, jitter: Callable[[], float] = random.random) -> float:
+    """Seconds before deferred start *attempt* (1-based): half to all of its step."""
+    step = DEFERRED_START_STEPS_S[min(attempt, len(DEFERRED_START_STEPS_S)) - 1]
+    return step / 2 + jitter() * step / 2
+
+
+def retry_attempt(trigger_key: str | None) -> int:
+    """Which retry of its occurrence a run with *trigger_key* is; ``0`` for the first try."""
+    if trigger_key is None or not trigger_key.startswith(_RETRY_TRIGGER_PREFIX):
+        return 0
+    attempt = trigger_key[len(_RETRY_TRIGGER_PREFIX) :].partition(":")[0]
+    return int(attempt) if attempt.isdigit() else 0
+
+
+def original_trigger_key(trigger_key: str) -> str:
+    """The key of the occurrence a run with *trigger_key* tries: its own unless it is a retry."""
+    if retry_attempt(trigger_key) == 0:
+        return trigger_key
+    return trigger_key[len(_RETRY_TRIGGER_PREFIX) :].partition(":")[2]
+
+
+def earlier_trigger_keys(trigger_key: str) -> list[str]:
+    """The keys of the tries of its occurrence before a run with *trigger_key*, first one first."""
+    attempt = retry_attempt(trigger_key)
+    if attempt == 0:
+        return []
+    original = original_trigger_key(trigger_key)
+    return [original, *(f"{_RETRY_TRIGGER_PREFIX}{n}:{original}" for n in range(1, attempt))]
+
+
+def retry_trigger_key(trigger_key: str) -> str:
+    """The key of the next retry of the occurrence a run with *trigger_key* tried.
+
+    Retries of one occurrence keep its original key, e.g. ``schedule:1700000000``
+    retries as ``retry:1:schedule:1700000000``, then ``retry:2:schedule:1700000000``.
+    """
+    attempt = retry_attempt(trigger_key) + 1
+    return f"{_RETRY_TRIGGER_PREFIX}{attempt}:{original_trigger_key(trigger_key)}"
+
+
+def manual_session_id(trigger_key: str | None) -> str | None:
+    """The authorized session pinned to a manual request, including its retries."""
+    key = original_trigger_key(trigger_key or "")
+    parts = key.split(":")
+    return parts[3] if len(parts) == 4 and parts[0] == "manual" and parts[2] == "session" else None
+
+
+def trigger_kind(trigger_key: str) -> str | None:
+    """What started a run keyed *trigger_key*, e.g. ``"retry"``; ``None`` for any other key."""
+    for kind in ("schedule", "manual", "retry"):
+        if trigger_key.startswith(f"{kind}:"):
+            return kind
+    return None
+
+
+# Namespace for task IDs that are not UUIDs, such as ones a deployment allocates.
+_NON_UUID_TASK_ID_NAMESPACE = uuid.UUID("8220eb40-f537-40d8-882a-419033fcd6ad")
+
+
+def _task_id_namespace(task_id: str) -> uuid.UUID:
+    """The UUIDv5 namespace a task's sandbox host IDs derive from: the ID itself if a UUID."""
+    try:
+        return uuid.UUID(task_id)
+    except ValueError:
+        return uuid.uuid5(_NON_UUID_TASK_ID_NAMESPACE, task_id)
 
 
 def sandbox_host_id(task_id: str, workspace_id: int, trigger_key: str) -> str:
     """The fresh sandbox identity for one occurrence, from fields no task edit changes."""
     # UUIDv5 lets every replica derive the same sandbox host ID for this task occurrence.
-    return uuid.uuid5(uuid.UUID(task_id), f"{workspace_id}:{trigger_key}").hex
+    return uuid.uuid5(_task_id_namespace(task_id), f"{workspace_id}:{trigger_key}").hex
 
 
 def continued_sandbox_host_id(task_id: str, workspace_id: int) -> str:
@@ -91,7 +295,26 @@ def continued_sandbox_host_id(task_id: str, workspace_id: int) -> str:
     Derived only from fields no task edit changes, so every run routes to the
     replica holding that sandbox's connection, and a session reset keeps it.
     """
-    return uuid.uuid5(uuid.UUID(task_id), f"{workspace_id}:continue").hex
+    return uuid.uuid5(_task_id_namespace(task_id), f"{workspace_id}:continue").hex
+
+
+def joins_session_sandbox(task: ScheduledTask) -> bool:
+    """Whether *task* is a reminder for a session that already runs in a sandbox.
+
+    The reminder records that sandbox as its host and wakes it, never starting one.
+    """
+    return (
+        task.kind == "reminder"
+        and task.execution_target == "managed_sandbox"
+        and task.host_id is not None
+    )
+
+
+def continued_task_sandbox_host_id(task: ScheduledTask) -> str:
+    """The sandbox host every run of a sandbox *task* that continues a session goes to."""
+    if task.host_id is not None and joins_session_sandbox(task):
+        return task.host_id
+    return continued_sandbox_host_id(task.id, task.workspace_id)
 
 
 def occurrence_host_id(task: ScheduledTask, trigger_key: str) -> str | None:
@@ -99,7 +322,7 @@ def occurrence_host_id(task: ScheduledTask, trigger_key: str) -> str | None:
     if task.execution_target != "managed_sandbox":
         return task.host_id
     if task.session_mode == "continue":
-        return continued_sandbox_host_id(task.id, task.workspace_id)
+        return continued_task_sandbox_host_id(task)
     return sandbox_host_id(task.id, task.workspace_id, trigger_key)
 
 
@@ -108,20 +331,42 @@ def host_ownership_key(workspace_id: int, host_id: str | None) -> str:
     return host_id if host_id is not None else str(workspace_id)
 
 
+# The services trigger templates watch, as their prompts name them.
+TRIGGER_SERVICE_NAMES = ("Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar")
 # A task doesn't record its template, so, like the web form (``isTriggerPrompt`` in
 # web/src/components/scheduled/triggerTemplates.ts), recognize the opening sentence.
 _TRIGGER_PROMPT_OPENINGS = tuple(
     f"This automation watches {source} and starts one Omnigent session"
-    for source in ("Jira", "Slack", "GitHub", "Linear", "PagerDuty")
+    for source in TRIGGER_SERVICE_NAMES
 )
-# A trigger form can save its state as the prompt's first line, before the opening sentence.
+# The trigger form saves its state as the prompt's first line; the model never sees it.
+# Keep in sync with TRIGGER_HEADER_PATTERN in web/src/components/scheduled/triggerTemplates.ts.
 _TRIGGER_HEADER = re.compile(r"<!-- omnigent-trigger v\d+ [^\n]* -->\n")
+
+
+def strip_trigger_header(prompt: str) -> str:
+    """Return ``prompt`` without the trigger form's header line, if it has one."""
+    match = _TRIGGER_HEADER.match(prompt)
+    return prompt[match.end() :] if match else prompt
+
+
+def is_trigger_prompt(prompt: str) -> bool:
+    """Whether ``prompt`` was rendered from a trigger template, by its opening sentence."""
+    return strip_trigger_header(prompt).startswith(_TRIGGER_PROMPT_OPENINGS)
+
+
+def fits_reminder(task: ScheduledTask) -> bool:
+    """Whether a task can be a reminder: a one-time message into a known session."""
+    return (
+        task.session_mode == "continue"
+        and task.session_id is not None
+        and task.rrule is not None
+        and is_one_time_rule(task.rrule)
+    )
 
 
 def is_trigger_automation(task: ScheduledTask) -> bool:
     """Whether a task was set up from a trigger template and polls for new items."""
     if task.session_mode != "continue":
         return False
-    header = _TRIGGER_HEADER.match(task.prompt)
-    body = task.prompt[header.end() :] if header else task.prompt
-    return body.startswith(_TRIGGER_PROMPT_OPENINGS)
+    return is_trigger_prompt(task.prompt)

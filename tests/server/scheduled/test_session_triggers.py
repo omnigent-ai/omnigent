@@ -302,8 +302,7 @@ def test_the_prompt_lists_events_after_the_task_prompt() -> None:
     rendered = render_event_prompt("Review.\n", events)
     assert rendered == (
         "Review.\n\n<omnigent-trigger-events>\n"
-        "This run was started by the following session events. They hold IDs only; "
-        "use your session tools to read the sessions.\n"
+        "This run was started by the following Omnigent events.\n"
         '{"session_id": "s1", "type": "turn.completed"}\n'
         '{"session_id": "s2", "type": "turn.failed"}\n'
         "(and 3 more events, not listed)\n"
@@ -312,8 +311,7 @@ def test_the_prompt_lists_events_after_the_task_prompt() -> None:
     # Every event too large to list: the run still says that events started it.
     assert render_event_prompt("Review.", {"events": [], "omitted": 1}) == (
         "Review.\n\n<omnigent-trigger-events>\n"
-        "This run was started by the following session event. They hold IDs only; "
-        "use your session tools to read the sessions.\n"
+        "This run was started by the following Omnigent event.\n"
         "(1 event, too large to list)\n"
         "</omnigent-trigger-events>"
     )
@@ -490,7 +488,15 @@ def test_a_mirrored_approval_is_reported_once_by_the_session_that_asked(
     # The child's stream, then its parent's and grandparent's mirrored copies.
     for stream in ("child", "parent", "root"):
         session_triggers.observe_elicitation(stream, request)
-    # A request without a target belongs to its own stream; other events are ignored.
+    # A request without a target belongs to its own stream; its resolution fires input.resolved,
+    # while mirrored ancestor resolutions are suppressed.
+    session_triggers.observe_elicitation(
+        "parent", {"type": "response.elicitation_resolved", "elicitation_id": "elic_1"}
+    )
+    session_triggers.observe_elicitation(
+        "child",
+        {"type": "response.elicitation_resolved", "elicitation_id": "elic_1", "action": "accept"},
+    )
     session_triggers.observe_elicitation(
         "solo", {"type": "response.elicitation_request", "elicitation_id": "elic_2"}
     )
@@ -499,5 +505,236 @@ def test_a_mirrored_approval_is_reported_once_by_the_session_that_asked(
     )
     assert seen == [
         ("input.requested", "child", {"occurrence": "elic_1", "elicitation_id": "elic_1"}),
+        (
+            "input.resolved",
+            "child",
+            {
+                "occurrence": "elic_1",
+                "elicitation_id": "elic_1",
+                "action": "accept",
+                "reason": None,
+            },
+        ),
         ("input.requested", "solo", {"occurrence": "elic_2", "elicitation_id": "elic_2"}),
+        (
+            "input.resolved",
+            "solo",
+            {"occurrence": "elic_2", "elicitation_id": "elic_2", "action": None, "reason": None},
+        ),
     ]
+
+
+def test_conditions_and_unmutable_safety_events() -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.scheduled.session_triggers import SessionTriggerConfig
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+    config = SessionTriggerConfig(
+        provider="omnigent",
+        events=[
+            "turn.completed",
+            "turn.failed",
+            "input.requested",
+            "input.resolved",
+            "session.archived",
+            "session.unarchived",
+        ],
+        agent_ids=["ag_1", "ag_2"],
+        project_ids=["proj_1"],
+        created_by_session_id="orch_1",
+        labels={"env": "staging"},
+        muted_session_ids=["s_muted"],
+    )
+    conv_muted = Conversation(
+        id="s_muted",
+        agent_id="ag_1",
+        project_id="proj_1",
+        title="Noisy worker",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=None,
+        labels={CREATED_BY_SESSION_LABEL_KEY: "orch_1", "env": "staging"},
+    )
+    # Routine events on a muted session are suppressed.
+    assert config.matches("turn.completed", conv_muted) is False
+    assert config.matches("input.resolved", conv_muted) is False
+    assert config.matches("session.archived", conv_muted) is False
+    # Safety events can never be muted.
+    assert config.matches("input.requested", conv_muted) is True
+    assert config.matches("turn.failed", conv_muted) is True
+
+    # Non-muted session matching all conditions passes.
+    conv_active = Conversation(
+        id="s_active",
+        agent_id="ag_2",
+        project_id="proj_1",
+        title="Active worker",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=None,
+        labels={CREATED_BY_SESSION_LABEL_KEY: "orch_1", "env": "staging"},
+    )
+    assert config.matches("turn.completed", conv_active) is True
+    assert config.matches("session.unarchived", conv_active) is True
+
+    # Mismatched label, agent, project, or creator fails.
+    assert (
+        config.matches(
+            "turn.completed",
+            Conversation(
+                id="s_other",
+                agent_id="ag_2",
+                project_id="proj_1",
+                created_at=1,
+                updated_at=1,
+                root_conversation_id=None,
+                labels={CREATED_BY_SESSION_LABEL_KEY: "orch_1", "env": "prod"},
+            ),
+        )
+        is False
+    )
+    assert (
+        config.matches(
+            "turn.completed",
+            Conversation(
+                id="s_other2",
+                agent_id="ag_3",
+                project_id="proj_1",
+                created_at=1,
+                updated_at=1,
+                root_conversation_id=None,
+                labels={CREATED_BY_SESSION_LABEL_KEY: "orch_1", "env": "staging"},
+            ),
+        )
+        is False
+    )
+
+
+def test_render_event_prompt_enriches_owner_authorized_metadata(stores: _Stores) -> None:
+    conversations, permissions = stores.conversations, stores.permissions
+    agent_id = uuid.uuid4().hex
+    owned = conversations.create_conversation(
+        agent_id=agent_id,
+        title="Build feature",
+        labels={"omnigent.last_task_error_message": "runner exited 1"},
+    )
+    other = conversations.create_conversation(agent_id=agent_id, title="Secret other user")
+    permissions.grant(ALICE, owned.id, LEVEL_OWNER)
+    permissions.grant(BOB, other.id, LEVEL_OWNER)
+
+    rendered = render_event_prompt(
+        "Watch.",
+        {
+            "events": [
+                {"type": "turn.failed", "session_id": owned.id},
+                {"type": "turn.completed", "session_id": other.id},
+            ]
+        },
+        conversation_store=conversations,
+        permission_store=permissions,
+        owner_user_id=ALICE,
+        status_lookup=lambda sid: "failed" if sid == owned.id else "idle",
+    )
+    assert '"title": "Build feature"' in rendered
+    assert '"error": "runner exited 1"' in rendered
+    assert '"status": "failed"' in rendered
+    # Session whose grant alice does not hold must not leak title or status.
+    assert "Secret other user" not in rendered
+
+
+def test_factory_ticket_events_fire_matching_tasks_and_respect_project_access(
+    stores: _Stores,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.runtime import TicketActivityChange
+
+    tasks_store, conversations, permissions = (
+        stores.tasks,
+        stores.conversations,
+        stores.permissions,
+    )
+    proj_id = uuid.uuid4().hex
+    ticket_id = uuid.uuid4().hex
+    orch_session = uuid.uuid4().hex
+    task_alice = tasks_store.create(
+        uuid.uuid4().hex,
+        "alice-watcher",
+        "Watch tickets.",
+        None,
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=orch_session,
+        trigger_config={
+            "provider": "omnigent",
+            "events": ["ticket.created", "ticket.ask", "ticket.updated"],
+            "project_ids": [proj_id],
+        },
+    )
+    task_bob = tasks_store.create(
+        uuid.uuid4().hex,
+        "bob-watcher",
+        "Watch tickets.",
+        None,
+        BOB,
+        uuid.uuid4().hex,
+        "UTC",
+        trigger_config={"provider": "omnigent", "events": ["ticket.ask"]},
+    )
+
+    listeners: list[Any] = []
+    ticket_obj = SimpleNamespace(
+        id=ticket_id,
+        project_id=proj_id,
+        number=42,
+        title="Investigate flake",
+        stage_id="in_progress",
+        labels=[
+            {"key": "assignee", "value": "worker"},
+            {"key": "needs-human", "value": "true"},
+        ],
+    )
+    ask_event = SimpleNamespace(
+        kind="ask",
+        position=3,
+        created_at=1_700_000_000,
+        actor=SimpleNamespace(session_id=uuid.uuid4().hex),
+        payload={"reason": "needs_decision"},
+    )
+    fake_project = SimpleNamespace(id=proj_id, user_id=ALICE)
+    fake_factory = SimpleNamespace(
+        on_ticket_events=lambda fn: (listeners.append(fn), lambda: listeners.remove(fn))[1],
+        tickets=SimpleNamespace(
+            list_events=lambda pid, tid, **kw: SimpleNamespace(items=[ask_event]),
+            get_ticket=lambda pid, tid: ticket_obj,
+        ),
+        project=lambda pid: fake_project if pid == proj_id else None,
+        project_level=lambda proj, uid: 1 if uid == ALICE else None,
+    )
+
+    session_triggers.configure(
+        tasks_store,
+        conversations,
+        permissions,
+        factory_runtime=fake_factory,
+        is_enabled=lambda: True,
+    )
+    try:
+        assert len(listeners) == 1
+        fut = session_triggers.notify_ticket_change(TicketActivityChange(0, proj_id, ticket_id, 3))
+        assert fut is not None
+        fut.result(timeout=5)
+
+        alice_runs, _ = tasks_store.list_runs(task_alice.id)
+        bob_runs, _ = tasks_store.list_runs(task_bob.id)
+        assert len(alice_runs) == 1
+        assert bob_runs == []
+        rendered = render_event_prompt("Watch tickets.", alice_runs[0].event, owner_user_id=ALICE)
+        assert '"type": "ticket.ask"' in rendered
+        assert '"ticket_title": "Investigate flake"' in rendered
+        assert '"needs_human": true' in rendered
+    finally:
+        session_triggers.configure(None)
+        assert listeners == []

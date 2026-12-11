@@ -1,7 +1,7 @@
 /**
  * Runtime capabilities probe.
  *
- * Hits ``GET /v1/info`` once at app boot to learn what the server
+ * Hits ``GET /v1/info`` at boot and stale visible show/reconnect triggers to learn what the server
  * supports — currently just whether the accounts auth provider is
  * active. The SPA uses the result to decide whether to register
  * ``/login`` / ``/register`` / ``/members`` routes and whether to
@@ -15,7 +15,15 @@
  * Unauthed by design — must work before any cookie is present.
  */
 
+import { ApiError, parseRetryAfterMs } from "./apiError";
 import { hostFetch } from "./host";
+import { isRetryableRequestError, queryRetryDelay } from "./queryRetry";
+import { isNetworkFailure, observeServerResponse } from "./serverRestart";
+import {
+  effectiveQuickPickEnabled,
+  followedUiFeatureOverride,
+  readUiFeatureOverrides,
+} from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -60,16 +68,38 @@ export type FeatureKey =
   | "usage_page"
   | "harness_install"
   | "canvas"
-  | "arca_shutdown_warnings"
   | "import_review"
-  | "custom_agents_settings_ui"
   | "sidebar_grouping_ui"
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
+  | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
-  | "session_orchestration";
+  | "chat_composer_codemirror"
+  | "session_orchestration"
+  | "workflows"
+  | "session_overview"
+  | "project_kanban"
+  | "vega_lite_charts"
+  | "project_repository_creation"
+  | "workspace_direct_access"
+  | "workspace_api_server_access"
+  | "quick_pick_palette"
+  | "floating_composer"
+  | "workspace_sidebar_v2"
+  | "sidebar_saved_views"
+  | "chrome_browser"
+  | "floating_panes"
+  | "spaces"
+  | "pull_requests_v2"
+  | "pull_request_open_in_omnigent"
+  | "shared_session_updates_socket"
+  | "reduced_ui_polling"
+  | "factory"
+  | "terminal_theme_colors"
+  | "terminal_file_upload"
+  | "comparison_patch_diffs";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -84,7 +114,13 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
+  factory_available?: boolean;
+  ticket_activity_push?: boolean;
+  /** The server enforces the browser's Admin view cookie; absent on older servers. */
+  admin_view?: boolean;
   sibling_sessions?: boolean;
+  session_nest_moves?: boolean;
   session_bundle_workspaces?: boolean;
   sibling_session_destinations?: SiblingSessionDestinations;
   accounts_enabled: boolean;
@@ -121,6 +157,8 @@ export interface ServerInfo {
   managed_sandboxes_enabled: boolean;
   /** The create request durably accepts managed sessions' first input. */
   durable_initial_input?: boolean;
+  /** The events API can page backwards with newest_first, including shared projects. */
+  factory_ticket_events_newest_first?: boolean;
   /**
    * Short name of the backing sandbox provider (e.g. ``"modal"``,
    * ``"lakebox"``) used to label the new-session sandbox option per
@@ -154,6 +192,12 @@ export interface ServerInfo {
       repo_catalog?: { name: string; url: string }[];
     }
   >;
+  /**
+   * What each launchable provider's unattended runs need from their owner, e.g.
+   * ``{ agent_sandbox: "Keep your laptop signed in." }``. The automation form
+   * shows the run target's notice; a provider absent from the map has none.
+   */
+  sandbox_provider_automation_notices?: Record<string, string>;
   /**
    * Connection providers this deploy has wired (config + store present),
    * e.g. ``["github"]`` or ``["github", "databricks"]``. Non-empty shows the
@@ -244,6 +288,8 @@ export interface ServerInfo {
   automations_enabled?: boolean;
   /** True when scheduled tasks accept the optional random-worktree base ref. */
   scheduled_task_worktrees?: boolean;
+  /** True when scheduled tasks accept ``notifications``; older servers reject it. */
+  scheduled_task_notifications?: boolean;
   /**
    * True when ``GET /v1/sessions`` accepts ``search_scope``. Older servers
    * ignore it, so the palette lists one mixed search group there. Fails to
@@ -251,11 +297,44 @@ export interface ServerInfo {
    */
   session_search_scope?: boolean;
   /**
+   * True when the server keeps the ``omnigent.muted`` label per viewer. Older
+   * servers would store it as a label every collaborator sees, so the client
+   * offers Mute only when this is set. Fails to ``false``.
+   */
+  session_mute?: boolean;
+  /**
+   * True when ``GET /v1/sessions/projects`` reports each project's ``muted``.
+   * Older servers drop it, so a saved project mute would never read back and
+   * the client offers Mute project only when this is set. Fails to ``false``.
+   */
+  project_mute?: boolean;
+  /** Project create accepts Factory intent and validates its runtime target. */
+  factory_project_runtime_validation?: boolean;
+  /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
    * Session control there. Fails to ``false``.
    */
   scheduled_task_session_modes?: boolean;
+  /** Scheduled tasks accept `mcp_services`; older servers reject it. */
+  scheduled_task_mcp_services?: boolean;
+  /**
+   * Scheduled tasks accept `workflow_id` and `workflow_details`, and the server writes
+   * the prompt that runs the workflow; older servers reject them.
+   */
+  scheduled_task_workflow_id?: boolean;
+  /**
+   * True when a session create (and so ``sys_session_create``) accepts
+   * ``permission_mode``. Older servers ignore the field, so trigger templates
+   * write a worker mode only here. Fails to ``false``.
+   */
+  session_create_permission_modes?: boolean;
+  /**
+   * True when a session create (and so ``sys_session_create``) accepts
+   * ``workflow_id``. Runners refuse the field on older servers, so trigger
+   * templates start workers as workflow runs only here. Fails to ``false``.
+   */
+  session_create_workflow_id?: boolean;
   /**
    * True when a scheduled task can start every run from a copy of an existing
    * session (``source_session_id``). Gates the session menu's "Create
@@ -264,14 +343,23 @@ export interface ServerInfo {
   scheduled_task_source_sessions?: boolean;
   /** Connected hosts and continued sandboxes accept ten-minute schedules. */
   scheduled_task_subhour?: boolean;
+  /** A sandbox starting a new session each run also accepts ten-minute schedules. */
+  scheduled_task_subhour_new_sandbox?: boolean;
+  /** Runs drop a trigger prompt's header line before dispatch, so the form can save one. */
+  scheduled_task_trigger_headers?: boolean;
   /** Server default for new trigger templates, from 10 to 240 minutes. */
   automation_trigger_poll_minutes?: number;
+  /**
+   * Longest session message the server delivers, e.g. 32000. Older servers
+   * omit it and deliver at most 8,000 characters.
+   */
+  session_message_max_chars?: number;
   /** Sandbox automations accept a repository URL as their workspace. */
   scheduled_task_sandbox_workspaces?: boolean;
   /**
-   * True when a managed create accepts ``host_id`` naming its new sandbox
-   * host. Older servers reject it, so the create omits it there. Fails to
-   * ``false``.
+   * True when a managed create, fork or move accepts ``host_id`` naming its
+   * new sandbox host. Web JSON sends a minted id only when this is true.
+   * Fails to ``false``.
    */
   request_managed_sandbox_host_id?: boolean;
   /** True when sandbox forks accept an explicit `workspaces` list; absent on older servers. */
@@ -300,11 +388,68 @@ export interface ServerInfo {
    * list `clear` for native sessions only; absent there (off).
    */
   session_claude_sdk_clear?: boolean;
+  /** True when `POST /v1/sessions/{id}/rewind` exists; absent on older servers (off). */
+  session_rewind?: boolean;
+  /**
+   * True when the server saves session timers (`POST /v1/sessions/{id}/timers`),
+   * which the composer's `/loop` arms; absent on older servers (off).
+   */
+  session_timers?: boolean;
+  /**
+   * True when a `/loop` timer replaces the running loop in the session and
+   * `DELETE /v1/sessions/{id}/timers?origin=loop` stops it; absent on older servers (off).
+   */
+  session_loops?: boolean;
+  /** New loop creation is enabled; cancellation only needs `session_loops`. */
+  session_loop_creation?: boolean;
   /**
    * True when the server stores session PRs (``/v1/sessions/{id}/pull-requests``
    * and ``Conversation.pull_request``); absent on older servers (off).
    */
   session_pull_requests?: boolean;
+  /** Session comments preserve PR revision and line anchors; absent on older servers. */
+  comment_anchor_metadata?: boolean;
+  /**
+   * True when the server keeps session journals (``/v1/sessions/{id}/journal`` and
+   * ``session.journal.appended``), which the Tasks tab shows; absent on older servers (off).
+   */
+  session_journal?: boolean;
+  /**
+   * True when the server keeps each user's saved workflows (``/v1/workflows``), which
+   * Run a workflow offers; absent on older servers (off).
+   */
+  workflows?: boolean;
+  /**
+   * Owners can share saved workflows (``/v1/workflows/{id}/permissions``), and
+   * ``/v1/workflows/shared`` lists those shared with the viewer; absent on older
+   * servers (off).
+   */
+  workflow_sharing?: boolean;
+  /**
+   * The server keeps space grants (``/v1/spaces/{id}/permissions``), so spaces
+   * can be shared; absent on older servers and on stores without grants (off).
+   */
+  space_sharing?: boolean;
+  /** The server makes copies of spaces (``/v1/spaces/{id}/copy``); absent on older servers (off). */
+  space_copy?: boolean;
+  /** The viewer's own templates and those shared with them, under New space (``/v1/spaces/templates``); absent on older servers (off). */
+  space_templates?: boolean;
+  /** Template links (`/v1/spaces/templates/<id>`); off while space sharing is off. Absent on older servers. */
+  space_template_links?: boolean;
+  /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
+  space_template_sample_data?: boolean;
+  /**
+   * The server lists the spaces shared with the caller; when false, Shared with you holds the
+   * ones they opened. Absent on older servers, which list them.
+   */
+  space_shared_listing?: boolean;
+  /**
+   * The server keeps an unsent build as a draft (`draft` on a space). Absent on older servers,
+   * where leaving New session removes the space it made.
+   */
+  space_drafts?: boolean;
+  /** Spaces can be shared with the caller at all (Shared with you); absent on older servers. */
+  space_shared_list?: boolean;
   /**
    * True when the server stores each user's session title instructions
    * (``/v1/settings/session-title-instructions``); absent on older servers (off).
@@ -319,6 +464,54 @@ export interface ServerInfo {
   scheduled_task_projects?: boolean;
   /** Latest sessionless automation failures can be listed for Inbox. */
   scheduled_task_inbox?: boolean;
+  /**
+   * Owners can share automations (``/v1/scheduled-tasks/{id}/permissions``);
+   * absent on older servers (off).
+   */
+  scheduled_task_sharing?: boolean;
+  /** Agents can post items to this caller's Inbox (``/v1/inbox/items``). */
+  inbox_items_available?: boolean;
+  /**
+   * ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded batches,
+   * repeated with the returned cursor until it is null; absent on older servers (off).
+   */
+  inbox_mark_all_read?: boolean;
+  /**
+   * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
+   * absent on older servers (off), including some that advertise sharing.
+   */
+  scheduled_task_shared_with_me?: boolean;
+  /**
+   * True when `GET /v1/scheduled-tasks/{id}/run-pull-requests` lists each run's PRs;
+   * absent on older servers (off), including ones that store session PRs.
+   */
+  scheduled_task_run_pull_requests?: boolean;
+  /**
+   * True when the Chrome browser tab's profile setup and reset routes are served;
+   * absent on older servers (off).
+   */
+  chrome_browser_profile_setup?: boolean;
+  /**
+   * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
+   * absent on older servers (off).
+   */
+  scheduled_task_clone?: boolean;
+  /**
+   * True when scheduled tasks accept `max_retries` above 0, which needs the database
+   * scheduler and the `automation_retries` release feature; absent on older servers (off).
+   */
+  scheduled_task_retries?: boolean;
+  /**
+   * The `overlap_mode` values scheduled tasks accept. More than `allow` needs the database
+   * scheduler and the `automation_overlap_mode` release feature; absent or empty on older
+   * servers, which reject the field.
+   */
+  scheduled_task_overlap_modes?: string[];
+  /**
+   * The deployment offers the proactive agent (Omni Advisor) to this caller;
+   * whether it is on for them is at ``GET /v1/proactive-agent/settings``.
+   */
+  proactive_agent_available?: boolean;
   /** Scheduled permissions support native harnesses beyond Claude Code. */
   scheduled_task_harness_settings?: boolean;
   /** Automations accept modes that skip approval; older servers may reject them. */
@@ -444,6 +637,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   sandbox_provider: null,
   sandbox_providers: [],
   sandbox_provider_capabilities: {},
+  sandbox_provider_automation_notices: {},
   enabled_connections: [],
   // Sharing fails OPEN (opposite of the other caps): a failed probe must
   // not silently disable sharing, so the sentinel is the permissive "on".
@@ -458,16 +652,27 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   installable_harnesses: [],
   dictation_available: false,
   scheduled_task_worktrees: false,
+  scheduled_task_notifications: false,
   archive_worktree_cleanup: false,
   automations_enabled: true,
   session_search_scope: false,
+  session_mute: false,
+  project_mute: false,
+  factory_project_runtime_validation: false,
   scheduled_task_session_modes: false,
+  session_create_permission_modes: false,
+  session_create_workflow_id: false,
+  scheduled_task_mcp_services: false,
+  scheduled_task_workflow_id: false,
   scheduled_task_source_sessions: false,
   scheduled_task_subhour: false,
+  scheduled_task_subhour_new_sandbox: false,
+  scheduled_task_trigger_headers: false,
   scheduled_task_sandbox_workspaces: false,
   request_managed_sandbox_host_id: false,
   session_fork_workspaces: false,
   move_to_managed_sandbox: false,
+  comment_anchor_metadata: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
 };
@@ -503,7 +708,25 @@ function parseFeatures(raw: unknown, harnessInstallEnabled: boolean): FeatureVal
 
 /** Return whether a known release feature is enabled; missing/loading is off. */
 export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureKey): boolean {
-  return info !== "loading" && info.features?.[feature] === true;
+  if (info === "loading") return false;
+  if (info.features && Object.hasOwn(info.features, feature)) {
+    const overrides = readUiFeatureOverrides();
+    if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
+      const override = overrides[feature] ?? followedUiFeatureOverride(info, feature, overrides);
+      if (override !== undefined) return override;
+    }
+  }
+  return info.features?.[feature] === true;
+}
+
+/** Read the server's polling policy without adding another capability request. */
+export function reducedUiPollingEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
+}
+
+/** Whether a listed comparison's diffs come from the host's patch, read at each file load. */
+export function comparisonPatchDiffsEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "comparison_patch_diffs");
 }
 
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
@@ -514,16 +737,62 @@ export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   );
 }
 
-export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boolean {
+/** Whether the Admin > General page has a setting to show: nested agents or Omni Advisor. */
+export function adminGeneralSettingsAvailable(info: ServerInfo | "loading"): boolean {
   return (
-    isFeatureEnabled(info, "custom_agents_settings_ui") &&
     info !== "loading" &&
-    info.agent_install === true
+    (info.sibling_sessions === true || info.proactive_agent_available === true)
   );
+}
+
+export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boolean {
+  return info !== "loading" && info.agent_install === true;
 }
 
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
+let serverInfoUpdatedAt = 0;
+// Set while a failed boot read's background retry is scheduled.
+let serverInfoRetryScheduled = false;
+const serverInfoListeners = new Set<(info: ServerInfo) => void>();
+
+/** What the app runs on after a failed boot read, until the server answers. */
+export const BOOT_FALLBACK_SERVER_INFO: ServerInfo = {
+  ...FALLBACK_SERVER_INFO,
+  features: { reduced_ui_polling: true },
+};
+
+/** Refresh only at visible natural triggers, sharing concurrent requests. */
+export function refreshServerInfoIfStale(): void {
+  if (
+    cachedServerInfo !== null &&
+    typeof document !== "undefined" &&
+    document.visibilityState !== "hidden"
+  )
+    void resolveServerInfo(true);
+}
+
+/**
+ * Observe cache updates without starting a request or a periodic poll. Listeners
+ * get each newly cached result, including an answer that replaces a failed boot's
+ * fallback.
+ */
+export function subscribeServerInfo(listener: (info: ServerInfo) => void): () => void {
+  serverInfoListeners.add(listener);
+  if (serverInfoListeners.size === 1)
+    document.addEventListener("visibilitychange", refreshServerInfoIfStale);
+  return () => {
+    serverInfoListeners.delete(listener);
+    if (serverInfoListeners.size === 0)
+      document.removeEventListener("visibilitychange", refreshServerInfoIfStale);
+  };
+}
+
+let completeInitialServerInfo!: (info: ServerInfo) => void;
+/** The boot probe's result; observing it never starts a capability request. */
+export const initialServerInfo = new Promise<ServerInfo>((resolve) => {
+  completeInitialServerInfo = resolve;
+});
 
 function parseSandboxProviderCapabilities(
   value: unknown,
@@ -563,114 +832,218 @@ function parseSandboxProviderCapabilities(
   );
 }
 
+function parseProviderAutomationNotices(value: unknown): Record<string, string> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim() !== "",
+    ),
+  );
+}
+
 /**
- * Fetch ``/v1/info`` once and cache the result.
+ * Fetch ``/v1/info`` at boot, or refresh a copy older than five minutes when asked.
  *
- * Resolves to ``FALLBACK_SERVER_INFO`` on any failure (network error, non-JSON,
- * 5xx). The frontend treats "no probe result" as "accounts is
- * off" — failing closed prevents the accounts UI from rendering
- * against a server that doesn't actually support it.
+ * Failed refreshes keep the previous result. A failed boot uses the fallback,
+ * with reduced polling on by default and the other release features off. A
+ * throttled, 5xx or network failure at boot is retried in the background with the
+ * query backoff until the server answers; that answer replaces the fallback and
+ * reaches {@link subscribeServerInfo} listeners.
  */
-export async function resolveServerInfo(): Promise<ServerInfo> {
-  if (cachedServerInfo !== null) return cachedServerInfo;
-  if (pendingServerInfo !== null) return pendingServerInfo;
-  pendingServerInfo = (async () => {
-    try {
-      // Route through the host transport (`hostFetch`) so the embed hits the
-      // proxied omnigent API; standalone `hostFetch` falls back to plain
-      // `fetch("/v1/info")`, preserving the original behavior.
-      const res = await hostFetch("/v1/info");
-      if (res.ok) {
-        const data = (await res.json()) as Partial<ServerInfo>;
-        const smartRoutingEnabled = data.smart_routing_enabled === true;
-        const harnessInstallEnabled = data.harness_install_enabled === true;
-        cachedServerInfo = {
-          sibling_sessions: data.sibling_sessions === true,
-          sibling_session_destinations: parseSiblingSessionDestinations(
-            data.sibling_session_destinations,
-          ),
-          session_bundle_workspaces: data.session_bundle_workspaces === true,
-          accounts_enabled: data.accounts_enabled === true,
-          single_user: data.single_user === true,
-          login_url: typeof data.login_url === "string" ? data.login_url : null,
-          needs_setup: data.needs_setup === true,
-          databricks_features: data.databricks_features === true,
-          managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
-          durable_initial_input: data.durable_initial_input === true,
-          sandbox_provider:
-            typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
-          sandbox_providers: Array.isArray(data.sandbox_providers)
-            ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
-            : [],
-          sandbox_provider_capabilities: parseSandboxProviderCapabilities(
-            data.sandbox_provider_capabilities,
-          ),
-          enabled_connections: Array.isArray(data.enabled_connections)
-            ? data.enabled_connections.filter((p): p is string => typeof p === "string")
-            : [],
-          sharing_mode: SHARING_MODES.includes(data.sharing_mode as SharingMode)
-            ? (data.sharing_mode as SharingMode)
-            : "on",
-          // Fail open: only an explicit false disables the public toggle.
-          public_sharing_enabled: data.public_sharing_enabled !== false,
-          public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
-          server_version: typeof data.server_version === "string" ? data.server_version : null,
-          smart_routing_enabled: smartRoutingEnabled,
-          smart_routing_sources: parseSmartRoutingSources(
-            data.smart_routing_sources,
-            smartRoutingEnabled,
-          ),
-          features: parseFeatures(data.features, harnessInstallEnabled),
-          harness_install_enabled: harnessInstallEnabled,
-          installable_harnesses: Array.isArray(data.installable_harnesses)
-            ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
-            : [],
-          dictation_available: data.dictation_available === true,
-          scheduled_task_worktrees: data.scheduled_task_worktrees === true,
-          archive_worktree_cleanup: data.archive_worktree_cleanup === true,
-          automations_enabled: data.automations_enabled !== false,
-          session_search_scope: data.session_search_scope === true,
-          scheduled_task_session_modes: data.scheduled_task_session_modes === true,
-          scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
-          scheduled_task_subhour: data.scheduled_task_subhour === true,
-          automation_trigger_poll_minutes:
-            typeof data.automation_trigger_poll_minutes === "number" &&
-            Number.isInteger(data.automation_trigger_poll_minutes) &&
-            data.automation_trigger_poll_minutes >= 10 &&
-            data.automation_trigger_poll_minutes <= 240
-              ? data.automation_trigger_poll_minutes
-              : 10,
-          scheduled_task_sandbox_workspaces: data.scheduled_task_sandbox_workspaces === true,
-          request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
-          session_fork_workspaces: data.session_fork_workspaces === true,
-          move_to_managed_sandbox: data.move_to_managed_sandbox === true,
-          agent_install: data.agent_install === true,
-          agent_detail: data.agent_detail === true,
-          agent_config_edit: data.agent_config_edit === true,
-          session_event_types: Array.isArray(data.session_event_types)
-            ? data.session_event_types.filter((t): t is string => typeof t === "string")
-            : [],
-          session_claude_sdk_clear: data.session_claude_sdk_clear === true,
-          session_pull_requests: data.session_pull_requests === true,
-          session_title_instructions: data.session_title_instructions === true,
-          filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
-          scheduled_task_projects: data.scheduled_task_projects === true,
-          scheduled_task_inbox: data.scheduled_task_inbox === true,
-          scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
-          scheduled_task_approval_skipping_modes:
-            data.scheduled_task_approval_skipping_modes === true,
-          branding: parseBranding(data.branding),
-          picker: parsePicker(data.picker),
-        };
-        return cachedServerInfo;
-      }
-    } catch {
-      // Network failure — fall through to the off sentinel.
-    }
-    cachedServerInfo = FALLBACK_SERVER_INFO;
+export async function resolveServerInfo(refreshIfStale = false): Promise<ServerInfo> {
+  if (cachedServerInfo !== null && (!refreshIfStale || Date.now() - serverInfoUpdatedAt < 300_000))
     return cachedServerInfo;
-  })();
+  if (pendingServerInfo !== null) return pendingServerInfo;
+  pendingServerInfo = readServerInfo(0).then((info) => {
+    pendingServerInfo = null;
+    completeInitialServerInfo(info);
+    return info;
+  });
   return pendingServerInfo;
+}
+
+async function readServerInfo(failures: number): Promise<ServerInfo> {
+  let failure: unknown;
+  try {
+    // Route through the host transport (`hostFetch`) so the embed hits the
+    // proxied omnigent API; standalone `hostFetch` falls back to plain
+    // `fetch("/v1/info")`, preserving the original behavior.
+    const res = await observeServerResponse(() =>
+      hostFetch("/v1/info", undefined, { hostless: true }),
+    );
+    if (res.ok) {
+      const data = (await res.json()) as Partial<ServerInfo>;
+      const smartRoutingEnabled = data.smart_routing_enabled === true;
+      const harnessInstallEnabled = data.harness_install_enabled === true;
+      cachedServerInfo = {
+        factory_available: data.factory_available === true,
+        sibling_sessions: data.sibling_sessions === true,
+        session_nest_moves: data.session_nest_moves === true,
+        sibling_session_destinations: parseSiblingSessionDestinations(
+          data.sibling_session_destinations,
+        ),
+        session_bundle_workspaces: data.session_bundle_workspaces === true,
+        accounts_enabled: data.accounts_enabled === true,
+        single_user: data.single_user === true,
+        login_url: typeof data.login_url === "string" ? data.login_url : null,
+        needs_setup: data.needs_setup === true,
+        databricks_features: data.databricks_features === true,
+        managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
+        durable_initial_input: data.durable_initial_input === true,
+        factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
+        ticket_activity_push: data.ticket_activity_push === true,
+        sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
+        sandbox_providers: Array.isArray(data.sandbox_providers)
+          ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
+          : [],
+        sandbox_provider_capabilities: parseSandboxProviderCapabilities(
+          data.sandbox_provider_capabilities,
+        ),
+        sandbox_provider_automation_notices: parseProviderAutomationNotices(
+          data.sandbox_provider_automation_notices,
+        ),
+        enabled_connections: Array.isArray(data.enabled_connections)
+          ? data.enabled_connections.filter((p): p is string => typeof p === "string")
+          : [],
+        sharing_mode: SHARING_MODES.includes(data.sharing_mode as SharingMode)
+          ? (data.sharing_mode as SharingMode)
+          : "on",
+        // Fail open: only an explicit false disables the public toggle.
+        public_sharing_enabled: data.public_sharing_enabled !== false,
+        public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+        server_version: typeof data.server_version === "string" ? data.server_version : null,
+        smart_routing_enabled: smartRoutingEnabled,
+        smart_routing_sources: parseSmartRoutingSources(
+          data.smart_routing_sources,
+          smartRoutingEnabled,
+        ),
+        features: parseFeatures(data.features, harnessInstallEnabled),
+        harness_install_enabled: harnessInstallEnabled,
+        installable_harnesses: Array.isArray(data.installable_harnesses)
+          ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
+          : [],
+        dictation_available: data.dictation_available === true,
+        scheduled_task_worktrees: data.scheduled_task_worktrees === true,
+        scheduled_task_notifications: data.scheduled_task_notifications === true,
+        archive_worktree_cleanup: data.archive_worktree_cleanup === true,
+        automations_enabled: data.automations_enabled !== false,
+        session_search_scope: data.session_search_scope === true,
+        session_mute: data.session_mute === true,
+        project_mute: data.project_mute === true,
+        factory_project_runtime_validation: data.factory_project_runtime_validation === true,
+        scheduled_task_session_modes: data.scheduled_task_session_modes === true,
+        session_create_permission_modes: data.session_create_permission_modes === true,
+        session_create_workflow_id: data.session_create_workflow_id === true,
+        scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
+        scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
+        scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
+        scheduled_task_subhour: data.scheduled_task_subhour === true,
+        scheduled_task_subhour_new_sandbox: data.scheduled_task_subhour_new_sandbox === true,
+        scheduled_task_trigger_headers: data.scheduled_task_trigger_headers === true,
+        session_message_max_chars:
+          typeof data.session_message_max_chars === "number" &&
+          Number.isInteger(data.session_message_max_chars) &&
+          data.session_message_max_chars > 0
+            ? data.session_message_max_chars
+            : undefined,
+        automation_trigger_poll_minutes:
+          typeof data.automation_trigger_poll_minutes === "number" &&
+          Number.isInteger(data.automation_trigger_poll_minutes) &&
+          data.automation_trigger_poll_minutes >= 10 &&
+          data.automation_trigger_poll_minutes <= 240
+            ? data.automation_trigger_poll_minutes
+            : 10,
+        scheduled_task_sandbox_workspaces: data.scheduled_task_sandbox_workspaces === true,
+        request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
+        session_fork_workspaces: data.session_fork_workspaces === true,
+        move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        agent_install: data.agent_install === true,
+        agent_detail: data.agent_detail === true,
+        agent_config_edit: data.agent_config_edit === true,
+        session_event_types: Array.isArray(data.session_event_types)
+          ? data.session_event_types.filter((t): t is string => typeof t === "string")
+          : [],
+        session_claude_sdk_clear: data.session_claude_sdk_clear === true,
+        session_rewind: data.session_rewind === true,
+        session_timers: data.session_timers === true,
+        session_loops: data.session_loops === true,
+        session_loop_creation: data.session_loop_creation === true,
+        session_pull_requests: data.session_pull_requests === true,
+        session_journal: data.session_journal === true,
+        workflows: data.workflows === true,
+        workflow_sharing: data.workflow_sharing === true,
+        space_sharing: data.space_sharing === true,
+        space_copy: data.space_copy === true,
+        space_templates: data.space_templates === true,
+        space_template_links: data.space_template_links === true,
+        space_template_sample_data: data.space_template_sample_data === true,
+        space_shared_listing: data.space_shared_listing !== false,
+        space_drafts: data.space_drafts === true,
+        space_shared_list: data.space_shared_list === true,
+        session_title_instructions: data.session_title_instructions === true,
+        admin_view: data.admin_view === true,
+        comment_anchor_metadata: data.comment_anchor_metadata === true,
+        filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
+        scheduled_task_projects: data.scheduled_task_projects === true,
+        scheduled_task_inbox: data.scheduled_task_inbox === true,
+        scheduled_task_sharing: data.scheduled_task_sharing === true,
+        inbox_items_available: data.inbox_items_available === true,
+        inbox_mark_all_read: data.inbox_mark_all_read === true,
+        scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
+        scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+        chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
+        scheduled_task_clone: data.scheduled_task_clone === true,
+        scheduled_task_retries: data.scheduled_task_retries === true,
+        scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
+          ? data.scheduled_task_overlap_modes.filter(
+              (mode): mode is string => typeof mode === "string",
+            )
+          : [],
+        proactive_agent_available: data.proactive_agent_available === true,
+        scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
+        scheduled_task_approval_skipping_modes:
+          data.scheduled_task_approval_skipping_modes === true,
+        branding: parseBranding(data.branding),
+        picker: parsePicker(data.picker),
+      };
+      serverInfoUpdatedAt = Date.now();
+      for (const listener of serverInfoListeners) listener(cachedServerInfo);
+      return cachedServerInfo;
+    }
+    // Status and Retry-After are enough to pace a retry; a stalled error body must not hold it up.
+    const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
+    failure = new ApiError(
+      `${res.status} ${res.statusText}`.trim(),
+      res.status,
+      null,
+      retryAfterMs,
+    );
+  } catch (error) {
+    // Network failure or unreadable body; the check below decides whether to retry.
+    failure = error;
+  }
+  serverInfoUpdatedAt = Date.now();
+  // A failed refresh keeps the previous answer; only a boot without one retries.
+  if (cachedServerInfo !== null && cachedServerInfo !== BOOT_FALLBACK_SERVER_INFO) {
+    return cachedServerInfo;
+  }
+  if (cachedServerInfo === null) {
+    cachedServerInfo = BOOT_FALLBACK_SERVER_INFO;
+    for (const listener of serverInfoListeners) listener(cachedServerInfo);
+  }
+  const retryable =
+    failure instanceof ApiError ? isRetryableRequestError(failure) : isNetworkFailure(failure);
+  if (retryable && !serverInfoRetryScheduled) {
+    serverInfoRetryScheduled = true;
+    // No sooner than the server asked, and no faster than the backoff, so a zero
+    // or past Retry-After can't make this a tight loop.
+    const delayMs = Math.max(queryRetryDelay(failures, failure), queryRetryDelay(failures, null));
+    setTimeout(() => {
+      serverInfoRetryScheduled = false;
+      void readServerInfo(failures + 1);
+    }, delayMs);
+  }
+  return cachedServerInfo;
 }
 
 /**
@@ -697,6 +1070,14 @@ export function getCachedServerInfo(): ServerInfo | null {
  */
 export function isSingleUserMode(info: ServerInfo | "loading"): boolean {
   return info !== "loading" && info.single_user;
+}
+
+/** Why Share controls are disabled while the server turns sharing off. */
+export const SHARING_OFF_REASON = "Sharing has been disabled for this Omnigent server.";
+
+/** Whether the server turns sharing off; `false` while the probe loads (fail open). */
+export function isSharingOff(info: ServerInfo | "loading"): boolean {
+  return info !== "loading" && info.sharing_mode === "off";
 }
 
 /**

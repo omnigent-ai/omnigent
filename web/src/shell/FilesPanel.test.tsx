@@ -1,3 +1,4 @@
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { type ComponentProps, useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -510,6 +511,37 @@ describe("FilesPanel on an asleep sandbox", () => {
 
     expect(screen.getByText("README.md")).toBeInTheDocument();
     expect(screen.queryByText("Sandbox is offline")).not.toBeInTheDocument();
+  });
+});
+
+describe("FilesPanel while its sandbox launches", () => {
+  afterEach(() => {
+    sandboxStarting = false;
+  });
+
+  it.each([true, false])(
+    "says the sandbox is starting instead of the failed environment read (flatView=%s)",
+    (flatView) => {
+      sandboxStarting = true;
+      renderPanel({
+        conversationId: "conv_launching",
+        flatView,
+        files: [],
+        listsLoaded: false,
+        environment: { data: undefined, isLoading: false, isError: true, error: new Error("409 ") },
+      });
+
+      expect(screen.getByRole("status")).toHaveTextContent("Starting sandbox…");
+      expect(screen.queryByText(/Failed to load/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps showing a list that loaded while the sandbox starts", () => {
+    sandboxStarting = true;
+    renderPanel({ conversationId: "conv_launching", files: [file("README.md")] });
+
+    expect(screen.getByText("README.md")).toBeInTheDocument();
+    expect(screen.queryByText("Starting sandbox…")).not.toBeInTheDocument();
   });
 });
 
@@ -1513,6 +1545,19 @@ describe("FilesPanel scroll position persistence", () => {
     if (!section) throw new Error("scroll section not found");
     return { result, section };
   }
+
+  it("windows the Changes list against the same scroll container", () => {
+    const { container } = renderPanel({
+      conversationId: "conv_scroll_changes",
+      flatView: true,
+      files: [],
+      changedFiles: [changedFile("src/app.ts")],
+    });
+
+    const section = container.querySelector("section");
+    expect(section).not.toBeNull();
+    expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].getScrollElement()).toBe(section);
+  });
 
   it("restores the saved scroll position when returning to a conversation", () => {
     const files = Array.from({ length: 50 }, (_, i) => file(`file-${i}.ts`));

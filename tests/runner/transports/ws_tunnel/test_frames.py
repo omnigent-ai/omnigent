@@ -92,6 +92,24 @@ def test_hello_round_trip() -> None:
     assert decoded.direct_attach_port is None
     assert decoded.direct_attach_token is None
     assert decoded.capabilities == []
+    # A reconnect, like an older runner, sends no process age.
+    assert decoded.process_age_ms is None
+    assert "process_age_ms" not in json.loads(encode_frame(f))
+
+
+def test_hello_process_age_tolerates_older_and_newer_peers() -> None:
+    """The first-hello process age round-trips and never refuses a hello."""
+    hello = HelloFrame(runner_version="0.1.2", frame_protocol_version=1, process_age_ms=850)
+    encoded = json.loads(encode_frame(hello))
+    assert encoded["process_age_ms"] == 850
+    assert decode_frame(json.dumps(encoded)) == hello
+    # An older server reads a newer hello this way: keys it does not know are ignored.
+    assert decode_frame(json.dumps({**encoded, "not_a_known_field": 1})) == hello
+    # Diagnostic only, so a malformed age is dropped rather than refusing the runner.
+    for malformed in ("850", 8.5, True):
+        tolerated = decode_frame(json.dumps({**encoded, "process_age_ms": malformed}))
+        assert isinstance(tolerated, HelloFrame)
+        assert tolerated.process_age_ms is None
 
 
 def test_hello_attachment_capability_round_trip() -> None:
@@ -382,6 +400,14 @@ def test_encode_body_picks_base64_for_binary() -> None:
     assert encoding == "base64"
     # decode_body round-trips back to the same bytes.
     assert decode_body(body, encoding) == b"\x89PNG"
+
+
+@pytest.mark.parametrize("payload", [b"\xc3", b"\xa9", b"\xff", b"prefix\xc3"])
+@pytest.mark.parametrize("content_type", ["text/plain", "application/json"])
+def test_encode_body_preserves_non_utf8_text_bytes(payload: bytes, content_type: str) -> None:
+    body, encoding = encode_body(payload, content_type)
+    assert encoding == "base64"
+    assert decode_body(body, encoding) == payload
 
 
 def test_decode_body_round_trips_both_encodings() -> None:

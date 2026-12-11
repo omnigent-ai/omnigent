@@ -11,15 +11,19 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
 // helpers below convert at the boundary so callers never see raw
 // wire fields.
 
-import type { ConversationItem } from "./conversationItems";
+import { isMessageItem, type ConversationItem } from "./conversationItems";
 import type { SideChatModelSettings } from "./sideChat";
 import type { MessageContentBlock } from "./blocks";
 import type { McpServerStartup } from "./events";
 import { authenticatedFetch } from "./identity";
+import { ApiError, apiErrorFromResponse } from "./apiError";
 import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "./sessionHost";
 import { backgroundSessionTitlesRequestHeaders } from "./backgroundSessionTitlesPreferences";
+import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
+import { timezoneRequestHeaders } from "./timezones";
 import { parseBackgroundTasks } from "./sse";
+import { muteReadMarker, reconcileMuteLabel } from "./sessionMute";
 import type {
   BackgroundTaskInfo,
   ModelUsage,
@@ -68,6 +72,13 @@ export interface PostEventResponse {
    *  denial text via SSE but did not start a turn or persist the
    *  user message, so no `session.input.consumed` will follow. */
   denied?: boolean;
+  /** True when the session could not take the message: its harness cannot
+   *  start (a native terminal or runner failed to launch, or the host refused
+   *  the launch), so the message was consumed into a failed turn and nothing
+   *  will deliver it. `reason` says why. */
+  rejected?: boolean;
+  /** Why the input was denied or rejected, for the user. */
+  reason?: string;
   /**
    * Server-assigned pending-input id for a native-terminal web
    * message, e.g. ``"pending_a1b2c3"``. It identifies the snapshot's
@@ -160,6 +171,8 @@ interface SessionResponseWire {
    */
   background_agents?: BackgroundTaskInfo[] | null;
   created_at: number;
+  /** Unix seconds of the last persisted change; absent on older servers. */
+  updated_at?: number | null;
   /**
    * Human-readable session title, e.g. ``"researcher:auth"`` for a
    * sub-agent or a user-supplied string for a top-level session.
@@ -204,6 +217,8 @@ interface SessionResponseWire {
   last_total_tokens?: number | null;
   usage_included?: boolean;
   total_cost_usd?: number | null;
+  /** `true` when the operator hides USD cost; clients clear any cached cost. */
+  cost_hidden?: boolean | null;
   /**
    * Per-model breakdown of the same subtree usage, keyed by the raw harness
    * model id. Each value is a `ModelUsage` (the five token buckets + optional
@@ -334,6 +349,9 @@ interface PendingInputWire {
   pending_id: string;
   content: MessageContentBlock[];
   created_by?: string;
+  preceding_item_ids?: string[];
+  following_item_ids?: string[];
+  origin?: string;
 }
 
 function pendingInputsFromWire(wire: PendingInputWire[] | undefined): PendingInput[] {
@@ -341,6 +359,9 @@ function pendingInputsFromWire(wire: PendingInputWire[] | undefined): PendingInp
     pendingId: p.pending_id,
     content: p.content,
     ...(p.created_by !== undefined ? { createdBy: p.created_by } : {}),
+    ...(p.preceding_item_ids !== undefined ? { precedingItemIds: p.preceding_item_ids } : {}),
+    ...(p.following_item_ids !== undefined ? { followingItemIds: p.following_item_ids } : {}),
+    ...(typeof p.origin === "string" ? { origin: p.origin } : {}),
   }));
 }
 
@@ -379,6 +400,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     backgroundTasks: parseBackgroundTasks(wire.background_tasks),
     backgroundAgents: parseBackgroundTasks(wire.background_agents),
     createdAt: wire.created_at,
+    updatedAt: wire.updated_at ?? null,
     title: wire.title ?? null,
     labels: wire.labels,
     projectId: wire.project_id ?? null,
@@ -400,6 +422,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     lastTotalTokens: wire.last_total_tokens,
     usageIncluded: wire.usage_included ?? true,
     totalCostUsd: wire.total_cost_usd,
+    costHidden: wire.cost_hidden === true,
     usageByModel: usageByModelFromWire(wire.usage_by_model),
     lastTaskError: wire.last_task_error,
     pendingElicitations: wire.pending_elicitations ?? [],
@@ -431,103 +454,14 @@ async function readJsonOrThrow<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
-/**
- * An HTTP error from an AP route, carrying the server's machine-readable
- * `code` so callers can branch on the failure kind (e.g. show a friendly
- * message for ``runner_unavailable``) instead of string-matching the
- * status line.
- *
- * The server's :class:`OmnigentError` serializes as
- * ``{"error": {"code": "...", "message": "..."}}`` (see the FastAPI
- * exception handler in ``server/app.py``); `code` is `null` when the
- * body wasn't in that shape.
- */
-export class ApiError extends Error {
-  readonly status: number;
-  readonly code: string | null;
-  /** The response's `Retry-After`, in milliseconds, when it sent one. */
-  readonly retryAfterMs: number | null;
-  constructor(
-    message: string,
-    status: number,
-    code: string | null,
-    retryAfterMs: number | null = null,
-  ) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = code;
-    this.retryAfterMs = retryAfterMs;
-  }
-}
-
-const IMF_FIXDATE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
-
-/**
- * Parse a `Retry-After` header, either delta-seconds or an HTTP date.
- *
- * @param value - The header value, or `null` when absent.
- * @param now - Clock for the HTTP-date form.
- * @returns Milliseconds to wait, or `null` when absent or malformed.
- */
-export function parseRetryAfterMs(value: string | null, now: number = Date.now()): number | null {
-  if (value === null) return null;
-  const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1_000;
-  // Only IMF-fixdate, the form RFC 9110 requires senders to use. Date.parse
-  // accepts far more ("-1", "Mon 1", "January 1, 2027"), and a misread hint
-  // would skip or stretch the backoff; anything else falls back to it.
-  if (!IMF_FIXDATE.test(trimmed)) return null;
-  const date = Date.parse(trimmed);
-  return Number.isNaN(date) ? null : Math.max(0, date - now);
-}
-
-/**
- * Build an {@link ApiError} from a non-OK response, preferring the
- * server's `error.message` / `error.code` over the bare status line.
- * Falls back to ``"<status> <statusText>"`` when the body is missing or
- * not the AP error shape.
- *
- * Routes that raise FastAPI's `HTTPException` directly (the upload route's
- * 415/413, the 501 "not configured" guards) serialize as `{"detail": "…"}`
- * instead, so that shape is read too — otherwise those failures reach the
- * user as a bare status line ("415 ", with statusText empty over HTTP/2)
- * rather than the reason the server actually gave.
- *
- * Databricks-backed stores propagate rejections as a top-level
- * `{"error_code": "…", "message": "…"}` envelope (e.g. a title the
- * workspace storage refuses), so that shape is read as well.
- */
-export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
-  let message = `${res.status} ${res.statusText}`.trim();
-  let code: string | null = null;
-  try {
-    const body = (await res.json()) as {
-      error?: { code?: string; message?: string };
-      detail?: unknown;
-      message?: unknown;
-      error_code?: unknown;
-    };
-    // FastAPI's validation errors put a list in `detail`; only a plain
-    // string is a message meant for the user.
-    if (body.error?.message) message = body.error.message;
-    else if (typeof body.detail === "string" && body.detail) message = body.detail;
-    else if (typeof body.message === "string" && body.message) message = body.message;
-    if (body.error?.code) code = body.error.code;
-    else if (typeof body.error_code === "string" && body.error_code) code = body.error_code;
-  } catch {
-    // Non-JSON / empty body — keep the status-line fallback.
-  }
-  // `headers` is optional on hand-built Response stand-ins.
-  const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, retryAfterMs);
-}
+export { ApiError, apiErrorFromResponse, parseRetryAfterMs } from "./apiError";
 
 function postEventResponseFromWire(wire: {
   queued: boolean;
   item_id?: string;
   denied?: boolean;
+  rejected?: boolean;
+  reason?: string;
   pending_id?: string;
   recovered?: boolean;
   recovery?: PostEventResponse["recovery"];
@@ -537,6 +471,8 @@ function postEventResponseFromWire(wire: {
     queued: wire.queued,
     itemId: wire.item_id,
     denied: wire.denied,
+    rejected: wire.rejected,
+    reason: wire.reason,
     pendingId: wire.pending_id,
     recovered: wire.recovered,
     recovery: wire.recovery,
@@ -562,9 +498,12 @@ function postEventResponseFromWire(wire: {
  * created by passing `parentSessionId` (and optionally a `title`). Leave
  * `subAgentName` unset (or null) for a user-added agent so the runner
  * resolves the child's own bound agent_id rather than walking the
- * parent's declared sub-agent tree. Optional fields are only sent when
- * provided, so a plain `createSession(agentId)` posts the same minimal
- * body as before.
+ * parent's declared sub-agent tree. It also covers a session started on a
+ * connected host: `hostId` + `workspace` make the server launch its runner
+ * there, with the labels and launch settings the new-session page sends.
+ * `sandbox` instead asks the server to provision a sandbox for it.
+ * Optional fields are only sent when provided, so a plain
+ * `createSession(agentId)` posts the same minimal body as before.
  *
  * @param agentId - Durable id of the agent to bind, e.g. "ag_abc123".
  * @param initialItems - Optional history seed (e.g. a first user message).
@@ -572,7 +511,21 @@ function postEventResponseFromWire(wire: {
  *   session under as a child, e.g. "conv_parent987".
  * @param options.subAgentName - Sub-agent name for parent-spec-tree
  *   resolution; null/omitted for user-added agents.
- * @param options.title - Child title, e.g. "ui:claude-native-ui:1".
+ * @param options.title - The session's title, e.g. "Create workflow: Triage flaky
+ *   tests", or a child's, e.g. "ui:claude-native-ui:1".
+ * @param options.hostId - Connected host to run on, e.g. "host_1".
+ * @param options.workspace - Absolute directory on that host.
+ * @param options.projectId - File the session in this project, keeping the chosen placement.
+ * @param options.sandbox - Run in a new sandbox instead: the provider (null
+ *   for the server's first), an optional profile, the repository workspaces
+ *   to clone (empty for an empty workspace), and the new host's id when the
+ *   server asks the client to choose it.
+ * @param options.initialInput - The first message, for a sandbox create; the
+ *   server delivers it once the sandbox is up.
+ * @param options.labels - Session labels, e.g. a native agent's wrapper labels.
+ * @param options.terminalLaunchArgs - Native CLI flags, e.g. a permission mode.
+ * @param options.modelOverride - Model to pin, e.g. "claude-opus-4-7".
+ * @param options.reasoningEffort - Effort to pin, e.g. "high".
  */
 export async function createSession(
   agentId: string,
@@ -581,6 +534,22 @@ export async function createSession(
     parentSessionId?: string;
     subAgentName?: string | null;
     title?: string;
+    projectId?: string;
+    workflowId?: string;
+    hostId?: string;
+    workspace?: string;
+    sandbox?: {
+      provider: string | null;
+      profileId?: string;
+      profileRevision?: string;
+      workspaces: string[];
+      hostId?: string;
+    };
+    initialInput?: SessionEventInput;
+    labels?: Record<string, string>;
+    terminalLaunchArgs?: string[];
+    modelOverride?: string;
+    reasoningEffort?: string;
   } = {},
 ): Promise<Session> {
   const body: {
@@ -589,7 +558,41 @@ export async function createSession(
     parent_session_id?: string;
     sub_agent_name?: string | null;
     title?: string;
+    project_id?: string;
+    workflow_id?: string;
+    host_id?: string;
+    workspace?: string | null;
+    git?: null;
+    host_type?: "managed";
+    sandbox_provider?: string;
+    sandbox_profile_id?: string;
+    sandbox_profile_revision?: string;
+    workspaces?: string[];
+    initial_input?: SessionEventInput;
+    labels?: Record<string, string>;
+    terminal_launch_args?: string[];
+    model_override?: string;
+    reasoning_effort?: string;
   } = { agent_id: agentId, initial_items: initialItems };
+  if (options.workflowId !== undefined) body.workflow_id = options.workflowId;
+  if (options.projectId !== undefined) {
+    body.project_id = options.projectId;
+    // Project launch hints must not replace the dialog's chosen placement.
+    body.workspace = options.workspace ?? null;
+    body.git = null;
+  }
+  const { sandbox } = options;
+  if (sandbox !== undefined) {
+    body.host_type = "managed";
+    if (sandbox.provider !== null) body.sandbox_provider = sandbox.provider;
+    if (sandbox.profileId !== undefined) {
+      body.sandbox_profile_id = sandbox.profileId;
+      body.sandbox_profile_revision = sandbox.profileRevision;
+    }
+    body.workspaces = sandbox.workspaces;
+    if (sandbox.hostId !== undefined) body.host_id = sandbox.hostId;
+  }
+  if (options.initialInput !== undefined) body.initial_input = options.initialInput;
   if (options.parentSessionId !== undefined) {
     body.parent_session_id = options.parentSessionId;
   }
@@ -599,12 +602,21 @@ export async function createSession(
   if (options.title !== undefined) {
     body.title = options.title;
   }
+  if (options.hostId !== undefined) body.host_id = options.hostId;
+  if (options.workspace !== undefined) body.workspace = options.workspace;
+  if (options.labels !== undefined) body.labels = options.labels;
+  if (options.terminalLaunchArgs !== undefined) {
+    body.terminal_launch_args = options.terminalLaunchArgs;
+  }
+  if (options.modelOverride !== undefined) body.model_override = options.modelOverride;
+  if (options.reasoningEffort !== undefined) body.reasoning_effort = options.reasoningEffort;
   const res = await authenticatedFetch("/v1/sessions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Omnigent-Client": getClientSurface(),
       ...backgroundSessionTitlesRequestHeaders(),
+      ...timezoneRequestHeaders(),
     },
     body: JSON.stringify(body),
   });
@@ -680,7 +692,11 @@ export async function importLocalSessions(
   const body = { host_id: hostId, source, limit, session_id: sessionId };
   const res = await authenticatedFetch("/v1/imports/local/stream", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Omnigent-Client": getClientSurface() },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Omnigent-Client": getClientSurface(),
+      ...browserAgentToolsRequestHeaders(),
+    },
     body: JSON.stringify(body),
   });
   // Older server without the streaming endpoint: fall back to the buffered
@@ -787,7 +803,11 @@ async function importLocalSessionsBuffered(
 ): Promise<LocalImportResult> {
   const res = await authenticatedFetch("/v1/imports/local", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Omnigent-Client": getClientSurface() },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Omnigent-Client": getClientSurface(),
+      ...browserAgentToolsRequestHeaders(),
+    },
     body: JSON.stringify({ host_id: hostId, source, limit }),
   });
   const wire = await readJsonOrThrow<{
@@ -864,6 +884,7 @@ export async function createBundledSession(
     headers: {
       "X-Omnigent-Client": getClientSurface(),
       ...backgroundSessionTitlesRequestHeaders(),
+      ...timezoneRequestHeaders(),
     },
     body: form,
   });
@@ -1017,10 +1038,150 @@ export async function forkSession(
   }
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sourceId)}/fork`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Omnigent-Client": getClientSurface() },
+    retryRateLimited: true,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Omnigent-Client": getClientSurface(),
+      ...browserAgentToolsRequestHeaders(), // this app's advanced browser tools switch
+    },
     body: JSON.stringify(body),
   });
   return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
+}
+
+/** A user prompt `/rewind` can return to. */
+export interface RewindPrompt {
+  /** The prompt's item id, e.g. "msg_abc". */
+  itemId: string;
+  /** Its text, joined from the prompt's text parts. */
+  text: string;
+  /** Epoch seconds, when the server recorded it. */
+  createdAt?: number;
+}
+
+/** Message pages `/rewind` reads per request for prompts. */
+const REWIND_PROMPT_PAGES = 5;
+const REWIND_PROMPT_PAGE_SIZE = 200;
+
+/** A batch of `/rewind` prompts, newest first. */
+export interface RewindPromptsPage {
+  prompts: RewindPrompt[];
+  /** Pass back as `after` to read older prompts; `null` once none remain. */
+  olderCursor: string | null;
+}
+
+/**
+ * List a session's user prompts, newest first, for the `/rewind` picker.
+ *
+ * Reads message items only (`GET /v1/sessions/{id}/items?type=message`, which
+ * servers advertising `session_rewind` support) and skips hidden context
+ * messages. Reads at most {@link REWIND_PROMPT_PAGES} pages per call; the
+ * returned cursor continues with older ones.
+ *
+ * @param sessionId - Session to read, e.g. "conv_abc".
+ * @param signal - Aborts the requests when the picker closes.
+ * @param after - An `olderCursor` from the previous batch; omit for the newest.
+ */
+export async function fetchRewindPrompts(
+  sessionId: string,
+  signal?: AbortSignal,
+  after: string | null = null,
+): Promise<RewindPromptsPage> {
+  const prompts: RewindPrompt[] = [];
+  let cursor = after;
+  // Each page needs the previous page's cursor.
+  /* oxlint-disable no-await-in-loop */
+  for (let page = 0; page < REWIND_PROMPT_PAGES; page++) {
+    const params = new URLSearchParams({
+      limit: String(REWIND_PROMPT_PAGE_SIZE),
+      order: "desc",
+      type: "message",
+    });
+    if (cursor) params.set("after", cursor);
+    const res = await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/items?${params}`,
+      { signal },
+    );
+    const body = await readJsonOrThrow<SessionItemsResponseWire>(res);
+    for (const item of body.data) {
+      if (!isMessageItem(item) || item.role !== "user" || item.is_meta) continue;
+      const text = item.content
+        .flatMap((part) => (part.type === "input_text" ? [part.text] : []))
+        .join("\n");
+      prompts.push({ itemId: item.id, text, createdAt: item.created_at });
+    }
+    if (!body.has_more || body.last_id == null) return { prompts, olderCursor: null };
+    cursor = body.last_id;
+  }
+  /* oxlint-enable no-await-in-loop */
+  return { prompts, olderCursor: cursor };
+}
+
+/** A file the chosen `/rewind` prompt attached, as the rewound session holds it. */
+export interface RewindAttachment {
+  /** The prompt's content block type. */
+  type: "input_file" | "input_image";
+  /** The rewound session's copy of the file, e.g. "file_abc"; absent for an inline attachment. */
+  fileId?: string;
+  /** An image the prompt carried inline, as a `data:image/...` URI, with no stored file. */
+  imageUrl?: string;
+  /** A document the prompt carried inline, as a base64 `data:` URI, with no stored file. */
+  fileData?: string;
+  /** The attachment's name, e.g. "diagram.png". */
+  filename: string;
+}
+
+/**
+ * Rewind a Claude session to just before one of its prompts:
+ * `POST /v1/sessions/{id}/rewind`.
+ *
+ * The server forks the history before the prompt onto the same host and
+ * runner and links the source to the fork; the caller opens the fork and puts
+ * `prompt` back in its composer.
+ *
+ * @param sessionId - Session to rewind, e.g. "conv_abc".
+ * @param itemId - The user prompt to return to, e.g. "msg_abc".
+ * @returns The rewound session's id, the prompt's text and its attachments
+ *   (empty from servers that return none).
+ */
+export async function rewindSession(
+  sessionId: string,
+  itemId: string,
+): Promise<{
+  sessionId: string;
+  prompt: string;
+  attachments: RewindAttachment[];
+  attachmentsIncomplete: boolean;
+}> {
+  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ item_id: itemId }),
+  });
+  const body = await readJsonOrThrow<{
+    session_id: string;
+    prompt: string;
+    attachments_incomplete?: boolean;
+    attachments?: {
+      type: RewindAttachment["type"];
+      file_id?: string | null;
+      image_url?: string | null;
+      file_data?: string | null;
+      filename: string;
+    }[];
+  }>(res);
+  return {
+    sessionId: body.session_id,
+    prompt: body.prompt,
+    attachmentsIncomplete: body.attachments_incomplete === true,
+    attachments: (body.attachments ?? []).map((attachment) => ({
+      type: attachment.type,
+      ...(attachment.file_id ? { fileId: attachment.file_id } : {}),
+      ...(attachment.image_url ? { imageUrl: attachment.image_url } : {}),
+      ...(attachment.file_data ? { fileData: attachment.file_data } : {}),
+      filename: attachment.filename,
+    })),
+  };
 }
 
 /**
@@ -1325,8 +1486,12 @@ export async function bindOnlyOnlineRunner(sessionId: string): Promise<Session |
  * with no transient (delta) coverage.
  */
 export async function getSession(sessionId: string): Promise<Session> {
+  const readMarker = muteReadMarker();
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}`);
-  return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
+  return reconcileMuteLabel(
+    sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res)),
+    readMarker,
+  );
 }
 
 export interface SessionRepositoryBranch {
@@ -1384,11 +1549,15 @@ export async function getSessionSlim(
     include_usage: "false",
   });
   if (options.refreshState === true) params.set("refresh_state", "true");
+  const readMarker = muteReadMarker();
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}?${params.toString()}`,
     { signal: options.signal },
   );
-  return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
+  return reconcileMuteLabel(
+    sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res)),
+    readMarker,
+  );
 }
 
 export interface SessionSignInLink {
@@ -1417,6 +1586,7 @@ export async function getSessionSignInLink(
 export interface SessionUsageSnapshot {
   id: string;
   totalCostUsd: number | null;
+  costHidden: boolean;
   usageByModel: Record<string, ModelUsage> | null;
 }
 
@@ -1436,13 +1606,123 @@ export async function getSessionUsage(
     { signal: options.signal },
   );
   const wire =
-    await readJsonOrThrow<Pick<SessionResponseWire, "id" | "total_cost_usd" | "usage_by_model">>(
-      res,
-    );
+    await readJsonOrThrow<
+      Pick<SessionResponseWire, "id" | "total_cost_usd" | "cost_hidden" | "usage_by_model">
+    >(res);
   return {
     id: wire.id,
     totalCostUsd: wire.total_cost_usd ?? null,
+    costHidden: wire.cost_hidden === true,
     usageByModel: usageByModelFromWire(wire.usage_by_model),
+  };
+}
+
+/** How an attachment reaches the model: sent inline, saved to disk, or not delivered. */
+export type ContextAttachmentDelivery = "inline" | "workspace" | "missing";
+
+export interface ContextBreakdownAttachment {
+  fileId: string | null;
+  filename: string | null;
+  contentType: string | null;
+  bytes: number | null;
+  delivery: ContextAttachmentDelivery;
+  /** Estimated tokens; null when the type has no reliable estimate or it is not inline. */
+  estimatedTokens: number | null;
+}
+
+export type ContextCategoryKind =
+  "system_prompt" | "skills" | "tools" | "attachments" | "history" | "message" | "other" | "free";
+
+/** Whether a figure is the provider's report, a size-based estimate, or absent. */
+export type ContextCategorySource = "measured" | "estimated" | "unknown";
+
+/** One row of the breakdown, resolved by the server. */
+export interface ContextBreakdownCategory {
+  kind: ContextCategoryKind;
+  /** Null when the row has no figure. */
+  tokens: number | null;
+  source: ContextCategorySource;
+  /** Who produced the row: the server from stored content, or the runner from its request. */
+  origin: "runner" | "server";
+  /** Items the row covers, e.g. attachments; null when a count does not apply. */
+  count: number | null;
+  detail: string | null;
+}
+
+/** What fills a session's context window: the measured total and the rows it splits into. */
+export interface SessionContextBreakdown {
+  /** The provider-reported usage read with this breakdown; null before any report. */
+  measured: { totalTokens: number; contextWindow: number | null } | null;
+  /** Rows in display order, including the remainder and free space. */
+  categories: ContextBreakdownCategory[];
+  /** The itemized estimates add up to more than the measured total. */
+  estimatesExceedMeasured: boolean;
+  attachments: ContextBreakdownAttachment[];
+  /** Ratio behind the text estimates, e.g. 4. */
+  bytesPerToken: number;
+}
+
+interface ContextBreakdownAttachmentWire {
+  file_id?: string | null;
+  filename?: string | null;
+  content_type?: string | null;
+  bytes?: number | null;
+  delivery: ContextAttachmentDelivery;
+  estimated_tokens?: number | null;
+}
+
+interface ContextBreakdownCategoryWire {
+  kind: ContextCategoryKind;
+  tokens?: number | null;
+  source: ContextCategorySource;
+  origin?: "runner" | "server";
+  count?: number | null;
+  detail?: string | null;
+}
+
+interface SessionContextBreakdownWire {
+  measured?: { total_tokens: number; context_window?: number | null } | null;
+  categories?: ContextBreakdownCategoryWire[];
+  estimates_exceed_measured?: boolean;
+  attachments?: ContextBreakdownAttachmentWire[];
+  bytes_per_token?: number;
+}
+
+/** Fetch what fills a session's context window (system prompt, tools, attachments, history). */
+export async function getSessionContextBreakdown(
+  sessionId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<SessionContextBreakdown> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/context-breakdown`,
+    { signal: options.signal },
+  );
+  const wire = await readJsonOrThrow<SessionContextBreakdownWire>(res);
+  return {
+    measured: wire.measured
+      ? {
+          totalTokens: wire.measured.total_tokens,
+          contextWindow: wire.measured.context_window ?? null,
+        }
+      : null,
+    categories: (wire.categories ?? []).map((category) => ({
+      kind: category.kind,
+      tokens: category.tokens ?? null,
+      source: category.source,
+      origin: category.origin ?? "server",
+      count: category.count ?? null,
+      detail: category.detail ?? null,
+    })),
+    estimatesExceedMeasured: wire.estimates_exceed_measured ?? false,
+    attachments: (wire.attachments ?? []).map((attachment) => ({
+      fileId: attachment.file_id ?? null,
+      filename: attachment.filename ?? null,
+      contentType: attachment.content_type ?? null,
+      bytes: attachment.bytes ?? null,
+      delivery: attachment.delivery,
+      estimatedTokens: attachment.estimated_tokens ?? null,
+    })),
+    bytesPerToken: wire.bytes_per_token ?? 4,
   };
 }
 
@@ -1600,10 +1880,18 @@ const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
 export async function postEvent(
   sessionId: string,
   event: SessionEventInput,
-  opts?: { holdWhenHostOffline?: boolean },
+  opts?: {
+    holdWhenHostOffline?: boolean;
+    /** Off where the caller resends a rate-limited event itself. */
+    retryRateLimited?: boolean;
+    /** Stops the request, including a rate-limit resend still waiting. */
+    signal?: AbortSignal;
+  },
 ): Promise<PostEventResponse> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: "POST",
+    retryRateLimited: opts?.retryRateLimited,
+    signal: opts?.signal,
     headers: {
       "Content-Type": "application/json",
       ...backgroundSessionTitlesRequestHeaders(),
@@ -1672,11 +1960,18 @@ export function openSessionStream(
  * stream — clients can mark the bubble interrupted from either.
  * Native side chats include their observed response id to target the exact turn.
  */
-export function interrupt(sessionId: string, responseId?: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, {
-    type: "interrupt",
-    data: responseId ? { response_id: responseId } : {},
-  });
+export function interrupt(
+  sessionId: string,
+  responseId?: string,
+  opts?: { signal?: AbortSignal },
+): Promise<PostEventResponse> {
+  return postEvent(
+    sessionId,
+    { type: "interrupt", data: responseId ? { response_id: responseId } : {} },
+    // A main-chat interrupt names no turn: replayed after a rate limit, it could stop a turn
+    // the user started meanwhile. Its caller resends it only while that turn lasts.
+    { retryRateLimited: false, signal: opts?.signal },
+  );
 }
 
 /**
@@ -1687,12 +1982,27 @@ export function interrupt(sessionId: string, responseId?: string): Promise<PostE
  * of exiting from inside tmux, but driven from the web UI.
  */
 export function stopSession(sessionId: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, { type: "stop_session", data: {} });
+  // Names no process: replayed after a rate limit, it could stop one started since.
+  return postEvent(sessionId, { type: "stop_session", data: {} }, { retryRateLimited: false });
+}
+
+/** Send *text* to a session as a plain user message, e.g. from a page other than its chat. */
+export function sendUserMessage(
+  sessionId: string,
+  text: string,
+  workflowRunId?: string,
+): Promise<PostEventResponse> {
+  return postEvent(sessionId, {
+    type: "message",
+    data: { role: "user", content: [{ type: "input_text", text }] },
+    ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}),
+  });
 }
 
 /** Reconnect or relaunch the existing runner without replaying user input. */
 export function retrySession(sessionId: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, { type: "retry_session", data: {} });
+  // Replayed after a rate limit, it could restart work the user has moved past.
+  return postEvent(sessionId, { type: "retry_session", data: {} }, { retryRateLimited: false });
 }
 
 // Multiple error cards can describe the same failed turn.
@@ -1707,18 +2017,7 @@ export function continueFailedTurn(sessionId: string): Promise<void> {
   const pending = failedTurnContinuations.get(sessionId);
   if (pending) return pending;
 
-  const retry = postEvent(sessionId, {
-    type: "message",
-    data: {
-      role: "user",
-      content: [
-        {
-          type: "input_text",
-          text: "Please continue from where you left off.",
-        },
-      ],
-    },
-  })
+  const retry = sendUserMessage(sessionId, "Please continue from where you left off.")
     .then((result) => {
       if (result.denied) throw new Error("The retry was blocked by a policy");
       if (!result.queued) throw new Error("The retry was not accepted");
@@ -1753,6 +2052,7 @@ export async function approve(
       `${encodeURIComponent(elicitationId)}/resolve`,
     {
       method: "POST",
+      retryRateLimited: true,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(result),
     },

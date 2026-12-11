@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
@@ -35,14 +36,28 @@ from omnigent.db.utils import now_epoch
 from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase
 from omnigent.host.frames import (
+    CAP_CHROME_COPY_SIGN_INS,
+    CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
+    HostChromeBrowserConfigResultFrame,
+    HostChromeCopySignInsResultFrame,
+    HostChromeProfileResetResultFrame,
+    HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupConfigResultFrame,
+    HostChromeProfileSetupResultFrame,
+    HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusResultFrame,
+    HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
     HostCreateDirResultFrame,
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
     HostFsResultFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginCompletedFrame,
@@ -64,6 +79,7 @@ from omnigent.host.frames import (
     HostModelOptionsResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsResultFrame,
+    HostRecoverSessionsFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeResultFrame,
     HostRunnerExitedFrame,
@@ -74,6 +90,7 @@ from omnigent.host.frames import (
     HostStatResultFrame,
     HostStopRunnerResultFrame,
     HostStoreSecretResultFrame,
+    HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
     encode_host_frame,
@@ -92,12 +109,14 @@ from omnigent.server.host_registry import (
     HostConnection,
     HostRegistry,
     RunnerExitReports,
+    deliver_workspace_reply,
     update_harness_accounts,
 )
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
 from omnigent.stores.host_store import HostStore
 
 if TYPE_CHECKING:
+    from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
 
 _logger = logging.getLogger(__name__)
@@ -163,10 +182,13 @@ def create_host_tunnel_router(
     on_host_disconnect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_runner_exited: RunnerExitedCallback | None = None,
+    on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
+    | None = None,
     local_single_user: bool | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
     harness_install: HarnessInstallGate = False,
     sandbox_config: ManagedSandboxDeployment | None = None,
+    chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
 ) -> APIRouter:
     """Build the router hosting the ``/hosts/{id}/tunnel`` WS endpoint.
 
@@ -214,6 +236,9 @@ def create_host_tunnel_router(
         host is asked for accounts after connect only when this resolves true.
     :param sandbox_config: Provider TTLs for renewing authenticated managed
         hosts. Missing providers keep their existing token expiry.
+    :param chrome_profile_setup: The Chrome browser profile setup sent once on
+        connect to hosts advertising ``CAP_CHROME_PROFILE_SETUP``. ``None``
+        sends nothing, so hosts fall back to their own environment.
     :returns: A FastAPI router with the host tunnel endpoint.
     """
     from omnigent.server.auth import local_single_user_enabled
@@ -232,10 +257,11 @@ def create_host_tunnel_router(
         2. Accept the WS upgrade.
         3. Receive the ``host.hello`` frame.
         4. Validate ``frame_protocol_version`` (strict-major).
-        5. Upsert in the ``hosts`` DB table.
-        6. Register in the :class:`HostRegistry`.
-        7. Start sender, receiver, and ping loops.
-        8. On disconnect: deregister, set offline in DB.
+        5. Refuse an older host while a newer one is live on the same id.
+        6. Upsert in the ``hosts`` DB table.
+        7. Register in the :class:`HostRegistry`.
+        8. Start sender, receiver, and ping loops.
+        9. On disconnect: deregister, set offline in DB.
         """
         # Legacy hosts dial in with ``host_<hex>`` — normalise to the stored
         # bare form. Malformed ids are refused here because WebSocket routes
@@ -403,6 +429,7 @@ def create_host_tunnel_router(
             raw = await receive_tunnel_hello(ws, peer_kind="host", peer_id=host_id)
             if raw is None:
                 return
+            hello_received_at = time.monotonic()
             frame = decode_host_frame(raw)
             if not isinstance(frame, HostHelloFrame):
                 error = "expected host.hello frame"
@@ -420,6 +447,44 @@ def create_host_tunnel_router(
                 )
                 await _send_connection_error(ws, stage="protocol", error=error)
                 await ws.close(code=4002, reason=error)
+                return
+
+            stage = "duplicate_host"
+            # Server-provisioned sandboxes are replaced by the server itself.
+            newer = (
+                None
+                if managed_token is not None
+                else host_registry.live_newer_duplicate(
+                    host_id,
+                    frame,
+                    tunnel_owner,
+                    max_silence_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                )
+            )
+            if newer is not None:
+                _logger.warning(
+                    "Refusing host %s version %s (name=%s): version %s (name=%s) is "
+                    "already connected with this host id",
+                    host_id,
+                    frame.version,
+                    frame.name,
+                    newer.hello.version,
+                    newer.hello.name,
+                )
+                # Non-retryable, so a host that understands the frame exits
+                # instead of reconnecting.
+                await _send_connection_error(
+                    ws,
+                    stage="duplicate_host",
+                    error=(
+                        f"A newer Omnigent host ({newer.hello.version}, "
+                        f"{newer.hello.name!r}) is already connected with this "
+                        f"host id, so this older host ({frame.version}) was "
+                        "refused. Stop this host process; only one host per "
+                        "host id can be connected."
+                    ),
+                )
+                await ws.close(code=4009, reason="older duplicate host")
                 return
 
             stage = "registration"
@@ -452,6 +517,30 @@ def create_host_tunnel_router(
             # started learns the host's gateway backing here, so a server
             # restart converges as soon as each host reconnects.
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
+            if (
+                chrome_profile_setup is not None
+                and CAP_CHROME_PROFILE_SETUP in frame.capabilities
+                # A setting with only copy_sign_in_domains is invalid to an older host,
+                # which would then drop its own setting for it.
+                and (
+                    chrome_profile_setup.guides_sign_in
+                    or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
+                )
+            ):
+                # Queued ahead of any launch, so every runner the host spawns gets it.
+                # A host that predates `*_match` reads every pattern as a regex.
+                sent_setup = (
+                    chrome_profile_setup
+                    if CAP_CHROME_PROFILE_SETUP_CONFIG in frame.capabilities
+                    else chrome_profile_setup.regex_only()
+                )
+                conn.enqueue(
+                    encode_host_frame(
+                        HostChromeProfileSetupSettingsFrame(
+                            profile_setup=sent_setup.to_json_object()
+                        )
+                    )
+                )
             stage = "connected"
             conn.diagnostics.settings.update(
                 tunnel_side="server",
@@ -460,16 +549,26 @@ def create_host_tunnel_router(
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             conn.diagnostics.frame_received()
+            # Splits the time since accept: waiting on the host, then registering it here.
+            hello_wait_ms = round((hello_received_at - connected_at) * 1000)
+            registration_ms = round((time.monotonic() - hello_received_at) * 1000)
             _logger.info(
-                "Host %s connected (version=%s, name=%s, runners=%s)",
+                "Host %s connected (version=%s, name=%s, runners=%s, process_age_ms=%s, "
+                "hello_wait_ms=%s, registration_ms=%s)",
                 host_id,
                 frame.version,
                 frame.name,
                 frame.runners,
+                frame.process_age_ms,
+                hello_wait_ms,
+                registration_ms,
                 extra=debug_event(
                     "host_tunnel",
                     phase="connected",
                     version=frame.version,
+                    process_age_ms=frame.process_age_ms,
+                    hello_wait_ms=hello_wait_ms,
+                    registration_ms=registration_ms,
                     **connection_attrs(),
                 ),
             )
@@ -512,6 +611,7 @@ def create_host_tunnel_router(
                         runner_exit_reports,
                         on_runner_exited,
                         on_host_update,
+                        on_session_recovery,
                     ),
                     name=f"host-receive:{host_id}",
                 )
@@ -558,6 +658,8 @@ def create_host_tunnel_router(
                     # stalled dependency hold shutdown indefinitely.
                     try:
                         cleanup_tasks = [sender_task, ping_task, receive_task, heartbeat_task]
+                        if conn.recovery_task is not None:
+                            cleanup_tasks.append(conn.recovery_task)
                         if account_probe_task is not None:
                             cleanup_tasks.append(account_probe_task)
                         for task in cleanup_tasks:
@@ -810,6 +912,17 @@ def _import_session_queue_payload(total: int, session: HostImportedLocalSession)
     }
 
 
+async def _recover_sessions(
+    callback: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]],
+    connection: HostConnection,
+    runners: list[str],
+) -> None:
+    try:
+        await callback(connection, runners)
+    except Exception:
+        _logger.exception("Session recovery request failed for host %s", connection.host_id)
+
+
 async def _receive_loop(
     ws: WebSocket,
     conn: HostConnection,
@@ -819,6 +932,8 @@ async def _receive_loop(
     runner_exit_reports: RunnerExitReports | None,
     on_runner_exited: RunnerExitedCallback | None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None,
+    on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
+    | None = None,
 ) -> None:
     """Receive host frames and route results to pending futures.
 
@@ -891,6 +1006,29 @@ async def _receive_loop(
                 host_id,
                 type(runner_frame).__name__,
             )
+            continue
+
+        if isinstance(frame, HostRecoverSessionsFrame):
+            if (
+                on_session_recovery is not None
+                and conn.hello.recover_interrupted_sessions
+                and host_registry.get(host_id) is conn
+                and (conn.recovery_task is None or conn.recovery_task.done())
+            ):
+                conn.recovery_task = asyncio.create_task(
+                    _recover_sessions(on_session_recovery, conn, frame.runners),
+                    name=f"host-recovery:{host_id}",
+                )
+            continue
+
+        if isinstance(frame, HostDiskStatusFrame):
+            conn.disk_status = frame
+            conn.disk_checked_at = time.time()
+            if on_host_update is not None:
+                try:
+                    await on_host_update(host_id, conn.owner)
+                except Exception:
+                    _logger.exception("on_host_update callback failed for %s", host_id)
             continue
 
         if isinstance(frame, HostHarnessReadinessFrame):
@@ -1046,6 +1184,19 @@ async def _receive_loop(
                 )
             continue
 
+        if isinstance(frame, HostCloneRepositoryResultFrame):
+            clone_future = conn.pending_clones.pop(frame.request_id, None)
+            if clone_future is not None and not clone_future.done():
+                clone_future.set_result(
+                    {
+                        "status": frame.status,
+                        "path": frame.path,
+                        "error": frame.error,
+                        "error_code": frame.error_code,
+                    }
+                )
+            continue
+
         if isinstance(frame, HostInstallHarnessResultFrame):
             install_future = conn.pending_installs.pop(frame.request_id, None)
             if install_future is not None and not install_future.done():
@@ -1107,6 +1258,44 @@ async def _receive_loop(
                         "error": frame.error,
                     }
                 )
+            continue
+
+        if isinstance(
+            frame,
+            HostChromeProfileSetupResultFrame
+            | HostChromeProfileSetupCancelResultFrame
+            | HostChromeProfileSetupStatusResultFrame
+            | HostChromeProfileResetResultFrame
+            | HostChromeProfileSetupConfigResultFrame
+            | HostChromeCopySignInsResultFrame
+            | HostChromeBrowserConfigResultFrame,
+        ):
+            if isinstance(frame, HostChromeProfileSetupResultFrame):
+                pending = conn.pending_chrome_profile_setup_starts
+            elif isinstance(frame, HostChromeProfileSetupCancelResultFrame):
+                pending = conn.pending_chrome_profile_setup_cancels
+            elif isinstance(frame, HostChromeProfileSetupStatusResultFrame):
+                pending = conn.pending_chrome_profile_setup_statuses
+            elif isinstance(frame, HostChromeProfileSetupConfigResultFrame):
+                pending = conn.pending_chrome_profile_setup_configs
+            elif isinstance(frame, HostChromeCopySignInsResultFrame):
+                pending = conn.pending_chrome_copy_sign_ins
+            elif isinstance(frame, HostChromeBrowserConfigResultFrame):
+                pending = conn.pending_chrome_browser_configs
+            else:
+                pending = conn.pending_chrome_profile_resets
+            chrome_future = pending.pop(frame.request_id, None)
+            if chrome_future is not None and not chrome_future.done():
+                chrome_future.set_result(dataclasses.asdict(frame))
+            continue
+
+        if isinstance(frame, HostChromeProfileSetupCompletedFrame):
+            # The host's state file is the record; runners show it in the tab.
+            _logger.info(
+                "Chrome browser setup on host %s %s",
+                host_id,
+                "finished" if frame.success else f"ended: {frame.reason}",
+            )
             continue
 
         if isinstance(frame, HostHarnessLoginCancelResultFrame):
@@ -1175,6 +1364,10 @@ async def _receive_loop(
             detect_future = conn.pending_credential_detects.pop(frame.request_id, None)
             if detect_future is not None and not detect_future.done():
                 detect_future.set_result({"credentials": frame.credentials})
+            continue
+
+        if isinstance(frame, HostWorkspaceReplyFrame):
+            deliver_workspace_reply(conn, frame)
             continue
 
         if isinstance(frame, HostFsResultFrame):

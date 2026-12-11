@@ -52,6 +52,7 @@ function renderControls(
   conversationId: string,
   {
     enabled = true,
+    panesView = false,
     permissionLevel = null as number | null,
     context = {} as Partial<TerminalFirstContextValue>,
   } = {},
@@ -64,7 +65,10 @@ function renderControls(
   } as TerminalFirstContextValue;
   return render(
     <CapabilitiesProvider
-      info={{ ...FALLBACK_SERVER_INFO, features: { splittable_terminal_view_ui: enabled } }}
+      info={{
+        ...FALLBACK_SERVER_INFO,
+        features: { splittable_terminal_view_ui: enabled, workspace_sidebar_v2: panesView },
+      }}
     >
       <TerminalFirstContextProvider value={terminalFirst}>
         <TooltipProvider>
@@ -80,6 +84,8 @@ function renderControls(
 
 it.each([
   ["the feature is off", () => renderControls("conv_gate", { enabled: false })],
+  // The panes view splits from its panes' own rows and keys.
+  ["the panes view shows", () => renderControls("conv_gate", { panesView: true })],
   [
     "the viewport is mobile",
     () => {
@@ -203,6 +209,19 @@ it("closes the focused shell only after confirmation", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Close pane" }));
   fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
   expect(fixture.deleteTerminal).toHaveBeenCalledWith(BASH.id);
+});
+
+it("asks about one shell, and kills it once, when Close pane is clicked twice", async () => {
+  fixture.terminals = [AGENT, BASH];
+  saveSplit("conv_controls_double_close", BASH_KEY);
+  renderControls("conv_controls_double_close");
+
+  const close = screen.getByRole("button", { name: "Close pane" });
+  fireEvent.click(close);
+  fireEvent.click(close);
+  expect(await screen.findByText("Close shell?")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+  expect(fixture.deleteTerminal).toHaveBeenCalledExactlyOnceWith(BASH.id);
 });
 
 it("offers no close for the agent pane", () => {

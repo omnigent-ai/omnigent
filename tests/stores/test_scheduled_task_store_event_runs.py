@@ -340,10 +340,19 @@ def test_an_inactive_task_records_nothing_and_its_pending_events_skip(
     [pending] = store.list_pending_runs()
     paused = store.update(task.id, state="paused")
     assert _record(store, paused, "s2") == "inactive"
-    # Unlike Run now, an event recorded before the pause no longer starts.
+    # Pausing immediately skips pending runs as task_paused; a still-active task whose
+    # trigger was removed skips its pending event run as trigger_inactive on claim.
     assert store.claim_pending_run(pending, now=1_001, lease_seconds=120) is None
     [run] = store.list_runs(task.id)[0]
-    assert (run.status, run.error_code) == ("skipped", "trigger_inactive")
+    assert (run.status, run.error_code) == ("skipped", "task_paused")
+    # Also verify trigger_inactive when an active task switches back to a schedule.
+    switched_task = _event_task(store, "switched")
+    assert _record(store, switched_task, "s3") == "recorded"
+    [switched_pending] = store.list_pending_runs()
+    store.update(switched_task.id, rrule="FREQ=DAILY", trigger_config=None)
+    assert store.claim_pending_run(switched_pending, now=1_001, lease_seconds=120) is None
+    [switched_run] = store.list_runs(switched_task.id)[0]
+    assert (switched_run.status, switched_run.error_code) == ("skipped", "trigger_inactive")
     # A Run now request still starts the paused task.
     manual = store.request_manual_run(
         paused, now=1_002, trigger_key="manual:x", host_id=paused.host_id

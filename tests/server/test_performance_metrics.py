@@ -808,6 +808,57 @@ def test_otel_publisher_records_request_duration_histogram() -> None:
     ]
 
 
+def test_request_histogram_resolves_subsecond_latency_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exported buckets distinguish interactive latency targets in seconds."""
+    from opentelemetry import metrics as otel_metrics
+    from opentelemetry.sdk.metrics import export as metric_export
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from omnigent.runtime import telemetry
+
+    reader = InMemoryMetricReader()
+    providers = []
+    monkeypatch.setenv("OTEL_METRICS_EXPORTER", "otlp")
+    monkeypatch.setattr(telemetry, "_metrics_initialized", False)
+    monkeypatch.setattr(telemetry, "_create_otlp_metric_exporter", lambda: None)
+    monkeypatch.setattr(metric_export, "PeriodicExportingMetricReader", lambda _: reader)
+    monkeypatch.setattr(otel_metrics, "set_meter_provider", providers.append)
+    telemetry._init_otel_metrics()
+    assert len(providers) == 1
+    provider = providers[0]
+    try:
+        publisher = ServerMetricsOtelPublisher(meter=provider.get_meter("test.server"))
+        for duration in (0.05, 0.15, 0.3, 0.8, 90.0):
+            publisher.record_request_duration(
+                duration_seconds=duration,
+                failed=False,
+                method="GET",
+                route="/v1/sessions",
+                status_code=200,
+            )
+
+        data = reader.get_metrics_data()
+        assert data is not None
+        metric = next(
+            metric
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == "omnigent.server.http.request.duration"
+        )
+        point = metric.data.data_points[0]
+        for threshold, expected_count in ((0.1, 1), (0.2, 2), (0.5, 3), (1.0, 4)):
+            bucket_index = point.explicit_bounds.index(threshold)
+            assert sum(point.bucket_counts[: bucket_index + 1]) == expected_count
+        assert point.bucket_counts[-1] == 1
+        assert point.count == 5
+        assert point.sum == pytest.approx(91.3)
+    finally:
+        provider.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_publish_server_metrics_periodically_exports_until_cancelled() -> None:
     """

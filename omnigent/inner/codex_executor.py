@@ -32,7 +32,7 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -69,9 +69,12 @@ from omnigent.models.codex_model_vocabulary import (
     EXTENDED_MODEL_DEFAULT_EFFORT,
     EXTENDED_MODEL_EFFORTS,
     EXTENDED_MODEL_INPUT_MODALITIES,
+    comparable_model_id,
 )
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
+from omnigent.models.model_override import is_databricks_model_id
 from omnigent.native import _native_forwarder_health as native_forwarder_health
+from omnigent.onboarding.ambient import codex_config_uses_databricks_gateway
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
@@ -122,6 +125,7 @@ from .executor import (
     TurnComplete,
     classify_tool_result,
     describe_exception,
+    pending_interruption_marker,
 )
 from .hook_scripts.subagent_router import HOOK_TIMEOUT_HEADROOM_S as _ROUTER_HOOK_HEADROOM_S
 from .hook_scripts.subagent_router import REQUEST_TIMEOUT_S as _ROUTER_REQUEST_TIMEOUT_S
@@ -132,6 +136,11 @@ from .model_signer import (
     SignerReadiness,
     SignerStartError,
     SubprocessModelSigner,
+)
+from .sandbox import (
+    HarnessSandboxPreparationError,
+    HarnessSandboxValidationError,
+    harness_sandbox_preparation,
 )
 
 logger = logging.getLogger(__name__)
@@ -170,9 +179,8 @@ CodexToolExecutor: TypeAlias = Callable[
     Awaitable[CodexToolResult] | CodexToolResult,
 ]
 
-# When the app-server is silent for this long we emit a warning,
-# but keep waiting — a long-running tool or model call can legitimately
-# block events far longer than any fixed deadline.
+# Warn when model/tool progress stops, even if unrelated notifications arrive.
+# Keep waiting: a tool or model call can legitimately exceed any fixed deadline.
 _TURN_EVENT_WARN_SECONDS = 600.0
 # The idle wait polls on this shorter interval so a fatal gateway error the
 # stderr loop sets mid-wait is acted on promptly, rather than only when the
@@ -180,6 +188,8 @@ _TURN_EVENT_WARN_SECONDS = 600.0
 # warning cadence is unchanged.
 _TURN_EVENT_POLL_SECONDS = 5.0
 _TURN_COMPLETED_DRAIN_SECONDS = 1.0
+# Leaves room under the harness adapter's 2s interrupt settle budget for the turn to end.
+_TURN_INTERRUPT_TIMEOUT_S = 1.5
 # Wall-clock budget for the ``codex --version`` probe. A broken codex
 # build that blocks (e.g. on stdin) must not stall session startup — on
 # timeout the probe kills the process and reports the version as unknown.
@@ -598,11 +608,12 @@ def _find_codex_cli() -> str | None:
     return resolve_cli_binary("codex", env_var=_CODEX_PATH_ENV)
 
 
-async def _codex_cli_version_text(codex_path: str) -> str | None:
+async def _codex_cli_version_text(codex_path: str, *leading_args: str) -> str | None:
     """Return the exact version token reported by ``codex --version``."""
     try:
         proc = await _create_subprocess_exec(
             codex_path,
+            *leading_args,
             "--version",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -613,12 +624,16 @@ async def _codex_cli_version_text(codex_path: str) -> str | None:
         stdout, _ = await asyncio.wait_for(
             proc.communicate(), timeout=_CODEX_VERSION_PROBE_TIMEOUT_SECONDS
         )
-    except TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=1)
-        close_subprocess_transport(proc)
+    except (TimeoutError, asyncio.CancelledError) as error:
+        try:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=1)
+        finally:
+            close_subprocess_transport(proc)
+        if isinstance(error, asyncio.CancelledError):
+            raise
         return None
     match = re.fullmatch(
         r"\s*codex-cli\s+(\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.-]+)?)\s*",
@@ -627,7 +642,7 @@ async def _codex_cli_version_text(codex_path: str) -> str | None:
     return match.group(1) if match is not None else None
 
 
-async def _codex_cli_version(codex_path: str) -> tuple[int, int, int] | None:
+async def _codex_cli_version(codex_path: str, *leading_args: str) -> tuple[int, int, int] | None:
     """
     Return the codex CLI version as a ``(major, minor, patch)`` tuple.
 
@@ -638,12 +653,14 @@ async def _codex_cli_version(codex_path: str) -> tuple[int, int, int] | None:
 
     :param codex_path: Path to the codex CLI, e.g.
         ``"/usr/local/bin/codex"``.
+    :param leading_args: Args placed before ``--version``, such as a
+        configured wrapper's prefix, e.g. ``("codex", "--")``.
     :returns: The parsed version, e.g. ``(0, 136, 0)``, or ``None`` if
         the command cannot be run, times out, or its output has no
         ``X.Y.Z`` token (caller treats ``None`` as "version unknown", not
         "too old").
     """
-    raw = await _codex_cli_version_text(codex_path)
+    raw = await _codex_cli_version_text(codex_path, *leading_args)
     if raw is None:
         return None
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", raw)
@@ -1489,20 +1506,11 @@ def materialize_codex_provider_config(
             os.chmod(config_path, 0o600)
         return argv_overrides
 
-    for provider_name, effective_provider in gateway_providers.items():
+    for provider_name in gateway_providers:
         if provider_name in CODEX_BUILTIN_PROVIDERS:
             continue
         if provider_name not in providers:
             providers[provider_name] = tomlkit.inline_table()
-        provider_config = providers[provider_name]
-        name = effective_provider.get("name")
-        # Hook-trust writes validate inactive providers too, without CLI name overlays.
-        if isinstance(provider_config, MutableMapping) and isinstance(name, str) and name.strip():
-            configured_name = provider_config.get("name")
-            if "name" not in provider_config or (
-                isinstance(configured_name, str) and not configured_name.strip()
-            ):
-                provider_config["name"] = name
 
     policy = retry_policy if retry_policy is not None else RetryPolicy()
     for provider_name, provider_config in list(providers.items()):
@@ -1524,6 +1532,17 @@ def materialize_codex_provider_config(
         effective = resolved if isinstance(resolved, Mapping) else provider_config
         base_url = effective.get("base_url")
         if isinstance(base_url, str) and is_databricks_ai_gateway_url(base_url):
+            configured_name = provider_config.get("name")
+            # Config writes validate inactive gateways even when discovery failed.
+            if "name" not in provider_config or (
+                isinstance(configured_name, str) and not configured_name.strip()
+            ):
+                resolved_name = effective.get("name")
+                provider_config["name"] = (
+                    resolved_name
+                    if isinstance(resolved_name, str) and resolved_name.strip()
+                    else provider_name
+                )
             headers = provider_config.get("http_headers")
             effective_headers = effective.get("http_headers")
             attributed = with_gateway_attribution(
@@ -1901,6 +1920,7 @@ _CODEX_OMNIGENT_LAUNCH_ENV_VARS: tuple[str, ...] = (
 # Catalog file written into the private codex-home, naming the models the
 # session's ``spawn_agent`` may target. See :func:`extended_model_catalog`.
 _CODEX_MODEL_CATALOG_FILENAME = "model_catalog.json"
+_CODEX_LAUNCH_MODEL_CATALOG_FILENAME = "launch_model_catalog.json"
 _BROKERED_MODEL_CATALOG_MAX_BYTES = 4 * 1024 * 1024
 _BROKERED_MODEL_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
 _BROKERED_DISABLED_FEATURES = (
@@ -1978,6 +1998,49 @@ def extended_model_catalog(
     if not added:
         return None
     return {**catalog, "models": [*models, *added]}
+
+
+_UNITY_CATALOG_MODEL_RE = re.compile(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.([^.\s]+)")
+
+
+def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, Any] | None:
+    """
+    Give a Unity Catalog model id the entry codex lists for that model under another name.
+
+    Codex matches catalog slugs literally, so ``system.ai.gpt-6-1-sol`` gets its
+    generic fallback metadata (a 272k window) when the catalog lists the model
+    only as ``<catalog>.<schema>.gpt-6-1-sol``. The copy is hidden, so the
+    picker still shows one row for the model.
+
+    :param catalog: ``codex debug models`` output.
+    :param model: The model the session launches with.
+    :returns: A new catalog including the alias, or ``None`` when *model* is
+        not a Unity Catalog id, is already listed, or matches no listed entry.
+    """
+    match = _UNITY_CATALOG_MODEL_RE.fullmatch(model)
+    models = catalog.get("models")
+    if match is None or not isinstance(models, list):
+        return None
+    wanted = comparable_model_id(match.group(1))
+    source: dict[str, Any] | None = None
+    for entry in models:
+        slug = entry.get("slug") if isinstance(entry, dict) else None
+        if not isinstance(slug, str):
+            continue
+        if slug == model:
+            return None
+        listed = _UNITY_CATALOG_MODEL_RE.fullmatch(slug)
+        if (
+            source is None
+            and listed is not None
+            and comparable_model_id(listed.group(1)) == wanted
+        ):
+            source = entry
+    if source is None:
+        return None
+    alias = copy.deepcopy(source)
+    alias.update({"slug": model, "visibility": "hide", "availability_nux": None, "upgrade": None})
+    return {**catalog, "models": [*models, alias]}
 
 
 # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
@@ -2105,14 +2168,29 @@ def _probe_codex_model_catalog(
     timeout: float,
 ) -> dict[str, Any] | None:
     """Run ``codex debug models``, returning ``None`` on any failure."""
+    return _run_codex_debug_models(
+        [codex_path, "debug", "models"],
+        env={**os.environ, "CODEX_HOME": str(source_home)},
+        timeout=timeout,
+    )
+
+
+def _run_codex_debug_models(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout: float,
+    cwd: Path | None = None,
+) -> dict[str, Any] | None:
+    """Run a ``codex debug models`` command, returning a valid catalog or ``None``."""
     try:
-        completed = subprocess.run(
-            [codex_path, "debug", "models"],
+        completed = _proc.run_isolated(
+            list(argv),
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={**os.environ, "CODEX_HOME": str(source_home)},
-            check=False,
+            env=dict(env),
+            cwd=cwd,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("could not read the codex model catalog (%s)", exc)
@@ -2169,6 +2247,51 @@ def write_codex_model_catalog(
     path = target_dir / _CODEX_MODEL_CATALOG_FILENAME
     try:
         path.write_text(json.dumps(extended), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not write %s (%s)", path, exc)
+        return None
+    return path
+
+
+def write_launch_model_catalog(
+    codex_home: Path,
+    model: str,
+    *,
+    command: Sequence[str],
+    env: Mapping[str, str],
+    cwd: Path,
+    timeout: float = 10.0,
+) -> Path | None:
+    """
+    Write a catalog for one launch in which *model* has the metadata codex lists for it.
+
+    Reads the catalog codex would use for this launch, provider-listed models
+    included, then adds the alias from :func:`model_catalog_with_alias`. Every
+    failure returns ``None`` and leaves codex on its own catalog.
+
+    :param codex_home: The session's private ``CODEX_HOME``.
+    :param model: The model the session launches with.
+    :param command: The codex invocation before its subcommand: the binary or
+        wrapper, its arguments and the launch's ``-c`` overrides.
+    :param env: The launch environment.
+    :param cwd: The launch working directory.
+    :param timeout: Seconds to wait for codex.
+    :returns: The written catalog path, or ``None`` when nothing was written.
+    """
+    if _UNITY_CATALOG_MODEL_RE.fullmatch(model) is None:
+        return None
+    catalog = _run_codex_debug_models(
+        [*command, "debug", "models"],
+        env={**env, "CODEX_HOME": str(codex_home)},
+        timeout=timeout,
+        cwd=cwd,
+    )
+    aliased = model_catalog_with_alias(catalog, model) if catalog is not None else None
+    if aliased is None:
+        return None
+    path = codex_home / _CODEX_LAUNCH_MODEL_CATALOG_FILENAME
+    try:
+        path.write_text(json.dumps(aliased), encoding="utf-8")
     except OSError as exc:
         logger.warning("could not write %s (%s)", path, exc)
         return None
@@ -2464,7 +2587,6 @@ def _databricks_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Databricks",'
@@ -2550,7 +2672,6 @@ def _brokered_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Brokered",'
@@ -2709,23 +2830,34 @@ def _build_initial_prompt(
     return "\n".join(lines)
 
 
-def _prompt_for_turn(messages: list[Message], *, is_new_thread: bool) -> str | list[CodexParams]:
+def _prompt_for_turn(
+    messages: list[Message], *, is_new_thread: bool, after_interrupt: bool = False
+) -> str | list[CodexParams]:
     """
     Choose the prompt payload for a Codex turn.
 
     A fresh Codex thread must receive the full replayable
     transcript so the harness can preserve parent history on
     sub-agent calls. Resumed threads should only receive the
-    latest user message.
+    latest user message, preceded by the runner's interruption
+    marker when the thread's previous turn was interrupted.
 
     :param messages: Conversation history.
     :param is_new_thread: ``True`` when starting a fresh Codex
         thread.
+    :param after_interrupt: ``True`` when the resumed thread's
+        previous turn was interrupted and no input has followed.
     :returns: A string prompt or a list of content block dicts.
     """
     if is_new_thread:
         return _build_initial_prompt(messages)
-    return _extract_latest_user_content(messages)
+    latest_user_content = _extract_latest_user_content(messages)
+    marker = pending_interruption_marker(messages) if after_interrupt else None
+    if marker is None:
+        return latest_user_content
+    if isinstance(latest_user_content, list):
+        return [{"type": "input_text", "text": marker}, *latest_user_content]
+    return f"{marker}\n\n{latest_user_content}"
 
 
 def _to_codex_input_items(
@@ -3070,6 +3202,9 @@ class _CodexAppServerSession:
         self._native_progress_observed = False
         self._reader_started_turn: str | None = None
         self._reader_completed_turn: str | None = None
+        self._interrupted_turn_id: str | None = None
+        # Whether the next turn's input must carry the runner's interruption marker.
+        self._interruption_marker_pending = False
         self._next_id = 1
         self._started = False
         self._starting = False
@@ -3188,7 +3323,11 @@ class _CodexAppServerSession:
         self._codex_home_identity = (home_stat.st_dev, home_stat.st_ino)
         os.chmod(self._codex_home_dir, 0o700)
         home_stat = self._codex_home_dir.lstat()
-        if not stat.S_ISDIR(home_stat.st_mode) or stat.S_IMODE(home_stat.st_mode) != 0o700:
+        # Windows chmod cannot set POSIX modes; unsigned homes rely on per-user temp ACLs.
+        require_private_mode = hasattr(os, "getuid") or self._signer is not None
+        if not stat.S_ISDIR(home_stat.st_mode) or (
+            require_private_mode and stat.S_IMODE(home_stat.st_mode) != 0o700
+        ):
             raise OSError("unsafe signer CODEX_HOME")
         # The runner grants only this session's skills directory to its tools.
         # Keep its inode stable so cached sandbox mounts survive worker restarts.
@@ -3234,6 +3373,11 @@ class _CodexAppServerSession:
             if skip_reason is not None:
                 logger.warning("%s", skip_reason)
                 router_bridge_dir = None
+        sandbox_requested = self._os_env_spec is not None and (
+            self._os_env_spec.sandbox is None or self._os_env_spec.sandbox.type != "none"
+        )
+        with harness_sandbox_preparation() if sandbox_requested else nullcontext():
+            process_cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
         # Off the loop: this copies/symlinks a home AND (on the routing path)
         # shells out to ``codex debug models`` with a 10s timeout. Run inline it
         # stalled every other session sharing this event loop for that long.
@@ -3251,33 +3395,20 @@ class _CodexAppServerSession:
             required_brokered_probe=(
                 (
                     self._codex_path,
-                    Path(self._cwd or os.getcwd()).resolve(strict=False),
+                    process_cwd,
                     self._os_env_spec,
                 )
                 if (self._signer is not None or brokered_gateway) and self._os_env_spec is not None
                 else None
             ),
         )
-        if self._signer is None and not brokered_gateway:
-            from omnigent.harnesses.codex_native.app_server import prepare_codex_provider_config
-
-            self._codex_config_overrides = await prepare_codex_provider_config(
-                self._codex_home_dir,
-                self._codex_config_overrides,
-                codex_path=self._codex_path,
-                cwd=Path(self._cwd or os.getcwd()),
-                env=self._env,
-                retry_policy=self._retry_policy,
-                client_surface=harness_client_surface(),
-            )
-        else:
+        if self._signer is not None or brokered_gateway:
             # The signer replaces gateway attribution from its own launch metadata.
             self._codex_config_overrides = materialize_codex_provider_config(
                 self._codex_home_dir,
                 self._codex_config_overrides,
                 retry_policy=self._retry_policy,
             )
-        if self._signer is not None or brokered_gateway:
             self._codex_config_overrides.extend(
                 [
                     f"sqlite_home={json.dumps(str(self._codex_home_dir))}",
@@ -3306,7 +3437,6 @@ class _CodexAppServerSession:
             for name in ("TMPDIR", "TMP", "TEMP"):
                 proc_env[name] = str(self._codex_home_dir)
         try:
-            process_cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
             # Active egress rules start a parent-side proxy and wait for its
             # thread readiness. Keep that bounded synchronous setup off the
             # shared executor loop, just like CODEX_HOME population above.
@@ -3331,6 +3461,21 @@ class _CodexAppServerSession:
                 await asyncio.to_thread(worker_launch.close)
                 raise RuntimeError("Codex session closed during worker preparation")
             self._worker_launch = worker_launch
+            if self._signer is None and not brokered_gateway:
+                from omnigent.harnesses.codex_native.app_server import (
+                    prepare_codex_provider_config,
+                )
+
+                self._codex_config_overrides = await prepare_codex_provider_config(
+                    self._codex_home_dir,
+                    self._codex_config_overrides,
+                    codex_path=worker_launch.launch_path,
+                    cwd=process_cwd,
+                    env=proc_env,
+                    retry_policy=self._retry_policy,
+                    client_surface=harness_client_surface(),
+                    allow_discovery=worker_launch.allow_network,
+                )
             from omnigent.mcp_disabled_servers import (
                 RELAUNCH_WITHOUT_OVERRIDES_EVENT,
                 plan_codex_launch,
@@ -4067,7 +4212,10 @@ class _CodexAppServerSession:
                 if message.get("role") == "user":
                     message["content"] = goal_objective
                     break
-        prompt = _prompt_for_turn(prompt_messages, is_new_thread=is_new_thread)
+        after_interrupt = self._interruption_marker_pending
+        prompt = _prompt_for_turn(
+            prompt_messages, is_new_thread=is_new_thread, after_interrupt=after_interrupt
+        )
         if isinstance(prompt, list):
             turn_input = _to_codex_input_items(prompt)
         else:
@@ -4116,6 +4264,8 @@ class _CodexAppServerSession:
             "turn/start",
             turn_params,
         )
+        if after_interrupt:
+            self._interruption_marker_pending = False
         if effort_via_turn_start:
             self._applied_effort = reasoning_effort
         raw_active_turn_id = start_response.get("result", {}).get("turn", {}).get("id")
@@ -4154,8 +4304,34 @@ class _CodexAppServerSession:
         pending_tool_results: dict[str, _PendingToolResult] = {}
         observed_builtin_tool_ids: set[str] = set()
         completed_builtin_tool_ids: set[str] = set()
+        active_builtin_tools: dict[str, str] = {}
         final_response = ""
         observed_turn_id: str | None = None
+        last_progress_at = time.monotonic()
+        last_event_at = last_progress_at
+        last_warning_at = last_progress_at
+
+        def _warn_if_idle() -> None:
+            nonlocal last_warning_at
+            now = time.monotonic()
+            if now - max(last_progress_at, last_warning_at) < _TURN_EVENT_WARN_SECONDS:
+                return
+            last_warning_at = now
+            pending_tools = [
+                {"call_id": call_id, "name": pending.name, "status": pending.status.value}
+                for call_id, pending in pending_tool_results.items()
+            ]
+            logger.warning(
+                "Codex turn %s has been idle for %ds without model/tool progress "
+                "(thread_id=%s last_event_age_s=%d active_builtin_tools=%s "
+                "pending_tool_results=%s); still waiting.",
+                active_turn_id,
+                int(now - last_progress_at),
+                self.thread_id,
+                int(now - last_event_at),
+                active_builtin_tools,
+                pending_tools,
+            )
 
         def _event_turn_matches(params: CodexParams) -> bool:
             nonlocal active_turn_id, observed_turn_id
@@ -4199,9 +4375,8 @@ class _CodexAppServerSession:
 
         try:
             while True:
+                _warn_if_idle()
                 event_task = asyncio.ensure_future(self._events.get())
-                idle_seconds = 0.0
-                seconds_since_warn = 0.0
                 fatal_gateway_error: _CodexGatewayError | None = None
                 # Poll on the shorter of the two intervals so a fatal gateway
                 # error set mid-wait is acted on promptly; when a test shrinks
@@ -4220,31 +4395,7 @@ class _CodexAppServerSession:
                         if self._fatal_gateway_error is not None:
                             fatal_gateway_error = self._fatal_gateway_error
                             break
-                        idle_seconds += poll_interval
-                        seconds_since_warn += poll_interval
-                        if seconds_since_warn < _TURN_EVENT_WARN_SECONDS:
-                            continue
-                        seconds_since_warn = 0.0
-                        pending_tool_summaries = [
-                            {
-                                "call_id": call_id,
-                                "name": pending.name,
-                                "status": pending.status.value,
-                                "error": pending.error,
-                            }
-                            for call_id, pending in pending_tool_results.items()
-                        ]
-                        logger.warning(
-                            "Codex turn %s has been idle for %ds "
-                            "(thread_id=%s recent_events=%s recent_stderr=%s "
-                            "pending_tool_results=%s); still waiting.",
-                            active_turn_id,
-                            int(idle_seconds),
-                            self.thread_id,
-                            self._format_recent_events(),
-                            self._recent_stderr[-8:],
-                            pending_tool_summaries,
-                        )
+                        _warn_if_idle()
                 except BaseException:
                     event_task.cancel()
                     with suppress(BaseException):
@@ -4269,6 +4420,7 @@ class _CodexAppServerSession:
                 if isinstance(message, HarnessTransportClosedError):
                     raise message
 
+                last_event_at = time.monotonic()
                 self._record_event(message)
                 raw_method = message.get("method")
                 method: str | None = raw_method if isinstance(raw_method, str) else None
@@ -4280,12 +4432,22 @@ class _CodexAppServerSession:
                     item = params.get("item", {})
                     if not isinstance(item, dict):
                         continue
+                    if item.get("type") in ("reasoning", "agentMessage"):
+                        last_progress_at = time.monotonic()
                     request = _codex_builtin_tool_request(item)
                     if request is not None:
                         call_id = request.metadata["call_id"]
                         if isinstance(call_id, str) and call_id not in observed_builtin_tool_ids:
                             observed_builtin_tool_ids.add(call_id)
+                            active_builtin_tools[call_id] = request.name
+                            last_progress_at = time.monotonic()
                             yield request
+                    continue
+
+                if method == "item/commandExecution/outputDelta":
+                    # Late output from a previous command must never adopt its turn ID.
+                    if params.get("turnId") == active_turn_id and params.get("delta"):
+                        last_progress_at = time.monotonic()
                     continue
 
                 if method == "item/tool/call":
@@ -4299,6 +4461,7 @@ class _CodexAppServerSession:
                     # under an empty key.
                     if not isinstance(raw_call_id, str) or not isinstance(raw_tool_name, str):
                         continue
+                    last_progress_at = time.monotonic()
                     call_id: str = raw_call_id
                     tool_name: str = raw_tool_name
                     tool_args = params.get("arguments", {})
@@ -4333,6 +4496,7 @@ class _CodexAppServerSession:
                         int(message["id"]),
                         _dynamic_tool_result_payload(result),
                     )
+                    last_progress_at = time.monotonic()
                     yield ToolCallComplete(
                         name=tool_name,
                         status=classification.status,
@@ -4352,6 +4516,7 @@ class _CodexAppServerSession:
                         continue
                     if not raw_delta:
                         continue
+                    last_progress_at = time.monotonic()
                     item_id: str = raw_item_id
                     delta: str = raw_delta
                     prior = message_buffers.get(item_id)
@@ -4365,6 +4530,7 @@ class _CodexAppServerSession:
                     raw_reasoning_delta = params.get("delta")
                     if not isinstance(raw_reasoning_delta, str) or not raw_reasoning_delta:
                         continue
+                    last_progress_at = time.monotonic()
                     # Each reasoning paragraph streams as its own item, so a
                     # new itemId marks a paragraph boundary. Surface it as a
                     # reasoning_started marker: downstream reducers flush the
@@ -4390,12 +4556,16 @@ class _CodexAppServerSession:
                     item_type: str | None = (
                         raw_item_type if isinstance(raw_item_type, str) else None
                     )
+                    if item_type in ("reasoning", "agentMessage"):
+                        last_progress_at = time.monotonic()
                     builtin_completion = _codex_builtin_tool_completion(item)
                     if builtin_completion is not None:
                         call_id = builtin_completion.metadata["call_id"]
                         if not isinstance(call_id, str) or call_id in completed_builtin_tool_ids:
                             continue
                         completed_builtin_tool_ids.add(call_id)
+                        active_builtin_tools.pop(call_id, None)
+                        last_progress_at = time.monotonic()
                         # The start remains a live in-progress observation. Re-emit
                         # its completed form here because the relay deliberately
                         # persists only completed function calls.
@@ -4443,6 +4613,7 @@ class _CodexAppServerSession:
                         if not isinstance(raw_dyn_call_id, str):
                             continue
                         pending_tool_results.pop(raw_dyn_call_id, None)
+                        last_progress_at = time.monotonic()
                         continue
 
                 if method == "thread/tokenUsage/updated":
@@ -4488,7 +4659,7 @@ class _CodexAppServerSession:
                         self._certificate_failure = None
                     if not final_response:
                         final_response = _latest_buffered_agent_message(message_buffers)
-                    if not final_response:
+                    if not final_response and _codex_turn_status(turn) != "interrupted":
                         final_response = await self._drain_turn_completed_tail(
                             active_turn_id=active_turn_id,
                             message_buffers=message_buffers,
@@ -4598,15 +4769,28 @@ class _CodexAppServerSession:
         return True
 
     async def interrupt_turn(self) -> bool:
-        if self.thread_id is None or self.active_turn_id is None:
+        turn_id = self.active_turn_id
+        if self.thread_id is None:
             return False
-        await self._request(
-            "turn/interrupt",
-            {
-                "threadId": self.thread_id,
-                "turnId": self.active_turn_id,
-            },
-        )
+        # Arming without an active turn is harmless: the marker is sent only if history holds it.
+        self._interruption_marker_pending = True
+        if turn_id is None:
+            return False
+        if turn_id in (self._interrupted_turn_id, self._reader_completed_turn):
+            return True
+        self._interrupted_turn_id = turn_id
+        try:
+            await self._request(
+                "turn/interrupt",
+                {
+                    "threadId": self.thread_id,
+                    "turnId": turn_id,
+                },
+            )
+        except BaseException:
+            if self._interrupted_turn_id == turn_id:
+                self._interrupted_turn_id = None
+            raise
         return True
 
     async def _interrupt_failed_turn(self, cause: str) -> None:
@@ -5244,16 +5428,17 @@ class CodexExecutor(Executor):
     def supports_live_message_queue(self) -> bool:
         return True
 
+    def resumes_after_interrupt(self) -> bool:
+        return True
+
     async def interrupt_session(self, session_key: str) -> bool:
         state = self._session_states.get(session_key)
         if state is None or state.app_session is None:
             return False
-        # Best-effort interrupt to halt the in-flight turn; a failure just
-        # falls through to the close below.
         try:
-            await asyncio.wait_for(
+            return await asyncio.wait_for(
                 state.app_session.interrupt_turn(),
-                timeout=0.5,
+                timeout=_TURN_INTERRUPT_TIMEOUT_S,
             )
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.warning(
@@ -5261,11 +5446,8 @@ class CodexExecutor(Executor):
                 session_key,
                 exc,
             )
-        # Always drop the session (resets thread_id) so the next turn starts a
-        # fresh thread and replays full history. A resumed thread sends only
-        # the latest user message, which would bypass the runner's
-        # "[System: interrupted]" marker and silently continue the abandoned
-        # request. See claude_sdk_executor.interrupt_session for the rationale.
+        # The turn may still be running, so drop the thread; the next turn starts
+        # a fresh one and replays history, including the interruption marker.
         try:
             await self.close_session(session_key)
             return True
@@ -5398,14 +5580,19 @@ class CodexExecutor(Executor):
             self._brokered_version_identity = validated_identity
         session_key = _session_key(messages)
         state = self._session_states.setdefault(session_key, _CodexSessionState())
-        # cfg.model (per-request /model override) wins over the spec default.
-        # On the cli-config path (model_provider_override set) and on codex's
-        # own login (ChatGPT account / API key), codex owns its model list, so
-        # an unset model reaches thread/start as null and codex starts on its
-        # own configured or catalog default.
+        # Per-request selection wins over the spec default. Native aliases on
+        # CLI-config providers still defer to the CLI's configured model.
         model = cfg.model or self._model_override
         if self._model_provider_override is not None:
-            model = None
+            if not (
+                model is not None
+                and is_databricks_model_id(model)
+                and codex_config_uses_databricks_gateway(
+                    _codex_home_config_source_from_env() / "config.toml",
+                    self._model_provider_override,
+                )
+            ):
+                model = None
         elif model is None and self._gateway_uses_databricks_profile:
             resolution = await run_sync_on_thread(
                 model_catalog.resolve_catalog_model,
@@ -5437,8 +5624,6 @@ class CodexExecutor(Executor):
             effective_cwd=effective_cwd,
         )
         sandbox_mode = _sandbox_mode(self._os_env_spec)
-        if tools and sandbox_mode == "read-only":
-            sandbox_mode = "workspace-write"
 
         try:
             async for event in app_session.run_turn(
@@ -5451,7 +5636,12 @@ class CodexExecutor(Executor):
                 reasoning_effort=reasoning_effort,
             ):
                 yield event
-        except (HarnessTransportClosedError, ProviderAuthRequired):
+        except (
+            HarnessTransportClosedError,
+            ProviderAuthRequired,
+            HarnessSandboxPreparationError,
+            HarnessSandboxValidationError,
+        ):
             raise
         except Exception as exc:  # noqa: BLE001 — executor boundary converts any error into an ExecutorError event
             yield ExecutorError(message=f"Codex executor error: {exc}")

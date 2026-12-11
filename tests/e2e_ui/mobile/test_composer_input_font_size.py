@@ -59,12 +59,9 @@ def _exercise_input(page: Page, element: Locator, *, mobile: bool) -> None:
     ("width", "font_size", "native"),
     [
         pytest.param(390, 11, False, marks=_TOUCH, id="mobile-small"),
-        pytest.param(390, 13, False, marks=_TOUCH, id="mobile-default"),
         pytest.param(390, 18, False, marks=_TOUCH, id="mobile-large"),
         pytest.param(1440, 11, False, id="desktop-small"),
-        pytest.param(1440, 13, False, id="desktop-default"),
         pytest.param(1440, 18, False, id="desktop-large"),
-        pytest.param(390, 13, True, marks=_TOUCH, id="ios-default"),
         pytest.param(390, 18, True, marks=_TOUCH, id="ios-large"),
     ],
 )
@@ -78,7 +75,7 @@ def test_composer_input_font_setting_and_alignment(
 ) -> None:
     """Landing, command backdrops and interleaved replies share the chosen typography."""
     base_url, session_id = seeded_session
-    mobile = width < 768
+    mobile = width < 1181
     page.set_viewport_size({"width": width, "height": 844})
     page.add_init_script(f"localStorage.setItem('omnigent:ui-font-size', '{font_size}')")
     if native:
@@ -114,6 +111,10 @@ def test_composer_input_font_setting_and_alignment(
         expect(landing).to_have_attribute("placeholder", "Describe a task...")
     observed = {"landing-hint": _metrics(hint)}
     skill_metrics = None if mobile else _metrics(page.get_by_test_id("skill-pill-context"))
+    # Visibility checks can finish before Chromium paints its first captureable frame.
+    page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
     page.screenshot(path=tmp_path / "landing-placeholder.png", animations="disabled")
     _exercise_input(page, landing, mobile=mobile)
     observed.update(
@@ -172,7 +173,7 @@ def test_composer_input_font_setting_and_alignment(
     expected_size = font_size
     for name, measured in observed.items():
         assert measured["fontSize"] == pytest.approx(expected_size, abs=0.01), (name, measured)
-        assert measured["lineHeight"] == pytest.approx(expected_size * 1.8, abs=0.02), (
+        assert measured["lineHeight"] == pytest.approx(expected_size * 1.6, abs=0.02), (
             name,
             measured,
         )

@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ImageLightboxProvider } from "@/components/ImageLightbox";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 import type * as workspaceFiles from "@/hooks/useWorkspaceChangedFiles";
+import { captureDownloads } from "@/test/downloadTestHelpers";
 import { BlockRenderer } from "./BlockRenderer";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
@@ -39,10 +40,29 @@ const PNG: FileContentResponse = {
   bytes: 8,
 };
 
-function imageResponse(data: Partial<FileContentResponse> = {}, acknowledged = true) {
+function imageResponse(
+  data: Partial<FileContentResponse> = {},
+  acknowledged: boolean | "family" = true,
+) {
+  const scope = acknowledged === true ? "workspace" : acknowledged;
   return new Response(JSON.stringify({ ...PNG, ...data }), {
-    headers: acknowledged ? { "X-Omnigent-File-Scope": "workspace" } : {},
+    headers: scope ? { "X-Omnigent-File-Scope": scope } : {},
   });
+}
+
+/** Hold the next file read open; the returned call answers it and lets the UI settle. */
+function deferFileRead() {
+  let finishRequest!: (response: Response) => void;
+  const request = new Promise<Response>((resolve) => {
+    finishRequest = resolve;
+  });
+  fetchMock.mockReturnValue(request);
+  return async (response: Response) => {
+    await act(async () => {
+      finishRequest(response);
+      await request;
+    });
+  };
 }
 
 beforeEach(() => {
@@ -59,6 +79,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   URL.createObjectURL = ORIGINAL_CREATE;
   URL.revokeObjectURL = ORIGINAL_REVOKE;
   vi.unstubAllGlobals();
@@ -96,6 +117,7 @@ function renderMarkdown(
   const result = render(element(markdown));
   return {
     ...result,
+    client,
     update: (text: string, viewer = VIEWER) => result.rerender(element(text, viewer)),
   };
 }
@@ -122,6 +144,44 @@ describe("assistant workspace markdown images", () => {
       expect(revokeObjectURL).toHaveBeenCalledWith("blob:workspace-image-1");
     },
   );
+
+  it("saves the loaded image from its download button without reading it again", async () => {
+    let respond: (response: Response) => void = () => {};
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = resolve;
+        }),
+    );
+    const clicked = captureDownloads();
+    renderMarkdown("![Screenshot](/workspace/project/shots/shot.png)");
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    expect(screen.queryByRole("button", { name: "Download image: shot.png" })).toBeNull();
+    respond(imageResponse());
+    fireEvent.click(await screen.findByRole("button", { name: "Download image: shot.png" }));
+
+    expect(createObjectURL.mock.calls[1][0]).toBe(createObjectURL.mock.calls[0][0]);
+    expect(clicked).toEqual([["blob:workspace-image-2", "shot.png"]]);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("still saves the image from an open preview after its message scrolls away", async () => {
+    const clicked = captureDownloads();
+    const result = renderMarkdown("![Screenshot](/workspace/project/shot.png)");
+    fireEvent.click(await screen.findByRole("button", { name: "Zoom image: Screenshot" }));
+
+    // A virtualized transcript unmounts the row, which revokes its object URL.
+    result.update("No image here");
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:workspace-image-1");
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Download image: shot.png" }),
+    );
+
+    expect(createObjectURL.mock.calls[1][0]).toMatchObject({ size: 8, type: "image/png" });
+    expect(clicked).toEqual([["blob:workspace-image-2", "shot.png"]]);
+  });
 
   it("loads a typed WebP blob when MIME metadata is absent", async () => {
     const content =
@@ -170,7 +230,6 @@ describe("assistant workspace markdown images", () => {
     "file:///workspace/project/shot.png",
     "%2F%2Fexample.com/shot.png",
     "https%3A%2F%2Fexample.com/shot.png",
-    "/outside/shot.png",
     "/workspace/project/../shot.png",
     "../shot.png",
     "images/%2e%2e/shot.png",
@@ -179,6 +238,203 @@ describe("assistant workspace markdown images", () => {
     await waitFor(() => expect(document.body.textContent).toMatch(/shot\.png|Image blocked/));
     expect(fetchMock).not.toHaveBeenCalled();
     expect(document.querySelector("img")).toBeNull();
+  });
+
+  it("opens an outside-workspace image whose family read failed only when clicked", async () => {
+    VIEWER.openFile.mockClear();
+    const answerRead = deferFileRead();
+    renderMarkdown("![Screenshot](/workspace/project-worktrees/worker/shot.png)");
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    expect(fetchMock.mock.calls[0][0]).toContain("scope=family");
+    await answerRead(new Response("missing", { status: 404 }));
+    const chip = screen.getByRole("button", { name: "Open Screenshot (shot.png)" });
+    expect(VIEWER.openFile).not.toHaveBeenCalled();
+    fireEvent.click(chip);
+
+    expect(VIEWER.openFile).toHaveBeenCalledOnce();
+    expect(VIEWER.openFile).toHaveBeenCalledWith("/workspace/project-worktrees/worker/shot.png");
+    expect(document.querySelector("img")).toBeNull();
+  });
+
+  it("loads an image from a family session's workspace outside this one", async () => {
+    fetchMock.mockResolvedValue(imageResponse({}, "family"));
+    renderMarkdown("![Screenshot](/workspace/project-worktrees/worker/shot.png)");
+
+    await screen.findByRole("button", { name: "Zoom image: Screenshot" });
+    expect(screen.getByRole("img", { name: "Screenshot" })).toHaveAttribute(
+      "src",
+      "blob:workspace-image-1",
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/sessions/session-main/resources/environments/default/filesystem/workspace/project-worktrees/worker/shot.png?scope=family&base=host",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  it.each([
+    ["an old server", false],
+    ["a workspace-only acknowledgement", true],
+  ] as const)("keeps the chip when %s answers a family read", async (_name, acknowledged) => {
+    const answerRead = deferFileRead();
+    renderMarkdown("![Screenshot](/workspace/project-worktrees/worker/shot.png)");
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    await answerRead(imageResponse({}, acknowledged));
+    expect(screen.getByRole("button", { name: "Open Screenshot (shot.png)" })).toBeVisible();
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(document.querySelector("img")).toBeNull();
+  });
+
+  it("opens a workspace image whose preview failed in the file viewer", async () => {
+    VIEWER.openFile.mockClear();
+    const answerRead = deferFileRead();
+    renderMarkdown("![Screenshot](/workspace/project/shots/shot.png)");
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    await answerRead(new Response("missing", { status: 404 }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Screenshot (shot.png)" }));
+
+    expect(VIEWER.openFile).toHaveBeenCalledOnce();
+    expect(VIEWER.openFile).toHaveBeenCalledWith("shots/shot.png");
+  });
+
+  describe("a relative image missing at the workspace root", () => {
+    const NESTED_VIEWER = { ...VIEWER, sessionHostId: "host-1" };
+    const FILES = "/v1/sessions/session-main/resources/environments/default/filesystem";
+    const FEATURE_SHOT = ".worktrees/feature/.artifacts/shot.png";
+    const OTHER_SHOT = ".claude/worktrees/other/.artifacts/shot.png";
+    const FEATURE_CONTROL = ".worktrees/feature/.artifacts/control.png";
+    // The control image takes the same reads, so once it shows, the screenshot's have settled.
+    const WITH_CONTROL = "![Screenshot](.artifacts/shot.png)\n\n![Control](.artifacts/control.png)";
+    const worktree = (path: string, branch: string) => ({
+      path,
+      branch,
+      is_main: path === "/workspace/project",
+      detached: false,
+    });
+    const WORKTREES = [
+      worktree("/workspace/project", "main"),
+      worktree("/workspace/project/.worktrees/feature", "feature"),
+      worktree("/workspace/project/.claude/worktrees/other", "other"),
+      worktree("/workspace/project-worktrees/sibling", "sibling"),
+    ];
+
+    /** Serve `worktrees`, and each file read at its status in `reads` (404 when unlisted). */
+    function serveReads(reads: Record<string, 200 | 503>, worktrees = WORKTREES) {
+      fetchMock.mockImplementation((url: string) => {
+        if (url.startsWith("/v1/hosts/host-1/worktrees?")) {
+          return Promise.resolve(new Response(JSON.stringify({ object: "list", data: worktrees })));
+        }
+        const status = reads[url.slice(FILES.length + 1).split("?")[0]] ?? 404;
+        return Promise.resolve(
+          status === 200 ? imageResponse() : new Response("unavailable", { status }),
+        );
+      });
+    }
+
+    const fileReads = () =>
+      fetchMock.mock.calls.map(([url]) => url as string).filter((url) => url.startsWith(FILES));
+
+    it("loads it from the one nested worktree that has it", async () => {
+      serveReads({ [FEATURE_SHOT]: 200 });
+      renderMarkdown("![Screenshot](.artifacts/shot.png)", { viewer: NESTED_VIEWER });
+
+      expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute(
+        "src",
+        "blob:workspace-image-1",
+      );
+      // Worktrees outside the workspace root are never read.
+      expect(fileReads()).toEqual([
+        `${FILES}/.artifacts/shot.png?scope=workspace`,
+        `${FILES}/${FEATURE_SHOT}?scope=workspace`,
+        `${FILES}/${OTHER_SHOT}?scope=workspace`,
+      ]);
+    });
+
+    it("keeps a loaded image when the worktree list changes", async () => {
+      serveReads({ [FEATURE_SHOT]: 200 });
+      const { client } = renderMarkdown(
+        "![Screenshot](.artifacts/shot.png)\n\n![Late](.artifacts/late.png)",
+        { viewer: NESTED_VIEWER },
+      );
+      await screen.findByRole("img", { name: "Screenshot" });
+
+      // A new worktree holds a second screenshot and the only copy of the late image.
+      const added = ".worktrees/added/.artifacts";
+      serveReads({ [FEATURE_SHOT]: 200, [`${added}/shot.png`]: 200, [`${added}/late.png`]: 200 }, [
+        ...WORKTREES,
+        worktree("/workspace/project/.worktrees/added", "added"),
+      ]);
+      await act(() => client.invalidateQueries({ queryKey: ["session-git-worktrees"] }));
+      await screen.findByRole("img", { name: "Late" });
+
+      expect(screen.getByRole("img", { name: "Screenshot" })).toHaveAttribute(
+        "src",
+        "blob:workspace-image-1",
+      );
+      expect(fileReads().filter((url) => url.includes("/shot.png?"))).toHaveLength(3);
+    });
+
+    it.each([
+      ["two nested worktrees have it", { [FEATURE_SHOT]: 200, [OTHER_SHOT]: 200 } as const],
+      [
+        "another nested worktree can't be read",
+        { [FEATURE_SHOT]: 200, [OTHER_SHOT]: 503 } as const,
+      ],
+    ])("keeps the chip when %s", async (_name, reads) => {
+      serveReads({ ...reads, [FEATURE_CONTROL]: 200 });
+      renderMarkdown(WITH_CONTROL, { viewer: NESTED_VIEWER });
+
+      await screen.findByRole("img", { name: "Control" });
+      expect(screen.getByText("shot.png")).toBeVisible();
+      expect(screen.queryByRole("img", { name: "Screenshot" })).toBeNull();
+      expect(createObjectURL).toHaveBeenCalledOnce();
+    });
+
+    it("never searches the worktrees when the root read fails for another reason", async () => {
+      serveReads({ ".artifacts/shot.png": 503, [FEATURE_SHOT]: 200, [FEATURE_CONTROL]: 200 });
+      renderMarkdown(WITH_CONTROL, { viewer: NESTED_VIEWER });
+
+      await screen.findByRole("img", { name: "Control" });
+      expect(screen.getByText("shot.png")).toBeVisible();
+      expect(fileReads()).not.toContain(`${FILES}/${FEATURE_SHOT}?scope=workspace`);
+    });
+  });
+
+  it("names the open button by its filename when the image has no alt text", async () => {
+    renderMarkdown("![](/workspace/project-worktrees/worker/shot.png)");
+    expect(await screen.findByRole("button", { name: "Open shot.png" })).toHaveTextContent(
+      "shot.png",
+    );
+  });
+
+  it.each(["/workspace/project-worktrees/worker/.env", "diagram.svg"])(
+    "keeps a non-raster image path %s inert",
+    async (path) => {
+      renderMarkdown(`![Screenshot](${path})`);
+      expect(await screen.findByRole("img", { name: "Screenshot" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: /^Open / })).toBeNull();
+    },
+  );
+
+  it.each(["../shot.png", "/workspace/project/../shot.png"])(
+    "keeps an unresolvable image path %s inert",
+    async (path) => {
+      renderMarkdown(`![Screenshot](${path})`);
+      expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveTextContent("shot.png");
+      expect(screen.queryByRole("button", { name: /^Open / })).toBeNull();
+    },
+  );
+
+  it("keeps a side chat's unpreviewable image inert in its parent's viewer", async () => {
+    workspaceEnvironment.mockReturnValue({ data: { root: "/workspace/side", home: "/home/user" } });
+    fetchMock.mockResolvedValue(new Response("missing", { status: 404 }));
+    renderMarkdown("![Screenshot](/workspace/side/shot.png)", { scopedId: "session-side" });
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveTextContent("shot.png");
+    expect(screen.queryByRole("button", { name: /^Open / })).toBeNull();
   });
 
   it("keeps images disabled for other markdown surfaces", async () => {

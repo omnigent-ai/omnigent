@@ -866,6 +866,8 @@ def _configure_harness_add(family: str | None = None) -> str | None:
             if isinstance(block, dict):
                 remaining = {k: v for k, v in block.items() if k not in existing_subs}
                 _save_global_config({"providers": remaining})
+        # Signing in again re-enables a login dismissed when setup removed an invalid entry.
+        _clear_detection_dismissal(cli_name)
         # Subscription name is derived from the CLI — no prompt.
         name = f"{cli_name}-subscription"
         entry = build_subscription_provider_entry(cli_name)
@@ -3005,14 +3007,20 @@ def _manage_copilot_harness() -> None:
         write the ``copilot:`` block of ``~/.omnigent/config.yaml`` and the
         secret store.
     """
+    from omnigent.errors import OmnigentError
     from omnigent.onboarding import secrets as secret_store
     from omnigent.onboarding.copilot_auth import (
+        COPILOT_BACKEND_GITHUB,
         COPILOT_CONFIG_KEY,
         COPILOT_SECRET_NAME,
+        copilot_backend,
+        copilot_backend_settings,
+        copilot_databricks_provider_for_default_model,
         copilot_github_host,
         copilot_github_token_configured,
         copilot_github_token_ref,
         copilot_sdk_installed,
+        copilot_selected_databricks_provider,
         copilot_token_removal_settings,
         gh_cli_github_token,
     )
@@ -3029,13 +3037,28 @@ def _manage_copilot_harness() -> None:
     while True:
         config = _load_global_config()
         token_set = copilot_github_token_configured(config)
+        backend = copilot_backend(config)
+        try:
+            picked = copilot_selected_databricks_provider(config)
+            # What a launch with no explicit model actually uses (same precedence
+            # as the runtime), so the header never contradicts routing.
+            effective = copilot_databricks_provider_for_default_model(config)
+        except OmnigentError:
+            picked = effective = None
 
-        rows: list[_HarnessMenuRow] = [
+        rows: list[_HarnessMenuRow] = []
+        if picked is not None:
+            rows.append(_HarnessMenuRow("Change Databricks workspace", action="use_databricks"))
+        else:
+            rows.append(_HarnessMenuRow("Use Databricks (Unity Gateway)", action="use_databricks"))
+        if backend != COPILOT_BACKEND_GITHUB:
+            rows.append(_HarnessMenuRow("Use GitHub Copilot instead", action="use_github"))
+        rows.append(
             _HarnessMenuRow(
                 "Replace GitHub token" if token_set else "Set GitHub token",
                 action="set_key",
             )
-        ]
+        )
         if token_set:
             rows.append(_HarnessMenuRow("Remove GitHub token", action="remove_key"))
         host = copilot_github_host(config)
@@ -3051,7 +3074,13 @@ def _manage_copilot_harness() -> None:
             rows.append(_HarnessMenuRow("Clear GitHub Enterprise host", action="clear_host"))
         rows.append(_HarnessMenuRow("← Back", action="back"))
 
-        if token_set:
+        if effective is not None:
+            header = f"Copilot — using Databricks (profile {effective.profile})"
+            if picked is not None and token_set:
+                status = status or (
+                    "A stored GitHub token is kept but not used while Databricks is selected."
+                )
+        elif token_set:
             header = "Copilot — GitHub token configured"
         elif gh_cli_github_token(host) is not None:
             # No stored token, but a ``gh auth login`` session works as one.
@@ -3064,7 +3093,12 @@ def _manage_copilot_harness() -> None:
         action = rows[idx].action
         if action == "back":
             return
-        if action == "set_key":
+        if action == "use_databricks":
+            status = _set_copilot_databricks()
+        elif action == "use_github":
+            _save_global_config(copilot_backend_settings(COPILOT_BACKEND_GITHUB))
+            status = "✓ Copilot now uses GitHub (Databricks routing off)"
+        elif action == "set_key":
             status = _set_copilot_github_token()
         elif action == "set_host":
             status = _set_copilot_github_host()
@@ -3088,6 +3122,107 @@ def _manage_copilot_harness() -> None:
             else:
                 _save_global_config({}, unset_keys=(COPILOT_CONFIG_KEY,))
             status = "✓ Removed Copilot GitHub token"
+
+
+def _set_copilot_databricks() -> str | None:
+    """Pick or add the Databricks workspace Copilot routes through; return a status line.
+
+    Reuses the ``kind: databricks`` providers that Claude / Codex setup creates
+    (profile-keyed, resolved from ``~/.databrickscfg``), and records the choice as
+    ``copilot.backend: databricks`` plus ``copilot.databricks_provider``. Unlike
+    Claude / Codex, Copilot needs no per-harness gateway setup: its harness
+    derives the gateway from the profile. Does not change the Claude / Codex defaults.
+
+    :returns: A status string for the menu, or ``None`` if the user aborted.
+    """
+    from rich.markup import escape
+
+    from omnigent.errors import OmnigentError
+    from omnigent.onboarding.configure_models import build_databricks_provider_entry
+    from omnigent.onboarding.copilot_auth import (
+        COPILOT_BACKEND_DATABRICKS,
+        copilot_backend_settings,
+    )
+    from omnigent.onboarding.databricks_config import (
+        DATABRICKS_EXTRA_INSTALL_HINT,
+        databricks_sdk_installed,
+        list_databricks_profiles,
+        normalize_workspace_url,
+    )
+    from omnigent.onboarding.interactive import console, prompt_text, select
+    from omnigent.onboarding.provider_config import (
+        DATABRICKS_KIND,
+        load_providers,
+        provider_entry_settings,
+    )
+
+    if not databricks_sdk_installed():
+        return (
+            "✗ Databricks routing needs the databricks extra — "
+            f"{escape(DATABRICKS_EXTRA_INSTALL_HINT)}"
+        )
+    config = _load_global_config()
+    try:
+        all_providers = load_providers(config)
+    except OmnigentError as exc:
+        # Never treat an unreadable providers block as empty: adding an entry
+        # on top of it could replace a provider we failed to parse.
+        return f"✗ Could not read the providers in your config: {escape(str(exc))}"
+    existing = {
+        name: entry
+        for name, entry in all_providers.items()
+        if entry.kind == DATABRICKS_KIND and entry.profile
+    }
+
+    chosen: str | None = None
+    if existing:
+        names = list(existing)
+        labels = [f"{n} (profile {existing[n].profile})" for n in names]
+        idx = select(
+            "Copilot — choose a Databricks workspace",
+            [*labels, "+ Add another workspace", "← Back"],
+            clear_on_exit=True,
+        )
+        if idx < 0 or idx == len(names) + 1:
+            return None
+        if idx < len(names):
+            chosen = names[idx]
+    if chosen is None:
+        profiles = list_databricks_profiles()
+        if profiles:
+            console.print(
+                f"  [dim]Profiles in ~/.databrickscfg: {escape(', '.join(profiles))}[/dim]"
+            )
+        entered = prompt_text(
+            "Databricks profile name, or workspace URL to sign in (empty to go back)"
+        ).strip()
+        if not entered:
+            return None
+        if entered in profiles:
+            # A listed profile wins over URL detection (e.g. a profile named
+            # ``team.dev``).
+            profile = entered
+        elif "://" in entered or "." in entered:
+            from omnigent.onboarding.setup import login_databricks_workspace
+
+            url = entered if "://" in entered else f"https://{entered}"
+            profile = login_databricks_workspace(normalize_workspace_url(url), console=console)
+        else:
+            return f"✗ No profile named {escape(entered)!r} in ~/.databrickscfg"
+        match = next((n for n, e in existing.items() if e.profile == profile), None)
+        # Allocate against every provider (not just Databricks ones): the save
+        # below merges one level deep, so a clashing name would replace another
+        # provider's entry wholesale.
+        chosen = match or _unique_provider_name(config, "databricks")
+        if match is None:
+            _save_global_config(
+                provider_entry_settings(
+                    chosen, build_databricks_provider_entry(profile), make_default=False
+                ),
+                deep_merge_keys=("providers",),
+            )
+    _save_global_config(copilot_backend_settings(COPILOT_BACKEND_DATABRICKS, chosen))
+    return f"✓ Copilot now uses Databricks ({chosen}); GitHub token, if any, is not used"
 
 
 def _set_copilot_github_host() -> str | None:
@@ -3665,6 +3800,97 @@ def _manage_opencode_harness() -> None:
             status = None
 
 
+def _repair_removal_dismissals(removed: dict[str, object], kept: dict[str, object]) -> set[str]:
+    """Return live ambient detections that would re-adopt the *removed* entries.
+
+    A detection matches a removed entry's name or a removed subscription's CLI. Unlike
+    :func:`_remove_credential`, setup's repair does not sign out, so a login is dismissed
+    too unless a *kept* subscription still covers that CLI.
+    """
+    from omnigent.onboarding.ambient import SUBSCRIPTION_KIND, detect_providers
+
+    def subscription_clis(block: dict[str, object]) -> set[str]:
+        return {
+            entry["cli"]
+            for entry in block.values()
+            if isinstance(entry, dict)
+            and entry.get("kind") == SUBSCRIPTION_KIND
+            and isinstance(entry.get("cli"), str)
+        }
+
+    removed_names = set(removed) | subscription_clis(removed)
+    covered_clis = subscription_clis(kept)
+    return {
+        detection.name
+        for detection in detect_providers()
+        if detection.name in removed_names
+        and not (detection.kind == SUBSCRIPTION_KIND and detection.name in covered_clis)
+    }
+
+
+def _repair_invalid_provider_entries() -> bool:
+    """Offer to repair or remove provider entries that fail to load; allow cancellation.
+
+    Removing an entry dismisses the live ambient detection that would re-adopt it.
+
+    :returns: ``False`` when the user leaves an invalid entry unchanged; the
+        config is then not written. ``True`` otherwise.
+    """
+    from rich.markup import escape
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.onboarding.detected import DISMISSED_DETECTIONS_KEY, dismissed_detection_names
+    from omnigent.onboarding.interactive import select
+    from omnigent.onboarding.provider_config import drop_unserved_default_scopes, load_providers
+
+    config = _load_global_config()
+    block = config.get("providers")
+    if not isinstance(block, dict):
+        return True
+    repaired: dict[str, object] = {}
+    removed: dict[str, object] = {}
+    for name, entry in block.items():
+        try:
+            load_providers({"providers": {name: entry}})
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.INVALID_INPUT:
+                raise
+            error = exc
+        else:
+            repaired[name] = entry
+            continue
+        fixed = drop_unserved_default_scopes(str(name), entry) if isinstance(entry, dict) else None
+        options = ["Remove this provider", "Leave unchanged and exit"]
+        descriptions = [
+            "Deletes this entry from the config. Keys stored outside the config stay in place.",
+            "Exits setup without changing the config.",
+        ]
+        if fixed is not None:
+            options.insert(0, "Keep it without the invalid default")
+            descriptions.insert(0, "Removes only the default scopes this provider does not serve.")
+        choice = select(
+            f"Invalid provider configuration: {escape(str(error))}",
+            options,
+            descriptions=descriptions,
+            default=0 if fixed is not None else len(options) - 1,
+        )
+        if choice < 0 or choice == len(options) - 1:
+            return False
+        if fixed is not None and choice == 0:
+            repaired[name] = fixed
+        else:
+            removed[str(name)] = entry
+    if repaired != block:
+        settings: dict[str, object] = {"providers": repaired}
+        dismissed = _repair_removal_dismissals(removed, repaired) if removed else set()
+        if dismissed:
+            settings[DISMISSED_DETECTIONS_KEY] = sorted(
+                dismissed_detection_names(config) | dismissed
+            )
+        _save_global_config(settings)
+    return True
+
+
 def _repair_conflicting_provider_defaults() -> bool:
     """Resolve ambiguous defaults before adoption or menu construction; allow cancellation."""
     from rich.markup import escape
@@ -3716,6 +3942,7 @@ def _run_configure_harnesses_interactive() -> None:
     from rich.cells import cell_len
     from rich.markup import escape
 
+    from omnigent.errors import OmnigentError
     from omnigent.onboarding.antigravity_auth import (
         ANTIGRAVITY_ENV_VARS,
         ANTIGRAVITY_EXTRA,
@@ -3726,6 +3953,7 @@ def _run_configure_harnesses_interactive() -> None:
     from omnigent.onboarding.copilot_auth import (
         COPILOT_EXTRA,
         COPILOT_TOKEN_ENV_VARS,
+        copilot_databricks_provider_for_default_model,
         copilot_github_token_configured,
         copilot_sdk_installed,
     )
@@ -4183,8 +4411,16 @@ def _run_configure_harnesses_interactive() -> None:
                     )
                 )
 
-        # Copilot — GitHub token (github-copilot-sdk extra is soft).
-        if copilot_github_token_configured(config) or any(
+        # Copilot — GitHub token or Databricks (github-copilot-sdk extra is soft).
+        try:
+            _copilot_dbx = copilot_databricks_provider_for_default_model(config)
+        except OmnigentError:
+            _copilot_dbx = None
+        if _copilot_dbx is not None:
+            rows.append(
+                (COPILOT_KEY, "Copilot", f"Databricks · {_copilot_dbx.profile}", "ready", "")
+            )
+        elif copilot_github_token_configured(config) or any(
             os.environ.get(v) for v in COPILOT_TOKEN_ENV_VARS
         ):
             rows.append((COPILOT_KEY, "Copilot", "GitHub token", "ready", ""))

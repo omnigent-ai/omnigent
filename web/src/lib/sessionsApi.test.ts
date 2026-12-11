@@ -17,10 +17,12 @@ import {
   createSession,
   createSideChat,
   exportSessionTranscript,
+  fetchRewindPrompts,
   fetchSessionItemsPage,
   fetchSessionRepositoryBranches,
   forkSession,
   getSession,
+  getSessionContextBreakdown,
   getSessionSlim,
   getSessionUsage,
   importLocalSessions,
@@ -31,6 +33,7 @@ import {
   postEvent,
   continueFailedTurn,
   SESSION_HISTORY_PAGE_SIZE,
+  retrySession,
   stopSession,
   updateSession,
 } from "./sessionsApi";
@@ -206,6 +209,7 @@ describe("createSession", () => {
       archived: false,
       status: "idle",
       createdAt: 1704067200,
+      updatedAt: null,
       title: null,
       items: [],
       queuedItems: undefined,
@@ -218,6 +222,7 @@ describe("createSession", () => {
       lastTotalTokens: undefined,
       usageIncluded: true,
       totalCostUsd: undefined,
+      costHidden: false,
       usageByModel: null,
       llmModel: undefined,
       harness: null,
@@ -334,6 +339,98 @@ describe("createSession", () => {
     });
   });
 
+  it("files a host start in its project with the chosen directory and launch settings", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: "conv_run",
+        agent_id: "agent_xyz",
+        status: "idle",
+        created_at: 1704067200,
+      }),
+    );
+
+    await createSession("agent_xyz", [], {
+      projectId: "proj_tests",
+      hostId: "host_1",
+      workflowId: "0123456789abcdef0123456789abcdef",
+      workspace: "/home/you/project",
+      labels: { "omnigent.ui": "terminal" },
+      terminalLaunchArgs: ["--permission-mode", "plan"],
+      modelOverride: "claude-opus-4-7",
+      reasoningEffort: "high",
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({
+      agent_id: "agent_xyz",
+      initial_items: [],
+      project_id: "proj_tests",
+      git: null,
+      host_id: "host_1",
+      workflow_id: "0123456789abcdef0123456789abcdef",
+      workspace: "/home/you/project",
+      labels: { "omnigent.ui": "terminal" },
+      terminal_launch_args: ["--permission-mode", "plan"],
+      model_override: "claude-opus-4-7",
+      reasoning_effort: "high",
+    });
+  });
+
+  it("asks for a managed sandbox, with its first message, for a sandbox start", async () => {
+    const created = () =>
+      mockJsonResponse({
+        id: "conv_run",
+        agent_id: "agent_xyz",
+        status: "idle",
+        created_at: 1704067200,
+      });
+    fetchMock.mockResolvedValueOnce(created()).mockResolvedValueOnce(created());
+    const firstMessage = {
+      type: "message",
+      data: { role: "user", content: [{ type: "input_text", text: "Run it" }] },
+    };
+
+    await createSession("agent_xyz", [], {
+      projectId: "proj_tests",
+      sandbox: {
+        provider: "modal",
+        profileId: "profile_1",
+        profileRevision: "rev_1",
+        workspaces: ["https://github.com/example/app#main"],
+        hostId: "0123456789abcdef0123456789abcdef",
+      },
+      initialInput: firstMessage,
+      workflowId: "0123456789abcdef0123456789abcdef",
+    });
+    await createSession("agent_xyz", [], { sandbox: { provider: null, workspaces: [] } });
+
+    const bodies = fetchMock.mock.calls.map(([, init]) =>
+      JSON.parse((init as RequestInit).body as string),
+    );
+    expect(bodies[0]).toEqual({
+      agent_id: "agent_xyz",
+      initial_items: [],
+      project_id: "proj_tests",
+      workspace: null,
+      git: null,
+      host_type: "managed",
+      sandbox_provider: "modal",
+      sandbox_profile_id: "profile_1",
+      sandbox_profile_revision: "rev_1",
+      workspaces: ["https://github.com/example/app#main"],
+      host_id: "0123456789abcdef0123456789abcdef",
+      initial_input: firstMessage,
+      workflow_id: "0123456789abcdef0123456789abcdef",
+    });
+    // No provider leaves the choice to the server; no repositories is an empty workspace.
+    expect(bodies[1]).toEqual({
+      agent_id: "agent_xyz",
+      initial_items: [],
+      host_type: "managed",
+      workspaces: [],
+    });
+  });
+
   it("omits the optional fields entirely when no options are passed", async () => {
     fetchMock.mockResolvedValueOnce(
       mockJsonResponse({
@@ -391,28 +488,46 @@ describe("createSession", () => {
         created_at: 1704067200,
         items: [],
         pending_inputs: [
-          { pending_id: "pending_1", content: [{ type: "input_text", text: "queued" }] },
+          {
+            pending_id: "pending_1",
+            content: [{ type: "input_text", text: "queued" }],
+            origin: "loop",
+          },
         ],
         failed_inputs: [
           {
             pending_id: "pending_2",
             content: [{ type: "input_text", text: "lost" }],
             created_by: "alice@example.com",
+            preceding_item_ids: ["msg_reply", "msg_first"],
+            following_item_ids: ["msg_notice"],
           },
+          // The first input in a session names no earlier items, an older server neither list.
+          {
+            pending_id: "pending_3",
+            content: [],
+            preceding_item_ids: [],
+            following_item_ids: [],
+          },
+          { pending_id: "pending_4", content: [] },
         ],
       }),
     );
 
     const session = await createSession("agent_xyz");
     expect(session.pendingInputs).toEqual([
-      { pendingId: "pending_1", content: [{ type: "input_text", text: "queued" }] },
+      { pendingId: "pending_1", content: [{ type: "input_text", text: "queued" }], origin: "loop" },
     ]);
     expect(session.failedInputs).toEqual([
       {
         pendingId: "pending_2",
         content: [{ type: "input_text", text: "lost" }],
         createdBy: "alice@example.com",
+        precedingItemIds: ["msg_reply", "msg_first"],
+        followingItemIds: ["msg_notice"],
       },
+      { pendingId: "pending_3", content: [], precedingItemIds: [], followingItemIds: [] },
+      { pendingId: "pending_4", content: [] },
     ]);
   });
 
@@ -496,6 +611,8 @@ describe("forkSession", () => {
         agent_id: "agent_clone",
         status: "idle",
         created_at: 1704067200,
+        updated_at: 1704067260,
+        project_id: "proj_1",
         title: "Fork of My session",
         items: [],
       }),
@@ -513,6 +630,9 @@ describe("forkSession", () => {
     expect(session.id).toBe("conv_fork");
     expect(session.title).toBe("Fork of My session");
     expect(session.status).toBe("idle");
+    // The sidebar row built from this snapshot sorts and files by these.
+    expect(session.updatedAt).toBe(1704067260);
+    expect(session.projectId).toBe("proj_1");
   });
 
   it("forwards the title when provided", async () => {
@@ -1569,6 +1689,7 @@ describe("getSessionUsage", () => {
     expect(usage).toEqual({
       id: "conv with space",
       totalCostUsd: 3.5,
+      costHidden: false,
       usageByModel: {
         "model-a": {
           inputTokens: 10,
@@ -1609,6 +1730,7 @@ describe("getSessionUsage", () => {
       expect(await getSessionUsage("conv_usage_projection")).toEqual({
         id: "conv_usage_projection",
         totalCostUsd: 3.5,
+        costHidden: false,
         usageByModel: null,
       });
       expect(getSessionHost("conv_usage_projection")).toBe("host_current");
@@ -1625,6 +1747,7 @@ describe("getSessionUsage", () => {
     expect(await getSessionUsage("conv_abc")).toEqual({
       id: "conv_abc",
       totalCostUsd: cost,
+      costHidden: false,
       usageByModel: null,
     });
   });
@@ -1633,6 +1756,97 @@ describe("getSessionUsage", () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({}, { ok: false, status: 503 }));
 
     await expect(getSessionUsage("conv_abc")).rejects.toMatchObject({ status: 503 });
+  });
+});
+
+describe("fetchRewindPrompts", () => {
+  it("lists user prompts newest first across message pages, skipping hidden context", async () => {
+    const message = (id: string, role: string, text: string, extra = {}) => ({
+      id,
+      type: "message",
+      role,
+      content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+      ...extra,
+    });
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        object: "list",
+        data: [
+          message("msg_a2", "assistant", "Done"),
+          message("msg_q2", "user", "Add parser tests"),
+          message("msg_skill", "user", "skill body", { is_meta: true }),
+        ],
+        last_id: "msg_skill",
+        has_more: true,
+      }),
+    );
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        object: "list",
+        data: [
+          message("msg_q1", "user", "Write the parser"),
+          // Attachment-only: still a prompt to rewind to, with no text.
+          {
+            id: "msg_file",
+            type: "message",
+            role: "user",
+            content: [{ type: "input_file", file_id: "file_notes", filename: "notes.txt" }],
+          },
+        ],
+        last_id: "msg_file",
+        has_more: false,
+      }),
+    );
+
+    const { prompts, olderCursor } = await fetchRewindPrompts("sess_1");
+
+    expect(prompts.map((prompt) => [prompt.itemId, prompt.text])).toEqual([
+      ["msg_q2", "Add parser tests"],
+      ["msg_q1", "Write the parser"],
+      ["msg_file", ""],
+    ]);
+    expect(olderCursor).toBeNull();
+    expect(fetchMock.mock.calls[0]![0]).toBe(
+      "/v1/sessions/sess_1/items?limit=200&order=desc&type=message",
+    );
+    expect(fetchMock.mock.calls[1]![0]).toBe(
+      "/v1/sessions/sess_1/items?limit=200&order=desc&type=message&after=msg_skill",
+    );
+  });
+
+  it("stops after five pages and continues from the cursor it returns", async () => {
+    const page = (id: string, hasMore: boolean) =>
+      mockJsonResponse({
+        object: "list",
+        data: [{ id, type: "message", role: "user", content: [{ type: "input_text", text: id }] }],
+        last_id: id,
+        has_more: hasMore,
+      });
+    for (const id of ["msg_p1", "msg_p2", "msg_p3", "msg_p4", "msg_p5"])
+      fetchMock.mockResolvedValueOnce(page(id, true));
+    fetchMock.mockResolvedValueOnce(page("msg_oldest", false));
+
+    const newest = await fetchRewindPrompts("sess_1");
+
+    expect(newest.prompts.map((prompt) => prompt.itemId)).toEqual([
+      "msg_p1",
+      "msg_p2",
+      "msg_p3",
+      "msg_p4",
+      "msg_p5",
+    ]);
+    expect(newest.olderCursor).toBe("msg_p5");
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    const older = await fetchRewindPrompts("sess_1", undefined, newest.olderCursor);
+
+    expect(older).toEqual({
+      prompts: [{ itemId: "msg_oldest", text: "msg_oldest", createdAt: undefined }],
+      olderCursor: null,
+    });
+    expect(fetchMock.mock.calls[5]![0]).toBe(
+      "/v1/sessions/sess_1/items?limit=200&order=desc&type=message&after=msg_p5",
+    );
   });
 });
 
@@ -1702,6 +1916,114 @@ describe("exportSessionTranscript", () => {
       .slice(1)
       .map((line) => (JSON.parse(line) as { id: string }).id);
     expect(ids).toEqual(["msg_1", "msg_2"]);
+  });
+});
+
+describe("getSessionContextBreakdown", () => {
+  it("encodes the session ID, forwards the signal, and maps the response", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        measured: { total_tokens: 300, context_window: 1000 },
+        categories: [
+          {
+            kind: "history",
+            source: "estimated",
+            tokens: 0,
+            origin: "runner",
+            count: 0,
+            detail: "Empty",
+          },
+          { kind: "tools", source: "unknown" },
+        ],
+        attachments: [
+          {
+            file_id: "file_1",
+            filename: "example.txt",
+            content_type: "text/plain",
+            bytes: 40,
+            delivery: "inline",
+            estimated_tokens: 10,
+          },
+          { delivery: "missing" },
+        ],
+        estimates_exceed_measured: true,
+        bytes_per_token: 5,
+      }),
+    );
+    const { signal } = new AbortController();
+
+    expect(await getSessionContextBreakdown("session/with space", { signal })).toEqual({
+      measured: { totalTokens: 300, contextWindow: 1000 },
+      categories: [
+        {
+          kind: "history",
+          source: "estimated",
+          tokens: 0,
+          origin: "runner",
+          count: 0,
+          detail: "Empty",
+        },
+        {
+          kind: "tools",
+          source: "unknown",
+          tokens: null,
+          origin: "server",
+          count: null,
+          detail: null,
+        },
+      ],
+      attachments: [
+        {
+          fileId: "file_1",
+          filename: "example.txt",
+          contentType: "text/plain",
+          bytes: 40,
+          delivery: "inline",
+          estimatedTokens: 10,
+        },
+        {
+          fileId: null,
+          filename: null,
+          contentType: null,
+          bytes: null,
+          delivery: "missing",
+          estimatedTokens: null,
+        },
+      ],
+      estimatesExceedMeasured: true,
+      bytesPerToken: 5,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/sessions/session%2Fwith%20space/context-breakdown",
+      expect.objectContaining({ signal }),
+    );
+  });
+
+  it("defaults missing totals, rows, and estimate metadata", async () => {
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+    expect(await getSessionContextBreakdown("conv_1")).toEqual({
+      measured: null,
+      categories: [],
+      attachments: [],
+      estimatesExceedMeasured: false,
+      bytesPerToken: 4,
+    });
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({ measured: { total_tokens: 0 } }));
+    expect((await getSessionContextBreakdown("conv_1")).measured).toEqual({
+      totalTokens: 0,
+      contextWindow: null,
+    });
+  });
+
+  it("propagates a 404 when the server lacks the endpoint", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ detail: "Not Found" }, { ok: false, status: 404 }),
+    );
+    await expect(getSessionContextBreakdown("conv_1")).rejects.toMatchObject({
+      name: "ApiError",
+      status: 404,
+      message: "Not Found",
+    });
   });
 });
 
@@ -1887,6 +2209,46 @@ describe("interrupt", () => {
   );
 });
 
+describe("control events under a rate limit", () => {
+  it.each([
+    ["stop_session", () => stopSession("conv_abc")],
+    ["retry_session", () => retrySession("conv_abc")],
+  ])(
+    "doesn't resend a refused %s, since a late one could act on newer work",
+    async (_type, call) => {
+      fetchMock.mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+          {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          },
+        ),
+      );
+
+      await expect(call()).rejects.toMatchObject({ status: 429 });
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("doesn't resend an interrupt the limiter refused, since a late one could stop a newer turn", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        },
+      ),
+    );
+
+    await expect(interrupt("conv_abc")).rejects.toMatchObject({ status: 429 });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+});
+
 describe("stopSession", () => {
   it("posts {type: 'stop_session', data: {}} to the events endpoint", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ queued: false }));
@@ -2060,6 +2422,25 @@ describe("approve", () => {
 });
 
 describe("importLocalSessions", () => {
+  it("sends the browser tools mode header on the import request", async () => {
+    const win = window as unknown as { omnigentDesktop?: unknown };
+    const before = win.omnigentDesktop;
+    win.omnigentDesktop = { browserTabs: () => undefined };
+    try {
+      fetchMock.mockResolvedValueOnce(
+        mockNdjsonResponse([
+          JSON.stringify({ event: "done", imported: 0, already_imported: 0, failed: 0 }),
+        ]),
+      );
+      await importLocalSessions("host_1", "all", 25);
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("/v1/imports/local/stream");
+      expect(new Headers(init.headers).get("X-Omnigent-Browser-Agent-Tools")).toBe("on");
+    } finally {
+      win.omnigentDesktop = before;
+    }
+  });
+
   it("streams each session through onSession and returns the final tally", async () => {
     fetchMock.mockResolvedValueOnce(
       mockNdjsonResponse([

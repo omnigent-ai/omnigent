@@ -10,6 +10,12 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 
 from tests.server.helpers import build_agent_bundle
+
+# Import the helper's app factory before setup_app temporarily replaces it.
+from tests.server.integration.test_session_host_launch import (
+    _serve_one_launch,
+    _websocket_scope,
+)
 from tests.server.test_accounts import _build_accounts_app, _login
 
 
@@ -28,7 +34,7 @@ def create_session(client, *, guardrails=None):
 
 
 @pytest.fixture
-def setup_app(tmp_path, monkeypatch, request):
+def setup_app(tmp_path, monkeypatch, request, db_uri):
     import omnigent.server.app as app_module
 
     # Tests add API routes after create_app; the SPA catch-all would hide them.
@@ -41,18 +47,18 @@ def setup_app(tmp_path, monkeypatch, request):
             SqlAlchemyScheduledTaskStore,
         )
 
-        kwargs["scheduled_task_store"] = SqlAlchemyScheduledTaskStore(
-            str(kwargs["account_store"]._engine.url)
+        kwargs["scheduled_task_store"] = SqlAlchemyScheduledTaskStore(db_uri)
+        from omnigent.server.feature_flags import resolve_feature_flags
+
+        persistent = getattr(request, "param", False)
+        kwargs["feature_flags"] = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "automations_v2" if persistent else "-automations_v2"}
         )
-        if getattr(request, "param", False):
+        if persistent:
             from unittest.mock import AsyncMock
 
-            from omnigent.server.feature_flags import resolve_feature_flags
             from omnigent.server.scheduled.dispatch_scheduler import ScheduledTaskDispatchHooks
 
-            kwargs["feature_flags"] = resolve_feature_flags(
-                {"OMNIGENT_FEATURES": "automations_v2"}
-            )
             kwargs["scheduled_task_dispatch"] = ScheduledTaskDispatchHooks(
                 AsyncMock(), AsyncMock(return_value=None)
             )
@@ -61,7 +67,9 @@ def setup_app(tmp_path, monkeypatch, request):
 
     monkeypatch.setattr(app_module, "create_app", capture)
     monkeypatch.delenv("OMNIGENT_OIDC_ISSUER", raising=False)
-    yield_from = _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
+    yield_from = _build_accounts_app(
+        tmp_path, monkeypatch, init_admin_password="admin-pw-12345", db_uri=db_uri
+    )
     client = next(yield_from)
     try:
         admin = _login(client, "admin", "admin-pw-12345")
@@ -260,10 +268,10 @@ async def test_connected_host_cannot_launch_after_reset_until_it_reconnects(setu
     from asgiref.testing import ApplicationCommunicator
 
     from omnigent.errors import OmnigentError
+    from tests.server.helpers import wait_for_tunnel_registration
     from tests.server.integration.test_host_tunnel_route import (
         _make_hello,
         _managed_scope,
-        _wait_registered,
         _websocket_scope,
     )
 
@@ -298,7 +306,7 @@ async def test_connected_host_cannot_launch_after_reset_until_it_reconnects(setu
         response = await connection.receive_output(timeout=5)
         assert response["type"] == "websocket.accept", response
         await connection.send_input({"type": "websocket.receive", "text": _make_hello()})
-        await asyncio.wait_for(_wait_registered(registry, host_id), timeout=5)
+        await wait_for_tunnel_registration(connection, registry, host_id)
 
     async def disconnect(connection: ApplicationCommunicator) -> None:
         await connection.send_input({"type": "websocket.disconnect", "code": 1000})
@@ -552,9 +560,9 @@ async def test_accounts_host_handshake_revalidates_each_connection(setup_app):
 
     from asgiref.testing import ApplicationCommunicator
 
+    from tests.server.helpers import wait_for_tunnel_registration
     from tests.server.integration.test_host_tunnel_route import (
         _make_hello,
-        _wait_registered,
         _websocket_scope,
     )
 
@@ -581,7 +589,7 @@ async def test_accounts_host_handshake_revalidates_each_connection(setup_app):
         assert response["type"] == "websocket.accept", response
         await connection.send_input({"type": "websocket.receive", "text": _make_hello()})
         registry = admin.app.state.host_registry
-        await asyncio.wait_for(_wait_registered(registry, host_id), timeout=5)
+        await wait_for_tunnel_registration(connection, registry, host_id)
         assert registry.get(host_id).account_generation == generation
         assert checked == [generation]
     finally:
@@ -887,7 +895,9 @@ async def test_stale_schedule_cannot_contact_replacement_host(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("admitted", [False, True])
-async def test_scheduled_dispatch_obeys_revocation_boundary(setup_app, monkeypatch, admitted):
+async def test_scheduled_dispatch_obeys_revocation_boundary(
+    setup_app, monkeypatch, admitted, db_uri
+):
     import asyncio
     import json
     import uuid
@@ -918,7 +928,7 @@ async def test_scheduled_dispatch_obeys_revocation_boundary(setup_app, monkeypat
             HostHelloFrame(version="0.15.0", frame_protocol_version=1, name="review-host"),
             "alice",
         )
-    tasks = SqlAlchemyScheduledTaskStore(str(stores["account_store"]._engine.url))
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
     task = tasks.create(
         uuid.uuid4().hex,
         "review-fire",
@@ -1324,10 +1334,6 @@ async def test_existing_session_transfers_between_hosts(setup_app, workflow):
     from omnigent.host.daemon_launch import launch_or_reuse_daemon_runner
     from omnigent.host.frames import HostHelloFrame, encode_host_frame
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
-    from tests.server.integration.test_session_host_launch import (
-        _serve_one_launch,
-        _websocket_scope,
-    )
 
     admin, alice, stores, _ = setup_app
     app = admin.app
@@ -1428,6 +1434,19 @@ async def test_existing_session_transfers_between_hosts(setup_app, workflow):
                     await comm.wait(timeout=10)
 
 
+def _replace_alice(admin: TestClient) -> TestClient:
+    """Delete alice and register a different account under the same name."""
+    assert admin.delete("/auth/users/alice").status_code == 204
+    invite = admin.post("/auth/invite", json={}).json()["token"]
+    replacement = TestClient(admin.app)
+    registered = replacement.post(
+        "/auth/register",
+        json={"invite": invite, "username": "alice", "password": "replacement-password-1234"},
+    )
+    assert registered.status_code == 200, registered.text
+    return replacement
+
+
 @pytest.mark.parametrize("operation", ["reset", "share_lookup", "share_ensure", "share_grant"])
 def test_target_write_cannot_cross_registration(setup_app, monkeypatch, operation):
     admin, _, stores, _ = setup_app
@@ -1464,20 +1483,7 @@ def test_target_write_cannot_cross_registration(setup_app, monkeypatch, operatio
             )
         try:
             assert reached.wait(15)
-            assert admin.delete("/auth/users/alice").status_code == 204
-            invite = admin.post("/auth/invite", json={}).json()["token"]
-            replacement = TestClient(admin.app)
-            assert (
-                replacement.post(
-                    "/auth/register",
-                    json={
-                        "invite": invite,
-                        "username": "alice",
-                        "password": "replacement-password-1234",
-                    },
-                ).status_code
-                == 200
-            )
+            replacement = _replace_alice(admin)
         finally:
             resume.set()
         response = pending.result(timeout=15)
@@ -1491,6 +1497,115 @@ def test_target_write_cannot_cross_registration(setup_app, monkeypatch, operatio
         == 200
     )
     assert stores["permission_store"].get("alice", session_id) is None
+
+
+def _create_schedule(admin: TestClient) -> str:
+    created = admin.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "shared schedule",
+            "prompt": "hello",
+            "rrule": "FREQ=DAILY;BYHOUR=9",
+            "agent_id": create_session(admin).json()["agent_id"],
+            "timezone": "UTC",
+        },
+    )
+    assert created.status_code == 200, created.text
+    return created.json()["id"]
+
+
+def _replace_alice_during(admin, reached, resume, method, url, **kwargs):
+    """Send the request as *admin*, and replace alice once it sets *reached*."""
+    requester = TestClient(admin.app)
+    requester.cookies.update(admin.cookies)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(requester.request, method, url, **kwargs)
+        try:
+            assert reached.wait(15)
+            _replace_alice(admin)
+        finally:
+            resume.set()
+        return pending.result(timeout=15)
+
+
+@pytest.mark.parametrize("setup_app", [True], indirect=True)
+@pytest.mark.parametrize("method", ["ensure_user", "grant_for_scheduled_task"])
+def test_automation_share_cannot_cross_registration(setup_app, monkeypatch, method):
+    admin, _, stores, _ = setup_app
+    task_id = _create_schedule(admin)
+    permissions = stores["permission_store"]
+    original = getattr(permissions, method)
+    reached, resume = Event(), Event()
+
+    def paused(user_id, *args, **kwargs):
+        if user_id == "alice":
+            reached.set()
+            assert resume.wait(15)
+        return original(user_id, *args, **kwargs)
+
+    monkeypatch.setattr(permissions, method, paused)
+    response = _replace_alice_during(
+        admin,
+        reached,
+        resume,
+        "PUT",
+        f"/v1/scheduled-tasks/{task_id}/permissions",
+        json={"user_id": "alice", "level": 1},
+    )
+    # The grant was meant for the deleted account, not the new one.
+    assert response.status_code == 409, response.text
+    assert permissions.list_for_scheduled_task(task_id) == ([], None)
+
+
+@pytest.mark.parametrize("setup_app", [True], indirect=True)
+@pytest.mark.parametrize("replaced_after", ["spelling_lookup", "grant_lookup", "grant_delete"])
+def test_a_failed_automation_revoke_restores_no_grant_to_a_replaced_account(
+    setup_app, monkeypatch, replaced_after
+):
+    admin, _, stores, _ = setup_app
+    task_id = _create_schedule(admin)
+    shared = admin.put(
+        f"/v1/scheduled-tasks/{task_id}/permissions", json={"user_id": "alice", "level": 1}
+    )
+    assert shared.status_code == 200, shared.text
+    permissions = stores["permission_store"]
+    reached, resume = Event(), Event()
+
+    def pause_once():
+        if not reached.is_set():
+            reached.set()
+            assert resume.wait(15)
+
+    lookup = permissions.resolve_scheduled_task_access
+    delete_grant = permissions.revoke_for_scheduled_task
+    lookups: list[object] = []
+
+    def lookup_then_pause(*args, **kwargs):
+        held = lookup(*args, **kwargs)
+        lookups.append(held)
+        # The DELETE's first lookup picks the spelling; its second finds the grant to delete.
+        if (replaced_after, len(lookups)) in {("spelling_lookup", 1), ("grant_lookup", 2)}:
+            pause_once()
+        return held
+
+    def delete_then_fail(user_id, scheduled_task_id):
+        delete_grant(user_id, scheduled_task_id)
+        if replaced_after == "grant_delete":
+            pause_once()
+        # Committed, but the route sees an error and puts the grant back.
+        raise RuntimeError("connection lost after commit")
+
+    monkeypatch.setattr(permissions, "resolve_scheduled_task_access", lookup_then_pause)
+    monkeypatch.setattr(permissions, "revoke_for_scheduled_task", delete_then_fail)
+    response = _replace_alice_during(
+        admin, reached, resume, "DELETE", f"/v1/scheduled-tasks/{task_id}/permissions/alice"
+    )
+    # Replaced before the grant lookup, the new account holds nothing to remove.
+    assert response.status_code == (204 if replaced_after == "spelling_lookup" else 500), (
+        response.text
+    )
+    # The grant being restored was the deleted account's, not the new one's.
+    assert permissions.list_for_scheduled_task(task_id) == ([], None)
 
 
 @pytest.mark.parametrize("startup_phase", ["unavailable", "loading"])

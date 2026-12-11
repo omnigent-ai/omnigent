@@ -19,8 +19,11 @@ see.
 
 from __future__ import annotations
 
+import base64
+import importlib.util
 import json
 import math
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -76,6 +79,7 @@ RUNNER_LOG_TAIL_HEADING = "--- runner log tail ---"
 # feature simply omits the token (older hosts send no ``capabilities`` at all).
 # The runner intercepts codex ``/side`` and forks an ephemeral side-chat thread:
 CAP_CODEX_SIDE_CHAT = "codex_side_chat"
+CAP_CODEX_SIDE_CHAT_RESUME = "codex_side_chat_resume"
 # The runner starts a codex-native session whose collaboration-mode label is
 # ``plan`` (armed on the New Session screen) in Codex Plan mode:
 CAP_CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
@@ -84,33 +88,80 @@ CAP_MCP_INVENTORY = "mcp_inventory"
 CAP_HARNESS_STARTUP = "harness_startup"
 CAP_PLUGINS = "plugins"
 CAP_SKILL_CONTENT = "skill_content"
+CAP_WORKFLOWS = "workflows"
 CAP_MCP_TOOLS = "mcp_tools"
 CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_HARNESS_ACCOUNTS = "harness_accounts"
 CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
+CAP_TCP_EGRESS = "tcp_egress"
 # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
 CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
+# The host clones a git repository into a new directory (``host.clone_repository``):
+CAP_CLONE_REPOSITORY = "clone_repository"
+# The host answers ``host.workspace_call`` (the workspace API through the server).
+CAP_WORKSPACE_API = "workspace_api"
+# The host's runners accept session messages up to ``SESSION_MESSAGE_MAX_CHARS``
+# (32,000) instead of 8,000, so automations can send long instructions:
+CAP_LONG_SESSION_MESSAGES = "long_session_messages"
+# The host's runners ship the ``import-memory`` framework skill, so the server may
+# list it; an older runner cannot load its content:
+CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# The host accepts ``host.chrome_profile_setup_settings`` and passes the setting
+# to its runners' Chrome browser tab:
+CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
+# The host runs ``host.chrome_profile_setup*`` and ``host.chrome_profile_reset``
+# for its host-owned Chrome:
+CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
+# The host's setup takes a ``start_url`` and runs without a profile setup
+# setting, and its setup status says whether it can open the sign-in window:
+CAP_CHROME_MANUAL_SIGN_IN = "chrome_manual_sign_in"
+# The host reads and saves its own profile setup setting
+# (``host.chrome_profile_setup_config``), which its runners use when the server sends none:
+CAP_CHROME_PROFILE_SETUP_CONFIG = "chrome_profile_setup_config"
+# The host copies the owner's cookies for chosen sites from their everyday
+# Google Chrome into its running host-owned Chrome (``host.chrome_copy_sign_ins``):
+CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+# The host turns its host-owned Chrome on or off without a restart and saves it as
+# ``host.chrome_browser`` (``host.chrome_browser_config``):
+CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
     CAP_CODEX_SIDE_CHAT,
+    CAP_CODEX_SIDE_CHAT_RESUME,
     CAP_CODEX_PLAN_AT_LAUNCH,
     CAP_FILESYSTEM_ATTACHMENTS,
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_PLUGINS,
     CAP_SKILL_CONTENT,
+    CAP_WORKFLOWS,
     CAP_MCP_TOOLS,
     CAP_MCP_SERVER_ENABLED,
     CAP_MCP_REGISTRY,
+    CAP_TCP_EGRESS,
     CAP_MCP_INVENTORY,
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_CLONE_REPOSITORY,
+    CAP_LONG_SESSION_MESSAGES,
+    CAP_MEMORY_IMPORT_SKILL,
+    CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_FLOW,
+    CAP_CHROME_MANUAL_SIGN_IN,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
+    CAP_CHROME_BROWSER_CONFIG,
 ]
+# The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
+if sys.platform == "darwin":
+    HOST_CAPABILITIES.append(CAP_CHROME_COPY_SIGN_INS)
+# The workspace API needs the optional `omnigent[workspace-api]` extra.
+if importlib.util.find_spec("connectrpc") is not None:
+    HOST_CAPABILITIES.append(CAP_WORKSPACE_API)
 
 # Server capabilities, advertised on the tunnel's WebSocket upgrade response (the
 # server sends no frame before the host's hello). Older servers send no header.
@@ -118,7 +169,8 @@ SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
 # The server accepts ``"tmux-unavailable"`` readiness. An older server's live
 # readiness decoder rejects the whole frame for it, so hosts down-map it to True.
 SERVER_CAP_TMUX_READINESS = "tmux_readiness"
-SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS]
+SERVER_CAP_DISK_STATUS = "disk_status"
+SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_DISK_STATUS]
 
 
 def parse_server_capabilities(header_value: str | None) -> frozenset[str]:
@@ -217,9 +269,11 @@ def classify_launch_refusal(
 class HostFrameKind(str, Enum):
     """All host frame kinds; the value is the JSON wire string."""
 
+    RECOVER_SESSIONS = "host.recover_sessions"
     HELLO = "host.hello"
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
+    DISK_STATUS = "host.disk_status"
     LAUNCH_RUNNER = "host.launch_runner"
     LAUNCH_RUNNER_RESULT = "host.launch_runner_result"
     STOP_RUNNER = "host.stop_runner"
@@ -239,6 +293,8 @@ class HostFrameKind(str, Enum):
     LIST_WORKTREES_RESULT = "host.list_worktrees_result"
     CREATE_DIR = "host.create_dir"
     CREATE_DIR_RESULT = "host.create_dir_result"
+    CLONE_REPOSITORY = "host.clone_repository"
+    CLONE_REPOSITORY_RESULT = "host.clone_repository_result"
     INSTALL_HARNESS = "host.install_harness"
     INSTALL_HARNESS_RESULT = "host.install_harness_result"
     REFRESH_HARNESSES = "host.refresh_harnesses"
@@ -258,6 +314,9 @@ class HostFrameKind(str, Enum):
     DETECT_CREDENTIALS_RESULT = "host.detect_credentials_result"
     FS_REQUEST = "host.fs_request"
     FS_RESULT = "host.fs_result"
+    WORKSPACE_CALL = "host.workspace_call"
+    WORKSPACE_REPLY = "host.workspace_reply"
+    WORKSPACE_CANCEL = "host.workspace_cancel"
     FS_WRITE_REQUEST = "host.fs_write_request"
     MODEL_OPTIONS = "host.model_options"
     MODEL_OPTIONS_RESULT = "host.model_options_result"
@@ -280,6 +339,22 @@ class HostFrameKind(str, Enum):
     IMPORT_LOCAL_SESSION = "host.import_local_session"
     IMPORT_LOCAL_SESSION_CHUNK = "host.import_local_session_chunk"
     IMPORT_LOCAL_DONE = "host.import_local_done"
+    CHROME_PROFILE_SETUP_SETTINGS = "host.chrome_profile_setup_settings"
+    CHROME_PROFILE_SETUP = "host.chrome_profile_setup"
+    CHROME_PROFILE_SETUP_RESULT = "host.chrome_profile_setup_result"
+    CHROME_PROFILE_SETUP_CANCEL = "host.chrome_profile_setup_cancel"
+    CHROME_PROFILE_SETUP_CANCEL_RESULT = "host.chrome_profile_setup_cancel_result"
+    CHROME_PROFILE_SETUP_COMPLETED = "host.chrome_profile_setup_completed"
+    CHROME_PROFILE_SETUP_STATUS = "host.chrome_profile_setup_status"
+    CHROME_PROFILE_SETUP_STATUS_RESULT = "host.chrome_profile_setup_status_result"
+    CHROME_PROFILE_RESET = "host.chrome_profile_reset"
+    CHROME_PROFILE_RESET_RESULT = "host.chrome_profile_reset_result"
+    CHROME_PROFILE_SETUP_CONFIG = "host.chrome_profile_setup_config"
+    CHROME_PROFILE_SETUP_CONFIG_RESULT = "host.chrome_profile_setup_config_result"
+    CHROME_COPY_SIGN_INS = "host.chrome_copy_sign_ins"
+    CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
+    CHROME_BROWSER_CONFIG = "host.chrome_browser_config"
+    CHROME_BROWSER_CONFIG_RESULT = "host.chrome_browser_config_result"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -320,6 +395,14 @@ class HostHelloFrame:
         supported" without a version check.
     :param connection_id: Host-minted identifier for this socket, shared with
         server diagnostics. Absent from older hosts.
+    :param workspace_socket: Path of the host's workspace API socket, e.g.
+        ``"/tmp/omnigent-workspace-ab12/workspace.sock"``. ``None`` when the host
+        serves no direct workspace access.
+    :param workspace_token_key: Key the server signs direct-access tokens with
+        (see :mod:`omnigent.host.workspace_tokens`). Sent with
+        ``workspace_socket``; never logged.
+    :param process_age_ms: Age of the host process at its first hello, e.g.
+        ``850``. ``None`` on a reconnect, or from an older host.
     """
 
     version: str
@@ -334,6 +417,18 @@ class HostHelloFrame:
     installation_id: str | None = None
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
+    workspace_socket: str | None = None
+    workspace_token_key: str | None = field(default=None, repr=False)
+    recover_interrupted_sessions: bool = False
+    workspace_file_mentions: dict[str, bool] | None = None
+    process_age_ms: int | None = None
+
+
+@dataclass
+class HostRecoverSessionsFrame:
+    """Host requests reconciliation after its provider has restored local state."""
+
+    runners: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -367,6 +462,31 @@ class HostHarnessReadinessFrame:
     configured_harnesses: dict[str, HarnessAvailability]
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+
+
+@dataclass
+class HostDiskVolume:
+    """Free space on one filesystem the host writes to.
+
+    :param path: The filesystem's mount point, e.g. ``"/home"``.
+    :param free_bytes: Bytes the host's user can still write.
+    :param total_bytes: The filesystem's size in bytes.
+    """
+
+    path: str
+    free_bytes: int
+    total_bytes: int
+
+
+@dataclass
+class HostDiskStatusFrame:
+    """Host → server: free space on the filesystems holding its home, data and temp dirs.
+
+    Sent on connect and every few minutes, only to a server advertising
+    :data:`SERVER_CAP_DISK_STATUS`.
+    """
+
+    volumes: list[HostDiskVolume]
 
 
 @dataclass
@@ -412,6 +532,7 @@ class HostLaunchRunnerFrame:
     scheduled_run: ScheduledRunLogContext | None = None
     mcp_disabled_servers_active_harnesses: list[str] | None = None
     session_env_handoff_id: str | None = None
+    recovery: bool = False
 
 
 @dataclass
@@ -882,6 +1003,46 @@ class HostCreateDirResultFrame:
 
 
 @dataclass
+class HostCloneRepositoryFrame:
+    """Server → host: clone a git repository into a new directory.
+
+    Backs ``POST /v1/hosts/{id}/repositories/clone``. The host refuses any
+    existing path at ``path`` so a clone never overwrites user files.
+
+    :param request_id: Correlates the result, e.g. ``"req_clone_1"``.
+    :param url: Clone URL, e.g. ``"https://git.example.com/team/app.git"``.
+    :param path: Absolute or tilde-prefixed destination, e.g.
+        ``"~/code/app"``. Its parent must already exist.
+    :param branch: Branch to check out, or ``None`` for the remote default.
+    """
+
+    request_id: str
+    url: str
+    path: str
+    branch: str | None = None
+
+
+@dataclass
+class HostCloneRepositoryResultFrame:
+    """Host → server: outcome of a clone-repository request.
+
+    :param request_id: Correlates to the :class:`HostCloneRepositoryFrame`.
+    :param status: ``"ok"`` or ``"failed"``.
+    :param path: Absolute path of the new checkout on success.
+    :param error: Human-readable failure message, ``None`` on success.
+    :param error_code: Stable failure class: ``"invalid_input"``,
+        ``"clone_destination_conflict"``, ``"clone_timeout"``, or
+        ``"clone_failed"`` for any other git failure.
+    """
+
+    request_id: str
+    status: str
+    path: str | None = None
+    error: str | None = None
+    error_code: str | None = None
+
+
+@dataclass
 class HostInstallHarnessFrame:
     """Server → host: install a harness CLI on the host.
 
@@ -1200,7 +1361,8 @@ class HostFsWriteFrame:
     (``op="github_details_update"``), comments (``op="github_comment_create"``),
     review replies (``op="github_review_thread_reply"``), description attachment uploads
     (``op="github_attachment_upload"``, the file base64-encoded in
-    ``content_base64``), merges (``op="github_merge"``),
+    ``content_base64``), merges (``op="github_merge"``, or ``op="github_merge_as"``
+    with ``account``),
     and disabling auto-merge (``op="github_disable_auto_merge"``), for every git
     provider; the op names are
     stable wire ids. The host runs the mutation against
@@ -1212,7 +1374,8 @@ class HostFsWriteFrame:
         ``"github_prs_update"``, ``"github_labels_update"``,
         ``"github_reviewers_update"``, ``"github_details_update"``, ``"github_comment_create"``,
         ``"github_review_thread_reply"``, ``"github_review_thread_create"``,
-        ``"github_attachment_upload"``, ``"github_merge"``, or ``"github_disable_auto_merge"``.
+        ``"github_attachment_upload"``, ``"github_merge"``, ``"github_merge_as"``, or
+        ``"github_disable_auto_merge"``.
     :param workspace: Absolute path to the session's workspace on the host.
     :param session_id: Session id, for parity with the read frame.
     :param params: Operation-specific arguments, e.g.
@@ -1224,6 +1387,78 @@ class HostFsWriteFrame:
     workspace: str
     session_id: str
     params: _JsonObject = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PullRequestVouch:
+    """The server's word for the pull request a call reads, from the PRs it stores.
+
+    :param server_tracked: The server stores the session's PRs and the call's PR is one of
+        them, so the host serves it even if it never recorded it.
+    :param default_pr_url: The PR a call that names none reads, e.g.
+        ``"https://github.com/example/app/pull/7"``.
+    """
+
+    server_tracked: bool = False
+    default_pr_url: str | None = None
+
+
+@dataclass
+class HostWorkspaceCallFrame:
+    """Server → host: one workspace API call (``omnigent.api.workspace.v1alpha1``).
+
+    :param request_id: Correlates the call's replies.
+    :param workspace: The session's workspace on the host, chosen by the server.
+    :param method: Method name, e.g. ``"ReadFile"``.
+    :param request: The serialized request message.
+    :param session_id: The session the caller was authorized for, on pull request calls.
+        Only the server sets it; a host serves no pull request call without it.
+    :param vouch: The server's vouch for a pull request call's PR, or ``None`` when the
+        server stores none of the session's PRs yet, so the host's own record decides.
+    :param account_rights: Whether a review read may include what the host's account may do
+        and did. The server asks only for the session's owner; an older one never asks.
+    """
+
+    request_id: str
+    workspace: str
+    method: str
+    request: bytes = b""
+    session_id: str | None = None
+    vouch: PullRequestVouch | None = None
+    account_rights: bool = False
+
+
+@dataclass
+class HostWorkspaceCancelFrame:
+    """Server → host: the caller of a streaming read left, so its work can stop.
+
+    Sent only for methods in ``CANCELLABLE_STREAMS``; an older host ignores the kind.
+
+    :param request_id: The call to stop.
+    """
+
+    request_id: str
+
+
+@dataclass
+class HostWorkspaceReplyFrame:
+    """Host → server: one response message of a workspace call, or its end.
+
+    :param request_id: The call this answers.
+    :param message: A serialized response message, or ``None``.
+    :param done: Whether this is the call's last frame.
+    :param error_code: On a failed call's last frame, its Connect code, e.g. ``"not_found"``.
+    :param error_message: The failure's message.
+    :param error_reason: A refused pull request call's machine-readable reason, e.g.
+        ``"comment_changed"``; ``None`` otherwise, and from hosts that send none.
+    """
+
+    request_id: str
+    message: bytes | None = None
+    done: bool = False
+    error_code: str | None = None
+    error_message: str | None = None
+    error_reason: str | None = None
 
 
 @dataclass
@@ -1290,6 +1525,7 @@ class HostSkillsFrame:
     agent_version: str | None = None
     sub_agent_name: str | None = None
     skills_filter: str | list[str] = "all"
+    workflows_enabled: bool = False
 
 
 @dataclass
@@ -1550,10 +1786,254 @@ class HostImportLocalDoneFrame:
     failures: list[_JsonObject] = field(default_factory=list)
 
 
+@dataclass
+class HostChromeProfileSetupSettingsFrame:
+    """Server → host, once on connect: the deployment's Chrome browser profile setup.
+
+    Sent only to hosts advertising :data:`CAP_CHROME_PROFILE_SETUP`, and only
+    when the server has a setting. It replaces any setting from the host's own
+    environment for runners spawned afterwards.
+
+    :param profile_setup: The ``ChromeBrowserProfileSetup`` fields, e.g.
+        ``{"setup_start_url": "https://sso.example.com/", ...}``.
+    """
+
+    profile_setup: _JsonObject
+
+
+@dataclass
+class HostChromeProfileSetupFrame:
+    """Server → host: start signing the host-owned Chrome's profile in.
+
+    :param request_id: Correlates the result, e.g. ``"9f2c41d0a7b3e6c5"``.
+    :param setup_id: Server-assigned id the completion frame carries back.
+    :param session_id: The session whose owner asked, e.g. ``"conv_abc123"``.
+    :param start_url: The http(s) page the sign-in window opens at, in place of
+        the setting's ``setup_start_url``; with it, setup runs without a setting.
+        Sent only to hosts advertising :data:`CAP_CHROME_MANUAL_SIGN_IN`.
+    """
+
+    request_id: str
+    setup_id: str
+    session_id: str
+    start_url: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupResultFrame:
+    """Host → server: whether setup started.
+
+    :param status: ``"started"``, ``"already_running"`` (*setup_id* names the
+        running one), ``"rate_limited"`` or ``"unavailable"``.
+    :param error: A fixed, user-facing reason when it didn't start.
+    :param close_when_done: The running setup ends when its window closes signed in.
+    """
+
+    request_id: str
+    status: str
+    setup_id: str | None = None
+    error: str | None = None
+    close_when_done: bool = False
+
+
+@dataclass
+class HostChromeProfileSetupCancelFrame:
+    """Server → host: stop a running setup and relaunch Chrome as it was.
+
+    :param setup_id: The setup to stop; ``None`` stops whichever is running.
+    """
+
+    request_id: str
+    setup_id: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupCancelResultFrame:
+    """Host → server: ``"ok"`` or ``"not_found"``."""
+
+    request_id: str
+    status: str
+    error: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupCompletedFrame:
+    """Host → server, unsolicited: how a setup ended.
+
+    :param reason: A fixed failure code when *success* is false, e.g.
+        ``"abandoned"`` or ``"window_closed"``; never a page URL.
+    :param message: The user-facing text for *reason*.
+    """
+
+    setup_id: str
+    success: bool
+    reason: str | None = None
+    message: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupStatusFrame:
+    """Server → host: report the host's current setup state."""
+
+    request_id: str
+
+
+@dataclass
+class HostChromeProfileSetupStatusResultFrame:
+    """Host → server: the running setup, if any, and the host's state file's setup state.
+
+    :param state: ``"idle"``, ``"setting_up"`` or ``"setup_failed"``.
+    :param message: The fixed, user-facing text for *state*, if any.
+    :param setup_completed_at: ISO-8601 UTC time setup last finished.
+    :param sign_in_available: Whether the host can open a sign-in window, so the tab
+        may offer one; always false from a host without :data:`CAP_CHROME_MANUAL_SIGN_IN`.
+    """
+
+    request_id: str
+    status: str
+    setup_id: str | None = None
+    state: str | None = None
+    started_by_session: str | None = None
+    message: str | None = None
+    setup_completed_at: str | None = None
+    error: str | None = None
+    sign_in_available: bool = False
+
+
+@dataclass
+class HostChromeProfileResetFrame:
+    """Server → host: delete the host-owned Chrome's profile and relaunch it signed out."""
+
+    request_id: str
+    session_id: str
+
+
+@dataclass
+class HostChromeProfileResetResultFrame:
+    """Host → server: ``"ok"``, ``"busy"`` (setup is running) or ``"unavailable"``."""
+
+    request_id: str
+    status: str
+    error: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupConfigFrame:
+    """Server → host: read the host's saved profile setup setting, or save one.
+
+    :param save: Replace the saved setting with *profile_setup*; read it otherwise.
+    :param profile_setup: The ``ChromeBrowserProfileSetup`` fields to save, or
+        ``None`` to remove the saved setting.
+    """
+
+    request_id: str
+    save: bool = False
+    profile_setup: _JsonObject | None = None
+
+
+@dataclass
+class HostChromeProfileSetupConfigResultFrame:
+    """Host → server: the saved setting after the read or save.
+
+    :param status: ``"ok"``, ``"invalid"`` (the setting to save was rejected) or ``"failed"``.
+    :param profile_setup: The saved setting, or ``None`` when there is none.
+    :param environment: The setting from the host's own environment variable, which
+        applies when nothing is saved, or ``None``.
+    """
+
+    request_id: str
+    status: str
+    profile_setup: _JsonObject | None = None
+    error: str | None = None
+    environment: _JsonObject | None = None
+
+
+@dataclass
+class HostChromeBrowserConfigFrame:
+    """Server → host: read whether the host runs its own Chrome, or turn it on or off.
+
+    :param save: Turn host-owned Chrome to *enabled* and save it; read it otherwise.
+    """
+
+    request_id: str
+    save: bool = False
+    enabled: bool = False
+
+
+@dataclass
+class HostChromeBrowserConfigResultFrame:
+    """Host → server: host-owned Chrome's state after the read or change.
+
+    :param status: ``"ok"``, ``"busy"`` (setup or a copy holds Chrome), ``"unavailable"``
+        (Chrome isn't installed, or another host owns the profile) or ``"failed"`` (the host
+        couldn't record that Chrome is off, so left it on, or couldn't save config.yaml).
+    :param enabled: Whether the host runs its own Chrome now.
+    :param saved: Whether ``host.chrome_browser: host`` is in its config.yaml.
+    :param requested_by_flag: The host was started with ``--chrome-browser``.
+    :param external: ``OMNIGENT_CHROME_BROWSER_CDP_URL`` points runners at another Chrome.
+    """
+
+    request_id: str
+    status: str
+    enabled: bool = False
+    saved: bool = False
+    requested_by_flag: bool = False
+    external: bool = False
+    error: str | None = None
+
+
+@dataclass
+class HostChromeCopySignInsFrame:
+    """Server → host: copy the owner's cookies from their everyday Chrome, or preview it.
+
+    :param session_id: The session whose owner asked, e.g. ``"conv_abc123"``.
+    :param preview: Only say what a copy would use (profile, the setting's
+        domains) or why it can't run; nothing is read beyond Chrome's ``Local State``.
+    :param domains: Bare domains to copy, e.g. ``["example.com"]``; the host's
+        setting's ``copy_sign_in_domains`` when ``None``.
+    """
+
+    request_id: str
+    session_id: str
+    preview: bool = False
+    domains: list[str] | None = None
+
+
+@dataclass
+class HostChromeCopySignInsResultFrame:
+    """Host → server: how the copy went.
+
+    :param status: ``"ok"``, ``"refused"``, ``"busy"``, ``"invalid"``,
+        ``"unavailable"`` or ``"failed"``.
+    :param reason: For ``refused``, a fixed code such as ``"keychain_denied"``.
+    :param copied: Cookies the host's Chrome holds after the copy.
+    :param domains: Domains copied, or for a preview, the setting's domains.
+    :param domains_copied: Listed domains with a cookie the host's Chrome now holds.
+    :param domains_without_cookies: Listed domains the everyday Chrome had none for.
+    :param domains_rejected: Listed domains with a cookie the host's Chrome didn't keep.
+    :param skipped: Cookies that couldn't be decrypted.
+    :param source_profile: The everyday Chrome profile's name, as Chrome shows it.
+    """
+
+    request_id: str
+    status: str
+    error: str | None = None
+    reason: str | None = None
+    copied: int = 0
+    domains: list[str] = field(default_factory=list)
+    domains_copied: list[str] = field(default_factory=list)
+    domains_without_cookies: list[str] = field(default_factory=list)
+    domains_rejected: list[str] = field(default_factory=list)
+    skipped: int = 0
+    source_profile: str | None = None
+
+
 HostFrame = (
-    HostHelloFrame
+    HostRecoverSessionsFrame
+    | HostHelloFrame
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
+    | HostDiskStatusFrame
     | HostLaunchRunnerFrame
     | HostLaunchRunnerResultFrame
     | HostStopRunnerFrame
@@ -1573,6 +2053,8 @@ HostFrame = (
     | HostListWorktreesResultFrame
     | HostCreateDirFrame
     | HostCreateDirResultFrame
+    | HostCloneRepositoryFrame
+    | HostCloneRepositoryResultFrame
     | HostInstallHarnessFrame
     | HostInstallHarnessResultFrame
     | HostRefreshHarnessesFrame
@@ -1592,6 +2074,9 @@ HostFrame = (
     | HostDetectCredentialsResultFrame
     | HostFsRequestFrame
     | HostFsResultFrame
+    | HostWorkspaceCallFrame
+    | HostWorkspaceCancelFrame
+    | HostWorkspaceReplyFrame
     | HostFsWriteFrame
     | HostModelOptionsFrame
     | HostModelOptionsResultFrame
@@ -1614,6 +2099,22 @@ HostFrame = (
     | HostImportLocalSessionFrame
     | HostImportLocalSessionChunkFrame
     | HostImportLocalDoneFrame
+    | HostChromeProfileSetupSettingsFrame
+    | HostChromeProfileSetupFrame
+    | HostChromeProfileSetupResultFrame
+    | HostChromeProfileSetupCancelFrame
+    | HostChromeProfileSetupCancelResultFrame
+    | HostChromeProfileSetupCompletedFrame
+    | HostChromeProfileSetupStatusFrame
+    | HostChromeProfileSetupStatusResultFrame
+    | HostChromeProfileResetFrame
+    | HostChromeProfileResetResultFrame
+    | HostChromeProfileSetupConfigFrame
+    | HostChromeProfileSetupConfigResultFrame
+    | HostChromeCopySignInsFrame
+    | HostChromeCopySignInsResultFrame
+    | HostChromeBrowserConfigFrame
+    | HostChromeBrowserConfigResultFrame
 )
 
 
@@ -1685,6 +2186,13 @@ def encode_host_frame(frame: HostFrame) -> str:
     :returns: JSON string for the WebSocket text message.
     :raises TypeError: If ``frame`` is not a known host frame type.
     """
+    if isinstance(frame, HostRecoverSessionsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.RECOVER_SESSIONS.value,
+                "runners": list(frame.runners),
+            }
+        )
     if isinstance(frame, HostHelloFrame):
         return _encode_payload(
             {
@@ -1697,10 +2205,20 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "interactive_shells": frame.interactive_shells,
+                "workspace_file_mentions": frame.workspace_file_mentions,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
                 "capabilities": list(frame.capabilities),
                 "connection_id": frame.connection_id,
+                "workspace_socket": frame.workspace_socket,
+                "workspace_token_key": frame.workspace_token_key,
+                "recover_interrupted_sessions": frame.recover_interrupted_sessions,
+                # Omitted when unset, as on the runner hello.
+                **(
+                    {"process_age_ms": frame.process_age_ms}
+                    if frame.process_age_ms is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -1721,6 +2239,16 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "gateway_inference": frame.gateway_inference,
             }
         )
+    if isinstance(frame, HostDiskStatusFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.DISK_STATUS.value,
+                "volumes": [
+                    {"path": v.path, "free_bytes": v.free_bytes, "total_bytes": v.total_bytes}
+                    for v in frame.volumes
+                ],
+            }
+        )
     if isinstance(frame, HostLaunchRunnerFrame):
         payload: dict[str, Any] = {
             "kind": HostFrameKind.LAUNCH_RUNNER.value,
@@ -1738,6 +2266,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             )
         if frame.scheduled_run is not None:
             payload["scheduled_run"] = frame.scheduled_run.model_dump()
+        if frame.recovery:
+            payload["recovery"] = True
         if frame.superseded_runner_ids is not None:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         return _encode_payload(payload)
@@ -1924,6 +2454,27 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "path": frame.path,
                 "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostCloneRepositoryFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CLONE_REPOSITORY.value,
+                "request_id": frame.request_id,
+                "url": frame.url,
+                "path": frame.path,
+                "branch": frame.branch,
+            }
+        )
+    if isinstance(frame, HostCloneRepositoryResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CLONE_REPOSITORY_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "path": frame.path,
+                "error": frame.error,
+                "error_code": frame.error_code,
             }
         )
     if isinstance(frame, HostInstallHarnessFrame):
@@ -2117,6 +2668,47 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "params": frame.params,
             }
         )
+    if isinstance(frame, HostWorkspaceCallFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.WORKSPACE_CALL.value,
+                "request_id": frame.request_id,
+                "workspace": frame.workspace,
+                "method": frame.method,
+                "request": base64.b64encode(frame.request).decode(),
+                # Older hosts ignore these keys, and serve no pull request call.
+                **({"session_id": frame.session_id} if frame.session_id is not None else {}),
+                **(
+                    {
+                        "vouch": {
+                            "server_tracked": frame.vouch.server_tracked,
+                            "default_pr_url": frame.vouch.default_pr_url,
+                        }
+                    }
+                    if frame.vouch is not None
+                    else {}
+                ),
+                **({"account_rights": True} if frame.account_rights else {}),
+            }
+        )
+    if isinstance(frame, HostWorkspaceCancelFrame):
+        return _encode_payload(
+            {"kind": HostFrameKind.WORKSPACE_CANCEL.value, "request_id": frame.request_id}
+        )
+    if isinstance(frame, HostWorkspaceReplyFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.WORKSPACE_REPLY.value,
+                "request_id": frame.request_id,
+                "message": None
+                if frame.message is None
+                else base64.b64encode(frame.message).decode(),
+                "done": frame.done,
+                "error_code": frame.error_code,
+                "error_message": frame.error_message,
+                **({"error_reason": frame.error_reason} if frame.error_reason else {}),
+            }
+        )
     if isinstance(frame, HostFsResultFrame):
         return _encode_payload(
             {
@@ -2160,6 +2752,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "agent_version": frame.agent_version,
                 "sub_agent_name": frame.sub_agent_name,
                 "skills_filter": frame.skills_filter,
+                "workflows_enabled": frame.workflows_enabled,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -2335,6 +2928,169 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "error": frame.error,
                 "failed": frame.failed,
                 "failures": frame.failures,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupSettingsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS.value,
+                "profile_setup": frame.profile_setup,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupFrame):
+        setup_payload: _JsonObject = {
+            "kind": HostFrameKind.CHROME_PROFILE_SETUP.value,
+            "request_id": frame.request_id,
+            "setup_id": frame.setup_id,
+            "session_id": frame.session_id,
+        }
+        if frame.start_url is not None:
+            setup_payload["start_url"] = frame.start_url
+        return _encode_payload(setup_payload)
+    if isinstance(frame, HostChromeProfileSetupResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "setup_id": frame.setup_id,
+                "error": frame.error,
+                "close_when_done": frame.close_when_done,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupCancelFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CANCEL.value,
+                "request_id": frame.request_id,
+                "setup_id": frame.setup_id,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupCancelResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CANCEL_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupCompletedFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_COMPLETED.value,
+                "setup_id": frame.setup_id,
+                "success": frame.success,
+                "reason": frame.reason,
+                "message": frame.message,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupStatusFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_STATUS.value,
+                "request_id": frame.request_id,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupStatusResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_STATUS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "setup_id": frame.setup_id,
+                "state": frame.state,
+                "started_by_session": frame.started_by_session,
+                "message": frame.message,
+                "setup_completed_at": frame.setup_completed_at,
+                "error": frame.error,
+                "sign_in_available": frame.sign_in_available,
+            }
+        )
+    if isinstance(frame, HostChromeProfileResetFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_RESET.value,
+                "request_id": frame.request_id,
+                "session_id": frame.session_id,
+            }
+        )
+    if isinstance(frame, HostChromeProfileResetResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_RESET_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupConfigFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CONFIG.value,
+                "request_id": frame.request_id,
+                "save": frame.save,
+                "profile_setup": frame.profile_setup,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupConfigResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CONFIG_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "profile_setup": frame.profile_setup,
+                "error": frame.error,
+                "environment": frame.environment,
+            }
+        )
+    if isinstance(frame, HostChromeBrowserConfigFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_BROWSER_CONFIG.value,
+                "request_id": frame.request_id,
+                "save": frame.save,
+                "enabled": frame.enabled,
+            }
+        )
+    if isinstance(frame, HostChromeBrowserConfigResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_BROWSER_CONFIG_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "enabled": frame.enabled,
+                "saved": frame.saved,
+                "requested_by_flag": frame.requested_by_flag,
+                "external": frame.external,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeCopySignInsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_COPY_SIGN_INS.value,
+                "request_id": frame.request_id,
+                "session_id": frame.session_id,
+                "preview": frame.preview,
+                "domains": frame.domains,
+            }
+        )
+    if isinstance(frame, HostChromeCopySignInsResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_COPY_SIGN_INS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "error": frame.error,
+                "reason": frame.reason,
+                "copied": frame.copied,
+                "domains": frame.domains,
+                "domains_copied": frame.domains_copied,
+                "domains_without_cookies": frame.domains_without_cookies,
+                "domains_rejected": frame.domains_rejected,
+                "skipped": frame.skipped,
+                "source_profile": frame.source_profile,
             }
         )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
@@ -2568,6 +3324,10 @@ def _decode_known_host_frame(
     :raises ValueError: If the kind is unexpectedly unhandled.
     """
     match kind:
+        case HostFrameKind.RECOVER_SESSIONS:
+            return HostRecoverSessionsFrame(
+                runners=_optional_str_list(msg, "runners"),
+            )
         case HostFrameKind.HELLO:
             return _decode_host_hello(msg)
         case HostFrameKind.CONNECTION_ERROR:
@@ -2576,6 +3336,8 @@ def _decode_known_host_frame(
                 error=_required_str(msg, "error"),
                 retryable=_required_bool(msg, "retryable"),
             )
+        case HostFrameKind.DISK_STATUS:
+            return _decode_disk_status(msg)
         case HostFrameKind.HARNESS_READINESS:
             return _decode_harness_readiness(msg)
         case HostFrameKind.LAUNCH_RUNNER:
@@ -2616,6 +3378,10 @@ def _decode_known_host_frame(
             return _decode_create_dir(msg)
         case HostFrameKind.CREATE_DIR_RESULT:
             return _decode_create_dir_result(msg)
+        case HostFrameKind.CLONE_REPOSITORY:
+            return _decode_clone_repository(msg)
+        case HostFrameKind.CLONE_REPOSITORY_RESULT:
+            return _decode_clone_repository_result(msg)
         case HostFrameKind.INSTALL_HARNESS:
             return _decode_install_harness(msg)
         case HostFrameKind.INSTALL_HARNESS_RESULT:
@@ -2699,6 +3465,28 @@ def _decode_known_host_frame(
             return _decode_fs_request(msg)
         case HostFrameKind.FS_RESULT:
             return _decode_fs_result(msg)
+        case HostFrameKind.WORKSPACE_CALL:
+            return HostWorkspaceCallFrame(
+                request_id=_required_str(msg, "request_id"),
+                workspace=_required_str(msg, "workspace"),
+                method=_required_str(msg, "method"),
+                request=base64.b64decode(_optional_nullable_str(msg, "request") or ""),
+                session_id=_optional_nullable_str(msg, "session_id"),
+                vouch=_optional_pull_request_vouch(msg, "vouch"),
+                account_rights=_optional_bool(msg, "account_rights"),
+            )
+        case HostFrameKind.WORKSPACE_CANCEL:
+            return HostWorkspaceCancelFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.WORKSPACE_REPLY:
+            message = _optional_nullable_str(msg, "message")
+            return HostWorkspaceReplyFrame(
+                request_id=_required_str(msg, "request_id"),
+                message=None if message is None else base64.b64decode(message),
+                done=_optional_bool(msg, "done"),
+                error_code=_optional_nullable_str(msg, "error_code"),
+                error_message=_optional_nullable_str(msg, "error_message"),
+                error_reason=_optional_nullable_str(msg, "error_reason"),
+            )
         case HostFrameKind.FS_WRITE_REQUEST:
             return _decode_fs_write_request(msg)
         case HostFrameKind.MODEL_OPTIONS:
@@ -2723,6 +3511,7 @@ def _decode_known_host_frame(
                 agent_version=_optional_nullable_str(msg, "agent_version"),
                 sub_agent_name=_optional_nullable_str(msg, "sub_agent_name"),
                 skills_filter=skills_filter,
+                workflows_enabled=msg.get("workflows_enabled") is True,
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
@@ -2799,6 +3588,124 @@ def _decode_known_host_frame(
             return _decode_import_local_session_chunk(msg)
         case HostFrameKind.IMPORT_LOCAL_DONE:
             return _decode_import_local_done(msg)
+        case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
+            profile_setup = msg.get("profile_setup")
+            if not isinstance(profile_setup, dict):
+                raise ValueError("'profile_setup' must be an object")
+            return HostChromeProfileSetupSettingsFrame(profile_setup=profile_setup)
+        case HostFrameKind.CHROME_PROFILE_SETUP:
+            return HostChromeProfileSetupFrame(
+                request_id=_required_str(msg, "request_id"),
+                setup_id=_required_str(msg, "setup_id"),
+                session_id=_required_str(msg, "session_id"),
+                start_url=_optional_nullable_str(msg, "start_url"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_RESULT:
+            return HostChromeProfileSetupResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                setup_id=_optional_nullable_str(msg, "setup_id"),
+                error=_optional_nullable_str(msg, "error"),
+                close_when_done=_optional_bool(msg, "close_when_done"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL:
+            return HostChromeProfileSetupCancelFrame(
+                request_id=_required_str(msg, "request_id"),
+                setup_id=_optional_nullable_str(msg, "setup_id"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL_RESULT:
+            return HostChromeProfileSetupCancelResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_COMPLETED:
+            return HostChromeProfileSetupCompletedFrame(
+                setup_id=_required_str(msg, "setup_id"),
+                success=_required_bool(msg, "success"),
+                reason=_optional_nullable_str(msg, "reason"),
+                message=_optional_nullable_str(msg, "message"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_STATUS:
+            return HostChromeProfileSetupStatusFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.CHROME_PROFILE_SETUP_STATUS_RESULT:
+            return HostChromeProfileSetupStatusResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                setup_id=_optional_nullable_str(msg, "setup_id"),
+                state=_optional_nullable_str(msg, "state"),
+                started_by_session=_optional_nullable_str(msg, "started_by_session"),
+                message=_optional_nullable_str(msg, "message"),
+                setup_completed_at=_optional_nullable_str(msg, "setup_completed_at"),
+                error=_optional_nullable_str(msg, "error"),
+                sign_in_available=_optional_bool(msg, "sign_in_available"),
+            )
+        case HostFrameKind.CHROME_PROFILE_RESET:
+            return HostChromeProfileResetFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+            )
+        case HostFrameKind.CHROME_PROFILE_RESET_RESULT:
+            return HostChromeProfileResetResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CONFIG:
+            return HostChromeProfileSetupConfigFrame(
+                request_id=_required_str(msg, "request_id"),
+                save=_optional_bool(msg, "save"),
+                profile_setup=_optional_profile_setup(msg),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CONFIG_RESULT:
+            return HostChromeProfileSetupConfigResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                profile_setup=_optional_profile_setup(msg),
+                error=_optional_nullable_str(msg, "error"),
+                environment=_optional_profile_setup(msg, "environment"),
+            )
+        case HostFrameKind.CHROME_BROWSER_CONFIG:
+            return HostChromeBrowserConfigFrame(
+                request_id=_required_str(msg, "request_id"),
+                save=_optional_bool(msg, "save"),
+                enabled=_optional_bool(msg, "enabled"),
+            )
+        case HostFrameKind.CHROME_BROWSER_CONFIG_RESULT:
+            return HostChromeBrowserConfigResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                enabled=_optional_bool(msg, "enabled"),
+                saved=_optional_bool(msg, "saved"),
+                requested_by_flag=_optional_bool(msg, "requested_by_flag"),
+                external=_optional_bool(msg, "external"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_COPY_SIGN_INS:
+            return HostChromeCopySignInsFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+                preview=_optional_bool(msg, "preview"),
+                domains=(
+                    None if msg.get("domains") is None else _optional_str_list(msg, "domains")
+                ),
+            )
+        case HostFrameKind.CHROME_COPY_SIGN_INS_RESULT:
+            copied = _optional_nullable_int(msg, "copied")
+            skipped = _optional_nullable_int(msg, "skipped")
+            return HostChromeCopySignInsResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+                reason=_optional_nullable_str(msg, "reason"),
+                copied=copied if copied is not None else 0,
+                domains=_optional_str_list(msg, "domains"),
+                domains_copied=_optional_str_list(msg, "domains_copied"),
+                domains_without_cookies=_optional_str_list(msg, "domains_without_cookies"),
+                domains_rejected=_optional_str_list(msg, "domains_rejected"),
+                skipped=skipped if skipped is not None else 0,
+                source_profile=_optional_nullable_str(msg, "source_profile"),
+            )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 
 
@@ -2821,10 +3728,16 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
             if msg.get("interactive_shells") is not None
             else None
         ),
+        workspace_file_mentions=optional_str_bool_map(msg, "workspace_file_mentions"),
         telemetry_opt_out=bool(msg.get("telemetry_opt_out", False)),
         installation_id=_optional_nullable_str(msg, "installation_id"),
         capabilities=_optional_str_list(msg, "capabilities"),
         connection_id=_optional_nullable_str(msg, "connection_id"),
+        workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
+        workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
+        recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        # Diagnostic only: a malformed value must not refuse the host.
+        process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
     )
 
 
@@ -2847,6 +3760,38 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
     )
 
 
+DISK_STATUS_MAX_VOLUMES = 64
+_DISK_STATUS_MAX_PATH_CHARS = 4096
+_DISK_STATUS_MAX_BYTES = 2**63 - 1
+
+
+def _decode_disk_status(msg: _JsonObject) -> HostDiskStatusFrame:
+    """Decode a host.disk_status frame."""
+    raw = msg.get("volumes")
+    if not isinstance(raw, list) or len(raw) > DISK_STATUS_MAX_VOLUMES:
+        raise ValueError(f"disk status frame requires at most {DISK_STATUS_MAX_VOLUMES} volumes")
+    volumes = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("disk status volume must be an object")
+        volume = HostDiskVolume(
+            path=_required_str(entry, "path").encode("utf-8", errors="replace").decode("utf-8"),
+            free_bytes=_required_int(entry, "free_bytes"),
+            total_bytes=_required_int(entry, "total_bytes"),
+        )
+        if (
+            not 0 <= volume.free_bytes <= volume.total_bytes <= _DISK_STATUS_MAX_BYTES
+            or volume.total_bytes <= 0
+        ):
+            raise ValueError(
+                "disk status volume sizes must fit signed int64 with a positive total"
+            )
+        if len(volume.path) > _DISK_STATUS_MAX_PATH_CHARS:
+            raise ValueError("disk status volume path is too long")
+        volumes.append(volume)
+    return HostDiskStatusFrame(volumes=volumes)
+
+
 def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     """Decode a launch-runner frame.
 
@@ -2858,6 +3803,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         raise ValueError("inference_config must be an object or null")
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
+        recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),
         workspace=_required_str(msg, "workspace"),
         session_id=_optional_nullable_str(msg, "session_id"),
@@ -3188,6 +4134,35 @@ def _decode_create_dir_result(msg: _JsonObject) -> HostCreateDirResultFrame:
         status=_required_str(msg, "status"),
         path=_optional_nullable_str(msg, "path"),
         error=_optional_nullable_str(msg, "error"),
+    )
+
+
+def _decode_clone_repository(msg: _JsonObject) -> HostCloneRepositoryFrame:
+    """Decode a host.clone_repository request frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.clone_repository frame.
+    """
+    return HostCloneRepositoryFrame(
+        request_id=_required_str(msg, "request_id"),
+        url=_required_str(msg, "url"),
+        path=_required_str(msg, "path"),
+        branch=_optional_nullable_str(msg, "branch"),
+    )
+
+
+def _decode_clone_repository_result(msg: _JsonObject) -> HostCloneRepositoryResultFrame:
+    """Decode a host.clone_repository_result frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed host.clone_repository_result frame.
+    """
+    return HostCloneRepositoryResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        path=_optional_nullable_str(msg, "path"),
+        error=_optional_nullable_str(msg, "error"),
+        error_code=_optional_nullable_str(msg, "error_code"),
     )
 
 
@@ -3735,6 +4710,17 @@ def _optional_bool(msg: _JsonObject, key: str) -> bool:
     return val
 
 
+def _optional_profile_setup(msg: _JsonObject, key: str = "profile_setup") -> _JsonObject | None:
+    """Extract an optional profile setup object, ``profile_setup`` by default.
+
+    :raises ValueError: If the field is present and not an object.
+    """
+    value = msg.get(key)
+    if value is not None and not isinstance(value, dict):
+        raise ValueError(f"{key!r} must be an object")
+    return value
+
+
 def _optional_str_list(msg: _JsonObject, key: str) -> list[str]:
     """Return an optional list of strings.
 
@@ -3807,6 +4793,29 @@ def optional_str_bool_map(msg: _JsonObject, key: str) -> dict[str, bool] | None:
     if not isinstance(val, dict):
         return None
     return {k: v for k, v in val.items() if isinstance(k, str) and isinstance(v, bool)}
+
+
+def _optional_pull_request_vouch(msg: _JsonObject, key: str) -> PullRequestVouch | None:
+    """Return a workspace call's vouch, typed strictly: it decides which PRs ``gh`` reads.
+
+    :param msg: Decoded frame object.
+    :param key: Field name, ``"vouch"``.
+    :returns: The vouch, or ``None`` when absent or null. Unknown keys are ignored.
+    :raises ValueError: If it isn't an object, ``server_tracked`` isn't a boolean, or
+        ``default_pr_url`` isn't a string or null.
+    """
+    val = msg.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, dict):
+        raise ValueError(f"frame field must be an object or null: {key!r}")
+    server_tracked = val.get("server_tracked", False)
+    if not isinstance(server_tracked, bool):
+        raise ValueError("frame field must be a boolean: 'vouch.server_tracked'")
+    default_pr_url = val.get("default_pr_url")
+    if default_pr_url is not None and not isinstance(default_pr_url, str):
+        raise ValueError("frame field must be a string or null: 'vouch.default_pr_url'")
+    return PullRequestVouch(server_tracked=server_tracked, default_pr_url=default_pr_url or None)
 
 
 def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:

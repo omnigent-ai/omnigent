@@ -21,6 +21,7 @@ import enum
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -33,6 +34,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from omnigent.models import model_catalog
+from omnigent.util.threaded_auth import ThreadedAuth
 
 if TYPE_CHECKING:
     import configparser
@@ -139,6 +141,9 @@ def _read_databrickscfg(profile: str | None = None) -> DatabricksCredentials | N
        by non-executor callers that only need a one-shot credential
        check.
     """
+    if not _ambient_databricks_config_present():
+        # Importing the SDK costs about a second; skip it when it has nothing to resolve.
+        return None
     try:
         from databricks.sdk.config import Config
     except ImportError:
@@ -187,6 +192,37 @@ def _read_databrickscfg(profile: str | None = None) -> DatabricksCredentials | N
         # today.
         return None
     return DatabricksCredentials(host=host, token=auth.removeprefix("Bearer "))
+
+
+# Model Serving containers authenticate through these, with no config file.
+_MODEL_SERVING_ENV_VARS = frozenset(
+    {
+        "IS_IN_DB_MODEL_SERVING_ENV",
+        "IS_IN_DATABRICKS_MODEL_SERVING_ENV",
+        "DB_MODEL_SERVING_HOST_URL",
+    }
+)
+
+
+def _ambient_databricks_config_present() -> bool:
+    """Return whether the SDK has any source to resolve a workspace from.
+
+    The SDK learns a workspace host only from the config file, a
+    ``DATABRICKS_*`` environment variable (including the runtime's own), or
+    the Model Serving environment, so with none it cannot resolve credentials.
+
+    :returns: ``True`` when the config file exists or such a variable is set.
+    """
+    if any(
+        value and (name.startswith("DATABRICKS_") or name in _MODEL_SERVING_ENV_VARS)
+        for name, value in os.environ.items()
+    ):
+        return True
+    try:
+        return _databrickscfg_path().exists()
+    except (OSError, RuntimeError):
+        # An unresolvable home directory: let the SDK report it.
+        return True
 
 
 def _read_databrickscfg_file_fallback(profile: str | None = None) -> DatabricksCredentials | None:
@@ -277,6 +313,20 @@ def _databricks_sdk_token_command(host: str, profile: str | None) -> str:
     return f"python3 -m omnigent.inner.databricks_token {args}"
 
 
+def _sh_double_quote(value: str) -> str:
+    """Quote *value* as one literal POSIX-shell double-quoted word.
+
+    ``json.dumps`` quoting leaves ``$(...)``, backticks and ``$VAR`` live inside
+    the double quotes, so a profile name or host reaching ``sh -c`` could run
+    commands. Backslash-escaping ``\\``, ``"``, ``$`` and the backtick keeps the
+    word literal while leaving ordinary names (``"oss"``) unchanged.
+
+    :param value: A profile name or workspace host, e.g. ``"oss"``.
+    :returns: The double-quoted word, e.g. ``'"oss"'``.
+    """
+    return '"' + re.sub(r'(["\\$`])', r"\\\1", value) + '"'
+
+
 def databricks_bearer_token_command(
     host: str,
     profile: str | None = None,
@@ -358,7 +408,9 @@ def databricks_bearer_token_command(
     fallbacks.append(_databricks_sdk_token_command(host, profile))
 
     selector = (
-        f"--profile {json.dumps(profile)}" if profile else f"--host {json.dumps(host.rstrip('/'))}"
+        f"--profile {_sh_double_quote(profile)}"
+        if profile
+        else f"--host {_sh_double_quote(host.rstrip('/'))}"
     )
     mint = f"env -u DATABRICKS_CONFIG_PROFILE databricks auth token {selector}"
     fallback = "".join(
@@ -587,7 +639,7 @@ class _UnknownConfigFile(enum.Enum):
 _ConfigFileVersion: TypeAlias = tuple[int, int, int, int] | _UnknownConfigFile | None
 
 
-class _DatabricksBearerAuth(httpx.Auth):
+class _DatabricksBearerAuth(ThreadedAuth):
     """httpx Auth that calls ``Config.authenticate()`` on every HTTP request.
 
     Unlike the snapshot approach (read a token once, set ``api_key``),
@@ -625,6 +677,7 @@ class _DatabricksBearerAuth(httpx.Auth):
         # The config file as it was before this auth was resolved; stamped by
         # :func:`_resolve_databricks_auth`.
         self.resolved_config_file: _ConfigFileVersion = _UnknownConfigFile.UNKNOWN
+        self.resolved_workspace_host: str | None = None
 
     @property
     def profile_name(self) -> str | None:
@@ -705,6 +758,7 @@ def _resolve_databricks_auth(
     config_file = _databrickscfg_fingerprint()
     auth, resolved_host = _discover_databricks_auth(profile, host=host, workspace_id=workspace_id)
     auth.resolved_config_file = config_file
+    auth.resolved_workspace_host = host
     return auth, resolved_host
 
 
@@ -749,6 +803,13 @@ def _discover_databricks_auth(
             raise ValueError("_resolve_databricks_auth takes profile or host, not both")
         return _resolve_databricks_auth_for_host(host, workspace_id=workspace_id)
 
+    profile_flag = f" -p {profile}" if profile else ""
+    if not _ambient_databricks_config_present():
+        # Importing the SDK costs about a second; skip it when it has nothing to resolve.
+        raise DatabricksAuthError(
+            f"Databricks profile {profile!r} is not authenticated. "
+            f"Run: databricks auth login{profile_flag}"
+        )
     try:
         from databricks.sdk.config import Config
     except ImportError as exc:
@@ -788,7 +849,6 @@ def _discover_databricks_auth(
         else:
             cfg = None
     except Exception as exc:
-        profile_flag = f" -p {profile}" if profile else ""
         raise DatabricksAuthError(
             f"Databricks authentication failed for profile {profile!r}. "
             f"Run: databricks auth login{profile_flag}"
@@ -811,7 +871,6 @@ def _discover_databricks_auth(
         )()
         return _DatabricksBearerAuth(static_cfg, profile_name=profile), creds.host
 
-    profile_flag = f" -p {profile}" if profile else ""
     raise DatabricksAuthError(
         f"Databricks profile {profile!r} is not authenticated. "
         f"Run: databricks auth login{profile_flag}"
@@ -986,17 +1045,16 @@ def _databrickscfg_fingerprint() -> tuple[int, int, int, int] | None:
 
 
 class _ReusedDatabricksTokenSource:
-    """Reuse SDK auth, re-resolving it after a mint fails or the config file changes."""
+    """Reuse SDK auth until a mint fails, the config changes, or the workspace changes."""
 
     def __init__(self, server_url: str | None = None, *, host: str | None = None) -> None:
         if server_url is not None and host is not None:
             raise ValueError("_ReusedDatabricksTokenSource takes server_url or host, not both")
         self._server_url = server_url
         self._host = host
-        # The reused auth and the config file version it was resolved from,
-        # replaced as one value so concurrent mints never pair one resolution's
-        # auth with another's version.
-        self._cached: tuple[_DatabricksBearerAuth, _ConfigFileVersion] | None = None
+        # Keep auth, its config version, and its workspace binding together so
+        # concurrent resolutions cannot pair auth with another resolution's state.
+        self._cached: tuple[_DatabricksBearerAuth, _ConfigFileVersion, str | None] | None = None
         self._failure_logged = False
 
     @property
@@ -1005,7 +1063,17 @@ class _ReusedDatabricksTokenSource:
         cached = self._cached
         return cached[0].profile_name if cached is not None else None
 
-    def _resolve(self) -> tuple[_DatabricksBearerAuth, _ConfigFileVersion] | None:
+    def _workspace_host(self) -> str | None:
+        """Return the explicit host or the server's current saved workspace."""
+        if self._host is not None:
+            return self._host
+        if self._server_url:
+            from omnigent.cli_auth import load_databricks_workspace_host
+
+            return load_databricks_workspace_host(self._server_url)
+        return None
+
+    def _resolve(self) -> tuple[_DatabricksBearerAuth, _ConfigFileVersion, str | None] | None:
         """Resolve fresh SDK auth, returning ``None`` on credential failure.
 
         Callers proceed unauthenticated on ``None``, so the failure is logged
@@ -1013,31 +1081,23 @@ class _ReusedDatabricksTokenSource:
         bearer. Only the first failure since the last successful resolution is
         logged, since a failing source is re-resolved on every mint.
 
-        :returns: The auth and the config file version taken before resolving
-            it, so a rewrite that lands mid-resolution still reads as a change
-            on the next mint.
+        :returns: The auth, config version, and workspace taken before resolution,
+            so concurrent config rewrites or logins remain visible on the next mint.
         """
+        workspace_host = self._workspace_host()
         config_file = _databrickscfg_fingerprint()
         try:
-            if self._host is not None:
-                auth = _resolve_databricks_auth(host=self._host)[0]
+            if workspace_host is not None:
+                auth = _resolve_databricks_auth(host=workspace_host)[0]
             else:
-                from omnigent.cli_auth import load_databricks_workspace_host
-
-                workspace_host = (
-                    load_databricks_workspace_host(self._server_url) if self._server_url else None
-                )
-                if workspace_host is not None:
-                    auth = _resolve_databricks_auth(host=workspace_host)[0]
-                else:
-                    auth = _resolve_databricks_auth()[0]
+                auth = _resolve_databricks_auth()[0]
         except (DatabricksAuthError, ImportError, ValueError) as exc:
             if not self._failure_logged:
                 self._failure_logged = True
                 logger.info("Databricks SDK auth unavailable: %s: %s", type(exc).__name__, exc)
             return None
         self._failure_logged = False
-        return auth, config_file
+        return auth, config_file, workspace_host
 
     def current_token(self) -> str | None:
         """Mint a token, resolving auth lazily and retrying once if it is stale.
@@ -1048,7 +1108,11 @@ class _ReusedDatabricksTokenSource:
         would otherwise keep serving the old one until the server rejects it.
         """
         cached = self._cached
-        if cached is not None and _databrickscfg_fingerprint() == cached[1]:
+        if (
+            cached is not None
+            and self._workspace_host() == cached[2]
+            and _databrickscfg_fingerprint() == cached[1]
+        ):
             try:
                 token = cached[0].current_token()
                 if token:
@@ -1076,7 +1140,7 @@ class _ReusedDatabricksTokenSource:
         :param auth: Auth resolved outside this source, e.g. by a recovery
             after the server refused this source's token.
         """
-        self._cached = (auth, auth.resolved_config_file)
+        self._cached = (auth, auth.resolved_config_file, auth.resolved_workspace_host)
         self._failure_logged = False
 
 

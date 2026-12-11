@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal, TypeAlias
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.entities import Conversation
+from omnigent.runner.identity import EXECUTION_SOURCES
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -32,6 +34,27 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     parent_session_id: str | None = None
     root_session_id: str | None = None
     inference_config: dict[str, object] | None = None
+    # Recorded cost of this session alone, excluding sessions it spawned; a
+    # native harness resumes its running cost total from it.
+    own_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+def _own_cost_usd(conversation: Conversation) -> float | None:
+    """
+    Return the session's own recorded cost for the init snapshot.
+
+    :param conversation: Session whose ``session_usage`` holds its own spend,
+        e.g. ``{"total_cost_usd": 1.25}``.
+    :returns: The positive cost in USD, or ``None`` when none is recorded.
+    """
+    cost = (conversation.session_usage or {}).get("total_cost_usd")
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        return None
+    try:
+        value = float(cost)
+    except OverflowError:  # an integer too large for a float
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pydantic uses Any
@@ -51,12 +74,39 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # message, so a recovery turn started from history would process it twice
     # (once from the recovery path, once from the buffered forward).
     suppress_recovery_turn: bool = False
-    # Resume an interrupted child task in its existing native session.
+    # Resume an interrupted task in its existing session.
     resume_interrupted_turn: bool = False
     recovery_id: str | None = None
+    recovery_prompt: str | None = None
+    # Admit host recovery against durable input after local setup finishes.
+    require_recovery_admission: bool = False
     # The relay lets a pane-inferred status only annotate a running turn; an older
     # server would let it reopen one a hook just closed.
     accepts_inferred_status: bool = False
+    # The relay records an ``input_only`` failure under its own response id and
+    # keeps the tracked turn; an older server would end that turn instead.
+    accepts_input_only_failures: bool = False
+    # Whether the server can route. The runner holds no routing backends of
+    # its own, so this is how it learns to advertise ``sys_advise_models``.
+    smart_routing_available: bool = False
+    # Extra instructions from registered features, for native launches. The server sends
+    # the text, or "" to clear it. It leaves the field out when a provider read fails, and
+    # older servers never send it; either way, the runner keeps the text it already has.
+    session_instructions: str | None = None
+    # The session's provenance from the server's ancestry walk. Left out by older
+    # servers and by the builder; the runner reads its absence as "unknown".
+    execution_source: str | None = None
+    # The revision the server stamps on this session's turns, for the spec this init
+    # loads. Left out by older servers; the runner then records none, as before.
+    agent_revision: str | None = None
+
+    @field_validator("execution_source", mode="before")
+    @classmethod
+    def _known_execution_source(cls, value: object) -> str | None:
+        """Read a malformed value as unknown rather than reject the whole init."""
+        if value is None:
+            return None
+        return value if isinstance(value, str) and value in EXECUTION_SOURCES else "unknown"
 
 
 def build_runner_session_init_payload(
@@ -66,12 +116,28 @@ def build_runner_session_init_payload(
     suppress_recovery_turn: bool = False,
     resume_interrupted_turn: bool = False,
     recovery_id: str | None = None,
+    recovery_prompt: str | None = None,
+    require_recovery_admission: bool = False,
+    smart_routing_available: bool | None = None,
+    agent_revision: str | None = None,
 ) -> dict[str, object]:
-    """Build the versioned initialization fields appended to the legacy body."""
+    """Build the versioned initialization fields appended to the legacy body.
+
+    :param agent_revision: The revision the session's turns carry, e.g. the
+        value of ``mcp_selection_revision``. ``None`` leaves the field out.
+
+    :param smart_routing_available: The routing answer to stamp. ``None`` stamps
+        this process's own answer: the builder runs on the server, the only
+        process that can route, so no call site has to remember to pass it.
+    """
     from omnigent.inference_config import snapshot_runtime_config
 
     if conversation.agent_id is None:
         raise ValueError("runner session initialization requires an agent_id")
+    if smart_routing_available is None:
+        from omnigent.runtime import routing_stamp
+
+        smart_routing_available = routing_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -81,7 +147,12 @@ def build_runner_session_init_payload(
         suppress_recovery_turn=suppress_recovery_turn,
         resume_interrupted_turn=resume_interrupted_turn,
         recovery_id=(recovery_id or uuid4().hex) if resume_interrupted_turn else None,
+        recovery_prompt=recovery_prompt,
+        require_recovery_admission=require_recovery_admission,
         accepts_inferred_status=True,
+        accepts_input_only_failures=True,
+        smart_routing_available=smart_routing_available,
+        agent_revision=agent_revision,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
@@ -96,13 +167,21 @@ def build_runner_session_init_payload(
             parent_session_id=conversation.parent_conversation_id,
             root_session_id=conversation.root_conversation_id,
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
+            own_cost_usd=_own_cost_usd(conversation),
         ),
     )
     return {
         "session_id": conversation.id,
         "agent_id": conversation.agent_id,
         "sub_agent_name": conversation.sub_agent_name,
-        SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(mode="json"),
+        # Leave the field out, so that with no provider registered the init message is
+        # exactly what it was before the field existed. with_session_instructions adds
+        # the field when a provider is registered.
+        SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
+            mode="json",
+            exclude={"session_instructions", "execution_source"}
+            | ({"agent_revision"} if agent_revision is None else set()),
+        ),
     }
 
 

@@ -22,12 +22,13 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
 
 import tomlkit
 import websockets
@@ -113,6 +114,7 @@ from omnigent.inner.codex_executor import (
     materialize_codex_provider_config,
     read_codex_model_catalog,
     write_codex_hooks_file,
+    write_launch_model_catalog,
 )
 from omnigent.inner.databricks_executor import (
     _databricks_gateway_host,
@@ -165,6 +167,9 @@ _STDERR_CHUNK_LIMIT = 65536
 _CODEX_STATE_DB_GLOB = "state_*.sqlite"
 _UDS_WEBSOCKET_HANDSHAKE_URI = "ws://localhost/rpc"
 _MAX_WEBSOCKET_MESSAGE_SIZE_BYTES = 128 << 20
+# Disable local keepalive so host stalls do not tear down Codex. A live but
+# deadlocked app-server will no longer time out.
+_APP_SERVER_PING_INTERVAL_SECONDS: float | None = None
 # hooks.json filename written into the private CODEX_HOME registering the
 # Omnigent policy hook. Codex discovers it as a ``user``-layer hook
 # source on every config load (see codex hooks ``discover_handlers``).
@@ -222,6 +227,21 @@ class CodexAppServerSilentStartTimeout(RuntimeError):
         self.recent_stderr_bytes = recent_stderr_bytes
         # Class name of the last failed probe, e.g. ``"ConnectionRefusedError"``.
         self.last_error_type = last_error_type
+
+
+class _CodexAppServerStartupResourceUnavailable(RuntimeError):
+    """The app-server exited before initialization on a temporary resource refusal."""
+
+
+def _startup_resource_unavailable(recent_stderr: Sequence[str]) -> bool:
+    """Recognize fatal local resource errors without retrying unrelated stderr warnings."""
+    for raw_line in recent_stderr:
+        line = raw_line.strip()
+        if line.startswith("Thread spawn failed.: Os {") and "kind: WouldBlock," in line:
+            return True
+        if line.startswith("Error: ") and "Resource temporarily unavailable (os error " in line:
+            return True
+    return False
 
 
 # Codex's whole stderr line when the selected model_provider has no table.
@@ -311,10 +331,14 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Omnigent tools the framework calls on every session's behalf, pre-approved
-#: so codex never raises an interactive prompt for them. The rename keeps a
-#: session's title current, which the framework does unprompted on any session.
-_FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = ("sys_session_rename",)
+#: Pre-approve session self-management so it can run without an interactive prompt.
+# Automation mutations still require Omnigent's server-side human approval.
+_FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
+    "sys_session_compact",
+    "sys_session_rename",
+    "sys_scheduled_task_create",
+    "sys_scheduled_task_update",
+)
 
 #: Additionally pre-approved for an auto-harness Smart Routing session, whose
 #: spawns the router may move onto the counterpart harness family: these four
@@ -1334,6 +1358,7 @@ class CodexAppServerClient:
                 self._ws_url,
                 max_size=_MAX_WEBSOCKET_MESSAGE_SIZE_BYTES,
                 compression=None,
+                ping_interval=_APP_SERVER_PING_INTERVAL_SECONDS,
             )
         else:
             self._ws = await websockets.unix_connect(
@@ -1341,6 +1366,7 @@ class CodexAppServerClient:
                 uri=_UDS_WEBSOCKET_HANDSHAKE_URI,
                 max_size=_MAX_WEBSOCKET_MESSAGE_SIZE_BYTES,
                 compression=None,
+                ping_interval=_APP_SERVER_PING_INTERVAL_SECONDS,
             )
         # Fresh queue per connection so a previous stream's end marker
         # cannot end this connection's consumers.
@@ -1363,6 +1389,11 @@ class CodexAppServerClient:
             },
         )
         await self.notify("initialized")
+
+    def discard_transport(self) -> None:
+        """Abort this client's failed transport without waiting for a close handshake."""
+        if self._ws is not None:
+            self._ws.transport.abort()
 
     async def close(self) -> None:
         """
@@ -1538,9 +1569,12 @@ class CodexAppServerClient:
 
         :returns: None.
         """
-        assert self._ws is not None
+        ws = self._ws
+        assert ws is not None
+        cancelled = False
+        failure: Exception | None = None
         try:
-            async for raw in self._ws:
+            async for raw in ws:
                 if not isinstance(raw, str):
                     continue
                 decoded: object = json.loads(raw)
@@ -1569,7 +1603,34 @@ class CodexAppServerClient:
                         future.set_result(message)
                     continue
                 await self._events.put(message)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except ConnectionClosed:
+            raise
+        except Exception as exc:
+            failure = exc
+            raise
         finally:
+            # Cancellation is our own close(); anything else ends the forwarder,
+            # so record why the stream stopped.
+            if failure is not None:
+                _logger.warning(
+                    "Codex app-server reader failed with the socket still open",
+                    exc_info=(type(failure), failure, failure.__traceback__),
+                    extra=debug_event("codex_app_server_reader_failed"),
+                )
+            elif not cancelled:
+                _logger.warning(
+                    "Codex app-server connection closed: code=%s reason=%r",
+                    ws.close_code,
+                    ws.close_reason,
+                    extra=debug_event(
+                        "codex_app_server_connection_closed",
+                        close_code=ws.close_code,
+                        close_reason=ws.close_reason,
+                    ),
+                )
             # Wake iter_events() consumers: no further events can arrive.
             self._events.put_nowait(None)
 
@@ -2061,11 +2122,14 @@ async def prepare_codex_provider_config(
     source_home: Path | None = None,
     client_surface: str | None = None,
     app_server_command: tuple[str, ...] = (),
+    allow_discovery: bool = True,
 ) -> list[str]:
     """Materialize provider config, attributing gateway providers Codex inherits.
 
     Credentials are materialized first so they stay out of process arguments. Codex
     resolves inherited providers itself only when Omnigent didn't pick the provider.
+
+    :param allow_discovery: Whether the prepared worker permits the loopback probe.
     """
     overrides = materialize_codex_provider_config(
         codex_home,
@@ -2075,6 +2139,9 @@ async def prepare_codex_provider_config(
         client_surface=client_surface,
     )
     if not _codex_may_inherit_provider(overrides, app_server_command):
+        return overrides
+    if not allow_discovery:
+        _logger.info("Codex provider attribution skipped: discovery requires loopback access")
         return overrides
     executable, *launch_args = app_server_command or (codex_path,)
     try:
@@ -2574,6 +2641,56 @@ class CodexNativeAppServer:
     certificate_failure: CertificateFailure | None = field(default=None, init=False)
     _stderr_diagnostics: CodexStderrDiagnostics | None = field(default=None, init=False)
 
+    def _mcp_launch_context(self) -> tuple[Sequence[str], Path]:
+        """Resolve only supported strict-mode commands before inspecting CLI config."""
+        from omnigent.config import global_config_path
+        from omnigent.host.harness_startup import (
+            env_wrapper_chdir,
+            env_wrapper_command,
+            env_wrapper_environment,
+        )
+        from omnigent.mcp_disabled_servers import McpStrictModeError
+        from omnigent.mcp_inheritance import resolve_mcp_inheritance
+
+        configured = self.app_server_command or (self.codex_path,)
+        executable = configured[0]
+        args = list(configured[1:])
+        cwd = self.cwd
+        if resolve_mcp_inheritance("codex-native").inherit:
+            return tuple(args), cwd
+
+        def refuse() -> NoReturn:
+            raise McpStrictModeError(
+                "codex-native",
+                global_config_path(),
+                "unresolved app-server launch context",
+                problem=(
+                    "strict MCP discovery requires Codex directly or a supported env wrapper "
+                    "that preserves the session's private CODEX_HOME"
+                ),
+            )
+
+        if Path(executable).name == "env":
+            env = {**self.env, "CODEX_HOME": str(self.codex_home)}
+            wrapper = env_wrapper_environment(executable, args, env)
+            command = env_wrapper_command(executable, args, env)
+            if wrapper is None or command is None:
+                refuse()
+            changed = env_wrapper_chdir(executable, args, env)
+            if changed is not None:
+                cwd = (cwd / changed).resolve()
+            effective = dict(env) if wrapper.inherit else {}
+            for name in wrapper.unset:
+                effective.pop(name, None)
+            effective.update(wrapper.variables)
+            home = effective.get("CODEX_HOME")
+            if not home or (cwd / home).resolve() != self.codex_home.resolve():
+                refuse()
+            executable, args = command
+        if Path(executable).name != "codex" and executable != self.codex_path:
+            refuse()
+        return tuple(args), codex_workspace_roots(args, cwd)[0]
+
     async def _spawn_app_server_process(self, resolved_listen: str) -> None:
         """
         Spawn one app-server attempt, for the initial launch or a silent-start respawn.
@@ -2763,6 +2880,22 @@ class CodexNativeAppServer:
             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
             app_server_command=self.app_server_command,
         )
+        if effective_model:
+            launch_catalog = await asyncio.to_thread(
+                write_launch_model_catalog,
+                self.codex_home,
+                effective_model,
+                command=[
+                    *(self.app_server_command or (self.codex_path,)),
+                    *(arg for override in self.config_overrides for arg in ("-c", override)),
+                ],
+                env=self.env,
+                cwd=self.cwd,
+            )
+            if launch_catalog is not None:
+                self.config_overrides.append(
+                    f"model_catalog_json={json.dumps(str(launch_catalog))}"
+                )
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
                 f"Codex CLI {_format_codex_version(codex_version)} is older than "
@@ -2813,12 +2946,14 @@ class CodexNativeAppServer:
             plan_codex_launch,
         )
 
+        mcp_launch_args, mcp_launch_cwd = self._mcp_launch_context()
         mcp_plan = plan_codex_launch(
             self.config_overrides,
             executor="codex-native",
             active_harnesses=self.active_harnesses,
             codex_home=self.codex_home,
-            cwd=self.cwd,
+            cwd=mcp_launch_cwd,
+            launch_args=mcp_launch_args,
         )
         self.config_overrides = list(mcp_plan.config_overrides)
         await self._spawn_app_server_process(resolved_listen)
@@ -2839,6 +2974,8 @@ class CodexNativeAppServer:
             try:
                 try:
                     startup_client = await self._wait_until_ready()
+                except _CodexAppServerStartupResourceUnavailable:
+                    raise
                 except Exception:
                     fallback = mcp_plan.overrides_after_early_exit()
                     if (
@@ -2856,20 +2993,36 @@ class CodexNativeAppServer:
                         self.socket_path.unlink(missing_ok=True)
                     await self._spawn_app_server_process(resolved_listen)
                     startup_client = await self._wait_until_ready()
-            except CodexAppServerSilentStartTimeout as silent:
-                # A fresh app-server can stall before initialization; a second spawn
-                # can recover. Reuse the transport: callers captured the listen
-                # URL before start() and hand it to the TUI, forwarder and bridge.
+            except (
+                CodexAppServerSilentStartTimeout,
+                _CodexAppServerStartupResourceUnavailable,
+            ) as transient:
+                silent = isinstance(transient, CodexAppServerSilentStartTimeout)
+                retry_details: dict[str, object] = {
+                    "recent_stderr_bytes": sum(
+                        len(line.encode("utf-8")) for line in (self.recent_stderr or [])
+                    )
+                }
+                if isinstance(transient, CodexAppServerSilentStartTimeout):
+                    retry_details.update(
+                        recent_stderr_bytes=transient.recent_stderr_bytes,
+                        last_error_type=transient.last_error_type,
+                    )
+                # No caller can start a turn before initialization. Keep the
+                # transport callers already captured when replacing this child.
                 with contextlib.suppress(Exception):  # diagnostics never block recovery
                     _logger.warning(
-                        "Codex app-server never initialized and is still running "
-                        "(recent_stderr_bytes=%d); respawning it once on the same transport",
-                        silent.recent_stderr_bytes,
+                        "%s (recent_stderr_bytes=%d); respawning it once on the same transport",
+                        "Codex app-server never initialized and is still running"
+                        if silent
+                        else "Codex app-server exited while startup resources were unavailable",
+                        retry_details["recent_stderr_bytes"],
                         extra=self._startup_snapshot_event(
-                            "codex_app_server_silent_start_respawn",
-                            silent,
-                            recent_stderr_bytes=silent.recent_stderr_bytes,
-                            last_error_type=silent.last_error_type,
+                            "codex_app_server_silent_start_respawn"
+                            if silent
+                            else "codex_app_server_resource_start_respawn",
+                            transient,
+                            **retry_details,
                         ),
                     )
                 await self.close()
@@ -2880,12 +3033,17 @@ class CodexNativeAppServer:
                 if resolved_listen.startswith("unix://"):
                     with contextlib.suppress(FileNotFoundError):
                         self.socket_path.unlink()
+                if not silent:
+                    await asyncio.sleep(0.5)
                 await self._spawn_app_server_process(resolved_listen)
-                # The second spawn gets its own full readiness budget; a second
-                # silent timeout is final.
+                # The replacement gets a full readiness budget; another
+                # retryable failure is final, even if its cause differs.
                 try:
                     startup_client = await self._wait_until_ready()
-                except CodexAppServerSilentStartTimeout as second:
+                except (
+                    CodexAppServerSilentStartTimeout,
+                    _CodexAppServerStartupResourceUnavailable,
+                ) as second:
                     raise RuntimeError(str(second)) from second
             try:
                 # Standalone CLI launches may have no shared catalog snapshot.
@@ -3214,6 +3372,8 @@ class CodexNativeAppServer:
             respawns it once.
         :raises CodexModelProviderMissingError: If the app-server exits because
             its config selects an undefined model provider.
+        :raises _CodexAppServerStartupResourceUnavailable: If initialization
+            exits on an explicit temporary resource refusal.
         :raises RuntimeError: If the app-server exits early.
         """
         loop = asyncio.get_running_loop()
@@ -3221,6 +3381,9 @@ class CodexNativeAppServer:
         last_error: Exception | None = None
         while loop.time() < deadline:
             if self.proc is not None and self.proc.returncode is not None:
+                if self.stderr_task is not None:
+                    # Buffered fatal output may still be waiting in the pipe.
+                    await asyncio.wait({self.stderr_task}, timeout=1.0)
                 recent_stderr = self.recent_stderr or []
                 provider = _missing_model_provider(recent_stderr)
                 if provider is not None:
@@ -3228,7 +3391,10 @@ class CodexNativeAppServer:
                         provider, _codex_home_config_source_from_env() / "config.toml"
                     )
                 detail = " | ".join(recent_stderr[-5:])
-                raise RuntimeError(f"Codex app-server exited early: {detail}")
+                message = f"Codex app-server exited early: {detail}"
+                if _startup_resource_unavailable(recent_stderr):
+                    raise _CodexAppServerStartupResourceUnavailable(message)
+                raise RuntimeError(message)
             client: CodexAppServerClient | None = None
             try:
                 if self.listen_url and self.listen_url.startswith("ws://"):
@@ -4103,6 +4269,30 @@ def databricks_profile_codex_models(profile: str) -> DatabricksCodexModelListing
 
 
 def _databricks_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
+    """List codex-servable ids in Codex's preference order; empty when no listing reads."""
+    from omnigent.models.databricks_model_discovery import order_by_codex_catalog
+
+    listing = _databricks_listed_codex_models(host, profile)
+    if not listing.ids:
+        return listing
+    return DatabricksCodexModelListing(
+        order_by_codex_catalog(listing.ids, _codex_catalog_models()), cached=listing.cached
+    )
+
+
+def _codex_catalog_models() -> list[object]:
+    """Return the installed Codex's catalog rows, or ``[]`` when they cannot be read."""
+    codex_path = _find_codex_cli()
+    if codex_path is None:
+        return []
+    catalog = read_codex_model_catalog(
+        codex_path, _codex_home_config_source_from_env(), timeout=5.0
+    )
+    models = catalog.get("models") if catalog else None
+    return models if isinstance(models, list) else []
+
+
+def _databricks_listed_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
     """List codex-servable ids live, then from ucode's cached copy; empty when neither reads."""
     from omnigent.models.databricks_model_discovery import discover_databricks_codex_models
 
@@ -4254,8 +4444,10 @@ def build_codex_native_server(
         pinned_model = codex_spawn_model(databricks.model) or databricks.model
     if extra_config_overrides:
         config_overrides.extend(extra_config_overrides)
-    # The --remote TUI's launch args do not configure this app-server's MCP tools.
+    # The --remote TUI's launch args do not configure this app-server's MCP tools
+    # or context window, which govern the turns it runs.
     config_overrides.extend(codex_mcp_tool_approval_overrides(terminal_launch_args))
+    config_overrides.extend(codex_model_window_overrides(terminal_launch_args))
     if bypass_sandbox:
         # Mirror the --remote TUI's --dangerously-bypass-approvals-and-sandbox
         # on the app-server threads: never prompt for approval, and run
@@ -5141,20 +5333,11 @@ def _codex_config_string(raw_value: str) -> str:
     return value if isinstance(value, str) else ""
 
 
-def codex_mcp_tool_approval_overrides(
+def _codex_config_assignments(
     terminal_launch_args: Sequence[str] | None,
-) -> list[str]:
-    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` tools.
-
-    These ``mcp_servers.omnigent.tools.<tool>.approval_mode`` assignments must
-    also reach the app-server that runs web-chat turns. Other MCP servers,
-    config keys, and the global approval policy are left untouched.
-
-    :param terminal_launch_args: Persisted Codex launch arguments.
-    :returns: ``-c`` assignment strings for :func:`build_codex_native_server`.
-    """
+) -> Iterator[tuple[str, str]]:
+    """Yield each ``-c``/``--config`` assignment in the launch args as ``(key, raw_value)``."""
     args = canonical_codex_launch_args(terminal_launch_args or ())
-    modes: dict[str, str | None] = {}
     index = 0
     while index < len(args):
         arg = args[index]
@@ -5168,13 +5351,60 @@ def codex_mcp_tool_approval_overrides(
             assignment = arg.split("=", 1)[1]
         if assignment is not None:
             key, _, raw_value = assignment.partition("=")
-            key = key.strip()
-            # Codex applies overrides in order: a later key or parent-table assignment wins.
-            for tracked_key in [tracked for tracked in modes if tracked.startswith(f"{key}.")]:
-                del modes[tracked_key]
-            if re.fullmatch(r"mcp_servers\.omnigent\.tools\.sys_[a-z_]+\.approval_mode", key):
-                modes[key] = _codex_config_string(raw_value)
+            yield key.strip(), raw_value
         index += 1
+
+
+# Model-window keys sized per session: the thread's context window and the
+# token count that triggers auto-compaction.
+_CODEX_MODEL_WINDOW_KEYS = ("model_context_window", "model_auto_compact_token_limit")
+
+
+def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> list[str]:
+    """Return the launch args' context-window overrides for the app-server.
+
+    The ``--remote`` TUI does not run turns, so a ``-c model_context_window=N``
+    on its argv alone leaves the thread at the model catalog's default window.
+    Only positive integers are carried; the last assignment of a key wins.
+
+    :param terminal_launch_args: Persisted Codex launch arguments, e.g.
+        ``["-c", "model_context_window=872000"]``.
+    :returns: ``-c`` assignment strings, e.g. ``["model_context_window=872000"]``.
+    """
+    windows: dict[str, int] = {}
+    for key, raw_value in _codex_config_assignments(terminal_launch_args):
+        if key not in _CODEX_MODEL_WINDOW_KEYS:
+            continue
+        try:
+            value = tomlkit.parse(f"value = {raw_value}")["value"]
+        except Exception:  # noqa: BLE001 - not a TOML value; Codex would reject it too.
+            value = None
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            windows[key] = int(value)
+        else:
+            windows.pop(key, None)
+    return [f"{key}={value}" for key, value in windows.items()]
+
+
+def codex_mcp_tool_approval_overrides(
+    terminal_launch_args: Sequence[str] | None,
+) -> list[str]:
+    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` tools.
+
+    These ``mcp_servers.omnigent.tools.<tool>.approval_mode`` assignments must
+    also reach the app-server that runs web-chat turns. Other MCP servers,
+    config keys, and the global approval policy are left untouched.
+
+    :param terminal_launch_args: Persisted Codex launch arguments.
+    :returns: ``-c`` assignment strings for :func:`build_codex_native_server`.
+    """
+    modes: dict[str, str | None] = {}
+    for key, raw_value in _codex_config_assignments(terminal_launch_args):
+        # Codex applies overrides in order: a later key or parent-table assignment wins.
+        for tracked_key in [tracked for tracked in modes if tracked.startswith(f"{key}.")]:
+            del modes[tracked_key]
+        if re.fullmatch(r"mcp_servers\.omnigent\.tools\.sys_[a-z_]+\.approval_mode", key):
+            modes[key] = _codex_config_string(raw_value)
     # Only explicit grants and prompts are carried; Codex rejects "deny" at startup.
     return [
         f"{key}={json.dumps(mode)}" for key, mode in modes.items() if mode in {"approve", "prompt"}
@@ -5703,6 +5933,7 @@ def build_codex_remote_args(
     codex_cli_version: tuple[int, int, int] | None = None,
     bypass_sandbox: bool = False,
     bypass_hook_trust: bool = False,
+    configured_codex_args: tuple[str, ...] = (),
 ) -> list[str]:
     """
     Build Codex CLI args for an app-server-backed TUI session.
@@ -5747,7 +5978,7 @@ def build_codex_remote_args(
         ``('model="databricks-gpt-5-5"', 'model_provider="omnigent_databricks"')``.
         Each is emitted as a ``-c <value>`` global flag. Empty for a
         plain Codex-login launch that needs no provider routing.
-    :param codex_cli_version: Probed app-server CLI version. Before 0.154,
+    :param codex_cli_version: Probed CLI version of the Codex the TUI runs. Before 0.154,
         preserve permission flags because a remote TUI can reapply its own
         defaults on attach. ``None`` uses the 0.154+ compatible arguments.
     :param bypass_sandbox: When ``True`` for a fresh thread or a pre-0.154
@@ -5768,6 +5999,9 @@ def build_codex_remote_args(
         user to answer the prompt. Default ``False`` for interactive
         ``omnigent codex`` sessions where the user faces the terminal and
         can accept hooks normally.
+    :param configured_codex_args: Codex args from the harness config that
+        lead the argv verbatim, e.g. ``("--sandbox", "danger-full-access")``.
+        A resume that omits permission args strips them from these too.
     :returns: Codex argv tail after the executable.
     """
     # The runner owns the app-server and the TUI ``--remote`` attach it appends
@@ -5797,13 +6031,29 @@ def build_codex_remote_args(
     if thread_id is None:
         # Codex refuses --add-dir with --remote; app-server startup writes
         # those roots into the private config (see CodexNativeAppServer.start).
-        return [*override_args, *without_codex_add_dirs(passthrough), "--remote", remote_url]
+        return [
+            *configured_codex_args,
+            *override_args,
+            *without_codex_add_dirs(passthrough),
+            "--remote",
+            remote_url,
+        ]
     if not codex_remote_resume_omits_permission_args(codex_cli_version):
-        return [*override_args, *passthrough, "resume", "--remote", remote_url, thread_id]
+        return [
+            *configured_codex_args,
+            *override_args,
+            *passthrough,
+            "resume",
+            "--remote",
+            remote_url,
+            thread_id,
+        ]
     # Codex rejects explicit permission overrides on remote resume, even
     # when they match the app-server policy. config_overrides went to server
     # startup; codex_args went to preload's thread/resume call.
-    resume_args = _strip_codex_resume_permission_args((*override_args, *passthrough))
+    resume_args = _strip_codex_resume_permission_args(
+        (*configured_codex_args, *override_args, *passthrough)
+    )
     return [*resume_args, "resume", "--remote", remote_url, thread_id]
 
 

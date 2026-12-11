@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -29,11 +31,13 @@ from omnigent.harnesses.claude_native.bridge import (
     read_active_session_id,
     read_transcript_path,
     record_hook_event,
+    update_permission_hook_auth_headers,
     validate_claude_hook_interpreter_compatibility,
     write_active_session_id,
 )
 from omnigent.native import native_policy_hook, policy_allow_cache
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
+from omnigent.telemetry.request_headers import client_user_agent
 from tests.native_hook_helpers import make_failing_client, make_verdict_client
 
 
@@ -252,10 +256,12 @@ def test_session_start_hook_maps_workspace_hosted_server_to_ui_mount(
     }
 
 
+@pytest.mark.parametrize("as_role", [False, True], ids=["ordinary", "role"])
 def test_clear_session_start_hook_rotates_before_printing_conversation_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    as_role: bool,
 ) -> None:
     """
     ``/clear`` SessionStart prints the URL for the replacement Omnigent session.
@@ -265,6 +271,15 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
     regresses to the launch conversation URL after ``/clear``, or if the
     replacement loses the old session's title or project.
     """
+    role_labels = (
+        {
+            "omnigent.project_identity_id": "identity_role",
+            "omnigent.role_approval_required": "1",
+            "omnigent.role_continuation_source": "conv_old",
+        }
+        if as_role
+        else {}
+    )
     requests: list[tuple[str, str, dict[str, object] | None]] = []
 
     class _FakeHttpxClient:
@@ -323,7 +338,10 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
                     "id": "conv_old",
                     "agent_id": "ag_claude",
                     "runner_id": "runner_one",
-                    "labels": {"omnigent.claude_native.bridge_id": "bridge_shared"},
+                    "labels": {
+                        "omnigent.claude_native.bridge_id": "bridge_shared",
+                        **role_labels,
+                    },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
                 },
@@ -405,7 +423,10 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
             "http://127.0.0.1:8787/v1/sessions",
             {
                 "agent_id": "ag_claude",
-                "labels": {"omnigent.claude_native.bridge_id": "bridge_shared"},
+                "labels": {
+                    "omnigent.claude_native.bridge_id": "bridge_shared",
+                    **role_labels,
+                },
                 "title": "Fix login flow",
                 "project_id": "proj_alpha",
                 "workspace": None,
@@ -879,7 +900,17 @@ def test_non_session_start_hook_does_not_emit_conversation_url_context(
     assert captured.err == ""
 
 
+@pytest.mark.parametrize(
+    "persisted_headers",
+    [
+        {"Authorization": "Bearer xyz"},
+        # The launching CLI's httpx snapshot lowercases its User-Agent.
+        {"Authorization": "Bearer xyz", "user-agent": "omnigent-cli/0.22.0 python-httpx/0.28.1"},
+    ],
+    ids=["title-case-only", "persisted-lowercase-user-agent"],
+)
 def test_permission_request_hook_posts_to_active_session_from_bridge_config(
+    persisted_headers: dict[str, str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -959,7 +990,7 @@ def test_permission_request_hook_posts_to_active_session_from_bridge_config(
     build_hook_settings(
         bridge_dir,
         ap_server_url="http://127.0.0.1:8787",
-        ap_auth_headers={"Authorization": "Bearer xyz"},
+        ap_auth_headers=persisted_headers,
     )
     payload = {"hook_event_name": "PermissionRequest", "tool_name": "Bash"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
@@ -983,7 +1014,8 @@ def test_permission_request_hook_posts_to_active_session_from_bridge_config(
     assert re.fullmatch(r"elicit_claude_[0-9a-f]{32}", sent["_omnigent_elicitation_id"]), (
         f"re-attach id outside the claude-hook namespace: {sent.get('_omnigent_elicitation_id')!r}"
     )
-    assert posted["headers"] == {"Authorization": "Bearer xyz"}
+    # Exactly one User-Agent, the hook process's own, whatever casing was persisted.
+    assert posted["headers"] == {"Authorization": "Bearer xyz", "User-Agent": client_user_agent()}
     assert json.loads(captured.out)["hookSpecificOutput"]["permissionDecision"] == "allow"
     assert captured.err == ""
 
@@ -1373,6 +1405,164 @@ def _run_scripted_permission_hook(
     return client
 
 
+def test_parked_permission_prompt_takes_the_runner_refreshed_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    A prompt parked past its token's lifetime re-parks with the runner's new token.
+
+    The hook cannot mint a token of its own, and resending the expired bearer
+    would lose the approval answer.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    bridge_dir = _prepare_permission_bridge(tmp_path, "conv_lapse")
+    payload = {"hook_event_name": "PermissionRequest", "tool_name": "Read", "tool_input": {}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr(native_policy_hook, "policy_hook_reauth", lambda *_args: lambda: None)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(claude_native_hook.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(
+        claude_native_hook.time, "sleep", lambda seconds: clock.update(t=clock["t"] + seconds)
+    )
+    bearers: list[str] = []
+
+    class _ExpiringTokenClient:
+        def __init__(self, *, headers: dict[str, str], **_kwargs: object) -> None:
+            self._bearer = headers.get("Authorization", "")
+
+        def __enter__(self) -> _ExpiringTokenClient:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+        def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
+            del json
+            bearers.append(self._bearer)
+            request = httpx.Request("POST", url)
+            if len(bearers) == 1:
+                # The poll is held while the token expires and the runner refreshes it.
+                clock["t"] += 300.0
+                update_permission_hook_auth_headers(bridge_dir, {"Authorization": "Bearer fresh"})
+                raise httpx.RemoteProtocolError("gateway cut the held poll", request=request)
+            if self._bearer != "Bearer fresh":
+                return httpx.Response(403, text="Invalid Token", request=request)
+            return httpx.Response(200, json={"ok": True}, request=request)
+
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", _ExpiringTokenClient)
+
+    exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+    assert bearers == ["Bearer xyz", "Bearer xyz", "Bearer fresh"]
+
+
+def test_parked_permission_prompt_without_a_runner_refresh_mints_its_own_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    A parked prompt whose token lapses, with no newer runner snapshot, still mints one.
+
+    A hook launched outside the runner (``omnigent claude``) never sees its
+    header snapshot refreshed, so it must keep renewing the way it always has.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    bridge_dir = _prepare_permission_bridge(tmp_path, "conv_cli_lapse")
+    payload = {"hook_event_name": "PermissionRequest", "tool_name": "Read", "tool_input": {}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    mints: list[int] = []
+
+    def _reauth_factory(
+        _server_url: str, headers: dict[str, str]
+    ) -> Callable[[], dict[str, str] | None]:
+        def _reauth() -> dict[str, str] | None:
+            mints.append(1)
+            return {**headers, "Authorization": "Bearer minted"}
+
+        return _reauth
+
+    monkeypatch.setattr(native_policy_hook, "policy_hook_reauth", _reauth_factory)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(claude_native_hook.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(
+        claude_native_hook.time, "sleep", lambda seconds: clock.update(t=clock["t"] + seconds)
+    )
+    bearers: list[str] = []
+
+    class _ExpiringTokenClient:
+        def __init__(self, *, headers: dict[str, str], **_kwargs: object) -> None:
+            self._bearer = headers.get("Authorization", "")
+
+        def __enter__(self) -> _ExpiringTokenClient:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+        def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
+            del json
+            bearers.append(self._bearer)
+            request = httpx.Request("POST", url)
+            if len(bearers) == 1:
+                # The poll is held while the token expires; nothing refreshes the snapshot.
+                clock["t"] += 300.0
+                raise httpx.RemoteProtocolError("gateway cut the held poll", request=request)
+            if self._bearer != "Bearer minted":
+                return httpx.Response(403, text="Invalid Token", request=request)
+            return httpx.Response(200, json={"ok": True}, request=request)
+
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", _ExpiringTokenClient)
+
+    exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+    assert bearers == ["Bearer xyz", "Bearer xyz", "Bearer minted"]
+    assert len(mints) == 1
+
+
+@pytest.mark.parametrize(
+    ("started_from", "server_url", "renewed_with"),
+    [
+        ({"Authorization": "Bearer old"}, "http://127.0.0.1:8787", "Bearer xyz"),
+        (None, "http://127.0.0.1:8787", "Bearer minted"),
+        ({"Authorization": "Bearer old"}, "https://other.example.com", "Bearer minted"),
+    ],
+    ids=["snapshot-rewritten-at-startup", "headers-from-argv", "snapshot-for-another-server"],
+)
+def test_permission_hook_reauth_takes_only_a_matching_unsent_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started_from: dict[str, str] | None,
+    server_url: str,
+    renewed_with: str,
+) -> None:
+    """The runner's snapshot renews only a hook that started from it, for its own server."""
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    bridge_dir = _prepare_permission_bridge(tmp_path, "conv_unsent")
+    monkeypatch.setattr(
+        native_policy_hook,
+        "policy_hook_reauth",
+        lambda *_args: lambda: {"Authorization": "Bearer minted"},
+    )
+
+    reauth = claude_native_hook._permission_hook_reauth(
+        bridge_dir, server_url, {"Authorization": "Bearer old"}, started_from
+    )
+
+    renewed = reauth()
+    assert renewed is not None and renewed["Authorization"] == renewed_with
+    assert reauth() == {"Authorization": "Bearer minted"}, "an unchanged snapshot mints"
+
+
 def _assert_chat_fallback(stdout: str) -> None:
     """
     Assert the hook denied a question with the ask-in-chat hint.
@@ -1386,8 +1576,8 @@ def _assert_chat_fallback(stdout: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "delivered"),
-    [("AskUserQuestion", True), ("Bash", False)],
+    "tool_name",
+    ["AskUserQuestion", "Bash"],
     ids=["question", "approval"],
 )
 def test_permission_request_hook_question_answer_survives_a_server_outage(
@@ -1395,67 +1585,77 @@ def test_permission_request_hook_question_answer_survives_a_server_outage(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tool_name: str,
-    delivered: bool,
 ) -> None:
     """
     An answer submitted while the server returns 503s for ~150s reaches Claude.
 
     The web form shows "Submitted" once the server stores the answer for the
-    lost poll, so the hook must keep re-POSTing until it can claim it. Other
-    prompts still give up after the hard-failure cap.
+    lost poll, so both questions and approvals keep retrying until recovery.
     """
     floor = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = floor + 290.0
-    script = [("severed", held)] + [("5xx", 0.0)] * (cap + 1) + [("ok", 0.0)]
+    # Nine 503s span about 150 seconds; approvals also survive longer outages.
+    failures = 9 if tool_name == "AskUserQuestion" else cap + 1
+    script = [("severed", held)] + [("5xx", 0.0)] * failures + [("ok", 0.0)]
 
     client = _run_scripted_permission_hook(
         tmp_path, monkeypatch, tool_name=tool_name, script=script
     )
 
     stdout = capsys.readouterr().out
-    if delivered:
-        assert stdout, "the submitted answer never reached Claude"
-        assert json.loads(stdout) == {"ok": True}
-        assert len(client.calls) == cap + 3
-        assert client.calls[-1] - held >= 150.0
-    else:
-        assert stdout == ""
-        assert len(client.calls) == cap + 1, "other prompts keep the hard-failure cap"
+    assert stdout, "the submitted answer never reached Claude"
+    assert json.loads(stdout) == {"ok": True}
+    assert len(client.calls) == failures + 2
+    assert client.calls[-1] - held >= 150.0
 
 
-@pytest.mark.parametrize(
-    ("last_retry", "max_retries"),
-    [("5xx", None), ("5xx", 20), ("ok", None)],
-    ids=["outage-continues", "outage-continues-raised-cap", "answer-claimed"],
-)
+@pytest.mark.parametrize("failure", ["5xx", "connect"])
+def test_permission_request_hook_never_approves_a_prompt_the_server_never_took(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    """
+    A tool approval raised while the server fails ends with no decision.
+
+    The hook must not fail open: once it stops retrying, Claude Code keeps its
+    own prompt rather than running the tool when the request deadline ends.
+    """
+    script = [(failure, 0.0)]
+
+    client = _run_scripted_permission_hook(tmp_path, monkeypatch, tool_name="Bash", script=script)
+
+    assert capsys.readouterr().out == "", "a prompt the server never took must not get a verdict"
+    assert client.clock["t"] == pytest.approx(
+        claude_native_hook._PERMISSION_TIMEOUT_S - claude_native_hook._PERMISSION_DEADLINE_MARGIN_S
+    )
+
+
+@pytest.mark.parametrize("last_retry", ["5xx", "ok"], ids=["outage-continues", "answer-claimed"])
 def test_permission_request_hook_moves_a_question_to_chat_after_its_answer_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     last_retry: str,
-    max_retries: int | None,
 ) -> None:
     """
     An outage that outlasts the server's stored answer moves the question to chat.
 
     The last re-POST still lands before the server drops an answer submitted
     when the poll was lost and can claim it; after that the hook denies instead
-    of exiting silently, even when operators raise the retry cap.
+    of exiting silently.
     """
-    if max_retries is not None:
-        monkeypatch.setattr(
-            claude_native_hook, "_PERMISSION_MAX_CONSECUTIVE_FAILURES", max_retries
-        )
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 290.0
     window_s = PRE_RESOLVED_ELICITATION_TTL_S - claude_native_hook._QUESTION_ANSWER_WINDOW_MARGIN_S
-    # Retries back off 1, 2, 4 ... capped at 30 s; the last one lands as the window closes.
+    # A healthy sever retries immediately; later failures back off to the window boundary.
     retries_in_window, since_loss, backoff = 0, 0.0, 1.0
     while since_loss < window_s:
         since_loss = min(since_loss + backoff, window_s)
         backoff = min(backoff * 2, claude_native_hook._PERMISSION_RETRY_MAX_BACKOFF_S)
         retries_in_window += 1
-    script = [("severed", held)] + [("5xx", 0.0)] * (retries_in_window - 1) + [(last_retry, 0.0)]
+    script = [("severed", held)] + [("5xx", 0.0)] * retries_in_window + [(last_retry, 0.0)]
 
     client = _run_scripted_permission_hook(
         tmp_path, monkeypatch, tool_name="AskUserQuestion", script=script
@@ -1466,7 +1666,7 @@ def test_permission_request_hook_moves_a_question_to_chat_after_its_answer_windo
         assert json.loads(stdout) == {"ok": True}
     else:
         _assert_chat_fallback(stdout)
-    assert len(client.calls) == 1 + retries_in_window
+    assert len(client.calls) == 2 + retries_in_window
     last_retry_after_loss = client.calls[-1] - held
     assert last_retry_after_loss < PRE_RESOLVED_ELICITATION_TTL_S
     assert last_retry_after_loss == pytest.approx(
@@ -1563,12 +1763,8 @@ def test_build_hook_settings_registers_policy_hooks_when_omnigent_server_url_set
         "PreToolUse hook not registered — native tools bypass TOOL_CALL policy evaluation"
     )
     assert "PermissionRequest" in hooks
-    # PreToolUse carries only the catch-all policy hook. AskUserQuestion rides
-    # the PermissionRequest hook; a dedicated PreToolUse forwarder parked a
-    # second elicitation for the same question and the web showed two cards.
-    assert len(hooks["PreToolUse"]) == 1, (
-        f"Expected 1 PreToolUse entry (catch-all policy), got {len(hooks['PreToolUse'])}"
-    )
+    # Only one hook handles all tools. AskUserQuestion goes through PermissionRequest.
+    assert len([entry for entry in hooks["PreToolUse"] if "matcher" not in entry]) == 1
     assert not any(
         "ask-user-question" in str(hook.get("command", ""))
         for groups in hooks.values()
@@ -1687,6 +1883,26 @@ def test_build_hook_settings_omits_policy_hooks_without_omnigent_server_url(
         )
 
 
+def _async_policy_client(sync_client: type) -> type:
+    """Expose the existing scripted HTTP boundary through the cancellable client API."""
+
+    class AsyncPolicyClient:
+        def __init__(self, **kwargs: object) -> None:
+            self.client = sync_client(**kwargs)
+
+        async def __aenter__(self) -> AsyncPolicyClient:
+            self.client.__enter__()
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            self.client.__exit__(*args)
+
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:
+            return self.client.post(*args, **kwargs)
+
+    return AsyncPolicyClient
+
+
 def test_evaluate_policy_pre_tool_use_converts_and_returns_deny(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1758,7 +1974,9 @@ def test_evaluate_policy_pre_tool_use_converts_and_returns_deny(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_FakeHttpxClient)
+    )
     bridge_dir = prepare_bridge_dir(
         "conv_abc",
         bridge_id="bridge_shared",
@@ -1795,7 +2013,10 @@ def test_evaluate_policy_pre_tool_use_converts_and_returns_deny(
     assert sent["event"]["data"]["name"] == "Bash"
     assert sent["event"]["data"]["arguments"] == {"command": "rm -rf /"}
     # Auth headers from permission_hook.json are sent.
-    assert posted["headers"] == {"Authorization": "Bearer test-token"}
+    assert posted["headers"] == {
+        "Authorization": "Bearer test-token",
+        "User-Agent": client_user_agent(),
+    }
     # The EvaluationResponse is converted back to Claude's PreToolUse format.
     result = json.loads(captured.out)
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -1818,8 +2039,10 @@ def test_evaluate_policy_answer_for_a_switched_session_opens_no_window(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(
         native_policy_hook.httpx,
-        "Client",
-        make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0}),
+        "AsyncClient",
+        _async_policy_client(
+            make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0})
+        ),
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_switch", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_old")
@@ -1856,8 +2079,10 @@ def test_evaluate_policy_no_policy_allow_lets_installed_command_answer_in_shell(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(
         native_policy_hook.httpx,
-        "Client",
-        make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0}),
+        "AsyncClient",
+        _async_policy_client(
+            make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0})
+        ),
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_allow", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -1924,7 +2149,9 @@ def test_evaluate_policy_stamps_live_model_from_context_json(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_FakeHttpxClient)
+    )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
     build_hook_settings(bridge_dir, ap_server_url="http://127.0.0.1:8787")
@@ -2014,7 +2241,9 @@ def test_evaluate_policy_post_tool_use_converts_and_returns_context(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_FakeHttpxClient)
+    )
     bridge_dir = prepare_bridge_dir(
         "conv_abc",
         bridge_id="bridge_shared",
@@ -2102,9 +2331,12 @@ def test_evaluate_policy_pre_tool_use_fails_closed_when_verdict_unavailable(
     so a server outage / non-2xx / empty / malformed response must fail
     CLOSED (deny) instead of "no opinion" — the bypass reported in #536.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client(mode))
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(make_failing_client(mode))
+    )
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2139,7 +2371,11 @@ def test_evaluate_policy_user_prompt_submit_fails_closed_on_error(
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
+    monkeypatch.setattr(
+        native_policy_hook.httpx,
+        "AsyncClient",
+        _async_policy_client(make_failing_client("connect_error")),
+    )
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2171,7 +2407,11 @@ def test_evaluate_policy_post_tool_use_fails_open_on_error(
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
+    monkeypatch.setattr(
+        native_policy_hook.httpx,
+        "AsyncClient",
+        _async_policy_client(make_failing_client("connect_error")),
+    )
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2246,16 +2486,31 @@ def test_build_hook_settings_omits_model_overrides_when_empty(
     assert "modelOverrides" not in build_hook_settings(bridge_dir, model_overrides={})
 
 
-def test_evaluate_policy_retries_5xx_and_succeeds(
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (503, "upstream down"),
+        (
+            499,
+            '{"error":{"code":"upstream_cancelled",'
+            '"message":"The backing service cancelled the call; please retry."}}',
+        ),
+    ],
+    ids=["5xx", "upstream_cancelled"],
+)
+def test_evaluate_policy_retries_transient_server_errors_and_succeeds(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    status: int,
+    body: str,
 ) -> None:
     """
-    A transient 5xx from the policy server is retried and the eventual 200 is used.
+    A transient 5xx or 499 from the policy server is retried and the eventual 200 is used.
 
     Regression guard for DB-hosted deployments where brief server hiccups
-    previously caused a spurious fail-closed deny on every affected tool call.
+    previously caused a spurious fail-closed ask on every affected tool call,
+    which an unattended session cannot answer.
     """
     call_count = 0
 
@@ -2275,7 +2530,7 @@ def test_evaluate_policy_retries_5xx_and_succeeds(
             call_count += 1
             req = httpx.Request("POST", url)
             if call_count < 3:
-                return httpx.Response(503, text="upstream down", request=req)
+                return httpx.Response(status, text=body, request=req)
             return httpx.Response(
                 200,
                 text='{"result":"POLICY_ACTION_ALLOW"}',
@@ -2286,7 +2541,9 @@ def test_evaluate_policy_retries_5xx_and_succeeds(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     # Sleep is a no-op so retries are instant.
     monkeypatch.setattr(native_policy_hook.time, "sleep", lambda _: None)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FlakyThenOkClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_FlakyThenOkClient)
+    )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
     build_hook_settings(bridge_dir, ap_server_url="http://127.0.0.1:8787")
@@ -2303,7 +2560,7 @@ def test_evaluate_policy_retries_5xx_and_succeeds(
     assert exit_code == 0
     # ALLOW verdict → no hook output (hook defers to Claude's own permission system).
     assert captured.out == ""
-    # Two 503s then one 200 = 3 total attempts.
+    # Two transient failures then one 200 = 3 total attempts.
     assert call_count == 3
 
 
@@ -2348,11 +2605,13 @@ def test_evaluate_policy_reauths_on_expired_token_instead_of_failing_closed(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RedirectThenOkClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_RedirectThenOkClient)
+    )
     # The hook re-mints through the runner's token factory; stub a fresh token.
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
-        lambda server_url=None: lambda: "fresh-token",
+        lambda server_url=None, **_kwargs: lambda: "fresh-token",
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2419,10 +2678,12 @@ def test_evaluate_policy_reauths_on_403_invalid_token(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _ForbiddenThenOkClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_ForbiddenThenOkClient)
+    )
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
-        lambda server_url=None: lambda: "fresh-token",
+        lambda server_url=None, **_kwargs: lambda: "fresh-token",
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2469,6 +2730,7 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
     authoritative PreToolUse gate must still DENY rather than let an
     unevaluated tool through — preserving the fail-closed guarantee from #163.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
 
     class _RedirectClient:
         def __init__(self, *, headers: dict[str, str], timeout: object, **_kwargs: object) -> None:
@@ -2490,10 +2752,12 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RedirectClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_RedirectClient)
+    )
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
-        lambda server_url=None: None,
+        lambda server_url=None, **_kwargs: None,
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2520,8 +2784,9 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
     )
 
 
+@pytest.mark.parametrize("mode", ["deny", "late_relay_failure"])
 def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     """
     The generated PreToolUse command still prints a deny verdict before exiting.
@@ -2529,10 +2794,24 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
     The hook leaves through ``os._exit`` with stdout on a pipe, so a verdict
     still buffered there would be lost and Claude Code would run the tool.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
+
+    # A late curl failure must not buy the Python fallback a fresh hook timeout.
+    requests: list[str] = []
 
     class _DenyEveryPolicyRequest(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            requests.append(self.path)
+            if mode == "late_relay_failure":
+                if self.path == "/hook/claude/evaluate-policy":
+                    time.sleep(0.3)
+                    self.connection.close()
+                    return
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             body = b'{"result":"POLICY_ACTION_DENY","reason":"Blocked by policy"}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -2559,28 +2838,58 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
             ap_auth_headers={"Authorization": "Bearer test-token"},
         )
         [command] = [
-            hook["command"] for group in settings["hooks"]["PreToolUse"] for hook in group["hooks"]
+            hook["command"]
+            for group in settings["hooks"]["PreToolUse"]
+            if "matcher" not in group
+            for hook in group["hooks"]
         ]
-        result = subprocess.run(
+        env = os.environ.copy()
+        if mode == "late_relay_failure":
+            (bridge_dir / "tool_relay.env").write_text(
+                f"OMNIGENT_RELAY_URL='http://127.0.0.1:{server.server_port}'\n"
+                "OMNIGENT_RELAY_TOKEN='test'\n"
+            )
+            clock_dir = tmp_path / "clock"
+            clock_dir.mkdir()
+            date = clock_dir / "date"
+            date.write_text(f"#!/bin/sh\necho {int(time.time()) - 539}\n")
+            date.chmod(0o755)
+            env["PATH"] = str(clock_dir) + os.pathsep + env["PATH"]
+        process = subprocess.Popen(
             ["/bin/sh", "-c", command],
-            input=json.dumps(
-                {
-                    "hook_event_name": "PreToolUse",
-                    "tool_name": "Bash",
-                    "tool_input": {"command": "rm -rf /"},
-                }
-            ),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env=env,
             text=True,
-            capture_output=True,
-            timeout=60,
-            check=False,
         )
-        server.shutdown()
+        try:
+            stdout, stderr = process.communicate(
+                json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "rm -rf /"},
+                    }
+                ),
+                timeout=3 if mode == "late_relay_failure" else 60,
+            )
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            server.shutdown()
 
-    assert result.returncode == 0, result.stderr
-    verdict = json.loads(result.stdout)
-    assert verdict["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert verdict["hookSpecificOutput"]["permissionDecisionReason"] == "Blocked by policy"
+    assert process.returncode == 0, stderr
+    verdict = json.loads(stdout)
+    assert verdict["hookSpecificOutput"]["permissionDecision"] == (
+        "ask" if mode == "late_relay_failure" else "deny"
+    )
+    if mode == "late_relay_failure":
+        assert requests[0] == "/hook/claude/evaluate-policy"
+    else:
+        assert verdict["hookSpecificOutput"]["permissionDecisionReason"] == "Blocked by policy"
 
 
 def test_policy_hook_fast_exit_finalizes_in_interpreter_order() -> None:
@@ -2607,19 +2916,6 @@ def test_policy_hook_fast_exit_finalizes_in_interpreter_order() -> None:
     )
     assert result.returncode == 3, result.stderr
     assert result.stdout.splitlines() == ["non-daemon thread finished", "exit handler ran"]
-
-
-# ── #1782: bound the reattach spin-loop ────────────────────────────────────
-#
-# Before the fix, ``_post_hook_with_reattach`` re-POSTed on every 5xx/transport
-# failure until a one-day wall-clock deadline. Against a persistently down
-# server that meant re-driving the turn (and respawning harness/tool
-# subprocesses) every <=30s for 24h — the spin half of the zombie pileup. The
-# fix bounds CONSECUTIVE HARD failures (server down/sick), classified by
-# EXCEPTION KIND + held time, while leaving a proxy-severed HELD poll (a slow
-# human waiting) untouched. The Polly review flagged that a pure wall-clock
-# threshold couldn't tell a 60s proxy-severed parked poll from a 60s connect
-# failure — hence the kind-based classification exercised below.
 
 
 def _scripted_client(
@@ -2706,101 +3002,6 @@ def _scripted_client(
     return _ScriptedClient
 
 
-def test_reattach_bounds_consecutive_hard_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A down server no longer re-POSTs for a day (#1782 spin-loop).
-
-    Every attempt is an unreachable-server ``ConnectError``, so the loop must
-    give up after ``_PERMISSION_MAX_CONSECUTIVE_FAILURES`` attempts and return
-    ``None`` (caller fails-ask) — not spin until the day-long budget.
-    """
-    client = _scripted_client(script=[("connect", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-    resp = claude_native_hook._post_hook_with_reattach(
-        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-        headers={},
-        payload={"hook_event_name": "PreToolUse"},
-        hook_label="permission",
-    )
-
-    assert resp is None
-    assert len(client.calls) == claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES, (
-        "reattach must stop after the consecutive-hard-failure cap, not spin"
-    )
-
-
-@pytest.mark.parametrize("answer_window_s", [None, 270.0], ids=["approval", "question"])
-def test_reattach_5xx_counts_as_hard_failure(
-    monkeypatch: pytest.MonkeyPatch, answer_window_s: float | None
-) -> None:
-    """A server stuck returning 5xx is a hard failure and is bounded (#1782).
-
-    A sick server that keeps 500-ing is the spin just as much as an
-    unreachable one, so it must hit the same cap. A question gets no answer
-    window before a held poll, since the server holds no answer for it yet.
-    """
-    client = _scripted_client(script=[("5xx", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-    resp = claude_native_hook._post_hook_with_reattach(
-        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-        headers={},
-        payload={"hook_event_name": "PreToolUse"},
-        hook_label="permission",
-        answer_window_s=answer_window_s,
-    )
-
-    assert resp is None
-    assert len(client.calls) == claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
-
-
-def test_reattach_cap_is_env_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``OMNIGENT_HOOK_MAX_RETRIES`` tunes the hard-failure cap.
-
-    Operators fronting a flaky proxy can widen the budget. Re-import the
-    module under the env override so the module-level constant is recomputed.
-    """
-    import importlib
-
-    monkeypatch.setenv("OMNIGENT_HOOK_MAX_RETRIES", "3")
-    reloaded = importlib.reload(claude_native_hook)
-    try:
-        client = _scripted_client(script=[("connect", 0.0)], monkeypatch=monkeypatch)
-        monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-        resp = reloaded._post_hook_with_reattach(
-            url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-            headers={},
-            payload={"hook_event_name": "PreToolUse"},
-            hook_label="permission",
-        )
-        assert resp is None
-        assert reloaded._PERMISSION_MAX_CONSECUTIVE_FAILURES == 3
-        assert len(client.calls) == 3
-    finally:
-        # Restore the module for other tests (monkeypatch unsets the env var,
-        # but the reloaded constant would persist without this).
-        monkeypatch.delenv("OMNIGENT_HOOK_MAX_RETRIES", raising=False)
-        importlib.reload(claude_native_hook)
-
-
-def test_reattach_bad_env_max_retries_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A non-integer ``OMNIGENT_HOOK_MAX_RETRIES`` must not crash the hook.
-
-    ``int("banana")`` at import time would raise and defeat the terminal
-    fallback; the guarded parse keeps the default instead (#1782 review note).
-    """
-    import importlib
-
-    monkeypatch.setenv("OMNIGENT_HOOK_MAX_RETRIES", "banana")
-    reloaded = importlib.reload(claude_native_hook)
-    try:
-        assert reloaded._PERMISSION_MAX_CONSECUTIVE_FAILURES == 8  # default preserved
-    finally:
-        monkeypatch.delenv("OMNIGENT_HOOK_MAX_RETRIES", raising=False)
-        importlib.reload(claude_native_hook)
-
-
 def test_reattach_proxy_severed_held_poll_never_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     """A proxy severing a HELD poll must never cap a slow human (#1782 review).
 
@@ -2811,7 +3012,7 @@ def test_reattach_proxy_severed_held_poll_never_caps(monkeypatch: pytest.MonkeyP
     the human is never fail-asked. We script far more severs than the cap and
     assert the loop keeps retrying, then a real 2xx (the human answers) returns.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 50.0  # ~60s proxy idle
     # 3x the cap in held-poll severs, then a success — if severs counted, it
     # would have fail-asked long before reaching the success.
@@ -2866,7 +3067,7 @@ def test_reattach_gateway_5xx_after_held_poll_never_caps(
     unwatched TUI after ``cap`` severs (40 minutes). Held past the floor, a
     5xx must reset the counter exactly like a torn connection does.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 290.0
     client = _scripted_client(
         script=[("5xx", held)] * (cap * 3) + [("ok", 0.0)],
@@ -2888,7 +3089,7 @@ def test_reattach_gateway_5xx_after_held_poll_never_caps(
 
 
 def test_reattach_held_poll_sever_resets_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    """After a held-poll sever the next re-POST waits only the initial backoff.
+    """After a held-poll sever the next re-POST happens immediately.
 
     The server clears the approval card ``_HARNESS_ELICITATION_REPARK_GRACE_S``
     (30s) after a severed wait unless the same id re-parks first, so a
@@ -2898,7 +3099,10 @@ def test_reattach_held_poll_sever_resets_backoff(monkeypatch: pytest.MonkeyPatch
     """
     floor = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S
     client = _scripted_client(
-        script=[("connect", 0.0)] * 3 + [("severed", floor + 290.0)] * 2 + [("ok", 0.0)],
+        script=[("connect", 0.0)] * 3
+        + [("severed", floor + 290.0)] * 2
+        + [("severed", 0.0)] * 3
+        + [("ok", 0.0)],
         monkeypatch=monkeypatch,
     )
     sleeps: list[float] = []
@@ -2914,8 +3118,8 @@ def test_reattach_held_poll_sever_resets_backoff(monkeypatch: pytest.MonkeyPatch
 
     assert resp is not None and resp.status_code == 200
     initial = claude_native_hook._PERMISSION_RETRY_INITIAL_BACKOFF_S
-    # Three hard failures double the wait; each held-poll sever resets it.
-    assert sleeps == [initial, initial * 2, initial * 4, initial, initial]
+    # Fast connects and instant torn connections back off; healthy held severs reset it.
+    assert sleeps == [initial, initial * 2, initial * 4] * 2
 
 
 @pytest.mark.parametrize("answer_window_s", [None, 270.0], ids=["approval", "question"])
@@ -2929,7 +3133,7 @@ def test_reattach_parked_wait_rides_out_a_host_network_outage(
     so web messages stayed buffered until the turn failed. A question's answer
     window doesn't end this wait, since reconnecting re-publishes its card.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 290.0
     client = _scripted_client(
         script=[("5xx", held)] + [("connect", 30.0)] * (cap * 3) + [("ok", 0.0)],
@@ -2960,7 +3164,7 @@ def test_reattach_question_rides_out_a_network_outage_after_failures_in_its_wind
     host that can no longer reach the server must keep riding out the outage
     like any parked wait, since reconnecting re-publishes the card.
     """
-    cap = claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES
+    cap = 40
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 290.0
     window_s = PRE_RESOLVED_ELICITATION_TTL_S - claude_native_hook._QUESTION_ANSWER_WINDOW_MARGIN_S
     connects_past_window = int(window_s // 30.0) + cap
@@ -3371,63 +3575,30 @@ def test_reattach_auth_lapse_retry_stops_at_deadline(
     assert max(sleeps) == claude_native_hook._PERMISSION_RETRY_MAX_BACKOFF_S
 
 
-def test_reattach_fast_flapping_connection_is_hard_failure(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("3.5", 3.5),
+        ("0", 0.1),
+        ("not-a-number", 10.0),
+        ("inf", 10.0),
+        ("nan", 10.0),
+        ("-inf", 10.0),
+    ],
+)
+def test_held_poll_floor_is_env_overridable(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: float
 ) -> None:
-    """An established connection that drops instantly is a flap, not a poll.
-
-    A crash-looping server that accepts then immediately resets the connection
-    raises the same ``RemoteProtocolError`` as a real held-poll sever — but
-    held for ~0s. The held-time floor classifies it as a hard failure so this
-    tight loop is still bounded (it must not masquerade as a parked poll).
-    """
-    client = _scripted_client(script=[("severed", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
-
-    resp = claude_native_hook._post_hook_with_reattach(
-        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
-        headers={},
-        payload={"hook_event_name": "PreToolUse"},
-        hook_label="permission",
-    )
-
-    assert resp is None
-    assert len(client.calls) == claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES, (
-        "an instant establish-drop flap must be bounded like any hard failure"
-    )
-
-
-def test_held_poll_floor_is_env_overridable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``OMNIGENT_HOOK_HELD_POLL_FLOOR_S`` tunes the flap-vs-held boundary.
-
-    Operators behind an aggressive proxy whose idle timeout is under the 10s
-    default can lower the floor so their legitimate slow-human severs stay
-    classified as held polls (reset), not flaps (counted) — closing the one
-    narrow human-capping edge. A malformed value falls back to the default.
-    """
+    # A zero floor must not classify instant failures as healthy and spin without backoff.
     import importlib
 
-    monkeypatch.setenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", "3.5")
+    monkeypatch.setenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", raw)
     reloaded = importlib.reload(claude_native_hook)
     try:
-        assert reloaded._PERMISSION_HELD_POLL_FLOOR_S == 3.5
+        assert expected == reloaded._PERMISSION_HELD_POLL_FLOOR_S
     finally:
         monkeypatch.delenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", raising=False)
         importlib.reload(claude_native_hook)
-
-    # Malformed / non-finite overrides must not crash the hook or silently
-    # disable flap detection — each falls back to the 10s default. "inf" would
-    # make every sever a held poll; "nan" makes held_s < floor always False.
-    for bad in ("not-a-number", "inf", "nan", "-inf"):
-        monkeypatch.setenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", bad)
-        reloaded = importlib.reload(claude_native_hook)
-        try:
-            assert reloaded._PERMISSION_HELD_POLL_FLOOR_S == 10.0, (
-                f"bad floor {bad!r} not rejected"
-            )
-        finally:
-            monkeypatch.delenv("OMNIGENT_HOOK_HELD_POLL_FLOOR_S", raising=False)
-            importlib.reload(claude_native_hook)
 
 
 def test_reattach_never_resolving_severs_are_bounded_by_deadline(
@@ -3461,7 +3632,7 @@ def test_reattach_never_resolving_severs_are_bounded_by_deadline(
     assert resp is None, "a never-resolving held-sever spin must fail-ask, not loop forever"
     # It resets the counter every time (never hits the cap of 8), so it ran far
     # more than the cap and stopped only when the ~1-day deadline elapsed.
-    assert len(client.calls) > claude_native_hook._PERMISSION_MAX_CONSECUTIVE_FAILURES, (
+    assert len(client.calls) > 40, (
         "held severs must reset the cap; the deadline (not the cap) bounds this path"
     )
     # And it is genuinely bounded by the deadline. In this harness only post()

@@ -1,14 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as capabilities from "./capabilities";
 import {
   HIDDEN_RECONNECT_JITTER_MS,
   HIDDEN_RECONNECT_MS,
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
+  RECONNECT_STRETCH_AFTER,
 } from "./reconnectBackoff";
+import { observeServerResponse } from "./serverRestart";
+import {
+  RATE_LIMIT_WAIT_JITTER,
+  noteRateLimited,
+  resetRateLimitWindowForTests,
+} from "./throttleWindow";
 import {
   HEALTHY_CONNECTION_MS,
   HEARTBEAT_WATCHDOG_MS,
   nextPushedSession,
+  SessionUpdatesSocket,
   sessionUpdatesSocket,
 } from "./sessionUpdatesSocket";
 
@@ -25,7 +34,7 @@ class FakeWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
   closeCount = 0;
   readonly url: string;
 
@@ -36,14 +45,15 @@ class FakeWebSocket {
     FakeWebSocket.instances.push(this);
   }
 
-  send(): void {
-    // The watch-set send is irrelevant to the watchdog; ignore it.
+  readonly sent: unknown[] = [];
+  send(message: string): void {
+    this.sent.push(JSON.parse(message));
   }
 
-  close(): void {
+  close(code = 1000, reason = ""): void {
     this.closeCount += 1;
     this.readyState = 3; // CLOSED
-    this.onclose?.();
+    this.onclose?.({ code, reason } as CloseEvent);
   }
 
   /** Test helper: complete the handshake (fires the socket's onopen). */
@@ -66,8 +76,13 @@ function latestWs(): FakeWebSocket {
 }
 
 describe("sessionUpdatesSocket heartbeat watchdog", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response(JSON.stringify({ ticket_activity_push: true })),
+    );
+    await capabilities.resolveServerInfo();
     FakeWebSocket.instances = [];
     vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
   });
@@ -76,10 +91,88 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     // Tear down the shared singleton's connection + timers so cases don't leak
     // into each other, then restore real timers/globals.
     sessionUpdatesSocket.stop();
+    vi.restoreAllMocks();
     vi.clearAllTimers();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.useRealTimers();
+  });
+
+  // The transport boundary catches flag leaks and accidental reuse of the session endpoint.
+  it.each([false, true])("opens the Factory socket only when available: %s", async (enabled) => {
+    vi.resetModules();
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(
+          JSON.stringify({
+            features: { factory: enabled },
+            ticket_activity_push: enabled,
+          }),
+        ),
+    );
+    const { resolveServerInfo } = await import("./capabilities");
+    const { SessionUpdatesSocket: Transport } = await import("./sessionUpdatesSocket");
+    await resolveServerInfo();
+    const socket = new Transport("/v1/factory/updates");
+    socket.start();
+    expect(FakeWebSocket.instances).toHaveLength(enabled ? 1 : 0);
+    if (enabled) expect(new URL(latestWs().url).pathname).toBe("/v1/factory/updates");
+    socket.stop();
+    const sessions = new Transport();
+    sessions.setWatchedTickets([{ project_id: "project", ticket_id: "ticket" }]);
+    sessions.start();
+    latestWs().open();
+    expect(latestWs().sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
+    sessions.stop();
+  });
+
+  it("sends atomic session and ticket changes once and re-acknowledges ticket-only force", () => {
+    const socket = new SessionUpdatesSocket("/v1/factory/updates");
+    socket.start();
+    const ws = latestWs();
+    ws.open();
+    const before = ws.sent.length;
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    expect(ws.sent.at(-1)).toEqual({ type: "watch", session_ids: ["session"], tickets: [ticket] });
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    socket.setWatched(["session"], { tickets: [ticket], forceTickets: true });
+    expect(ws.sent).toHaveLength(before + 2);
+    socket.stop();
+  });
+
+  it("retains ticket watches on sidebar changes and reconnect, and explicitly clears the last one", () => {
+    const socket = new SessionUpdatesSocket("/v1/factory/updates");
+    socket.start();
+    const first = latestWs();
+    first.open();
+    expect(first.sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatchedTickets([ticket]);
+    socket.setWatched(["session"]);
+    expect(first.sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [ticket],
+    });
+    first.close();
+    vi.advanceTimersByTime(1000);
+    latestWs().open();
+    expect(latestWs().sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [ticket],
+    });
+    socket.setWatchedTickets([]);
+    expect(latestWs().sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [],
+    });
+    socket.stop();
   });
 
   it("routes an OSS WebSocket by the same host key after reconnecting", async () => {
@@ -88,11 +181,91 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     const { resolveModalHost, setSessionHost } = await import("./sessionHost");
     const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
     setSessionHost("sess_oss", "host_oss");
-    resolveModalHost();
+    resolveModalHost(["host_oss"]);
     try {
       socket.start();
       const first = latestWs();
       expect(new URL(first.url).searchParams.get("omnigent_slice_key")).toBe("host_oss");
+      first.open();
+      first.close();
+      vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+      expect(latestWs()).not.toBe(first);
+      expect(latestWs().url).toBe(first.url);
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
+  it("moves an open socket onto the modal host once it resolves", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const { resolveModalHost, setSessionHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    try {
+      socket.start();
+      const first = latestWs();
+      const clientKey = new URL(first.url).searchParams.get("omnigent_slice_key");
+      expect(clientKey).toMatch(/^[0-9a-f]{32}$/);
+      first.open();
+      socket.setWatched(["sess_open"]);
+
+      // Unchanged key: no churn.
+      socket.refreshRouting();
+      expect(latestWs()).toBe(first);
+
+      setSessionHost("sess_oss", "host_oss");
+      resolveModalHost(["host_oss"]);
+      socket.refreshRouting();
+      const second = latestWs();
+      expect(second).not.toBe(first);
+      expect(first.closeCount).toBe(1);
+      expect(new URL(second.url).searchParams.get("omnigent_slice_key")).toBe("host_oss");
+      second.open();
+      expect(second.sent.at(-1)).toEqual({ type: "watch", session_ids: ["sess_open"] });
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
+  it("replaces a socket that is still connecting when the modal host resolves", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const { resolveModalHost, setSessionHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    try {
+      socket.start();
+      const first = latestWs();
+      socket.setWatched(["sess_open"]);
+
+      setSessionHost("sess_oss", "host_oss");
+      resolveModalHost(["host_oss"]);
+      socket.refreshRouting();
+      const second = latestWs();
+      expect(second).not.toBe(first);
+      expect(first.closeCount).toBe(1);
+      first.open();
+      expect(first.sent).toEqual([]);
+      second.open();
+      expect(second.sent.at(-1)).toEqual({ type: "watch", session_ids: ["sess_open"] });
+      expect(second.closeCount).toBe(0);
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
+  it("routes by the per-client key when no modal host was picked", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const { resolveModalHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    resolveModalHost([]);
+    try {
+      socket.start();
+      const first = latestWs();
+      expect(new URL(first.url).searchParams.get("omnigent_slice_key")).toMatch(/^[0-9a-f]{32}$/);
       first.open();
       first.close();
       vi.advanceTimersByTime(RECONNECT_CEILING_MS);
@@ -181,6 +354,7 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
 
   afterEach(() => {
     sessionUpdatesSocket.stop();
+    resetRateLimitWindowForTests();
     Reflect.deleteProperty(document, "visibilityState");
     Reflect.deleteProperty(document, "hidden");
     vi.clearAllTimers();
@@ -312,6 +486,53 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
   });
 
+  it("waits the retry_after_s a rate-limit close names before redialing", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    vi.advanceTimersByTime(HEALTHY_CONNECTION_MS);
+    const dials = FakeWebSocket.instances.length;
+
+    // Even a socket that stayed up waits out the server's 8 s, not the base delay.
+    latestWs().close(1013, '{"code":"rate_limited","limit":"ws_messages","retry_after_s":8}');
+    const waitMs = 8_000 * (1 + 0.5 * RATE_LIMIT_WAIT_JITTER);
+    vi.advanceTimersByTime(waitMs - 1);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("waits once for a rate-limit window that opens while a redial is pending, then dials", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    sessionUpdatesSocket.start();
+    latestWs().close();
+    const dials = FakeWebSocket.instances.length;
+
+    // Another request is refused with Retry-After: 10 while the first retry waits.
+    noteRateLimited(10_000);
+    vi.advanceTimersByTime(RECONNECT_BASE_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    // The window keeps growing from other panels' 429s; the deferred retry still dials.
+    vi.advanceTimersByTime(5_000);
+    noteRateLimited(10_000);
+    vi.advanceTimersByTime(5_000 - RECONNECT_BASE_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("waits out the rate-limit window instead of redialing at once when the page shows", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    setPageHidden(true);
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    latestWs().close(1013, '{"code":"rate_limited","limit":"ws_connect","retry_after_s":8}');
+    const dials = FakeWebSocket.instances.length;
+
+    fireVisibilityChange(false);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(8_000);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
   it("restarts the ramp from the base once a connection stays up", () => {
     sessionUpdatesSocket.start();
     for (let i = 0; i < 5; i += 1) {
@@ -395,5 +616,279 @@ describe("nextPushedSession", () => {
     // already committed to the authoritative id would be handed a second one.
     latestWs().emit({ type: "changed", items: [{ id: "conv_late" }] });
     await expect(mine).resolves.toBeNull();
+  });
+});
+
+describe("SessionUpdatesSocket.isWatching", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("follows the watch-set the server has reached, not the one last asked for", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.setWatched(["a"]);
+    socket.start();
+    // Opening sends the set once; nothing is watched until the server answers.
+    latestWs().open();
+    expect(socket.isWatching("a")).toBe(false);
+
+    // A second request goes out before the first is answered.
+    socket.setWatched(["b"]);
+    latestWs().emit({ type: "snapshot", items: [] });
+    expect(socket.isWatching("a")).toBe(true);
+    expect(socket.isWatching("b")).toBe(false);
+    // A delta between the two answers still comes from the first set.
+    latestWs().emit({ type: "changed", items: [] });
+    expect(socket.isWatching("a")).toBe(true);
+
+    latestWs().emit({ type: "snapshot", items: [] });
+    expect(socket.isWatching("a")).toBe(false);
+    expect(socket.isWatching("b")).toBe(true);
+
+    // A new connection starts over: the server watches nothing until it answers.
+    latestWs().close();
+    vi.advanceTimersByTime(60_000);
+    latestWs().open();
+    expect(socket.isWatching("b")).toBe(false);
+    latestWs().emit({ type: "snapshot", items: [] });
+    expect(socket.isWatching("b")).toBe(true);
+    socket.stop();
+  });
+});
+
+describe("sharing the updates socket between tabs", () => {
+  /** Lock and channel names the page asked for; no lock is ever granted. */
+  let names: string[];
+  let releaseIdentity: () => void;
+  let requestedPaths: string[];
+
+  function stubBrowser(flagOn: boolean): void {
+    names = [];
+    requestedPaths = [];
+    const identityGate = new Promise<void>((resolve) => {
+      releaseIdentity = resolve;
+    });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      requestedPaths.push(path);
+      if (path.endsWith("/v1/me")) {
+        await identityGate;
+        return new Response(JSON.stringify({ user_id: "user-1" }));
+      }
+      return new Response(
+        JSON.stringify({
+          features: { shared_session_updates_socket: flagOn, factory: true },
+          ticket_activity_push: true,
+        }),
+      );
+    });
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: (name: string) => {
+          names.push(name);
+          return new Promise(() => {});
+        },
+        query: async () => ({ held: [] }),
+      },
+    });
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        onmessage = null;
+        constructor(name: string) {
+          names.push(name);
+        }
+        postMessage(): void {}
+        close(): void {}
+      },
+    );
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+  }
+
+  /** A fresh page: its own module state, as each browser tab has. */
+  async function loadTab(webSocketQuery = "") {
+    vi.resetModules();
+    const host = await import("./host");
+    if (webSocketQuery !== "") {
+      host.setOmnigentHostConfig({
+        resolveWebSocketUrl: (path) =>
+          `wss://embed.example${path}${path.includes("?") ? "&" : "?"}${webSocketQuery}`,
+      });
+    }
+    return import("./sessionUpdatesSocket");
+  }
+
+  /** Let the server-info and identity requests, and what waits on them, settle. */
+  async function settle(): Promise<void> {
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.resetModules();
+    vi.useRealTimers();
+  });
+
+  it("joins once the signed-in user loads after the server's features", async () => {
+    stubBrowser(true);
+    const { sessionUpdatesSocket: socket } = await loadTab();
+    socket.start();
+    await settle();
+    // The flag is known but the user is not: the tab is still on its own socket.
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(names).toEqual([]);
+
+    releaseIdentity();
+    await settle();
+    expect(names.some((name) => name.includes("user-1"))).toBe(true);
+    socket.stop();
+  });
+
+  it("gives the Factory socket the same late join, in a group of its own", async () => {
+    stubBrowser(true);
+    const { factoryUpdatesSocket: factory, sessionUpdatesSocket: sessions } = await loadTab();
+    // The Factory socket only opens once the server's capabilities are known.
+    const { resolveServerInfo } = await import("./capabilities");
+    await resolveServerInfo();
+    factory.start();
+    await settle();
+    // The user is still unknown: the tab runs its own Factory socket meanwhile.
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(new URL(latestWs().url).pathname).toBe("/v1/factory/updates");
+    expect(names).toEqual([]);
+
+    releaseIdentity();
+    await settle();
+    expect(names.length).toBeGreaterThan(0);
+    expect(names.every((name) => name.includes("/v1/factory/updates"))).toBe(true);
+
+    const factoryNames = [...names];
+    sessions.start();
+    await settle();
+    expect(names.slice(factoryNames.length).some((name) => factoryNames.includes(name))).toBe(
+      false,
+    );
+    factory.stop();
+    sessions.stop();
+  });
+
+  it("keeps its own socket and asks for nothing more while the flag is off", async () => {
+    stubBrowser(false);
+    const { sessionUpdatesSocket: socket } = await loadTab();
+    socket.start();
+    releaseIdentity();
+    await settle();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(names).toEqual([]);
+    // The socket itself never asks who is signed in.
+    expect(requestedPaths.filter((path) => path.endsWith("/v1/me"))).toEqual([]);
+    socket.stop();
+  });
+
+  it("groups tabs by endpoint and routing key, never by a host's token", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    async function namesFor(query: string, hostId: string): Promise<string[]> {
+      stubBrowser(true);
+      const { sessionUpdatesSocket: socket } = await loadTab(query);
+      const { resolveModalHost } = await import("./sessionHost");
+      resolveModalHost([hostId]);
+      socket.start();
+      releaseIdentity();
+      await settle();
+      // The socket itself still carries the token; only the group name drops it.
+      expect(latestWs().url).toContain(query);
+      socket.stop();
+      // A tab's own lock ends in its random id; the rest name the group.
+      return names.filter((name) => !name.includes(":tab:"));
+    }
+
+    const first = await namesFor("csrf=token-one", "host_a");
+    const second = await namesFor("csrf=token-two", "host_a");
+    expect(first.length).toBeGreaterThan(0);
+    expect(second).toEqual(first);
+    expect(first.join(" ")).not.toContain("token-one");
+    expect(first.join(" ")).toContain("host_a");
+
+    // A different routing key is a different replica, so a different group.
+    const otherHost = await namesFor("csrf=token-one", "host_b");
+    expect(otherHost).not.toEqual(first);
+  });
+});
+
+describe("sessionUpdatesSocket after many opens that never connect", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    setPageHidden(false);
+    vi.spyOn(Math, "random").mockReturnValue(1);
+  });
+
+  afterEach(() => {
+    sessionUpdatesSocket.stop();
+    resetRateLimitWindowForTests();
+    Reflect.deleteProperty(document, "visibilityState");
+    Reflect.deleteProperty(document, "hidden");
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("slows its redials, and only a success after a 429 brings it back sooner", async () => {
+    const answer = (status: number, type = "application/json") =>
+      observeServerResponse(() =>
+        Promise.resolve(new Response("{}", { status, headers: { "content-type": type } })),
+      );
+    await answer(200);
+    sessionUpdatesSocket.start();
+    // A minute of refused upgrades: every reopen fails before it connects.
+    for (let failure = 1; failure <= RECONNECT_STRETCH_AFTER; failure += 1) {
+      latestWs().close();
+      vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    }
+    const dials = FakeWebSocket.instances.length;
+
+    // The next retry waits past the usual cap.
+    latestWs().close();
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A 20 s wait. Successes on routes that never failed say nothing about the socket.
+    latestWs().close();
+    vi.advanceTimersByTime(1_000);
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A gateway error on one route, then a success on another, leaves the wait alone.
+    await answer(502, "text/html");
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A 429, then a request that gets through: the limit may have lifted, so the wait
+    // goes back to the usual cap, after the page's rate-limit window.
+    await answer(429);
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 2);
   });
 });

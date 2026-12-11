@@ -368,6 +368,8 @@ function startDisplayCapture(recordDir, display) {
  *   e.g. a scratch `HOME` so credential files stay out of the real one.
  * @param {string[]} [opts.preload] Modules the main process requires before
  *   `main.js`, e.g. a stand-in system browser that must exist from launch.
+ * @param {boolean} [opts.displayCapture] `false` skips the display capture, for a
+ *   journey that starts its own once setup is done.
  * @param {boolean} [opts.waitForShell] `false` returns right after launch with
  *   `window: null`, for journeys whose shell may never load a page.
  * @returns {Promise<{ electronApp: import("playwright").ElectronApplication,
@@ -410,8 +412,10 @@ async function launchDesktop(opts) {
   // as root or in a container — Electron's Chromium refuses to start without
   // --no-sandbox, and --disable-dev-shm-usage avoids the tiny /dev/shm a
   // container gives it. Off by default so local (macOS/dev) runs are unchanged.
+  // xvfb has no GPU, and a launch whose GL init stalls paints no frame at all, so
+  // actionability checks never see the element as stable; composite in software.
   if (process.env.OMNIGENT_PW_NO_SANDBOX) {
-    args.push("--no-sandbox", "--disable-dev-shm-usage");
+    args.push("--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu");
   }
 
   // Film the composited display (window + embedded WebContentsViews) alongside
@@ -420,7 +424,8 @@ async function launchDesktop(opts) {
   // recording" would silently drop the very content a journey renders inside
   // an embedded browser view. The display capture becomes the primary clip in
   // saveRecording; the per-page clips remain as context.
-  const displayCapture = startDisplayCapture(opts.recordDir, process.env.DISPLAY);
+  const displayCapture =
+    opts.displayCapture === false ? null : startDisplayCapture(opts.recordDir, process.env.DISPLAY);
 
   const stopDisplayCapture = async () => {
     if (displayCapture) await displayCapture.stop();
@@ -527,6 +532,12 @@ function saveRecording(recordDir, name) {
   return saved;
 }
 
+async function desktopBrowserWindow(window) {
+  const application = applicationsByWindow.get(window);
+  if (!application) throw new Error("Unknown desktop test window");
+  return application.browserWindow(window);
+}
+
 /** Main-process test setup; this capability is never exposed to a renderer. */
 async function execInBrowserView(window, conversationId, js) {
   const electronApp = applicationsByWindow.get(window);
@@ -568,6 +579,7 @@ async function openBrowserFixture(window, conversationId, url) {
 }
 
 module.exports = {
+  desktopBrowserWindow,
   execInBrowserView,
   openBrowserFixture,
   APP_ROOT,
@@ -578,4 +590,5 @@ module.exports = {
   spawnServer,
   launchDesktop,
   saveRecording,
+  startDisplayCapture,
 };

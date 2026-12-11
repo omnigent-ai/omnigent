@@ -13,7 +13,9 @@ import math
 import re
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass
+from itertools import count
 from typing import Any
 
 import cachetools
@@ -31,7 +33,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.conversation import (
     ITEM_TYPE_TO_DATA_CLS,
 )
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import WrongReplicaError
 from omnigent.harness_capabilities import ForkHistory
 from omnigent.harness_plugins import (
     ANTIGRAVITY_NATIVE_CODING_AGENT,
@@ -54,6 +56,7 @@ from omnigent.server.schemas import (
     SandboxStatus,
     ServerStreamEvent,
 )
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL as _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
     StateUpdate,
 )
@@ -309,6 +312,9 @@ _LAST_CONTEXT_TOKENS_LABEL_KEY: str = "omnigent.last_context_tokens"
 _LAST_CONTEXT_WINDOW_LABEL_KEY: str = "omnigent.last_context_window"
 
 
+_LAST_TASK_ERROR_AT_LABEL_KEY: str = "omnigent.last_task_error_at"
+
+
 _LAST_TASK_ERROR_CODE_LABEL_KEY: str = "omnigent.last_task_error_code"
 
 
@@ -440,6 +446,16 @@ _HOST_RECONNECT_GRACE_S = 30.0
 
 
 _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S = 30.0
+
+
+# A host that confirmed the spawn has a runner process that may still be
+# booting (slow imports on a busy machine), so it earns a longer connect wait.
+_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR = 2.0
+
+
+# A launch stops following runners that messages relaunch after this long, so a
+# host that keeps failing to start one still settles the launch and its rollback.
+_MANAGED_RUNNER_REPLACEMENT_WAIT_S = 15 * 60.0
 
 
 _HOST_RUNNER_STATUS_TIMEOUT_S = 3.0
@@ -631,7 +647,25 @@ _SERVER_STREAM_EVENT_ADAPTER: TypeAdapter[ServerStreamEvent] = TypeAdapter(Serve
 _WATCHER_TASKS: set[asyncio.Task[None]] = set()
 
 
+_SESSION_TURN_END_HISTORY_LIMIT = 8
+_status_intake_sequence = count(1)
+
+
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+_session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]]] = (
+    WorkspaceScopedCache()
+)
+
+
+def running_session_ids() -> list[tuple[int, str]]:
+    """Snapshot this replica's running sessions across workspaces without SQL."""
+    return [key for key, status in _session_status_cache.all_items() if status == "running"]
+
+
+def _next_status_intake() -> int:
+    """Order status intake across all sessions without reusing numbers after cleanup."""
+    return next(_status_intake_sequence)
 
 
 @dataclass
@@ -999,6 +1033,13 @@ _CURSOR_FORK_HISTORY_HARNESSES: frozenset[str] = _fork_history_harness_ids(ForkH
 _DENY_SENTINEL_PREFIX = "[Denied by policy: "
 
 
+def deny_sentinel(reason: str) -> str:
+    """Bracket denial text without repeating an existing policy prefix."""
+    if reason.startswith("Denied by policy '"):
+        return f"[{reason}]"
+    return f"{_DENY_SENTINEL_PREFIX}{reason}]"
+
+
 _MAX_TERMINAL_LAUNCH_ARGS = 256
 
 
@@ -1086,10 +1127,7 @@ def host_interactive_shells_for_request(
         and runner_router is not None
         and runner_router.host_is_on_another_replica(host_id)
     ):
-        raise OmnigentError(
-            "host shell inventory is on another replica",
-            code=ErrorCode.WRONG_REPLICA,
-        )
+        raise WrongReplicaError("host shell inventory is on another replica", host_id=host_id)
     return normalize_interactive_shells(host_registry.interactive_shells(host_id))
 
 
@@ -1117,6 +1155,7 @@ __all__ = [
     "CLIENT_SESSION_EVENT_TYPES",
     "COST_CONTROL_OVERRIDE_VALUES",
     "SUBAGENT_ROUTING_OVERRIDE_VALUES",
+    "_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR",
     "_ALLOWED_EVENT_TYPES",
     "_ANTIGRAVITY_NATIVE_ELICITATION_HOOK_TIMEOUT_S",
     "_ANTIGRAVITY_NATIVE_HARNESS",
@@ -1234,6 +1273,7 @@ __all__ = [
     "_LAST_TASK_ERROR_TITLE_LABEL_KEY",
     "_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S",
     "_MANAGED_RESUMABLE_TUNNEL_STALE_S",
+    "_MANAGED_RUNNER_REPLACEMENT_WAIT_S",
     "_MAX_TERMINAL_LAUNCH_ARGS",
     "_MAX_TERMINAL_LAUNCH_ARG_LEN",
     "_MCP_ELICITATION_TYPE",
@@ -1257,6 +1297,7 @@ __all__ = [
     "_RUNNER_SESSION_INIT_TIMEOUT_S",
     "_SERVER_STREAM_EVENT_ADAPTER",
     "_SESSION_STREAM_HEARTBEAT_INTERVAL_S",
+    "_SESSION_TURN_END_HISTORY_LIMIT",
     "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S",
     "_SESSION_UPDATES_MAX_WATCHED",
     "_SESSION_UPDATES_RESCAN_INTERVAL_S",
@@ -1269,6 +1310,7 @@ __all__ = [
     "_SUBAGENT_STATUS_TYPE",
     "_TERMINAL_RESPONSE_EVENT_TYPES",
     "_TURN_ACTOR_LABEL",
+    "_TURN_LEVEL_CAP_LABEL",
     "_UI_ADDED_AGENT_TITLE_PREFIX",
     "_UPLOAD_READ_CHUNK_BYTES",
     "_WATCHER_TASKS",
@@ -1294,6 +1336,7 @@ __all__ = [
     "_model_options_stale",
     "_native_ask_gate_locks",
     "_native_popup_forward_tasks",
+    "_next_status_intake",
     "_pending_policy_ask_writes",
     "_pushed_model_options_cache",
     "_read_explicit_unread",
@@ -1309,14 +1352,18 @@ __all__ = [
     "_session_background_task_count_cache",
     "_session_background_tasks_cache",
     "_session_blocked_on_cache",
+    "_session_last_applied_intake",
     "_session_mcp_startup_cache",
     "_session_sandbox_status_cache",
     "_session_status_cache",
     "_session_terminal_pending_cache",
+    "_session_turn_end_notifications",
     "_unbound_managed_launch_tasks",
+    "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",
     "host_interactive_shells_for_request",
+    "running_session_ids",
     "set_server_host_registry",
     "set_server_runner_router",
 ]

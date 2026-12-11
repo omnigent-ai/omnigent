@@ -8,14 +8,16 @@ import json
 import re
 import tarfile
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar
 
 import click
 import httpx
 import yaml
+from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
+from starlette.requests import Request
 
 from omnigent.host.frames import HostFrame, decode_host_frame
 from omnigent.onboarding.sandboxes import (
@@ -25,16 +27,74 @@ from omnigent.onboarding.sandboxes import (
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import session_stream
-from omnigent.server.host_registry import HostConnection
+from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
+from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
+
+
+def session_create_request(app: FastAPI) -> Request:
+    """A POST request for calling the app's session creation handler directly."""
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [],
+            "app": app,
+        }
+    )
+
+
+def all_session_ids(db_uri: str) -> set[str]:
+    """Every stored session, side chats and children included."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+
+    with get_or_create_engine(db_uri).connect() as connection:
+        return set(
+            connection.execute(
+                select(SqlConversation.id).where(
+                    SqlConversation.workspace_id == current_workspace_id()
+                )
+            ).scalars()
+        )
+
 
 # Sentinel ready event so a stream collector's registration is a
 # deterministic sync point (first delivered item) rather than a
 # sleep-and-hope. Never validated at the SSE wire (the collector
 # subscribes to the in-process pub/sub directly).
 _COLLECTOR_READY = {"type": "_collector_ready"}
+
+
+async def wait_for_tunnel_registration(
+    communicator: ApplicationCommunicator,
+    registry: HostRegistry | TunnelRegistry,
+    peer_id: str,
+) -> None:
+    """Wait for durable registration, surfacing a failed or closed ASGI task."""
+    try:
+        # Registration includes off-thread database work; use the shared setup polling budget.
+        await poll_until_async(
+            lambda: communicator.future.done() or registry.get(peer_id) is not None,
+            timeout_s=budget(15.0),
+            interval_s=0.01,
+        )
+    except AssertionError as exc:
+        stack = io.StringIO()
+        communicator.future.print_stack(file=stack)
+        raise AssertionError(
+            f"Tunnel {peer_id} did not register; ASGI task:\n{stack.getvalue()}"
+        ) from exc
+    if communicator.future.done():
+        communicator.future.result()
+        raise AssertionError(f"Tunnel {peer_id} closed before registration")
 
 
 @dataclass
@@ -225,6 +285,14 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.idle_timeout_s: int | None = None
         self.network: str | None = None
         self.host_ports: list[int] | None = None
+        # Daytona ctor wiring (captured by install_fake_daytona_launcher).
+        self.snapshot: str | None = None
+        self.cpu: int | None = None
+        self.memory: int | None = None
+        self.disk: int | None = None
+        self.auto_stop_minutes: int | None = None
+        self.auto_delete_interval: int | None = None
+        self.daytona_secrets: dict[str, str] | None = None
         # Kubernetes ctor wiring (captured by install_fake_kubernetes_launcher).
         self.namespace: str | None = None
         self.secret_name: str | None = None
@@ -252,6 +320,7 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.host_starts: list[HostStartInvocation] = []
         self.terminated: list[str] = []
         self.resumed: list[str] = []
+        self.stopped: list[str] = []
 
     @property
     def capabilities(self) -> SandboxCapabilities:
@@ -324,6 +393,10 @@ class FakeSandboxLauncher(SandboxLauncher):
         """Record the termination."""
         self.terminated.append(sandbox_id)
 
+    def stop(self, sandbox_id: str) -> None:
+        """Record the stop."""
+        self.stopped.append(sandbox_id)
+
     def resume(self, sandbox_id: str) -> None:
         """Record the resume."""
         if self.fail_on_resume:
@@ -394,18 +467,36 @@ def install_fake_daytona_launcher(
     Substitute the fake for ``DaytonaSandboxLauncher`` at its public seam.
 
     The managed flow constructs ``DaytonaSandboxLauncher(image=…,
-    env=…)``; the shim records both on the fake and hands the fake
-    back, so production code runs unmodified against it.
+    env=…, cpu=…, …)``; the shim records each on the fake and hands the
+    fake back, so production code runs unmodified against it.
 
     :param monkeypatch: The test's ``pytest.MonkeyPatch``.
     :param fake: The fake launcher to substitute.
     """
     import omnigent.onboarding.sandboxes.daytona as daytona_mod
 
-    def _ctor(*, image: str | None = None, env: list[str] | None = None) -> FakeSandboxLauncher:
+    def _ctor(
+        *,
+        image: str | None = None,
+        snapshot: str | None = None,
+        env: list[str] | None = None,
+        cpu: int | None = None,
+        memory: int | None = None,
+        disk: int | None = None,
+        auto_stop_minutes: int | None = None,
+        auto_delete_interval: int | None = None,
+        secrets: dict[str, str] | None = None,
+    ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
         fake.env = env
+        fake.cpu = cpu
+        fake.snapshot = snapshot
+        fake.memory = memory
+        fake.disk = disk
+        fake.auto_stop_minutes = auto_stop_minutes
+        fake.auto_delete_interval = auto_delete_interval
+        fake.daytona_secrets = secrets
         return fake
 
     monkeypatch.setattr(daytona_mod, "DaytonaSandboxLauncher", _ctor)
@@ -817,6 +908,8 @@ def build_agent_bundle(
     guardrails: dict[str, Any] | None = None,
     terminals: dict[str, Any] | None = None,
     include_llm: bool = True,
+    tool_groups: dict[str, bool] | None = None,
+    os_env: dict[str, Any] | None = None,
 ) -> bytes:
     """
     Build a minimal valid agent bundle (tar.gz) for testing.
@@ -853,8 +946,11 @@ def build_agent_bundle(
     :param terminals: Optional ``terminals:`` block written verbatim
         into the spec, e.g. ``{"shell": {"command": "bash"}}``.
         ``None`` omits it (the agent has no terminal access).
+    :param os_env: Optional explicit OS environment for the root agent.
     :param include_llm: Whether to include the default ``llm:`` block.
         Set ``False`` for model-less harness tests.
+    :param tool_groups: Optional ``tool_groups:`` block written verbatim,
+        e.g. ``{"user_inbox": True}``. ``None`` omits it.
     :returns: A gzipped tar archive containing the generated
         ``config.yaml`` plus optional sub-agent and skill files.
     """
@@ -876,8 +972,12 @@ def build_agent_bundle(
         config["description"] = description
     if guardrails is not None:
         config["guardrails"] = guardrails
+    if os_env is not None:
+        config["os_env"] = os_env
     if terminals is not None:
         config["terminals"] = terminals
+    if tool_groups is not None:
+        config["tool_groups"] = tool_groups
     if executor is not None:
         config["executor"] = dict(executor)
         config["executor"].setdefault("config", {}).setdefault("harness", "claude-sdk")
@@ -921,6 +1021,9 @@ def build_agent_bundle(
                 # ``sa["executor"]``.
                 "executor": sa.get("executor", {"config": {"harness": "claude-sdk"}}),
             }
+            for key in ("os_env", "terminals"):
+                if key in sa:
+                    sa_config[key] = sa[key]
             if "description" in sa:
                 sa_config["description"] = sa["description"]
             sa_bytes = yaml.dump(sa_config).encode()
@@ -1049,6 +1152,7 @@ async def create_test_session(
     max_iterations: int | None = None,
     executor: dict[str, Any] | None = None,
     skills: list[dict[str, str]] | None = None,
+    bundle: bytes | None = None,
 ) -> dict[str, Any]:
     """
     Create a session via multipart ``POST /v1/sessions``.
@@ -1071,6 +1175,7 @@ async def create_test_session(
         "codex"}}``.
     :param skills: Optional bundled skills. Each dict must include
         ``"name"``, ``"description"``, and ``"content"``.
+    :param bundle: Optional caller-authored bundle instead of the default fixture.
     :returns: Parsed ``GET /v1/sessions/{id}`` snapshot.
     """
     metadata: dict[str, Any] = {}
@@ -1078,12 +1183,16 @@ async def create_test_session(
         metadata["title"] = title
     if labels is not None:
         metadata["labels"] = labels
-    bundle = build_agent_bundle(
-        name=name,
-        description=description,
-        max_iterations=max_iterations,
-        executor=executor,
-        skills=skills,
+    bundle = (
+        bundle
+        if bundle is not None
+        else build_agent_bundle(
+            name=name,
+            description=description,
+            max_iterations=max_iterations,
+            executor=executor,
+            skills=skills,
+        )
     )
     resp = await client.post(
         "/v1/sessions",
@@ -1294,3 +1403,50 @@ async def sent_to_host(
             f"the route answered {response.status_code} without asking the host: {response.text}"
         )
     raise AssertionError(f"the route didn't ask the host within {timeout:g}s")
+
+
+@dataclass
+class RecordingRunner:
+    """The one runner every server runner lookup returns, and what it was asked."""
+
+    client: httpx.AsyncClient
+    # Each request the server sent it, as ``(method, path)``.
+    requests: list[tuple[str, str]] = field(default_factory=list)
+    # Each lookup, as ``(session_id, routed runner_id, for_control)``.
+    lookups: list[tuple[str, str | None, bool]] = field(default_factory=list)
+
+
+def install_recording_runner(
+    monkeypatch: Any,  # pytest.MonkeyPatch — Any avoids importing pytest in a helpers module
+    answer: Callable[[httpx.Request], Awaitable[httpx.Response]] | None = None,
+) -> RecordingRunner:
+    """Route the server's runner lookups to one client that records each call.
+
+    :param monkeypatch: The test's ``pytest.MonkeyPatch``.
+    :param answer: Builds the response to each recorded request. By default the
+        runner queues it with a 202.
+    :returns: The runner. The test closes its ``client``.
+    """
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        runner.requests.append((request.method, request.url.path))
+        if answer is not None:
+            return await answer(request)
+        return httpx.Response(202, json={"queued": True})
+
+    runner = RecordingRunner(
+        httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
+    )
+
+    async def get_runner_client(
+        session_id: str,
+        *_: Any,
+        conversation: Any = None,
+        for_control: bool = False,
+        **__: Any,
+    ) -> httpx.AsyncClient:
+        runner.lookups.append((session_id, getattr(conversation, "runner_id", None), for_control))
+        return runner.client
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
+    return runner

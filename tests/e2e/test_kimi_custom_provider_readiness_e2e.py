@@ -152,22 +152,28 @@ def _kimi_host_daemon(
 
 
 def _online_host_id(client: httpx.Client, timeout: float = 60.0) -> str:
-    """Poll ``GET /v1/hosts`` until a host is online; return its id.
+    """Poll ``GET /v1/hosts`` until a host is online and has reported readiness.
+
+    A host registers before its startup harness discovery finishes.
 
     :param client: HTTP client bound to the live server.
     :param timeout: Max seconds to wait for the daemon to register.
     :returns: The online host's ``host_id``.
-    :raises AssertionError: If no host comes online within *timeout*.
+    :raises AssertionError: If no host reports readiness within *timeout*.
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         resp = client.get("/v1/hosts")
         if resp.status_code == 200:
-            online = [h for h in resp.json().get("hosts", []) if h.get("status") == "online"]
+            online = [
+                h
+                for h in resp.json().get("hosts", [])
+                if h.get("status") == "online" and h.get("configured_harnesses") is not None
+            ]
             if online:
                 return str(online[0]["host_id"])
         time.sleep(1.0)
-    raise AssertionError(f"No host came online within {timeout}s")
+    raise AssertionError(f"No host came online with a readiness map within {timeout}s")
 
 
 @pytest.mark.timeout(180)

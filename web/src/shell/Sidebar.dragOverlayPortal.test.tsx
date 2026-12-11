@@ -107,7 +107,9 @@ describe("session drag preview portal", () => {
       } else {
         vi.useFakeTimers();
         const touch = { identifier: 0, clientX: 10, clientY: 10 };
-        fireEvent.touchStart(label, { touches: [touch], changedTouches: [touch] });
+        expect(fireEvent.touchStart(label, { touches: [touch], changedTouches: [touch] })).toBe(
+          true,
+        );
         await act(() => vi.advanceTimersByTimeAsync(300));
       }
 

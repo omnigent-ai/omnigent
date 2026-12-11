@@ -6,6 +6,7 @@ import concurrent.futures
 import errno
 import io
 import logging
+import os
 import tarfile
 import threading
 from pathlib import Path
@@ -155,6 +156,38 @@ def test_load_memory_cache_hit(
     # Same spec object (identity check — memory cache returns same ref)
     assert first.spec is second.spec
     assert first.workdir == second.workdir
+
+
+def test_spec_metadata_hit_does_not_resolve_workdir(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A metadata-only memory hit never accesses the filesystem."""
+    loc = "agent-2/abc123"
+    _store_bundle(artifact_store, loc)
+    first = agent_cache.load_spec("agent-2", loc)
+
+    def reject_path(*args):
+        pytest.fail("metadata memory hit resolved a working directory")
+
+    monkeypatch.setattr(agent_cache, "_cache_path", reject_path)
+    assert agent_cache.load_spec("agent-2", loc) is first
+
+
+def test_spec_metadata_refreshes_when_bundle_location_changes(
+    agent_cache: AgentCache, artifact_store: LocalArtifactStore
+) -> None:
+    _store_bundle(artifact_store, "agent-2/old")
+    first = agent_cache.load_spec("agent-2", "agent-2/old")
+    _store_bundle(
+        artifact_store,
+        "agent-2/new",
+        {"config.yaml": _MINIMAL_CONFIG.replace("test-agent", "updated-agent")},
+    )
+    second = agent_cache.load_spec("agent-2", "agent-2/new")
+    assert second is not first
+    assert second.name == "updated-agent"
 
 
 def test_load_disk_cache_hit(
@@ -468,6 +501,96 @@ def test_cache_operations_reject_unsafe_agent_ids(
         agent_cache.evict(agent_id)
 
     assert not cache_dir.exists()
+    assert agent_cache._resolved_cache_root is None
+
+
+def _count_realpath_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    real_realpath = os.path.realpath
+
+    def counting(path: str | os.PathLike[str], *, strict: bool = False) -> str:
+        calls.append(os.fspath(path))
+        return real_realpath(path, strict=strict)
+
+    monkeypatch.setattr(os.path, "realpath", counting)
+    return calls
+
+
+def test_absolute_cache_root_resolved_once(
+    agent_cache: AgentCache,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Absolute cache roots resolve once and share that root across cache and staging paths."""
+    calls = _count_realpath_calls(monkeypatch)
+
+    first = agent_cache._cache_path("ag_alpha")
+    second = agent_cache._cache_path("ag_alpha")
+    other = agent_cache._cache_path("ag_other")
+    staging = agent_cache._staging_root()
+
+    root = agent_cache._resolved_cache_root
+    assert root is not None
+    assert first == second == root / "ag_alpha"
+    assert other == root / "ag_other"
+    assert staging == root / ".staging"
+    # 1 root resolve + 3 per-call child resolves + 1 staging-root check.
+    assert len(calls) == 5
+
+
+def test_relative_cache_dir_resolves_per_call(
+    artifact_store: LocalArtifactStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relative cache roots are not memoized so cwd changes take effect immediately."""
+    dir_a = tmp_path / "cwd-a"
+    dir_b = tmp_path / "cwd-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    resolved_a = dir_a.resolve()
+    resolved_b = dir_b.resolve()
+    cache = AgentCache(artifact_store, Path("rel-cache"))
+    calls = _count_realpath_calls(monkeypatch)
+
+    monkeypatch.chdir(dir_a)
+    first = cache._cache_path("ag_alpha")
+    second = cache._cache_path("ag_alpha")
+
+    assert first == second == resolved_a / "rel-cache" / "ag_alpha"
+    assert len(calls) == 4
+    assert cache._resolved_cache_root is None
+
+    monkeypatch.chdir(dir_b)
+    third = cache._cache_path("ag_alpha")
+
+    assert third == resolved_b / "rel-cache" / "ag_alpha"
+    assert len(calls) == 6
+    assert cache._resolved_cache_root is None
+
+
+def test_retargeted_symlink_root_stays_consistent_with_staging(
+    artifact_store: LocalArtifactStore,
+    cache_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """After warmup, cache and staging paths remain on the same resolved root."""
+    real_a = tmp_path / "real-a"
+    real_b = tmp_path / "real-b"
+    real_a.mkdir()
+    real_b.mkdir()
+    try:
+        cache_dir.symlink_to(real_a, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+    cache = AgentCache(artifact_store, cache_dir)
+    first = cache._cache_path("ag_alpha")
+    assert first.parent == real_a.resolve()
+
+    cache_dir.unlink()
+    cache_dir.symlink_to(real_b, target_is_directory=True)
+
+    assert cache._cache_path("ag_alpha").parent == real_a.resolve()
+    assert cache._staging_root().parent == real_a.resolve()
 
 
 @pytest.mark.parametrize("operation", ["load", "replace", "evict"])
@@ -1019,3 +1142,102 @@ def test_cleanup_warning_preserves_original_validation_error(
     assert "Could not clean agent cache staging directory" in caplog.text
     assert "cleanup denied" in caplog.text
     assert not (cache_dir / "agent").exists()
+
+
+_UNREGISTERED_HANDLER_CONFIG = yaml.dump(
+    {
+        "spec_version": 1,
+        "name": "handler-agent",
+        "executor": {"type": "omnigent", "config": {"harness": "claude-sdk"}},
+        "guardrails": {
+            "policies": {
+                "custom_gate": {
+                    "type": "function",
+                    "on": ["tool_call"],
+                    "function": {"path": "example_org.policies.custom_gate", "arguments": {}},
+                }
+            }
+        },
+    }
+)
+
+
+def test_load_rejects_unregistered_handler_in_tenant_bundle(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tenant bundle naming an unregistered policy handler fails to load."""
+    monkeypatch.setattr(agent_cache_module, "local_single_user_enabled", lambda: False)
+    loc = "handler-tenant/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+
+    with pytest.raises(OmnigentError, match="not a registered policy handler"):
+        agent_cache.load("handler-tenant", loc, expand_env=False)
+
+
+def test_memory_hit_revalidates_handler_for_tenant_load(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spec cached in memory is re-checked against the registry on each tenant load."""
+    monkeypatch.setattr(agent_cache_module, "local_single_user_enabled", lambda: False)
+    loc = "handler-warm/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+    agent_cache.load("handler-warm", loc, expand_env=True)
+
+    with pytest.raises(OmnigentError, match="not a registered policy handler"):
+        agent_cache.load("handler-warm", loc, expand_env=False)
+
+
+def test_operator_bundle_keeps_custom_handler(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+) -> None:
+    """Operator-authored bundles (``expand_env=True``) may use custom handlers."""
+    loc = "handler-operator/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+
+    loaded = agent_cache.load("handler-operator", loc, expand_env=True)
+
+    assert loaded.spec.name == "handler-agent"
+
+
+def test_local_single_user_keeps_custom_handler_for_tenant_load(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A local single-user server keeps its operator's custom handlers."""
+    monkeypatch.setattr(agent_cache_module, "local_single_user_enabled", lambda: True)
+    loc = "handler-local/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+
+    loaded = agent_cache.load("handler-local", loc, expand_env=False)
+
+    assert loaded.spec.name == "handler-agent"
+
+
+def test_disk_hit_rejects_unregistered_handler_without_repairing_entry(
+    artifact_store: LocalArtifactStore,
+    cache_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A published disk entry that a tenant may not use is rejected, not rebuilt."""
+    loc = "handler-disk/h1"
+    _store_bundle(artifact_store, loc, {"config.yaml": _UNREGISTERED_HANDLER_CONFIG})
+    AgentCache(artifact_store=artifact_store, cache_dir=cache_dir).load(
+        "handler-disk", loc, expand_env=True
+    )
+    monkeypatch.setattr(agent_cache_module, "local_single_user_enabled", lambda: False)
+    fresh_cache = AgentCache(artifact_store=artifact_store, cache_dir=cache_dir)
+
+    def fail_on_repair(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("policy rejection must not start cache repair")
+
+    monkeypatch.setattr(fresh_cache, "_recover_disk_entry", fail_on_repair)
+
+    with pytest.raises(OmnigentError, match="not a registered policy handler"):
+        fresh_cache.load("handler-disk", loc, expand_env=False)
+    assert (cache_dir / "handler-disk" / "config.yaml").is_file()

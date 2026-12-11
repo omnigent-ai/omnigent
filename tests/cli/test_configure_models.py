@@ -817,11 +817,15 @@ def test_add_subscription_invokes_harness_login(isolated_config, monkeypatch) ->
     Proves "configure is the single place to sign in": picking "Claude —
     subscription" calls ``harness_login("anthropic")``. A failure means the menu
     recorded a subscription without ever logging the user in (the original bug).
+    The sign-in also clears that login's detection dismissal.
     """
     calls: list[str] = []
     monkeypatch.setattr(
         "omnigent.onboarding.harness_install.harness_login",
         lambda family: calls.append(family) or True,
+    )
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"dismissed_detections": ["claude", "ollama"]})
     )
     stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"  # Claude → +Add → subscription
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
@@ -830,6 +834,8 @@ def test_add_subscription_invokes_harness_login(isolated_config, monkeypatch) ->
     assert calls == ["anthropic"]
     cfg = _config_yaml(isolated_config)
     assert cfg["providers"]["claude-subscription"]["kind"] == "subscription"
+    # Signing in again re-enables a dismissed detection of that login.
+    assert cfg["dismissed_detections"] == ["ollama"]
 
 
 def test_add_subscription_aborts_when_login_fails(isolated_config, monkeypatch) -> None:
@@ -3945,6 +3951,147 @@ def test_setup_repairs_gemini_upgrade_default_conflict(isolated_config, choice, 
         )
 
 
+@pytest.mark.parametrize("choice", ["1", "2", "3", "q"])
+def test_setup_repairs_provider_default_it_does_not_serve(isolated_config, monkeypatch, choice):
+    config_path = isolated_config / "config.yaml"
+    gemini_entry = {
+        "kind": "databricks",
+        "profile": "example",
+        "native_gemini": True,
+        "default": "openai",
+    }
+    anthropic_entry = {
+        "kind": "key",
+        "default": True,
+        "anthropic": {"base_url": "https://gateway.example/anthropic", "api_key": "fake"},
+    }
+    original = {
+        "providers": {"databricks-gemini-example": gemini_entry, "anthropic": anthropic_entry}
+    }
+    config_path.write_text(yaml.safe_dump(original))
+    before = config_path.read_bytes()
+    monkeypatch.setattr("omnigent.cli._stdin_is_tty", lambda: True)
+    result = CliRunner().invoke(cli, ["setup"], input=f"{choice}\nq\n")
+    output = " ".join(result.output.split())
+    assert "'default' names ['openai'], which it does not serve (serves ['gemini'])" in output
+    assert "Traceback" not in result.output
+    if choice in {"3", "q"}:
+        assert result.exit_code == 1, result.output
+        assert "Invalid provider configuration in" in output
+        assert config_path.read_bytes() == before
+        return
+    assert result.exit_code == 0, result.output
+    providers = _config_yaml(isolated_config)["providers"]
+    assert providers["anthropic"] == anthropic_entry
+    if choice == "1":
+        assert providers["databricks-gemini-example"] == {
+            key: value for key, value in gemini_entry.items() if key != "default"
+        }
+    else:
+        assert "databricks-gemini-example" not in providers
+    assert set(load_providers({"providers": providers})) == set(providers)
+
+
+@pytest.mark.parametrize(("first", "second"), [("1", "1"), ("2", "1"), ("1", "2"), ("2", "q")])
+def test_setup_saves_invalid_provider_choices_only_after_every_entry(
+    isolated_config, monkeypatch, first, second
+):
+    config_path = isolated_config / "config.yaml"
+    repairable = {
+        "kind": "databricks",
+        "profile": "example",
+        "native_gemini": True,
+        "default": "openai",
+    }
+    unrepairable = {"kind": "databricks", "default": True}
+    config_path.write_text(
+        yaml.safe_dump(
+            {"providers": {"databricks-gemini-example": repairable, "workspace": unrepairable}}
+        )
+    )
+    before = config_path.read_bytes()
+    monkeypatch.setattr("omnigent.cli._stdin_is_tty", lambda: True)
+    result = CliRunner().invoke(cli, ["setup"], input=f"{first}\n{second}\nq\n")
+    output = " ".join(result.output.split())
+    assert "provider 'workspace': a profile or connection: databricks is required" in output
+    assert output.count("Keep it without the invalid default") == 1
+    assert output.count("Remove this provider") == 2
+    if second != "1":
+        assert result.exit_code == 1, result.output
+        assert config_path.read_bytes() == before
+        return
+    assert result.exit_code == 0, result.output
+    providers = _config_yaml(isolated_config).get("providers") or {}
+    assert "workspace" not in providers
+    if first == "1":
+        assert providers["databricks-gemini-example"] == {
+            key: value for key, value in repairable.items() if key != "default"
+        }
+    else:
+        assert "databricks-gemini-example" not in providers
+
+
+def test_setup_removing_invalid_provider_keeps_stored_key_and_dismisses_detection(
+    isolated_config, monkeypatch
+):
+    entry = {
+        "kind": "key",
+        "default": "openai",
+        "anthropic": {"base_url": "https://api.example.com", "api_key_ref": "keychain:anthropic"},
+    }
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"anthropic": entry}})
+    )
+    secrets.store_secret("anthropic", "stored-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake")
+    monkeypatch.setattr("omnigent.cli._stdin_is_tty", lambda: True)
+    result = CliRunner().invoke(cli, ["setup"], input="2\nq\n")
+    assert result.exit_code == 0, result.output
+    assert "Remove this provider" in result.output
+    config = _config_yaml(isolated_config)
+    assert "anthropic" not in (config.get("providers") or {})
+    assert config["dismissed_detections"] == ["anthropic"]
+    assert secrets.load_secret("anthropic") == "stored-key"
+
+
+@pytest.mark.parametrize("name", ["codex", "codex-subscription"])
+def test_setup_removing_invalid_subscription_keeps_login_and_dismisses_detection(
+    isolated_config, monkeypatch, name
+):
+    login = '{"tokens": {"refresh_token": "fake"}}'
+    auth = isolated_config / ".codex" / "auth.json"
+    auth.parent.mkdir()
+    auth.write_text(login)
+    entry = {"kind": "subscription", "cli": "codex", "default": "anthropic"}
+    (isolated_config / "config.yaml").write_text(yaml.safe_dump({"providers": {name: entry}}))
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.harness_logout",
+        lambda family: pytest.fail("repair must not sign out"),
+    )
+    monkeypatch.setattr("omnigent.cli._stdin_is_tty", lambda: True)
+    result = CliRunner().invoke(cli, ["setup"], input="2\nq\n")
+    assert result.exit_code == 0, result.output
+    assert "Remove this provider" in result.output
+    config = _config_yaml(isolated_config)
+    providers = config.get("providers") or {}
+    assert name not in providers and "codex" not in providers
+    assert config["dismissed_detections"] == ["codex"]
+    assert auth.read_text() == login
+
+
+@pytest.mark.parametrize("cli", ["codex", ["codex"], {"name": "codex"}])
+def test_repair_removal_keeps_a_login_that_a_kept_subscription_covers(monkeypatch, cli):
+    from omnigent.cli_config import _repair_removal_dismissals
+    from omnigent.onboarding.ambient import DetectedProvider
+
+    login = DetectedProvider(name="codex", kind="subscription", family="openai", source="login")
+    monkeypatch.setattr("omnigent.onboarding.ambient.detect_providers", lambda: [login])
+    removed = {"codex": {"kind": "subscription", "cli": cli, "default": "anthropic"}}
+    kept = {"codex-subscription": {"kind": "subscription", "cli": "codex"}}
+    assert _repair_removal_dismissals(removed, {}) == {"codex"}
+    assert _repair_removal_dismissals(removed, kept) == set()
+
+
 @pytest.mark.parametrize(
     "profile_text",
     [
@@ -3972,3 +4119,285 @@ def test_databricks_setup_recovers_from_malformed_profile(
     assert "Traceback" not in result.output
     assert "private-malformed-secret" not in result.output
     assert "databricks-gemini-broken" not in _config_yaml(isolated_config).get("providers", {})
+
+
+def _drive_copilot_menu(
+    monkeypatch,
+    picks: list[str],
+    prompts: list[str] | None = None,
+    profiles: list[str] | None = None,
+    gh_login: str | None = None,
+):
+    """Run ``_manage_copilot_harness`` with scripted menu picks and text prompts.
+
+    :param picks: Row labels (prefix match) to choose, in order; the loop exits
+        when they run out. ``"← Back"`` is chosen implicitly at the end.
+    :param prompts: Answers for ``prompt_text`` calls, in order.
+    :returns: A list of ``(header, row labels, status)`` for each menu render.
+    """
+    from omnigent import cli_config
+
+    renders: list[tuple[str, list[str], str | None]] = []
+    queue = list(picks)
+    answers = list(prompts or [])
+
+    def fake_select(header, options, *, status=None, **_kwargs):
+        renders.append((header, list(options), status))
+        wanted = queue.pop(0) if queue else "← Back"
+        return next(i for i, label in enumerate(options) if label.startswith(wanted))
+
+    monkeypatch.setattr("omnigent.onboarding.interactive.select", fake_select)
+    monkeypatch.setattr(
+        "omnigent.onboarding.interactive.prompt_text", lambda *a, **k: answers.pop(0)
+    )
+    monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
+    monkeypatch.setattr(
+        "omnigent.onboarding.copilot_auth.gh_cli_github_token", lambda host=None: gh_login
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.databricks_sdk_installed", lambda: True
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.list_databricks_profiles",
+        lambda: profiles or ["ws", "other"],
+    )
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    cli_config._manage_copilot_harness()
+    return renders
+
+
+def test_copilot_menu_default_offers_databricks_and_keeps_github_rows(
+    isolated_config, monkeypatch
+) -> None:
+    """A GitHub-token user sees the unchanged header and rows plus a Databricks row."""
+    secrets.store_secret("copilot", "gho_x")
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"copilot": {"github_token_ref": "keychain:copilot"}})
+    )
+    (header, rows, _status), *_ = _drive_copilot_menu(monkeypatch, [])
+    assert header == "Copilot — GitHub token configured"
+    assert "Use Databricks (Unity Gateway)" in rows
+    assert "Replace GitHub token" in rows and "Remove GitHub token" in rows
+    assert "Use GitHub Copilot instead" in rows  # auto mode can be pinned to GitHub
+
+
+def test_copilot_menu_selects_databricks_profile_and_shows_it(
+    isolated_config, monkeypatch
+) -> None:
+    """Choosing Databricks by profile adds the provider, persists the backend, shows it."""
+    renders = _drive_copilot_menu(monkeypatch, ["Use Databricks"], prompts=["ws"])
+    cfg = load_config()
+    assert cfg["copilot"] == {"backend": "databricks", "databricks_provider": "databricks"}
+    assert cfg["providers"]["databricks"] == {"kind": "databricks", "profile": "ws"}
+    # Claude / Codex defaults are untouched.
+    assert get_default_provider(cfg, ANTHROPIC_FAMILY) is None
+    assert get_default_provider(cfg, OPENAI_FAMILY) is None
+    header, rows, status = renders[-1]
+    assert header == "Copilot — using Databricks (profile ws)"
+    assert "Change Databricks workspace" in rows
+    assert status is not None and "Copilot now uses Databricks" in status
+
+
+def test_copilot_menu_databricks_choice_notes_stored_token_is_unused(
+    isolated_config, monkeypatch
+) -> None:
+    """A stored token is kept but the header/status say Databricks is in charge."""
+    secrets.store_secret("copilot", "gho_x")
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"dbx": {"kind": "databricks", "profile": "ws"}},
+                "copilot": {
+                    "github_token_ref": "keychain:copilot",
+                    "backend": "databricks",
+                    "databricks_provider": "dbx",
+                },
+            }
+        )
+    )
+    header, rows, status = _drive_copilot_menu(monkeypatch, [])[0]
+    assert header == "Copilot — using Databricks (profile ws)"
+    assert status is not None and "not used" in status
+    assert "Remove GitHub token" in rows
+
+
+def test_copilot_menu_reuses_existing_databricks_provider(isolated_config, monkeypatch) -> None:
+    """With a Databricks provider already configured, it is picked from a list."""
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"dbx": {"kind": "databricks", "profile": "ws"}}})
+    )
+    _drive_copilot_menu(monkeypatch, ["Use Databricks", "dbx"])
+    cfg = load_config()
+    assert cfg["copilot"] == {"backend": "databricks", "databricks_provider": "dbx"}
+    assert list(cfg["providers"]) == ["dbx"]  # no duplicate provider added
+
+
+def test_copilot_menu_unknown_profile_changes_nothing(isolated_config, monkeypatch) -> None:
+    renders = _drive_copilot_menu(monkeypatch, ["Use Databricks"], prompts=["nope"])
+    assert "copilot" not in load_config()
+    assert "No profile named" in (renders[-1][2] or "")
+
+
+def test_copilot_menu_switch_back_to_github_keeps_token_and_host(
+    isolated_config, monkeypatch
+) -> None:
+    """``Use GitHub Copilot instead`` records backend github without dropping GitHub config."""
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"dbx": {"kind": "databricks", "profile": "ws"}},
+                "copilot": {
+                    "github_token_ref": "env:GH_TOKEN",
+                    "github_host": "acme.ghe.com",
+                    "backend": "databricks",
+                    "databricks_provider": "dbx",
+                },
+            }
+        )
+    )
+    renders = _drive_copilot_menu(monkeypatch, ["Use GitHub Copilot instead"])
+    assert load_config()["copilot"] == {
+        "github_token_ref": "env:GH_TOKEN",
+        "github_host": "acme.ghe.com",
+        "backend": "github",
+    }
+    header, rows, _ = renders[-1]
+    assert not header.startswith("Copilot — using Databricks")
+    assert "Use GitHub Copilot instead" not in rows
+
+
+def test_overview_copilot_row_reports_selected_databricks_backend(
+    isolated_config, monkeypatch
+) -> None:
+    """With Databricks chosen for Copilot, the overview row names it and the profile."""
+    from rich.text import Text
+
+    monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {"dbx": {"kind": "databricks", "profile": "ws"}},
+                "copilot": {"backend": "databricks", "databricks_provider": "dbx"},
+            }
+        )
+    )
+    options, selectable, *_ = _capture_setup_overview(monkeypatch)
+    names = _overview_row_names(options, selectable)
+    row = Text.from_markup(options[names.index("Copilot")]).plain
+    assert "Databricks" in row and "ws" in row
+
+
+def test_copilot_menu_databricks_name_collision_keeps_other_provider(
+    isolated_config, monkeypatch
+) -> None:
+    """A non-Databricks provider named ``databricks`` is not overwritten."""
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "databricks": {
+                        "kind": "key",
+                        "default": True,
+                        "openai": {"api_key": "env:ROUTER_KEY", "base_url": "https://example.com"},
+                    }
+                }
+            }
+        )
+    )
+    before = load_config()["providers"]["databricks"]
+    _drive_copilot_menu(monkeypatch, ["Use Databricks"], prompts=["ws"])
+    cfg = load_config()
+    assert cfg["providers"]["databricks"] == before
+    assert cfg["providers"]["databricks-2"] == {"kind": "databricks", "profile": "ws"}
+    assert cfg["copilot"] == {"backend": "databricks", "databricks_provider": "databricks-2"}
+    assert get_default_provider(cfg, OPENAI_FAMILY).name == "databricks"
+
+
+def test_copilot_menu_databricks_unreadable_providers_changes_nothing(
+    isolated_config, monkeypatch
+) -> None:
+    """A malformed providers block is reported, not treated as empty."""
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"broken": {"kind": "nonsense"}}})
+    )
+    before = (isolated_config / "config.yaml").read_text()
+    renders = _drive_copilot_menu(monkeypatch, ["Use Databricks"], prompts=["ws"])
+    assert (isolated_config / "config.yaml").read_text() == before
+    assert "Could not read" in (renders[-1][2] or "")
+
+
+def test_copilot_menu_dotted_profile_name_is_not_treated_as_url(
+    isolated_config, monkeypatch
+) -> None:
+    """A listed profile such as ``team.dev`` is selected without a workspace login."""
+
+    def _no_login(*_a, **_k):
+        raise AssertionError("workspace login must not run for a listed profile")
+
+    monkeypatch.setattr("omnigent.onboarding.setup.login_databricks_workspace", _no_login)
+    _drive_copilot_menu(
+        monkeypatch,
+        ["Use Databricks"],
+        prompts=["team.dev"],
+        profiles=["team.dev", "other"],
+    )
+    cfg = load_config()
+    assert cfg["providers"]["databricks"] == {"kind": "databricks", "profile": "team.dev"}
+    assert cfg["copilot"]["backend"] == "databricks"
+
+
+_DEFAULT_DBX = {"dbx": {"kind": "databricks", "profile": "ws", "default": "anthropic"}}
+
+
+@pytest.mark.parametrize(
+    ("copilot_block", "stored_token", "expected_header"),
+    [
+        # Auto mode, default Databricks provider, no stored token: launches use
+        # Databricks even with a ``gh`` login present.
+        ({}, False, "Copilot — using Databricks (profile ws)"),
+        # Controls: a stored token, or an explicit GitHub choice, keeps GitHub.
+        ({}, True, "Copilot — GitHub token configured"),
+        ({"backend": "github"}, False, "Copilot — using your GitHub CLI login"),
+    ],
+    ids=["auto-default-databricks", "stored-token", "explicit-github"],
+)
+def test_copilot_menu_header_matches_the_effective_backend(
+    isolated_config, monkeypatch, copilot_block, stored_token, expected_header
+) -> None:
+    block = dict(copilot_block)
+    if stored_token:
+        secrets.store_secret("copilot", "gho_x")
+        block["github_token_ref"] = "keychain:copilot"
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": _DEFAULT_DBX, **({"copilot": block} if block else {})})
+    )
+    header = _drive_copilot_menu(monkeypatch, [], gh_login="gho_cli")[0][0]
+    assert header == expected_header
+
+
+@pytest.mark.parametrize(
+    ("copilot_block", "stored_token", "expect_databricks"),
+    [({}, False, True), ({}, True, False), ({"backend": "github"}, False, False)],
+    ids=["auto-default-databricks", "stored-token", "explicit-github"],
+)
+def test_overview_copilot_row_matches_the_effective_backend(
+    isolated_config, monkeypatch, copilot_block, stored_token, expect_databricks
+) -> None:
+    from rich.text import Text
+
+    monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
+    for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    block = dict(copilot_block)
+    if stored_token:
+        secrets.store_secret("copilot", "gho_x")
+        block["github_token_ref"] = "keychain:copilot"
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump({"providers": _DEFAULT_DBX, **({"copilot": block} if block else {})})
+    )
+    options, selectable, *_ = _capture_setup_overview(monkeypatch)
+    row = Text.from_markup(options[_overview_row_names(options, selectable).index("Copilot")])
+    assert ("Databricks" in row.plain) is expect_databricks

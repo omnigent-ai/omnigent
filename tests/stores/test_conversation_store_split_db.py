@@ -155,14 +155,28 @@ def test_list_conversations_kind_filter_crosses_dbs(store: SqlAlchemyConversatio
     assert all(c.kind == "sub_agent" for c in subs.data)
 
 
-def test_list_conversations_archived_filter(store: SqlAlchemyConversationStore) -> None:
-    conv = store.create_conversation(title="to-archive")
-    store.update_conversation(conv.id, archived=True)
+@pytest.mark.parametrize("conditional", [False, True])
+def test_list_conversations_archived_filter(
+    store: SqlAlchemyConversationStore, conditional: bool
+) -> None:
+    # Both archive paths preserve visibility and clear the same monitor labels.
+    store.stuck_tool_call_cleanup_enabled = lambda: True
+    conv = store.create_conversation(
+        title="to-archive", labels={"omnigent.stuck": "waiting", "omnigent.stuck.notified": "sent"}
+    )
+    if conditional:
+        assert store.archive_conversation_if_runner(conv.id, expected_runner=conv) is not None
+    else:
+        store.update_conversation(conv.id, archived=True)
 
     active = store.list_conversations(include_archived=False)
     all_ = store.list_conversations(include_archived=True)
     assert all(not c.archived for c in active.data)
     assert any(c.archived for c in all_.data)
+    assert (
+        not {"omnigent.stuck", "omnigent.stuck.notified"}
+        & store.get_conversation(conv.id).labels.keys()
+    )
 
 
 def test_kind_derived_from_parent_nullness_not_metadata(
@@ -446,6 +460,67 @@ def test_delete_conversation_subtree_cleans_both_dbs(
     assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
 
 
+def test_delete_conversation_error_leaves_everything_for_a_retry(
+    omnigent_db: Path, conv_db: Path, store: SqlAlchemyConversationStore
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    conv = store.create_conversation(title="to-delete", runner_id="r1")
+    with sqlite3.connect(str(conv_db)) as conn:
+        conn.execute("ALTER TABLE conversation_labels RENAME TO conversation_labels_unavailable")
+
+    with pytest.raises(OperationalError):
+        asyncio.run(store.delete_conversation(conv.id))
+    assert _count(conv_db, "conversations") == 1
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 1
+
+    with sqlite3.connect(str(conv_db)) as conn:
+        conn.execute("ALTER TABLE conversation_labels_unavailable RENAME TO conversation_labels")
+    assert asyncio.run(store.delete_conversation(conv.id)) is True
+    assert _count(conv_db, "conversations") == 0
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
+
+
+def test_delete_conversation_logs_cleanup_failure_after_its_rows_are_gone(
+    omnigent_db: Path,
+    conv_db: Path,
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 1)
+    parent = store.create_conversation(
+        title="parent", labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
+    )
+    child = store.create_conversation(
+        kind="sub_agent", title="child", parent_conversation_id=parent.id
+    )
+    notified = []
+    store.on_delete(notified.extend)
+    comment_deletes = []
+
+    def fail_second_cleanup_batch(_connection, _cursor, statement, *_args):
+        if statement.startswith("DELETE FROM comments"):
+            comment_deletes.append(statement)
+            if len(comment_deletes) == 2:
+                raise OperationalError(statement, None, Exception("database unavailable"))
+
+    event.listen(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
+    try:
+        assert asyncio.run(store.delete_conversation(parent.id)) is True
+    finally:
+        event.remove(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
+    assert _count(conv_db, "conversations") == 0
+    assert _col(omnigent_db, "omnigent_conversation_metadata", "id") == [child.id]
+    assert [deleted.id for deleted in notified] == [parent.id]
+    assert f"Deleted conversation {parent.id} but failed to clean up" in caplog.text
+
+
 # ── get_runner_ids / get_session_connectivity ──────────
 
 
@@ -519,26 +594,111 @@ def test_runner_session_status_pages_do_not_read_conversation_db(
         event.remove(store._conv_engine, "before_cursor_execute", unavailable)
 
 
-def test_intentional_stop_settlement_uses_only_metadata(
-    store: SqlAlchemyConversationStore,
+@pytest.mark.parametrize(
+    ("operation", "disabled_callback"),
+    [
+        ("status", False),
+        ("intentional", False),
+        ("orphan", False),
+        ("archive", False),
+        ("conditional", False),
+        ("status", True),
+    ],
+)
+def test_factory_off_stop_paths_skip_monitor_cleanup(
+    store: SqlAlchemyConversationStore, operation: str, disabled_callback: bool
 ) -> None:
-    from sqlalchemy import event
+    # Disabled Factory must not add AP work to ordinary core lifecycle writes.
+    from tests._helpers.statements import recorded_statements
 
+    if disabled_callback:
+        store.stuck_tool_call_cleanup_enabled = lambda: False
+    conv = store.create_conversation(runner_id="stopped-runner")
+    store.set_session_live_status(conv.id, "running")
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        if operation == "status":
+            store.set_session_live_status(conv.id, "idle")
+        elif operation == "intentional":
+            assert store.settle_intentionally_stopped_session(conv.id, "stopped-runner")
+        elif operation == "orphan":
+            assert store.settle_orphaned_live_status(conv.id, 2**31)
+        elif operation == "conditional":
+            assert store.archive_conversation_if_runner(conv.id, expected_runner=conv) is not None
+        else:
+            store.update_conversation(conv.id, archived=True)
+    if operation in {"archive", "conditional"}:
+        # Archive owns AP rows; only the additional monitor delete/savepoint is forbidden.
+        assert not any("SAVEPOINT" in sql.upper() for sql in statements)
+        assert not any(
+            sql.lstrip().upper().startswith("DELETE") and "conversation_labels" in sql
+            for sql in statements
+        )
+        assert store.get_conversation(conv.id).archived
+    else:
+        assert statements == []
+        assert store.get_conversation(conv.id).live_status == "idle"
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_intentional_stop_commits_before_bounded_label_cleanup(
+    store: SqlAlchemyConversationStore, omnigent_db: Path, cleanup_fails: bool
+) -> None:
+    # AP cleanup must neither hold the metadata transaction nor undo a settled stop.
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.db.enum_codecs import encode_session_live_status
+    from tests._helpers.statements import recorded_statements
+
+    store.stuck_tool_call_cleanup_enabled = lambda: True
     conv = store.create_conversation(runner_id="runner-stopped")
     store.set_session_live_status(conv.id, "running")
-    store.set_labels(conv.id, {"omnigent.last_task_error_code": "preserved"})
+    store.set_labels(
+        conv.id,
+        {
+            "omnigent.stuck": "waiting on cat",
+            "omnigent.stuck.notified": "receipt",
+            "omnigent.last_task_error_code": "preserved",
+        },
+    )
 
-    def unavailable(*_args):
-        pytest.fail("Stop settlement must not read or write the conversation database")
+    def inspect_cleanup(_conn, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith(("PRAGMA", "BEGIN")):
+            return
+        assert statement.lstrip().upper().startswith("DELETE FROM conversation_labels".upper())
+        assert "workspace_id" in statement and "conversation_id" in statement
+        assert " IN (" in statement
+        assert len(parameters) == 4
+        assert "omnigent.stuck" in parameters and "omnigent.stuck.notified" in parameters
+        # An independent connection must see idle and be able to write immediately.
+        with sqlite3.connect(str(omnigent_db), timeout=0) as metadata:
+            status = metadata.execute(
+                "SELECT live_status FROM omnigent_conversation_metadata WHERE id = ?",
+                (bytes.fromhex(conv.id),),
+            ).fetchone()[0]
+            assert status == encode_session_live_status("idle")
+            metadata.execute(
+                "UPDATE omnigent_conversation_metadata SET sub_agent_name = 'cleanup-observed' "
+                "WHERE id = ?",
+                (bytes.fromhex(conv.id),),
+            )
+        if cleanup_fails:
+            raise OperationalError(statement, parameters, TimeoutError("AP cleanup timed out"))
 
-    event.listen(store._conv_engine, "before_cursor_execute", unavailable)
-    try:
-        assert store.settle_intentionally_stopped_session(conv.id, "runner-stopped")
-    finally:
-        event.remove(store._conv_engine, "before_cursor_execute", unavailable)
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        event.listen(store._conv_engine, "before_cursor_execute", inspect_cleanup)
+        try:
+            assert store.settle_intentionally_stopped_session(conv.id, "runner-stopped")
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", inspect_cleanup)
+    work = [sql for sql in statements if not sql.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
+    assert len(work) == 1
     after = store.get_conversation(conv.id)
     assert after.live_status == "idle"
+    assert after.sub_agent_name == "cleanup-observed"
     assert after.labels["omnigent.last_task_error_code"] == "preserved"
+    assert ("omnigent.stuck" in after.labels) is cleanup_fails
+    assert ("omnigent.stuck.notified" in after.labels) is cleanup_fails
 
 
 # ── fork_conversation ──────────────────────────────────
@@ -878,3 +1038,462 @@ def test_get_conversation_takes_one_checkout_per_engine(
         "runner_split",
         "a6bfc420101272fcd5906a9eff904dfd",
     )
+
+
+@pytest.mark.parametrize("single_database", [False, True])
+@pytest.mark.parametrize(
+    "superseded",
+    [
+        None,
+        "input",
+        "skill",
+        "authored-meta",
+        "synthetic-meta",
+        "command",
+        "stop",
+        "runner",
+        "host",
+        "approval",
+        "archive",
+    ],
+)
+def test_recovery_admission_checks_input_and_binding(
+    store: SqlAlchemyConversationStore,
+    omnigent_db: Path,
+    single_database: bool,
+    superseded: str | None,
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.entities import MessageData, NewConversationItem, SlashCommandData
+    from omnigent.session_recovery import SessionRecovery
+
+    if single_database:
+        store = SqlAlchemyConversationStore(f"sqlite:///{omnigent_db}")
+    conv = store.create_conversation(host_id="a" * 32, runner_id="runner", workspace="/restored")
+    intent = SessionRecovery(
+        conv.host_id,
+        conv.runner_id,
+        100,
+        phase="dispatching",
+        attempt_id="attempt",
+        launch_runner_id=conv.runner_id,
+    )
+    assert store.replace_session_recovery(conv.id, None, intent)
+    if superseded in {"input", "authored-meta", "synthetic-meta"}:
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    response_id="user",
+                    type="message",
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": "New work"}],
+                        is_meta=superseded != "input",
+                        user_authored=superseded == "authored-meta",
+                    ),
+                )
+            ],
+        )
+    elif superseded in {"skill", "command"}:
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    response_id="user",
+                    type="slash_command",
+                    data=SlashCommandData(
+                        agent="test", kind=superseded, name="inspect", arguments=""
+                    ),
+                )
+            ],
+        )
+    elif superseded == "stop":
+        assert store.replace_session_recovery(conv.id, intent, replace(intent, phase="stopped"))
+    elif superseded == "runner":
+        store.replace_runner_id(conv.id, "replacement")
+    elif superseded == "host":
+        store.set_host_id(conv.id, "b" * 32, workspace="/restored")
+    elif superseded == "approval":
+        store.set_pending_elicitation_count(conv.id, 1)
+    elif superseded == "archive":
+        store.update_conversation(conv.id, archived=True)
+    with workspace_scope(42):
+        assert not store.admit_session_recovery(conv.id, intent)
+    assert store.admit_session_recovery(conv.id, intent) is (
+        superseded in {None, "synthetic-meta", "command"}
+    )
+
+
+@pytest.mark.parametrize("legacy_counter", [False, True])
+def test_recovery_state_shares_input_transaction_and_workspace_scope(
+    store: SqlAlchemyConversationStore, conv_db: Path, legacy_counter: bool
+) -> None:
+    from dataclasses import fields
+
+    from sqlalchemy import event
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.session_recovery import SessionRecovery
+
+    conv = store.create_conversation(
+        host_id="a" * 32,
+        runner_id="old",
+        workspace="/restored",
+        labels={f"custom.{index}": "value" for index in range(100)},
+    )
+    intent = SessionRecovery("a" * 32, "old", 100)
+    if legacy_counter:
+        from omnigent.db.db_models import SqlConversation
+
+        with store._conv_session("seed_legacy_counter") as session:
+            session.get(SqlConversation, (0, conv.id)).next_position = None
+    snapshot = store.get_conversation(conv.id)
+    tables = _tables(conv_db)
+    assert store.replace_session_recovery(conv.id, None, intent, expected_conversation=snapshot)
+    assert _tables(conv_db) == tables
+    assert "session_recovery" not in tables
+    assert _count(conv_db, "conversation_labels") > 0
+    with workspace_scope(42):
+        assert store.get_session_recovery(conv.id) is None
+        assert not store.replace_session_recovery(conv.id, None, intent)
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many):
+        if "FROM conversation_labels" in statement:
+            statements.append((statement, parameters))
+
+    event.listen(store._conv_engine, "before_cursor_execute", capture)
+    try:
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    response_id="user",
+                    type="message",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "new work"}]
+                    ),
+                )
+            ],
+        )
+    finally:
+        event.remove(store._conv_engine, "before_cursor_execute", capture)
+    assert len(statements) == 2  # Recovery read and cancellation delete.
+    with store._conv_engine.connect() as connection:
+        for statement, parameters in statements:
+            plan = " ".join(
+                str(row[-1])
+                for row in connection.exec_driver_sql(
+                    "EXPLAIN QUERY PLAN " + statement, parameters
+                )
+            )
+            assert "(workspace_id=? AND conversation_id=? AND key=?)" in plan, plan
+            assert len(parameters) == 2 + len(fields(SessionRecovery))
+    assert store.get_session_recovery(conv.id) is None
+    assert not store.replace_session_recovery(
+        conv.id, None, intent, expected_conversation=snapshot
+    )
+    assert not store.replace_session_recovery(conv.id, intent, None)
+    assert store.replace_session_recovery(conv.id, None, intent)
+    asyncio.run(store.delete_conversation(conv.id))
+    assert _count(conv_db, "conversation_labels") == 0
+
+
+@pytest.mark.parametrize(
+    "code", [None, "runner_disconnected", "runner_interrupted", "session_recovery_failed", ""]
+)
+def test_session_interruption_time_uses_error_label_timestamp_and_workspace_scope(
+    store: SqlAlchemyConversationStore, code: str | None
+) -> None:
+    from sqlalchemy import event
+
+    from omnigent.db.db_models import workspace_scope
+
+    conv = store.create_conversation()
+    if code is not None:
+        store.set_labels(conv.id, {"omnigent.last_task_error_code": code}, updated_at=100)
+    store.set_labels(conv.id, {"unrelated": "newer"}, updated_at=200)
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many):
+        if statement.lstrip().startswith("SELECT"):
+            statements.append((statement, parameters))
+
+    event.listen(store._conv_engine, "before_cursor_execute", capture)
+    try:
+        assert store.get_session_interruption_time(conv.id) == (
+            100 if code in {"runner_disconnected", "runner_interrupted"} else None
+        )
+    finally:
+        event.remove(store._conv_engine, "before_cursor_execute", capture)
+    assert len(statements) == 1
+    statement, parameters = statements[0]
+    assert len(parameters) == 3
+    with store._conv_engine.connect() as connection:
+        plan = " ".join(
+            str(row[-1])
+            for row in connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)
+        )
+    assert "(workspace_id=? AND conversation_id=? AND key=?)" in plan, plan
+    with workspace_scope(42):
+        assert store.get_session_interruption_time(conv.id) is None
+        other = store.create_conversation(conversation_id=conv.id)
+        store.set_labels(
+            other.id, {"omnigent.last_task_error_code": "runner_interrupted"}, updated_at=300
+        )
+        assert store.get_session_interruption_time(conv.id) == 300
+    assert store.get_session_interruption_time(conv.id) == (
+        100 if code in {"runner_disconnected", "runner_interrupted"} else None
+    )
+    assert store.get_session_interruption_time("0" * 32) is None
+
+
+def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
+    store: SqlAlchemyConversationStore, conv_db: Path
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.errors import OmnigentError
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX, SessionRecovery
+
+    conv = store.create_conversation(labels={"team": "platform"})
+    intent = SessionRecovery(
+        "a" * 64, "b" * 64, 100, attempt_id="c" * 64, attempts=3, launch_runner_id="replacement"
+    )
+    assert store.replace_session_recovery(conv.id, None, intent)
+    with sqlite3.connect(conv_db) as connection:
+        connection.execute(
+            "INSERT INTO conversation_labels "
+            "(workspace_id, conversation_id, key, value, updated_at) "
+            "VALUES (0, ?, ?, 'private', 100)",
+            (bytes.fromhex(conv.id), RECOVERY_LABEL_PREFIX + "future"),
+        )
+    assert store.get_session_recovery(conv.id) == intent
+    assert store.get_conversation(conv.id).labels == {"team": "platform"}
+    assert store.list_conversations().data[0].labels == {"team": "platform"}
+    fork = store.fork_conversation(conv.id)
+    assert store.get_session_recovery(fork.id) is None
+
+    for key in (RECOVERY_LABEL_PREFIX + "attempts", (RECOVERY_LABEL_PREFIX + "attempts").upper()):
+        with pytest.raises(OmnigentError, match="server-internal"):
+            store.create_conversation(labels={key: "0"})
+        with pytest.raises(OmnigentError, match="server-internal"):
+            store.set_labels(conv.id, {"team": "forged", key: "0"})
+        with pytest.raises(OmnigentError, match="server-internal"):
+            store.delete_label(conv.id, key)
+    with pytest.raises(ValueError, match="storage limit"):
+        store.replace_session_recovery(conv.id, intent, replace(intent, runner_id="x" * 256))
+    assert store.get_session_recovery(conv.id) == intent
+    assert store.get_conversation(conv.id).labels == {"team": "platform"}
+    assert max(map(len, _col(conv_db, "conversation_labels", "value"))) <= 256
+    assert store.replace_session_recovery(conv.id, intent, None)
+    assert store.get_session_recovery(conv.id) is None
+    assert RECOVERY_LABEL_PREFIX + "future" in _col(conv_db, "conversation_labels", "key")
+    assert store.get_conversation(conv.id).labels == {"team": "platform"}
+
+
+@pytest.mark.parametrize(
+    ("phase", "attempt_id", "user_authored", "expected_meta"),
+    [
+        (None, None, False, False),
+        ("pending", "attempt", False, False),
+        ("launching", "attempt", False, False),
+        ("dispatching", None, False, False),
+        ("dispatching", "attempt", False, True),
+        ("submitted", "attempt", False, True),
+        ("stopped", "attempt", False, True),
+        ("failed", "attempt", False, True),
+        ("dispatching", "attempt", True, False),
+    ],
+)
+@pytest.mark.parametrize("custom_prompt", [False, True])
+def test_recovery_notice_requires_a_dispatched_attempt(
+    store: SqlAlchemyConversationStore,
+    phase: Any,
+    attempt_id: str | None,
+    user_authored: bool,
+    expected_meta: bool,
+    custom_prompt: bool,
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.session_recovery import RECOVERY_NOTICE, RECOVERY_PROMPT, SessionRecovery
+
+    conv = store.create_conversation()
+    state = (
+        SessionRecovery("a" * 32, "runner", 100, phase=phase, attempts=1, attempt_id=attempt_id)
+        if phase is not None
+        else None
+    )
+    if state is not None:
+        assert store.replace_session_recovery(conv.id, None, state)
+    notice = (
+        f"{RECOVERY_NOTICE}\nContinue from the checkpoint." if custom_prompt else RECOVERY_PROMPT
+    )
+    item = NewConversationItem(
+        response_id="native",
+        type="message",
+        data=MessageData(
+            role="user",
+            user_authored=user_authored,
+            content=[{"type": "input_text", "text": notice}],
+        ),
+    )
+    [persisted] = store.append(conv.id, [item])
+    assert persisted.data.is_meta is expected_meta
+    assert item.data.is_meta is False
+    assert store.list_items(conv.id).data == [persisted]
+    assert store.get_session_recovery(conv.id) == (state if expected_meta else None)
+
+
+@pytest.mark.parametrize("input_first", [False, True])
+def test_input_in_the_same_batch_supersedes_later_native_recovery_echoes(
+    store: SqlAlchemyConversationStore, input_first: bool
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.session_recovery import RECOVERY_PROMPT, SessionRecovery
+
+    conv = store.create_conversation()
+    state = SessionRecovery(
+        "a" * 32, "runner", 100, phase="dispatching", attempts=1, attempt_id="attempt"
+    )
+    assert store.replace_session_recovery(conv.id, None, state)
+    texts = ["New task", RECOVERY_PROMPT] if input_first else [RECOVERY_PROMPT, "New task"]
+    persisted = store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                response_id="native",
+                type="message",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+            )
+            for text in texts
+        ],
+    )
+    assert [item.data.is_meta for item in persisted] == (
+        [False, False] if input_first else [True, False]
+    )
+    assert store.get_session_recovery(conv.id) is None
+
+
+@pytest.mark.parametrize("value", ["legacy text", '"pending"'])
+def test_legacy_recovery_labels_do_not_block_new_input(
+    store: SqlAlchemyConversationStore, conv_db: Path, value: str
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+
+    conv = store.create_conversation()
+    with sqlite3.connect(conv_db) as connection:
+        connection.execute(
+            "INSERT INTO conversation_labels "
+            "(workspace_id, conversation_id, key, value, updated_at) VALUES (0, ?, ?, ?, 100)",
+            (bytes.fromhex(conv.id), "omnigent.recovery.phase", value),
+        )
+    assert store.get_session_recovery(conv.id) is None
+    [item] = store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                response_id="user",
+                type="message",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "new work"}]
+                ),
+            )
+        ],
+    )
+    assert store.list_items(conv.id).data == [item]
+
+
+def test_failed_input_does_not_cancel_recovery(
+    store: SqlAlchemyConversationStore, conv_db: Path
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.session_recovery import SessionRecovery
+
+    conv = store.create_conversation()
+    intent = SessionRecovery("a" * 32, "old", 100)
+    assert store.replace_session_recovery(conv.id, None, intent)
+    with sqlite3.connect(conv_db) as connection:
+        connection.execute(
+            "CREATE TRIGGER refuse_input BEFORE INSERT ON conversation_items "
+            "BEGIN SELECT RAISE(ABORT, 'input refused'); END"
+        )
+    with pytest.raises(IntegrityError, match="input refused"):
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    response_id="user",
+                    type="message",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "new work"}]
+                    ),
+                )
+            ],
+        )
+    assert store.get_session_recovery(conv.id) == intent
+
+
+def test_turn_completion_fences_recovery_in_the_input_database(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.server.host_session_recovery import _record_interruption, record_turn
+
+    conv = store.create_conversation(host_id="a" * 32, workspace="/workspace", runner_id="runner")
+    store.set_session_live_status(conv.id, "running")
+    record_turn(store, conv.id, "runner", "first", finished=False)
+    snapshot = store.get_conversation(conv.id)
+    record_turn(store, conv.id, "runner", "first", finished=True)
+    _record_interruption(store, snapshot, interrupted_at=100)
+    assert store.get_session_recovery(conv.id).phase == "stopped"
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                response_id="user",
+                type="message",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "New task"}]
+                ),
+            )
+        ],
+    )
+    record_turn(store, conv.id, "runner", "second", finished=False)
+    record_turn(store, conv.id, "runner", "first", finished=True)
+    assert store.get_session_recovery(conv.id).response_id == "second"
+    assert store.get_session_recovery(conv.id).phase == "active"
+
+
+@pytest.mark.parametrize("user_authored", [False, True])
+def test_interruption_notice_preserves_stop_fence(
+    store: SqlAlchemyConversationStore, user_authored: bool
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.inner.executor import INTERRUPTION_MARKER_TEXT
+    from omnigent.session_recovery import SessionRecovery
+
+    conv = store.create_conversation(host_id="a" * 32, workspace="/workspace", runner_id="runner")
+    state = SessionRecovery("a" * 32, "runner", 100, phase="stopped", response_id="turn")
+    assert store.replace_session_recovery(conv.id, None, state)
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="cancel",
+                data=MessageData(
+                    role="user",
+                    user_authored=user_authored,
+                    content=[{"type": "input_text", "text": INTERRUPTION_MARKER_TEXT}],
+                ),
+            )
+        ],
+    )
+    assert store.get_session_recovery(conv.id) == (None if user_authored else state)

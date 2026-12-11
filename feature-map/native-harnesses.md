@@ -10,6 +10,10 @@ implements them separately, so a fix for one harness does not reach the others.
 ## Sub-features
 
 - `launch-web`: pick the harness in the new-session composer and start a session.
+  For automatically created Claude agent terminals, `claude_empty_stdin_shell`
+  (off by default) gives the Bash tool empty stdin through packaged shell scripts.
+  The runner reads the flag at each launch. Local `omnigent claude` commands and
+  REST-created terminals are excluded and keep their existing behavior.
 - `picker-curation`: server config `restrict_to_agent_names` limits and orders
   what New Chat offers, and `default_agent_name` pre-selects one for a user
   with no remembered pick. Curated, the menu is one flat list with no Harnesses
@@ -27,11 +31,31 @@ implements them separately, so a fix for one harness does not reach the others.
   [automations](automation-templates.md) share this curation while preserving
   saved selections on edit. Project-settings pickers are unchanged.
 - `agent-instructions`: supported native startup paths preserve authored instructions
-  and add shared guidance for showing workspace screenshots; Pi authors can keep
-  or replace its base prompt and disable automatic context files.
+  and add shared guidance for showing workspace screenshots. On a fresh launch,
+  Claude Code reads Omnigent’s instructions and the caller’s final inline prompt,
+  in that order, from a private file via `--append-system-prompt-file`. On resume
+  or when the caller supplies a prompt file, Omnigent delivers its instructions
+  through `SessionStart` and Claude handles the caller’s prompt flags. Pi authors
+  can keep or replace its base prompt and disable automatic context files.
+- `long-term-memory`: on a server with memory on, Claude Code, Codex, Pi and Antigravity
+  sessions start with a note on the `memory_*` tools and a quoted index of up to
+  100 saved memories (path, short description, last-updated date; the session's
+  project first), and can save and recall memories across sessions and
+  harnesses. Claude Code's own auto memory is off in those sessions. With memory off, or against an older server, they get neither the
+  tools nor the note. `memory_search` is offered only when the server's memory
+  backend can search; the default backend cannot.
 - `pi-host-mcp`: managed Pi sessions (pi-native with an Omnigent provider, and the
   Pi gateway executor) also get the MCP servers configured for Claude Code, Codex
   and Cursor; the user's own `~/.pi/agent/mcp.json` entries win and it is not written.
+- `pi-claude-plugins`: with `OMNIGENT_FEATURES=pi_claude_plugins` in the environment of
+  the host or runner process that launches Pi, managed Pi sessions (pi-native and the
+  Pi gateway executor) load the skills, `/<plugin>:<command>` (the command name is the
+  path under `commands/`, or the frontmatter `name` when set, as plugin command discovery
+  names them)
+  prompts and Pi packages of the Claude Code plugins enabled for the user. Disabled
+  plugins stay out, and a resource the user's Pi settings already list by the same
+  path is not added again. Excluding one resource of a plugin is not supported yet:
+  disable the plugin in Claude Code to drop it.
 - `claude-managed-mcp-relay`: on a machine with Claude Code's enterprise
   `managed-mcp.json`, Claude Code refuses `--mcp-config`, so Claude native
   sessions (web-launched and `omnigent claude`) reach Omnigent's tools through
@@ -39,6 +63,21 @@ implements them separately, so a fix for one harness does not reach the others.
   usable entry the session still launches, without Omnigent's tools, and the
   launch logs a warning naming the missing entry. claude-sdk applies the same
   check (see [Composer](./composer.md)).
+- `claude-caller-settings`: both `omnigent claude --settings <file-or-json>` and
+  Claude sessions with `terminal_launch_args` compose caller settings before launch.
+  File paths resolve in the terminal workspace; later caller values win, then
+  Omnigent's bridge values win conflicts. Caller hooks precede bridge hooks and a
+  caller status line follows bridge context capture. The selected CLI must support
+  the read-only `--bare doctor` check. Unsandboxed validation supports plain Claude
+  and parsed `env` wrappers; opaque wrappers require a sandbox. CLI composition
+  requires an upgraded runner. Invalid merged settings refuse startup with a
+  configuration error. Unreadable or malformed inputs keep their original argument
+  and emit a warning without settings contents.
+  Coverage: `tests/harnesses/claude_native/test_caller_settings.py`,
+  `tests/harnesses/claude_native/test_claude_native_settings_validation.py`,
+  `tests/runner/test_comment_relay.py` (CLI route),
+  `tests/runner/test_app_claude_native_launch_args.py` (automatic launch), and
+  `tests/e2e/test_claude_native_deleted_runner_cwd_e2e.py` (real Claude, own environment).
 - `launch-cli`: `omnigent <name>` starts the harness in the user's terminal with
   an Omnigent session behind it. With `OMNIGENT_SESSION_ENV_PASSTHROUGH=NAME,...`
   the named shell variables reach only the new runner that command launches; a
@@ -99,6 +138,11 @@ implements them separately, so a fix for one harness does not reach the others.
   approval waits from the five-minute execution budget. A pending approval
   stays pending past five minutes; rejection or expiry does not run the tool.
   Cancellation or a disconnected caller releases that call's pending approval.
+  Claude runs Omnigent's timer and journal tools, and scheduled-task create and
+  update, without its own prompt or auto-mode check; Omnigent's policies still
+  apply to them. In a session a person started in auto or in a mode that skips
+  approval, the scheduled-task review allows some changes without asking (see
+  `docs/AUTOMATIONS.md`).
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
@@ -141,11 +185,14 @@ implements them separately, so a fix for one harness does not reach the others.
     stopped by its usage or budget limit fails the session, and so does a
     system error that Codex reports outside a turn; during a turn, the turn's
     own outcome decides.
-  - Background work shows the working spinner with the tooltip "Working in the
-    background". The composer lists running Claude background shells and Codex
-    background terminals as "1 background task" with each one's command. Claude's
-    list changes when a turn ends; Codex's changes within a few seconds of a
-    terminal starting or stopping.
+  - Background work shows a static terminal icon, not the working spinner, with
+    the tooltip "Working in the background", so a dev server left running doesn't
+    read as a busy turn. Chat ends with the same icon and "1 background task
+    running". Output from the ended turn that the viewer hasn't seen shows the
+    unread dot instead until the session is opened. The composer lists running
+    Claude background shells and Codex background terminals as "1 background
+    task" with each one's command. Claude's list changes when a turn ends;
+    Codex's changes within a few seconds of a terminal starting or stopping.
   - Answering a prompt in Chat or the Inbox clears "Needs response" from the
     row, its status group, the dock badge and the Inbox count at once. If the
     answer fails to send, the prompt shows again. A session the sidebar had not
@@ -153,11 +200,25 @@ implements them separately, so a fix for one harness does not reach the others.
     next session-list refresh instead.
 - `side-chat`: Codex forks an ephemeral native thread through `/side`; follow-ups,
   including those sent while it works, stay in that thread, and closing it
-  leaves the parent usable.
+  leaves the parent usable. Sending another message or choosing Resume reopens
+  a closed side chat, restoring saved context when its native thread is gone.
+- `codex-async-questions`: each Codex `request_user_input_async` question shows
+  a card in Chat and Inbox that leaves the composer usable, like the Codex TUI's
+  queued-question picker. A card closes when the question is answered from the
+  card or the TUI picker, when the user sends any other message, when Cancel is
+  pressed (Codex keeps working), or when the turn ends. A server whose
+  `/v1/info` lacks `codex_nonblocking_decline` shows no card, so answer in the
+  terminal.
 - `codex-plan-mode`: Codex starts in, or switches to, its own Plan mode from the
   composer's Plan row; see `plan-mode` in [composer.md](./composer.md).
 - `cleanup`: stopping, cancelling, or idling a session reaps the harness's
   helper processes and per-session files.
+- `claude-rewind`: Claude Code native `/rewind` from the web composer (see
+  `slash-rewind` in [composer.md](./composer.md)) opens a new session whose own
+  Claude pane resumes a transcript rebuilt from the kept items. The original
+  session's pane is neither rewound nor stopped: it keeps the full
+  conversation, a message sent there resumes it, and otherwise it closes on
+  idle reap. Unlike a native `/clear`, the terminal does not move to the new session.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.
@@ -187,9 +248,20 @@ implements them separately, so a fix for one harness does not reach the others.
   with connected/auth/timeout/unreachable/unsupported and mixed-version states.
 
 - `plugin-inventory`: installed Claude plugins, including disabled and hook/command-only plugins, report metadata and bundled skills/MCPs in Settings → Harnesses.
-- `harness-settings-navigation`: Harnesses is always available in Settings and
-  through direct links. The import review modal's See more opens Harnesses and
-  dismisses the modal. Import sessions contains only session imports.
+- `harness-settings-navigation`: Harnesses is available in Settings and through
+  direct links. On a deployment that trims built-ins with
+  `OMNIGENT_SEEDED_AGENTS`, it lists only harnesses whose agent is kept or that
+  a pickable agent runs on; a direct link to another one shows the grid, and
+  Settings drops Harnesses when none is left. The import review modal's See
+  more opens Harnesses and dismisses the modal. Import sessions contains only
+  session imports.
+- `space-tools`: with the server's `spaces` feature on, native sessions get the
+  `sys_space_*` tools and the `space` framework skill, like other builtin tool
+  groups. A runner whose server doesn't advertise spaces drops the group (and the
+  skill with it) from the agent and its sub-agents, and bundles that set
+  `tool_groups.spaces: false` (the researcher) never offer them. A policy that denies
+  the tools (as the proactive agent's does) refuses each call; it does not hide the
+  tools or the skill from the agent.
 
 ## How to get to it (user POV)
 
@@ -206,6 +278,13 @@ interface creating the fork. Gateway requests carry `Databricks-Custom-Coding-Ag
 creating interface use `omnigent` as a fallback.
 Routes configured by ug retain the additional `ug` surface.
 
+**Reminders:** on a server with `automations_v2` and `one_time_automations`,
+ask a native session to remind it later ("remind me in 45 minutes to check CI").
+The agent calls `sys_reminder_set`, an approval card shows the resolved time and
+the full message, and after approval the message arrives in the same session at
+that time. See the reminder recipe under "Driving it with the repro
+environment".
+
 **Agent instructions:** supported native startup paths add Omnigent's guidance
 to embed existing workspace screenshots in replies using their real file paths.
 After upgrading, start a new session or restart/cold-resume an existing one to
@@ -219,6 +298,17 @@ check the same authored role is present once. For a custom Pi-native agent,
 `executor.system_prompt_mode: replace` replaces Pi's base prompt. Explicit agent
 instructions remain; these options do not restrict file access or extensions.
 The `omnigent pi` wrapper also appends its own startup instructions.
+
+**Long-term memory:** on a server started with `OMNIGENT_FEATURES=memory`, start
+a Claude Code session from New Chat or with `omnigent claude` and ask it to
+remember a preference; it calls `memory_write`. Then start a new Codex or Pi
+session, from New Chat or `omnigent codex` / `omnigent pi`, and ask about the
+preference without mentioning memory. Its startup instructions list the saved
+path, and it reads the memory with `memory_get`. The note and the path list are
+built once per launch, so a session started before the save finds the memory
+only with `memory_list` (or `memory_search` on a backend that can search). With
+memory off, the same sessions show no memory tools and no note. A session shared
+with someone who can add input refuses the memory tools.
 
 **Managed MCP config (Claude):** on a disposable machine whose Claude Code
 reads an enterprise `managed-mcp.json` containing the documented `omnigent`
@@ -234,8 +324,8 @@ launched `omnigent claude` session is a separate launch path; inspect its linked
 Chat session as well as the local terminal.
 
 **Sidebar status rules:** keep the sidebar in view. In a Claude session, ask
-for `sleep 60` in a background shell and let the turn end: the row keeps its
-spinner until the sleep exits. In a Codex session, set a goal with several
+for `sleep 60` in a background shell and let the turn end: the row shows the
+terminal icon until the sleep exits. In a Codex session, set a goal with several
 steps, then have Codex start `python3 -m http.server 8765` in the background:
 the row stays working between turns and while the server runs, and goes idle
 once both end. While the server runs, the composer shows "1 background task"
@@ -328,6 +418,46 @@ disable the master gate or a harness flag: switches disappear for that scope,
 future launches ignore its saved preferences, and running sessions remain
 unchanged. Saved preferences remain available when the flags are re-enabled.
 
+**MCP inheritance:** `mcp: {inherit: false, allow: [names]}` in the user's
+`~/.omnigent/config.yaml`, optionally overridden under `harness.<id>.mcp`, makes
+Claude and Codex launches restrict inherited file-configured servers to `omnigent` plus the allowlist,
+apart from the plugin and unreadable-config limits below.
+It needs no server flag and has no UI. Project config cannot change it. Claude
+gets `allowedMcpServers` through `--settings`, and because Claude unions
+allowlists across settings sources, every other inherited user, project, local
+or managed `allowedMcpServers` entry (project and local files from the cwd, Git
+root and linked-worktree main checkout) is mirrored into `deniedMcpServers`, as
+are non-allowlisted `managed-mcp.json` and `managedMcpServers` names from
+managed settings and drop-ins, which bypass Claude's allowlist. Their URLs
+participate in transport-conflict detection too.
+Managed-host native launches read these for the wrapper-resolved cwd and
+environment (`apply_claude_launch_mcp_policy`); SDK launches use the executor cwd
+and CLI env with the SDK's selected setting scopes (managed policy always
+applies), and `omnigent claude` its own cwd and env (a `CLAUDE_LAUNCHER`
+plugin's wrapper is not modeled).
+Any inherited `serverCommand` entry, or a `serverUrl` entry when an allowlisted
+server uses HTTP or SSE, raises `McpStrictModeError`: Claude 2.1.283 admits stdio
+(or remote) servers only by command (or URL) once such an entry exists, even when
+the URL pattern differs. The error names the settings file and affected server
+without printing the URL. Host-launched Claude sessions also refuse `env` wrapper
+forms whose launch environment cannot be resolved before trust seeding. Codex
+gets an `enabled=false` override for every other discovered server (TOML 1.1
+layers and `-c` values are read with `tomlkit`) and no relaunch without them; a
+managed-layer `enabled = true` for any other server raises `McpStrictModeError`. A
+strict launch whose Claude settings or Codex config layer exists but is
+unreadable, or whose `-c mcp_servers` override is not a table, raises
+`McpStrictModeError` naming it. Malformed Omnigent fields warn once and are
+ignored per field; an unreadable or non-mapping `config.yaml` inherits. Claude 2.1.283 matches allowlisted
+names against configured servers only, so strict mode always blocks Claude
+plugin MCP servers. Codex plugin MCPs and macOS-managed preferences are not
+discovered. Arbitrary Claude launcher scripts that change context or discard
+injected settings are outside strict discovery; use direct Claude or a supported
+`env` wrapper when relying on the allowlist.
+A file-managed `allowManagedMcpServersOnly: true` refuses strict launch because
+the invocation allowlist cannot be relied on. Claude remote, MDM and Windows
+registry managed-policy sources are not inspected; this discovery covers managed
+settings files and their drop-ins.
+
 **Harness settings navigation:** Settings sidebar → Harnesses, a direct link to
 `/settings/harnesses` or its harness detail pages, or the import review modal
 shown once for the host desktop onboarding just connected → See more. It opens
@@ -381,6 +511,20 @@ turn, and Stop separately. For an offline host use the reconnect paths in
 **Codex side chat:** type `/side <question>` in the parent composer, send a
 follow-up in the side pane, then close its tab. The parent conversation stays
 separate. See [sessions](./sessions.md) for all side-chat entry points.
+
+**Codex async question:** in Default mode, ask Codex to call
+`request_user_input_async` and keep working. The cards follow the Codex TUI's
+queued questions (shift+← in the terminal): one card per question, its options
+plus a free-text "Other" row, and the composer stays usable. Answer a card in
+Chat or Inbox: the answer is sent as an ordinary message in the TUI picker's
+reply format, which steers Codex's current turn, and the transcript shows it as
+the TUI does (`↪ Re: <question>` above the answer). So does an answer picked
+in the TUI. A card closes when its question is answered there or in the card,
+when any other user message is sent from either side, on Cancel (Codex keeps
+working, like the TUI's skip), or when the turn ends. Cancel does not clear the
+question in the terminal. If the answer can't be sent, a notice asks the user
+to answer in the terminal. An open question is not restored after the
+forwarder reconnects.
 
 **Matrix.** "Mock" means the verification instance can drive the harness with
 the mock model; the others need their real CLI and vendor credentials. Test
@@ -620,11 +764,13 @@ Cross-harness journeys:
   `tests/e2e/test_pi_native_cold_resume_model_rewrite_e2e.py::test_cold_resume_preserves_model_and_prompt_settings`
   uploads a spec with a bundled instruction file through a real server, host,
   runner and Pi terminal. A test-owned extension reads the real system prompt
-  at launch/resume with defaults, replacement/no-context and untrusted-project settings.
+  at the first turn after launch/resume with append, replacement/no-context and
+  untrusted-project settings, then aborts before calling the provider.
   Authored instructions remain once. Default append mode keeps the project's
   APPEND_SYSTEM.md at launch and falls back to the active global file on restart
   after the project file is removed; no explicit append arguments are supplied.
-  An explicit `--no-approve` keeps the global file and excludes the project file.
+  These test-owned workspaces explicitly opt in with `--approve`; the
+  `--no-approve` case keeps the global file and excludes the project file.
   Context follows its setting, and replacement excludes built-in/SYSTEM.md and
   APPEND_SYSTEM.md prompts while preserving explicit user append input at launch
   and resume. The selected model survives. No model call is made.
@@ -643,12 +789,72 @@ Cross-harness journeys:
   checks authored instructions in actual scripted-provider requests before and
   after a real Pi fork with tool history. These checks do not prove browser
   launch, OS sandbox access or live-model adherence to the instructions.
+- **`agent-instructions`, Antigravity native:** startup text is composed by the
+  shared native instruction helper and written as an always-on rule under the
+  session's isolated `config/rules/omnigent_instructions.md`. Existing user rules
+  remain alongside it. Automatic launch, terminal re-creation and the CLI
+  fallback resolve the session's agent before composing the rule.
+  If a named child is unavailable, automatic launch and terminal re-creation
+  retain the shared resolver's parent-agent fallback; the CLI uses framework
+  guidance only. Existing fallback behavior is preserved in each path.
+  CLI instruction loading is best effort: fetch or corrupt-bundle failures warn
+  and use framework guidance. The runner's added fallback handles transient
+  instruction fetch failures. Relay initialization still requires a resolved
+  session bundle, so a persistent outage can prevent terminal creation.
+  For automatic launch and terminal re-creation, authorization and startup-policy
+  rejections remain launch failures. CLI instruction retrieval is separate from
+  authorization for its subsequent terminal request.
+  `tests/runner/test_app_native_startup_instructions.py::test_antigravity_startup_rule_is_ready_before_terminal_launch`
+  checks authored instructions, image guidance and memory before a mocked
+  terminal boundary, for fresh and resumed sessions.
+  `tests/harnesses/antigravity_native/test_antigravity_native.py::test_cli_fallback_delivers_effective_session_startup_instructions`
+  covers the CLI fallback, child-agent selection, missing children and missing
+  legacy bundles.
+  These component checks do not prove a native CLI consumed the rule.
+- **`long-term-memory`, Claude, Codex, Pi and Antigravity native:** start the instance's
+  server with `OMNIGENT_FEATURES=memory`. The shared startup composer used by
+  these launches is covered by
+  `tests/runner/test_app_native_startup_instructions.py::test_startup_instructions_join_stable_text_notes_and_memory_in_order`
+  and, with memory off,
+  `tests/runner/test_app_native_startup_instructions.py::test_startup_instructions_without_memory_are_unchanged`.
+  `tests/runner/test_app_sessions_native_terminals_autocreate.py::test_auto_create_pi_terminal_launches_required_terminal`
+  checks that the Pi launch passes the note through.
+  `tests/runner/test_memory_guidance.py::test_saved_memories_are_listed_as_quoted_data_not_as_instructions`,
+  `tests/runner/test_memory_guidance.py::test_the_sessions_project_comes_first_then_the_user_and_feedback`
+  and `tests/runner/test_memory_guidance.py::test_without_search_the_guidance_never_mentions_memory_search`
+  cover the note's content.
+  `tests/runner/test_app_sessions_native_terminals_autocreate.py::test_auto_create_claude_terminal_turns_its_own_memory_off_with_omnigent_memory`
+  covers Claude Code launching with its own auto memory off.
+  `tests/runner/test_runner_entry.py::test_runner_offers_memory_tools_only_when_the_server_says_memory_is_available`,
+  `tests/runner/test_memory_tool_dispatch.py::test_without_backend_search_memory_search_is_neither_offered_nor_proxied`
+  and `tests/server/integration/test_memory_routes.py::test_by_default_the_routes_and_the_capability_are_off`
+  cover the tools following the server's memory and search settings. No test
+  drives a live cross-harness recall. By hand: in a Claude Code session ask it
+  to remember a preference, and confirm the entry with `GET /v1/memory/entries`.
+  Then, in a new Codex session, ask about it without mentioning memory. The
+  reply should name the preference after a `memory_get` call on the saved path,
+  and the Codex session's startup instructions should list that path.
 - **`side-chat`, Codex:**
   `tests/e2e_ui/chat/test_native_codex_side_chat.py::test_native_codex_side_chat_inherits_context_and_closes_independently`
   uses a real Codex CLI/app-server and the local mock model. It verifies inherited
   model context, distinct native threads on one runner, transcript isolation,
   follow-ups that switch model and effort on the same thread, and a working
   parent after side-chat closure.
+- **`codex-async-questions`:**
+  `tests/harnesses/codex_native/session/test_elicitation.py` (the
+  `*codex_async_question*` tests) drives the forwarder with a fake app-server
+  client: one card per question, each answer sent as its own user message, a
+  skipped or closed card, an older server, the notice when the answer can't be
+  sent, and the cards closing on a tagged reply, any other user message, and
+  the turn's end.
+  `tests/server/integration/test_sessions_permission_request_hook.py::test_codex_request_user_input_decline_interrupts_only_blocking_questions`
+  covers Cancel on the server. `web/src/lib/codexAsyncQuestionReply.test.ts`
+  covers the `↪ Re:` transcript, `web/src/lib/blockStream.test.ts` and
+  `web/src/lib/blocks.test.ts` the non-blocking card,
+  `web/src/pages/ChatPage.composer.test.tsx` the composer,
+  `web/src/pages/ChatPage.indicators.test.tsx` the working indicator's terminal
+  guidance, and `web/src/components/chat/chatBubbleParts.test.tsx` Retry. No
+  test drives a real Codex CLI, the browser, Inbox, or a child thread.
 - **`harness-settings-navigation`:** run
   `web/src/components/onboarding/ImportContextModal.test.tsx` and
   `web/src/pages/SettingsPage.test.tsx`, plus
@@ -740,6 +946,11 @@ Cross-harness journeys:
   Known budget models override native Pi's existing adaptive default; unlisted
   models keep that default. Run `tests/e2e/test_pi_native_model_scope_e2e.py`
   for real TUI picker and effort/tool-turn regression checks with a mock provider.
+  Native Pi routes `system.ai.gemini-*` through Gemini when the model-service
+  listing advertises its Gemini wire, using per-model overrides under
+  `omnigent-mlflow`. If discovery is unavailable, workspace and profile providers
+  fall back to native Gemini, or MLflow chat without a native surface; inline chat
+  gateways and inference-bound sessions keep their configured route.
   These prove process behavior, not browser controls or live serving compatibility.
 - **`model-and-effort`:**
   `tests/e2e_ui/start_session/test_native_picker_cli_parity.py::test_claude_picker_omits_aliases_the_cli_picker_does_not_offer`,
@@ -1132,7 +1343,11 @@ Cross-harness journeys:
   For enablement, also run `tests/host/test_mcp_inventory.py` and
   `tests/server/routes/test_mcp_servers.py`. The non-browser journey
   `tests/e2e/test_mcp_disabled_servers.py` checks both native CLIs, a disabled
-  fixture, an enabled control, and the Omnigent relay without building the SPA.
+  fixture, an enabled control, and the Omnigent relay without building the SPA;
+  its `strict` cases do the same with `mcp: {inherit: false}` against a server
+  without the MCP flags.
+  Strict planning and config parsing are in `tests/test_mcp_disabled_servers*.py`
+  and `tests/test_mcp_inheritance.py`.
   Disabled plugin MCP rows stay visible without expansion or probes. Check
   same-name plugins from different marketplaces return their respective tools.
   HTTP probes honor the host's proxy and certificate environment settings.
@@ -1154,6 +1369,17 @@ Cross-harness journeys:
   `{"name": {"enabled": false}}` there turns it off. `~/.pi/agent` stays unchanged.
   A server whose env or headers use `${VAR}` connects only when the runner gets
   that variable, for example through `OMNIGENT_RUNNER_ENV_PASSTHROUGH=VAR`.
+- **`pi-claude-plugins`:** run `tests/inner/test_pi_claude_plugins.py` and
+  `tests/e2e/omnigent/test_pi_claude_plugins_e2e.py` (real Pi, mock model). Manually,
+  set `OMNIGENT_FEATURES=pi_claude_plugins` in the environment of the host or runner that
+  launches Pi (a server-only setting does not reach it), enable a marketplace
+  plugin with a skill and a command in Claude Code, then start `omnigent pi` with an
+  Omnigent provider. Run `/<plugin>:<command> focus`: the body expands with the
+  arguments. The skill is listed for the model and `/skill:<name>` works. Disable the
+  plugin in Claude Code and launch again: both are gone. `~/.pi/agent` stays unchanged.
+  Repeat with `~/.claude/plugins/cache` linked to a shared cache: enabled resources
+  still load, while symlinked files and resource directories inside a plugin stay skipped.
+  Without the flag, nothing changes.
 - **`cleanup`:** no single cross-harness test. For each harness in scope, start
   a session, stop it (and separately cancel one during startup), then confirm
   no helper process from that session is still running.
@@ -1237,6 +1463,15 @@ Cross-harness journeys:
   Both use real loopback WebSockets with a controlled peer.
   `tests/harnesses/codex_native/test_codex_native_app_server_event_stream.py` adds multiple waiting
   consumers and reconnecting the same client to receive fresh events.
+- **`disconnect`, Codex app-server startup (component tests):**
+  `tests/harnesses/codex_native/app_server/test_startup.py::test_start_recovers_a_preinitialization_failure_on_the_same_transport`
+  runs a controlled child through silence, an unanswered initialize request,
+  and a fatal thread-start resource refusal. Its replacement must initialize
+  on the same URL and the original child must be reaped. The same module checks
+  the one-replacement limit, cancellation during backoff, and permanent errors.
+  This launcher is shared by `omnigent codex`, New Chat, and a cold resume on
+  an existing session. Run with plain `uv run pytest`; no vendor CLI or live
+  provider is used, and the test does not exhaust the host's real resources.
 - **`disconnect`, Codex startup consumers (component tests):**
   `tests/harnesses/codex_native/session/test_subscription.py::test_wait_for_thread_started_fails_when_stream_ends`
   checks the CLI error with a fake client;
@@ -1372,7 +1607,9 @@ they do not launch a vendor CLI. The same module checks concurrent calls,
 approval expiry, and uncertain completion after a write. Execution-budget
 accounting is covered by `tests/runtime/test_tool_call_deadline.py`.
 
-For a human check in an isolated instance, use a native session in Chat to ask
+For a human check in an isolated instance, use a native session in Chat, in a mode
+that asks for approval (in a session you started, automatic modes, modes that skip
+approval and Pi create it unreviewed), to ask
 for an automation named "Approval deadline check" with harmless instructions
 and a first run well after the test. Leave its create approval pending for
 more than five minutes:
@@ -1394,6 +1631,31 @@ budget; it does not prove the default client can wait for a full approval day.
 With the default client deadline, cancellation must clear the approval without
 creating the automation. Record the client configuration with the evidence.
 
+Native sessions also get `sys_reminder_set`, which parks on the same approval
+gate with a shorter prompt: the reminder's time, resolved as the tool will
+(`at <UTC minute> UTC`, or `N seconds after approval, rounded up to the next
+minute`), and its full message, which arrives later as a new turn in the same
+session.
+`tests/policies/builtins/test_safety.py::test_ask_on_scheduled_task_change_asks_for_a_reminder`
+covers the prompt, `::test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text`
+covers padded and long-fraction times, and `::test_reminder_approval_denies_a_time_the_tool_would_reject`
+and `::test_ask_on_scheduled_task_change_denies_a_reminder_without_message` cover
+the denies. For a human check in an isolated instance
+started with `OMNIGENT_FEATURES=one_time_automations` (one-time automations are
+off by default; the database scheduler, `automations_v2`, is on by default; without
+either the tool refuses), ask a native session in a mode that asks for approval to
+remind it in 15 minutes. Reject the approval and
+confirm `sys_scheduled_task_list` shows no `Reminder: ...` task. Ask again,
+approve, and confirm the list shows one while the Automations page does not, that
+the message arrives as a new turn about 15 minutes later, and that
+`GET /v1/scheduled-tasks/{id}` then reports it `completed`.
+
+**`space-tools`:** start the instance with `OMNIGENT_FEATURES=spaces` and ask a
+native session to build a small space; it should call `sys_space_create`,
+`sys_space_revision_create` and `sys_space_publish`, and the space appears as a
+tab beside the session. `tests/runner/test_space_tool_dispatch.py` covers the tools
+against the real app, including retries and independent calls that share a call ID.
+
 ## Gotchas
 
 - An enterprise `managed-mcp.json` applies to every Claude Code process on the
@@ -1407,6 +1669,21 @@ creating the automation. Record the client configuration with the evidence.
   honor MCP progress notifications can still impose their own shorter deadline;
   the relay cancels its pending approval when the client disconnects. A timeout
   after execution starts has an unknown outcome and cannot undo a committed write.
+
+- Long-term memory is separate from a harness's own memory. With memory on,
+  Claude Code launches with its own auto memory off, but a
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY` value already in the runner's environment is
+  kept, and a Claude Code session started outside Omnigent still uses its own. Its
+  host-local notes can then answer a recall question by themselves and make
+  `long-term-memory` look like it works when it doesn't, so recall from a
+  different harness for a cross-harness check. The built-in `memory_get`,
+  `memory_list`, and `memory_search` MCP tools are marked read-only;
+  `memory_write` and `memory_delete` are not. In Claude's `dontAsk` mode, the
+  managed Omnigent relay allows enabled built-in reads and writes automatically;
+  it does not automatically allow deletes or change other modes. This applies
+  to the dynamic relay and to the enterprise relay when configured, not to
+  colliding proxy tools. Codex may ask for approval according to its permission
+  settings.
 
 - For user/project defaults and startup-argument precedence, use
   [Preferences and config defaults](./preferences.md). The read-only Startup

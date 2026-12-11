@@ -6,22 +6,34 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   cancelHarnessLogin,
   fetchHarnessLogin,
+  fetchHostsNow,
   installHarnessOnHost,
   logoutHarnessOnHost,
   refreshHarnessAccountsOnHost,
   startHarnessLogin,
   useDetectedCredentials,
+  useHostFileMentions,
   useHostModelOptions,
   useHosts,
   useRefreshHarnessAccounts,
   useInstallHarness,
   useInstallingHarnesses,
   useStoreCredential,
+  withoutSandboxHosts,
 } from "./useHosts";
 import * as host from "@/lib/host";
+import { applyHarnessFixResult } from "@/lib/harnessFix";
 import { ApiError } from "@/lib/sessionsApi";
 
 const fetchMock = vi.fn();
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
 
 function mockResponse(body: unknown, status = 200): Response {
   return {
@@ -205,6 +217,86 @@ describe("useRefreshHarnessAccounts", () => {
 });
 
 describe("useHosts", () => {
+  it("reads file mentions only from the selected host and fails closed", async () => {
+    const advertised = { "acp:demo": true };
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ host_id: "host/1", status: "online", workspace_file_mentions: advertised }),
+      )
+      .mockResolvedValueOnce(mockResponse({ host_id: "older", status: "online" }))
+      .mockResolvedValueOnce(mockResponse({}, 503));
+    const client = new QueryClient();
+    const { result, rerender } = renderHook(({ id }) => useHostFileMentions(id), {
+      initialProps: { id: null as string | null },
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    rerender({ id: "host/1" });
+    await waitFor(() => expect(result.current).toEqual(advertised));
+    const checkUnavailable = async (id: string, status: "success" | "error") => {
+      rerender({ id });
+      await waitFor(() =>
+        expect(
+          client.getQueryState(["host-file-mentions", id, host.getOmnigentServerIdentity()])
+            ?.status,
+        ).toBe(status),
+      );
+      expect(result.current).toBeNull();
+    };
+    await checkUnavailable("older", "success");
+    await checkUnavailable("offline", "error");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/v1/hosts/host%2F1",
+      "/v1/hosts/older",
+      "/v1/hosts/offline",
+    ]);
+  });
+
+  it("expires a missed file-mention opt-out and rechecks unknown metadata on focus", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const advertised = { "acp:demo": true };
+      const detail = { host_id: "host-1", status: "online" };
+      const enabled = mockResponse({ ...detail, workspace_file_mentions: advertised });
+      const refresh = deferred<Response>();
+      fetchMock
+        .mockResolvedValueOnce(enabled)
+        .mockReturnValueOnce(refresh.promise)
+        .mockResolvedValueOnce(enabled)
+        .mockResolvedValueOnce(mockResponse({}, 503));
+      const client = new QueryClient();
+      const { result } = renderHook(() => useHostFileMentions(detail.host_id), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
+      await waitFor(() => expect(result.current).toEqual(advertised));
+      await act(async () => vi.advanceTimersByTimeAsync(60_001));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(result.current).toEqual(advertised);
+      await act(async () => refresh.resolve(mockResponse(detail)));
+      await waitFor(() => expect(result.current).toBeNull());
+      await act(async () => vi.advanceTimersByTimeAsync(60_001));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      await waitFor(() => expect(result.current).toEqual(advertised));
+      await act(async () => vi.advanceTimersByTimeAsync(60_001));
+      await waitFor(() => expect(result.current).toBeNull());
+      act(() =>
+        applyHarnessFixResult(client, detail.host_id, { configuredHarnesses: { demo: true } }),
+      );
+      await act(async () => vi.advanceTimersByTimeAsync(120_000));
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(result.current).toBeNull();
+    } finally {
+      focusManager.setFocused(undefined);
+      vi.useRealTimers();
+    }
+  });
+
   it("does not fetch while disabled", async () => {
     renderHook(() => useHosts({ enabled: false }), { wrapper });
     await Promise.resolve();
@@ -327,13 +419,12 @@ describe("useHosts", () => {
     expect(result.current.data?.map((h) => h.host_id)).toEqual(["host_sandbox", "host_laptop"]);
   });
 
-  it("keeps the filtered and unfiltered lists in separate cache entries", async () => {
-    // The filtered (picker) and unfiltered (badge) calls share an
-    // endpoint but use distinct query keys. If they ever collapsed back
-    // to a bare ["hosts"] key, the second queryFn's result would clobber
-    // the first in cache and both consumers would see the same list.
-    // Mounting both in ONE QueryClient and asserting they diverge guards
-    // that regression. mockResolvedValue (persistent) feeds both fetches.
+  it("gives filtered and unfiltered consumers their own view of the shared list", async () => {
+    // The filtered (picker) and unfiltered (badge) consumers share one cached
+    // host list; each observer filters its own view. If the filter leaked into
+    // the shared entry, both consumers would see the same list. Mounting both
+    // in ONE QueryClient and asserting they diverge guards that regression.
+    // mockResolvedValue (persistent) feeds any fetch.
     fetchMock.mockResolvedValue(
       mockResponse({
         hosts: [
@@ -369,6 +460,86 @@ describe("useHosts", () => {
 
     expect(result.current.filtered.data?.map((h) => h.host_id)).toEqual(["host_laptop"]);
     expect(result.current.all.data?.map((h) => h.host_id)).toEqual(["host_sandbox", "host_laptop"]);
+  });
+
+  it("polls /v1/hosts once for filtered and unfiltered consumers", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockImplementation(async () =>
+      mockResponse({
+        hosts: [
+          {
+            host_id: "host_sandbox",
+            name: "managed-abc123",
+            owner: "alice",
+            status: "online",
+            sandbox_provider: "modal",
+          },
+        ],
+      }),
+    );
+    try {
+      const { result } = renderHook(
+        () => ({
+          filtered: useHosts(),
+          sourced: useHosts({ sourceHostId: "host_sandbox" }),
+          all: useHosts({ includeSandbox: true }),
+        }),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.all.isSuccess).toBe(true));
+      expect(result.current.filtered.data).toEqual([]);
+      expect(result.current.sourced.data?.map((h) => h.host_id)).toEqual(["host_sandbox"]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // One 60 s poll tick refetches the shared list once.
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a freshly fetched host in the pickers without another poll, sandbox hosts excluded", async () => {
+    // The connect-a-machine poll and the harness fix dialog fetch the list on demand
+    // and select a host from it; the picker must list that host right away.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const clientWrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const laptop = { host_id: "host_laptop", name: "Laptop", owner: "alice", status: "online" };
+    const vm = { host_id: "host_vm", name: "Remote VM", owner: "alice", status: "online" };
+    const sandbox = { ...vm, host_id: "host_sandbox", sandbox_provider: "modal" };
+    fetchMock.mockResolvedValueOnce(mockResponse({ hosts: [laptop] }));
+    const { result } = renderHook(() => useHosts({ refetchOnFocus: true }), {
+      wrapper: clientWrapper,
+    });
+    await waitFor(() =>
+      expect(result.current.data?.map((h) => h.host_id)).toEqual(["host_laptop"]),
+    );
+
+    fetchMock.mockResolvedValueOnce(mockResponse({ hosts: [laptop, vm, sandbox] }));
+    let fetched: string[] = [];
+    await act(async () => {
+      fetched = (await fetchHostsNow(client)).map((h) => h.host_id);
+    });
+    // The refresh returns and caches the full list; only the picker's view drops sandboxes.
+    expect(fetched).toEqual(["host_laptop", "host_vm", "host_sandbox"]);
+    expect(
+      client
+        .getQueryData<{ host_id: string }[]>(["hosts", { includeSandbox: true }])
+        ?.map((h) => h.host_id),
+    ).toEqual(["host_laptop", "host_vm", "host_sandbox"]);
+    expect(
+      withoutSandboxHosts(client.getQueryData(["hosts", { includeSandbox: true }]) ?? []).map(
+        (h) => h.host_id,
+      ),
+    ).toEqual(["host_laptop", "host_vm"]);
+    await waitFor(() =>
+      expect(result.current.data?.map((h) => h.host_id)).toEqual(["host_laptop", "host_vm"]),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("refetches on window focus so a missed readiness push recovers on tab return", async () => {
@@ -460,14 +631,6 @@ describe("useInstallHarness + useInstallingHarnesses (concurrent installs)", () 
   // finishes, Codex's per-call onSettled/onSuccess are overwritten — leaving
   // Codex stuck on "Installing…" with an unpatched badge. The in-flight set and
   // the cache patch must therefore NOT ride on per-call callbacks.
-  function deferred<T>() {
-    let resolve!: (v: T) => void;
-    const promise = new Promise<T>((settle) => {
-      resolve = settle;
-    });
-    return { promise, resolve };
-  }
-
   const HOST = "host_1";
   const installResult = (
     harness: string,

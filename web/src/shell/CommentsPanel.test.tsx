@@ -72,6 +72,63 @@ afterEach(cleanup);
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+describe("CommentsPanel close control", () => {
+  it("closes through its header control when onClose is given", () => {
+    const onClose = vi.fn();
+    render(
+      <CommentsPanel
+        comments={[]}
+        addressedComments={[]}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress={false}
+        addressPending={false}
+        onClose={onClose}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("has no close control when onClose is not given", () => {
+    renderPanel([], []);
+    expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
+  });
+
+  it.each([
+    [1180, true],
+    [1181, false],
+  ])("at %ipx wide shows the close control only below md: %s", (innerWidth, shown) => {
+    const original = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: innerWidth });
+    try {
+      render(
+        <CommentsPanel
+          comments={[]}
+          addressedComments={[]}
+          activeSelection={null}
+          onAddComment={vi.fn()}
+          onAddressAll={vi.fn()}
+          onEditComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          onClickComment={vi.fn()}
+          canAddress={false}
+          addressPending={false}
+          onClose={vi.fn()}
+        />,
+      );
+      const close = screen.queryByRole("button", { name: "Close comments" });
+      expect(close !== null).toBe(shown);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: original });
+    }
+  });
+});
+
 describe("CommentsPanel copy-comment-link", () => {
   it("shows a link button for each open comment when onCopyCommentLink is provided", () => {
     renderPanel([makeComment("c1"), makeComment("c2")], [], vi.fn());
@@ -422,34 +479,52 @@ describe("CommentsPanel show more / less", () => {
   });
 });
 
+describe("CommentsPanel emoji shortcodes", () => {
+  it("shows :shortcode: emoji as glyphs and edits the body as typed", () => {
+    renderGated({ canEdit: true, comments: [makeCommentWithBody("c1", "Ship it :rocket:")] });
+    expect(screen.getByText("Ship it 🚀")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("textbox")).toHaveValue("Ship it :rocket:");
+  });
+});
+
 // ── Resize affordance (desktop-only width handle) ───────────────────────────
 //
 // The panel is resizable on desktop via a left-edge drag handle, and stacks
 // full-width (no inline width, no handle) on a narrow/mobile viewport. Desktop
-// vs mobile is decided from window.innerWidth (jsdom defaults to 1024 ≥ md).
+// vs mobile is decided from window.innerWidth (jsdom's default 1024 is below md).
 
 describe("CommentsPanel resize affordance", () => {
-  it("renders a resize handle and applies an inline width on desktop", () => {
-    renderPanel([makeComment("c1")], []);
+  function withInnerWidth(width: number, run: () => void) {
+    const orig = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    try {
+      run();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: orig });
+    }
+  }
 
-    // The separator is the drag handle; its parent is the panel root, which
-    // gets an explicit pixel width (default 240px) so it can be dragged wider.
-    const handle = screen.getByRole("separator", { name: "Resize comments panel" });
-    expect((handle.parentElement as HTMLElement).style.width).toBe("240px");
+  it("renders a resize handle and applies an inline width on desktop", () => {
+    withInnerWidth(1280, () => {
+      renderPanel([makeComment("c1")], []);
+
+      // The separator is the drag handle; its parent is the panel root, which
+      // gets an explicit pixel width (default 240px) so it can be dragged wider.
+      const handle = screen.getByRole("separator", { name: "Resize comments panel" });
+      expect((handle.parentElement as HTMLElement).style.width).toBe("240px");
+    });
   });
 
   it("omits the handle and inline width on a narrow (mobile) viewport", () => {
-    const orig = window.innerWidth;
-    Object.defineProperty(window, "innerWidth", { configurable: true, value: 500 });
-    try {
+    withInnerWidth(500, () => {
       renderPanel([makeComment("c1")], []);
       // No drag handle, and the panel falls back to the w-full class (no inline width).
       expect(screen.queryByRole("separator", { name: "Resize comments panel" })).toBeNull();
       const panel = screen.getByText("Comments").closest("div")?.parentElement as HTMLElement;
       expect(panel.style.width).toBe("");
-    } finally {
-      Object.defineProperty(window, "innerWidth", { configurable: true, value: orig });
-    }
+    });
   });
 });
 

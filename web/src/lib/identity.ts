@@ -15,20 +15,34 @@
  * into a login redirect.
  */
 
+import { observeServerResponse } from "./serverRestart";
+import { supersededWriteError } from "./supersededWrite";
+import {
+  RATE_LIMIT_BASE_MS,
+  RATE_LIMIT_MAX_MS,
+  RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitWaitMs,
+} from "./throttleWindow";
 import { stripBasePath, withBasePath } from "./basePath";
+import { isAdminViewEnabled } from "./adminView";
+import { WRONG_REPLICA_CODE } from "./apiError";
 import { getCachedServerInfo } from "./capabilities";
 import {
   getOmnigentHostConfig,
   hostFetch,
   isDatabricksWorkspace,
   isHostRoutingEnabled,
+  type UploadProgressListener,
 } from "./host";
+import { clientRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
 import {
   clearHostKeyless,
   getSessionHost,
+  getSessionHostRouting,
   isHostKeyless,
   markHostKeyless,
-  modalHostId,
+  setSessionHost,
+  updatesRoutingKey,
 } from "@/lib/sessionHost";
 
 // Single-user sentinel from `GET /v1/me` (server's RESERVED_USER_LOCAL);
@@ -37,15 +51,7 @@ const RESERVED_USER_LOCAL = "local";
 
 let currentUserId: string | null = null;
 
-// Replica-routing header, used when the server shards replicas by host. A
-// host's control tunnel and its runners' tunnels register on the same replica,
-// keyed by host_id, so a request scoped to a host (or a session running on one)
-// must carry that host_id to reach the replica holding the tunnel.
-const SLICE_KEY_HEADER = "X-Databricks-Omnigent-Slice-Key";
-
-// The request is valid but reached a replica without its host tunnel.
-// Unlike runner_unavailable, wrong_replica can recover by re-addressing.
-export const WRONG_REPLICA_CODE = "wrong_replica";
+export { WRONG_REPLICA_CODE };
 
 /**
  * Classify a request URL for slice-key routing. A host-scoped request must key
@@ -56,12 +62,13 @@ export const WRONG_REPLICA_CODE = "wrong_replica";
  * - ``/v1/hosts/{host_id}/...`` → ``{scoped: true, hostId}`` from the path.
  * - ``/v1/sessions/{session_id}/...`` → ``{scoped: true, hostId}`` from
  *   {@link getSessionHost}; ``hostId`` is ``null`` when the session hasn't been
- *   loaded yet → send NO key (the modal host would be a wrong guess for a
- *   specific session; a keyless miss re-addresses instead).
+ *   loaded yet → send the client's own key, not the modal host (a wrong guess
+ *   for a specific session); a wrong_replica miss resolves the host and
+ *   re-addresses.
  * - ``/v1/skills`` → the query's ``host_id`` or the host for ``session_id``.
- * - everything else (session lists, ``/v1/sessions/updates``, ``/health``) is a
- *   cross-host / DB-backed read → ``{scoped: false}``, where the modal host is a
- *   legitimate cache-affinity hint.
+ * - everything else (session lists, ``/v1/sessions/projects``,
+ *   ``/v1/sessions/updates``, ``/health``) is a cross-host / DB-backed read →
+ *   ``{scoped: false}``, which any replica can serve.
  *
  * The host-scoped families are an ALLOWLIST of what exists today (verified:
  * ``/v1/sessions/{id}/agent`` is under the sessions prefix, and
@@ -70,6 +77,10 @@ export const WRONG_REPLICA_CODE = "wrong_replica";
  * families so a matcher change is a conscious edit.
  */
 type UrlHostScope = { scoped: true; hostId: string | null } | { scoped: false };
+
+// Routes under /v1/sessions/ whose next segment is not a session id. Read as a
+// session id, they would look up a host that can't exist.
+const SESSION_COLLECTION_ROUTES = new Set(["orchestrated", "projects", "updates"]);
 
 function skillsParamsForUrl(url: string): URLSearchParams | null {
   const match = url.match(/\/v1\/skills(?:\?([^#]*))?(?:#.*)?$/);
@@ -88,8 +99,11 @@ function hostScopeForUrl(url: string): UrlHostScope {
   const hostMatch = url.match(/\/v1\/hosts\/([^/?#]+)/);
   if (hostMatch) return { scoped: true, hostId: decodeURIComponent(hostMatch[1]) };
   const sessionMatch = url.match(/\/v1\/sessions\/([^/?#]+)/);
-  if (sessionMatch)
-    return { scoped: true, hostId: getSessionHost(decodeURIComponent(sessionMatch[1])) };
+  if (sessionMatch) {
+    const sessionId = decodeURIComponent(sessionMatch[1]);
+    if (!SESSION_COLLECTION_ROUTES.has(sessionId))
+      return { scoped: true, hostId: getSessionHost(sessionId) };
+  }
   return { scoped: false };
 }
 
@@ -156,6 +170,23 @@ const _hostResolveAttempted = new Set<string>();
 // itself. The list (/v1/sessions?query) and create (POST /v1/sessions) have no
 // /{id} and also don't match.
 const SESSION_SUBPATH_RE = /\/v1\/sessions\/([^/?#]+)\/[^?#]/;
+const SESSION_ROOT_RE = /\/v1\/sessions\/([^/?#]+)(?:[?#]|$)/;
+
+/**
+ * The session whose host a wrong_replica miss should refresh: a sub-path's, or a
+ * root mutation's (e.g. an archive PATCH). A root GET is the host lookup itself,
+ * so it never triggers another lookup.
+ */
+function sessionIdForRecovery(url: string, method: string | undefined): string | null {
+  const subpathSessionId = sessionIdForHostResolve(url);
+  if (subpathSessionId !== null) return subpathSessionId;
+  const verb = (method ?? "GET").toUpperCase();
+  if (verb === "GET" || verb === "HEAD") return null;
+  const match = url.match(SESSION_ROOT_RE);
+  if (match === null) return null;
+  const sessionId = decodeURIComponent(match[1]);
+  return SESSION_COLLECTION_ROUTES.has(sessionId) ? null : sessionId;
+}
 
 /**
  * Bootstrap the session→host map for one session id so its host-scoped traffic
@@ -228,8 +259,8 @@ function sessionIdForHostResolve(url: string): string | null {
  * caller only awaits a non-null result, so the common no-op path adds NO
  * microtask hop (a fetch still dispatches synchronously, as before the gate).
  */
-function beginSessionHostResolve(url: string): Promise<void> | null {
-  const sessionId = sessionIdForHostResolve(url);
+function beginSessionHostResolve(url: string, method: string | undefined): Promise<void> | null {
+  const sessionId = sessionIdForRecovery(url, method);
   return sessionId === null ? null : resolveSessionHost(sessionId);
 }
 
@@ -269,7 +300,7 @@ function isManagedLaunchRequest(url: string, body: BodyInit | null | undefined):
  * new sandbox host, so the launch runs where that host's tunnel will land.
  * A managed fork's or move's ``host_id`` is the same choice. Multipart creates
  * carry the same routing fields in their metadata part. Creates, forks and moves
- * without a host ID stay unkeyed.
+ * without a host ID carry the client's own key.
  */
 function hostIdFromBody(url: string, body: BodyInit | null | undefined): string | null {
   const metadata = body instanceof FormData ? body.get("metadata") : body;
@@ -292,9 +323,9 @@ function hostIdFromBody(url: string, body: BodyInit | null | undefined): string 
  * side effect pinned to a replica and must key by their OWN target host:
  *
  * - A managed create keys by the host_id it chose for its sandbox host. One
- *   without a host_id stays unkeyed: if the new host connects elsewhere, its
- *   first message must resolve the assigned host and re-address after
- *   wrong_replica. A create that names a host keeps that key.
+ *   without a host_id carries the client's own key: if the new host connects
+ *   elsewhere, its first message must resolve the assigned host and re-address
+ *   after wrong_replica. A create that names a host keeps that key.
  * - A local import reads the chosen host's transcripts over its tunnel, which is
  *   registered on the replica keyed by that host_id — never the importing user's
  *   modal host (null / a different host for a fresh user), which is why an
@@ -307,6 +338,22 @@ function isBodyHostKeyedRequest(url: string, body: BodyInit | null | undefined):
   return (typeof body === "string" || body instanceof FormData) && BODY_HOST_KEYED_RE.test(url);
 }
 
+const SCHEDULED_TASK_WRITE_RE = /\/v1\/scheduled-tasks(?:\/[^/?#]+(?:\/clone)?)?(?:[?#]|$)/;
+
+// A scheduled-task create, edit or clone naming a connected host is validated
+// against that host's workspace over its tunnel, so it routes to the host's replica.
+function scheduledTaskHostId(url: string, init: RequestInit | undefined): string | null {
+  const verb = (init?.method ?? "GET").toUpperCase();
+  if ((verb !== "POST" && verb !== "PATCH") || typeof init?.body !== "string") return null;
+  if (!SCHEDULED_TASK_WRITE_RE.test(url)) return null;
+  try {
+    const hostId = (JSON.parse(init.body) as { host_id?: unknown }).host_id;
+    return typeof hostId === "string" && hostId ? hostId : null;
+  } catch {
+    return null;
+  }
+}
+
 // Admin flag from the same `/v1/me` probe. Mode-agnostic (the shared
 // `users.is_admin` column), so the SPA can gate admin chrome in EVERY
 // auth mode — including OIDC/SSO, where the accounts-only `/auth/me`
@@ -314,6 +361,20 @@ function isBodyHostKeyedRequest(url: string, body: BodyInit | null | undefined):
 let currentIsAdmin = false;
 let identityResolved = false;
 let identityPromise: Promise<string | null> | null = null;
+
+/** Who the latest settled `/v1/me` probe says is signed in. */
+export type IdentityStatus =
+  | { kind: "unknown" }
+  | { kind: "signedIn"; userId: string | null }
+  | { kind: "signedOut" }
+  | { kind: "unreachable" };
+
+let identityStatus: IdentityStatus = { kind: "unknown" };
+
+/** The latest settled identity probe's answer, for state that belongs to one account. */
+export function getIdentityStatus(): IdentityStatus {
+  return identityStatus;
+}
 // A `/v1/me` that fails in transit says nothing about the viewer, so it is
 // retried rather than cached. Retries run only while `subscribeIdentity` has
 // listeners, so an unwatched probe never leaves a timer behind.
@@ -322,6 +383,7 @@ const IDENTITY_RETRY_MAX_MS = 30_000;
 const identityListeners = new Set<() => void>();
 let identityRetryPending = false;
 let identityRetryDelayMs = IDENTITY_RETRY_INITIAL_MS;
+let identityRetryAfter = 0;
 let identityRetryTimer: ReturnType<typeof setTimeout> | null = null;
 // Cache the server-provided login URL on the first /v1/me probe so
 // later session-expiry redirects in authenticatedFetch hit the right
@@ -386,12 +448,13 @@ function isOnLoginPath(): boolean {
 }
 
 /**
- * Whether a non-2xx `/v1/me` status may change on retry. A 401 or another
- * 4xx is the server's answer (signed out, route missing); 5xx, 408, and 429
- * come from an overloaded server or the gateway in front of it.
+ * Whether a non-2xx `/v1/me` status may change on retry. 5xx, 408, and 429
+ * come from an overloaded server or the gateway in front of it. The built-in
+ * handlers never return 403, so a 403 comes from the gateway and may be lifted.
+ * A 401 or any other 4xx is the server's answer (signed out, route missing).
  */
 function isTransientIdentityStatus(status: number): boolean {
-  return status >= 500 || status === 408 || status === 429;
+  return status >= 500 || status === 403 || status === 408 || status === 429;
 }
 
 /**
@@ -402,8 +465,11 @@ function isTransientIdentityStatus(status: number): boolean {
  */
 async function probeIdentity(): Promise<boolean> {
   try {
-    const res = await hostFetch("/v1/me");
+    const res = await observeServerResponse(() =>
+      hostFetch("/v1/me", undefined, { hostless: true }),
+    );
     if (res.status === 401) {
+      identityStatus = { kind: "signedOut" };
       // OIDC / accounts mode: server requires authentication.
       // Redirect to the login URL provided in the response body —
       // unless we're already there (avoid an infinite reload loop
@@ -415,7 +481,7 @@ async function probeIdentity(): Promise<boolean> {
         };
         if (data.login_url) {
           serverLoginUrl = data.login_url;
-          if (!isOnLoginPath()) {
+          if (!getOmnigentHostConfig().fetcher && !isOnLoginPath()) {
             redirectToLogin(data.login_url);
           }
         }
@@ -431,10 +497,18 @@ async function probeIdentity(): Promise<boolean> {
       };
       currentUserId = data.user_id;
       currentIsAdmin = data.is_admin ?? false;
+      identityStatus = { kind: "signedIn", userId: data.user_id };
       return true;
     }
-    return !isTransientIdentityStatus(res.status);
+    if (isTransientIdentityStatus(res.status)) {
+      identityStatus = { kind: "unreachable" };
+      return false;
+    }
+    // Another refusal, such as a server without this route: nobody is signed in.
+    identityStatus = { kind: "signedOut" };
+    return true;
   } catch {
+    identityStatus = { kind: "unreachable" };
     // Server unreachable, connection dropped, or the body was cut off.
     return false;
   }
@@ -450,20 +524,20 @@ function scheduleIdentityRetry(): void {
   if (!identityRetryPending || identityRetryTimer !== null || identityListeners.size === 0) {
     return;
   }
-  identityRetryTimer = setTimeout(() => {
-    identityRetryTimer = null;
-    // Grow the delay only when a retry runs; a cancelled timer made no request.
-    identityRetryDelayMs = Math.min(identityRetryDelayMs * 2, IDENTITY_RETRY_MAX_MS);
-    void resolveIdentity();
-  }, identityRetryDelayMs);
+  identityRetryTimer = setTimeout(
+    () => {
+      identityRetryTimer = null;
+      void resolveIdentity();
+    },
+    identityRetryAfter ? Math.max(0, identityRetryAfter - Date.now()) : identityRetryDelayMs,
+  );
 }
 
 /**
  * Fetch the current user identity from the server.
  * Called once on app load; subsequent calls return the cached value.
- * A transient failure resolves to null without being cached: the next
- * call probes again, and while {@link subscribeIdentity} has listeners
- * the probe is retried with backoff.
+ * A transient failure permits an immediate retry; repeated failures back off
+ * for direct callers and while {@link subscribeIdentity} has listeners.
  *
  * When the server returns 401 with a ``login_url`` (OIDC mode),
  * redirects the browser to the login page.
@@ -471,13 +545,23 @@ function scheduleIdentityRetry(): void {
 export async function resolveIdentity(): Promise<string | null> {
   if (identityResolved) return currentUserId;
   if (identityPromise) return identityPromise;
+  if (Date.now() < identityRetryAfter) {
+    scheduleIdentityRetry();
+    return currentUserId;
+  }
+  cancelIdentityRetry();
   const attempt = probeIdentity().then((final) => {
     identityPromise = null;
     if (final) {
       identityResolved = true;
       identityRetryPending = false;
+      identityRetryAfter = 0;
       cancelIdentityRetry();
     } else {
+      if (identityRetryPending) {
+        identityRetryDelayMs = Math.min(identityRetryDelayMs * 2, IDENTITY_RETRY_MAX_MS);
+        identityRetryAfter = Date.now() + identityRetryDelayMs;
+      }
       identityRetryPending = true;
       scheduleIdentityRetry();
     }
@@ -510,12 +594,50 @@ export function getCurrentUserId(): string | null {
   return currentUserId;
 }
 
+/** How long fetchSignedInUserId waits for the server's answer, its body included. */
+export const SIGNED_IN_TIMEOUT_MS = 10_000;
+
 /**
- * Whether the current user is an admin, per the `/v1/me` probe.
+ * Ask the server who is signed in now, bypassing the cache (another window can sign in
+ * as someone else). Null when signed out; undefined when the server can't say in time.
+ */
+export async function fetchSignedInUserId(): Promise<string | null | undefined> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(undefined);
+    }, SIGNED_IN_TIMEOUT_MS);
+  });
+  const answer = (async () => {
+    const res = await observeServerResponse(
+      () => hostFetch("/v1/me", { signal: controller.signal }, { hostless: true }),
+      controller.signal,
+    );
+    if (res.status === 401) return null;
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as { user_id?: string | null };
+    return data.user_id ?? null;
+  })().catch(() => undefined);
+  try {
+    return await Promise.race([answer, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Whether the current user has admin access enabled in this browser.
  * Mode-agnostic — usable to gate admin chrome under header, accounts,
  * AND OIDC. Returns false before `resolveIdentity` completes.
  */
 export function getCurrentIsAdmin(): boolean {
+  return currentIsAdmin && (getCachedServerInfo()?.admin_view === false || isAdminViewEnabled());
+}
+
+/** The account's role, used to keep the admin-view switch available while off. */
+export function getCurrentAdminEligibility(): boolean {
   return currentIsAdmin;
 }
 
@@ -539,29 +661,237 @@ export function getCurrentAuthorId(): string | null {
  * redirects to the login page.
  */
 /**
- * Whether a response is the server's wrong-replica signal
- * ({@link WRONG_REPLICA_CODE}). Gated on 400 first so the body is only read
- * on the rare failure; reads a CLONE so the original response body stays intact
- * for the caller when this returns false.
+ * The `error` object of the server's wrong-replica signal
+ * ({@link WRONG_REPLICA_CODE}), or `null` for any other response. Gated on 400
+ * first so the body is only read on the rare failure; reads a CLONE so the
+ * original response body stays intact for the caller.
  *
  * @param res The response to inspect.
- * @returns `true` when the JSON body carries `error.code === "wrong_replica"`.
+ * @returns The JSON body's `error` when it carries `code === "wrong_replica"`.
  */
-async function _isWrongReplica(res: Response): Promise<boolean> {
-  if (res.status !== 400) return false;
+async function _wrongReplicaError(res: Response): Promise<{ slice_key?: unknown } | null> {
+  if (res.status !== 400) return null;
   try {
-    const body = (await res.clone().json()) as { error?: { code?: string } };
-    return body.error?.code === WRONG_REPLICA_CODE;
+    const body = (await res.clone().json()) as {
+      error?: { code?: string; slice_key?: unknown };
+    };
+    return body.error?.code === WRONG_REPLICA_CODE ? body.error : null;
   } catch {
     // Non-JSON / empty body — not the structured wrong_replica error.
-    return false;
+    return null;
   }
+}
+
+async function _isWrongReplica(res: Response): Promise<boolean> {
+  return (await _wrongReplicaError(res)) !== null;
+}
+
+/** Return the nonempty host key named by a 400 wrong_replica response. */
+async function _wrongReplicaResendKey(res: Response): Promise<string | null> {
+  const sliceKey = (await _wrongReplicaError(res))?.slice_key;
+  return typeof sliceKey === "string" && sliceKey !== "" ? sliceKey : null;
+}
+
+/** A request through `authenticatedFetch`, with an optional upload-progress listener. */
+export interface AuthenticatedRequestInit extends RequestInit {
+  /** Told how much of the body each request this call sends has uploaded. */
+  onUploadProgress?: UploadProgressListener;
+  /** Leave routing refusals to a caller that owns its replay-safety policy. */
+  retryRouting?: boolean;
+  /**
+   * Send the request again when a rate limiter refuses it (429), after the page's
+   * rate-limit window and a backoff that doubles with each retry, until
+   * {@link RATE_LIMITED_WAIT_MAX_MS} from the first refusal, then return the last 429.
+   * A 429 means the request wasn't taken, so sending it again can't apply it twice,
+   * but a late resend can still act after something newer: a write opts in only
+   * where that's safe, or where `replaces` lets a newer write supersede it.
+   * Reads are never retried here.
+   */
+  retryRateLimited?: boolean;
+  /**
+   * What this write replaces, such as `session:<id>:title`. A newer write with
+   * the same key supersedes this one while it waits out a rate limit, since its
+   * retry would land after the newer write and undo it; this one then rejects
+   * with a superseded-write error. A write without a key retries on its own.
+   */
+  replaces?: string;
 }
 
 export async function authenticatedFetch(
   input: RequestInfo | URL,
-  init?: RequestInit,
+  options?: AuthenticatedRequestInit,
 ): Promise<Response> {
+  const send = () =>
+    observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
+  const method = (options?.method ?? "GET").toUpperCase();
+  const retries = options?.retryRateLimited === true && method !== "GET" && method !== "HEAD";
+  if (!retries) return send();
+  const key = options?.replaces;
+  if (key === undefined) return sendRetryingRateLimits(send, options?.signal, null);
+  // This write replaces what an older one with the same key set: if that one is still
+  // retrying, its retry would land after this write and undo it.
+  replacementSeq += 1;
+  const write = { key, seq: replacementSeq };
+  latestReplacements.set(key, write.seq);
+  waitingReplacements.get(key)?.abort(supersededWriteError());
+  try {
+    return await sendRetryingRateLimits(send, options?.signal, write);
+  } finally {
+    if (latestReplacements.get(key) === write.seq) latestReplacements.delete(key);
+  }
+}
+
+/** The latest replacement write sent for each key, by its sequence number. */
+const latestReplacements = new Map<string, number>();
+/** Stops the wait of a replacement write that is waiting to retry, by its key. */
+const waitingReplacements = new Map<string, AbortController>();
+let replacementSeq = 0;
+
+/** Send, and while a rate limiter refuses it, send again once the page's window passes. */
+async function sendRetryingRateLimits(
+  send: () => Promise<Response>,
+  signal: AbortSignal | null | undefined,
+  write: { key: string; seq: number } | null,
+): Promise<Response> {
+  let response = await send();
+  const since = Date.now();
+  // The minute's budget ends the retries; the doubling backoff fits at most 7 in it.
+  for (let retry = 0; response.status === 429; retry += 1) {
+    // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
+    if (!(await waitToRetry(write, since, retry, signal))) break;
+    // eslint-disable-next-line no-await-in-loop -- the retry itself
+    response = await sendRetry(send, write);
+  }
+  return response;
+}
+
+/**
+ * Send a retry. If a newer write with the same key went out while it was in
+ * flight, its answer is reported as superseded, since the newer write owns the
+ * outcome: an ordinary error would roll it back, and a late success would paint
+ * this write's older value over it.
+ */
+async function sendRetry(
+  send: () => Promise<Response>,
+  write: { key: string; seq: number } | null,
+): Promise<Response> {
+  if (write === null) return send();
+  const superseded = () => latestReplacements.get(write.key) !== write.seq;
+  let response: Response;
+  try {
+    response = await send();
+  } catch (error) {
+    if (superseded()) throw supersededWriteError();
+    throw error;
+  }
+  // A 429 is handled by the next wait, which checks the same thing.
+  if (response.status !== 429 && superseded()) throw supersededWriteError(response.ok);
+  return response;
+}
+
+/**
+ * Wait for a write's next retry. A newer write of the same fields stops the
+ * wait (see `authenticatedFetch`), rejecting with a superseded-write error.
+ *
+ * @returns `false` when the minute's budget ends the retries.
+ */
+async function waitToRetry(
+  write: { key: string; seq: number } | null,
+  since: number,
+  retry: number,
+  signal: AbortSignal | null | undefined,
+): Promise<boolean> {
+  if (write === null) return waitOutRateLimitWindow(since, retry, [signal]);
+  // Superseded while its last try was in flight: don't take the newer write's place as the
+  // one waiting, or a write after that would stop this one instead of the newer.
+  if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
+  const waiting = new AbortController();
+  waitingReplacements.set(write.key, waiting);
+  let more: boolean;
+  try {
+    more = await waitOutRateLimitWindow(since, retry, [signal, waiting.signal]);
+  } finally {
+    if (waitingReplacements.get(write.key) === waiting) waitingReplacements.delete(write.key);
+  }
+  // One that went out while this one's last try was in flight replaces it too, even when
+  // the budget would end the retries: giving up with a 429 would roll back the newer write.
+  if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
+  return more;
+}
+
+/**
+ * Wait out the page's rate-limit window, or the write's own backoff if that's
+ * longer. The backoff doubles with each retry (about 1, 2, 4, 8, 16 then 30 s),
+ * so the retries reach through the minute: the window's own backoff starts over
+ * whenever another request gets through, which would spend them in its first
+ * seconds. If another response's 429 lengthened the window meanwhile, wait that
+ * out too, but only once, like the session-updates socket's redial: other
+ * panels' 429s keep lengthening it, and waiting on each one could spend the
+ * whole budget without ever retrying.
+ *
+ * @param since - When the budget started: the first refusal.
+ * @param retry - How many retries came before this one.
+ * @param signals - Each stops the wait, rejecting with its reason.
+ * @returns `false` when a wait would end past the budget, which a timer that
+ *   fired late (a hidden tab, a sleeping laptop) can't stretch either.
+ */
+async function waitOutRateLimitWindow(
+  since: number,
+  retry: number,
+  signals: readonly (AbortSignal | null | undefined)[],
+): Promise<boolean> {
+  const backoff = Math.min(RATE_LIMIT_BASE_MS * 2 ** retry, RATE_LIMIT_MAX_MS);
+  const waitMs = Math.max(rateLimitWaitMs(), backoff / 2 + Math.random() * backoff);
+  if (!(await waitWithinBudget(waitMs, since, signals))) return false;
+  const deferMs = rateLimitWaitMs();
+  if (deferMs > 0 && !(await waitWithinBudget(deferMs, since, signals))) return false;
+  return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;
+}
+
+/** Wait `waitMs`, unless that would end past the budget that started at `since`. */
+async function waitWithinBudget(
+  waitMs: number,
+  since: number,
+  signals: readonly (AbortSignal | null | undefined)[],
+): Promise<boolean> {
+  // A wait that ends past the budget gives up now rather than after it.
+  if (Date.now() + waitMs - since > RATE_LIMITED_WAIT_MAX_MS) return false;
+  await waitUnlessAborted(waitMs, signals);
+  for (const signal of signals) signal?.throwIfAborted();
+  return true;
+}
+
+/** Resolve after `ms`, or as soon as one of `signals` aborts. */
+function waitUnlessAborted(
+  ms: number,
+  signals: readonly (AbortSignal | null | undefined)[],
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (signals.some((signal) => signal?.aborted)) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      for (const signal of signals) signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    for (const signal of signals) signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
+async function fetchWithIdentity(
+  input: RequestInfo | URL,
+  options?: AuthenticatedRequestInit,
+): Promise<Response> {
+  const {
+    onUploadProgress,
+    retryRouting = true,
+    retryRateLimited: _retry,
+    replaces: _replaces,
+    ...init
+  } = options ?? {};
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
@@ -570,31 +900,32 @@ export async function authenticatedFetch(
   // the modal host for cache affinity. An explicit caller header wins.
   // OSS ingress deployments opt in to this routing.
   const url = typeof input === "string" ? input : input.toString();
+  // A retried attempt re-sends the whole body, so its progress restarts from zero.
+  const retryAttempt = (requestInit: RequestInit, routing: { unkeyed?: boolean } = {}) => {
+    onUploadProgress?.(0, null);
+    return hostFetch(url, requestInit, { ...routing, onUploadProgress });
+  };
   // Resolve this session's host BEFORE deriving the slice key below, so a fresh
   // session sub-path request keys to the right replica on the first attempt
   // instead of guessing the modal host and self-healing via the keyless retry.
   // Null (the common case: warm map, non-session route, or standalone) means no
   // bootstrap is needed — we skip the await so the fetch still dispatches in the
   // same tick, exactly as before the gate.
-  const hostResolve = beginSessionHostResolve(url);
+  const hostResolve = beginSessionHostResolve(url, init?.method);
   if (hostResolve !== null) await hostResolve;
-  // Whether WE (not the caller) stamped the slice key on this request; only then
-  // is a keyless re-address meaningful on a wrong-replica (wrong_replica) response.
+  // Whether WE (not the caller) stamped a host's slice key on this request; only
+  // then is a keyless re-address meaningful on a wrong-replica (wrong_replica) response.
   let stampedSliceKey = false;
   // The host this request is FOR, even when we deliberately send it keyless
   // (demoted). Lets the retry logic below demote/un-demote the right host.
   let derivedHostId: string | null = null;
-  if (!headers.has(SLICE_KEY_HEADER) && isHostRoutingEnabled()) {
-    // Key by the request's OWN host when it's host-scoped; otherwise (a
-    // cross-host / DB-backed read) fall back to the modal host as a
-    // cache-affinity hint. The distinction matters: a host-scoped request whose
-    // host isn't known yet must send NO key rather than the modal — the modal
-    // is the wrong guess for a SPECIFIC session, so it would route to a replica
-    // that doesn't hold the tunnel; a keyless miss re-addresses instead. Only
-    // an unscoped route (list / updates) may ride the modal — a JSON request
-    // whose target host is in the body may not (see {@link isBodyHostKeyedRequest}):
-    // it is keyable ONLY by that body host_id (a managed create with none stays
-    // unkeyed).
+  // Sent without a key because its host's tunnels connected without one.
+  let unkeyed = false;
+  // Names no host (lists, probes, discovery writes). It is keyed by the modal
+  // host, and a wrong_replica reply to it is returned as-is.
+  let hostless = false;
+  const callerKeyed = headers.has(SLICE_KEY_HEADER);
+  if (!callerKeyed && isHostRoutingEnabled()) {
     const scope = hostScopeForUrl(url);
     if (isManagedLaunchRequest(url, init?.body)) {
       derivedHostId = hostIdFromBody(url, init?.body);
@@ -602,8 +933,10 @@ export async function authenticatedFetch(
       derivedHostId = scope.hostId;
     } else if (isBodyHostKeyedRequest(url, init?.body)) {
       derivedHostId = hostIdFromBody(url, init?.body);
+    } else if (scheduledTaskHostId(url, init) !== null) {
+      derivedHostId = scheduledTaskHostId(url, init);
     } else {
-      derivedHostId = modalHostId();
+      hostless = true;
     }
     // Skip keying a host we've already PROVEN routes keyless (its tunnels dialed
     // in without a key → they live on the default replica). This spares the long
@@ -614,19 +947,65 @@ export async function authenticatedFetch(
     if (derivedHostId && (!isDatabricksWorkspace() || !isHostKeyless(derivedHostId))) {
       headers.set(SLICE_KEY_HEADER, derivedHostId);
       stampedSliceKey = true;
+    } else if (derivedHostId) {
+      unkeyed = true;
+    } else if (hostless) {
+      headers.set(SLICE_KEY_HEADER, updatesRoutingKey());
+    } else if (!headers.has(SLICE_KEY_HEADER)) {
+      headers.set(SLICE_KEY_HEADER, clientRoutingKey());
     }
   }
+  const recoverySessionId = sessionIdForRecovery(url, init?.method);
+  const sentRouting = recoverySessionId === null ? null : getSessionHostRouting(recoverySessionId);
   // Bypass the browser HTTP cache for all API calls. Session
   // endpoints (GET /v1/sessions/{id}) carry volatile in-memory state
   // (pending_elicitations) that changes between fetches without any
   // URL change. Without no-store the browser may serve a stale
   // cached response — e.g. one captured before an elicitation was
   // published — causing the ApprovalCard to vanish on navigate-back.
-  let res = await hostFetch(url, {
-    ...init,
-    headers,
-    cache: "no-store",
-  });
+  let res = await hostFetch(
+    url,
+    {
+      ...init,
+      headers,
+      cache: "no-store",
+    },
+    { unkeyed, onUploadProgress },
+  );
+
+  // After a host switch this page can still key a session by its old host, which
+  // neither that key nor the default replica reaches; follow the host the refusal
+  // names. A managed launch stays keyed by the new host it launches.
+  const resendKey =
+    retryRouting &&
+    isDatabricksWorkspace() &&
+    !callerKeyed &&
+    recoverySessionId !== null &&
+    !isManagedLaunchRequest(url, init?.body)
+      ? await _wrongReplicaResendKey(res)
+      : null;
+  const sentKey = unkeyed ? null : headers.get(SLICE_KEY_HEADER);
+  if (recoverySessionId !== null && resendKey !== null && resendKey !== sentKey) {
+    init?.signal?.throwIfAborted();
+    // Correct only the original owner, preserving newer host and ancestry observations.
+    const currentRouting = getSessionHostRouting(recoverySessionId);
+    if (
+      sentRouting !== null &&
+      currentRouting.revision === sentRouting.revision &&
+      currentRouting.ownerId === sentRouting.ownerId
+    ) {
+      setSessionHost(sentRouting.ownerId ?? recoverySessionId, resendKey);
+    }
+    // A keyless miss shows the default replica doesn't hold this host; don't retry it.
+    if (sentKey === null) clearHostKeyless(resendKey);
+    const keyedHeaders = new Headers(headers);
+    keyedHeaders.set(SLICE_KEY_HEADER, resendKey);
+    res = await retryAttempt({ ...init, headers: keyedHeaders, cache: "no-store" }, {});
+    if (res.ok) clearHostKeyless(resendKey);
+    derivedHostId = resendKey;
+    stampedSliceKey = sentKey !== null;
+    unkeyed = false;
+  }
 
   // Wrong-replica fallback: a keyed request that reached the wrong replica comes
   // back 400 wrong_replica. Re-address ONCE with the key removed so it routes by
@@ -634,51 +1013,74 @@ export async function authenticatedFetch(
   // the host registered under, so we can't know up front — try keyed, then fall
   // back). Only when WE stamped the key; a genuinely-offline runner returns
   // runner_unavailable and is not re-addressed here.
-  if (isDatabricksWorkspace() && stampedSliceKey && (await _isWrongReplica(res))) {
+  if (retryRouting && isDatabricksWorkspace() && stampedSliceKey && (await _isWrongReplica(res))) {
     // Fresh Headers for the retry — mutating the first request's `headers`
     // object in place would also clear the key on the already-sent request
     // (callers/tests hold it by reference).
     const retryHeaders = new Headers(headers);
     retryHeaders.delete(SLICE_KEY_HEADER);
-    res = await hostFetch(url, {
-      ...init,
-      headers: retryHeaders,
-      cache: "no-store",
-    });
+    res = await retryAttempt(
+      {
+        ...init,
+        headers: retryHeaders,
+        cache: "no-store",
+      },
+      { unkeyed: true },
+    );
     // Only a successful keyless retry proves this host uses the default replica.
     // Failed retries must preserve the host key for subsequent requests.
     if (derivedHostId && res.ok) {
       markHostKeyless(derivedHostId);
     }
   } else if (
+    retryRouting &&
     derivedHostId === null &&
-    !headers.has(SLICE_KEY_HEADER) &&
+    !hostless &&
+    !callerKeyed &&
     isDatabricksWorkspace() &&
     (await _isWrongReplica(res))
   ) {
-    // The first managed message can outlive provisioning and acquire a host.
-    // Refresh its original hostless lookup, then retry once on that host.
-    const sessionId = sessionIdForHostResolve(url);
+    // A session request whose host was unknown missed. Refresh its host (the first
+    // managed message can outlive provisioning) and try that host's key; then try
+    // the unkeyed default replica, which holds hosts whose tunnels connected
+    // without a key.
+    const sessionId = sessionIdForRecovery(url, init?.method);
+    let hostId: string | null = null;
+    let demoted = false;
     if (sessionId !== null) {
       init?.signal?.throwIfAborted();
       await resolveSessionHost(sessionId, { force: true });
       init?.signal?.throwIfAborted();
-      const hostId = getSessionHost(sessionId);
-      if (hostId !== null) {
-        clearHostKeyless(hostId);
+      hostId = getSessionHost(sessionId);
+      demoted = hostId !== null && isHostKeyless(hostId);
+      if (hostId !== null && !demoted) {
         const retryHeaders = new Headers(headers);
         retryHeaders.set(SLICE_KEY_HEADER, hostId);
-        res = await hostFetch(url, {
-          ...init,
-          headers: retryHeaders,
-          cache: "no-store",
-        });
+        res = await retryAttempt({ ...init, headers: retryHeaders, cache: "no-store" }, {});
+      }
+    }
+    if (await _isWrongReplica(res)) {
+      const retryHeaders = new Headers(headers);
+      retryHeaders.delete(SLICE_KEY_HEADER);
+      res = await retryAttempt(
+        { ...init, headers: retryHeaders, cache: "no-store" },
+        { unkeyed: true },
+      );
+      if (hostId !== null && res.ok) {
+        markHostKeyless(hostId);
+      } else if (hostId !== null && demoted && (await _isWrongReplica(res))) {
+        // The default replica missed too, so the demotion is stale: try the host's key.
+        clearHostKeyless(hostId);
+        const keyedHeaders = new Headers(headers);
+        keyedHeaders.set(SLICE_KEY_HEADER, hostId);
+        res = await retryAttempt({ ...init, headers: keyedHeaders, cache: "no-store" }, {});
       }
     }
   } else if (
+    retryRouting &&
     isDatabricksWorkspace() &&
     derivedHostId &&
-    !stampedSliceKey &&
+    unkeyed &&
     isHostKeyless(derivedHostId) &&
     (await _isWrongReplica(res))
   ) {
@@ -733,11 +1135,15 @@ const SIGN_IN_PROBE_PATH = "/v1/me";
  */
 export async function isSignInExpired(signal?: AbortSignal): Promise<boolean> {
   try {
-    const res = await hostFetch(SIGN_IN_PROBE_PATH, {
-      redirect: "manual",
-      cache: "no-store",
+    const res = await observeServerResponse(
+      () =>
+        hostFetch(
+          SIGN_IN_PROBE_PATH,
+          { redirect: "manual", cache: "no-store", signal },
+          { hostless: true },
+        ),
       signal,
-    });
+    );
     return res.type === "opaqueredirect" || res.status === 401 || res.status === 403;
   } catch {
     return false;

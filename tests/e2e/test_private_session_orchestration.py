@@ -1,6 +1,5 @@
 """Real local host/server/SDK and Codex processes; scripted model, no cloud sandbox."""
 
-import ast
 import json
 import os
 import shutil
@@ -41,6 +40,7 @@ def test_private_manager_launch_send_read_and_sharing(
             "OMNIGENT_CODEX_NATIVE_STATE_DIR": native_state,
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
             "OMNIGENT_NO_UPDATE_CHECK": "1",
+            "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
             "OMNIGENT_AUTH_PROVIDER": "header",
             "OMNIGENT_LOCAL_SINGLE_USER": "1",
         }
@@ -127,6 +127,34 @@ def test_private_manager_launch_send_read_and_sharing(
                     )
                     assert response.status_code == 202, response.text
 
+                def wait_for_omnigent_tools(session, label):
+                    # Codex can take a turn before its omnigent MCP tools are listed. The probe
+                    # has no mock queue, so it cannot shadow later scripted matches.
+                    if harness != "codex-native":
+                        return
+                    probe = f"OMNIGENT_TOOLS_PROBE_{label}"
+                    send(session, probe)
+                    seen_requests = 0
+
+                    def tools_ready():
+                        nonlocal seen_requests
+                        snapshot = client.get(f"/v1/sessions/{session}").json()
+                        if snapshot["status"] != "idle" or snapshot.get("pending_inputs"):
+                            return False
+                        requests = [r for r in get_mock_requests(mock) if probe in json.dumps(r)]
+                        if any(
+                            t.get("name") == "mcp__omnigent"
+                            for r in requests
+                            for t in r.get("tools", [])
+                        ):
+                            return True
+                        if len(requests) > seen_requests:
+                            seen_requests = len(requests)
+                            send(session, probe)
+                        return False
+
+                    poll_until(tools_ready, timeout_s=90)
+
                 sessions = []
                 for title in ("Manager", "Worker"):
                     metadata = {
@@ -173,6 +201,8 @@ def test_private_manager_launch_send_read_and_sharing(
                         created = response.json()
                     sessions.append(created["session_id"])
                 manager, worker = sessions
+                wait_for_omnigent_tools(manager, "MANAGER")
+                wait_for_omnigent_tools(worker, "WORKER")
                 if not orchestration_enabled:
                     configure("BEFORE_SWITCH_TASK", [{"text": "BEFORE_SWITCH_RESULT"}])
                     configure(
@@ -351,7 +381,7 @@ def test_private_manager_launch_send_read_and_sharing(
                     assert results
                     output = results[-1].get("output", results[-1].get("content"))
                     if harness == "codex-native":
-                        # Codex wraps MCP content in timing text; the SDK renders a Python dict.
+                        # Codex wraps MCP content in timing text.
                         if isinstance(output, list):
                             output = "\n".join(part.get("text", "") for part in output)
                         content = json.loads(output.split("\nOutput:\n", 1)[-1])
@@ -361,7 +391,8 @@ def test_private_manager_launch_send_read_and_sharing(
                             else content
                         )
                     else:
-                        payload = ast.literal_eval(output)
+                        # The openai-agents harness sends each tool result as JSON text.
+                        payload = json.loads(output)
                     discovered_worker = (
                         next(
                             row
