@@ -3291,10 +3291,29 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
 
             # Re-read the row: the launch wrote runner_id, and the session-init
             # handshake wants the current agent binding.
-            fresh = await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
-        await _send_prompt(deps, fresh or conv, runner_client, task)
+            try:
+                fresh = await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
+            except Exception as exc:
+                await _stop_runner_if_deferred(deps, exc, conv.id, host_id, attempt.runner_id)
+                raise
+        try:
+            await _send_prompt(deps, fresh or conv, runner_client, task)
+        except Exception as exc:
+            await _stop_runner_if_deferred(deps, exc, conv.id, host_id, attempt.runner_id)
+            raise
 
     return _dispatch
+
+
+async def _stop_runner_if_deferred(
+    deps: FireDeps, exc: BaseException, session_id: str, host_id: str, runner_id: str
+) -> None:
+    """Stop a new session's runner that never got the prompt when *exc* defers the start.
+
+    The deferred try launches its own runner, as for one a rate limit kept from connecting.
+    """
+    if await _throttled_start(deps, exc) is not None:
+        await _stop_unused_runner(deps, session_id, host_id, runner_id)
 
 
 # The first run records its session a moment before it starts the sandbox

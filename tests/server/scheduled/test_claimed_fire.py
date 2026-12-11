@@ -995,6 +995,114 @@ async def test_an_uncertain_first_session_record_is_not_deferred(store) -> None:
     assert conversations.ids != [] and conversations.deleted == []
 
 
+async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deferred try launches its own runner, so the one that never got the prompt stops."""
+    import omnigent.server.routes._host_launch as host_launch
+    import omnigent.server.routes.sessions as sessions_routes
+
+    claimed = _claim(store)
+    conversations = _ConversationStore()
+    host = SimpleNamespace(launched=[], live=set(), prompted=[])
+
+    def resolve(**kwargs: Any) -> Any:
+        conv = kwargs["conversation_store"].get_conversation(kwargs["session_id"])
+        return SimpleNamespace(conv=conv, conn=SimpleNamespace(host_id=kwargs["host_id"]))
+
+    async def launch(conv: Any, *_: Any) -> Any:
+        runner_id = f"runner_{len(host.launched) + 1}"
+        host.launched.append(runner_id)
+        host.live.add(runner_id)
+        return SimpleNamespace(error=None, runner_id=runner_id)
+
+    async def wait_for_runner(*_: Any, runner_id: str, **__: Any) -> Any:
+        if runner_id == "runner_1":
+            # Connected; the re-read of the session that follows is throttled once.
+            _throttle_once(conversations, "get_conversation")
+        return SimpleNamespace(runner_id=runner_id)
+
+    async def stop(session_id: str, host_id: str, runner_id: str, *_: Any, **__: Any) -> bool:
+        host.live.discard(runner_id)
+        return True
+
+    async def initialize(*_: Any, **__: Any) -> None:
+        return None
+
+    async def send(session_id: str, *_: Any, **__: Any) -> Any:
+        host.prompted.append(session_id)
+        return sessions_routes._SessionEventDispatchResult(item_id="item", pending_id=None)
+
+    monkeypatch.setattr(host_launch, "resolve_host_launch", resolve)
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", launch)
+    monkeypatch.setattr(sessions_routes, "_wait_for_runner_client", wait_for_runner)
+    monkeypatch.setattr(sessions_routes, "_stop_session_host_runner", stop)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_session_initialized", initialize)
+    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", send)
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    deps = replace(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        host_registry=SimpleNamespace(get=lambda host_id: object()),
+    )
+    executor = ClaimedRunExecutor(
+        deps, launch_dispatch=fire_mod._make_connected_host_dispatch(deps)
+    )
+
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+    [deferred] = runs.values()
+    assert (first.status, first.error_code, deferred.status) == (
+        "failed",
+        "rate_limited",
+        "scheduled",
+    )
+    assert host.launched == ["runner_1"] and host.live == set() and host.prompted == []
+
+    retry = store.claim_pending_run(deferred, now=deferred.scheduled_at, lease_seconds=60)
+    assert retry is not None
+    lease = StartupLease(
+        store, retry[1], now=FakeClock(deferred.scheduled_at).now, lease_seconds=_LEASE_SECONDS
+    )
+    await executor.fire(store.get(claimed.task.id), lease)
+
+    ran = {run.trigger_key: run for run in _runs(store, claimed.task)}[deferred.trigger_key]
+    assert ran.status == "running"
+    # Only the deferred try's runner is left, and only its session got the prompt, once.
+    assert host.launched == ["runner_1", "runner_2"] and host.live == {"runner_2"}
+    assert host.prompted == [ran.conversation_id]
+
+
+async def test_a_throttle_while_the_sandbox_relaunch_backs_off_is_not_deferred(store) -> None:
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ConversationStore()
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+    )
+    tracker = ManagedLaunchTracker()
+    tracker.begin(_CONV_ID)
+    tracker.fail(_CONV_ID, "the sandbox never connected")
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            managed_launches=tracker,
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=dispatch,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # A retry's wake would be refused too, so the throttle isn't turned into a deferred try.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "launch_failed")
+
+
 class _ForeignThrottle(Exception):
     """A client's throttle error that the deployment can't mark."""
 
