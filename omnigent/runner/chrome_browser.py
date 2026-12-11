@@ -415,6 +415,12 @@ class TabOwnership:
             signature: tuple[int, int, int] | None = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         except FileNotFoundError:
             signature = None
+        except OSError:
+            # A passing filesystem error: the answers last read hold until the file can be seen
+            # again, rather than none, which would open a request's tab a second time.
+            if "file" in self._requests_seen:
+                return self._requests_seen["file"]
+            raise
         seen = self._requests_seen
         if "file" in seen and seen.get("signature") == signature:
             return seen["file"]
@@ -873,6 +879,9 @@ class ChromeBrowserSession:
         self._request_answers = ChromeTabRequests()
         # A state report failed and none went out since, so the viewer's view is stale.
         self._state_unsent = False
+        # A close of the shown tab is underway. One showing the next tab without it would read
+        # as the close having gone through, before Chrome could still refuse it, so state waits.
+        self._closing_shown = False
         # Held for a viewer's tab action and for leaving a tab closed elsewhere, which run on
         # different tasks: two switches at once could load a requested page into the wrong tab.
         self._tab_switch_lock = asyncio.Lock()
@@ -1246,6 +1255,10 @@ class ChromeBrowserSession:
 
     async def _send_state(self) -> bool:
         """Send the shown tab's state; False when it couldn't be read, for a later try."""
+        if self._closing_shown:
+            # Sent once the close is done, either way.
+            self._state_unsent = True
+            return False
         try:
             history = await self._page("Page.getNavigationHistory")
         except (CdpCommandError, TimeoutError):
@@ -1316,7 +1329,8 @@ class ChromeBrowserSession:
                     unpublished = True
                 if unpublished or self._state_unsent:
                     unpublished = not await self._send_state()
-            except (CdpCommandError, TimeoutError) as exc:
+            # OSError: the host's files, as the request file, can't be read for now.
+            except (CdpCommandError, TimeoutError, OSError) as exc:
                 _logger.debug("Chrome browser tab sync failed: %s", exc)
 
     async def _pump_events(self) -> None:
@@ -1762,16 +1776,20 @@ class ChromeBrowserSession:
             return
         order = self._shown_tab_ids()
         self._closing.add(tab_id)
+        self._closing_shown = tab_id == self._target_id
         try:
-            if tab_id == self._target_id:
+            if self._closing_shown:
                 await self._show_instead_of(tab_id, order)
             await self._cdp.command("Target.closeTarget", {"targetId": tab_id})
         except Exception:
             # The tab stays open, so it goes back on the viewer's list.
             self._closing.discard(tab_id)
+            self._closing_shown = False
             with contextlib.suppress(Exception):
                 await self._send_state()
             raise
+        finally:
+            self._closing_shown = False
         await self._send_state()
 
     async def _show_instead_of(self, closing_id: str, order: list[str]) -> None:

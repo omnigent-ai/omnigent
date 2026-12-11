@@ -1784,6 +1784,47 @@ async def test_a_new_tab_whose_viewer_leaves_while_its_answer_is_written_opens_o
     await _finish(second, second_task)
 
 
+async def test_a_request_file_unreadable_for_a_while_keeps_the_stream_and_its_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    state_file = tmp_path / "state.json"
+    chrome = _FakeChrome(created_id="page-2")
+    viewer, task = await _start_owned(chrome, state_file, "session-fs")
+    viewer.say(type="new_tab", request_id="r1")
+    await poll_until_async(
+        lambda: viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"}, timeout_s=5
+    )
+    requests_file = tab_requests_path(state_file)
+    fault = {"on": True, "hits": 0}
+    real_stat = Path.stat
+
+    def flaky_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == requests_file and fault["on"]:
+            fault["hits"] += 1
+            raise PermissionError("the disk is busy")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    # A few ticks of the ownership clock can't see the file; another runner answers meanwhile.
+    await poll_until_async(lambda: fault["hits"] >= 3, timeout_s=5)
+    update_tab_requests(
+        state_file,
+        lambda requests: requests.sessions.__setitem__(
+            "session-fs", requests.sessions["session-fs"].with_answer("r2", None)
+        ),
+    )
+    assert not task.done()
+
+    fault["on"] = False
+    # Readable again: the stream kept going and hears the new answer beside the old one.
+    await poll_until_async(
+        lambda: viewer.of_type("state")[-1]["failed_requests"] == ["r2"], timeout_s=5
+    )
+    assert viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"}
+    await _finish(viewer, task)
+
+
 async def test_a_request_asked_on_two_connections_at_once_opens_one_tab(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1958,6 +1999,45 @@ async def test_a_requested_tab_that_fails_says_so_in_a_state_soon(
         timeout_s=5,
     )
     assert chrome.sent("Target.closeTarget") == [{"targetId": "broken"}]
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize("chrome_closes", [True, False], ids=["closed", "refused"])
+async def test_closing_the_last_tab_reports_its_stand_in_only_once_chrome_answers(
+    chrome_closes: bool,
+) -> None:
+    chrome = _FakeChrome(targets=[_PAGE], created_id="new-1")
+    viewer, task = await _start(chrome)
+    states = len(viewer.of_type("state"))
+    blank = {"targetId": "new-1", "type": "page", "url": "about:blank", "title": ""}
+    chrome.events_before_reply = {
+        "Target.createTarget": [
+            {"method": "Target.targetCreated", "params": {"targetInfo": blank}}
+        ]
+    }
+    chrome.held = {"Target.closeTarget"}
+    if not chrome_closes:
+        chrome.refused = {"Target.closeTarget"}
+
+    viewer.say(type="close_tab", id="page-1")
+    # The stream is on its blank stand-in, and Chrome hasn't answered the close yet.
+    await poll_until_async(lambda: chrome.held_reply_count == 1, timeout_s=5)
+    await _settle()
+    assert _attached_targets(chrome)[-1] == "new-1"
+    assert len(viewer.of_type("state")) == states
+
+    chrome.release_held()
+    await poll_until_async(lambda: len(viewer.of_type("state")) > states, timeout_s=5)
+    state = viewer.of_type("state")[-1]
+    assert state["tab_id"] == "new-1"
+    listed = [tab["id"] for tab in state["tabs"]]
+    if chrome_closes:
+        assert listed == ["new-1"]
+    else:
+        # Refused: the tab is back on the list, and the viewer hears which close failed.
+        assert listed == ["page-1", "new-1"]
+        assert viewer.of_type("notice")[-1]["failed_tab_action"] == "close_tab"
+        assert viewer.of_type("notice")[-1]["tab_id"] == "page-1"
     await _finish(viewer, task)
 
 
