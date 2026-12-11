@@ -488,9 +488,12 @@ the envelope inside the storage layer. Its overhead counts toward 16,383 bytes.
 
 ## Deployment practices
 
-**Required:** Do not edit a migration that has merged to `main`; environments that
-already ran it keep the old schema. Write a new migration. Fixing a docstring or
-comment is allowed.
+**Required:** Do not change the schema or data a merged migration produces;
+environments that already ran it keep the old result. Write a new migration.
+An edit that leaves the result unchanged where the migration already ran, such
+as making it idempotent, fixing a dialect branch, or building an index
+concurrently, is allowed when the PR says why; the rules above apply to what
+the edit adds.
 
 **Required:** Put schema changes in a standalone PR, without business logic or
 protobuf changes; migration tests belong with it. State the deployment order and
