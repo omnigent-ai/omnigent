@@ -180,3 +180,11 @@ describe("refreshFailureReason when gh auth status says the sign-in is broken", 
     },
   );
 });
+
+describe("refreshFailureReason after an account switch", () => {
+  it("takes a no-answer read as the new account's answer, not the old account's PR", () => {
+    const switched = { ...SHOWN, account_changed: true as const };
+    const next = info({ ...UNOPENED, pr_read: "no_answer", pr_read_reason: "rate_limited" });
+    expect(refreshFailureReason(switched, next)).toBeNull();
+  });
+});

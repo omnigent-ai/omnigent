@@ -237,6 +237,18 @@ describe("a PR read the host classified", () => {
     expect(seen.info?.pr_read_reason).toBe("bad_credentials");
   });
 
+  it("shows the new account's no-answer read after an account switch, not the old PR", async () => {
+    answers = [loaded("Add offline PRs"), classified("no_answer", "rate_limited")];
+    const client = renderProbe();
+    await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
+
+    await act(async () => forgetRepositoryAccounts(client, { session: "conv_2", prUrl: PR }));
+
+    await waitFor(() => expect(seen.info?.pr).toBeNull());
+    expect(seen.info?.pr_read).toBe("no_answer");
+    expect(seen.error).toBeNull();
+  });
+
   it("shows a refused first read as the host's answer", async () => {
     answers = [classified("failed", "not_found")];
     renderProbe();

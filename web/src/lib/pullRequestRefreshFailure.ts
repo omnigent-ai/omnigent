@@ -64,7 +64,7 @@ export function lostPullRequestReason(next: NormalizedPullRequestInfo): string {
 
 /**
  * Why the page shouldn't take `next` as its answer, or null to take it. GitHub giving the host no
- * answer always fails the read, so the failure backoff retries it. A refusal keeps a shown PR with
+ * answer fails the read, so the failure backoff retries it, except right after an account switch. A refusal keeps a shown PR with
  * its reason, except a sign-in GitHub refused, which replaces it. A host that doesn't classify its
  * read keeps {@link lostLoadedPullRequest}'s guess.
  */
@@ -75,7 +75,10 @@ export function refreshFailureReason(
   const read = next.provider === "github" ? pullRequestRead(next) : null;
   // A sign-in gh checked and found broken is an answer, whatever the PR read said.
   if (read && read.outcome !== "answered" && listingSaysSignedOut(next)) return null;
-  if (read?.outcome === "no_answer") return pullRequestReadCopy(read.reason);
+  // After an account switch the new account's answer shows, even one GitHub didn't give.
+  if (read?.outcome === "no_answer") {
+    return previous?.account_changed ? null : pullRequestReadCopy(read.reason);
+  }
   if (read?.outcome === "failed") {
     if (isSignInReadReason(read.reason) || !readOfShownPullRequest(previous, next)) return null;
     return pullRequestReadCopy(read.reason);
