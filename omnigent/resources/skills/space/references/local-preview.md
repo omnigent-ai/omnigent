@@ -2,7 +2,9 @@
 
 `scripts/preview.py` (beside this skill's `SKILL.md`) renders a revision's HTML the way the app
 renders it, in headless Chromium, and checks it. Use it before `sys_space_publish`, and whenever a
-space's page changes. It needs no server and sends nothing anywhere; records live in memory.
+space's page changes. It needs no server, and the page cannot reach the network: the host document
+carries the app's parent policy (`frame-src 'none'`), and the driver aborts every request that is not
+local, so a space that navigates to an outside address fails the run. Records live in memory.
 
 ## What it proves, and what it does not
 
@@ -114,10 +116,12 @@ A JSON list, run in order in each rendering. Each step is one key:
 
 - `{"click": "#selector"}`, `{"fill": {"selector", "text"}}`, `{"press": {"selector", "key"}}`
 - `{"wait_ms": 500}`
-- `{"expect_text": {"selector", "contains", "timeout_ms"?}}`: the element's text contains the value,
-  rechecked every second until `timeout_ms` (default 6000).
+- `{"expect_text": {"selector", "contains", "timeout_ms"?}}`: passes as soon as the element's text
+  contains the value, rechecked every second until `timeout_ms` (default 6000). A transient state
+  such as "Pending" passes even when a later state replaces it.
 - `{"expect_count": {"selector", "min"?, "max"?}}`
-- `{"expect_enabled": {"selector", "enabled": true|false}}`
+- `{"expect_enabled": {"selector", "enabled": true|false}}`: fails when the control does not exist,
+  so a missing button never passes a disabled-state check.
 - `{"screenshot": "name"}`: saves `<scheme>-<width>-<name>.png`.
 - `{"evaluate": "() => ..."}`: its value goes to the report.
 - `{"theme": "dark"}`: switches the rendering's colour scheme in the frame.
@@ -131,10 +135,12 @@ A JSON list, run in order in each rendering. Each step is one key:
   - `outcomes`: as in the seed's `actions`, for later requests;
   - `height`: the frame's height in pixels (the driver sets it to the content otherwise).
 
-Checks the driver runs by itself, in every rendering: the SDK connected; no frame script errors or
-CSP violations were reported; no uncaught page errors; no console errors (unless allowed); the
-frame's origin is `null`; `fetch` is rejected with `TypeError`; `localStorage` throws
-`SecurityError`.
+Checks the driver runs by itself, in every rendering: the SDK connected; no frame script errors,
+CSP violations or navigation reports; no outbound request from the preview and no navigation of the
+space's frame (each attempt is listed in the report); no uncaught page errors; no console errors
+(unless allowed); the frame's origin is `null`; `fetch` is rejected with `TypeError`; `localStorage`
+throws `SecurityError`; and no horizontal overflow in the state the screenshot captures, after the
+steps have run.
 
 ## States to exercise
 
@@ -154,14 +160,15 @@ frame's origin is `null`; `fetch` is rejected with `TypeError`; `localStorage` t
 ## Narrow widths and light and dark
 
 Run `--width 1440,390` (desktop and phone) and `--scheme light,dark`. The report's
-`horizontal_overflow_px` should be 0 at both widths. Also look at the PNGs: the kit's tokens follow
-the scheme, so colours that do not change between schemes usually mean a hard-coded colour in the
-page.
+`horizontal_overflow_px` should be 0 at both widths; it is measured after the steps. Also look at the
+PNGs: the kit's tokens follow the scheme, so colours that do not change between schemes usually mean
+a hard-coded colour in the page.
 
 ## Limits of the stand-in
 
 `scripts/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
 the revision's schemas or constraints, or the server's access rules beyond the seed's flags. A
-failure that the real server would produce must be injected with `failures`. A test in the
-repository keeps the stand-in's method list equal to the SDK's, and a test checks that the
+failure that the real server would produce must be injected with `failures`. Tests run the
+stand-in under Node over a MessagePort (no browser) for the handshake, records, idempotency,
+permissions and faults, and check that every SDK method gets an answer. A test also checks that the
 extraction of the generated files still succeeds on the web sources.

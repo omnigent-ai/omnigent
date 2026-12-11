@@ -53,6 +53,7 @@ render_assets = _assets_module.render_assets
 
 FRAME_ID = "space"
 EXAMPLE_PAGE = SKILL_DIR / "references" / "example-page.html"
+FAILING_REPORT_CATEGORIES = ("script_error", "policy_blocked", "leaving")
 EXPECTED_SANDBOX_REFUSALS = ("Refused to connect", "Failed to fetch", "Access is denied")
 CHECK_FRAME_SCRIPT = """async () => {
   const result = { origin: location.origin };
@@ -105,14 +106,22 @@ def resolve_assets() -> dict[str, str]:
     return render_assets(spaces_web)
 
 
-def build_context(
-    seed: dict[str, Any], scheme: str, palette: dict[str, Any], read_only: bool
-) -> dict:
-    permissions = dict(seed.get("permissions", {"writeData": True, "writeOwnData": True}))
-    permissions.setdefault("publish", False)
+def effective_seed(seed: dict[str, Any], read_only: bool) -> dict[str, Any]:
+    """The seed with its effective permissions. The context and the stand-in host both use it.
+
+    Missing flags take the defaults; ``--read-only`` withdraws the record writes.
+    """
+    permissions = {"writeData": True, "writeOwnData": True, "publish": False}
+    permissions.update(seed.get("permissions", {}))
     if read_only:
         permissions["writeData"] = False
         permissions["writeOwnData"] = False
+    return {**seed, "permissions": permissions}
+
+
+def build_context(seed: dict[str, Any], scheme: str, palette: dict[str, Any]) -> dict:
+    """The SDK's init context. ``seed`` must already be the effective seed."""
+    permissions = seed["permissions"]
     return {
         "protocol": 1,
         "app": seed.get("app", {"id": "preview-app", "name": "Preview"}),
@@ -146,13 +155,18 @@ def frame_document(html: str, assets: dict[str, str], nonce: str) -> str:
     )
 
 
-def host_page() -> str:
+def host_page(host_policy: str) -> str:
+    """The parent document: it carries the app's policy, so the space cannot navigate its frame."""
     fake_host = (PREVIEW_DIR / "fake_host.js").read_text()
     return (
         '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Local space preview</title>'
+        f'<meta http-equiv="Content-Security-Policy" content="{host_policy}">'
         "<style>html,body{margin:0;padding:0}</style></head>"
         f"<body><script>{fake_host}</script></body></html>"
     )
+
+
+LOCAL_URL_PREFIXES = ("about:", "data:", "blob:")
 
 
 def parse_failures(values: list[str]) -> list[dict[str, Any]]:
@@ -182,14 +196,17 @@ class Check:
         return {"name": self.name, "ok": self.ok, "detail": self.detail}
 
 
-def wait_for_text(read: Any, wait: Any, timeout_ms: int, interval_ms: int = 1000) -> str:
-    """Reads the text, waiting ``interval_ms`` between reads, until it contains what the caller
-    expects or ``timeout_ms`` has passed. Reads are spaced out: back-to-back evaluations in the
-    frame stalled its own timers, so a watch never saw the action finish."""
+def wait_for_text(read: Any, wait: Any, timeout_ms: int, interval_ms: int, contains: str) -> str:
+    """Returns the first text that contains ``contains``, or the last text read at timeout.
+
+    Reads are spaced out: back-to-back evaluations in the frame stalled its own timers, so a watch
+    never saw the action finish. Returning on the first match lets a transient state (such as
+    "Pending") satisfy the expectation even when a later state replaces it.
+    """
     waited = 0
     while True:
         text = read()
-        if waited >= timeout_ms:
+        if contains in text or waited >= timeout_ms:
             return text
         wait(interval_ms)
         waited += interval_ms
@@ -223,6 +240,7 @@ def run_step(step: dict[str, Any], index: int, page: Any, frame: Any, ctx: dict)
             page.wait_for_timeout,
             value.get("timeout_ms", 6000),
             value.get("interval_ms", 1000),
+            value["contains"],
         )
         ok = value["contains"] in text
         checks.append(Check(f"step {index}: text in {value['selector']}", ok, text[:200]))
@@ -233,13 +251,24 @@ def run_step(step: dict[str, Any], index: int, page: Any, frame: Any, ctx: dict)
         ok = count >= value.get("min", 0) and count <= value.get("max", 10**9)
         checks.append(Check(f"step {index}: count of {value['selector']}", ok, str(count)))
     elif kind == "expect_enabled":
-        enabled = not frame.evaluate(
-            "selector => { const el = document.querySelector(selector);"
-            " return !el || el.disabled; }",
-            value["selector"],
+        exists = frame.evaluate(
+            "selector => document.querySelector(selector) !== null", value["selector"]
         )
-        ok = enabled == value["enabled"]
-        checks.append(Check(f"step {index}: enabled {value['selector']}", ok, str(enabled)))
+        if not exists:
+            checks.append(
+                Check(f"step {index}: control {value['selector']} exists", False, "absent")
+            )
+        else:
+            disabled = frame.evaluate(
+                "selector => document.querySelector(selector).disabled", value["selector"]
+            )
+            checks.append(
+                Check(
+                    f"step {index}: enabled {value['selector']}",
+                    (not disabled) == value["enabled"],
+                    "disabled" if disabled else "enabled",
+                )
+            )
     elif kind == "host":
         ctx["host_eval"](value)
     elif kind == "theme":
@@ -271,16 +300,32 @@ def run_combination(
 ) -> dict[str, Any]:
     label = f"{scheme}-{width}"
     nonce = secrets.token_hex(16)
-    context = build_context(seed, scheme, palette, args.read_only)
+    contract = json.loads(assets["frame_contract.json"])
+    effective = effective_seed(seed, args.read_only)
+    context = build_context(effective, scheme, palette)
     srcdoc = frame_document(html, assets, nonce)
     browser = playwright.chromium.launch(headless=True, executable_path=args.browser or None)
     result: dict[str, Any] = {"label": label, "scheme": scheme, "width": width, "checks": []}
     try:
-        page = browser.new_page(
+        browser_context = browser.new_context(
             viewport={"width": width, "height": args.height}, color_scheme=scheme
         )
+        # Defense in depth: the parent policy stops the space's navigation, and this aborts any
+        # request that would still leave the machine. Each attempt is recorded and fails the run.
+        egress_attempts: list[str] = []
+
+        def guard(route: Any, request: Any) -> None:
+            if request.url.startswith(LOCAL_URL_PREFIXES):
+                route.continue_()
+            else:
+                egress_attempts.append(f"{request.resource_type}: {request.url[:200]}")
+                route.abort()
+
+        browser_context.route("**/*", guard)
+        page = browser_context.new_page()
         console_errors: list[str] = []
         page_errors: list[str] = []
+        navigation_attempts: list[str] = []
         page.on(
             "console",
             lambda message: (
@@ -288,16 +333,30 @@ def run_combination(
             ),
         )
         page.on("pageerror", lambda error: page_errors.append(str(error)))
-        page.set_content(host_page())
+        page.on(
+            "framenavigated",
+            lambda frame: (
+                navigation_attempts.append(frame.url[:200])
+                if frame.parent_frame is not None
+                and not frame.url.startswith(("about:", "data:", "blob:"))
+                else None
+            ),
+        )
+        page.set_content(host_page(contract["hostContentSecurityPolicy"]))
+        # Faults and latency first: the frame's first call after connect() must see them.
+        page.evaluate(
+            "settings => window.OmnigentPreviewHost.configure(settings)",
+            {"latencyMs": args.latency_ms, "failures": parse_failures(args.fail)},
+        )
         page.evaluate(
             "options => window.OmnigentPreviewHost.mount(options)",
             {
-                "contract": json.loads(assets["frame_contract.json"]),
+                "contract": contract,
                 "frameId": FRAME_ID,
                 "nonce": nonce,
                 "srcdoc": srcdoc,
                 "context": context,
-                "seed": seed,
+                "seed": effective,
             },
         )
         connected = False
@@ -313,10 +372,6 @@ def run_combination(
             result["page_errors"] = page_errors
             return result
 
-        page.evaluate(
-            "settings => window.OmnigentPreviewHost.configure(settings)",
-            {"latencyMs": args.latency_ms, "failures": parse_failures(args.fail)},
-        )
         frame_page = next(item for item in page.frames if item is not page.main_frame)
 
         def sync_height() -> None:
@@ -325,10 +380,6 @@ def run_combination(
                 "height => window.OmnigentPreviewHost.configure({height})",
                 max(measured["height"], args.height),
             )
-
-        sync_height()
-        overflow = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
-        result["horizontal_overflow_px"] = overflow["overflowX"]
 
         def host_eval(settings: dict[str, Any]) -> None:
             settings = dict(settings)
@@ -350,6 +401,7 @@ def run_combination(
             "sync_height": sync_height,
         }
         checks: list[Check] = []
+        sync_height()
         for index, step in enumerate(steps):
             try:
                 checks.extend(run_step(step, index, page, frame_page, ctx))
@@ -357,6 +409,16 @@ def run_combination(
                 checks.append(Check(f"step {index}: {next(iter(step))}", False, str(error)[:300]))
             sync_height()
         sync_height()
+        # Measured on the state that is captured, after every step.
+        overflow = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
+        result["horizontal_overflow_px"] = overflow["overflowX"]
+        checks.append(
+            Check(
+                "no horizontal overflow in the captured state",
+                overflow["overflowX"] <= 0,
+                f"{overflow['overflowX']}px",
+            )
+        )
         page.screenshot(path=str(out / f"{label}.png"), full_page=True)
         shots.insert(0, str(out / f"{label}.png"))
 
@@ -392,6 +454,8 @@ def run_combination(
         result["screenshots"] = shots
         result["page_errors"] = page_errors
         result["console_errors"] = errors_before_probe
+        result["blocked_requests"] = egress_attempts
+        result["navigation_attempts"] = navigation_attempts
         unexpected_console = [
             text
             for text in console_errors[len(errors_before_probe) :]
@@ -401,13 +465,27 @@ def run_combination(
         report_errors = [
             report
             for report in reports_before_probe
-            if report.get("category") in ("script_error", "policy_blocked")
+            if report.get("category") in FAILING_REPORT_CATEGORIES
         ]
         checks.append(
             Check(
-                "no frame script errors or CSP violations reported",
+                "no frame script errors, CSP violations or navigation reports",
                 not report_errors,
                 json.dumps(report_errors)[:300],
+            )
+        )
+        checks.append(
+            Check(
+                "no outbound requests from the preview",
+                not egress_attempts,
+                "; ".join(egress_attempts)[:300],
+            )
+        )
+        checks.append(
+            Check(
+                "the space did not navigate its frame",
+                not navigation_attempts,
+                "; ".join(navigation_attempts)[:300],
             )
         )
         checks.append(

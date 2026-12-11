@@ -1,12 +1,6 @@
-// Stand-in for the Omnigent host side of a space frame, for local previews only.
-//
-// preview.py loads this into a host page, mounts the space in a sandboxed iframe built like the
-// app's (same sandbox, same Content Security Policy, same bootstrap), and answers the frame's
-// calls over the MessagePort the frame's real SDK (sdk_runtime.js) opens. Results use the SDK's
-// documented shapes (sdk.md), so the page sees what it sees in production. Nothing is stored
-// anywhere but memory, and nothing leaves the page. Rules the real server enforces (record
-// schemas, constraints, access beyond writeData, session and ticket data) are not simulated;
-// inject them with `failures` instead.
+// Stand-in for the Omnigent host side of a space frame: it answers the SDK's calls from in-memory
+// records, with the documented result shapes (sdk.md). Rules the real server enforces (record
+// schemas, constraints, session and ticket data) are not simulated; inject them with `failures`.
 //
 // Exposed as window.OmnigentPreviewHost:
 //   mount({ contract, frameId, nonce, srcdoc, context, seed })
@@ -22,6 +16,7 @@
 
   var MAX_ACTION_PROGRESS_ITEMS = 10;
   var state = {
+    recordCounter: 0,
     contract: null,
     frameElement: null,
     port: null,
@@ -85,6 +80,16 @@
   function nextVersion() {
     state.documentCounter += 1;
     return 'v' + state.documentCounter;
+  }
+
+  // A record ID that no live record in the collection has. Idempotency keys never shape IDs.
+  function nextRecordId(name) {
+    var candidate;
+    do {
+      state.recordCounter += 1;
+      candidate = 'rec-' + state.recordCounter;
+    } while (findDocument(name, candidate));
+    return candidate;
   }
 
   function recordChange(name) {
@@ -181,7 +186,7 @@
     var viewerId = state.context.viewer.id;
     var result;
     if (method === 'data.v1.create') {
-      var id = params.id || 'doc-' + String(params.operationId || '').slice(0, 8);
+      var id = params.id || nextRecordId(name);
       if (findDocument(name, id)) return failure('CONFLICT', 'A record with that ID already exists.');
       var created = {
         id: id, value: clone(params.value), version: nextVersion(),

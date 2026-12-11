@@ -70,6 +70,24 @@ def _number(expression: str) -> int:
     return int(eval(cleaned, {"__builtins__": {}}, {}))
 
 
+def _host_policy(spaces_web: Path) -> str:
+    """The parent document's policy: ``buildSpaceHostDocument`` embeds the space frame with it.
+
+    ``frame-src 'none'`` there is what stops the space from navigating its own frame elsewhere.
+    """
+    source = _FRAME_SOURCE
+    text = (spaces_web / "host" / "SpaceFrame.tsx").read_text()
+    block = _const_block(
+        text,
+        r"export function buildSpaceHostDocument\(.*?\): string \{(.*?)\n\}",
+        source,
+    )
+    policy = re.search(r'content="(frame-src [^"]+)"', block)
+    if policy is None:
+        raise ValueError(f"{source}: buildSpaceHostDocument has no frame-src policy")
+    return policy.group(1)
+
+
 def _csp_and_sandbox(spaces_web: Path) -> tuple[str, str]:
     source = _FRAME_SOURCE
     text = (spaces_web / "host" / "SpaceFrame.tsx").read_text()
@@ -155,6 +173,7 @@ def _frame_contract(spaces_web: Path) -> dict:
         "themeTokens": _theme_token_names(spaces_web),
     }
     return {
+        "hostContentSecurityPolicy": _host_policy(spaces_web),
         "_generated_from": [
             "web/src/spaces/host/SpaceFrame.tsx",
             "web/src/spaces/sdk/spaceProtocol.ts",
