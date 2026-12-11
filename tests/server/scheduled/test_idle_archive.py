@@ -9,8 +9,6 @@ later one.
 from __future__ import annotations
 
 import uuid
-from dataclasses import replace
-from typing import Any
 
 import pytest
 
@@ -22,9 +20,9 @@ from omnigent.server.scheduled.idle_archive import (
 )
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
-    FAMILY_PIN_LABEL_PREFIX,
-    PINNED_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    family_pinned_label_key,
+    pinned_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -32,6 +30,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
 )
+from tests._helpers.statements import recorded_statements
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("frozen_recurrence_clock")]
 
@@ -113,6 +112,7 @@ def _archiver(
         scheduled_tasks=tasks,
         idle_seconds=idle_seconds,
         sweep_interval_s=30,
+        enabled=lambda: True,
         clock=lambda: now,
         sleep=_no_sleep,
         session_page_size=session_page_size,
@@ -203,8 +203,8 @@ async def test_keeps_pinned_sessions_and_never_removes_a_pin(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
     """A pin by any user keeps the session, and the sweep never clears pins."""
-    owner_key = f"{PINNED_LABEL_KEY}.owner@example.test"
-    family_key = f"{FAMILY_PIN_LABEL_PREFIX}.owner@example.test"
+    owner_key = pinned_label_key("owner@example.test")
+    family_key = family_pinned_label_key("owner@example.test")
     pinned = _automation_session(conversations, "task-1")
     _set_label(conversations, pinned, owner_key, "1700000000000")
     parent = _automation_session(conversations, "task-2")
@@ -267,24 +267,42 @@ async def test_keeps_sessions_active_inside_the_window(
 
 
 async def test_keeps_a_session_that_resumed_after_the_scan(
-    conversations: SqlAlchemyConversationStore,
-    tasks: SqlAlchemyScheduledTaskStore,
-    monkeypatch: pytest.MonkeyPatch,
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
-    """The archive write re-reads the row, so a post-scan resume keeps the session."""
+    """The conditional archive rechecks the row, so a post-scan resume keeps the session.
+
+    Takes a real scan page while the session is idle, resumes it, then sweeps
+    that stale page: the decision passes on the snapshot, and the store write
+    must refuse under its locks.
+    """
     resumed = _automation_session(conversations, "task-1")
+    page = conversations.scan_sessions_page(limit=100)
     conversations.set_session_live_status(resumed.id, "running")
 
-    original = conversations.scan_idle_sessions_page
+    archived = await _archiver(conversations, tasks).sweep_page(
+        page, idle_before=_SWEEP_AT - _WINDOW, target_cache={}
+    )
 
-    def stale_snapshot(**kwargs: Any) -> list[tuple[int, Conversation]]:
-        page = original(**kwargs)
-        return [(workspace, replace(session, live_status=None)) for workspace, session in page]
-
-    monkeypatch.setattr(conversations, "scan_idle_sessions_page", stale_snapshot)
-
-    assert await _archiver(conversations, tasks).sweep_once() == 0
+    assert archived == 0
     assert not _is_archived(conversations, resumed)
+
+
+async def test_keeps_a_session_pinned_after_the_scan(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """A pin that lands after the scan page is still honoured by the archive write."""
+    automation = _automation_session(conversations, "task-1")
+    page = conversations.scan_sessions_page(limit=100)
+    pin_key = pinned_label_key("owner@example.test")
+    _set_label(conversations, automation, pin_key, "1700000000000")
+
+    archived = await _archiver(conversations, tasks).sweep_page(
+        page, idle_before=_SWEEP_AT - _WINDOW, target_cache={}
+    )
+
+    assert archived == 0
+    assert not _is_archived(conversations, automation)
+    assert pin_key in conversations.get_conversation(automation.id).labels
 
 
 async def test_keeps_a_descendant_whose_ancestor_is_recently_active(
@@ -341,7 +359,29 @@ async def test_unarchiving_restores_an_automatically_archived_session(
     assert restored is not None and not restored.archived
 
 
-# ── helpers ──────────────────────────────────────────────────────────────────
+# ── the live gate and helpers ────────────────────────────────────────────────
+
+
+async def test_a_flag_off_sweep_reads_nothing(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """The live gate is checked before any I/O, so turning the flag off stops the sweeps."""
+    _automation_session(conversations, "task-1")
+    archiver = AutomationIdleArchiver(
+        conversations=conversations,
+        scheduled_tasks=tasks,
+        idle_seconds=_WINDOW,
+        sweep_interval_s=30,
+        enabled=lambda: False,
+        clock=lambda: _SWEEP_AT,
+    )
+
+    with recorded_statements(
+        engines=[conversations._conv_engine, conversations._engine]
+    ) as statements:
+        assert await archiver.sweep_once() == 0
+
+    assert statements == []
 
 
 def test_sweep_interval_tracks_the_window():

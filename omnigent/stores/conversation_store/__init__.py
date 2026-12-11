@@ -1056,25 +1056,24 @@ class ConversationStore(ABC):
         """
         ...
 
-    def scan_idle_sessions_page(
+    def scan_sessions_page(
         self,
         *,
-        idle_before: int,
-        after: tuple[int, int, str] | None = None,
+        after: tuple[int, str] | None = None,
         limit: int = 100,
     ) -> list[tuple[int, Conversation]]:
-        """Page unarchived top-level sessions idle since *idle_before*, all workspaces.
+        """Page every session across every workspace in primary-key batches.
 
-        A privileged retention scan, like the reaper's host scan: it spans
-        workspaces so a background sweep needs no request scope. Rows come in
-        ``(workspace_id, updated_at, id)`` keyset order, which the archived/
-        updated index serves, so each page is a bounded index read. Only
-        top-level sessions are returned; sub-agent children ride their parent.
+        A privileged retention scan, like the reaper's host scan: fixed-size
+        batches walk the ``(workspace_id, id)`` primary-key index with no other
+        SQL predicate, so one query seeks to the cursor and examines only the
+        rows it returns on every dialect. The caller filters the batches;
+        archive state, idle age and parent absence are application-side rules,
+        because any of them as a SQL filter would be residual and could force
+        one page to scan past an unbounded run of excluded rows.
 
-        :param idle_before: Epoch seconds; only sessions whose ``updated_at``
-            is at or before this are returned.
-        :param after: Keyset cursor ``(workspace_id, updated_at, id)`` from the
-            previous page's last row.
+        :param after: Keyset cursor ``(workspace_id, id)`` from the previous
+            page's last row.
         :param limit: Most sessions to return, 1 to 500.
         :returns: ``(workspace_id, conversation)`` rows in cursor order, with
             labels and live state hydrated. Stores without this operation must
@@ -1520,6 +1519,26 @@ class ConversationStore(ABC):
         then. A matching already archived session is an idempotent success.
         Stores supporting conditional role Stop must implement this operation,
         including the ordinary archive labels.
+        """
+        raise NotImplementedError
+
+    def archive_conversation_if_idle(
+        self, conversation_id: str, *, idle_before: int
+    ) -> Conversation | None:
+        """Archive only while the session stayed idle and unpinned, in one transaction.
+
+        Rechecks the protection rules under the session's row locks — busy
+        live state under the metadata lock, then activity, archive state and
+        any user's pin under the conversation lock — and archives only when
+        all pass, so a resume or pin that lands while the caller's snapshot
+        was stale keeps the session. Stores without this operation must fail
+        closed: the caller keeps the session.
+
+        :param conversation_id: Session to archive, e.g. ``"conv_abc123"``.
+        :param idle_before: Epoch seconds; a newer ``updated_at`` counts as
+            activity and refuses the archive.
+        :returns: The archived :class:`Conversation`, or ``None`` when the
+            session is missing, protected or already archived.
         """
         raise NotImplementedError
 

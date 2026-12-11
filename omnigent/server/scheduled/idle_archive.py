@@ -68,22 +68,13 @@ def _created_by_automation(session: Conversation) -> bool:
 
 
 class AutomationIdleArchiver:
-    """Archive automation-created sessions that have been idle for a configured span.
+    """Archive automation-created sessions idle past a configured window.
 
-    Each sweep pages the idle-session scan in bounded keyset batches. A session
-    is archived when it, or any session its ``created_by`` chain roots in, was
-    created by an automation, and every unarchived member of that chain is
-    idle, not busy, not pinned for any user, and not continued by any
-    scheduled task. The sessions an automation started through the
-    session-create tool are those chain members: they carry no automation label
-    of their own, only their creator's id.
-
-    Archiving is one ordinary archive-flag write: reversible by unarchiving,
-    no teardown, and no pin is ever removed — pinned sessions are skipped
-    instead. Runs on every server replica like the managed-sandbox reaper:
-    sweeps are idempotent and jittered so replicas do not sweep together. The
-    loop is only started when the deployment configures a positive idle window,
-    so the disabled default adds no load.
+    See the scheduled-task README's retention section for the full rules. The
+    loop needs both a positive ``automation_idle_archive_seconds`` window and a
+    live feature flag that is checked before every sweep, so an enabled
+    deployment can stop the sweeps without a restart. Store reads and writes
+    run on worker threads; the decision between them is pure Python.
     """
 
     def __init__(
@@ -93,6 +84,7 @@ class AutomationIdleArchiver:
         scheduled_tasks: ScheduledTaskStore,
         idle_seconds: int,
         sweep_interval_s: float,
+        enabled: Callable[[], bool],
         clock: Callable[[], int] = now_epoch,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         session_page_size: int = _SESSION_PAGE_SIZE,
@@ -105,6 +97,7 @@ class AutomationIdleArchiver:
         :param scheduled_tasks: Store whose continuation targets are protected.
         :param idle_seconds: Idle age at which a session may be archived.
         :param sweep_interval_s: Average seconds between this replica's sweeps.
+        :param enabled: Live gate checked before every sweep's I/O.
         :param clock: Returns the current epoch second for each sweep.
         :param sleep: Awaits a delay in seconds. Tests substitute a recorder.
         :param session_page_size: Sessions read per idle-scan page.
@@ -120,11 +113,13 @@ class AutomationIdleArchiver:
         self._scheduled_tasks = scheduled_tasks
         self._idle_seconds = idle_seconds
         self._sweep_interval_s = sweep_interval_s
+        self._enabled = enabled
         self._clock = clock
         self._sleep = sleep
         self._session_page_size = session_page_size
         self._task_page_size = task_page_size
         self._task: asyncio.Task[None] | None = None
+        self._conditional_archive_supported = True
 
     async def start(self) -> None:
         """Start this server process's retention loop."""
@@ -144,85 +139,83 @@ class AutomationIdleArchiver:
 
     async def sweep_once(self, *, now: int | None = None) -> int:
         """Run one complete cross-workspace sweep and return the archive count."""
+        if not self._enabled():
+            return 0
         reference = self._clock() if now is None else now
         idle_before = reference - self._idle_seconds
         target_cache: dict[int, frozenset[str] | None] = {}
         archived = 0
-        cursor: tuple[int, int, str] | None = None
+        cursor: tuple[int, str] | None = None
         while True:
             try:
                 page = await asyncio.to_thread(
-                    self._conversations.scan_idle_sessions_page,
-                    idle_before=idle_before,
+                    self._conversations.scan_sessions_page,
                     after=cursor,
                     limit=self._session_page_size,
                 )
             except NotImplementedError:
                 _logger.warning(
-                    "The conversation store cannot scan idle sessions; "
-                    "automation retention keeps them"
+                    "The conversation store cannot scan sessions; automation retention keeps them"
                 )
                 return archived
             if not page:
                 return archived
             workspace_id, last = page[-1]
-            cursor = (workspace_id, last.updated_at, last.id)
-            archived += await self._sweep_page(page, idle_before=idle_before, cache=target_cache)
+            cursor = (workspace_id, last.id)
+            archived += await self.sweep_page(
+                page, idle_before=idle_before, target_cache=target_cache
+            )
             if len(page) < self._session_page_size:
                 return archived
 
-    async def _run(self) -> None:
-        # Spread the first sweeps of replicas that started together across one
-        # interval, like the managed-sandbox reaper.
-        await self._sleep(random.uniform(0, self._sweep_interval_s))
-        while True:
-            try:
-                archived = await self.sweep_once()
-                if archived:
-                    _logger.info("Idle automation retention archived %s session(s)", archived)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                _logger.exception("Idle automation retention sweep failed; retrying later")
-            await self._sleep(
-                self._sweep_interval_s
-                * random.uniform(1 - _SWEEP_INTERVAL_JITTER, 1 + _SWEEP_INTERVAL_JITTER)
-            )
-
-    async def _sweep_page(
+    async def sweep_page(
         self,
         page: list[tuple[int, Conversation]],
         *,
         idle_before: int,
-        cache: dict[int, frozenset[str] | None],
+        target_cache: dict[int, frozenset[str] | None],
     ) -> int:
-        """Decide and archive one scan page, grouped by the row's workspace."""
+        """Decide and archive one scan page, grouped by the row's workspace.
+
+        Every store read runs on a worker thread: the continuation targets in
+        one call, the creator chains of the page's candidates in one bulk read
+        per chain level. The decision over the hydrated rows is then pure
+        Python, and each archive is one conditional store write.
+        """
         by_workspace: dict[int, list[Conversation]] = {}
         for workspace_id, session in page:
             by_workspace.setdefault(workspace_id, []).append(session)
         archived = 0
         for workspace_id, sessions in by_workspace.items():
+            # The scan returns raw primary-key batches; the eligibility rules
+            # are applied here. Sub-agent children are listed under their
+            # parent, archived rows are already out, and a session newer than
+            # the window has had activity.
             candidates = [
                 session
                 for session in sessions
-                if _created_by_automation(session)
-                or CREATED_BY_SESSION_LABEL_KEY in session.labels
+                if session.parent_conversation_id is None
+                and not session.archived
+                and session.updated_at <= idle_before
+                and (
+                    _created_by_automation(session)
+                    or CREATED_BY_SESSION_LABEL_KEY in session.labels
+                )
             ]
             if not candidates:
                 continue
             with workspace_scope(workspace_id):
-                # One continuation-target read per touched workspace per sweep;
-                # a task saved after this snapshot is the sweep's noted race.
-                targets = self._continuation_targets(workspace_id, cache)
+                targets = await asyncio.to_thread(
+                    self._continuation_targets, workspace_id, target_cache
+                )
                 if targets is None:
                     continue  # The store can't prove a session is unprotected.
-                fetched: dict[str, Conversation | None] = {}
-                for session in candidates:
-                    if not self._chain_allows_archive(
-                        session, idle_before=idle_before, targets=targets, fetched=fetched
-                    ):
-                        continue
-                    archived += await self._archive_if_still_idle(session, idle_before=idle_before)
+                fetched = await asyncio.to_thread(self._hydrate_creator_chains, candidates)
+                allowed = self._select_archivable(
+                    candidates, idle_before=idle_before, targets=targets, fetched=fetched
+                )
+                for session in allowed:
+                    archived += await self._archive_session(session, idle_before=idle_before)
         return archived
 
     def _continuation_targets(
@@ -258,6 +251,48 @@ class AutomationIdleArchiver:
         cache[workspace_id] = result
         return result
 
+    def _hydrate_creator_chains(
+        self, candidates: list[Conversation]
+    ) -> dict[str, Conversation | None]:
+        """Bulk-load every creator the candidates' chains reference, one read per level.
+
+        Missing creators map to ``None``; a broken chain keeps its session.
+        """
+        fetched: dict[str, Conversation | None] = {}
+        frontier = candidates
+        for _ in range(_MAX_CREATOR_LOOKUPS):
+            creator_ids = {
+                session.labels[CREATED_BY_SESSION_LABEL_KEY]
+                for session in frontier
+                if CREATED_BY_SESSION_LABEL_KEY in session.labels
+            } - fetched.keys()
+            if not creator_ids:
+                break
+            found = self._conversations.get_conversations(list(creator_ids))
+            for creator_id in creator_ids:
+                fetched[creator_id] = found.get(creator_id)
+            frontier = [session for session in found.values() if session is not None]
+            if not frontier:
+                break
+        return fetched
+
+    def _select_archivable(
+        self,
+        candidates: list[Conversation],
+        *,
+        idle_before: int,
+        targets: frozenset[str],
+        fetched: dict[str, Conversation | None],
+    ) -> list[Conversation]:
+        """Pick the candidates whose whole creator chain may be archived now."""
+        return [
+            session
+            for session in candidates
+            if self._chain_allows_archive(
+                session, idle_before=idle_before, targets=targets, fetched=fetched
+            )
+        ]
+
     def _chain_allows_archive(
         self,
         session: Conversation,
@@ -285,9 +320,7 @@ class AutomationIdleArchiver:
             if creator_id in seen:
                 return False  # A cyclic chain cannot be verified.
             seen.add(creator_id)
-            if creator_id not in fetched:
-                fetched[creator_id] = self._conversations.get_conversation(creator_id)
-            ancestor = fetched[creator_id]
+            ancestor = fetched.get(creator_id)
             if ancestor is None:
                 return False  # A missing ancestor proves nothing; keep the session.
             chain.append(ancestor)
@@ -314,23 +347,23 @@ class AutomationIdleArchiver:
             or session.updated_at > idle_before
         )
 
-    async def _archive_if_still_idle(self, session: Conversation, *, idle_before: int) -> int:
-        """Re-read the session and archive it only if it is still idle and unpinned.
-
-        The scan snapshot can be moments stale; a session that resumed, was
-        pinned or was archived in between is left for the next sweep.
-        """
+    async def _archive_session(self, session: Conversation, *, idle_before: int) -> int:
+        """Conditionally archive; the store refuses a session that changed since the scan."""
+        if not self._conditional_archive_supported:
+            return 0
         try:
-            current = await asyncio.to_thread(self._conversations.get_conversation, session.id)
-            if current is None or current.archived:
-                return 0
-            if current.updated_at > idle_before or session_is_busy(current):
-                return 0
-            if session_is_pinned(current):
-                return 0
             updated = await asyncio.to_thread(
-                self._conversations.update_conversation, session.id, archived=True
+                self._conversations.archive_conversation_if_idle,
+                session.id,
+                idle_before=idle_before,
             )
+        except NotImplementedError:
+            self._conditional_archive_supported = False
+            _logger.warning(
+                "The conversation store cannot archive conditionally; "
+                "idle automation sessions are kept"
+            )
+            return 0
         except Exception:
             _logger.exception(
                 "Idle automation retention failed to archive session %s; continuing",
@@ -338,3 +371,21 @@ class AutomationIdleArchiver:
             )
             return 0
         return 1 if updated is not None else 0
+
+    async def _run(self) -> None:
+        # Spread the first sweeps of replicas that started together across one
+        # interval, like the managed-sandbox reaper.
+        await self._sleep(random.uniform(0, self._sweep_interval_s))
+        while True:
+            try:
+                archived = await self.sweep_once()
+                if archived:
+                    _logger.info("Idle automation retention archived %s session(s)", archived)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.exception("Idle automation retention sweep failed; retrying later")
+            await self._sleep(
+                self._sweep_interval_s
+                * random.uniform(1 - _SWEEP_INTERVAL_JITTER, 1 + _SWEEP_INTERVAL_JITTER)
+            )

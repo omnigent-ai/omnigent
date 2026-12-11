@@ -928,10 +928,14 @@ scheduled_task_scheduler:
 
 `automation_idle_archive_seconds` is unset or `0` by default, which keeps every
 session. A positive value starts a retention sweep next to the scheduler's
-background loops: every server replica runs it, at an interval of half the idle
-window (never faster than a scheduler poll or slower than thirty minutes), with
-jitter so replicas do not sweep together. The disabled default starts no loop
-and reads nothing.
+background loops — and the `automation_idle_archive` feature flag (default
+off, set in `OMNIGENT_FEATURES`) must also be on before any sweep reads
+anything, so an enabled deployment can stop the sweeps without a restart.
+Every server replica runs the loop, at an interval of half the idle window
+(never faster than a scheduler poll or slower than thirty minutes), with jitter
+so replicas do not sweep together. The disabled default starts no loop and
+reads nothing; a set window with the flag off runs the loop but each sweep
+reads nothing.
 
 A sweep archives a session when it, or a session its `created_by` provenance
 chain roots in, was created by an automation, and every unarchived member of
@@ -944,12 +948,15 @@ is busy (mid-turn, waiting on input, or holding background work), when it or
 an unarchived member of its chain had activity inside the window, when any user
 pinned it or one of its session families, when it is the continuation target of
 any scheduled task (paused or deleted ones included), or when an unarchived
-member of its chain is kept for any of those reasons.
+member of its chain is kept for any of those reasons. The archive write
+re-checks busy state, activity and pins under the session's row locks, so a
+resume or pin that lands after the sweep's snapshot keeps the session.
 
 Each sweep pages the idle sessions and the continuation targets in bounded
-keyset batches. Known limitation: a task retargeted to a session during a sweep
-can be archived in that sweep's narrow race window, since the continuation
-snapshot is read once per sweep; unarchiving restores it.
+keyset batches: every query examines only the rows it returns. Known
+limitation: a task retargeted to a session during a sweep can be archived in
+that sweep's narrow race window, since the continuation snapshot is read once
+per sweep; unarchiving restores it.
 
 ## Turning automations off for some callers
 

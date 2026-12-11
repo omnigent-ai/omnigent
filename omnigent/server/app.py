@@ -2880,7 +2880,9 @@ def create_app(
             # backstop. Persistent scheduling separately recovers expired startups.
 
         # Opt-in retention: archive automation-created sessions idle past the
-        # configured window. Unset or 0 starts no loop at all.
+        # configured window. Unset or 0 starts no loop at all; a set window
+        # still sweeps nothing until the live flag is on, and turning the
+        # flag off stops the sweeps without a restart.
         automation_idle_archiver: AutomationIdleArchiver | None = None
         if (
             dispatch_config.automation_idle_archive_seconds > 0
@@ -2896,6 +2898,7 @@ def create_app(
                     dispatch_config.automation_idle_archive_seconds,
                     dispatch_config.poll_seconds,
                 ),
+                enabled=lambda: app.state.feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE),
             )
             app_inst.state.automation_idle_archiver = automation_idle_archiver
             await automation_idle_archiver.start()

@@ -874,7 +874,8 @@ async def test_lifespan_starts_idle_automation_retention_only_when_configured(
     """The idle-archive sweep loop runs only when the server config sets a window.
 
     The disabled default starts no loop and attaches no archiver, so retention
-    adds no load until a deployment opts in.
+    adds no load until a deployment opts in. A set window starts the loop, and
+    the live flag (also default off) gates every sweep's reads.
     """
     store = SqlAlchemyScheduledTaskStore(db_uri)
     app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
@@ -887,8 +888,10 @@ async def test_lifespan_starts_idle_automation_retention_only_when_configured(
     config_path = tmp_path / "server.yaml"
     config_path.write_text("scheduled_task_scheduler:\n  automation_idle_archive_seconds: 3600\n")
     monkeypatch.setenv("OMNIGENT_CONFIG", str(config_path))
+    monkeypatch.setenv("OMNIGENT_FEATURES", "automation_idle_archive")
     app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
     async with app.router.lifespan_context(app):
         assert app.state.automation_idle_archiver is not None
+        assert app.state.feature_flags.enabled("automation_idle_archive")
         assert any(task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks())
     assert not any(task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks())

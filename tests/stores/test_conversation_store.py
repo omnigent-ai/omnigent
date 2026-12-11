@@ -3187,63 +3187,117 @@ def test_list_conversations_asc_with_after_cursor(
     assert all_ids == [c.id for c in full_asc.data]
 
 
-def test_scan_idle_sessions_pages_keyset_across_workspaces(
+def test_scan_sessions_pages_keyset_batches_across_workspaces(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The retention scan pages idle top-level sessions across every workspace.
+    """The retention scan pages raw primary-key batches across every workspace.
 
-    Covers the sweep's contract: archived rows, sub-agent children and
-    sessions updated inside the window are excluded, keyset continuation
-    reproduces a single full read, and each row reports its workspace.
+    The batches carry every session — archived, sub-agent and recently updated
+    rows included — because the sweep filters them in the application; the
+    SQL side stays a pure covering-index walk so one query examines only the
+    rows it returns. Keyset continuation reproduces a single full read, each
+    row reports its workspace, and an empty page reads no labels.
     """
-    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
     from omnigent.db.db_models import workspace_scope
 
-    monkeypatch.setattr(store_mod, "now_epoch", lambda: 1000)
     idle = conversation_store.create_conversation(labels={"omnigent.pinned.x": "1"})
     recent = conversation_store.create_conversation()
-    conversation_store.create_conversation(parent_conversation_id=recent.id)
+    child = conversation_store.create_conversation(parent_conversation_id=recent.id)
     archived = conversation_store.create_conversation()
     conversation_store.update_conversation(archived.id, archived=True)
     with workspace_scope(7):
         other_workspace = conversation_store.create_conversation(
             labels={"omnigent.created_by_session_id": idle.id}
         )
-    monkeypatch.setattr(store_mod, "now_epoch", lambda: 2000)
-    conversation_store.update_conversation(recent.id, title="still active")
 
-    idle_before = 1500
-    full = conversation_store.scan_idle_sessions_page(idle_before=idle_before, limit=100)
-    assert [(workspace, session.id) for workspace, session in full] == [
-        (0, idle.id),
-        (7, other_workspace.id),
-    ]
-    assert full[0][1].labels == {"omnigent.pinned.x": "1"}
-    assert full[1][1].labels == {"omnigent.created_by_session_id": idle.id}
+    full = conversation_store.scan_sessions_page(limit=100)
+    expected = [(0, row.id) for row in sorted((idle, recent, child, archived), key=lambda c: c.id)]
+    expected.append((7, other_workspace.id))
+    assert [(workspace, session.id) for workspace, session in full] == expected
+    by_id = {session.id: session for _, session in full}
+    assert by_id[idle.id].labels == {"omnigent.pinned.x": "1"}
+    assert by_id[other_workspace.id].labels == {"omnigent.created_by_session_id": idle.id}
+    assert by_id[child.id].parent_conversation_id == recent.id
+    assert by_id[archived.id].archived is True
 
     walked: list[tuple[int, str]] = []
     cursor = None
     while True:
-        page = conversation_store.scan_idle_sessions_page(
-            idle_before=idle_before, after=cursor, limit=1
-        )
+        page = conversation_store.scan_sessions_page(after=cursor, limit=1)
         if not page:
             break
         walked.append((page[0][0], page[0][1].id))
         workspace, last = page[-1]
-        cursor = (workspace, last.updated_at, last.id)
-    assert walked == [(0, idle.id), (7, other_workspace.id)]
+        cursor = (workspace, last.id)
+    assert walked == expected
 
-    # Fresh activity moves a session out of the idle window entirely.
-    conversation_store.update_conversation(idle.id, title="active again")
-    remaining = conversation_store.scan_idle_sessions_page(idle_before=idle_before, limit=100)
-    assert [(workspace, session.id) for workspace, session in remaining] == [
-        (7, other_workspace.id)
-    ]
+    # An empty page (the read past the table's end) must not read labels: an
+    # unrestricted label query would load the whole label table.
+    from tests._helpers.statements import recorded_statements
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        assert conversation_store.scan_sessions_page(after=cursor, limit=100) == []
+    assert not any("conversation_labels" in statement for statement in statements), statements
 
     with pytest.raises(ValueError, match="limit"):
-        conversation_store.scan_idle_sessions_page(idle_before=idle_before, limit=0)
+        conversation_store.scan_sessions_page(limit=0)
+
+
+def test_scan_sessions_pages_seek_the_primary_key_without_a_sort(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Each scan page walks the covering primary-key index and never sorts.
+
+    A sort or a table scan would examine unbounded rows per page, which the
+    database contract forbids: every query must examine only the rows it
+    returns, cursor or not.
+    """
+    from sqlalchemy import event
+
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("asserts the SQLite query plan")
+    root = conversation_store.create_conversation()
+    # A run of sub-agent children between the root and later rows must not
+    # force the page past them.
+    for _ in range(20):
+        conversation_store.create_conversation(parent_conversation_id=root.id)
+    conversation_store.create_conversation()
+
+    executed: list[tuple[str, Any]] = []
+
+    def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "FROM conversations" in statement:
+            executed.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        first = conversation_store.scan_sessions_page(limit=1)
+        workspace, last = first[-1]
+        conversation_store.scan_sessions_page(after=(workspace, last.id), limit=1)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
+    assert len(executed) == 2
+    plans = []
+    for statement, parameters in executed:
+        with engine.connect() as connection:
+            plans.append(
+                [
+                    row[-1]
+                    for row in connection.exec_driver_sql(
+                        f"EXPLAIN QUERY PLAN {statement}", parameters
+                    )
+                ]
+            )
+    for plan in plans:
+        # Both pages walk the primary-key index in order; no sort, and no
+        # table scan that would examine rows past the page.
+        assert any("sqlite_autoindex_conversations_1" in step for step in plan), plan
+        assert not any("TEMP B-TREE" in step for step in plan), plan
+    # The cursor page seeks to the cursor rather than scanning from the start.
+    assert any("SEARCH conversations USING INDEX" in step for step in plans[1]), plans[1]
 
 
 # ── list_items type filter ────────────────────────────

@@ -5446,59 +5446,48 @@ class SqlAlchemyConversationStore(ConversationStore):
         if granted is None:
             raise StaleCursorError(cursor_id)
 
-    def scan_idle_sessions_page(
+    def scan_sessions_page(
         self,
         *,
-        idle_before: int,
-        after: tuple[int, int, str] | None = None,
+        after: tuple[int, str] | None = None,
         limit: int = 100,
     ) -> list[tuple[int, Conversation]]:
-        """Page idle unarchived top-level sessions across every workspace.
+        """Page every session across every workspace in primary-key batches.
 
-        Walks the ``(workspace_id, archived, updated_at, id)`` index with
-        ``archived`` fixed, in ``(workspace_id, updated_at, id)`` keyset
-        order, so a sweep's each query is a bounded index read no matter how
-        many sessions the deployment holds. The parent filter is residual:
-        only top-level sessions are candidates, and sub-agent children of a
-        swept session are listed under their parent, never on their own.
+        A privileged retention scan: fixed-size batches walk the covering
+        ``(workspace_id, id)`` primary-key index with no other SQL predicate,
+        so on every dialect one query seeks straight to the cursor and
+        examines only the rows it returns. The caller filters the batches —
+        archive state, idle age and parent absence are application-side rules
+        here, because any of them as a SQL filter would be residual and could
+        force one bounded page to scan past an unbounded run of excluded rows
+        (SQLite also refuses to serve a sort-free cross-workspace walk from
+        the archived-updated index).
 
-        :param idle_before: Only sessions with ``updated_at`` at or before
-            this epoch second are returned.
-        :param after: Keyset cursor ``(workspace_id, updated_at, id)`` from
-            the prior page's last row.
+        :param after: Keyset cursor ``(workspace_id, id)`` from the prior
+            page's last row.
         :param limit: Most sessions to return, 1 to 500.
         :returns: ``(workspace_id, conversation)`` rows in cursor order.
         """
         if not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
-        with self._conv_session("scan_idle_sessions") as session:
+        with self._conv_session("scan_sessions") as session:
             stmt = (
                 select(SqlConversation)
-                .where(
-                    SqlConversation.archived.is_(False),
-                    SqlConversation.parent_conversation_id.is_(None),
-                    SqlConversation.updated_at <= idle_before,
-                )
-                .order_by(
-                    asc(SqlConversation.workspace_id),
-                    asc(SqlConversation.updated_at),
-                    asc(SqlConversation.id),
-                )
+                .order_by(asc(SqlConversation.workspace_id), asc(SqlConversation.id))
                 .limit(limit)
             )
             if after is not None:
                 stmt = stmt.where(
                     keyset_after(
                         self._conv_engine.dialect.name,
-                        (
-                            SqlConversation.workspace_id,
-                            SqlConversation.updated_at,
-                            SqlConversation.id,
-                        ),
+                        (SqlConversation.workspace_id, SqlConversation.id),
                         after,
                     )
                 )
             rows = list(session.execute(stmt).scalars().all())
+            if not rows:
+                return []
             row_ids = [row.id for row in rows]
             ids_by_workspace: dict[int, list[str]] = {}
             for row in rows:
@@ -5525,9 +5514,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if not key.startswith(RECOVERY_LABEL_PREFIX):
                     labels_by_conv.setdefault(conv_id, {})[key] = value
             ap_entities = [(row, labels_by_conv.get(row.id, {})) for row in rows]
-        if not row_ids:
-            return []
-        with self._session("scan_idle_sessions") as meta_sess:
+        with self._session("scan_sessions") as meta_sess:
             meta_rows = (
                 meta_sess.execute(
                     select(SqlConversationMetadata).where(
@@ -6115,6 +6102,84 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return _to_conversation(row, metadata, labels)
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
+
+    def archive_conversation_if_idle(
+        self, conversation_id: str, *, idle_before: int
+    ) -> Conversation | None:
+        """Archive only while the session stayed idle and unpinned, in one transaction.
+
+        The busy state is checked under the metadata row lock, then activity,
+        archive state and pins under the conversation row lock, so a resume or
+        pin that landed after the caller's snapshot refuses the write instead
+        of racing it. The pin probe reads every user's key: the sweep cannot
+        know whose view protects the session.
+        """
+        now = now_epoch()
+        pin_prefix = f"{PINNED_LABEL_KEY}."
+
+        def write(metadata_session: Session) -> Conversation | None:
+            metadata = metadata_session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            # Same-DB deployments use one transaction. Separate AP storage
+            # commits its archive while the metadata lock still holds.
+            archive_session = (
+                nullcontext(metadata_session)
+                if self._engine is self._conv_engine
+                else self._conv_session_immediate("archive_if_idle")
+            )
+            with archive_session as session:
+                row = session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=True,
+                )
+                if row is None or row.archived or row.updated_at > idle_before:
+                    return None
+                pinned = session.execute(
+                    select(SqlConversationLabel.key).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        or_(
+                            # ``substr`` instead of ``LIKE``, which ignores ASCII
+                            # case on SQLite.
+                            SqlConversationLabel.key == PINNED_LABEL_KEY,
+                            func.substr(SqlConversationLabel.key, 1, len(pin_prefix))
+                            == literal(pin_prefix),
+                            func.substr(SqlConversationLabel.key, 1, len(FAMILY_PIN_LABEL_PREFIX))
+                            == literal(FAMILY_PIN_LABEL_PREFIX),
+                        ),
+                    )
+                ).first()
+                if pinned is not None:
+                    return None
+                live_status = (
+                    decode_session_live_status(metadata.live_status)
+                    if metadata is not None and metadata.live_status is not None
+                    else None
+                )
+                busy = (
+                    live_status in ("running", "waiting")
+                    or (metadata.pending_elicitation_count or 0) > 0
+                    or metadata.background_work_running is True
+                    if metadata is not None
+                    else False
+                )
+                if busy:
+                    return None
+                row.archived, row.updated_at = True, now
+                _upsert_labels(session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
+                recovery = _read_session_recovery(session, conversation_id)
+                if recovery is not None:
+                    _write_session_recovery(
+                        session, conversation_id, replace(recovery, phase="stopped")
+                    )
+                self._clear_stuck_tool_call_labels(conversation_id, session=session)
+                return _to_conversation(row, metadata, {ARCHIVED_AT_LABEL_KEY: str(now)})
+
+        return run_write_transaction(self._session_immediate, "archive_if_idle", write)
 
     def restore_session_settings_if_matches(
         self,
