@@ -85,6 +85,9 @@ MIN_BUDGET_MB = 30.0
 # Idle time with no new output that ends a viewer's settle wait.
 _SETTLE_QUIET_S = 1.0
 _SETTLE_MAX_S = 30.0
+# A just-launched shell on a busy machine can take a while to print its first prompt.
+_READY_TIMEOUT_S = 120.0
+_READY_ATTEMPT_S = 15.0
 _WORKLOAD_TIMEOUT_S = 300.0
 _ECHO_TIMEOUT_S = 30.0
 _IDLE_SAMPLE_S = 2.0
@@ -109,6 +112,8 @@ class _Viewer:
         self.ws = ws
         self.received = bytearray()
         self.frames = 0
+        # The attach's first binary message is its screen seed, sent before live output.
+        self.seed_end: int | None = None
         self.last_at = time.monotonic()
         self._task = asyncio.create_task(self._read())
 
@@ -117,6 +122,8 @@ class _Viewer:
             if isinstance(message, bytes):
                 self.received += message
                 self.frames += 1
+                if self.seed_end is None:
+                    self.seed_end = len(self.received)
                 self.last_at = time.monotonic()
 
     def mark(self) -> int:
@@ -142,6 +149,16 @@ class _Viewer:
                 f"{needle!r} never reached this viewer; it has {len(self.received) - start} bytes "
                 f"since the mark, ending {bytes(self.received[-200:])!r}"
             )
+            await asyncio.sleep(0.05)
+
+    async def wait_live(self, needle: bytes) -> int:
+        """Return the offset just past *needle* once it arrives as live output, after the seed."""
+        while True:
+            if self.seed_end is not None:
+                found = self.received.find(needle, self.seed_end)
+                if found >= 0:
+                    return found + len(needle)
+            assert not self._task.done(), f"viewer stopped reading: {self._task}"
             await asyncio.sleep(0.05)
 
     async def close(self) -> None:
@@ -260,7 +277,8 @@ def _create_session(client: httpx.Client) -> str:
     return str(created.json()["session_id"])
 
 
-async def _attach(url: str, *, compression: str | None) -> list[_Viewer]:
+async def _attach(url: str, *, compression: str | None) -> tuple[list[_Viewer], list[int]]:
+    """Attach the viewers; return them and where each one's shared output starts."""
     viewers = []
     for _ in range(VIEWERS):
         # compression="deflate" offers permessage-deflate, as browsers do.
@@ -273,13 +291,26 @@ async def _attach(url: str, *, compression: str | None) -> list[_Viewer]:
         )
         await ws.send(json.dumps({"type": "resize", "cols": 160, "rows": 48}))
         viewers.append(_Viewer(ws))  # type: ignore[arg-type]
-    await asyncio.gather(*(viewer.settle() for viewer in viewers))
-    await viewers[0].ws.send(b"clear\r")
-    await asyncio.gather(*(viewer.settle() for viewer in viewers))
-    return viewers
+    # Each viewer's attach seed and the shell's startup output differ by when it attached.
+    # Output after a marker that every viewer receives live reaches them all alike; a viewer
+    # whose live output began after the marker only has it in its seed, so print another.
+    deadline = time.monotonic() + _READY_TIMEOUT_S
+    while True:
+        nonce = uuid.uuid4().hex[:8]
+        await viewers[0].ws.send(f"clear; echo attached-{nonce}-$((3*3))\r".encode())
+        ready = f"attached-{nonce}-9\r\n".encode()
+        try:
+            starts = await asyncio.wait_for(
+                asyncio.gather(*(viewer.wait_live(ready) for viewer in viewers)),
+                timeout=_READY_ATTEMPT_S,
+            )
+        except TimeoutError:
+            assert time.monotonic() < deadline, "some viewer never received live output"
+            continue
+        return viewers, list(starts)
 
 
-async def _relay(viewers: list[_Viewer], server_pid: int) -> Relay:
+async def _relay(viewers: list[_Viewer], starts: list[int], server_pid: int) -> Relay:
     """Have the first viewer run the workload; meter the loop until every viewer has it all."""
     nonce = uuid.uuid4().hex[:8]
     # The marker is computed by the shell, so the typed (echoed) command can't match it.
@@ -292,7 +323,6 @@ async def _relay(viewers: list[_Viewer], server_pid: int) -> Relay:
         f"for i in $(seq 0 {CHUNKS - 1}); do {rows}; sleep 0.02; done; "
         f"echo done-{nonce}-$((6*7))\r"
     ).encode()
-    starts = [viewer.mark() for viewer in viewers]
     wire_start = sum(viewer.ws.wire_bytes for viewer in viewers)
     frames_start = sum(viewer.frames for viewer in viewers)
 
@@ -358,9 +388,9 @@ async def _measure(base_url: str, session_id: str, terminal_id: str, server_pid:
     echo_command = echo_output = b""
     # Alternate, so drift on the host weighs on both kinds of relay alike.
     for compression in ("deflate", None, "deflate", None):
-        viewers = await _attach(url, compression=compression)
+        viewers, starts = await _attach(url, compression=compression)
         try:
-            relay = await _relay(viewers, server_pid)
+            relay = await _relay(viewers, starts, server_pid)
             (compressed if compression else plain).append(relay)
             if not echoes:
                 echoes, echo_command, echo_output = await _echo(viewers)
