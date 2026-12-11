@@ -709,6 +709,20 @@ function FileViewerBody({
   const pendingBodyRef = useRef("");
   const selectionRef = useRef(activeSelection);
   selectionRef.current = activeSelection;
+  const pendingCommentEdits = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    const reader = project?.pendingComment;
+    if (!reader) return;
+    const fileId = project?.file.id;
+    reader.current = (targetFileId) =>
+      Boolean(
+        pendingCommentEdits.current.size ||
+        (targetFileId !== fileId && pendingBodyRef.current.trim()),
+      );
+    return () => {
+      reader.current = null;
+    };
+  }, [project?.pendingComment, project?.file.id]);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
@@ -2783,6 +2797,7 @@ function FileViewerBody({
                 project
                   ? {
                       level: project.level,
+                      pendingEdits: pendingCommentEdits.current,
                       selectionTooLong: (activeSelection?.anchor_content.length ?? 0) > 2000,
                       selectionUnavailable: activeSelection !== null && viewerSelection === null,
                       paging: commentsQuery.projectPaging,

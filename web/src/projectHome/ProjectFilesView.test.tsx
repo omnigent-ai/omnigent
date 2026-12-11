@@ -1044,6 +1044,12 @@ describe("Factory files", () => {
         within(screen.getByTestId("comments-panel")).getByRole("button", { name: /^Open/ }),
       );
       expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original link excerpt");
+      // A different-file link must not unmount an unsent body and its original anchor.
+      fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+      await waitFor(() => expect(opened.at(-1)).toBe(`${window.location.origin}${contentPath}`));
+      opened.pop();
+      expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original link excerpt");
       click("Post comment");
       await waitFor(() =>
         expect(state.posted[0]).toMatchObject({
@@ -1052,6 +1058,29 @@ describe("Factory files", () => {
           anchor_content: "External",
         }),
       );
+      const editable = screen.getByText("Review this").closest(".rounded-lg")!;
+      fireEvent.click(
+        within(editable as HTMLElement).getByRole("button", { name: "Edit comment" }),
+      );
+      fill("Edit file comment", "Keep this unsaved review edit");
+      fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+      await waitFor(() => expect(opened.at(-1)).toBe(`${window.location.origin}${contentPath}`));
+      opened.pop();
+      expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
+      expect(screen.getByLabelText("Edit file comment")).toHaveValue(
+        "Keep this unsaved review edit",
+      );
+      fireEvent.click(await screen.findByRole("link", { name: "Same-file review" }));
+      await waitFor(() =>
+        expect(opened.at(-1)).toBe(
+          `${window.location.origin}${deploymentBase}/v1/projects/project/files/file/content?comment=target`,
+        ),
+      );
+      opened.pop();
+      expect(screen.getByLabelText("Edit file comment")).toHaveValue(
+        "Keep this unsaved review edit",
+      );
+      click("Cancel");
       const link = await screen.findByText("Related notes");
       fireEvent.click(link);
       await waitFor(() =>
