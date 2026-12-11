@@ -12,6 +12,10 @@ errors or returns non-200 the default verdict must be *phase-aware*:
 - TOOL_RESULT fails OPEN: the tool has already executed by then, so
   denying only blocks an already-incurred side effect.
 
+A 429 is not such a failure: the server did not evaluate the request, so the
+runner sends the check again once the limit allows, and falls back to the
+phase default only when the limit outlasts its budget.
+
 Verdict *delivery* failures must also be attributed by cause: a dead
 harness channel is an upstream disconnect/teardown consequence logged at
 WARNING with a structured reason, while a live harness rejecting the
@@ -26,9 +30,11 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.runner import policy_proxy
 from omnigent.runner.policy_proxy import (
     _evaluate_policy_via_omnigent,
 )
+from omnigent.util import http_retry
 
 _RUNNER_LOGGER = "omnigent.runner.app"
 
@@ -121,6 +127,79 @@ async def test_success_deny_verdict_passed_through() -> None:
     verdict = await _run(server, "PHASE_TOOL_CALL")
     assert verdict["action"] == "POLICY_ACTION_DENY", verdict
     assert verdict["reason"] == "blocked"
+
+
+# ── Rate limits ──────────────────────────────────────────────────────────
+
+
+class _ScriptedServerClient:
+    """Server client answering each evaluate POST from a script; the last answer repeats."""
+
+    def __init__(self, *responses: httpx.Response) -> None:
+        self._responses = list(responses)
+        self.posts = 0
+
+    async def post(self, _url: str, *, json: dict[str, Any], timeout: Any) -> httpx.Response:
+        self.posts += 1
+        return self._responses.pop(0) if len(self._responses) > 1 else self._responses[0]
+
+
+def _rate_limited(retry_after_s: int) -> httpx.Response:
+    return httpx.Response(429, headers={"retry-after": str(retry_after_s)}, json={})
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the rate-limit waits on a fake clock that each wait advances."""
+    now = [1000.0]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(http_retry, "_sleep", sleep)
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    return slept
+
+
+async def test_a_rate_limited_check_is_sent_again_and_its_verdict_applies(
+    waits: list[float],
+) -> None:
+    """A 429 isn't a verdict: the check waits out the limit, and the server's DENY applies.
+
+    LLM_REQUEST fails open, so treating the 429 as a failure would let the model request
+    through without the check.
+    """
+    denied = httpx.Response(200, json={"result": "POLICY_ACTION_DENY", "reason": "PII"})
+    server = _ScriptedServerClient(_rate_limited(2), _rate_limited(2), denied)
+    verdict = await _run(server, "PHASE_LLM_REQUEST")
+    assert verdict["action"] == "POLICY_ACTION_DENY", verdict
+    assert verdict["reason"] == "PII"
+    assert server.posts == 3
+    assert len(waits) == 2 and min(waits) >= 2.0, f"each wait honors Retry-After: {waits}"
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected_action"),
+    [("PHASE_TOOL_CALL", "POLICY_ACTION_DENY"), ("PHASE_LLM_REQUEST", "POLICY_ACTION_ALLOW")],
+)
+async def test_a_limit_that_outlasts_the_budget_falls_back_as_a_rate_limit(
+    waits: list[float], caplog: pytest.LogCaptureFixture, phase: str, expected_action: str
+) -> None:
+    """Past the budget the phase default applies, reported as a rate limit, not a verdict."""
+    server = _ScriptedServerClient(_rate_limited(5))
+    with caplog.at_level(logging.WARNING, logger=_RUNNER_LOGGER):
+        verdict = await _run(server, phase)
+    assert verdict["action"] == expected_action, verdict
+    if expected_action == "POLICY_ACTION_DENY":
+        assert "rate limited" in verdict["reason"], verdict
+    # The last send goes out as the budget ends, so the waits add up to at most the budget.
+    assert server.posts > 2 and sum(waits) <= policy_proxy._RATE_LIMIT_BUDGET_S + 1e-6, waits
+    assert any(
+        getattr(record, "policy_fallback_reason", None) == "rate_limited"
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
 
 
 # ── ExecutorAdapter._stable_policy_evaluator fail-closed ──────────────────

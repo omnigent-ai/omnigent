@@ -2722,6 +2722,7 @@ function WorkspacePanelImpl({
               // selection for a return to desktop, so the space never runs twice.
               isMobile ? null : (
                 spaceRail.render(spaceRail.selected, {
+                  shown: open && !inert,
                   fullScreen: spaceFullScreen,
                   toolbar: spaceFullScreen ? spaceToolbar : null,
                 })

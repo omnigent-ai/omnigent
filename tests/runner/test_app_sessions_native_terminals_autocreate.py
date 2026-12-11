@@ -903,111 +903,93 @@ async def test_auto_create_pi_terminal_cli_version_at_floor_or_unknown_proceeds(
     )
 
     assert captured["spec"].command == "pi"
+    assert "--approve" not in captured["spec"].args
+    assert "-a" not in captured["spec"].args
 
 
 @pytest.mark.parametrize(
-    (
-        "project",
-        "global_file",
-        "user_args",
-        "mode",
-        "approve",
-        "authored",
-        "unreadable",
-        "expected",
-    ),
+    ("user_args", "mode", "expected_appends"),
     [
-        (True, True, [], "append", True, True, None, ["project", "authored"]),
-        (False, True, [], "append", True, True, None, ["global", "authored"]),
-        (False, False, [], "append", True, True, None, ["authored"]),
-        (True, True, [], "append", False, True, None, ["global", "authored"]),
-        (True, True, ["--no-approve"], "append", True, True, None, ["global", "authored"]),
-        (True, True, ["-na", "-a"], "append", True, True, None, ["project", "authored"]),
-        (
-            True,
-            True,
-            ["--append-system-prompt", "custom"],
-            "append",
-            True,
-            True,
-            None,
-            ["authored", "custom"],
-        ),
-        (True, True, ["--append-system-prompt", ""], "append", True, True, None, ["authored", ""]),
-        (True, True, ["--system-prompt", "User base"], "replace", True, True, None, [""]),
-        (True, True, [], "append", True, False, None, []),
-        (True, True, [], "append", True, True, "project", ["global", "authored"]),
-        (False, True, [], "append", True, True, "global", ["authored"]),
-    ],
-    ids=[
-        "project",
-        "global-fallback",
-        "missing",
-        "no-trust-override",
-        "no-approve",
-        "trust-last-wins",
-        "user-append",
-        "user-empty-append",
-        "replace-user-base",
-        "no-authored",
-        "project-unreadable",
-        "global-unreadable",
+        ([], "append", []),
+        (["--approve"], "append", []),
+        (["--no-approve"], "append", []),
+        (["--append-system-prompt", "custom"], "append", ["authored", "custom"]),
+        (["--append-system-prompt", ""], "append", ["authored", ""]),
+        (["--system-prompt", "User base"], "replace", [""]),
     ],
 )
 def test_native_pi_preserves_append_discovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    project: bool,
-    global_file: bool,
-    user_args: list[str],
-    mode: str,
-    approve: bool,
-    authored: bool,
-    unreadable: str | None,
-    expected: list[str],
+    tmp_path: Path, user_args: list[str], mode: str, expected_appends: list[str]
 ) -> None:
-    workspace = tmp_path / "workspace with spaces"
-    project_config = workspace / ".pi"
-    agent_dir = tmp_path / "active-agent"
-    project_config.mkdir(parents=True)
-    agent_dir.mkdir()
-    paths = {
-        "project": project_config / "APPEND_SYSTEM.md",
-        "global": agent_dir / "APPEND_SYSTEM.md",
-        "authored": tmp_path / "authored.md",
-    }
-    for name, present in (("project", project), ("global", global_file), ("authored", authored)):
-        if present:
-            paths[name].write_text(name)
-    if unreadable is not None:
-        original_stat = Path.stat
-
-        def stat(path: Path, *args: Any, **kwargs: Any) -> Any:
-            if path == paths[unreadable]:
-                raise PermissionError("Parent directory is not searchable")
-            return original_stat(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "stat", stat)
+    instructions = tmp_path / "authored.md"
     args = _build_pi_native_args(
         terminal_launch_args=user_args,
         extension_path=tmp_path / "extension.js",
         session_dir=tmp_path,
         external_session_id=None,
-        instructions_path=paths["authored"] if authored else None,
+        instructions_path=instructions,
         context_files=False,
         system_prompt_mode=mode,
-        workspace=workspace,
-        agent_dir=agent_dir,
-        approve=approve,
     )
     assert [
         args[index + 1] for index, arg in enumerate(args) if arg == "--append-system-prompt"
-    ] == [str(paths[value].resolve()) if value in paths else value for value in expected]
+    ] == [str(instructions) if value == "authored" else value for value in expected_appends]
+    assert "--no-context-files" in args
     if user_args:
         assert args[-len(user_args) :] == user_args
     if mode == "replace":
-        assert args[args.index("--system-prompt") + 1] == str(paths["authored"])
-        assert args[-2:] == ["--system-prompt", "User base"]
+        assert args[args.index("--system-prompt") + 1] == str(instructions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_args", "mode", "use_extension"),
+    [
+        ([], "append", True),
+        (["--approve"], "append", True),
+        (["--no-approve"], "append", True),
+        (["--append-system-prompt", "custom"], "append", False),
+        (["--append-system-prompt", ""], "append", False),
+        ([], "replace", False),
+    ],
+)
+async def test_auto_create_pi_preserves_discovery_and_instruction_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_args: list[str],
+    mode: str,
+    use_extension: bool,
+) -> None:
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+
+    async def launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=user_args,
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", launch_config)
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured["registry"],
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),
+        agent_spec=AgentSpec(
+            spec_version=1,
+            name="pi",
+            executor=ExecutorSpec(config={"system_prompt_mode": mode, "context_files": False}),
+            instructions="Authored role",
+        ),
+    )
+    spec = captured["spec"]
+    path = spec.env["OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS"]
+    assert bool(path) is use_extension
+    if use_extension:
+        assert "Authored role" in Path(path).read_text()
+        assert "--append-system-prompt" not in spec.args
+    assert "--no-context-files" in spec.args
 
 
 async def _launch_pi_terminal_args(
@@ -1135,7 +1117,7 @@ async def test_auto_create_pi_terminal_keeps_gateway_routing_for_slash_model(
             spec_version=1, name="pi", executor=ExecutorSpec(), instructions="Authored role"
         ),
     )
-    assert args[args.index("--append-system-prompt") + 1] == str(append_file)
+    assert "--append-system-prompt" not in args
     assert str(own_login / "APPEND_SYSTEM.md") not in args
 
     assert "--provider" in args

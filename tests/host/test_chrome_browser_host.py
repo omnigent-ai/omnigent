@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import shutil
 import signal
@@ -68,10 +69,11 @@ def _fake_chrome_command(_binary: str, **kwargs: Any) -> Sequence[str]:
     return [sys.executable, str(_FAKE_CHROME), *chrome_command("chrome", **kwargs)[1:]]
 
 
-def _new_host(data_dir: Path) -> ChromeBrowserHost:
+def _new_host(data_dir: Path, *, binary: str | None = "chrome") -> ChromeBrowserHost:
+    """A host Chrome that runs the fake; ``binary=None`` finds one, as a real host does."""
     return ChromeBrowserHost(
         data_dir,
-        binary="chrome",
+        binary=binary,
         command_builder=_fake_chrome_command,
         backoff_s=(0.05,),
         startup_timeout_s=15,
@@ -752,29 +754,37 @@ def test_an_invalid_saved_profile_setup_reads_as_none(tmp_path: Path) -> None:
 
 
 async def test_a_launch_failure_the_state_file_cant_record_still_reaches_the_switch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The supervisor reports the first launch's failure and keeps supervising."""
+    """The supervisor reports the first launch's failure, keeps supervising, and recovers."""
     import socket
 
     chrome_host = _new_host(tmp_path)
     chrome_host.prepare()
-
-    def unwritable(*_args: object, **_kwargs: object) -> None:
-        raise OSError("No space left on device")
-
-    monkeypatch.setattr("omnigent.host.chrome_browser_host.update_state", unwritable)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as squatter:
-        # Another program takes the port the host saved for its Chrome.
-        squatter.bind(("127.0.0.1", chrome_host.port))
-        squatter.listen()
-        try:
+    # A directory where state.json goes: every write of it fails, for real.
+    chrome_host.state_file.unlink()
+    chrome_host.state_file.mkdir()
+    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # Another program takes the port the host saved for its Chrome.
+    squatter.bind(("127.0.0.1", chrome_host.port))
+    squatter.listen()
+    try:
+        with caplog.at_level(logging.WARNING, logger="omnigent.host.chrome_browser_host"):
             await chrome_host.start()
             error = await chrome_host.first_launch_error(timeout=budget(10))
             assert error is not None and "in use by another program" in error
-            assert chrome_host._supervisor is not None and not chrome_host._supervisor.done()
-        finally:
-            await chrome_host.stop()
+            await poll_until_async(
+                lambda: "Could not record why Chrome didn't start" in caplog.text,
+                timeout_s=budget(10),
+            )
+        # Still supervising: once the port and the state file are free, Chrome starts.
+        squatter.close()
+        chrome_host.state_file.rmdir()
+        assert await chrome_host.wait_until_launched(timeout=budget(15))
+        assert chrome_host.pid is not None and await _answers(chrome_host.cdp_url)
+    finally:
+        squatter.close()
+        await chrome_host.stop()
 
 
 async def test_chrome_keeps_running_when_its_start_cant_be_recorded(

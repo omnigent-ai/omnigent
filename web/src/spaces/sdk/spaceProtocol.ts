@@ -73,11 +73,15 @@ export const SPACE_SESSION_METHODS = [
   "sessions.v1.showPendingInput",
 ] as const;
 /**
- * `tickets.v1.summary` and `tickets.v1.list` read the Factory project whose Home tab shows this
- * space, as the viewer. They need `tickets.read`, and the host refuses them with `UNSUPPORTED`
- * when no project is bound (the space opened on its own). Results carry only overview fields.
+ * `tickets.v1.summary` and `tickets.v1.list` read a Factory project's tickets as the viewer. They
+ * need `tickets.read`. A call names its project with `projectId`; without one, the project whose
+ * Home tab shows the space is read, and the host refuses the call with `UNSUPPORTED` when there is
+ * neither. Results carry only overview fields.
  */
 export const SPACE_TICKET_METHODS = ["tickets.v1.summary", "tickets.v1.list"] as const;
+/** The characters and length a space may use to name a Factory project. */
+// `.` and `..` would be path segments in the project route, so they are never IDs.
+export const SPACE_PROJECT_ID_PATTERN = /^(?!\.\.?$)[A-Za-z0-9_.:-]{1,128}$/;
 /**
  * Open an Omnigent page. They need no capability: the page is one the viewer could open by
  * URL, nothing starts until the viewer acts on it, and the host opens it only right after a
@@ -292,6 +296,11 @@ export interface SpaceInitContext {
    * `tickets.read`. The project itself is never named to the frame.
    */
   ticketsAvailable?: boolean;
+  /**
+   * True when the space holds `tickets.read` and the host can read a project the space names
+   * itself. The viewer still decides per project; no project is named to the frame.
+   */
+  ticketProjectsAvailable?: boolean;
 }
 
 /** The app's look as a frame applies it: its scheme and the values of the design tokens (`--omni-*`). */

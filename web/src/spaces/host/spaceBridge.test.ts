@@ -1738,11 +1738,58 @@ describe("ticket reads", () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
-  it("refuses a project parameter: the frame never names the project", async () => {
+  it("passes a named project to the reader, and leaves it out when none is named", async () => {
     const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
     const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
 
-    port.fromFrame(request("r1", "tickets.v1.list", { projectId: "project-2" }));
+    port.fromFrame(request("r1", "tickets.v1.list", { projectId: "project-2", limit: 5 }));
+    port.fromFrame(request("r2", "tickets.v1.summary", { projectId: "project-2" }));
+    port.fromFrame(request("r3", "tickets.v1.summary", {}));
+
+    await waitFor(() => expect(port.responseFor("r3")).toMatchObject({ ok: true }));
+    expect(read).toHaveBeenNthCalledWith(
+      1,
+      { kind: "list", limit: 5, projectId: "project-2" },
+      expect.any(AbortSignal),
+    );
+    expect(read).toHaveBeenNthCalledWith(
+      2,
+      { kind: "summary", projectId: "project-2" },
+      expect.any(AbortSignal),
+    );
+    expect(read).toHaveBeenNthCalledWith(3, { kind: "summary" }, expect.any(AbortSignal));
+  });
+
+  it("refuses a malformed or oversized project ID before reading", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    // `.` and `..` are path segments: the lookup would leave the one-project route.
+    const malformed = ["", "project 1", "project/1", ".", "..", "x".repeat(129), 7];
+    malformed.forEach((projectId, index) =>
+      port.fromFrame(request(`r${index}`, "tickets.v1.list", { projectId })),
+    );
+
+    await waitFor(() =>
+      expect(port.responseFor(`r${malformed.length - 1}`)).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      }),
+    );
+    malformed.forEach((_projectId, index) =>
+      expect(port.responseFor(`r${index}`)).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      }),
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("still refuses other unknown ticket parameters", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.summary", { stage: "open" }));
 
     await waitFor(() =>
       expect(port.responseFor("r1")).toMatchObject({

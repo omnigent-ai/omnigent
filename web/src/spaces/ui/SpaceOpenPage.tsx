@@ -99,10 +99,10 @@ export function SpaceOpenPage() {
         (shown) => shown.id === spaceId,
       );
     if (known !== null && shownThere) {
+      // No cleanup: this page unmounts once the session opens, and that must not cancel the call.
+      // The call itself checks whether the viewer has moved on before it opens the current session.
       void openSpaceAtKnownSession(data, known, open, { keepSidebar, fullScreen });
-      return () => {
-        cancelled = true;
-      };
+      return undefined;
     }
     openSpaceFullScreen(data, open, { keepSidebar, fullScreen }).catch((failure: unknown) => {
       if (!cancelled) setOpenError(failure);

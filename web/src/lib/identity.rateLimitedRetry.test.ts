@@ -485,6 +485,11 @@ describe("authenticatedFetch rate-limited writes", () => {
         () => projects.createProject("P", undefined, false, { retryRateLimited: true }),
       ],
       ["DELETE /v1/projects/p2", () => projects.deleteProject("p2")],
+      // The ticket-cleanup preview a project delete waits on.
+      [
+        "POST /v1/projects/p3/tickets:delete-all?dry_run=true",
+        () => projects.deleteProjectTickets("p3", true),
+      ],
       ["DELETE /v1/scheduled-tasks/t1", () => tasks.deleteScheduledTask("t1")],
       ["POST /v1/scheduled-tasks/t2/run", () => tasks.runScheduledTaskNow("t2")],
       ["PATCH /v1/scheduled-tasks/t3", () => tasks.updateScheduledTask("t3", { state: "paused" })],
