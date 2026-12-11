@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from dev.repro_env.runtime import write_model_config
+from tests._helpers.compat import compat_runner_python
 from tests._helpers.mock_llm import captured_tool_result
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
@@ -107,6 +108,11 @@ def _transcript(client: httpx.Client, session_id: str) -> str:
     return json.dumps(response.json()["data"])
 
 
+@pytest.mark.min_server_version("0.26.0")
+@pytest.mark.skipif(
+    compat_runner_python() is not None,
+    reason="the slow-setup shim reaches runners through PYTHONPATH, which a pinned runner ignores",
+)
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("create", ["agent_id", "config_path"])
 def test_sub_agent_turn_running_when_parent_setup_finishes_runs_once(
