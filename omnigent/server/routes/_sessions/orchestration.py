@@ -1940,6 +1940,8 @@ def _build_session_response(
         archived=conv.archived,
         # Replay the last native Plan after a Server restart.
         todos=conv.session_todos,
+        background_work_running=conv.background_work_running is True,
+        blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
         model_options=[
             NativeModelOption.model_validate(option) for option in (model_options or [])
         ],

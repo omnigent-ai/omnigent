@@ -1484,6 +1484,46 @@ async def test_external_background_work_sets_sidebar_flag_without_status_edge(
     assert (await listed_item())["status"] == status_before
 
 
+async def test_session_read_reports_attention_fields_like_the_list(
+    client: httpx.AsyncClient,
+) -> None:
+    """A single-session read carries ``blocked_on`` and ``background_work_running``.
+
+    Status readers that open one session, such as the Factory Team panel, need the
+    same attention fields the session list reports.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    events = f"/v1/sessions/{session['id']}/events"
+    try:
+        for event in (
+            {"type": "external_background_work", "data": {"running": True}},
+            {
+                "type": "external_session_status",
+                "data": {"status": "running", "blocked_on": "permission prompt"},
+            },
+        ):
+            resp = await client.post(events, json=event)
+            assert resp.status_code in (200, 202), resp.text
+        listed = next(
+            s
+            for s in (await client.get("/v1/sessions")).json()["data"]
+            if s["id"] == session["id"]
+        )
+        read = (await client.get(f"/v1/sessions/{session['id']}")).json()
+        fields = ("background_work_running", "blocked_on")
+        assert {key: read[key] for key in fields} == {
+            "background_work_running": True,
+            "blocked_on": "permission prompt",
+        }
+        assert {key: read[key] for key in fields} == {key: listed[key] for key in fields}
+    finally:
+        sessions_module._session_status_cache.pop(session["id"], None)
+        sessions_module._session_blocked_on_cache.pop(session["id"], None)
+
+
 async def test_external_background_work_from_a_replaced_runner_is_rejected(
     client: httpx.AsyncClient,
     db_uri: str,
