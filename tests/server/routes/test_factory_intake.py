@@ -122,6 +122,7 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
         ("http", "owner", "global-off"),
         ("mcp", "owner", "target-off"),
         ("provider", "owner", "source-off"),
+        ("http", "owner", "unlinked"),
     ],
 )
 async def test_cross_board_intake_contract(
@@ -172,6 +173,11 @@ async def test_cross_board_intake_contract(
             board.target if gate == "target-off" else board.source,
             actor_user_id=BOB if gate == "target-off" else ALICE,
             changes={"enabled": False},
+        )
+    elif gate == "unlinked":
+        # The target no longer lists the source project as a board reader.
+        board.factory.settings.update(
+            board.target, actor_user_id=BOB, changes={"board_readers": []}
         )
     before = _state(board)
     notices: SimpleQueue[Any] = SimpleQueue()
