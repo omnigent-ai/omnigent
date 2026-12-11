@@ -18,7 +18,7 @@ from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequen
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, override
 
 import httpx
 
@@ -106,6 +106,9 @@ from omnigent.session_event_batch import (
 from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
+
+if TYPE_CHECKING:
+    from claude_agent_sdk import SessionMessage
 
 _FORWARDER_STATE_FILE = "transcript_forwarder.json"
 _HOOK_STATE_FILE = "hook_forwarder.json"
@@ -7736,6 +7739,50 @@ def _restore_preserved_compaction_messages(
     return snapshot
 
 
+def _confined_transcript_entries(path: Path, transcript_root: Path) -> list[dict[str, object]]:
+    """Every JSON object line of a transcript, in file order, read under its root."""
+    entries: list[dict[str, object]] = []
+    with open_transcript(path, transcript_root) as transcript:
+        for line in transcript:
+            try:
+                entry = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+    return entries
+
+
+async def _confined_session_messages(
+    session_id: str, path: Path, transcript_root: Path
+) -> list[SessionMessage]:
+    """Claude's session messages, built by the SDK from a confined transcript read."""
+    from claude_agent_sdk import (
+        SessionKey,
+        SessionStore,
+        SessionStoreEntry,
+        get_session_messages_from_store,
+    )
+
+    entries = cast(
+        list[SessionStoreEntry],
+        await asyncio.to_thread(_confined_transcript_entries, path, transcript_root),
+    )
+
+    class ConfinedTranscriptStore(SessionStore):
+        """A read-only store that serves this one transcript's records."""
+
+        @override
+        async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+            return None
+
+        @override
+        async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+            return entries
+
+    return await get_session_messages_from_store(ConfinedTranscriptStore(), session_id)
+
+
 async def _persist_native_compaction_item(
     client: httpx.AsyncClient,
     *,
@@ -7820,11 +7867,16 @@ async def _persist_native_compaction_item(
         claude_sid = read_claude_session_id(bridge_dir)
         if not claude_sid:
             raise ValueError("Claude native session id is unavailable")
-        if sandboxed_transcript_root(bridge_dir) is not None:
-            # The SDK reader finds and opens the transcript itself, outside the
-            # session's confinement, so a sandboxed session never uses it.
-            raise ValueError("Claude session reader is unavailable for a sandboxed session")
-        msgs = await asyncio.to_thread(get_session_messages, claude_sid)
+        transcript_root = sandboxed_transcript_root(bridge_dir)
+        if transcript_root is None:
+            msgs = await asyncio.to_thread(get_session_messages, claude_sid)
+        else:
+            # The SDK's file reader would open the transcript outside the session's
+            # confinement, so its store reader gets the confined records instead.
+            confined_path = read_transcript_path(bridge_dir)
+            if confined_path is None:
+                raise ValueError("Claude transcript path is unavailable")
+            msgs = await _confined_session_messages(claude_sid, confined_path, transcript_root)
         if not isinstance(msgs, list) or not msgs:
             raise ValueError("Claude session reader returned no messages")
         native_messages = []

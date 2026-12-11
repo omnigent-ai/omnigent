@@ -8797,6 +8797,25 @@ def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec 
     return target
 
 
+def _claude_launch_project_dir(cwd: Path, env: Mapping[str, str]) -> Path:
+    """
+    Return the folder a Claude launched in *cwd* with *env* keeps its transcripts in.
+
+    :param cwd: Claude's resolved launch cwd, e.g. ``Path("/home/user/repo/sub")``.
+    :param env: Claude's launch environment, e.g. ``{"HOME": "/home/user"}``.
+    :returns: ``<config dir>/projects/<sanitized cwd>``, where the config dir is
+        ``CLAUDE_CONFIG_DIR`` (relative to *cwd*) or ``$HOME/.claude``.
+    """
+    from omnigent.claude_paths import claude_account_home_dir, claude_joined_path
+    from omnigent.harnesses.claude_native.main import _sanitize_claude_project_name
+
+    config_dir = env.get("CLAUDE_CONFIG_DIR")
+    if config_dir is None:
+        config_dir = os.path.join(env.get("HOME") or str(claude_account_home_dir()), ".claude")
+    projects = claude_joined_path(cwd, config_dir, "projects")
+    return projects / _sanitize_claude_project_name(str(cwd))
+
+
 def _claude_terminal_pre_wrapper_env(spec: TerminalEnvSpec) -> dict[str, str]:
     """
     Return the environment a Claude launch command starts with.
@@ -9838,7 +9857,6 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.bridge import (
         read_claude_session_id as _read_csid_pre_wipe,
     )
-    from omnigent.harnesses.claude_native.main import _claude_project_dir_for_cwd
 
     _pre_wipe_claude_sid = _read_csid_pre_wipe(_bridge_dir_for_bridge_id(bridge_id))
     # The agent's declared os_env.sandbox, already overridden by any
@@ -9846,17 +9864,16 @@ async def _auto_create_claude_terminal(
     # process runs under it (env_spec below).
     agent_os_env = _agent_os_env_from_spec(agent_spec)
     agent_sandbox = agent_os_env.sandbox if agent_os_env is not None else None
+    sandboxed = agent_sandbox is not None and agent_sandbox.type != "none"
+    from omnigent.harnesses.claude_native.bridge import REFUSE_TRANSCRIPT_READS
+
     bridge_dir = prepare_bridge_dir(
         session_id,
         bridge_id=bridge_id,
         workspace=Path(workspace),
-        # A sandboxed terminal's transcripts may only be read under this session's
-        # own project folder, which also holds its sub-agents' transcripts.
-        sandboxed_transcript_root=(
-            _claude_project_dir_for_cwd(Path(workspace).resolve())
-            if agent_sandbox is not None and agent_sandbox.type != "none"
-            else None
-        ),
+        # A sandboxed terminal reads no transcript until its launch pins its own
+        # project folder below.
+        sandboxed_transcript_root=REFUSE_TRANSCRIPT_READS if sandboxed else None,
     )
     # Cancel any surviving forwarder BEFORE wiping its cursor/seen state, else it
     # re-posts with fresh dedup state alongside the forwarder spawned below.
@@ -10655,6 +10672,14 @@ async def _auto_create_claude_terminal(
             launch_env_resolved=launch_env_resolved,
         )
         ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
+        if sandboxed:
+            from omnigent.harnesses.claude_native.bridge import set_sandboxed_transcript_root
+
+            # Its transcripts, and its sub-agents', live in the project folder its
+            # launch cwd and config dir select.
+            set_sandboxed_transcript_root(
+                bridge_dir, _claude_launch_project_dir(launch_cwd, launch_env)
+            )
     except BaseException as seed_error:
         release_offer()
         # No forwarder owns the routers yet, so release the ones this launch started.

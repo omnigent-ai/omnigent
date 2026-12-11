@@ -3753,6 +3753,8 @@ def _merge_disallowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str
 _TRANSCRIPT_ROOT_RECORD_DIR_NAME = "transcript-roots"
 # A root that matches no path, used when a sandboxed session's record is unreadable.
 _REFUSED_TRANSCRIPT_ROOT = Path(os.sep, "\x00refused-transcript-root")
+# Records a sandboxed session whose own transcript folder is not known yet.
+REFUSE_TRANSCRIPT_READS = _REFUSED_TRANSCRIPT_ROOT
 
 
 class PinnedTranscriptRoot(Path):
@@ -3775,7 +3777,7 @@ class PinnedTranscriptRoot(Path):
         self.inode = inode
 
 
-_SANDBOXED_TRANSCRIPT_ROOTS: dict[str, PinnedTranscriptRoot | None] = {}
+_SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
 _TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], PinnedTranscriptRoot]] = {}
 _SANDBOXED_TRANSCRIPT_ROOTS_LOCK = threading.Lock()
 
@@ -3813,17 +3815,23 @@ def set_sandboxed_transcript_root(bridge_dir: Path, root: Path | None) -> None:
     Record, or clear, the transcript root a sandboxed session's reads must stay under.
 
     :param bridge_dir: Bridge directory path.
-    :param root: The session's own transcript folder, or ``None`` for an
-        unsandboxed session.
+    :param root: The session's own transcript folder, ``None`` for an
+        unsandboxed session, or :data:`REFUSE_TRANSCRIPT_READS` for a sandboxed
+        session whose folder isn't known yet, which refuses every read.
     :raises ValueError: When *root* is not an absolute path.
     :raises RuntimeError: When *root* is a symlink or not a directory.
     """
     if root is not None and not root.is_absolute():
         raise ValueError("a sandboxed transcript root must be absolute")
     record = _transcript_root_record(bridge_dir)
-    trusted: PinnedTranscriptRoot | None = None
+    trusted: Path | None = None
     if root is None:
         record.unlink(missing_ok=True)
+    elif root == REFUSE_TRANSCRIPT_READS:
+        trusted = REFUSE_TRANSCRIPT_READS
+        _ensure_secure_dir(record.parent)
+        # A record without a root reads as one that refuses every read.
+        _write_json_file(record, {})
     else:
         path, resolved, device, inode = _pin_transcript_root(root)
         trusted = PinnedTranscriptRoot(path, resolved=resolved, device=device, inode=inode)
