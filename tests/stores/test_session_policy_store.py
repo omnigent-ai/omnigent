@@ -60,15 +60,15 @@ def other_session_id(db_uri: str) -> str:
 
 
 @contextmanager
-def _name_checks(db_uri: str) -> Iterator[list[str]]:
+def _name_checks(db_uri: str) -> Iterator[list[sa.sql.compiler.SQLCompiler]]:
     """Record each policy-id SELECT the store runs, compiled for MySQL."""
     engine = get_or_create_engine(db_uri)
-    checks: list[str] = []
+    checks: list[sa.sql.compiler.SQLCompiler] = []
 
     def record(_connection, _cursor, _statement, _parameters, context, _many) -> None:
         query = context.compiled.statement if context.compiled is not None else None
         if isinstance(query, sa.Select) and [c.name for c in query.selected_columns] == ["id"]:
-            checks.append(str(query.compile(dialect=mysql.dialect())))
+            checks.append(query.compile(dialect=mysql.dialect()))
 
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
@@ -84,10 +84,9 @@ def test_name_checks_select_one_id_by_scope_past_same_named_copies(
 ) -> None:
     """Name checks filter on scope and fetch one id; same names elsewhere never conflict."""
     conversations = SqlAlchemyConversationStore(db_uri)
-    for _ in range(20):
-        other = conversations.create_conversation().id
-        store.create(uuid.uuid4().hex, other, "guard", "python", "mod.f")
-        store.create(uuid.uuid4().hex, other, "audit", "python", "mod.f")
+    other = conversations.create_conversation().id
+    store.create(uuid.uuid4().hex, other, "guard", "python", "mod.f")
+    store.create(uuid.uuid4().hex, other, "audit", "python", "mod.f")
     store.create_default(uuid.uuid4().hex, "shared", "python", "mod.f")
     local_default = store.create_default(uuid.uuid4().hex, "local", "python", "mod.f")
 
@@ -107,9 +106,11 @@ def test_name_checks_select_one_id_by_scope_past_same_named_copies(
             store.update_default(local_default.id, name="shared")
 
     assert len(checks) == 9
-    for mysql_sql in checks:
-        assert mysql_sql.startswith("SELECT policies.id \nFROM policies \nWHERE")
-        assert "policies.scope = %s" in mysql_sql and mysql_sql.endswith("LIMIT %s")
+    for compiled in checks:
+        assert compiled.string.startswith("SELECT policies.id \nFROM policies \nWHERE")
+        assert "policies.scope = %s" in compiled.string
+        assert compiled.string.endswith("LIMIT %s")
+        assert compiled.params[compiled.positiontup[-1]] == 1
 
 
 # ── create_session_policy ───────────────────────────────────────────────────
