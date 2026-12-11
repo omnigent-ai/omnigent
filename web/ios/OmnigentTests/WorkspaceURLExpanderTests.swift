@@ -154,6 +154,32 @@ final class WorkspaceMountURLTests: XCTestCase {
     return WorkspaceURLExpander.workspaceUIURL(forBareRoot: url)?.absoluteString
   }
 
+  func testRepeatedRootRequestsBoundedRecoveryWithoutAffectingOtherPages() {
+    let origin = "https://databricks.com"
+    let root = URL(string: "\(origin)/?o=42")!
+    XCTAssertEqual(
+      WorkspaceURLExpander.rootAction(for: root, pinnedOrigin: origin, bounceSpent: false),
+      .bounce(URL(string: "\(origin)/omnigent?o=42")!))
+    XCTAssertEqual(
+      WorkspaceURLExpander.rootAction(for: root, pinnedOrigin: origin, bounceSpent: true), .recover)
+
+    for path in ["/login", "/auth/callback", "/omnigent?o=42", "/omnigent/c/abc", "/other"] {
+      XCTAssertEqual(
+        WorkspaceURLExpander.rootAction(
+          for: URL(string: origin + path)!, pinnedOrigin: origin, bounceSpent: true), .none)
+    }
+    XCTAssertEqual(
+      WorkspaceURLExpander.rootAction(for: root, pinnedOrigin: "https://other.example", bounceSpent: true),
+      .none)
+
+    var policy = DatabricksRecoveryPolicy()
+    let now = Date(timeIntervalSince1970: 1000)
+    XCTAssertTrue(policy.begin(now: now))
+    XCTAssertFalse(policy.begin(now: now.addingTimeInterval(120)))
+    policy.markReady()
+    XCTAssertTrue(policy.begin(now: now.addingTimeInterval(120)))
+  }
+
   func testRewritesBareWorkspaceRoots() {
     XCTAssertEqual(
       mount("https://dbc-1234.cloud.databricks.com"),

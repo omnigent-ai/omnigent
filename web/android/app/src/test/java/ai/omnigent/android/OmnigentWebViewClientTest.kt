@@ -437,6 +437,65 @@ class OmnigentWebViewClientTest {
     }
 
     @Test
+    fun `repeated workspace root recovers once and duplicate callbacks do not spend the budget`() {
+        val webView = RecordingWebView(ApplicationProvider.getApplicationContext())
+        val session = workspaceSession()
+        val policy = DatabricksRecoveryPolicy()
+        var recoveryAttempts = 0
+        var exhausted = 0
+        val client =
+            client(
+                pinnedOrigin = DATABRICKS_ORIGIN,
+                workspaceSession = { session },
+                onWorkspaceSessionInvalid = {
+                    if (policy.begin(1_000)) recoveryAttempts++ else exhausted++
+                },
+            )
+
+        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/?o=42", null)
+        client.doUpdateVisitedHistory(webView, "$DATABRICKS_ORIGIN/?o=42", false)
+        idleMainLooper()
+        assertEquals("$DATABRICKS_ORIGIN/omnigent?o=42", webView.loadedUrl)
+        assertEquals(0, recoveryAttempts)
+
+        // A redirect may skip the intermediate mount page-start callback.
+        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/?o=42", null)
+        assertEquals(1, recoveryAttempts)
+        assertEquals(0, exhausted)
+
+        // Reconnecting resets the bounce budget, not the recovery policy.
+        client.resetWorkspaceRootBounce()
+        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/?o=42", null)
+        idleMainLooper()
+        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/omnigent?o=42", null)
+        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/?o=42", null)
+        assertEquals(1, recoveryAttempts)
+        assertEquals(1, exhausted)
+    }
+
+    @Test
+    fun `workspace root recovery ignores app and other non-root pages`() {
+        val webView = RecordingWebView(ApplicationProvider.getApplicationContext())
+        var recoveries = 0
+        val client =
+            client(
+                pinnedOrigin = DATABRICKS_ORIGIN,
+                workspaceSession = { workspaceSession() },
+                onWorkspaceSessionInvalid = { recoveries++ },
+            )
+
+        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/", null)
+        idleMainLooper()
+        listOf("/omnigent?o=42", "/omnigent/c/abc", "/other").forEach {
+            client.onPageStarted(webView, "$DATABRICKS_ORIGIN$it", null)
+        }
+        assertEquals(0, recoveries)
+        // Login paths retain the existing native authentication recovery behavior.
+        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/login", null)
+        assertEquals(1, recoveries)
+    }
+
+    @Test
     fun `the budget is re-armed once an app page loads`() {
         val webView = RecordingWebView(ApplicationProvider.getApplicationContext())
         val client = client(pinnedOrigin = DATABRICKS_ORIGIN)
