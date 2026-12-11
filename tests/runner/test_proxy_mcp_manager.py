@@ -184,6 +184,52 @@ async def test_call_tool_rate_limited_past_the_budget_says_so(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost_by", ["detached_response", "transport_error"])
+async def test_call_tool_rate_limited_reattach_does_not_say_not_run(
+    monkeypatch: pytest.MonkeyPatch, lost_by: str
+) -> None:
+    """A limit that outlasts a reattach can't vouch for the first send, which may have run."""
+    _virtual_clock(monkeypatch)
+    sends = 0
+
+    class _LoseThenRateLimit(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal sends
+            sends += 1
+            if sends > 1:
+                return _rate_limited()
+            # The first send reaches the server, then its server goes away.
+            pending_approvals.notify_server_reconnect()
+            if lost_by == "transport_error":
+                raise httpx.ReadError("server went away", request=request)
+            body = json.loads(request.content)
+            return _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {"code": RUNNER_MCP_EXECUTION_DETACHED_CODE, "message": "detached"},
+                }
+            )
+
+    pending_approvals.reset_for_tests()
+    try:
+        async with httpx.AsyncClient(
+            transport=_LoseThenRateLimit(), base_url="http://ap-server"
+        ) as client:
+            manager = ProxyMcpManager(
+                session_id="conv_test", ap_client=client, execution_registry=McpExecutionRegistry()
+            )
+            with pytest.raises(RuntimeError) as raised:
+                await manager.call_tool(None, "sys_os_write", {"content": "x"})
+    finally:
+        pending_approvals.reset_for_tests()
+
+    assert sends > 2
+    assert "wasn't run" not in str(raised.value)
+    assert "Try again" not in str(raised.value)
+
+
+@pytest.mark.asyncio
 async def test_schemas_for_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 429 on tools/list is waited out, so the session keeps its tools."""
     _, pauses = _virtual_clock(monkeypatch)

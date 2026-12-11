@@ -555,7 +555,9 @@ class ProxyMcpManager:
                     started=started,
                     response=resp,
                 )
-                if resp is not None and resp.status_code == 429:
+                # Only a first send's refusal proves the tool didn't run; a reattach
+                # follows a send whose outcome is unknown.
+                if resp is not None and resp.status_code == 429 and not reattaching:
                     raise RuntimeError(
                         f"Tool {tool_name!r} wasn't run: the server is rate limiting this "
                         "session. Try again shortly."
