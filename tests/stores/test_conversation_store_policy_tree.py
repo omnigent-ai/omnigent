@@ -3,13 +3,26 @@ policy-engine builds make, with full rows only for the members they read fields 
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+import pytest
 from sqlalchemy import event
 
 from omnigent.entities import Conversation
 from omnigent.stores.conversation_store import SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+
+def _store(tmp_path: Path, split: bool) -> SqlAlchemyConversationStore:
+    """A store on one database, or with conversations split from their metadata."""
+    return SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'conversations.db'}" if split else None,
+    )
+
+
+_SPLIT = pytest.mark.parametrize("split", [False, True], ids=["one-database", "split-database"])
 
 
 def _tree(store: SqlAlchemyConversationStore) -> dict[str, Any]:
@@ -47,9 +60,10 @@ def _all_pages(store: SqlAlchemyConversationStore, root_id: str, full: frozenset
         after = page.last_id
 
 
-def test_policy_tree_page_holds_the_tree_listings_members(db_uri: str) -> None:
+@_SPLIT
+def test_policy_tree_page_holds_the_tree_listings_members(tmp_path: Path, split: bool) -> None:
     """Every member the full listing returns, archived and sub-agents included."""
-    store = SqlAlchemyConversationStore(db_uri)
+    store = _store(tmp_path, split)
     tree = _tree(store)
     root, child = tree["root"], tree["child"]
     listing = store.list_conversations(
@@ -74,9 +88,10 @@ def test_policy_tree_page_holds_the_tree_listings_members(db_uri: str) -> None:
     assert tree["archived"].id in by_id
 
 
-def test_policy_tree_page_pages_by_id(db_uri: str) -> None:
+@_SPLIT
+def test_policy_tree_page_pages_by_id(tmp_path: Path, split: bool) -> None:
     """Small pages cover the tree once each, with the last member as the cursor."""
-    store = SqlAlchemyConversationStore(db_uri)
+    store = _store(tmp_path, split)
     tree = _tree(store)
     root = tree["root"]
     whole, _ = _all_pages(store, root.id, frozenset({root.id}), limit=100)
@@ -115,9 +130,10 @@ def test_policy_tree_page_maps_public_ids(db_uri: str) -> None:
     ]
 
 
-def test_policy_tree_page_reads_no_labels_for_light_members(db_uri: str) -> None:
+@_SPLIT
+def test_policy_tree_page_reads_no_labels_for_light_members(tmp_path: Path, split: bool) -> None:
     """Labels grow without bound per conversation; only full-row members load them."""
-    store = SqlAlchemyConversationStore(db_uri)
+    store = _store(tmp_path, split)
     tree = _tree(store)
     statements: list[tuple[str, Any]] = []
 

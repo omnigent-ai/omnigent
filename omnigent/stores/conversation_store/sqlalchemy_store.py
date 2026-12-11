@@ -5657,11 +5657,23 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         The tree listing's members: every conversation under the root in this
         workspace, archived ones and every kind included. The full-row members
-        come from one :meth:`get_conversations`; the rest are three columns.
+        come from one :meth:`get_conversations`; the rest are three columns,
+        read with the walk when conversations and metadata share a database.
         """
         stored_root_id = self._conversation_storage_id(root_conversation_id)
+        # Single database: the walk carries each member's usage, in one query.
+        joined = self._conv_engine is self._engine
         with self._conv_session("list_spawn_tree_for_policy_page") as session:
-            stmt = select(SqlConversation.id, SqlConversation.parent_conversation_id).where(
+            columns = [SqlConversation.id, SqlConversation.parent_conversation_id]
+            stmt = (
+                select(*columns, SqlConversationMetadata.session_usage).outerjoin(
+                    SqlConversationMetadata,
+                    (SqlConversationMetadata.workspace_id == SqlConversation.workspace_id)
+                    & (SqlConversationMetadata.id == SqlConversation.id),
+                )
+                if joined
+                else select(*columns)
+            ).where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.root_conversation_id == stored_root_id,
             )
@@ -5680,9 +5692,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             for row in members
         ]
+        usage_by_id: dict[str, str | None] = (
+            {str(row.id): row.session_usage for row in members} if joined else {}
+        )
         light = [stored for public, _parent, stored in tree if public not in full_row_ids]
-        usage_by_id: dict[str, str | None] = {}
-        if light:
+        if light and not joined:
             with self._session("list_spawn_tree_for_policy_page") as session:
                 usage_by_id = {
                     str(row.id): row.session_usage

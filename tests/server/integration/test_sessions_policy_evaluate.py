@@ -1735,10 +1735,9 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 # Measured (both dialects) for the seed below: one owner grant, one agent
 # declaring one tool_call policy, one conversation, no declared labels, no
 # children. Composition: the handler's conversation load 3, session-policy
-# lookup, agent row, spawn-tree read 4: the walk of the tree's ids, then full
-# rows for the session and its root as one bulk triplet. (A tree with other
-# members adds one usage read for them: 5, at any size within a page. The read
-# was a 3-statement listing that hydrated every member.)
+# lookup, agent row, spawn-tree read 4: the walk of the tree's ids and usage,
+# then full rows for the session and its root as one bulk triplet, at any tree
+# size within a page. (It was a 3-statement listing that hydrated every member.)
 #
 # ACL resolution used to add 3 more (users + the user and public grants). The
 # warm-up request below now also warms the permission store's resolve_access

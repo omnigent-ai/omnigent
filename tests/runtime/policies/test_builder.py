@@ -1504,10 +1504,11 @@ def test_build_issues_one_read_and_one_tree_scan(
     point_reads = [q for q in executed if "FROM conversations" in q and "conversations.id = " in q]
     assert len(tree_scans) == 1, executed
     assert len(point_reads) == (0 if preloaded else 1), executed
-    # The tree read is five statements, however big the tree's page: the walk,
-    # the two full rows as one bulk triplet, and the others' usage. The
+    # The tree read is four statements, however big the tree's page: the walk
+    # with each member's usage, and the two full rows as one bulk triplet (a
+    # store split across two databases reads the usage separately, five). The
     # preload removes the conversation read's triplet.
-    assert len(executed) == (5 if preloaded else 8), [q[:80] for q in executed]
+    assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
 
 
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
