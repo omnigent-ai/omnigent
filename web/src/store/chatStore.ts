@@ -1794,6 +1794,8 @@ function pendingStopTurnUnknown(
  */
 function dropUnconfirmedStop(conversationId: string, set: Setter, stream?: AbortController): void {
   const pending = pendingInterrupts.get(conversationId);
+  // `stream` is the binding's controller, which a planned stream handoff keeps, so a stop stays
+  // confirmable across one. If a replacement ever gets its own controller, move this guard.
   if (pending === undefined || (stream !== undefined && pending.stream !== stream)) return;
   cancelPendingInterrupt(conversationId);
   set({ stopRequested: false });
