@@ -9,6 +9,7 @@ import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "rea
 import type * as IdentityModule from "@/lib/identity";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
+import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
@@ -1610,80 +1611,18 @@ describe("Factory ticket owner", () => {
   );
 });
 
-describe("Factory ticket cost", () => {
-  it.each([
-    { micros: 1234567, partial: false, error: false },
-    { micros: 1234567, partial: true, error: false },
-    { micros: null, partial: true, error: false },
-    { micros: null, partial: false, error: true },
-  ])(
-    "reads the exact allocation, retains drafts and hides denied cache (%s)",
-    async ({ micros, partial, error }) => {
-      let refuse = false;
-      const path = `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution/tickets/${TICKET_ID}`;
-      const recorded = serve({
-        owned: false,
-        level: LEVEL_READ,
-        betaAvailable: true,
-        override: (_method, target) =>
-          target === path
-            ? refuse
-              ? [403, { error: { code: "forbidden", message: "Denied" } }]
-              : error
-                ? [409, { error: { code: "conflict", message: "An Editor can refresh it." } }]
-                : [
-                    200,
-                    {
-                      generation: "a".repeat(32),
-                      ticket_id: TICKET_ID,
-                      micros,
-                      first_day: 19977,
-                      last_day: 20006,
-                      as_of: 1728600000,
-                      partial,
-                      skipped: partial ? 1 : 0,
-                      page_skipped: 0,
-                      approximate: true,
-                      approximation_reasons: ["lossy_spend_collection"],
-                      limitations: "Historical role changes are not reconstructed.",
-                    },
-                  ]
-            : undefined,
-      });
-      const client = renderHome(true);
-      const panel = await openTicketCard();
-      fireEvent.click(
-        await within(panel).findByRole("button", {
-          name: micros === null ? "Cost unavailable" : `≈ $1.23${partial ? " (partial)" : ""}`,
-        }),
-      );
-      const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
-      if (error) {
-        expect(details).toHaveTextContent("An Editor can refresh it.");
-        expect(details).not.toHaveTextContent("Not saved");
-      } else {
-        expect(details).toHaveTextContent("2024-09-11 – 2024-10-10 UTC");
-        expect(details).toHaveTextContent("Root session-day costs allocated by ticket activity");
-        if (partial) expect(details).toHaveTextContent("Missing allocation is unknown");
-      }
-      expect(recorded.filter((r) => r.path.startsWith(path)).map((r) => r.path)).toEqual([
-        path + "?days=30",
-      ]);
-      expect(recorded.some((r) => r.method === "POST" && r.path.includes("attribution"))).toBe(
-        false,
-      );
-      refuse = true;
-      await act(async () => {
-        await client.invalidateQueries({
-          queryKey: factoryKeys.ticketSpend(PROJECT_ID, TICKET_ID, 30),
-        });
-      });
-      await waitFor(() =>
-        expect(screen.queryByRole("dialog", { name: "Ticket cost details" })).toBeNull(),
-      );
-      expect(within(panel).queryByText("Ticket cost · Beta")).toBeNull();
-    },
-  );
+// Ticket details show no cost line and opening a ticket makes no attribution read.
+describe("Factory ticket details without cost", () => {
+  it("renders no ticket cost and sends no attribution request", async () => {
+    const recorded = serve({ owned: false, level: LEVEL_READ, betaAvailable: true });
+    renderHome(true);
+    const panel = await openTicketCard();
+    await waitFor(() =>
+      expect(recorded.some((r) => r.path === `/v1/projects/${PROJECT_ID}/factory`)).toBe(true),
+    );
+    expect(within(panel).queryByText(/Ticket cost/)).toBeNull();
+    expect(recorded.filter((r) => r.path.includes("/spend/attribution/"))).toEqual([]);
+  });
 });
 
 describe("Factory project spend", () => {
@@ -2986,12 +2925,35 @@ describe("Factory Summary navigation", () => {
     return undefined;
   };
 
-  function serveNavigation(beta: boolean | undefined) {
+  function serveNavigation(beta: boolean | undefined, level = LEVEL_EDIT) {
     return serve({
       owned: false,
-      level: LEVEL_EDIT,
+      level,
       betaAvailable: beta,
       override: (method, path) => {
+        const projectPath = `/v1/projects/${PROJECT_ID}`;
+        if (method === "GET" && path === `${projectPath}/factory/shares`)
+          return [200, { object: "list", data: [], next_cursor: null }];
+        if (method === "GET" && path === `${projectPath}/factory/mandate-proposals`)
+          return [200, { items: [], next_cursor: null }];
+        if (method === "GET" && path === `${projectPath}/factory/session-defaults`)
+          return [
+            200,
+            {
+              host_type: null,
+              host_id: null,
+              host_name: null,
+              workspace: null,
+              use_worktree: null,
+              base_branch: null,
+              agent_id: null,
+              agent_name: null,
+              model: "saved-model",
+              effort: "medium",
+              can_edit: ["model", "effort"],
+              unavailable: {},
+            },
+          ];
         const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
         if (method === "GET" && path === ticketPath)
           return [200, ticket({ related_ids: [NEW_TICKET_ID] })];
@@ -3219,8 +3181,8 @@ describe("Factory Summary navigation", () => {
   });
 
   it("keeps Rules focus and scroll across ticket, Files and Team navigation", async () => {
-    serveNavigation(true);
-    renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
+    const recorded = serveNavigation(true, LEVEL_MANAGE);
+    const client = renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
       factoryAvailable: true,
     });
     await screen.findByRole("navigation", { name: "Project views" });
@@ -3244,15 +3206,87 @@ describe("Factory Summary navigation", () => {
     fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
     expect(rules().getByRole("heading", { name: "Rules" })).toBeVisible();
     expect(rulesScroll.scrollTop).toBe(80);
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    const helperLimit = rules().getByRole("spinbutton", {
+      name: "Helpers per role at once",
+    });
+    const defaultModel = await rules().findByRole("combobox", { name: "Default model" });
+    const defaultEffort = rules().getByRole("combobox", { name: "Default effort" });
+    const sessionDefaultReads = () =>
+      recorded.filter(
+        ({ method, path }) =>
+          method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/session-defaults`,
+      );
+    const readsWhileAdvancedWasOpen = sessionDefaultReads().length;
+    expect(readsWhileAdvancedWasOpen).toBeGreaterThan(0);
+    fireEvent.change(helperLimit, { target: { value: "4" } });
+    fireEvent.pointerDown(defaultModel, { button: 0, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: "Agent default" }));
+    fireEvent.pointerDown(defaultEffort, { button: 0, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: "High" }));
+    expect(rules().getByText("Not saved yet.")).toBeVisible();
     fireEvent.click(rulesSections().getByRole("link", { name: "Who approves what" }));
     fireEvent.click(
       within(screen.getByTestId("factory-rules-content")).getByRole("button", {
-        name: "Open Team",
+        name: "Edit team and routing",
       }),
     );
-    const team = await screen.findByRole("dialog", { name: "Team" });
-    fireEvent.keyDown(team, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Routing" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    await act(async () => {});
+    await waitFor(() =>
+      expect(client.getQueryState(["factory", PROJECT_ID, "session-defaults"])?.fetchStatus).toBe(
+        "idle",
+      ),
+    );
+    expect(sessionDefaultReads()).toHaveLength(readsWhileAdvancedWasOpen);
+    expect(rules().getByRole("spinbutton", { name: "Helpers per role at once" })).toBe(helperLimit);
+    expect(helperLimit).toHaveValue(4);
+    expect(rules().getByRole("combobox", { name: "Default model" })).toBe(defaultModel);
+    expect(defaultModel).toHaveTextContent("Agent default");
+    expect(rules().getByRole("combobox", { name: "Default effort" })).toBe(defaultEffort);
+    expect(defaultEffort).toHaveTextContent("High");
+    expect(rules().getByText("Not saved yet.")).toBeVisible();
+    fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+    const readsBeforeHiddenInvalidation = sessionDefaultReads().length;
+    await act(() =>
+      client.invalidateQueries({
+        queryKey: ["factory", PROJECT_ID, "session-defaults"],
+        exact: true,
+      }),
+    );
+    expect(sessionDefaultReads()).toHaveLength(readsBeforeHiddenInvalidation);
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    await waitFor(() =>
+      expect(sessionDefaultReads().length).toBeGreaterThan(readsBeforeHiddenInvalidation),
+    );
+    await waitFor(() =>
+      expect(client.getQueryState(["factory", PROJECT_ID, "session-defaults"])?.fetchStatus).toBe(
+        "idle",
+      ),
+    );
+    expect(rules().getByRole("combobox", { name: "Default model" })).toBe(defaultModel);
+    expect(defaultModel).toHaveTextContent("Agent default");
+    expect(rules().getByRole("combobox", { name: "Default effort" })).toBe(defaultEffort);
+    expect(defaultEffort).toHaveTextContent("High");
+    fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
+    const identityReads = () =>
+      recorded.filter(
+        ({ method, path }) =>
+          method === "GET" && path.startsWith(`/v1/projects/${PROJECT_ID}/identities`),
+      );
+    const overviewIdentitiesKey = [...factoryKeys.identities(PROJECT_ID), "rules"] as const;
+    await waitFor(() =>
+      expect(client.getQueryState(overviewIdentitiesKey)?.status).toBe("success"),
+    );
+    const readsWhileTeamOpen = identityReads().length;
+    await act(() => client.invalidateQueries({ queryKey: overviewIdentitiesKey, exact: true }));
+    expect(identityReads()).toHaveLength(readsWhileTeamOpen);
+    fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
+    expect(screen.getByTestId("factory-team-editor")).not.toBeVisible();
   });
 
   it("keeps the phone lane scroll while Summary hides the mounted board", async () => {
@@ -4797,7 +4831,7 @@ describe("Factory board cursor and draft handling", () => {
     const form = description.closest("form")!;
     const attachControls = () => [
       within(form).getByRole("button", { name: "Attach media" }),
-      within(form).getByLabelText("Attach images or videos"),
+      within(form).getByLabelText("Attach images, videos or text files"),
     ];
     fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
     const title = within(panel).getByRole("textbox", { name: "Title" });
@@ -4824,6 +4858,121 @@ describe("Factory board cursor and draft handling", () => {
       expect(within(panel).queryByRole("textbox", { name: "Description" })).toBeNull(),
     );
   });
+
+  it("attaches Markdown as a link that opens the file viewer, and refuses HTML", async () => {
+    const notesId = "e".repeat(32);
+    const filesPath = `/v1/projects/${PROJECT_ID}/files`;
+    const notes = {
+      id: notesId,
+      filename: "notes.md",
+      title: "notes.md",
+      description: "",
+      kind: "upload",
+      content_type: "text/markdown",
+      bytes: 7,
+      created_at: 0,
+      ticket_id: null,
+      folder: "",
+      user_id: null,
+      session_id: null,
+      url: `${filesPath}/${notesId}/content`,
+    };
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (method === "POST" && path === filesPath) return [201, notes];
+        if (method === "GET" && path === `${filesPath}/${notesId}`) return [200, notes];
+        if (method === "GET" && path === `${filesPath}/${notesId}/comments`)
+          return [200, { data: [], next_cursor: null }];
+        if (method === "GET" && path === notes.url)
+          return [
+            200,
+            new Response("# Notes", { headers: { "Content-Type": "text/plain; charset=utf-8" } }),
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const form = within(panel).getByRole("textbox", { name: "Description" }).closest("form")!;
+    const input = within(form).getByLabelText("Attach images, videos or text files");
+    const uploads = () =>
+      recorded.filter((request) => request.method === "POST" && request.path === filesPath);
+    fireEvent.change(input, {
+      target: { files: [new File(["# Notes"], "notes.md", { type: "text/markdown" })] },
+    });
+    await waitFor(() => expect(uploads()).toHaveLength(1));
+    const attached = await within(form).findByLabelText("Attached media");
+    fireEvent.click(within(attached).getByRole("button", { name: "notes.md" }));
+    const viewer = await screen.findByRole("dialog");
+    expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
+    fireEvent.click(within(viewer).getByRole("button", { name: /close/i }));
+
+    fireEvent.change(input, {
+      target: { files: [new File(["<p>Hi</p>"], "page.html", { type: "text/html" })] },
+    });
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Choose a supported image, video or text file",
+    );
+    expect(uploads()).toHaveLength(1);
+  });
+
+  it.each([
+    ["an attached text file", (url: string) => ticketMediaMarkdown("notes.md", url, true), true],
+    ["a typed project-file link", (url: string) => `[notes.md](${url})`, false],
+  ])(
+    "posted description with %s: only the attachment opens the file viewer",
+    async (_kind, link, opens) => {
+      const notesId = "f".repeat(32);
+      const filesPath = `/v1/projects/${PROJECT_ID}/files`;
+      const notes = {
+        id: notesId,
+        filename: "notes.md",
+        title: "notes.md",
+        description: "",
+        kind: "upload",
+        content_type: "text/markdown",
+        bytes: 7,
+        created_at: 0,
+        ticket_id: null,
+        folder: "",
+        user_id: null,
+        session_id: null,
+        url: `${filesPath}/${notesId}/content`,
+      };
+      const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) => {
+          if (method === "GET" && path === ticketPath)
+            return [200, ticket({ description: `Read the notes.\n\n${link(notes.url)}` })];
+          if (method === "GET" && path === `${filesPath}/${notesId}`) return [200, notes];
+          if (method === "GET" && path === `${filesPath}/${notesId}/comments`)
+            return [200, { data: [], next_cursor: null }];
+          if (method === "GET" && path === notes.url)
+            return [
+              200,
+              new Response("# Notes", { headers: { "Content-Type": "text/plain; charset=utf-8" } }),
+            ];
+          return undefined;
+        },
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      if (!opens) {
+        await within(panel).findByText("Read the notes.");
+        expect(within(panel).queryByRole("button", { name: "notes.md" })).toBeNull();
+        expect(screen.queryByRole("dialog")).toBeNull();
+        return;
+      }
+      fireEvent.click(await within(panel).findByRole("button", { name: "notes.md" }));
+      const viewer = await screen.findByRole("dialog");
+      expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
+    },
+  );
 
   it("edits the title only from its pencil; leaving the field saves, Escape and ✕ cancel", async () => {
     let current = ticket();
@@ -5096,7 +5245,7 @@ describe("Factory team session panel", () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
     renderHome(true, undefined, { reactStrictMode: true });
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
   });
@@ -5105,8 +5254,10 @@ describe("Factory team session panel", () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
     renderHome(true);
     const board = await screen.findByTestId("factory-ticket-board");
-    const lead = await screen.findByRole("button", { name: "Lead" });
-    expect(lead).toHaveAttribute("aria-expanded", "false");
+    const lead = await screen.findByRole("button", { name: "Lead chat" });
+    expect(lead).toHaveAttribute("aria-pressed", "false");
+    // Wider screens open the Lead only from the tool rail, not from the header too.
+    expect(screen.queryByTestId("project-lead-button")).not.toBeInTheDocument();
 
     fireEvent.click(lead);
     const panel = await screen.findByRole("complementary", { name: "Lead chat" });
@@ -5114,7 +5265,7 @@ describe("Factory team session panel", () => {
     expect(board).toBeVisible();
     expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Lead");
     expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
-    expect(lead).toHaveAttribute("aria-expanded", "true");
+    expect(lead).toHaveAttribute("aria-pressed", "true");
 
     fireEvent.click(within(panel).getByRole("link", { name: "Open full session" }));
     expect(screen.getByText("Full session page")).toBeInTheDocument();
@@ -5124,13 +5275,13 @@ describe("Factory team session panel", () => {
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
-    fireEvent.click(screen.getByRole("button", { name: "Lead" }));
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     let composer = await screen.findByRole("textbox", { name: "Message" });
     composer.focus();
     expect(composer).toHaveFocus();
@@ -5140,21 +5291,21 @@ describe("Factory team session panel", () => {
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
-    await waitFor(() => expect(screen.getByRole("button", { name: "Lead" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
 
-    fireEvent.click(screen.getByRole("button", { name: "Lead" }));
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     composer = await screen.findByRole("textbox", { name: "Message" });
     fireEvent.keyDown(composer, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
-    await waitFor(() => expect(screen.getByRole("button", { name: "Lead" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
   });
 
   it("closes the Lead panel when a project view takes over", async () => {
     serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
     renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
     await screen.findByRole("complementary", { name: "Lead chat" });
 
     const views = within(screen.getByRole("navigation", { name: "Project views" }));
@@ -5166,8 +5317,9 @@ describe("Factory team session panel", () => {
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
     fireEvent.click(views.getByRole("link", { name: "Board" }));
-    expect(await screen.findByRole("button", { name: "Lead" })).toHaveAttribute(
-      "aria-expanded",
+    expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Lead chat" })).toHaveAttribute(
+      "aria-pressed",
       "false",
     );
   });
@@ -5198,7 +5350,7 @@ describe("Factory team session panel", () => {
       },
     });
     renderHome(true);
-    const lead = await screen.findByRole("button", { name: "Lead" });
+    const lead = await screen.findByRole("button", { name: "Lead chat" });
     lead.focus();
 
     fireEvent.click(lead);
@@ -5224,12 +5376,15 @@ describe("Factory team session panel", () => {
     });
     renderHome(true);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     await waitFor(() =>
       expect(error).toHaveBeenCalledExactlyOnceWith("Couldn’t open Lead chat. Try again."),
     );
-    expect(screen.getByRole("button", { name: "Lead" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Lead chat" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
   });
 
@@ -5262,10 +5417,10 @@ describe("Factory team session panel", () => {
     });
     renderHome(true);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     await waitFor(() => expect(info).toHaveBeenCalledExactlyOnceWith("Lead has no session"));
-    expect(screen.queryByRole("button", { name: "Lead" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Lead chat" })).not.toBeInTheDocument();
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
   });
 
@@ -5307,7 +5462,7 @@ describe("Factory team session panel", () => {
     renderHome(true, `/projects/Payments?session=${sessionId}`);
 
     await screen.findByTestId("factory-ticket-board");
-    await screen.findByRole("button", { name: "Lead" });
+    await screen.findByRole("button", { name: "Lead chat" });
     expect(screen.queryByRole("complementary")).toBeNull();
   });
 
@@ -5381,6 +5536,7 @@ describe("Factory team session panel", () => {
       expect(recorded.some(({ path }) => path.endsWith("/identities?limit=100"))).toBe(true),
     );
     expect(screen.queryByTestId("project-lead-button")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Lead chat/ })).not.toBeInTheDocument();
   });
 });
 
@@ -5708,6 +5864,7 @@ describe("Factory project tools", () => {
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       override: serveRoster(
         rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
         rosterIdentity({ id: "reviewer", name: "Reviewer" }),
@@ -5730,18 +5887,18 @@ describe("Factory project tools", () => {
       "/c/lead-1",
     );
     // Team origin belongs to this opening only. Toggling Team's Lead closed while its
-    // header trigger keeps focus must not redirect a later header opening back to Team.
+    // rail trigger keeps focus must not redirect a later rail opening back to Team.
     fireEvent.click(within(members).getByRole("link", { name: "Lead" }));
     await screen.findByRole("complementary", { name: "Lead chat" });
-    const headerLead = screen.getByRole("button", { name: "Lead" });
-    headerLead.focus();
-    fireEvent.click(headerLead);
+    const railLead = screen.getByRole("button", { name: "Lead chat" });
+    railLead.focus();
+    fireEvent.click(railLead);
     await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull());
-    expect(headerLead).toHaveFocus();
-    fireEvent.click(headerLead);
+    expect(railLead).toHaveFocus();
+    fireEvent.click(railLead);
     const leadComposer = await screen.findByRole("textbox", { name: "Message" });
     fireEvent.keyDown(leadComposer, { key: "Escape" });
-    await waitFor(() => expect(headerLead).toHaveFocus());
+    await waitFor(() => expect(railLead).toHaveFocus());
 
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     panel = await screen.findByRole("tabpanel", { name: "Team" });
@@ -5783,20 +5940,54 @@ describe("Factory project tools", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     panel = await screen.findByRole("tabpanel", { name: "Team" });
     members = within(panel).getByRole("list", { name: "Team members" });
+    // A member with no session opens at that member in Rules → Agent teams.
+    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
+    const reviewer = await screen.findByTestId("factory-team-editor");
+    expect(screen.getByRole("heading", { name: "Agent teams" })).toHaveFocus();
+    expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "tab=rules&rules_section=team&team_member=reviewer",
+    );
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByText("Back once", {
+        selector: "button",
+      }),
+    );
+    panel = await screen.findByRole("tabpanel", { name: "Team" });
     // Edit team sits in the panel's header, beside its title and close button.
     const editTeam = within(panel).getByRole("button", { name: "Edit team" });
     expect(within(panel).getByRole("heading", { name: "Team" }).parentElement).toContainElement(
       editTeam,
     );
     fireEvent.click(editTeam);
-    const lead = await screen.findByRole("dialog", { name: "Team" });
+    const lead = await screen.findByTestId("factory-team-editor");
     expect(await within(lead).findByRole("textbox", { name: "Charter" })).toBeInTheDocument();
-    fireEvent.keyDown(lead, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
-    // A member with no session opens in the Team dialog, where it can be started.
-    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
-    const reviewer = await screen.findByRole("dialog", { name: "Team" });
-    expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("team_member=");
+  });
+
+  it("reveals Agent teams when a phone ticket was behind the Team tool", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(),
+    });
+    try {
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`, {
+        factoryAvailable: true,
+      });
+      const panel = await screen.findByRole("tabpanel", { name: "Team" });
+      fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
+      expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+      const location = screen.getByTestId("location");
+      expect(location).toHaveTextContent("tab=rules&rules_section=team");
+      expect(location).not.toHaveTextContent("ticket=");
+      expect(location).not.toHaveTextContent("tool=team");
+    } finally {
+      viewport.phone = false;
+    }
   });
 
   it("keeps keyboard focus on a Team session opened beside a ticket", async () => {
@@ -5843,7 +6034,7 @@ describe("Factory project tools", () => {
     };
   }
 
-  /** Chooses the Reviewer in the Team dialog *dialog*, then closes it. */
+  /** Chooses the Reviewer in Agent teams, then returns to the Team panel. */
   async function chooseReviewer(dialog: HTMLElement, written: () => string[] | undefined) {
     fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: "Add reviewer" }), {
       button: 0,
@@ -5851,8 +6042,12 @@ describe("Factory project tools", () => {
     });
     fireEvent.click(await screen.findByRole("option", { name: "Reviewer" }));
     await waitFor(() => expect(written()).toEqual(["reviewer"]));
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByText("Back once", {
+        selector: "button",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByTestId("factory-team-editor")).toBeNull());
   }
 
   // Choosing through the standard menu must clear the board’s missing-reviewer warning.
@@ -5861,6 +6056,7 @@ describe("Factory project tools", () => {
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       extraSettings: () => ({ review_stage: "open" }),
       override: reviewers.override,
     });
@@ -5875,15 +6071,16 @@ describe("Factory project tools", () => {
       "No reviewer set. Reviews won’t be handed off until you pick a reviewer.",
     );
     fireEvent.click(within(setup).getByRole("button", { name: "Choose reviewer" }));
-    // The Team dialog opens on Routing, at the reviewer picker.
-    const dialog = await screen.findByRole("dialog", { name: "Team" });
+    // Agent teams opens on Routing, at the reviewer picker.
+    const dialog = await screen.findByTestId("factory-team-editor");
     await waitFor(() =>
       expect(within(dialog).getByRole("combobox", { name: "Add reviewer" })).toHaveFocus(),
     );
     await chooseReviewer(dialog, reviewers.written);
     expect(await within(rail).findByRole("tab", { name: "Team" })).toBeInTheDocument();
     expect(within(rail).queryByTestId("attention-dot")).toBeNull();
-    expect(within(panel).queryByRole("region", { name: "Needs attention" })).toBeNull();
+    const returnedPanel = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(within(returnedPanel).queryByRole("region", { name: "Needs attention" })).toBeNull();
   });
 
   it.each([
@@ -5939,6 +6136,7 @@ describe("Factory project tools", () => {
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       extraSettings: () => ({ review_stage: "open" }),
       override: reviewers.override,
     });
@@ -5954,7 +6152,7 @@ describe("Factory project tools", () => {
     fireEvent.click(team);
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     fireEvent.click(await within(panel).findByRole("button", { name: "Choose reviewer" }));
-    await chooseReviewer(await screen.findByRole("dialog", { name: "Team" }), reviewers.written);
+    await chooseReviewer(await screen.findByTestId("factory-team-editor"), reviewers.written);
     const cleared = await screen.findByRole("button", { name: "Project actions for Payments" });
     expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(cleared, { button: 0 });
@@ -5962,7 +6160,7 @@ describe("Factory project tools", () => {
     expect(within(item).queryByTestId("attention-dot")).toBeNull();
   });
 
-  it("opens the Team dialog from Rules' Edit team and routing, with no Team button in the header", async () => {
+  it("opens Agent teams from Rules' Edit team and routing, with no Team button in the header", async () => {
     serve({
       owned: true,
       level: LEVEL_MANAGE,
@@ -5978,7 +6176,9 @@ describe("Factory project tools", () => {
       }),
     );
     fireEvent.click(await within(rules).findByRole("button", { name: "Edit team and routing" }));
-    expect(await screen.findByRole("dialog", { name: "Team" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Routing" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
   });
 
   it("doesn't read or mark a ticket's activity while a phone's tool covers it", async () => {
@@ -9822,7 +10022,7 @@ describe("Factory ticket inline media", () => {
       let textbox = await within(panel).findByRole("textbox", { name: label });
       fireEvent.change(textbox, { target: { value: "Keep this context" } });
       const editor = textbox.closest("form")!;
-      const input = within(editor).getByLabelText("Attach images or videos");
+      const input = within(editor).getByLabelText("Attach images, videos or text files");
       const clip = new File(["clip"], "clip.mp4", { type: "video/mp4" });
       if (surface === "create") fireEvent.change(input, { target: { files: [clip] } });
       else if (surface === "description")
@@ -9927,7 +10127,7 @@ describe("Factory ticket inline media", () => {
       await act(async () => {});
       expect(metadataReads()).toHaveLength(beforeTyping);
       const form = textbox.closest("form")!;
-      const attachInput = within(form).getByLabelText("Attach images or videos");
+      const attachInput = within(form).getByLabelText("Attach images, videos or text files");
       fireEvent.change(attachInput, {
         target: {
           files: [
@@ -11118,14 +11318,13 @@ describe("Rules contents", () => {
       expect(within(rules).queryByText(mandate)).toBeNull();
       expect(within(rules).queryByText("Synthetic helper")).toBeNull();
       if (manager) expect(within(rules).queryByText(/second@example.test/)).toBeNull();
-      if (!manager) {
-        fireEvent.keyDown(await screen.findByRole("dialog", { name: "Team" }), { key: "Escape" });
-        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      }
       const count = recorded.length;
+      select("Agent teams");
+      expect(await within(rules).findByText(/Rules are unavailable/)).toBeVisible();
+      expect(within(rules).queryByText("Synthetic helper")).toBeNull();
       select("Advanced");
       select("Mandate");
-      expect(recorded.length).toBe(count);
+      expect(recorded.slice(count)).toEqual([]);
     } else if ("sharesDenial" in row) {
       sharesRefused = true;
       await act(() => client.invalidateQueries({ queryKey: factorySharesKey(PROJECT_ID) }));

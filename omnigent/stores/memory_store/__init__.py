@@ -23,9 +23,14 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
+
+if TYPE_CHECKING:
+    from omnigent.db.utils import SchemaPolicy
 
 # An owner's id within its type: for a user, up to the 128 characters other
 # tables store for a user id.
@@ -321,3 +326,72 @@ class MemoryStore(ABC):
         :param path: Absolute path.
         :returns: ``True`` when an entry was deleted.
         """
+
+
+def create_memory_store(
+    backend: str | None,
+    db_uri: str,
+    memory_config: object,
+    *,
+    schema_policy: SchemaPolicy = "create",
+) -> MemoryStore:
+    """
+    Create the long-term memory backend.
+
+    *backend* (e.g. from ``--memory-backend``) wins over ``memory.backend`` in
+    *memory_config*; the default is :class:`SqlAlchemyMemoryStore` on *db_uri*.
+    The Hindsight credential is a secret *reference* (``env:`` or
+    ``keychain:``) resolved here on the server, never read from agent specs or
+    sent to a sandbox::
+
+        memory:
+          backend: hindsight
+          hindsight:
+            api_url: https://api.hindsight.vectorize.io   # optional
+            api_key: env:HINDSIGHT_API_KEY
+
+    :param backend: ``"sqlalchemy"``, ``"hindsight"`` or ``None`` for the config
+        file's choice.
+    :param db_uri: The server database, used by the SQLAlchemy backend.
+    :param memory_config: The config file's ``memory`` block, or ``None``.
+    :param schema_policy: Schema initialization policy for the SQLAlchemy store.
+    :returns: A :class:`MemoryStore`.
+    :raises ValueError: On an unknown backend or malformed/incomplete config.
+    :raises OmnigentError: If secret resolution or Hindsight client setup fails.
+    """
+    if memory_config is not None and not isinstance(memory_config, Mapping):
+        raise ValueError("Invalid 'memory' section in the server config: expected a mapping.")
+    config = memory_config if isinstance(memory_config, Mapping) else {}
+    chosen = backend or config.get("backend") or "sqlalchemy"
+    if chosen == "sqlalchemy":
+        from omnigent.db.utils import schema_options
+        from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
+
+        return SqlAlchemyMemoryStore(db_uri, **schema_options(schema_policy))
+    if chosen != "hindsight":
+        raise ValueError(
+            f"Unknown memory backend {chosen!r}; expected 'sqlalchemy' or 'hindsight'."
+        )
+    hindsight_raw = config.get("hindsight")
+    if hindsight_raw is not None and not isinstance(hindsight_raw, Mapping):
+        raise ValueError(
+            "Invalid 'memory.hindsight' section in the server config: expected a mapping."
+        )
+    hindsight_config = hindsight_raw if isinstance(hindsight_raw, Mapping) else {}
+    key_ref = hindsight_config.get("api_key")
+    if not isinstance(key_ref, str) or not key_ref.strip():
+        raise ValueError(
+            "The hindsight memory backend needs memory.hindsight.api_key in the config "
+            "file, as a secret reference such as 'env:HINDSIGHT_API_KEY'."
+        )
+    api_url = hindsight_config.get("api_url")
+    if api_url is not None and not isinstance(api_url, str):
+        raise ValueError("memory.hindsight.api_url must be a string.")
+    from omnigent.onboarding.provider_config import resolve_secret
+    from omnigent.stores.memory_store.hindsight_store import (
+        HindsightMemoryStore,
+        create_hindsight_client,
+    )
+
+    client = create_hindsight_client(api_url, resolve_secret(key_ref))
+    return HindsightMemoryStore(client)
