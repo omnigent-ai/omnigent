@@ -359,7 +359,7 @@ async def replace_identity_session(
         if not factory.project_active(project):
             raise OmnigentError("Factory is no longer enabled", code=ErrorCode.FORBIDDEN)
         level = turn_level(factory, project, actor)
-        if level is None or level < caller.level:
+        if level is None:
             raise OmnigentError(
                 "The initiating actor's project access changed; retry",
                 code=ErrorCode.FORBIDDEN,

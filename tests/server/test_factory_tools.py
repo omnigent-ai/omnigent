@@ -93,7 +93,7 @@ async def _rpc(
         endpoint,
         headers={
             **HEADERS,
-            **headers,
+            "X-Forwarded-Email": headers.get("X-Forwarded-Email", ALICE),
             "X-Omnigent-Session-Id": session_id,
             RUNNER_TUNNEL_TOKEN_HEADER: token,
         },
@@ -946,15 +946,17 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
     return create
 
 
+@pytest.mark.parametrize("asker_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
 async def test_restart_preserves_work_and_owner_before_archiving(
-    restart_case, db_uri: str
+    restart_case, db_uri: str, asker_level: int
 ) -> None:
-    """A Manager's Lead keeps owner authority, history and placement through real Stop/fork."""
+    """Editor and Manager asks keep the Lead's owner authority through real Stop/fork."""
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
     from omnigent.host.frames import HostStopRunnerFrame
     from tests.server.integration._session_continuation import _RUNNER_ID, message_texts
 
     async with restart_case() as case:
+        _share(db_uri, case.project, asker_level)
         ordinary_stop = await case.client.post(
             f"/v1/sessions/{case.source}/events",
             headers={"X-Forwarded-Email": BOB},
@@ -976,6 +978,10 @@ async def test_restart_preserves_work_and_owner_before_archiving(
 
         case.on_stop = stop
         replacing = asyncio.create_task(case.replace())
+        await poll_until_async(
+            lambda: stopped.is_set() or replacing.done(), timeout_s=5, interval_s=0.01
+        )
+        assert not replacing.done(), replacing.result()
         await asyncio.wait_for(stopped.wait(), timeout=5)
         starting = asyncio.create_task(
             _call(case.client, case.lead, "identity_session", identity_id=case.role)
