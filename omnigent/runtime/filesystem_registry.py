@@ -1780,7 +1780,7 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         return reader
 
     def _repository_roots(self) -> dict[str, Path]:
-        if (self._cwd / ".git").exists() and _is_git_repo(self._cwd):
+        if (self._cwd / ".git").exists() and _is_readable_git_repo(self._cwd):
             return {"": self._cwd}
         roots = {}
         checked: set[Path] = set()
@@ -1810,7 +1810,7 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         norm = _normalize_path(path, self._cwd)
         if norm is None or Path(norm).is_absolute():
             return None
-        if (self._cwd / ".git").exists() and _is_git_repo(self._cwd):
+        if (self._cwd / ".git").exists() and _is_readable_git_repo(self._cwd):
             return "", self._cwd
         parts = Path(norm).parts
         if len(parts) < 2 or parts[0] in _SKIP_DIRS:

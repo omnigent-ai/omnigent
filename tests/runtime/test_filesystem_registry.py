@@ -2133,6 +2133,10 @@ def test_workspace_registry_survives_a_commondir_git_cannot_use(
     assert detect_git_root(workspace) is None
     registry = create_filesystem_registry(workspace)
     assert isinstance(registry, MultiRepositoryFilesystemRegistry)
+    # The registry it falls back to reads the workspace as ordinary files too.
+    reader = registry.with_git_runner(_trusted_test_git)
+    assert reader.list_changed_files("session", limit=100) == []
+    assert reader.needs_snapshot("file.txt")
 
 
 @pytest.mark.parametrize("target", ["absolute", "relative"])
