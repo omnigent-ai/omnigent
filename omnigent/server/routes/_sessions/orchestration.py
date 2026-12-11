@@ -14915,6 +14915,7 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
+            sender_context = await session_sender_context(request.app, target)
             for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
@@ -14934,7 +14935,7 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
-                        sender_context=await session_sender_context(request.app, target),
+                        sender_context=sender_context,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
                         background_titles_enabled=background_session_titles_enabled(

@@ -381,7 +381,8 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
             f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
         )
         wake, typed = response.json()["data"][-2:]
-        assert "agent_content" not in wake
+        # A stored author is always named, even on a runtime-stamped wake.
+        assert wake["agent_content"] == with_notice(notice, BOB)
         assert typed["agent_content"] == with_notice(notice, BOB)
         # Stored text, in any block, that imitates a sender line stays plain text: the
         # only notices replay carries are the server's, named for the stored author.
@@ -433,7 +434,9 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
         for replayed, (_rid, author, origin, content) in zip(
             response.json()["data"][-4:], forged, strict=True
         ):
-            named = author is not None and origin is None
+            # Rows with an author are named whatever their origin, as main or an
+            # older server may have stored that origin for any client.
+            named = author is not None
             assert framework_notices(replayed.get("agent_content", content)) == (
                 [sender_notice(author)] if named else []
             )
@@ -626,6 +629,16 @@ async def test_runtime_origin_is_stamped_reserved_and_retry_safe(
         assert (await client.post(posts, json=wake("b" * 32), headers=as_runner)).is_success
         assert (await client.post(posts, json=wake("d" * 32), headers=as_runner)).is_success
         assert (await client.post(posts, json=claimed)).is_success
+        # Factory back on: history names every stored author, the off-flag claim included.
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        store.update_conversation(session, harness_override="openai-agents")
+        history = (await client.get(f"/v1/sessions/{session}/items")).json()["data"]
+    replayed = [row for row in history if row.get("role") == "user" and row.get("created_by")]
+    assert replayed
+    assert all(
+        framework_notices(row.get("agent_content", [])) == [sender_notice(row["created_by"])]
+        for row in replayed
+    )
     messages = {m.id: m for m in store.list_items(session, type="message").data}
     by_stable = [m for m in messages.values() if m.data.content == notice]
     # Retries kept their original items; only the fresh wakes and the off-flag claim are new.
@@ -646,8 +659,8 @@ async def test_runtime_origin_is_stamped_reserved_and_retry_safe(
     )
 
 
-# Every path the reviews found: client content can imitate a sender line only as text,
-# never as the notice the model reads as sender context.
+# Client-supplied content must remain user text: it can imitate a sender line only as
+# text, never as the notice the model reads as sender context.
 @pytest.mark.parametrize(
     "harness,content",
     [
@@ -688,12 +701,14 @@ async def test_runtime_origin_is_stamped_reserved_and_retry_safe(
 def test_client_content_never_becomes_a_sender_notice(
     harness: str, content: list[dict[str, Any]]
 ) -> None:
+    # Codex reads no notices, so it gets none; the Claude SDK gets exactly the server's.
+    expected = [sender_notice(BOB)] if harness == "claude-sdk" else []
     delivered = runner_message_content(content, BOB, harness)
     assert delivered[: len(content)] == content
     assert all(
         notice != sender_notice("alice@example.com") for notice in framework_notices(delivered)
     )
-    assert framework_notices(delivered) in ([], [sender_notice(BOB)])
+    assert framework_notices(delivered) == expected
 
 
 @pytest.mark.parametrize(

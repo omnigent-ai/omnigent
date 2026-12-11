@@ -1311,7 +1311,7 @@ def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
 def _context_matches_prompt(prompt_path: Path, payload: str) -> bool:
     """Whether pending context belongs to the prompt this hook is submitting.
 
-    Context written without its prompt is unconditional, as before.
+    Context written without its prompt applies to whichever prompt comes next.
     """
     try:
         expected = prompt_path.read_text(encoding="utf-8")

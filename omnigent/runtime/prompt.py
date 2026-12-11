@@ -16,7 +16,6 @@ from omnigent.entities import (
     MessageData,
     NativeToolData,
 )
-from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_capabilities import InstructionDelivery
 from omnigent.harness_plugins import harness_capabilities
@@ -39,18 +38,14 @@ async def sender_context_enabled(factory: Any, conversation: Any) -> bool:
 _SENDER_PREFIX = "Message sender: "
 
 
-def names_sender(
-    content: list[dict[str, Any]], sender: str | None, origin: str | None = None
-) -> bool:
+def names_sender(content: list[dict[str, Any]], sender: str | None) -> bool:
     """Whether a user message gets a sender line: not for unauthored ``[System: …]`` notices.
 
     Runtime markers such as the Stop and interruption notices are stored without an
-    author, and the model is told to read that shape as status. Anything a person
-    sent is named, so typing ``[System:`` can't skip the sender line.
+    author, and the model is told to read that shape as status. A stored author is
+    always named, whatever else the row says, so typing ``[System:`` or storing an
+    origin can't skip the sender line.
     """
-    if origin == RUNTIME_MESSAGE_ORIGIN:
-        # Server-set on what a runner posted, such as a sub-agent wake notice.
-        return False
     if sender is not None:
         return True
     text = "".join(

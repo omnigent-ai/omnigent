@@ -13,12 +13,11 @@ from fastapi import (
 )
 
 from omnigent.entities import Conversation
-from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS, RUNTIME_MESSAGE_ORIGIN
+from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.runtime.prompt import names_sender
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -252,9 +251,7 @@ def register_items_routes(
                         continue
                     # The same rendering as live delivery: the sender beside the text.
                     rendered = runner_message_content(content, item.get("created_by"), harness)
-                    if names_sender(content, item.get("created_by"), item.get("origin")) and (
-                        rendered != content
-                    ):
+                    if rendered != content:
                         item["agent_content"] = rendered
         return PaginatedList(
             data=data,

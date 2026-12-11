@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.inner.codex_goal_command import goal_objective_from_content
 from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
 
@@ -31,8 +30,6 @@ def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> b
     text = "\n".join(str(block.get("text", "")) for block in content).strip()
     if harness == "claude-sdk":
         return text == "/compact"
-    if harness == "codex":
-        return goal_objective_from_content(content) is not None
     if harness == "claude-native":
         from omnigent.harnesses.claude_native.bridge import is_passthrough_slash_command
 
