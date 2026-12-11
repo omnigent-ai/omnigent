@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
 import { authenticatedFetch } from "@/lib/identity";
 import type * as WorkspaceApiModule from "@/lib/workspaceApi";
+import { listDirectoryViaWorkspaceApi } from "@/lib/workspaceApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
   FOLDER_PICKER_ENTRY_LIMIT,
@@ -202,8 +203,15 @@ beforeEach(() => {
   vi.mocked(tree.model.scrollToPath as () => void).mockClear();
   vi.mocked(tree.model.focusPath as () => void).mockClear();
   vi.mocked(authenticatedFetch).mockReset();
+  vi.mocked(listDirectoryViaWorkspaceApi).mockImplementation(async () => null);
 });
 afterEach(cleanup);
+
+/** List through the real workspace API routing, which finds no route here and uses REST. */
+async function routeListingsForReal(): Promise<void> {
+  const actual = await vi.importActual<typeof WorkspaceApiModule>("@/lib/workspaceApi");
+  vi.mocked(listDirectoryViaWorkspaceApi).mockImplementation(actual.listDirectoryViaWorkspaceApi);
+}
 
 describe("WorkspaceFolderTree", () => {
   it("lists the folder with the viewed file's folders expanded and the file selected", async () => {
@@ -350,6 +358,7 @@ describe("WorkspaceFolderTree", () => {
 
   it("says why an expanded folder was refused", async () => {
     const reason = "This folder is outside what this session can open.";
+    await routeListingsForReal();
     serveListings({ ...SRC_LISTINGS, "src/lib": { status: 403, detail: reason } });
     renderTree("src", "shell/viewer.ts");
     await screen.findByTestId("file-tree");
@@ -362,6 +371,7 @@ describe("WorkspaceFolderTree", () => {
 
   it("says why the folder it opens on was refused", async () => {
     const reason = "This path leads outside the session's workspace.";
+    await routeListingsForReal();
     serveListings({ "src/shell": SRC_LISTINGS["src/shell"], src: { status: 400, detail: reason } });
     renderTree("src", "shell/viewer.ts");
 

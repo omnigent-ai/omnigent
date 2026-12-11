@@ -13025,9 +13025,9 @@ _RUNNER_REFUSAL = "Path '/srv/cache/execroot' is outside this session's reach"
         ),
         (400, "invalid_path", LEVEL_EDIT, 400, "This path leads outside the session's workspace."),
         (403, "permission_denied", LEVEL_EDIT, 403, "This path can't be opened in this session."),
-        # Anything else from the runner is still a gateway failure.
+        # Only the exact status and code pair is relayed; anything else is still a gateway failure.
         (403, "unrecognized_refusal", LEVEL_OWNER, 502, _RUNNER_REFUSAL),
-        (500, "internal_error", LEVEL_OWNER, 502, _RUNNER_REFUSAL),
+        (500, "path_unreachable", LEVEL_OWNER, 502, _RUNNER_REFUSAL),
     ],
 )
 async def test_folder_listing_relays_the_runners_filesystem_refusals(

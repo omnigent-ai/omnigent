@@ -925,6 +925,21 @@ describe("folderListingRetry", () => {
     expect(folderListingRetry(false)(0, new ApiError("Bad Gateway", 502, null))).toBe(false);
     expect(folderListingRetry(1)(1, new ApiError("Bad Gateway", 502, null))).toBe(false);
   });
+
+  it("asks a client's retry function about failures another attempt might change", () => {
+    const asked: [number, Error][] = [];
+    const retry = folderListingRetry((failureCount: number, error: Error) => {
+      asked.push([failureCount, error]);
+      return failureCount < 2;
+    });
+    const transient = new ApiError("Bad Gateway", 502, null);
+    expect(retry(1, transient)).toBe(true);
+    expect(retry(2, transient)).toBe(false);
+    expect(asked).toEqual([
+      [1, transient],
+      [2, transient],
+    ]);
+  });
 });
 
 describe("useWorkspaceDirectory gating", () => {
