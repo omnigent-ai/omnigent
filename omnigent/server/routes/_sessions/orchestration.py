@@ -399,6 +399,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
+    _set_usage_and_record_daily_cost,
     _signal_terminal_resolved_harness_elicitation,
     _spec_harness,
     _stable_id_reuse_is_exact_retry,
@@ -2597,7 +2598,6 @@ def _persist_native_cumulative_usage(
                 merged[child_id] = max(float(merged.get(child_id, 0.0)), child_cost)
         current["subagent_costs_usd"] = merged
 
-    conversation_store.set_session_usage(session_id, current)
     # Per-user daily rollup. Native reports cumulative totals, so the turn's
     # delta is the increase in cumulative cost. Uses the authoritative
     # ``total_cost_usd`` (= statusLine S), NOT ``policy_cost_usd`` — the
@@ -2605,7 +2605,10 @@ def _persist_native_cumulative_usage(
     new_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
-    _record_daily_cost(conv, max(0.0, new_cost - old_cost), conversation_store)
+    # One transaction for the usage and the daily rollup: one commit per report.
+    _set_usage_and_record_daily_cost(
+        session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
+    )
     return _priced_cost_for_display(current)
 
 

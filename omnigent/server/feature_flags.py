@@ -92,6 +92,7 @@ class Feature(StrEnum):
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
     COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
+    GITHUB_READ_BUDGET = "github_read_budget"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -673,6 +674,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.33.0",
         default_enabled=True,
     ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_READ_BUDGET,
+        description=(
+            "Spend less of the host's GitHub API budget: slower pull request polls, fewer "
+            "repeat reads, and a pause until GitHub's rate limit resets"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        default_enabled=True,
+    ),
 )
 
 
@@ -762,6 +773,22 @@ def host_chrome_agent_tools_stamp() -> bool | None:
     except Exception:  # a live provider fails closed
         _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
         return False
+
+
+def github_read_budget_stamp() -> bool | None:
+    """
+    Whether ``github_read_budget`` is on right now, stamped on the GitHub reads a server
+    forwards to a runner or host. ``None`` outside a server; a failing provider answers the
+    flag's default, on.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.GITHUB_READ_BUDGET)
+    except Exception:  # the default is the safe side: it only removes reads
+        _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
+        return True
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

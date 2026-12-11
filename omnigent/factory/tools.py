@@ -5,8 +5,8 @@
 as ``mcp__omnigent__omnigent_factory__<name>``. The gateway offers them only to a
 Factory session, asks its runner for every call, and passes the turn's actor.
 
-Calls act as the turn's user (``run_as``) through the calling session, their one
-verified source, recorded on any activity they cause. Ticket and identity tools
+Calls use the verified session's own authority. The turn's user (``run_as``) stays
+recorded on any activity they cause. Ticket and identity tools
 work on that session's project. Foreign board reads also check the target project's
 grant and board readers. A session created with a level cap below its user's level
 acts at the cap, and never as the project's owner. Tools call the same service
@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
-from omnigent.factory.access import FactoryCaller, not_found
+from omnigent.factory.access import FactoryCaller, agent_caller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
@@ -42,8 +42,9 @@ from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.intake import FileTicket, file_ticket
-from omnigent.factory.notifications import tool_turn, turn_level
+from omnigent.factory.notifications import tool_turn
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_routes import (
     COMPLETED_SINCE_MAX,
@@ -135,6 +136,10 @@ class _SessionLink(SessionLink):
 
 
 class _SessionUnlink(_TicketRef):
+    session_id: str = Id
+
+
+class _SessionInterrupt(_Arguments):
     session_id: str = Id
 
 
@@ -364,6 +369,13 @@ async def _unlink(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     return {"removed": removed}
 
 
+async def _interrupt(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _SessionInterrupt)
+    if call.request is None:
+        raise OmnigentError("A runner request is required", code=ErrorCode.FORBIDDEN)
+    return await interrupt_session(call.request, call.factory, call.caller, arguments.session_id)
+
+
 async def _start(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, _IdentityStart)
     if call.request is None:
@@ -581,7 +593,8 @@ TOOLS: tuple[_Tool, ...] = (
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or one of the project's reviewers acting for an owner or Manager. Returns "
+        "owner or a current project Reviewer using its own uncapped Manager authority. "
+        "The asker is recorded for audit. Returns "
         "the ticket with completed_at, as ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
@@ -698,6 +711,13 @@ TOOLS: tuple[_Tool, ...] = (
         _FileComments,
         _file_comments,
     ),
+    _Tool(
+        "session_interrupt",
+        "Request Stop for a session in this Factory project. Only this project's router "
+        "may call. Keeps context and interrupts queued inputs, just like a person's Stop.",
+        _SessionInterrupt,
+        _interrupt,
+    ),
 )
 _BY_NAME = {tool.name: tool for tool in TOOLS}
 
@@ -756,6 +776,25 @@ class FactoryTools:
     def tools(self) -> list[dict[str, Any]]:
         return self._schemas
 
+    async def preflight_interrupt(
+        self,
+        conversation: Conversation,
+        arguments: dict[str, Any],
+        actor: dict[str, str] | None,
+        request: Request,
+    ) -> str | None:
+        """Refuse unavailable interrupts before policy approval or policy writes run."""
+        try:
+            parsed = parse_tool_arguments("session_interrupt", arguments)
+            assert isinstance(parsed, _SessionInterrupt)
+            caller = await asyncio.to_thread(self._caller, conversation, actor)
+            await interrupt_session(
+                request, self._factory, caller, parsed.session_id, route_only=True
+            )
+        except OmnigentError as exc:
+            return exc.message
+        return None
+
     async def call(
         self,
         conversation: Conversation,
@@ -797,7 +836,8 @@ class FactoryTools:
                 except (BetaRateLimitError, BetaCapError) as exc:
                     return _error(str(exc))
                 return _result(payload)
-            caller = await asyncio.to_thread(self._caller, conversation, actor)
+            owner = getattr(request.state, "factory_credential_owner", None) if request else None
+            caller = await asyncio.to_thread(self._caller, conversation, actor, owner)
             assert tool.run is not None
             payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
         except OmnigentError as exc:
@@ -812,14 +852,16 @@ class FactoryTools:
             return _error(f"{name} failed; try again")
         return _result(payload)
 
-    def _caller(self, conversation: Conversation, actor: dict[str, str] | None) -> FactoryCaller:
-        """The turn's user on the session's project, as an agent working from the session.
+    def _caller(
+        self,
+        conversation: Conversation,
+        actor: dict[str, str] | None,
+        credential_owner: str | None = None,
+    ) -> FactoryCaller:
+        """The session's authority on its active project, with separate audit attribution.
 
-        As on the board's routes, the project must be active, which needs the owner's
-        Factory flag, and the user needs a level on it. The user's own flag isn't
-        checked: it limits only who creates factories, so a grantee whose flag is off
-        still works on a shared factory at their level. The session's level cap lowers
-        that level, and a cap that can't be read refuses the call.
+        The project's owner-scoped Factory flag and current grants still apply.
+        Session and forwarded-input caps lower authority regardless of the asker.
         """
         turn = tool_turn((actor or {}).get("run_as") or None, actor)
         factory = self._factory
@@ -828,13 +870,12 @@ class FactoryTools:
         project = factory.project(conversation.project_id)
         if project is None or not factory.project_active(project):
             raise not_found()
-        level = turn_level(factory, project, turn)
-        if level is None:
-            raise not_found()
-        return FactoryCaller(
-            turn.user_id,
+        return agent_caller(
+            factory,
             project,
-            level,
-            source_session_id=conversation.id,
-            level_cap=turn.level_cap,
+            conversation.id,
+            turn.user_id,
+            turn.level_cap,
+            conversation=conversation,
+            credential_owner=credential_owner,
         )
