@@ -1520,6 +1520,24 @@ async def test_an_older_report_rolled_up_after_a_newer_one_shows_the_stored_tota
     assert _latest_costs(usage_events)[root] == 5.0
 
 
+def test_usage_reports_that_run_together_each_read_the_stored_total() -> None:
+    """A report started while another for its session runs marks both, and only those."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _watching_overlapping_usage_reports,
+    )
+
+    with _watching_overlapping_usage_reports("conv_a") as first:
+        assert not first.overlapped
+        with _watching_overlapping_usage_reports("conv_b") as other_session:
+            assert not other_session.overlapped
+        assert not first.overlapped
+        # The earlier report may still write after the later one, so both read.
+        with _watching_overlapping_usage_reports("conv_a") as second:
+            assert first.overlapped and second.overlapped
+    with _watching_overlapping_usage_reports("conv_a") as later:
+        assert not later.overlapped
+
+
 @pytest.mark.asyncio
 async def test_a_first_sub_agent_added_during_a_roots_roll_up_reaches_its_badge(
     db_uri: str,

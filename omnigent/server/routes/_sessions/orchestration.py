@@ -2645,6 +2645,27 @@ async def _persist_external_session_usage(
     :returns: The persisted ``context_tokens`` when present, else ``None``.
     :raises OmnigentError: On missing / malformed fields.
     """
+    with _watching_overlapping_usage_reports(session_id) as report:
+        return await _persist_and_publish_external_usage(
+            session_id, body, conversation_store, conv, user_id, host_installation_id, report
+        )
+
+
+async def _persist_and_publish_external_usage(
+    session_id: str,
+    body: SessionEventInput,
+    conversation_store: ConversationStore,
+    conv: Conversation | None,
+    user_id: str | None,
+    host_installation_id: str | None,
+    report: _UsageReport,
+) -> int | None:
+    """
+    Do :func:`_persist_external_session_usage`'s work for one report.
+
+    :param report: This report's in-flight record; see
+        :func:`_watching_overlapping_usage_reports`.
+    """
     raw_tokens = body.data.get("context_tokens")
     if raw_tokens is not None and (not isinstance(raw_tokens, int) or raw_tokens < 0):
         raise OmnigentError(
@@ -2732,9 +2753,11 @@ async def _persist_external_session_usage(
         # hide in-flight sub-agent spend until the next child flush (the badge would
         # oscillate own ⇄ subtree). For a childless top-level session the subtree is
         # just itself, so it sums the usage this flush wrote rather than reading the
-        # tree (see :func:`_load_publish_rollup`).
+        # tree (see :func:`_load_publish_rollup`), unless another report for the
+        # session ran alongside it and may have written last.
+        own_usage = None if report.overlapped else written_usage
         subtree_usage, tree = await asyncio.to_thread(
-            _load_publish_rollup, session_id, conversation_store, conv, written_usage
+            _load_publish_rollup, session_id, conversation_store, conv, own_usage
         )
         subtree_cost = _priced_cost_for_display(subtree_usage)
         usage_by_model = _usage_by_model_for_display(subtree_usage)
@@ -2816,7 +2839,7 @@ def _load_publish_rollup(
         root say whether the session can be a childless root (usage writes don't
         change them), and its root is the full read's hint.
     :param written_usage: The ``session_usage`` document this flush wrote, or
-        ``None`` when it wrote none.
+        ``None`` when it wrote none or another report may have written later.
     :returns: ``(usage, tree)``, as :func:`load_session_usage_and_tree_usage`
         returns them.
     """
@@ -2900,6 +2923,46 @@ _SUBTREE_USAGE_ROLLUPS = TrailingBatchThrottle(
 # Per session, the context fields each running inline roll-up must not
 # overwrite. Entries live only while a roll-up runs.
 _superseded_context: WorkspaceScopedCache[str, list[set[str]]] = WorkspaceScopedCache()
+
+
+class _UsageReport:
+    """One usage report in flight; ``overlapped`` once another for its session runs too."""
+
+    __slots__ = ("overlapped",)
+
+    def __init__(self) -> None:
+        self.overlapped = False
+
+
+# Per session, the usage reports in flight on this process. Entries live only
+# while a report runs.
+_usage_reports_in_flight: WorkspaceScopedCache[str, list[_UsageReport]] = WorkspaceScopedCache()
+
+
+@contextlib.contextmanager
+def _watching_overlapping_usage_reports(session_id: str) -> Iterator[_UsageReport]:
+    """
+    Track one usage report for *session_id* until the block exits.
+
+    A report that starts while others for the session run marks them all, and
+    itself, as overlapped: another's write may land after its own, so none of
+    them can take its own write as the session's stored usage.
+
+    :param session_id: The reporting session, e.g. ``"conv_abc123"``.
+    :returns: A context manager yielding this report's :class:`_UsageReport`.
+    """
+    report = _UsageReport()
+    in_flight = _usage_reports_in_flight.setdefault(session_id, [])
+    for other in in_flight:
+        other.overlapped = True
+    report.overlapped = bool(in_flight)
+    in_flight.append(report)
+    try:
+        yield report
+    finally:
+        in_flight.remove(report)
+        if not in_flight:
+            _usage_reports_in_flight.pop(session_id, None)
 
 
 def _publish_subtree_costs_for_sessions(
