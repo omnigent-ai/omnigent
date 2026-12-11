@@ -2868,7 +2868,10 @@ async def test_launch_success_registers_host_and_returns_workspace(
     assert state.host_online_failure_hint is None
     assert fake.prepared is True
     # Only a requested id needs the host to key off its default here.
-    config_writes = [cmd for cmd in fake.commands if cmd.startswith("python3 -c")]
+    # The write leads the exec that also resolves the workspace.
+    config_writes = [
+        cmd.split(" >/dev/null && ")[0] for cmd in fake.commands if cmd.startswith("python3 -c")
+    ]
     if requested_host_id is None:
         assert config_writes == []
     else:
@@ -3002,7 +3005,8 @@ async def test_launch_materializes_host_config_before_host_start(db_uri: str) ->
         host_store=host_store,
     )
 
-    write_index = fake.commands.index(render_host_config_write_command(host_config))
+    config_write = render_host_config_write_command(host_config)
+    write_index = next(i for i, cmd in enumerate(fake.commands) if cmd.startswith(config_write))
     host_index = next(i for i, cmd in enumerate(fake.commands) if "omnigent host --server" in cmd)
     assert write_index < host_index
 
@@ -3037,9 +3041,10 @@ async def test_resume_rematerializes_host_config_before_host_restart(db_uri: str
 
     assert fake.resumed == ["sb-fake-1"]
     resumed_commands = fake.commands[commands_before:]
-    write_index = resumed_commands.index(
-        render_host_config_write_command({**host_config, "host": {"slice_key_enabled": True}})
+    config_write = render_host_config_write_command(
+        {**host_config, "host": {"slice_key_enabled": True}}
     )
+    write_index = next(i for i, cmd in enumerate(resumed_commands) if cmd.startswith(config_write))
     host_index = next(
         i for i, cmd in enumerate(resumed_commands) if "omnigent host --server" in cmd
     )
@@ -4023,7 +4028,7 @@ async def test_relaunch_rolls_sandbox_generation_under_same_host(db_uri: str) ->
     )
     # The relaunch applies the keying its caller derived from the session.
     slice_key = render_host_config_write_command({"host": {"slice_key_enabled": True}})
-    assert slice_key in fake.commands[commands_before:]
+    assert any(cmd.startswith(slice_key) for cmd in fake.commands[commands_before:])
 
     # Same identity, new generation: the session's host binding (which
     # references host_id) survives the roll.
