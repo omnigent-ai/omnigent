@@ -214,6 +214,9 @@ def register_items_routes(
             :class:`SessionItemList`.
         :raises OmnigentError: 404 if no session exists.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
@@ -393,6 +396,9 @@ def register_items_routes(
         :raises OmnigentError: 403 if the caller lacks READ on
             ``session_id``; 404 if no session exists there.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         user_id = _get_user_id(request, auth_provider)
         # Require READ on the parent before listing its children (no cross-user enumeration).
         access = await _require_access_and_level(
@@ -550,6 +556,8 @@ def register_items_routes(
         :raises OmnigentError: 403 if the caller lacks READ on
             ``session_id``; 404 if no session exists there.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
