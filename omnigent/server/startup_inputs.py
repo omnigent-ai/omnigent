@@ -990,8 +990,10 @@ class ManagedStartupInputs:
                     return
                 try:
                     housekeeping_enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
-                    ids = await asyncio.to_thread(
-                        self.conversations.list_host_conversation_ids, host_id, after=after
+                    # One read per page of the host's sessions; it returns only those whose
+                    # recovery may do anything, so the rest are never read one by one.
+                    ids, next_after = await asyncio.to_thread(
+                        self.conversations.list_host_startup_work_page, host_id, after=after
                     )
                     for session_id in ids:
                         if self.hosts.get(host_id) is not connection:
@@ -999,7 +1001,7 @@ class ManagedStartupInputs:
                         scan_busy |= await self._recover_session(
                             app, session_id, connection, housekeeping_enabled=housekeeping_enabled
                         )
-                    after = ids[-1] if len(ids) == 32 else None
+                    after = next_after
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
                     after = None
