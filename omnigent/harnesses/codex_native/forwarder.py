@@ -9058,8 +9058,8 @@ async def _post_file_change_before_its_approval(
     Post a file change's call before its approval is forwarded.
 
     The approval names only the item, so the diff it releases must already be in history. A file
-    change that has listed no changes by its approval has nothing to show, so it is declined
-    rather than left to a card nobody can review. One whose start was not seen is forwarded as is.
+    change is declined rather than left to a card nobody can review when its start was not seen,
+    it has listed no changes by its approval, or its call could not be posted.
 
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
@@ -9071,20 +9071,29 @@ async def _post_file_change_before_its_approval(
     """
     params = event.get("params")
     item_id = params.get("itemId") if isinstance(params, dict) else None
-    if forwarder_state is None or not isinstance(item_id, str):
+    request_id = event.get("id")
+    if (
+        forwarder_state is None
+        or codex_client is None
+        or not isinstance(item_id, str)
+        or not isinstance(request_id, int | str)
+    ):
         return True
     pending = forwarder_state.pending_file_changes.pop(item_id, None)
     if pending is None:
-        return True
-    started_params, item = pending
-    if item.get("changes"):
-        await _post_started_tool_call(client, session_id, started_params, item, forwarder_state)
-        return True
-    request_id = event.get("id")
-    if codex_client is None or not isinstance(request_id, int | str):
+        reason = "its start was not seen"
+    elif not pending[1].get("changes"):
+        reason = "it listed no changes"
+    elif not await _post_started_tool_call(
+        client, session_id, pending[0], pending[1], forwarder_state
+    ):
+        reason = "its call could not be posted"
+    else:
         return True
     _logger.warning(
-        "Codex forwarder declined a file change with no changes at its approval: item=%s", item_id
+        "Codex forwarder declined a file change at its approval because %s: item=%s",
+        reason,
+        item_id,
     )
     await codex_client.respond(request_id, {"decision": "decline"})
     return False
@@ -9096,7 +9105,7 @@ async def _post_started_tool_call(
     params: _JsonObject,
     item: _JsonObject,
     forwarder_state: _CodexForwarderState | None,
-) -> None:
+) -> bool:
     """
     Post an unfinished item's function call after its turn's user message.
 
@@ -9109,7 +9118,7 @@ async def _post_started_tool_call(
     :param params: Codex ``item/started`` params.
     :param item: The item, e.g. ``{"type": "fileChange", "changes": [...]}``.
     :param forwarder_state: Mutable forwarder state, or ``None`` in tests.
-    :returns: None.
+    :returns: Whether the call was posted.
     """
     turn_id = _turn_id_from_payload(params)
     if (
@@ -9123,6 +9132,7 @@ async def _post_started_tool_call(
     call_id = await _post_tool_call_item(client, session_id, params, item)
     if call_id is not None and forwarder_state is not None:
         forwarder_state.note_tool_call_posted(call_id)
+    return call_id is not None
 
 
 async def _post_tool_call_item(

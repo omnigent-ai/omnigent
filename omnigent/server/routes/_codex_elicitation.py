@@ -29,6 +29,13 @@ _CODEX_COMMAND_APPROVAL_METHODS = frozenset(
 )
 # The shell tool name Codex command approvals are described under; ``SHELL_TOOLS`` lists it.
 _CODEX_SHELL_TOOL = "Bash"
+# Command approval params, besides ``kind``, that change what approving grants or where the
+# command runs, so the whole call shown for approval must include them.
+_CODEX_COMMAND_APPROVAL_CONTEXT_PARAMS = (
+    "networkApprovalContext",
+    "additionalPermissions",
+    "environmentId",
+)
 
 _CodexParamsBuilder = Callable[[Any, str, dict[str, Any]], ElicitationRequestParams]
 _CodexResponseBuilder = Callable[[ElicitationResult, str, dict[str, Any]], dict[str, Any]]
@@ -837,9 +844,10 @@ def _codex_shell_arguments(params: dict[str, Any]) -> dict[str, Any] | None:
     """
     Describe a Codex command approval as the arguments of a shell call.
 
-    ``kind`` and ``networkApprovalContext`` change what an approval grants, so they are sent as
-    other arguments; Codex documents a missing kind as ``command``, so it is always sent and a
-    missing network context means there is none. Codex's ``reason`` is the call's purpose.
+    ``kind``, ``networkApprovalContext``, ``additionalPermissions`` and ``environmentId`` change
+    what an approval grants or where the command runs, so they are sent as other arguments; Codex
+    documents a missing kind as ``command``, so it is always sent, and the others are sent when
+    present. Codex's ``reason`` is the call's purpose.
 
     :param params: Codex command approval params.
     :returns: e.g. ``{"command": "ls", "kind": "command"}``; ``None`` when there is no command.
@@ -852,9 +860,10 @@ def _codex_shell_arguments(params: dict[str, Any]) -> dict[str, Any] | None:
         "command": command,
         "kind": kind if isinstance(kind, str) and kind else "command",
     }
-    network_context = params.get("networkApprovalContext")
-    if isinstance(network_context, dict):
-        arguments["networkApprovalContext"] = network_context
+    for name in _CODEX_COMMAND_APPROVAL_CONTEXT_PARAMS:
+        value = params.get(name)
+        if value is not None:
+            arguments[name] = value
     reason = params.get("reason")
     if reason is not None:
         arguments["description"] = reason

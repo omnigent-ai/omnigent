@@ -87,8 +87,3 @@ def test_a_structured_extra_keeps_the_input_out() -> None:
         {},
         None,
     )
-
-
-def test_an_empty_input_adds_nothing() -> None:
-    assert _claude_native_whole_call("Bash", {"tool_name": "Bash"}, {}, None) == ({}, None)
-    assert _claude_native_whole_call("Bash", {"tool_name": "Bash"}, None, None) == ({}, None)

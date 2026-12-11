@@ -2074,6 +2074,64 @@ async def test_permission_request_hook_denies_a_command_too_long_to_show(
     assert "too long to show in full" in decision["message"]
 
 
+@pytest.mark.parametrize(
+    "extra_params",
+    [
+        {"command": "echo " + "x" * 16_000},
+        {
+            "command": "ls",
+            "additionalPermissions": {"fileSystem": {"write": ["/w" + "x" * 1_000]}},
+        },
+    ],
+    ids=["long_command", "long_additional_permissions"],
+)
+async def test_codex_command_approval_too_long_to_show_is_declined_without_a_card(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_params: dict[str, Any],
+) -> None:
+    """
+    A Codex command approval whose command or grants are too long to show in
+    full is declined at once: no approval is published, and the turn is not
+    interrupted, so Codex continues and can retry shorter.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def record_forward(
+        _session_id: str, _router: object, event: dict[str, Any], **_kwargs: object
+    ) -> None:
+        forwarded.append(event)
+
+    monkeypatch.setattr(sessions_route, "_forward_session_change_to_runner", record_forward)
+    pending_elicitations.reset_for_tests()
+    agent = await create_test_agent(client, "test-codex-too-long-command")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        "id": "req_command",
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+            "threadId": "thread_123",
+            "turnId": "turn_123",
+            "itemId": "call_123",
+            "startedAtMs": 0,
+            **extra_params,
+        },
+    }
+
+    # A published approval would hold the hook open until someone answered it.
+    resp = await asyncio.wait_for(
+        client.post(f"/v1/sessions/{session_id}/hooks/codex-elicitation-request", json=payload),
+        timeout=10.0,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"decision": "decline"}
+    assert pending_elicitations.count_for(session_id) == 0
+    assert forwarded == []
+
+
 async def test_permission_request_hook_timeout_returns_empty_body(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
