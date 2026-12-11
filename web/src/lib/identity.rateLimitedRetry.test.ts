@@ -455,6 +455,57 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(sentAt).toEqual([0]);
   });
 
+  it("leaves a project board sign-off to the person: one try, then the 429", async () => {
+    answers(refused, ok);
+    const { approveTicketSignOff } = await import("./factoryApi");
+
+    const outcome = approveTicketSignOff("p1", "k1", { key: "risk-ok", snapshot: "s" }).catch(
+      (error: unknown) => error,
+    );
+    await vi.runAllTimersAsync();
+
+    expect(await outcome).toMatchObject({ status: 429 });
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("sends other project board edits once: a refused assignee change isn't resent", async () => {
+    // Unkeyed, a late resend could undo a newer pick made after the panel remounted.
+    answers(refused, ok);
+    const { updateTicket } = await import("./factoryApi");
+
+    const outcome = updateTicket("p1", "k1", {
+      add_labels: [{ key: "assignee", value: "Reviewer" }],
+    }).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+
+    expect(await outcome).toMatchObject({ status: 429 });
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("drops a waiting project board stage move that a newer move of the ticket replaced", async () => {
+    // The board's drag and the ticket panel's picker each send the same stage PATCH.
+    const sent: [number, string][] = [];
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push([Date.now(), String(init?.body)]);
+      return Promise.resolve(sent.length === 1 ? refused() : ok());
+    });
+    const { updateTicket } = await import("./factoryApi");
+    const { isSupersededWrite } = await import("./supersededWrite");
+
+    const older = updateTicket("p1", "k1", { stage_id: "done" }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(500);
+    const newer = updateTicket("p1", "k1", { stage_id: "in_progress" });
+    await vi.runAllTimersAsync();
+
+    await expect(newer).resolves.toEqual({});
+    expect(isSupersededWrite(await older)).toBe(true);
+    // The older move's retry never goes out to move the ticket back.
+    expect(sent).toEqual([
+      [0, '{"stage_id":"done"}'],
+      [500, '{"stage_id":"in_progress"}'],
+    ]);
+  });
+
   it("retries the writes the rate-limit sweep covered", async () => {
     // Each swept action's write is refused once, then let through: it must be sent twice.
     const sends = new Map<string, number>();
@@ -471,6 +522,7 @@ describe("authenticatedFetch rate-limited writes", () => {
     const agents = await import("./agentsApi");
     const titles = await import("./sessionTitleInstructionsApi");
     const files = await import("./filesApi");
+    const board = await import("./factoryApi");
     const swept: [string, () => Promise<unknown>][] = [
       ["PATCH /v1/sessions/s1", () => conversations.renameConversation("s1", "T")],
       ["DELETE /v1/sessions/s2", () => conversations.deleteConversation("s2")],
@@ -489,6 +541,16 @@ describe("authenticatedFetch rate-limited writes", () => {
       [
         "POST /v1/projects/p3/tickets:delete-all?dry_run=true",
         () => projects.deleteProjectTickets("p3", true),
+      ],
+      // A project board's ticket comment, stage move and new ticket.
+      ["POST /v1/projects/p4/tickets/k1/comments", () => board.commentOnTicket("p4", "k1", "Hi")],
+      [
+        "PATCH /v1/projects/p4/tickets/k2",
+        () => board.updateTicket("p4", "k2", { stage_id: "done" }),
+      ],
+      [
+        "POST /v1/projects/p4/tickets",
+        () => board.createTicket("p4", { title: "New", description: "" }),
       ],
       ["DELETE /v1/scheduled-tasks/t1", () => tasks.deleteScheduledTask("t1")],
       ["POST /v1/scheduled-tasks/t2/run", () => tasks.runScheduledTaskNow("t2")],
