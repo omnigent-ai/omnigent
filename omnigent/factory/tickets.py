@@ -65,6 +65,7 @@ from omnigent.factory.assignees import (
     shown_labels,
     stored_assignee,
 )
+from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -561,7 +562,7 @@ def event_view(
         )
         if person_mentions:
             payload["person_mentions"] = person_mentions
-    return {
+    view = {
         "id": event.id,
         "ticket_id": event.ticket_id,
         "position": event.position,
@@ -571,6 +572,10 @@ def event_view(
         "payload": payload,
         "created_at": event.created_at,
     }
+    # The reserved system writer's user id is the owner's; only the display uses this.
+    if event.actor.agent_id == SYSTEM_ACTOR:
+        view["system"] = True
+    return view
 
 
 def _event_views(

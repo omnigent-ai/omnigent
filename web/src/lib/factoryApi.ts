@@ -457,6 +457,8 @@ export interface TicketEvent {
   kind: string;
   user_id: string | null;
   session_id: string | null;
+  /** Set only for automatic entries the board writes; their user id is the owner's. */
+  system?: boolean;
   payload: Record<string, unknown>;
   created_at: number;
 }
