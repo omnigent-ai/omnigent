@@ -80,6 +80,8 @@ import {
   readSavedTicketFilters,
   ticketFilterStorageKey,
   ticketFiltersFromSearch,
+  isExplicitNow,
+  ticketFilterSearch,
   withTicketFilters,
   writeSavedTicketFilters,
   type TicketFilters,
@@ -1115,6 +1117,14 @@ export function FactoryTicketBoard({
     filters: TicketFilters;
   } | null>(null);
   const selectionGeneration = useRef(0);
+  // The generation of the latest explicit choice, the only kind the board remembers.
+  // An explicit choice, from its entry until the URL commits it there; then only that entry counts.
+  const explicitSelection = useRef<{
+    generation: number;
+    search: string;
+    from: string;
+    to: string | null;
+  } | null>(null);
   // The URL's filters belong to the project and viewer the board opened for; a switch drops them.
   const [opened, setOpened] = useState({ projectId, viewerId });
   const openedProjectId = opened.projectId;
@@ -1125,9 +1135,27 @@ export function FactoryTicketBoard({
   const navigationType = useNavigationType();
   const hasUrlFilters = hasTicketFilterParams(searchParams);
   // A link return takes the saved choice; Back and Forward show the entry's own filters.
-  // Only an in-app link return restores the saved choice; a fresh load, Back or Forward, and the
-  // board's own replaces show what their URL names.
-  const restoresSaved = !hasUrlFilters && navigationType === "PUSH";
+  // The arrival is the history entry the board opened on, with the viewer and project it arrived
+  // for. Only an in-app push that arrives bare restores the saved choice, once, for that scope.
+  const [arrival, setArrival] = useState(() => ({
+    key: location.key,
+    viewerId,
+    projectId,
+    restored: false,
+  }));
+  // A viewer that resolved after the entry arrived is the one it arrived for.
+  const currentArrival =
+    arrival.key !== location.key
+      ? { key: location.key, viewerId, projectId, restored: false }
+      : arrival.viewerId === null && viewerId !== null
+        ? { ...arrival, viewerId }
+        : arrival;
+  if (currentArrival !== arrival) setArrival(currentArrival);
+  const restoresSaved =
+    !hasUrlFilters &&
+    navigationType === "PUSH" &&
+    currentArrival.projectId === projectId &&
+    currentArrival.viewerId === viewerId;
   // Until the saved state catches up with a new key, the saved choice for that key is read directly.
   const savedChoice = saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey);
   const requested: TicketFilters =
@@ -1173,29 +1201,40 @@ export function FactoryTicketBoard({
   const appliedRef = useRef(applied);
   appliedRef.current = applied;
   // A late owner-limit reply reads the URL as it is now, not as the render that asked had it.
+  const locationKeyRef = useRef(location.key);
+  locationKeyRef.current = location.key;
   const searchParamsRef = useRef(searchParams);
   searchParamsRef.current = searchParams;
   const ownerLimited = filterKey !== null && ownerLimitedKey === filterKey;
   const applyFilters = useCallback(
-    (next: TicketFilters, remember = true) => {
+    (next: TicketFilters, explicit = true) => {
       selectionGeneration.current += 1;
+
       appliedRef.current = next;
       setOwnerLimitedKey(null);
       setOwnerFallback(null);
       const search = withTicketFilters(searchParamsRef.current, next);
+      if (explicit) {
+        explicitSelection.current = {
+          generation: selectionGeneration.current,
+          search: ticketFilterSearch(search),
+          from: locationKeyRef.current,
+          to: null,
+        };
+      }
       setPendingSelection({
         key: filterKey,
-        entry: location.key,
+        entry: locationKeyRef.current,
         search: search.toString(),
         filters: next,
       });
       replaceSearchParams(search);
-      if (remember) {
+      if (explicit) {
         writeSavedTicketFilters(filterKey, next);
         setSaved({ key: filterKey, filters: next });
       }
     },
-    [replaceSearchParams, filterKey, location.key],
+    [replaceSearchParams, filterKey],
   );
   const requestedNeeds = requested.needs;
   const requestedOwnersKey = requested.owners.join();
@@ -1215,20 +1254,9 @@ export function FactoryTicketBoard({
       // The board opened before identity resolved; the viewer it resolves to is its own.
       setOpened({ projectId: openedProjectId, viewerId });
     } else if (ownerLost) {
-      // Owners this board can't filter by leave the URL. Only the saved choice's own owners, or
-      // a choice that came from the saved state, correct it; a link's filters don't. Saving only
-      // a change keeps this effect from re-running.
-      const kept: TicketFilters = { needs: requestedNeeds, owners: [] };
-      const fromSaved = !hasUrlFilters || !urlBelongsHere || requestedKey === savedKey;
-      if (
-        fromSaved &&
-        navigationType !== "POP" &&
-        JSON.stringify(savedFilters) !== JSON.stringify(kept)
-      ) {
-        writeSavedTicketFilters(filterKey, kept);
-        setSaved({ key: filterKey, filters: kept });
-      }
-      replaceSearchParams(withTicketFilters(searchParams, kept));
+      // Owners this board can't filter by leave the URL; the remembered choice is only saved by
+      // an explicit change.
+      replaceSearchParams(withTicketFilters(searchParams, { needs: requestedNeeds, owners: [] }));
     } else if (hasUrlFilters && !urlBelongsHere) {
       // Another project's or viewer's URL filters are replaced by this board's applied choice,
       // and only once the URL shows that choice does this board own its filters.
@@ -1241,7 +1269,8 @@ export function FactoryTicketBoard({
     } else if (!urlBelongsHere) {
       // A URL without filters owes nothing to another project or viewer, so this one adopts it.
       setOpened({ projectId, viewerId });
-    } else if (restoresSaved && hasTicketFilters(appliedRef.current)) {
+    } else if (restoresSaved && !arrival.restored && hasTicketFilters(appliedRef.current)) {
+      setArrival({ ...arrival, restored: true });
       // A return that names no filters takes the saved choice into the URL, so Back keeps it.
       replaceSearchParams(withTicketFilters(searchParams, appliedRef.current));
     }
@@ -1267,8 +1296,24 @@ export function FactoryTicketBoard({
     requestedNeeds,
     requestedKey,
     savedKey,
+    arrival,
   ]);
   const selectionAtRequest = selectionGeneration.current;
+  // The choice commits to the entry its replace lands on; any other entry ends it.
+  const explicit = explicitSelection.current;
+  if (explicit !== null) {
+    if (explicit.to === null) {
+      if (location.key !== explicit.from) {
+        // Only the board's own replace commits the choice; another navigation ends it.
+        if (navigationType === "REPLACE" && ticketFilterSearch(searchParams) === explicit.search)
+          explicit.to = location.key;
+        else if (pendingFilters === null) explicitSelection.current = null;
+      }
+    } else if (location.key !== explicit.to && location.key !== explicit.from) {
+      // The source entry is gone from history once the replace commits, so only a third entry ends it.
+      explicitSelection.current = null;
+    }
+  }
   const actions: TicketActions = actionsAvailable
     ? {
         needs: applied.needs,
@@ -1282,9 +1327,15 @@ export function FactoryTicketBoard({
           )
             return;
           const kept = applied.owners.slice(0, 1);
-          // Only a trim of the saved owners corrects the saved choice; a link's owners don't.
-          const remember = JSON.stringify(applied) === savedKey;
-          applyFilters({ needs: appliedRef.current.needs, owners: kept }, remember);
+          // Only a trim of an explicit choice is remembered; a link's owners never are.
+          // Checked again now: a navigation since the request may have ended the choice.
+          const explicitNow = isExplicitNow(
+            explicitSelection.current,
+            selectionAtRequest,
+            locationKeyRef.current,
+            searchParamsRef.current,
+          );
+          applyFilters({ needs: appliedRef.current.needs, owners: kept }, explicitNow);
           setOwnerFallback({ key: filterKey, from: applied.owners.join(), owners: kept });
           setOwnerLimitedKey(filterKey);
         },

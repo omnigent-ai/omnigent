@@ -346,6 +346,9 @@ function LocationProbe({ sideChat = false }: { sideChat?: boolean }) {
       <Link to="/projects/Ledger">Open Ledger</Link>
       <Link to="/projects/Payments?needs=input&owner=sam%40example.test">Open filtered link</Link>
       <Link to="/projects/Payments?owner=sam%40example.test">Open owner link</Link>
+      <Link to="/projects/Payments?needs=input&owner=sam%40example.test&owner=sam%40example.org">
+        Open two-owner link
+      </Link>
       {sideChat && ticketId && (
         <Link to={projectTicketChatSearch(ticketId, "lead-1", search)}>Open ticket side chat</Link>
       )}
@@ -5723,6 +5726,35 @@ describe("Factory ticket filters across navigation", () => {
     expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
   });
 
+  it("does not restore another viewer's saved choice when the viewer switches on a bare arrival", async () => {
+    const LEE = "lee@example.test";
+    serveProjects();
+    identity.owner = LEE;
+    renderHome(true);
+    await toggleFilter(/^Ticket action/, "Needs you");
+    await waitFor(() =>
+      expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
+    );
+    cleanup();
+
+    identity.owner = VIEWER;
+    renderHome(true);
+    await screen.findByRole("region", { name: "Board controls" });
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    const storedBefore = JSON.stringify(Object.entries(localStorage));
+
+    // Switch to a viewer with a saved choice, without navigating.
+    identity.owner = LEE;
+    for (const listener of identity.listeners) listener();
+    await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("needs=");
+    expect(JSON.stringify(Object.entries(localStorage))).toBe(storedBefore);
+  });
+
   it("starts another project clean and keeps the first project's filters for its return", async () => {
     serveProjects();
     renderHome(true);
@@ -7366,6 +7398,43 @@ describe("Factory board groups", () => {
     });
     expect(refreshOwners(clearedRefresh).length).toBeGreaterThan(0);
     expect(refreshOwners(clearedRefresh).every((owners) => owners.length === 0)).toBe(true);
+  });
+
+  it("keeps an explicit choice when a link's two owners are refused after navigating", async () => {
+    const { state, controls, menu, board } = await renderOwnerCandidates();
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    fireEvent.keyDown(controls.getByRole("button", { name: /^Filter tickets/ }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await menu().findByRole("menuitem", { name: /^Ticket action/ }));
+    fireEvent.click(await menu().findByRole("menuitemcheckbox", { name: "Needs you" }));
+    fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await waitFor(() =>
+      expect(controls.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
+    );
+
+    // A link names two owners this server can't filter by, while the board stays mounted.
+    state.ownerEcho = "missing";
+    fireEvent.click(screen.getByRole("link", { name: "Open two-owner link" }));
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("owner=sam"));
+    await waitFor(() =>
+      expect(
+        screen.queryByText(
+          "This server can filter by one owner at a time. Kept the first selected owner.",
+        ),
+      ).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    expect(
+      within(screen.getByRole("region", { name: "Board controls" })).getByRole("button", {
+        name: "Filter tickets, 1 applied",
+      }),
+    ).toBeVisible();
   });
 
   it("keeps Yours when a multi-owner reply rejects No owner", async () => {
