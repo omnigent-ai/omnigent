@@ -664,15 +664,18 @@ def create_host_tunnel_router(
                             cleanup_tasks.append(account_probe_task)
                         for task in cleanup_tasks:
                             task.cancel()
-                        with anyio.move_on_after(
-                            _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
-                        ) as cleanup_scope:
-                            try:
+                        try:
+                            with anyio.move_on_after(
+                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
+                            ) as cleanup_scope:
                                 await asyncio.gather(
                                     *cleanup_tasks,
                                     return_exceptions=True,
                                 )
-                            finally:
+                        finally:
+                            with anyio.move_on_after(
+                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
+                            ) as offline_scope:
                                 # A replaced connection must not mark its successor offline.
                                 if host_registry.deregister(host_id, conn=conn):
                                     offline_cancelled = threading.Event()
@@ -689,7 +692,7 @@ def create_host_tunnel_router(
                                         )
                                     finally:
                                         offline_cancelled.set()
-                        if cleanup_scope.cancel_called:
+                        if cleanup_scope.cancel_called or offline_scope.cancel_called:
                             # The row ages out via its liveness TTL if persistence stalls.
                             _logger.warning("Timed out cleaning up host %s", host_id)
                     finally:
