@@ -204,6 +204,7 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
@@ -1161,7 +1162,7 @@ async def _run_fire_for_task(
                 **_session_labels(task, mcp_selection, recorder.managed_host_id),
                 SCHEDULED_TASK_RUN_LABEL_KEY: recorder.run_id,
                 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: recorder.run_id,
-                **({SCHEDULED_TASK_POLICIES_LABEL_KEY: "1"} if task.policies else {}),
+                **({SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id} if task.policies else {}),
             },
             workflow=workflow,
         )
@@ -1661,7 +1662,8 @@ async def _sync_continued_session_policies(
     """Bring the session's task policies up to date before this run's prompt.
 
     Only a task with policies, or a session the task set some on before, does any
-    work. The session is marked before its first policies are set, so a later run
+    work. The session is labelled with the task before its first policies are set,
+    so a session launched from it is given them too, and a later run
     still removes them once the task has none, even if an update's own removal
     failed. A removal that fails leaves a policy too many, which the next run
     retries; it does not fail this run.
@@ -1669,7 +1671,7 @@ async def _sync_continued_session_policies(
     :raises TaskPolicyConflict: See :func:`sync_task_policies`.
     :raises TaskPoliciesNotSet: The task's policies could not be set.
     """
-    marked = conv.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) == "1"
+    marked = conv.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) == task.id
     if not task.policies and not marked:
         return
     start_fire_stage("session_policies", session_id=conv.id)
@@ -1678,14 +1680,14 @@ async def _sync_continued_session_policies(
             await asyncio.to_thread(
                 deps.conversation_store.set_labels,
                 conv.id,
-                {SCHEDULED_TASK_POLICIES_LABEL_KEY: "1"},
+                {SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id},
             )
         await sync_task_policies(deps.policy_store, task.id, task.policies, conv.id)
         if not task.policies:
             await asyncio.to_thread(
                 deps.conversation_store.set_labels,
                 conv.id,
-                {SCHEDULED_TASK_POLICIES_LABEL_KEY: "0"},
+                {SCHEDULED_TASK_POLICIES_LABEL_KEY: SCHEDULED_TASK_POLICIES_CLEARED},
             )
     except TaskPolicyConflict:
         raise

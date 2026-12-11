@@ -11,6 +11,14 @@ from typing import Any
 
 from omnigent.entities import Policy
 
+# The most policies of one session a managed sync or listing reads. A session
+# holding more is refused, not scanned.
+MANAGED_SESSION_POLICY_READ_LIMIT = 256
+
+
+class SessionPolicyLimitExceeded(Exception):
+    """The session holds more policies than a managed read may examine."""
+
 
 @dataclass(frozen=True)
 class ManagedSessionPolicy:
@@ -175,8 +183,21 @@ class PolicyStore(ABC):
         :returns: How many rows were inserted, rewritten or deleted.
         :raises IntegrityError: A name is held by a row with another ID; its
             ``params["name"]`` is that name. Nothing is written.
+        :raises SessionPolicyLimitExceeded: The session holds more than
+            :data:`MANAGED_SESSION_POLICY_READ_LIMIT` policies. Nothing is written.
         """
         raise NotImplementedError(f"{type(self).__name__} cannot sync managed policies")
+
+    def list_managed(
+        self, session_id: str, *, manages: Callable[[str, str], bool]
+    ) -> list[Policy]:
+        """
+        The session's policies that ``manages(policy_id, name)`` accepts.
+
+        :raises SessionPolicyLimitExceeded: The session holds more than
+            :data:`MANAGED_SESSION_POLICY_READ_LIMIT` policies.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot list managed policies")
 
     # ── Default (server-wide) policy methods ─────────────────────
 

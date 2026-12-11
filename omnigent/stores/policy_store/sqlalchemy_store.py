@@ -31,7 +31,12 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import Policy
-from omnigent.stores.policy_store import ManagedSessionPolicy, PolicyStore
+from omnigent.stores import policy_store as policy_store_module
+from omnigent.stores.policy_store import (
+    ManagedSessionPolicy,
+    PolicyStore,
+    SessionPolicyLimitExceeded,
+)
 
 
 def _to_entity(row: SqlPolicy) -> Policy:
@@ -55,6 +60,30 @@ def _to_entity(row: SqlPolicy) -> Policy:
         created_by=row.created_by,
         workspace_id=row.workspace_id,
     )
+
+
+def _bounded_session_rows(session: Session, session_id: str) -> list[SqlPolicy]:
+    """The session's policies, refusing a session that holds more than the read limit.
+
+    Seeks ``ix_policies_scope_session`` and reads in its ``id`` order, so the
+    limit bounds the rows examined as well as the rows returned.
+    """
+    limit = policy_store_module.MANAGED_SESSION_POLICY_READ_LIMIT
+    rows = list(
+        session.execute(
+            select(SqlPolicy)
+            .where(SqlPolicy.workspace_id == current_workspace_id())
+            .where(SqlPolicy.scope == encode_policy_scope("session"))
+            .where(SqlPolicy.session_id == session_id)
+            .order_by(asc(SqlPolicy.id))
+            .limit(limit + 1)
+        )
+        .scalars()
+        .all()
+    )
+    if len(rows) > limit:
+        raise SessionPolicyLimitExceeded(f"session {session_id} holds more than {limit} policies")
+    return rows
 
 
 class SqlAlchemyPolicyStore(PolicyStore):
@@ -260,16 +289,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
             wanted[policy_id] = policy
 
         def write(session: Session) -> int:
-            rows = (
-                session.execute(
-                    select(SqlPolicy)
-                    .where(SqlPolicy.workspace_id == current_workspace_id())
-                    .where(SqlPolicy.scope == encode_policy_scope("session"))
-                    .where(SqlPolicy.session_id == session_id)
-                )
-                .scalars()
-                .all()
-            )
+            rows = _bounded_session_rows(session, session_id)
             by_id = {row.id: row for row in rows}
             holders = {row.name: row.id for row in rows}
             for policy_id, policy in wanted.items():
@@ -321,6 +341,17 @@ class SqlAlchemyPolicyStore(PolicyStore):
             return changed
 
         return run_write_transaction(self._session_immediate, "sync_managed_policies", write)
+
+    def list_managed(
+        self, session_id: str, *, manages: Callable[[str, str], bool]
+    ) -> list[Policy]:
+        """The session's policies that *manages* accepts, from a bounded read."""
+        with self._session("list_managed_session_policies") as session:
+            return [
+                _to_entity(row)
+                for row in _bounded_session_rows(session, session_id)
+                if manages(row.id, row.name)
+            ]
 
     def delete(self, policy_id: str, session_id: str) -> bool:
         """Delete a policy. Idempotent: returns ``False`` if not found."""

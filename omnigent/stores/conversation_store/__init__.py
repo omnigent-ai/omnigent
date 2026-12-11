@@ -256,9 +256,11 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
-# Server-owned: "1" while an automation keeps policies on the session, so a run
-# brings them up to date even once the automation has none; "0" once they are gone.
+# Server-owned: the automation that keeps policies on the session, by task id, so
+# a run brings them up to date even once the automation has none, and a session
+# launched from it is given them. SCHEDULED_TASK_POLICIES_CLEARED once they are gone.
 SCHEDULED_TASK_POLICIES_LABEL_KEY = "omnigent.scheduled_task_policies"
+SCHEDULED_TASK_POLICIES_CLEARED = "none"
 
 # Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
 # labels describe a stuck call only while the stored session is running.

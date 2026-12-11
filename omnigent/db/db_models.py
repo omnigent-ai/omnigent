@@ -1020,6 +1020,9 @@ PROJECT_IDENTITY_NAME_MAX_STORED_BYTES = 1_024
 PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES = 16_383
 PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES = 16_383
 SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES = 8_191
+# Largest serialized ``scheduled_tasks.policies`` value before compression, which
+# also bounds what reading the column expands.
+SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES = 32_768
 
 
 class SqlProjectTicket(OmnigentBase):
@@ -2204,7 +2207,9 @@ class SqlScheduledTask(OmnigentBase):
     # SQL-filtered. NULL = none.
     policies: Mapped[str | None] = mapped_column(
         CompressedText(
-            max_stored_bytes=SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES, bounded_binary=True
+            max_stored_bytes=SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
+            bounded_binary=True,
+            max_decoded_bytes=SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
         ),
         nullable=True,
     )

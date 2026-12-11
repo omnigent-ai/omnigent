@@ -28,6 +28,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     muted_label_key,
 )
@@ -1736,19 +1737,27 @@ def _session_levels(db_uri, session_id):
 _ASK_POLICY = ScheduledTaskPolicy("ask", "omnigent.policies.builtins.safety.ask_on_os_tools")
 
 
+@pytest.mark.parametrize("launcher_is", ["a_run_session", "a_session_picked_to_continue"])
 async def test_launches_from_a_run_tree_get_the_automations_policies(
-    auth_client, auth_app, peers, db_uri, monkeypatch
+    auth_client, auth_app, peers, db_uri, monkeypatch, launcher_is
 ):
     source, _target, _captured = peers
     task = _shared_automation(
         auth_app, db_uri, monkeypatch, source["agent_id"], [], policies=(_ASK_POLICY,)
     )
-    _as_run_session(db_uri, source["id"], task, [])
+    if launcher_is == "a_run_session":
+        _as_run_session(db_uri, source["id"], task, [])
+    else:
+        # A session its owner picked has no run labels; a run names the automation
+        # on it when it sets the policies.
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            source["id"], {SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id}
+        )
     policies = SqlAlchemyPolicyStore(db_uri)
     monkeypatch.setattr(auth_app.state, "policy_store", policies)
 
     launcher = source["id"]
-    # From the run's session, then from a session it launched.
+    # From the automation's session, then from a session it launched.
     for _depth in range(2):
         result = await _launch_worker(auth_client, source["agent_id"], launcher)
         assert result.get("conversation_id"), result
@@ -1757,6 +1766,9 @@ async def test_launches_from_a_run_tree_get_the_automations_policies(
             (policy.name, policy.handler, policy.enabled)
             for policy in policies.list_for_session(worker_id)
         ] == [(_ASK_POLICY.name, _ASK_POLICY.handler, True)]
+        if launcher_is != "a_run_session":
+            # A launch from a picked session is not one of the automation's runs'.
+            break
         auth_client.headers.update(_bind_runner(db_uri, worker_id))
         launcher = worker_id
 
@@ -1782,21 +1794,24 @@ async def test_a_launch_from_a_deleted_automations_run_still_gets_its_policies(
     ]
 
 
-async def test_a_launch_that_cannot_look_up_its_automation_starts_no_session(
-    auth_client, auth_app, peers, db_uri, monkeypatch
+@pytest.mark.parametrize("failure", ["policies_cannot_be_set", "automation_lookup_fails"])
+async def test_a_launch_that_cannot_get_the_automations_policies_starts_no_session(
+    auth_client, auth_app, peers, db_uri, monkeypatch, failure
 ):
     source, _target, _captured = peers
     task = _shared_automation(
         auth_app, db_uri, monkeypatch, source["agent_id"], [], policies=(_ASK_POLICY,)
     )
     _as_run_session(db_uri, source["id"], task, [])
-    monkeypatch.setattr(auth_app.state, "policy_store", SqlAlchemyPolicyStore(db_uri))
-    schedules = auth_app.state.scheduled_task_store
+    if failure == "policies_cannot_be_set":
+        monkeypatch.setattr(auth_app.state, "policy_store", None)
+    else:
+        monkeypatch.setattr(auth_app.state, "policy_store", SqlAlchemyPolicyStore(db_uri))
 
-    def unreachable(task_id: str) -> None:
-        raise RuntimeError("store unreachable")
+        def unreachable(task_id: str) -> None:
+            raise RuntimeError("store unreachable")
 
-    monkeypatch.setattr(schedules, "get", unreachable)
+        monkeypatch.setattr(auth_app.state.scheduled_task_store, "get", unreachable)
     conversations = SqlAlchemyConversationStore(db_uri)
     before = {session.id for session in conversations.list_conversations().data}
 
@@ -1805,26 +1820,6 @@ async def test_a_launch_that_cannot_look_up_its_automation_starts_no_session(
     # Refused, not taken for a launch whose automation has no policies.
     assert not result.get("conversation_id"), result
     assert {session.id for session in conversations.list_conversations().data} == before
-
-
-async def test_a_launch_that_cannot_get_the_automations_policies_starts_no_session(
-    auth_client, auth_app, peers, db_uri, monkeypatch
-):
-    source, _target, _captured = peers
-    task = _shared_automation(
-        auth_app, db_uri, monkeypatch, source["agent_id"], [], policies=(_ASK_POLICY,)
-    )
-    _as_run_session(db_uri, source["id"], task, [])
-    monkeypatch.setattr(auth_app.state, "policy_store", None)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    before = {session.id for session in conversations.list_conversations().data}
-
-    result = await _launch_worker(auth_client, source["agent_id"], source["id"])
-
-    assert not result.get("conversation_id"), result
-    assert "policies of the automation" in json.dumps(result)
-    after = {session.id for session in conversations.list_conversations().data}
-    assert after == before
 
 
 @pytest.mark.parametrize("siblings_enabled", [True, False], ids=["sibling", "independent"])

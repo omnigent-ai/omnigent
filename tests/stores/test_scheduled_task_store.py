@@ -1284,12 +1284,19 @@ def test_policies_too_large_for_the_column_are_rejected_on_every_write(
         "agent_id": _uid("ag"),
         "timezone": "UTC",
     }
+    # Repeated text fits the column once compressed, and would expand on every read.
+    compressible = (
+        ScheduledTaskPolicy(
+            "big", "omnigent.policies.builtins.cel.cel_policy", {"expression": "a" * 100_000}
+        ),
+    )
     store.create(scheduled_task_id=_uid("st_policies_fit"), policies=(_ASK_POLICY,), **common)
-    with pytest.raises(OmnigentError, match="policies are too large"):
-        store.create(scheduled_task_id=_uid("st_policies_big"), policies=too_large, **common)
-    assert store.get(_uid("st_policies_big")) is None
-    with pytest.raises(OmnigentError, match="policies are too large"):
-        store.update(_uid("st_policies_fit"), policies=too_large)
+    for oversized in (too_large, compressible):
+        with pytest.raises(OmnigentError, match="policies are too large"):
+            store.create(scheduled_task_id=_uid("st_policies_big"), policies=oversized, **common)
+        assert store.get(_uid("st_policies_big")) is None
+        with pytest.raises(OmnigentError, match="policies are too large"):
+            store.update(_uid("st_policies_fit"), policies=oversized)
     kept = store.get(_uid("st_policies_fit"))
     assert kept is not None
     assert kept.policies == (_ASK_POLICY,)

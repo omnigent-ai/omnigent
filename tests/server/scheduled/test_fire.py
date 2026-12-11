@@ -81,6 +81,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
@@ -2922,7 +2923,7 @@ async def test_a_new_session_has_the_tasks_policies_before_it_is_launched() -> N
     assert [(p["type"], p["handler"], p["factory_params"]) for p in policy_store.created] == [
         ("python", policy.handler, policy.factory_params) for policy in _TASK_POLICIES
     ]
-    assert conv_store.created[0]["labels"][SCHEDULED_TASK_POLICIES_LABEL_KEY] == "1"
+    assert conv_store.created[0]["labels"][SCHEDULED_TASK_POLICIES_LABEL_KEY] == "task_1"
     assert store.runs[0]["status"] == "running"
 
 
@@ -2959,7 +2960,7 @@ async def test_a_continued_session_gets_the_tasks_policies_on_each_run() -> None
     assert policy_store.sync_changes == [2, 0]
     assert {p["policy_id"] for p in policy_store.created} == _task_policy_ids("conv_prev")
     # Marked before the policies went on, so a later run can take them off again.
-    assert conv_store.policy_marks[0] == "1"
+    assert conv_store.policy_marks[0] == "task_1"
 
 
 @pytest.mark.asyncio
@@ -2989,7 +2990,7 @@ async def test_a_continued_session_with_its_own_policy_of_that_name_fails_the_ru
 
 @pytest.mark.asyncio
 async def test_a_task_without_policies_takes_its_earlier_ones_off_its_session() -> None:
-    marked = _continued_session(labels={SCHEDULED_TASK_POLICIES_LABEL_KEY: "1"})
+    marked = _continued_session(labels={SCHEDULED_TASK_POLICIES_LABEL_KEY: "task_1"})
     conv_store = _ExistingConversationStore(marked)
     policy_store = FakePolicyStore()
     for policy in _TASK_POLICIES:
@@ -3015,7 +3016,7 @@ async def test_a_task_without_policies_takes_its_earlier_ones_off_its_session() 
 
     assert len(await _fire_once(deps)) == 1
     assert [p["policy_id"] for p in policy_store.created] == ["pol_owner"]
-    assert conv_store.policy_marks == ["0"]
+    assert conv_store.policy_marks == [SCHEDULED_TASK_POLICIES_CLEARED]
 
 
 @pytest.mark.asyncio

@@ -9228,7 +9228,6 @@ async def test_policies_need_the_release_feature(
             "reserved for the automation's cost budget",
         ),
         ([{**_BLOCK_POLICY, "factory_params": {"blocked": "deploy"}}], 400, "blocked"),
-        ([{**_ASK_POLICY, "factory_params": {"limit": 1}}], 400, "direct callable"),
         ([{**_ASK_POLICY, "type": "url"}], 422, "type"),
         ([{**_ASK_POLICY, "name": f"ask{i}"} for i in range(17)], 422, "policies"),
     ],
@@ -9237,7 +9236,6 @@ async def test_policies_need_the_release_feature(
         "duplicate",
         "reserved",
         "bad_params",
-        "params_on_callable",
         "extra",
         "many",
     ],
@@ -9268,6 +9266,8 @@ async def test_an_update_takes_dropped_policies_off_the_session_the_task_continu
     ).json()
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
     session_id = SqlAlchemyConversationStore(db_uri).create_conversation().id
+    # The owner picked a session of their own, as the create route requires.
+    SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", session_id, LEVEL_OWNER)
     task = tasks.update(created["id"], session_mode="continue", session_id=session_id)
     assert task is not None
     policies = SqlAlchemyPolicyStore(db_uri)

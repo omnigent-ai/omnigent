@@ -16,7 +16,10 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from omnigent.db.compression import encode as compress_text
-from omnigent.db.db_models import SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES
+from omnigent.db.db_models import (
+    SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
+    SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
+)
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
@@ -54,8 +57,9 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
 def encode_task_policies(policies: tuple[ScheduledTaskPolicy, ...]) -> str | None:
     """Serialize a task's policies for its column; empty stores NULL.
 
-    The column holds the compressed value, so the limit is on its compressed
-    size, checked here on every write path.
+    The column holds the compressed value. Both its serialized and its
+    compressed size are limited, checked here on every write path: arguments
+    that compress well would otherwise fit the column and expand on every read.
     """
     if not policies:
         return None
@@ -72,8 +76,11 @@ def encode_task_policies(policies: tuple[ScheduledTaskPolicy, ...]) -> str | Non
         separators=(",", ":"),
         sort_keys=True,
     )
-    stored = compress_text(encoded)
-    if stored is not None and len(stored) > SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES:
+    too_large = len(encoded.encode("utf-8")) > SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES
+    stored = None if too_large else compress_text(encoded)
+    if too_large or (
+        stored is not None and len(stored) > SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES
+    ):
         raise OmnigentError(
             "The automation's policies are too large to save", code=ErrorCode.INVALID_INPUT
         )

@@ -3037,7 +3037,7 @@ def create_scheduled_tasks_router(
                         await asyncio.to_thread(
                             conversation_store.set_labels,
                             updated.session_id,
-                            {SCHEDULED_TASK_POLICIES_LABEL_KEY: "1"},
+                            {SCHEDULED_TASK_POLICIES_LABEL_KEY: updated.id},
                         )
                     await sync_task_policies(
                         policy_store, updated.id, updated.policies, updated.session_id
