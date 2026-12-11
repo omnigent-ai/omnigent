@@ -32,7 +32,8 @@ describe("OttoIcon", () => {
     // the group, or it would slide along with the pupil instead of framing it.
     for (const pupil of pupils) {
       expect(pupil.querySelectorAll("path, circle")).toHaveLength(2);
-      expect(pupil.querySelector("circle")).toHaveAttribute("r", "17.8");
+      expect(pupil.querySelector('circle[fill="#030710"]')).toHaveAttribute("r", "55.8");
+      expect(pupil.querySelector('circle[fill="white"]')).toHaveAttribute("r", "17.8");
     }
   });
 

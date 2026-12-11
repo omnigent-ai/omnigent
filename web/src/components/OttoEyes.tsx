@@ -8,11 +8,11 @@ import { createTextFieldMirror } from "@/lib/textFieldMirror";
 // the white, i.e. up to (whiteRadius - pupilRadius) away from the eye center.
 const VIEWBOX_W = 1024;
 const VIEWBOX_H = 1024;
-// Radii measured off the main-eye paths in OttoIcon.tsx.
+// Main-eye radii in OttoIcon.tsx.
 const WHITE_RADIUS = 71.174;
-const PUPIL_RADIUS = 61.007;
+const PUPIL_RADIUS = 55.8;
 // How far a pupil may travel before its edge touches the white rim. Capped
-// below that geometric max (~10.2) to keep the same travel-to-eye-size
+// below that geometric max (~15.4) to keep the same travel-to-eye-size
 // ratio (~13% of the white radius) as the previous mascots.
 const MAX_OFFSET = Math.min(9.3, WHITE_RADIUS - PUPIL_RADIUS);
 

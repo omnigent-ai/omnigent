@@ -147,10 +147,7 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
                 fill="white"
               />
               <g className="otto-pupil">
-                <path
-                  d="M615.709 432.55C615.709 466.243 588.395 493.557 554.702 493.557C521.008 493.557 493.695 466.243 493.695 432.55C493.695 398.857 521.008 371.543 554.702 371.543C588.395 371.543 615.709 398.857 615.709 432.55Z"
-                  fill="#030710"
-                />
+                <circle cx="554.701" cy="432.547" r="55.8" fill="#030710" />
                 <circle cx="531.2" cy="409.1" r="17.8" fill="white" />
               </g>
             </g>
@@ -160,10 +157,7 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
                 fill="white"
               />
               <g className="otto-pupil">
-                <path
-                  d="M405.36 432.55C405.36 466.243 378.047 493.557 344.353 493.557C310.66 493.557 283.346 466.243 283.346 432.55C283.346 398.857 310.66 371.543 344.353 371.543C378.047 371.543 405.36 398.857 405.36 432.55Z"
-                  fill="#030710"
-                />
+                <circle cx="344.353" cy="432.547" r="55.8" fill="#030710" />
                 <circle cx="320.9" cy="409.1" r="17.8" fill="white" />
               </g>
             </g>
