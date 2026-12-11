@@ -26,7 +26,6 @@ from omnigent.factory.beta import slack_link
 from omnigent.factory.beta.slack_manager import (
     ensure_manager,
     manager_configuration,
-    pause_unbound_manager,
 )
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -134,15 +133,6 @@ def _binding(env: Any) -> Any:
     return env.beta.get_doc(env.project, slack_link.BINDING_KIND, env.binding)
 
 
-def _context(env: Any, source: str | None = None) -> str | None:
-    return session_messaging.forwarding_context(
-        env.factory,
-        env.tasks,
-        env.conversations.get_conversation(source or env.source),
-        env.router,
-    )
-
-
 def _beta_reads(statements: list[str]) -> list[str]:
     return [
         s for s in statements if s.lstrip().upper().startswith("SELECT") and "beta_factory_" in s
@@ -219,10 +209,6 @@ async def _create_task(
     response = await env.client.post("/v1/scheduled-tasks", json=body)
     assert response.status_code == 200, response.text
     return response.json()["id"]
-
-
-def _preflight(env: Any, task: Any) -> str | None:
-    return pause_unbound_manager(env.factory, env.tasks, task, (env.project, env.binding))
 
 
 async def _private(env: Any, session: str) -> None:
@@ -364,9 +350,9 @@ async def test_clients_cannot_change_manager_labels(manager: Any, value: str) ->
     )
 
 
-@pytest.mark.parametrize("scope", ["deployment", "project", "not-ready"])
+@pytest.mark.parametrize("scope", ["enabled", "deployment", "project", "not-ready"])
 async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope: str) -> None:
-    """Rollback leaves ordinary automation unchanged and managers resumable without beta reads."""
+    """Ordinary senders must not acquire Factory query costs, even with every gate open."""
     env = manager
     state = env.app.state
     project = state.factory.project(env.project)
@@ -404,14 +390,28 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
         assert not _beta_reads(sql) and not any("project_identities" in query for query in sql)
         if mode != "unrelated-task":
             assert sql == []
-        with recorded_statements(engines=[state.factory.beta._engine]) as route_sql:
+        headers = {**_bind_runner(env.db_uri, source), ORCHESTRATION_SOURCE_HEADER: source}
+        with recorded_statements(
+            engines=[get_or_create_engine(env.db_uri), state.factory.beta._engine]
+        ) as route_sql:
             response = await env.client.post(
                 "/v1/sessions/lead/events",
-                headers={**_bind_runner(env.db_uri, source), ORCHESTRATION_SOURCE_HEADER: source},
+                headers=headers,
                 json={"type": "session_message", "data": {"message": "Unsupported alias"}},
             )
         assert response.status_code == 400 and "Provide a valid session_id" in response.text
         assert not _beta_reads(route_sql)
+        # Project sessions keep their existing role-authorization read.
+        if mode != "project":
+            assert not any("project_identities" in query for query in route_sql)
+        task_reads = [
+            query
+            for query in route_sql
+            if query.lstrip().upper().startswith("SELECT") and "FROM scheduled_tasks" in query
+        ]
+        assert len(task_reads) == (1 if mode == "unrelated-task" else 0)
+    if scope == "enabled":
+        return
     for marked in (False, True):
         prompt = env.tasks.get(env.task_id).prompt if marked else "Ordinary scheduled work"
         with recorded_statements(engines=[state.factory.beta._engine]) as creation:
@@ -424,7 +424,7 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
             )
             assert shared.status_code == (403 if marked else 200), shared.text
         if scope == "deployment":
-            assert not creation
+            assert not _beta_reads(creation)
         env.tasks.update(task_id, host_id=env.placement.host_id)
         with recorded_statements(engines=[state.factory.beta._engine]) as statements:
             await _fire(env, task_id)
@@ -507,14 +507,20 @@ async def test_peer_message_is_fenced_before_real_input_policy(manager: Any) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_cap,caps_enabled", [(None, True), (LEVEL_READ, True), (LEVEL_EDIT, False)]
+)
 async def test_hardened_forward_saves_its_cap_before_delivery(
-    manager: Any, monkeypatch: pytest.MonkeyPatch
+    manager: Any, monkeypatch: pytest.MonkeyPatch, source_cap: int | None, caps_enabled: bool
 ) -> None:
     from omnigent.server.startup_inputs import session_inputs
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
     from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 
     env = manager
-    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    env.app.state.factory_forwarded_caps_enabled = lambda: caps_enabled
+    if source_cap is not None:
+        env.conversations.set_labels(env.source, {TURN_LEVEL_CAP_LABEL: str(source_cap)})
     inputs = session_inputs(env.app)
     assert inputs is not None
     runner = _stub_runner(monkeypatch)
@@ -524,11 +530,16 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
             headers=env.headers,
             json={"type": "session_message", "data": {"message": "Please investigate."}},
         )
+        if not caps_enabled:
+            assert response.status_code == 403 and "cap cannot be preserved" in response.text
+            assert not env.conversations.list_pending_inputs(env.router)
+            return
         assert response.is_success, response.text
         [saved] = env.conversations.list_pending_inputs(env.router)
-        assert saved.data.startup_options.factory_level_cap == 2
+        expected = source_cap if source_cap is not None else LEVEL_EDIT
+        assert saved.data.startup_options.factory_level_cap == expected
         labels = env.conversations.get_labels(env.router, ("omnigent.factory_forwarded_caps",))
-        assert json.loads(labels["omnigent.factory_forwarded_caps"]) == {saved.id: 2}
+        assert json.loads(labels["omnigent.factory_forwarded_caps"]) == {saved.id: expected}
     finally:
         await runner.aclose()
 

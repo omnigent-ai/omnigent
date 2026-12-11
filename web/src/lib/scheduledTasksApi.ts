@@ -750,6 +750,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   try {
     const res = await authenticatedFetch("/v1/scheduled-tasks", {
       method: "POST",
+      retryRateLimited: true,
       headers: {
         "Content-Type": "application/json",
         "x-omnigent-automation-source": "ui",
@@ -843,6 +844,11 @@ export async function updateScheduledTask(
   if (input.projectId !== undefined) body.project_id = input.projectId;
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // Pause and resume replace one state: they retry, and a newer one supersedes a refused one
+    // still retrying. An edit sets many fields with no one key, so it fails visibly, as before.
+    ...(Object.keys(body).length === 1 && "state" in body
+      ? { retryRateLimited: true, replaces: `scheduled-task:${id}:state` }
+      : {}),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -890,6 +896,7 @@ export function cloneFailedMessage(err: unknown): string {
 export async function deleteScheduledTask(id: string): Promise<void> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   if (!res.ok) throw await errorFromResponse(res);
 }
@@ -904,6 +911,7 @@ export async function deleteScheduledTask(id: string): Promise<void> {
 export async function runScheduledTaskNow(id: string): Promise<string | null> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}/run`, {
     method: "POST",
+    retryRateLimited: true,
   });
   if (!res.ok) throw await errorFromResponse(res);
   const body = (await res.json()) as { run_id?: string };

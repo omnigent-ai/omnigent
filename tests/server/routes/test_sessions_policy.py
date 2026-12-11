@@ -867,7 +867,9 @@ async def test_input_ask_declined_denies():
     # ``None`` here would mean a declined ASK silently let the message
     # through (the dangerous direction).
     assert result["verdict"] == "deny"
-    assert result["reason"] == "Deleting files requires approval"
+    assert result["reason"] == (
+        "Denied by policy 'llm_prompt_classifier_policy': Deleting files requires approval"
+    )
 
 
 @pytest.mark.asyncio

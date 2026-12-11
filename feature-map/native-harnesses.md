@@ -10,6 +10,10 @@ implements them separately, so a fix for one harness does not reach the others.
 ## Sub-features
 
 - `launch-web`: pick the harness in the new-session composer and start a session.
+  For automatically created Claude agent terminals, `claude_empty_stdin_shell`
+  (off by default) gives the Bash tool empty stdin through packaged shell scripts.
+  The runner reads the flag at each launch. Local `omnigent claude` commands and
+  REST-created terminals are excluded and keep their existing behavior.
 - `picker-curation`: server config `restrict_to_agent_names` limits and orders
   what New Chat offers, and `default_agent_name` pre-selects one for a user
   with no remembered pick. Curated, the menu is one flat list with no Harnesses
@@ -27,8 +31,12 @@ implements them separately, so a fix for one harness does not reach the others.
   [automations](automation-templates.md) share this curation while preserving
   saved selections on edit. Project-settings pickers are unchanged.
 - `agent-instructions`: supported native startup paths preserve authored instructions
-  and add shared guidance for showing workspace screenshots; Pi authors can keep
-  or replace its base prompt and disable automatic context files.
+  and add shared guidance for showing workspace screenshots. On a fresh launch,
+  Claude Code reads Omnigent’s instructions and the caller’s final inline prompt,
+  in that order, from a private file via `--append-system-prompt-file`. On resume
+  or when the caller supplies a prompt file, Omnigent delivers its instructions
+  through `SessionStart` and Claude handles the caller’s prompt flags. Pi authors
+  can keep or replace its base prompt and disable automatic context files.
 - `long-term-memory`: on a server with memory on, Claude Code, Codex, Pi and Antigravity
   sessions start with a note on the `memory_*` tools and a quoted index of up to
   100 saved memories (path, short description, last-updated date; the session's
@@ -756,11 +764,13 @@ Cross-harness journeys:
   `tests/e2e/test_pi_native_cold_resume_model_rewrite_e2e.py::test_cold_resume_preserves_model_and_prompt_settings`
   uploads a spec with a bundled instruction file through a real server, host,
   runner and Pi terminal. A test-owned extension reads the real system prompt
-  at launch/resume with defaults, replacement/no-context and untrusted-project settings.
+  at the first turn after launch/resume with append, replacement/no-context and
+  untrusted-project settings, then aborts before calling the provider.
   Authored instructions remain once. Default append mode keeps the project's
   APPEND_SYSTEM.md at launch and falls back to the active global file on restart
   after the project file is removed; no explicit append arguments are supplied.
-  An explicit `--no-approve` keeps the global file and excludes the project file.
+  These test-owned workspaces explicitly opt in with `--approve`; the
+  `--no-approve` case keeps the global file and excludes the project file.
   Context follows its setting, and replacement excludes built-in/SYSTEM.md and
   APPEND_SYSTEM.md prompts while preserving explicit user append input at launch
   and resume. The selected model survives. No model call is made.

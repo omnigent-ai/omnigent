@@ -30,6 +30,18 @@ identity/share pages; edits remain in the existing dialogs.
 - `team`: Roles, router and ordered reviewers use identities pages of at most 100,
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
+- `role-placement`: In Team → Edit team (or a role's No session entry) →
+  Agent & model, human Managers choose the project's
+  placement or another active role's placement on an owner-owned host, and an
+  authorized project, role or server agent. Server agents load in pages of at most
+  100 with an explicit Load more agents control. Role-derived placements and agents
+  load through Load more role choices, using the indexed identity cursor. Unsaved
+  selections and pending saves disable Start session. Saves recheck access and resources,
+  reject stale settings with Reload, and apply only at the next start. Unset agents
+  inherit the server default. Project placement stays owner-only; saving never
+  starts a session or moves a running one. Older servers show an unsupported message.
+  On phones, open Team from the project tool picker, then the same Edit team or
+  No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
   only owners see board readers when returned. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
@@ -38,17 +50,19 @@ identity/share pages; edits remain in the existing dialogs.
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Team and Share reuse their existing button hosts. Rules hosts
-  the existing Stages, project settings and dedicated Mandate dialogs; the header
-  also opens the Mandate dialog. Work-rule editing and effective-policy explanations
-  are unavailable.
+  owner-only here. Rules opens Share and Team from the board’s own state
+  (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
+  Rules hosts the existing Stages, project settings and dedicated Mandate
+  dialogs; the header also opens the Mandate dialog. Work-rule editing and
+  effective-policy explanations are unavailable.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
   read failures hide their source's values and allow retry.
 - `gates`: Factory/beta off means no Rules view or new read. Roster/share reads
-  start only while Rules is active. Opening Rules writes nothing. Team and Files
-  stay adjacent; Files/Close preserve replacement-navigation and folder behavior.
+  start only while Rules is active. Opening Rules writes nothing. The Team and
+  Files tools stay beside the board; Files and its close preserve
+  replacement-navigation and folder behavior.
 
 ## How to get to it (user POV)
 
@@ -57,6 +71,30 @@ navigation, or use Copy URL in Ownership & access to share that section.
 An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
+
+When both `factory` and `spaces` are enabled and the server reports `home_space_id`,
+the project owner can open **⋯ → Home space** to link or remove one of their non-template
+Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while Board stays
+the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
+`/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
+Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+Inside Home, the Space may read this project's tickets (stage counts and a page of tickets) through
+its `tickets.read` capability; the host reads them as the viewer, shares identical reads for about
+5 seconds, and refuses a call that names no project when the Space is opened outside Home. Any Space with
+`tickets.read` can also read another project by its ID (`client.tickets.forProject`), once the viewer allows
+that project: each named project is asked about separately, a page load asks about at most five, and a
+project the viewer cannot see is refused as a declined prompt is. A Space whose side panel is closed is off screen:
+its ticket calls fail as unavailable, with no lookup and no prompt, until the panel opens again. Before a space's first ticket
+read of a project, the viewer is asked: Allow is remembered in this browser for that space and project, across new
+versions of a space the viewer owns and for the current version of anyone else's (Space details lists **Ask again** to forget it), Don't allow lasts for the
+page load, and Not now (closing the prompt) refuses that call and asks again on the next one. While the Home tab is hidden, the Space's ticket calls fail as unavailable and read nothing.
+
+When Spaces are on and the project has no other editors (no Edit or Manage grant to
+another user), the Lead offers a "<project name> overview" Space for the Home tab. It builds the
+Space when none is linked, declares `tickets.read` so the Space reads tickets live, publishes
+it, and asks the owner to link it through **⋯ → Home space**. Once `home_space_id` is set,
+the Lead keeps that Space current and doesn't replace it unless the owner asks. A shared
+project gets no Home space guidance from the Lead.
 
 ## Driving it with the repro environment
 
@@ -76,5 +114,8 @@ URL feedback; `shareLink.test.ts` covers deployment and embedded routing.
 
 Configured landing profiles do not resolve a particular ticket's current sign-off
 policy. Missing fields are not empty policy. Board readers are owner-only and
-shares exclude the owner. Home, the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside this view.
+shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
+configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
+`spaces` are enabled) sits beside Board, Summary and Rules and clears `tab=home`
+when searching tickets; the global shell, the right rail, a new editor,
+product-approver management and ownership transfer remain outside Rules.

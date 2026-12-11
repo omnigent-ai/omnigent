@@ -61,7 +61,7 @@ FRAME_ERROR_DETAILS: Final[Mapping[str, frozenset[str]]] = {
     "revision_changed": frozenset({"REVISION_CHANGED"}),
     # A category with no details: its report carries no detail at all.
     "connect_timeout": frozenset(),
-    "consent_declined": frozenset({"sessions_read"}),
+    "consent_declined": frozenset({"sessions_read", "tickets_read"}),
     "protocol_violations": frozenset({"protocol_violations"}),
 }
 

@@ -13,6 +13,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { StrictMode, act, useMemo, useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
@@ -97,6 +98,9 @@ const terminalSessionMock = vi.hoisted(() => ({
     setClipboardEnabled: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
     pasteCommand: ReturnType<typeof vi.fn>;
+    find: ReturnType<typeof vi.fn>;
+    clearFind: ReturnType<typeof vi.fn>;
+    findResults: ((results: { index: number; count: number }) => void) | null;
   }[],
 }));
 
@@ -112,6 +116,15 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     pasteCommand = vi.fn((_text: string, onResult: (error: string | null) => void) => {
       onResult(null);
       return vi.fn();
+    });
+    find = vi.fn();
+    clearFind = vi.fn();
+    onFindResults = vi.fn((listener: (results: { index: number; count: number }) => void) => {
+      const instance = terminalSessionMock.instances.find((entry) => entry.find === this.find);
+      if (instance) instance.findResults = listener;
+      return () => {
+        if (instance?.findResults === listener) instance.findResults = null;
+      };
     });
 
     constructor(
@@ -143,6 +156,9 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         setClipboardEnabled: this.setClipboardEnabled,
         focus: this.focus,
         pasteCommand: this.pasteCommand,
+        find: this.find,
+        clearFind: this.clearFind,
+        findResults: null,
       });
     }
   },
@@ -1448,6 +1464,221 @@ describe("shell command paste", () => {
       expect(terminal.pasteCommand).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("find in terminal", () => {
+  function stubPlatform(platform: "MacIntel" | "Linux x86_64") {
+    vi.stubGlobal("navigator", { ...navigator, platform, userAgentData: undefined });
+  }
+
+  // A connected terminal with focus in it, as xterm's input textarea holds it.
+  async function focusedTerminal(props: { active?: boolean; directAttachUrl?: string } = {}) {
+    const view = render(
+      <TooltipProvider>
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" {...props} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const session = terminalSessionMock.instances[0]!;
+    act(() => session.onState({ kind: "connected" }));
+    const input = document.createElement("textarea");
+    session.container.appendChild(input);
+    input.focus();
+    return { view, session, input };
+  }
+
+  const findBar = () => screen.queryByRole("search", { name: "Find in terminal" });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("opens on ⌘F, searches as you type, steps with Enter, and closes with Esc", async () => {
+    stubPlatform("MacIntel");
+    const { session, input } = await focusedTerminal();
+
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(true);
+    const field = within(findBar()!).getByRole("textbox", { name: "Find in terminal" });
+    expect(field).toHaveFocus();
+
+    fireEvent.change(field, { target: { value: "build" } });
+    expect(session.find).toHaveBeenLastCalledWith(
+      "build",
+      expect.objectContaining({ caseSensitive: false, regex: false, incremental: true }),
+      "previous",
+    );
+    // An option toggle searches again in place, as typing does.
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Match case" }));
+    expect(session.find).toHaveBeenLastCalledWith(
+      "build",
+      expect.objectContaining({ caseSensitive: true, incremental: true }),
+      "previous",
+    );
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Match case" }));
+    act(() => session.findResults?.({ index: 2, count: 3 }));
+    expect(screen.getByTestId("terminal-find-status")).toHaveTextContent("3 of 3");
+
+    // Enter and Shift+Enter move to another match, so they don't search in place.
+    const lastOptions = () => session.find.mock.calls.at(-1)![1] as { incremental?: boolean };
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(session.find).toHaveBeenLastCalledWith("build", expect.anything(), "next");
+    expect(lastOptions().incremental).toBeUndefined();
+    fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
+    expect(session.find).toHaveBeenLastCalledWith("build", expect.anything(), "previous");
+    expect(lastOptions().incremental).toBeUndefined();
+
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Use regular expression" }));
+    fireEvent.change(field, { target: { value: "build (" } });
+    expect(screen.getByTestId("terminal-find-status")).toHaveTextContent("Invalid expression");
+    expect(session.find).not.toHaveBeenLastCalledWith("build (", expect.anything(), "previous");
+
+    session.clearFind.mockClear();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    expect(session.focus).toHaveBeenCalled();
+  });
+
+  // Opens find on a focused, connected terminal and searches for "build".
+  async function searchingTerminal(props: { directAttachUrl?: string } = {}) {
+    stubPlatform("MacIntel");
+    const terminal = await focusedTerminal(props);
+    act(() => {
+      terminal.input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const field = within(findBar()!).getByRole("textbox", { name: "Find in terminal" });
+    fireEvent.change(field, { target: { value: "build" } });
+    expect(field).toHaveFocus();
+    terminal.session.clearFind.mockClear();
+    return { ...terminal, field };
+  }
+
+  it("closes and clears find when the connection drops, and the reconnect leaves it shut", async () => {
+    const { session, input } = await searchingTerminal();
+
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    // The field is gone, and find hands the keyboard to nothing that's about to go away.
+    expect(document.activeElement).toBe(document.body);
+    expect(session.focus).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2), {
+      timeout: RECONNECT_BACKOFF_MS[0] + 1000,
+    });
+    const reconnected = terminalSessionMock.instances[1]!;
+    act(() => reconnected.onState({ kind: "connected" }));
+    expect(findBar()).toBeNull();
+    expect(reconnected.find).not.toHaveBeenCalled();
+
+    // ⌘F opens a fresh find on the reconnected terminal.
+    reconnected.container.append(input);
+    input.focus();
+    act(() => {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(within(findBar()!).getByRole("textbox", { name: "Find in terminal" })).toHaveValue("");
+  });
+
+  it("closes find when a new attach replaces a live one", async () => {
+    let upgrade: ((upgraded: boolean) => void) | undefined;
+    vi.mocked(resolveInitialAttachUrl).mockImplementationOnce(async (_direct, relay) => relay);
+    vi.mocked(watchDirectUpgrade).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          upgrade = resolve;
+        }),
+    );
+    const { session } = await searchingTerminal({
+      directAttachUrl: "ws://127.0.0.1:54321/attach?token=t",
+    });
+
+    await act(async () => upgrade!(true));
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    expect(terminalSessionMock.instances[1]!.find).not.toHaveBeenCalled();
+  });
+
+  it("leaves the session's find alone when the connection drops with find shut", async () => {
+    stubPlatform("MacIntel");
+    const { session } = await focusedTerminal();
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(session.clearFind).not.toHaveBeenCalled();
+    expect(findBar()).toBeNull();
+  });
+
+  it("leaves focus where the user moved it when the connection drops", async () => {
+    const { session } = await searchingTerminal();
+    const composer = document.createElement("textarea");
+    document.body.append(composer);
+    composer.focus();
+
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(findBar()).toBeNull();
+    expect(composer).toHaveFocus();
+    expect(session.focus).not.toHaveBeenCalled();
+    composer.remove();
+  });
+
+  it("claims the ⌘F the desktop menu replays at the window", async () => {
+    stubPlatform("MacIntel");
+    await focusedTerminal();
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(true);
+    expect(findBar()).not.toBeNull();
+  });
+
+  it("leaves Ctrl+F to the shell off the Mac", async () => {
+    stubPlatform("Linux x86_64");
+    const { input } = await focusedTerminal();
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(false);
+    expect(findBar()).toBeNull();
+  });
+
+  it("offers no find while the terminal is hidden", async () => {
+    stubPlatform("MacIntel");
+    const { input } = await focusedTerminal({ active: false });
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(false);
+    expect(findBar()).toBeNull();
+  });
 });
 
 describe("hidden pre-warmed surface", () => {

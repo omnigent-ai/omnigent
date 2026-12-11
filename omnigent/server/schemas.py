@@ -5221,7 +5221,7 @@ class SessionCreatedEvent(_SSEEventBase):
 
 
 # Why a session's work moved to another session (``session.superseded``).
-SupersessionReason = Literal["clear", "rewind"]
+SupersessionReason = Literal["clear", "rewind", "role_restart"]
 
 
 class SessionSupersededEvent(_SSEEventBase):
@@ -5254,7 +5254,8 @@ class SessionSupersededEvent(_SSEEventBase):
     :param target_conversation_id: The conversation to follow to, e.g.
         ``"conv_new"``.
     :param reason: Why the session was superseded: ``"clear"`` (a
-        ``/clear``) or ``"rewind"`` (a ``/rewind`` onto a truncated fork).
+        ``/clear``), ``"rewind"`` (a ``/rewind`` onto a truncated fork),
+        or ``"role_restart"`` (a teammate replacement keeping its history).
     """
 
     type: Literal["session.superseded"]
@@ -5504,11 +5505,16 @@ class HeartbeatEvent(_SSEEventBase):
         ``None`` before any user-visible event has fired (first
         heartbeat of the turn, before deltas land), or when the
         producer chose not to populate it.
+    :param input_held: ``True`` when the turn held its input before
+        handing it to the agent since the previous heartbeat (e.g. while
+        Codex is still starting), so the server keeps waiting for the
+        input's transcript receipt. ``None`` otherwise.
     """
 
     type: Literal["response.heartbeat"]
     server_time: str | None = None
     last_event_seq: int | None = None
+    input_held: bool | None = None
 
 
 class SessionHeartbeatEvent(_SSEEventBase):
@@ -5527,8 +5533,8 @@ class SessionHeartbeatEvent(_SSEEventBase):
     client's SSE read-timeout can leave a half-open stream
     undetected for minutes after a network event (laptop sleep,
     Wi-Fi handoff). The heartbeat puts a regular byte on the wire
-    so the client's read-timeout and the server's
-    ``request.is_disconnected()`` check both fire promptly.
+    so the client's read-timeout and the server's disconnect
+    detection both fire promptly.
 
     Consumers MAY ignore the payload entirely (the bytes crossing
     the wire are sufficient). The optional ``server_time`` mirrors
@@ -6518,10 +6524,28 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class HarnessModelOptionsEvent(_SSEEventBase):
+    """
+    Runner-internal marker: the models the harness agent itself offers.
+
+    Emitted by the adapter from a
+    :class:`~omnigent.inner.executor.ModelOptionsReported`. The runner POSTs it to
+    the server as ``external_model_options`` so the session's model picker lists
+    them. **Never** relayed to external clients.
+
+    :param type: Always ``"harness.model_options"``.
+    :param models: Picker rows; ``isDefault`` marks the model a reset returns to.
+    """
+
+    type: Literal["harness.model_options"]
+    models: list[NativeModelOption]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
+    | HarnessModelOptionsEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
@@ -6647,12 +6671,16 @@ class CreateProjectRequest(BaseModel):
         at most 100 characters; unique among the caller's projects.
     :param config: Optional default session settings (opaque JSON object).
         Omitted / empty stores no defaults.
+    :param factory_enabled: Whether the caller intends to turn on Factory after
+        creation. This lets the server validate connected-host runtime defaults
+        before the project row is written; Factory opt-in remains a separate route.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str
     config: dict[str, Any] = Field(default_factory=dict)
+    factory_enabled: Annotated[bool, Strict()] = False
 
     @field_validator("name")
     @classmethod

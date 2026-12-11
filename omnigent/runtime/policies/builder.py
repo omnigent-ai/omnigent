@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC
-from typing import Any
+from typing import Any, TypeVar
 
 import cachetools
 
@@ -57,6 +58,7 @@ from omnigent.stores.conversation_store import (
     SPAWN_TREE_READ_CAP,
     ConversationStore,
     DailyCostState,
+    SpawnTreeUsage,
 )
 from omnigent.stores.policy_store import PolicyStore
 
@@ -1400,8 +1402,10 @@ def load_session_usage(
         the policy seed (:func:`_policy_usage_seed`) reads
         ``policy_cost_usd`` (both unaffected by ``by_model``).
     """
-    tree = load_session_tree(conversation_id, conversation_store, root_conversation_id)
-    return _sum_subtree_usage(tree, conversation_id)
+    usage, _tree = load_session_usage_and_tree_usage(
+        conversation_id, conversation_store, root_conversation_id=root_conversation_id
+    )
+    return usage
 
 
 def load_session_usage_and_tree(
@@ -1429,6 +1433,37 @@ def load_session_usage_and_tree(
         the tree it was summed from.
     """
     tree = load_session_tree(conversation_id, conversation_store, root_conversation_id)
+    return _sum_subtree_usage(tree, conversation_id), tree
+
+
+def load_session_usage_and_tree_usage(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    *,
+    root_conversation_id: str | None = None,
+) -> tuple[dict[str, Any], list[SpawnTreeUsage]]:
+    """
+    Load a conversation's subtree usage with its tree's hierarchy and usage.
+
+    The sums-only counterpart of :func:`load_session_usage_and_tree`, for
+    callers that also sum other nodes of the same tree (each ancestor's
+    subtree) but need no other row data. The tree comes from
+    :meth:`ConversationStore.list_spawn_tree_usage_page` when the store
+    offers it, and otherwise from the full rows :func:`load_session_tree`
+    lists.
+
+    :param conversation_id: The conversation to sum, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store to read from.
+    :param root_conversation_id: The conversation's tree root, when the
+        caller already holds the row — validated as in
+        :func:`load_session_usage`.
+    :returns: ``(usage, tree)`` — the subtree usage dict
+        :func:`load_session_usage` returns, and every member of the tree it
+        was summed from.
+    """
+    tree, _root, _paged = _load_verified_tree(
+        conversation_id, conversation_store, root_conversation_id, _load_tree_usage_pages
+    )
     return _sum_subtree_usage(tree, conversation_id), tree
 
 
@@ -1503,30 +1538,59 @@ def load_verified_session_tree(
     :param root_conversation_id: Caller-supplied root, treated as a hint.
     :returns: The rows, the root they came from, and whether it paged.
     """
+    rows, root, paged = _load_verified_tree(
+        conversation_id, conversation_store, root_conversation_id, _load_tree_pages
+    )
+    return VerifiedSessionTree(rows, root, paged)
+
+
+_TreeRow = TypeVar("_TreeRow", Conversation, SpawnTreeUsage)
+
+
+def _load_verified_tree(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    root_conversation_id: str | None,
+    load_pages: Callable[[str, ConversationStore], tuple[list[_TreeRow], bool]],
+) -> tuple[list[_TreeRow], str, bool]:
+    """
+    Load a spawn tree with *load_pages*, verifying a caller-supplied root.
+
+    The root check :func:`load_verified_session_tree` describes, shared by
+    the full-row and the usage-only tree reads.
+
+    :param conversation_id: The conversation whose tree is wanted.
+    :param conversation_store: Store to read from.
+    :param root_conversation_id: Caller-supplied root, treated as a hint.
+    :param load_pages: Reads every member of the tree under a given root,
+        returning ``(rows, paged)``.
+    :returns: ``(rows, root, paged)`` — the members, the root they came
+        from, and whether the read paged.
+    """
     if root_conversation_id is None:
         conv = conversation_store.get_conversation(conversation_id)
         if conv is None:
-            return VerifiedSessionTree([], conversation_id, False)
+            return [], conversation_id, False
         root_conversation_id = conv.root_conversation_id
-        rows, paged = _load_tree_pages(root_conversation_id, conversation_store)
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
+        rows, paged = load_pages(root_conversation_id, conversation_store)
+        return rows, root_conversation_id, paged
 
-    rows, paged = _load_tree_pages(root_conversation_id, conversation_store)
+    rows, paged = load_pages(root_conversation_id, conversation_store)
     if any(c.id == conversation_id for c in rows):
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
+        return rows, root_conversation_id, paged
     # Not in the tree the supplied root produced: either this conversation
     # is gone, or it now lives in a different tree. Resolve it once.
     conv = conversation_store.get_conversation(conversation_id)
     if conv is None:
-        return VerifiedSessionTree([], root_conversation_id, paged)
+        return [], root_conversation_id, paged
     if conv.root_conversation_id == root_conversation_id:
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
-    rows, paged = _load_tree_pages(conv.root_conversation_id, conversation_store)
-    return VerifiedSessionTree(rows, conv.root_conversation_id, paged)
+        return rows, root_conversation_id, paged
+    rows, paged = load_pages(conv.root_conversation_id, conversation_store)
+    return rows, conv.root_conversation_id, paged
 
 
 def _sum_subtree_usage(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> dict[str, Any]:
     """
@@ -1540,8 +1604,8 @@ def _sum_subtree_usage(
     conversation id. See :func:`load_session_usage` for the shape of the
     returned dict.
 
-    :param tree: All conversations in the spawn tree (from
-        :func:`_load_tree_conversations`); order-independent.
+    :param tree: All members of the spawn tree, as full rows or as
+        :class:`SpawnTreeUsage`; order-independent.
     :param conversation_id: The subtree root to sum from.
     :returns: Summed usage dict (see :func:`load_session_usage`).
     """
@@ -1719,8 +1783,63 @@ def _load_tree_pages(
     return convs, pages > 1
 
 
+def _load_tree_usage_pages(
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+) -> tuple[list[SpawnTreeUsage], bool]:
+    """
+    Page through a spawn tree's hierarchy and usage, reporting whether it paged.
+
+    Reads :meth:`ConversationStore.list_spawn_tree_usage_page` when the store
+    offers it, and otherwise lists full rows with :func:`_load_tree_pages`.
+
+    :param root_conversation_id: The tree's root conversation id.
+    :param conversation_store: Store to read from.
+    :returns: ``(rows, paged)`` as :func:`_load_tree_pages` returns them.
+    """
+    loaded = _read_tree_usage_pages(root_conversation_id, conversation_store)
+    if loaded is not None:
+        return loaded
+    rows, paged = _load_tree_pages(root_conversation_id, conversation_store)
+    return [SpawnTreeUsage(c.id, c.parent_conversation_id, c.session_usage) for c in rows], paged
+
+
+@restart_on_stale_cursor
+def _read_tree_usage_pages(
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+) -> tuple[list[SpawnTreeUsage], bool] | None:
+    """
+    Page a tree through the store's usage read, or report that it has none.
+
+    A store that declines partway through also yields ``None``, so the caller
+    lists the whole tree again instead of combining two reads. A cursor that
+    leaves the tree mid-walk restarts the walk, as in :func:`_load_tree_pages`.
+
+    :param root_conversation_id: The tree's root conversation id.
+    :param conversation_store: Store to read from. Test doubles that predate
+        the read are treated as declining it.
+    :returns: ``(rows, paged)``, or ``None`` when the store declines.
+    """
+    read_page = getattr(conversation_store, "list_spawn_tree_usage_page", None)
+    if read_page is None:
+        return None
+    rows: list[SpawnTreeUsage] = []
+    after: str | None = None
+    pages = 0
+    while True:
+        page = read_page(root_conversation_id, limit=_SUBTREE_USAGE_PAGE_SIZE, after=after)
+        if page is None:
+            return None
+        pages += 1
+        rows.extend(page.data)
+        if not page.has_more or page.last_id is None:
+            return rows, pages > 1
+        after = page.last_id
+
+
 def _subtree_conversation_ids(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> set[str]:
     """
@@ -1757,7 +1876,7 @@ def _subtree_conversation_ids(
 
 
 def ancestor_ids_from_tree(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> list[str]:
     """

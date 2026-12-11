@@ -504,6 +504,11 @@ class TestHooksConfig:
         payload = json.loads(path.read_text())
         assert "omnigent" in payload["mcpServers"]
 
+    def test_mcp_config_auto_approves_self_compaction(self, tmp_path: Path) -> None:
+        config = cursor_native_bridge.build_mcp_config(tmp_path / "bridge")
+
+        assert "sys_session_compact" in config["mcpServers"]["omnigent"]["autoApprove"]
+
 
 class TestMcpBridgeConfigSecureDir:
     """``bridge.json`` holds a relay bearer token, so its tree must be owner-only."""

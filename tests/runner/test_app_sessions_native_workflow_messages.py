@@ -124,6 +124,8 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
     hc = _ScriptedHarnessClient(
         [
             _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.heartbeat", "input_held": True}),
+            _sse({"type": "response.heartbeat"}),
             _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
         ]
     )
@@ -131,6 +133,7 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
         process_manager=_FakeProcessManager(hc),  # type: ignore[arg-type]
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
+    session_id = "a" * 32
     identity = {
         "input_stable_id": "a" * 32,
         "pending_id": "pending_" + "b" * 32,
@@ -139,7 +142,7 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
     }
     async with _runner_client(app) as client:
         response = await client.post(
-            "/v1/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/events",
+            f"/v1/sessions/{session_id}/events",
             json={
                 "type": "message",
                 "role": "user",
@@ -152,12 +155,17 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
         )
         assert response.status_code == 202
         for _ in range(200):
-            if hc.posted_bodies:
+            if hc.posted_bodies and not app.state.active_turns:
                 break
             await asyncio.sleep(0.01)
     assert len(hc.posted_bodies) == 1
     request = MessageEvent.model_validate(hc.posted_bodies[0]).to_create_request()
     assert request.model_dump(include=set(identity)) == identity
+    queue = app.state.session_event_queues[session_id]
+    published = [queue.get_nowait() for _ in range(queue.qsize())]
+    held, plain = [event for event in published if event["type"] == "response.heartbeat"]
+    assert {key: held.get(key) for key in identity} == identity
+    assert not set(identity) & set(plain)
 
 
 def _build_blocking_app(

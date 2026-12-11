@@ -99,6 +99,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Equivalent model-ID spellings use the catalog's display name consistently,
   including case, gateway-prefix, and version-punctuation differences; context
   variants keep their own labels and checked rows, including in side chats.
+  ACP sessions (`acp:` agents and builtin ACP harnesses such as Antigravity ACP)
+  list the deployment's curated models when there are any, else the models the
+  agent itself offers, available after its first successful turn.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
   Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
   change (the pill keeps the applied level).
@@ -123,10 +126,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
-- `project-factory-slack-links`: Project settings show **Slack channels · Beta**
-  only to the project owner when Factory and beta storage are available. The
-  owner can page through linked channels and link or unlink one immediately,
-  independently of the project form. Conflicts and other failures retain the
+- `project-factory-slack-links`: Connections → **Manage channel links** shows
+  **Slack channels · Beta** only to the project owner when Factory and beta storage
+  are available. The owner can page through linked channels and link or unlink
+  one immediately. Conflicts and other failures retain the
   current list and form draft; unavailable or older servers make no Slack-link
   request.
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
@@ -317,8 +320,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `at-mentions`: a bare `@` in the in-session or new-session composer shows a
   "Sessions" row. Opening it (click, Enter, Tab or →) shows a "Subagents" row
   for the current session's subagents, then every other session the sidebar
-  has loaded; Back or Esc goes up one level. In native coding-agent sessions workspace files and folders sit
-  below the Sessions row. Typing lists the top matching sessions inline above
+  has loaded; Back or Esc goes up one level. For native coding agents and custom
+  ACP agents explicitly enabled on the selected host (`workspace_file_mentions: true`
+  in the agent's config; restart the host to advertise changes), workspace files and folders
+  sit below the Sessions row. Typing lists the top matching sessions inline above
   the files and, after a short pause, searches session titles and the
   workspace. Picking a row puts a
   pill-styled `@name` token in the sentence; Backspace deletes a token whole, and
@@ -413,10 +418,20 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
+- `rate-limited-send`: a message the server refuses with a rate limit (429)
+  stays in the transcript as the user's own pending message, with a spinner and
+  "Rate limited, retrying in N s", and sends again by itself after the server's
+  wait. Messages sent after it wait behind it, in order. If the limit outlasts
+  its resends (about a minute), it reads "Rate limited: not sent." with Retry.
+  Remove drops it at any point. The session isn't marked as errored. The same
+  holds in side chats and grid panes.
 - `offline-draft`: while a session is unreachable (host offline or runner
   stranded, and not a host that reconnects on send), the message box stays
   editable and keeps its draft; only Send is disabled, and Enter, Mod+Enter and
   slash-menu commands refuse to send until the session reconnects.
+- `agent-pending-draft`: while a session's agent binding is still resolving
+  ("Waiting for agents…"), the message box and its reply-quote text stay
+  editable and selectable; only sending waits for the agent.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
   Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
@@ -574,9 +589,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   box (stop it with the macOS Dictation controls), and other platforms show no
   button. A side chat's composer ("Ask a side question...") shows the same
   button under the same rule; the shortcut belongs to the main composer.
-- Type `@` mid-sentence and pick a session, a subagent of this session, or (in a
-  native coding-agent session) a file or folder; the pick becomes a pill in the
-  sentence. Send it, then click the session pill in the sent message to open
+- Type `@` mid-sentence and pick a session, a subagent of this session, or (for a
+  native coding agent or a custom ACP agent enabled on this host) a file or folder;
+  the pick becomes a pill in the sentence. Send it, then click the session pill in the sent message to open
   that session. From the file viewer, **Attach to agent** adds a file token to
   the end of the draft.
 - Send while the agent is working to queue a message, then steer it.
@@ -590,6 +605,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - With an unreachable session, type a message: the box accepts it, Send
   stays disabled, Enter shows "The session is offline. Reconnect it to send."
   and the draft remains; once reconnected, Send delivers it.
+- While a session shows "Waiting for agents…", type and select text in a draft
+  with reply quotes: the box accepts it, Send stays disabled, and Enter says to
+  try again; once the agent resolves, Send delivers the draft.
 - Type `/n`, press Tab to complete `/new`, then Enter to open the new-session
   page in the same project. Selecting **/new** in Commands also opens it.
 - In a claude-sdk session, type `/cl` and click **/clear**, or type the whole
@@ -618,9 +636,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 - Choose **+ → Browser** to open a Browser soft tab and navigate to a page. Use
   Annotate to click an element and type an instruction, or Draw to mark up the
-  page and add a note, then send. Where they're unavailable (older shells),
+  page and add a note, then send. In a narrow pane they are under **More
+  tools**; on a React page, **Parent component** in Annotate steps the pick out
+  to the component around the element. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
   floating popup, and use Send or Enter.
+- With the `chrome_browser` feature on, the session's **Chrome browser** tab has
+  the same Draw (no Annotate) over a still of its page, sent through the same
+  outbox; see `chrome-browser-draw` in [the Chrome browser map](chrome-browser.md).
 - Change Settings → Always steer (on by default) to choose whether
   busy-session Design-mode follow-ups queue or send immediately. Existing queued
   messages retain FIFO ordering. Annotate/Draw requests ignore it: they wait above
@@ -700,8 +723,8 @@ and opens the composer with its prompt`).
 - Open a project's actions menu in the sidebar → **Project settings**, pick
   Claude Code, Codex, or Pi as the agent, then set **Model** and **Effort**.
   Click **New session in project** and check the pill shows both.
-- As the project owner with Factory and beta storage enabled, open **Project
-  settings** and use **Slack channels · Beta** to page, link and unlink. Confirm
+- As the project owner with Factory and beta storage enabled, open **Connections
+  → Manage channel links** to page through, link and unlink Slack channels. Confirm
   changes save immediately and a channel-claim conflict preserves every field.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session

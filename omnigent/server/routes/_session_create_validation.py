@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
@@ -30,6 +31,7 @@ from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.spec import AgentSpec
 
 _logger = logging.getLogger(__name__)
 
@@ -323,6 +325,30 @@ def _saved_managed_repository(config: dict[str, Any]) -> str | None:
     return parsed.url if parsed.branch is None else f"{parsed.url}#{parsed.branch}"
 
 
+def validate_acp_spec_models(
+    spec: AgentSpec, model_override: str | None = None, harness_override: str | None = None
+) -> None:
+    """Validate portable model choices; the runner validates its local ACP default."""
+    from dataclasses import replace
+
+    from omnigent.models.model_catalog import validate_acp_model
+
+    if harness_override:
+        spec = replace(
+            spec,
+            executor=replace(
+                spec.executor, config={**spec.executor.config, "harness": harness_override}
+            ),
+        )
+    default_model = spec.executor.model
+    if not default_model:
+        embedded = spec.executor.config.get("acp_agent")
+        if isinstance(embedded, dict):
+            default_model = embedded.get("model")
+    validate_acp_model(spec, default_model)
+    validate_acp_model(spec, model_override)
+
+
 def validate_session_model_metadata(
     *,
     model_override: str | None,
@@ -477,6 +503,59 @@ def _require_absolute_host_workspace(workspace: str | None) -> str:
         raise OmnigentError(
             "workspace must be an absolute path starting with /",
             code=ErrorCode.INVALID_INPUT,
+        )
+    return workspace
+
+
+def _project_uses_managed_runtime(config: Mapping[str, Any]) -> bool:
+    """Whether a project provisions its workspace instead of naming a connected host."""
+    return config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
+
+
+def factory_project_runtime_target(config: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """Return the fields that choose a Factory project's runtime target."""
+    return (config.get("host_type"), config.get("host_id"), config.get("workspace"))
+
+
+async def validate_factory_project_runtime_config(
+    config: Mapping[str, Any],
+    *,
+    user_id: str | None,
+    host_store: Any | None,
+) -> str | None:
+    """Validate the saved runtime target for a Factory project.
+
+    Managed projects provision their own workspace. Connected-host projects
+    require one owned host and one absolute directory path. Runtime-unchanged settings
+    edits skip this helper at the route boundary; launch still verifies the live path.
+
+    :returns: The canonical connected-host workspace, or ``None`` for managed projects.
+    """
+    if _project_uses_managed_runtime(config):
+        return None
+
+    host_id = config.get("host_id")
+    workspace = config.get("workspace")
+    if not isinstance(host_id, str) or not host_id.strip():
+        raise OmnigentError(
+            "Factory projects need a host and a working directory on it",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise OmnigentError(
+            "Choose a working directory on the selected host",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    workspace = _require_absolute_host_workspace(workspace)
+    if host_store is not None:
+        from omnigent.server.routes._host_launch import resolve_host_owner
+
+        await asyncio.to_thread(
+            resolve_host_owner,
+            user_id=user_id,
+            host_id=host_id,
+            host_store=host_store,
         )
     return workspace
 

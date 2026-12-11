@@ -6,7 +6,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 
 export const FACTORY_WATCHER_SETTINGS_MESSAGE =
-  "This automation is run by the project's Slack link. Use Project Settings to pause, resume, repair or unlink it.";
+  "This automation is run by the project's Slack link. Use Connections to pause, resume, repair or unlink it.";
 
 const ordinary = { restricted: false, canRun: true };
 const unavailable = { restricted: true, canRun: false };

@@ -14,6 +14,7 @@ import httpx
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
+from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_provenance import with_execution_source
@@ -229,6 +230,7 @@ class RunnerSessionInitializer:
             resume_interrupted_turn,
         )
         task = self._tasks.get(key)
+        agent = None
         if task is None and self._agent_store is not None:
             async with store_slots or nullcontext():
                 agent = await asyncio.to_thread(self._agent_store.get, agent_id)
@@ -271,6 +273,11 @@ class RunnerSessionInitializer:
                 recovery_id=recovery_id,
                 recovery_prompt=recovery_prompt,
                 require_recovery_admission=trigger == "host_recovery",
+                # The same value the turn routes stamp, so the runner's first turn
+                # keeps the spec this init loads.
+                agent_revision=mcp_selection_revision(agent.bundle_location, conversation.labels)
+                if agent is not None
+                else None,
             )
 
             async def post_session_init() -> httpx.Response:

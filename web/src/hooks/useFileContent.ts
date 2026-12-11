@@ -15,7 +15,7 @@ import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
-import { apiErrorFromResponse } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import {
   browseLocationBase,
   browseLocationSegment,
@@ -135,7 +135,7 @@ export async function fetchFileContentViaRest(
   query: { scope?: FileReadScope } = {},
 ): Promise<FileContentResponse> {
   const res = await authenticatedFetch(workspaceFileUrl(conversationId, path, query), { signal });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status, null);
   // Older servers ignore scope; automatic previews must fail closed there.
   if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
     throw new Error("Workspace-constrained file reads are unavailable");

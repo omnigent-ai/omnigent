@@ -46,6 +46,7 @@ import {
   useQueries,
   useQuery,
   useQueryClient,
+  type QueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useReducer, useSyncExternalStore } from "react";
 import {
@@ -57,6 +58,11 @@ import {
 } from "@/lib/pullRequestReviewThreads";
 import type { GitProviderDisplay } from "@/lib/gitProviders";
 import { authenticatedFetch } from "@/lib/identity";
+import {
+  ASSOCIATION_REPLY,
+  isAssociationReply,
+  withListedPullRequests,
+} from "@/lib/sessionPullRequestReply";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
   isRunnerUnavailable503,
@@ -288,6 +294,8 @@ export interface PullRequestInfo {
   prs?: PullRequestAssociation[];
   selected_pr_url?: string;
   tracking_available?: boolean;
+  /** `"association"` on a link or unlink answer that lists only the session's PRs. */
+  reply?: typeof ASSOCIATION_REPLY;
   /** False only when this isn't a git repo (see reason); the diff needs one. */
   available: boolean;
   /** Why unavailable — see {@link PullRequestUnavailableReason}. */
@@ -1225,7 +1233,7 @@ export async function updateSessionPr(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, reply: ASSOCIATION_REPLY }),
     },
   );
   if (!response.ok) throw await errorFromResponse(response);
@@ -1240,29 +1248,68 @@ export function useUpdateSessionPr(conversationId: string) {
     mutationFn: (body: { url: string; action: "attach" | "remove" }) =>
       updateSessionPr(conversationId, body),
     onSuccess: async (info, body) => {
-      await queryClient.cancelQueries({ queryKey: ["github-info", conversationId] });
-      // An attach reply reads only that PR; attaching doesn't change the workspace's repo.
-      const workspaceRepo = queryClient.getQueryData<PullRequestInfo>([
-        "github-info",
-        conversationId,
-      ])?.workspace_repo;
-      queryClient.setQueryData(
-        ["github-info", conversationId],
-        info.workspace_repo || !workspaceRepo ? info : { ...info, workspace_repo: workspaceRepo },
+      const infoKey = ["github-info", conversationId];
+      const keepsRemovedEntry = (query: Query) =>
+        body.action !== "remove" || query.queryKey[2] !== body.url;
+      // Reads the cancel below interrupts; a short answer redoes only these.
+      const interrupted = new Set(
+        queryClient
+          .getQueryCache()
+          .findAll({ queryKey: infoKey, fetchStatus: "fetching" })
+          .map((query) => query.queryHash),
       );
-      if (info.selected_pr_url) {
-        queryClient.setQueryData(["github-info", conversationId, info.selected_pr_url], info);
+      await queryClient.cancelQueries({ queryKey: infoKey });
+      if (isAssociationReply(info) && info.prs) {
+        // Only the list changed, so no PR's details are read again; a new PR's own query reads
+        // its details, and the removed PR's entry stays until the panel switches selection.
+        const prs = info.prs;
+        for (const query of queryClient
+          .getQueryCache()
+          .findAll({ queryKey: infoKey, predicate: keepsRemovedEntry })) {
+          const previous = query.state.data as PullRequestInfo | undefined;
+          if (!previous) continue;
+          // The details are as old as before; a newer stored state must still win over them.
+          queryClient.setQueryData(query.queryKey, withListedPullRequests(previous, prs), {
+            updatedAt: query.state.dataUpdatedAt,
+          });
+        }
+        if (interrupted.size > 0) {
+          void queryClient.invalidateQueries({
+            queryKey: infoKey,
+            predicate: (query) => interrupted.has(query.queryHash) && keepsRemovedEntry(query),
+          });
+        }
+        return;
       }
-      if (body.action === "remove") {
-        // Keep the observer's key populated until the panel switches selection.
-        queryClient.setQueryData(["github-info", conversationId, body.url], info);
-      }
-      queryClient.invalidateQueries({
-        queryKey: ["github-info", conversationId],
-        predicate: (query) => body.action !== "remove" || query.queryKey[2] !== body.url,
-      });
+      if (!isAssociationReply(info)) writeFullUpdateReply(queryClient, conversationId, info, body);
+      void queryClient.invalidateQueries({ queryKey: infoKey, predicate: keepsRemovedEntry });
     },
   });
+}
+
+/** Cache a full answer from an older server or host, which read the panel again itself. */
+function writeFullUpdateReply(
+  queryClient: QueryClient,
+  conversationId: string,
+  info: PullRequestInfo,
+  body: { url: string; action: "attach" | "remove" },
+) {
+  // An attach reply reads only that PR; attaching doesn't change the workspace's repo.
+  const workspaceRepo = queryClient.getQueryData<PullRequestInfo>([
+    "github-info",
+    conversationId,
+  ])?.workspace_repo;
+  queryClient.setQueryData(
+    ["github-info", conversationId],
+    info.workspace_repo || !workspaceRepo ? info : { ...info, workspace_repo: workspaceRepo },
+  );
+  if (info.selected_pr_url) {
+    queryClient.setQueryData(["github-info", conversationId, info.selected_pr_url], info);
+  }
+  if (body.action === "remove") {
+    // Keep the observer's key populated until the panel switches selection.
+    queryClient.setQueryData(["github-info", conversationId, body.url], info);
+  }
 }
 
 export interface PullRequestRepoLabels {

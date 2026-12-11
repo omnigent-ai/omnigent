@@ -362,9 +362,13 @@ export function useResizablePanel(
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
       "aria-label": bounds?.label ?? "Resize panel",
-      "aria-valuemin": bounds ? Math.round(minimum) : undefined,
-      "aria-valuemax": bounds ? Math.round(maximum) : undefined,
-      "aria-valuenow": bounds ? Math.round(resolvedWidth) : undefined,
+      "aria-valuemin": Math.round(minimum),
+      // Unbounded outside a window, so there is no finite maximum to report. A minimum above the
+      // window's maximum wins the clamp, so the reported maximum is raised to match it.
+      "aria-valuemax": Number.isFinite(maximum)
+        ? Math.round(Math.max(maximum, minimum))
+        : undefined,
+      "aria-valuenow": Math.round(resolvedWidth),
       tabIndex: 0,
     },
     /** Whether the resize handle should be visible (desktop only). */

@@ -2,8 +2,8 @@
 
 Release feature defaults can be overridden by comma-separated names in
 ``OMNIGENT_FEATURES``; prefix a name with ``-`` to disable it. Values are
-resolved once when an application, route factory or runner resource registry
-is built, giving each one an immutable snapshot.
+returned as immutable snapshots. Application and registry instances may retain
+one, while launch-time gates resolve a fresh snapshot for each launch.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
     SANDBOX_PROFILES = "sandbox_profiles"
+    DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
@@ -42,12 +43,14 @@ class Feature(StrEnum):
     IMPORT_REVIEW = "import_review"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
+    CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
     WORKSPACE_CONTENT_SEARCH = "workspace_content_search"
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
+    AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
@@ -74,16 +77,23 @@ class Feature(StrEnum):
     CHROME_BROWSER = "chrome_browser"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
+    SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
+    REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
+    HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
+    SERVING_CAPACITY = "serving_capacity"
+    SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
 
 
 class FeatureIntent(StrEnum):
@@ -109,6 +119,47 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
+        description="Check and reactivate registered Daytona snapshots before sandbox creation",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.HOST_SAVED_INPUT_SCAN,
+        description=(
+            "Turning this off pauses saved-input delivery through the host path, "
+            "including newly saved inputs, until it is turned back on"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SERVING_CAPACITY,
+        description=(
+            "Share identical in-flight polling reads and let automations wait "
+            "for a reconnecting host"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SAVED_MESSAGE_DELIVERY,
+        description=(
+            "Use the newer saved-message delivery: bounded recovery, receipts, retries "
+            "and session-status handling"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.CODEX_PLAN_AT_LAUNCH,
         description="Start Codex in Plan mode with host compatibility checks",
@@ -198,6 +249,20 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.27.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_DEFERRED_STARTS,
+        description=(
+            "Defer an automation run whose runner a rate limit kept from connecting while "
+            "its host reported it alive: it starts again after a growing, jittered wait, "
+            "for up to 30 minutes, with or without retries. Safe beside older database "
+            "schedulers: one that claims a deferred run cancels it past max_retries or "
+            "starts it at once, as it does any retry, and never runs it twice"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATION_OVERLAP_MODE,
@@ -337,6 +402,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
+        feature=Feature.CLAUDE_EMPTY_STDIN_SHELL,
+        description=(
+            "Run Claude's Bash commands through a packaged wrapper with empty stdin, "
+            "so a command that reads input ends at once"
+        ),
+        owner="runner",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.WORKSPACE_CONTENT_SEARCH,
         description="Search workspace file contents through the session runner",
         owner="web",
@@ -438,6 +514,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.27.0",
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_SHARING,
+        description=(
+            "Sharing spaces and their templates with people and groups. Off refuses new grants "
+            "and hides template links; existing grants, listing and revoking still work"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.QUICK_PICK_PALETTE,
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
@@ -475,6 +562,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         follows=Feature.WORKSPACE_SIDEBAR_V2,
     ),
     FeatureDefinition(
+        feature=Feature.REDUCED_UI_POLLING,
+        description="Pause hidden-tab polls and slow healthy sidebar polling during live updates",
+        owner="web",
+        review_by_release="0.32.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.SHARED_SESSION_UPDATES_SOCKET,
         description="Share one session-updates WebSocket between a browser's tabs",
         owner="web",
@@ -503,6 +597,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
         frontend_visible=False,
         follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_OUTBOX_ELECTION,
+        description="Elect a timed notification scanner where replicas can save remote turns",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_OWNER_HANDOFFS,
@@ -551,6 +652,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMPARISON_PATCH_DIFFS,
+        description=(
+            "Show the Changes review's diffs from the host's patch of the comparison, "
+            "reading whole files only to expand them"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
+        default_enabled=True,
     ),
 )
 

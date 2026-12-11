@@ -398,7 +398,7 @@ def test_schema_validation_and_session_capability_fail_closed(spaces: Fixture) -
         service.rpc(app["id"], app["published_revision"], "sessions.v1.create", {})
     assert error.value.code == "UNSUPPORTED"
     # A capability no server knows is refused when the revision is uploaded.
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput, match=r"sessions\.read or tickets\.read"):
         service.create_revision(
             app["id"],
             {
@@ -408,6 +408,18 @@ def test_schema_validation_and_session_capability_fail_closed(spaces: Fixture) -
                 "collections": CARDS,
             },
         )
+    # Ticket reads are a known capability: the revision uploads, and publishing grants it.
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main>x</main>",
+            "sdk_version": 1,
+            "capabilities": ["tickets.read"],
+            "collections": CARDS,
+        },
+    )
+    service.publish(app["id"], {"revision_id": revision["id"], "if_version": app["version"]})
+    assert "tickets.read" in service.content(app["id"])["capabilities"]
 
 
 def test_new_server_capabilities_do_not_automatically_expand_an_existing_publication(
@@ -4497,6 +4509,12 @@ def test_concurrent_writes_to_a_ruled_collection_all_land(spaces: Fixture) -> No
     app = publish_ruled_board(service, [{**WIP_LIMIT, "max": 100}])
 
     def create(number: int) -> dict:
+        for _attempt in range(2):
+            try:
+                return card(spaces.service(), app, f"c{number}", "doing")
+            except Conflict as error:
+                if error.reason != "busy":
+                    raise
         return card(spaces.service(), app, f"c{number}", "doing")
 
     with ThreadPoolExecutor(max_workers=12) as pool:

@@ -63,7 +63,9 @@ export function refusalForTab(tab: WorkspaceTab): string {
       return "That tab shows a side chat.";
     case "agent":
       return "That tab shows an agent.";
+    case "space":
+      return "That tab shows a space.";
     default:
-      return "That tab can't show a shell, chat, agent or web page.";
+      return "That tab can't show a shell, chat, agent, space or web page.";
   }
 }

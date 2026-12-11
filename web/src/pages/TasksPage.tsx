@@ -35,6 +35,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { useOmnigentAnalytics, useOmnigentPageView } from "@/lib/analytics";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { AutomationListPaletteCommands } from "@/components/scheduled/automationListPaletteCommands";
@@ -329,16 +330,24 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   }
 
   function handlePauseToggle(task: ScheduledTask) {
+    const resume = task.state === "paused";
     withWatcherCheck(task, () =>
-      updateMutation.mutate({
-        id: task.id,
-        input: { state: task.state === "paused" ? "active" : "paused" },
-      }),
+      updateMutation.mutate(
+        { id: task.id, input: { state: resume ? "active" : "paused" } },
+        {
+          onError: (err) =>
+            showActionFailed(resume ? "resume the automation" : "pause the automation", err),
+        },
+      ),
     );
   }
 
   function handleDelete(task: ScheduledTask) {
-    withWatcherCheck(task, () => deleteMutation.mutate(task.id));
+    withWatcherCheck(task, () =>
+      deleteMutation.mutate(task.id, {
+        onError: (err) => showActionFailed("delete the automation", err),
+      }),
+    );
   }
 
   function handleRunNow(task: ScheduledTask) {

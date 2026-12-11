@@ -105,24 +105,40 @@ def test_legacy_documents_derive_their_initial_and_end_stages() -> None:
 
 
 @pytest.mark.parametrize(
-    ("instructions", "fits"),
-    [("i", True), ("漢", False)],
-    ids=["maximum-plain", "escaped-overflow"],
+    ("instructions", "name_length", "case_collision", "fits"),
+    [
+        ("i" * 500, 60, False, True),
+        ("漢" * 500, 60, False, False),
+        ("i" * 501, 60, False, False),
+        ("i" * 500, 61, False, False),
+        ("i" * 500, 60, True, False),
+    ],
+    ids=[
+        "maximum-plain",
+        "escaped-overflow",
+        "instructions-too-long",
+        "name-too-long",
+        "case-insensitive-names",
+    ],
 )
-def test_stage_document_storage_capacity(instructions: str, fits: bool) -> None:
-    """Plain maximum-sized stages fit; escaped documents must stay within the storage budget."""
+def test_stage_document_storage_capacity(
+    instructions: str, name_length: int, case_collision: bool, fits: bool
+) -> None:
+    """Stage text and escaped storage stay bounded, with names unique regardless of case."""
     document = {
         "stages": [
             {
                 "id": f"s{index:02d}" + "x" * 60,
-                "name": f"{index:02d}" + "n" * 58,
-                "instructions": instructions * 500,
+                "name": f"{index:02d}" + "n" * (name_length - 2),
+                "instructions": instructions,
                 "color": "purple",
                 "icon": "clipboard-list",
             }
             for index in range(STAGES_MAX)
         ]
     }
+    if case_collision:
+        document["stages"][1]["name"] = document["stages"][0]["name"].upper()
     if fits:
         assert len(validate_stages(document).stages) == STAGES_MAX
     else:

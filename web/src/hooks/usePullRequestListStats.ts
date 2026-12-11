@@ -639,6 +639,25 @@ export function withKnownStats(
   return { status: "ready", byUrl, gaps };
 }
 
+/**
+ * The stats read with each row's PR-read stats under it: the stats read wins for a row it
+ * answered. The list sorts by them only once the read is ready, or every row has stats.
+ */
+export function withReportedStats(
+  read: PullRequestListStatsResult,
+  reported: ReadonlyMap<string, PullRequestListStats>,
+  urls: readonly string[],
+): PullRequestListStatsResult {
+  if (!reported.size) return read;
+  const byUrl = new Map(reported);
+  for (const [url, stats] of read.byUrl) byUrl.set(url, stats);
+  // A row showing its size has no gap to explain.
+  const gaps = new Map([...read.gaps].filter(([url]) => !byUrl.has(url)));
+  const everyRow = urls.length > 0 && urls.every((url) => byUrl.has(url));
+  const waiting = read.status === "loading" || read.status === "unsupported";
+  return { ...read, status: waiting && everyRow ? "ready" : read.status, byUrl, gaps };
+}
+
 /** Whether two stats results show the same: the same status, and the same values for each row. */
 export function sameListStatsResult(
   left: PullRequestListStatsResult,

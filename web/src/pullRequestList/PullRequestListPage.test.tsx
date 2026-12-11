@@ -530,6 +530,20 @@ vi.mock("@/lib/clipboard", async (importOriginal) => ({
   },
 }));
 
+// The rows' read-ahead, off unless a test hands the list a controller to watch.
+const rowReadAhead = vi.hoisted(() => ({
+  controller: null as null | {
+    pointerEnter: (url: string) => void;
+    pointerLeave: (url: string) => void;
+    focus: (url: string | null) => void;
+    endAll: () => void;
+  },
+}));
+vi.mock("@/pullRequestList/usePullRequestRowReadAhead", () => ({
+  usePullRequestRowReadAhead: ({ hostAvailable }: { hostAvailable: boolean }) =>
+    hostAvailable ? rowReadAhead.controller : null,
+}));
+
 vi.mock("@/shell/usePullRequestListEntries", () => ({
   usePullRequestListEntries: (
     props: PullRequestListProps,
@@ -1544,6 +1558,59 @@ describe("PullRequestListPage", () => {
     expect(rowNamed("Try a new layout")).toHaveClass("active");
     await user.keyboard("k{Enter}");
     expect(onSelect).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/1", "here");
+  });
+
+  describe("reading rows ahead", () => {
+    const controller = {
+      pointerEnter: vi.fn(),
+      pointerLeave: vi.fn(),
+      focus: vi.fn(),
+      endAll: vi.fn(),
+    };
+    beforeEach(() => {
+      for (const method of Object.values(controller)) method.mockClear();
+      rowReadAhead.controller = controller;
+    });
+    afterEach(() => {
+      rowReadAhead.controller = null;
+    });
+
+    it("rests the keyboard on the active row only while the list has focus", async () => {
+      const user = userEvent.setup();
+      const { grid } = renderList();
+      expect(controller.focus).not.toHaveBeenCalledWith(expect.any(String));
+      act(() => grid.focus());
+      expect(controller.focus).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/1");
+      await user.keyboard("j");
+      expect(controller.focus).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/3");
+      act(() => grid.blur());
+      expect(controller.focus).toHaveBeenLastCalledWith(null);
+    });
+
+    it("leaves the keyboard off a row that becomes active while focus is outside the list", () => {
+      const props = { selectedUrl: "https://github.com/acme/app/pull/1" };
+      const view = renderList(props);
+      // Stepping to another PR beside the list moves its active row, with focus elsewhere.
+      props.selectedUrl = "https://github.com/acme/app/pull/3";
+      view.rerender();
+      expect(rowNamed("Try a new layout")).toHaveClass("active");
+      expect(controller.focus).not.toHaveBeenCalledWith("https://github.com/acme/app/pull/3");
+      expect(controller.focus).not.toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
+    });
+
+    it("picks up a pointer still on its row once the host can answer again", () => {
+      const props = { hostOffline: false };
+      const view = renderList(props);
+      const url = "https://github.com/acme/app/pull/1";
+      fireEvent.pointerOver(rowFor(url));
+      expect(controller.pointerEnter).toHaveBeenCalledTimes(1);
+      props.hostOffline = true;
+      view.rerender();
+      props.hostOffline = false;
+      view.rerender();
+      expect(controller.pointerEnter).toHaveBeenCalledTimes(2);
+      expect(controller.pointerEnter).toHaveBeenLastCalledWith(url);
+    });
   });
 
   it("filters from / and clears the filter, then leaves the field, with Escape", async () => {

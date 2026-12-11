@@ -286,6 +286,7 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.network: str | None = None
         self.host_ports: list[int] | None = None
         # Daytona ctor wiring (captured by install_fake_daytona_launcher).
+        self.snapshot: str | None = None
         self.cpu: int | None = None
         self.memory: int | None = None
         self.disk: int | None = None
@@ -477,6 +478,7 @@ def install_fake_daytona_launcher(
     def _ctor(
         *,
         image: str | None = None,
+        snapshot: str | None = None,
         env: list[str] | None = None,
         cpu: int | None = None,
         memory: int | None = None,
@@ -489,6 +491,7 @@ def install_fake_daytona_launcher(
         fake.image = image
         fake.env = env
         fake.cpu = cpu
+        fake.snapshot = snapshot
         fake.memory = memory
         fake.disk = disk
         fake.auto_stop_minutes = auto_stop_minutes

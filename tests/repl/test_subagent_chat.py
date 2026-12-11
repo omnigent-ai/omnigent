@@ -305,9 +305,11 @@ class _ChatSessions:
         self.bind_runner_calls.append(session_id)
         return _snapshot(session_id)
 
-    async def stream(self, session_id: str):  # type: ignore[no-untyped-def]
+    async def stream(self, session_id: str, *, opened: asyncio.Event | None = None):  # type: ignore[no-untyped-def]
         # Like the server, confirm the subscription; then block until a turn is
         # posted, emit one terminal idle status and park until cancelled.
+        if opened is not None:
+            opened.set()
         yield SessionHeartbeatEvent(type="session.heartbeat")
         await self._posted.wait()
         if not self._idle_delivered.is_set():
