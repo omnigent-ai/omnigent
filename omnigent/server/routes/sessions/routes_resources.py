@@ -2129,21 +2129,26 @@ def register_resources_routes(
                 conv.git_branch,
             )
 
-        await _publish_and_persist_resource_event_off_loop(
-            session_id,
-            "session.resource.deleted",
-            resource_id=terminal_id,
-            resource_type="terminal",
-            conversation_store=conversation_store,
-        )
-        await _publish_and_persist_resource_event_off_loop(
-            target_session_id,
-            "session.resource.created",
-            resource_id=payload.get("id", ""),
-            resource_type="terminal",
-            conversation_store=conversation_store,
-            resource=payload,
-        )
+        async def _announce_transfer() -> None:
+            await _publish_and_persist_resource_event_off_loop(
+                session_id,
+                "session.resource.deleted",
+                resource_id=terminal_id,
+                resource_type="terminal",
+                conversation_store=conversation_store,
+            )
+            await _publish_and_persist_resource_event_off_loop(
+                target_session_id,
+                "session.resource.created",
+                resource_id=payload.get("id", ""),
+                resource_type="terminal",
+                conversation_store=conversation_store,
+                resource=payload,
+            )
+
+        # Joined as one unit, as the back-to-back synchronous calls were: a request
+        # cancelled during the source's append still announces the target's terminal.
+        await await_joined(_announce_transfer())
         return payload
 
     @router.delete(
