@@ -79,4 +79,6 @@ def test_the_statement_compiles_for_each_dialect(dialect, expected):
     assert "INSERT INTO conversation_labels" in sql
     assert "SELECT" in sql and "FROM conversation_items" in sql
     assert expected in sql
+    # Only the upserts that report a row through RETURNING; MySQL counts affected rows instead.
+    assert ("RETURNING" in sql) is (dialect.name != "mysql")
     assert SqlConversationLabel.__tablename__ == "conversation_labels"

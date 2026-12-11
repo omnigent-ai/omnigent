@@ -777,9 +777,9 @@ def _label_from_input_statement(
     One UPSERT that copies an input's sender into a label.
 
     The sender is read from the input row itself, which must belong to the
-    conversation and have a sender. A matched row is always stamped, so the
-    statement's row count is nonzero exactly when a sender was written, on MySQL
-    too, where an unchanged value reports no affected rows.
+    conversation and have a sender. Callers decide whether a sender was written
+    from the returned key on PostgreSQL and SQLite, and from the row count on MySQL,
+    where SQLAlchemy's drivers report matched rows (``CLIENT.FOUND_ROWS``).
 
     :param dialect: SQLAlchemy dialect name, e.g. ``"sqlite"``, ``"postgresql"``
         or ``"mysql"``.
@@ -827,7 +827,7 @@ def _label_from_input_statement(
     return stmt.on_conflict_do_update(
         index_elements=["workspace_id", "conversation_id", "key"],
         set_={"value": stmt.excluded.value, "updated_at": stmt.excluded.updated_at},
-    )
+    ).returning(SqlConversationLabel.key)
 
 
 def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | None:
@@ -2407,7 +2407,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     ),
                 )
-                if result.rowcount:
+                # PostgreSQL and SQLite report the written key through RETURNING. MySQL has
+                # no RETURNING, so it counts matched rows, which SQLAlchemy's drivers do.
+                if dialect in ("mysql", "mariadb"):
+                    matched = (result.rowcount or 0) > 0
+                else:
+                    matched = result.first() is not None
+                if matched:
                     written.append(True)
                     return
             session.execute(
