@@ -153,9 +153,6 @@ class _ResumeSnapshotServerClient(NullServerClient):
         del kwargs
         if url.endswith("/labels"):
             payload: dict[str, Any] = {"labels": {}}
-        elif url == "/v1/info":
-            # Without session_rewind the history scan reads items unfiltered.
-            payload = {}
         elif self._items is not None and url == f"{self._session_url}/items":
             payload = {"data": self._items}
         else:

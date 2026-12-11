@@ -8572,25 +8572,6 @@ def _claude_legacy_launch_prompt(terminal_launch_args: list[str] | None) -> str 
     return claude_legacy_launch_prompt(terminal_launch_args)
 
 
-async def _server_advertises_session_rewind(server_client: httpx.AsyncClient) -> bool:
-    """
-    Report whether the server's ``/v1/info`` advertises ``session_rewind``.
-
-    That capability marks the items endpoint's ``type`` filter. Older servers
-    ignore the parameter and return every item type.
-
-    :param server_client: Runner→server client.
-    :returns: ``True`` only when the server says so; ``False`` on any read failure.
-    """
-    try:
-        response = await server_client.get("/v1/info", timeout=5.0)
-        response.raise_for_status()
-        info = response.json()
-    except (httpx.HTTPError, ValueError):
-        return False
-    return isinstance(info, dict) and info.get("session_rewind") is True
-
-
 async def _claude_prompt_in_history(
     server_client: httpx.AsyncClient, session_id: str, prompt: str
 ) -> bool | None:
@@ -8599,8 +8580,9 @@ async def _claude_prompt_in_history(
 
     Pages oldest-first and stops at the first match. A consumed launch prompt is
     normally the session's first user turn, so it is usually found on the first
-    page. The ``type=message`` filter keeps runs of tool-call items from being
-    paged through; the user-turn check still decides the match.
+    page. Requests only ``type=message`` items, so runs of tool-call items are not
+    paged through. Servers that predate the ``type`` parameter ignore it and return
+    every item; the user-turn check still decides the match either way.
 
     :param server_client: Runner→server client.
     :param session_id: Session id, e.g. ``"conv_abc123"``.
@@ -8610,9 +8592,7 @@ async def _claude_prompt_in_history(
     from omnigent.runner.turn_routing import _user_message_texts
 
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/items"
-    params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
-    if await _server_advertises_session_rewind(server_client):
-        params["type"] = "message"
+    params: dict[str, str | int] = {"limit": 1000, "order": "asc", "type": "message"}
     while True:
         try:
             response = await server_client.get(path, params=params, timeout=30.0)
