@@ -54,6 +54,61 @@ const navigation = {
 
 describe("Factory files", () => {
   // Persisted Edit preferences must never enable document writes or suppress comment permissions.
+  // Held HTTP reads expose link effects that otherwise miss readiness or outlive a refusal.
+  it.each(["content", "refusal"] as const)(
+    "resolves comment links only while readable after a held %s response",
+    async (held) => {
+      const state = await serve();
+      Object.assign(state.file, { filename: "notes.txt", content_type: "text/plain" });
+      state.content = held === "content" ? "" : "Release checklist before publishing";
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let pageHeld = false;
+      state.onRequest = async (request) => {
+        if (held === "content" && request.url.pathname.endsWith("/content")) await pending;
+        if (!request.url.pathname.endsWith("/comments")) return undefined;
+        const cursor = request.url.searchParams.get("after");
+        if (!cursor) return json(page([], "held"));
+        if (held === "refusal" && cursor === "held") {
+          pageHeld = true;
+          await pending;
+          return json(page([], "target"));
+        }
+        return json(page([{ ...comment, status: "addressed", body: "Delayed linked review" }]));
+      };
+      const client = mount(
+        <>
+          <ProjectFilesView projectId="project" projectName="Example" level={2} />
+          <ProjectFileViewerHost projectId="project" level={2} />
+        </>,
+        undefined,
+        ["/?artifact=file&comment=comment"],
+      );
+      if (held === "refusal") {
+        await waitFor(() => expect(pageHeld).toBe(true));
+        state.originStatus = 403;
+        await client.invalidateQueries({ queryKey: factoryKeys.fileList("project"), exact: true });
+        await screen.findByRole("heading", { name: "File" });
+      } else {
+        await waitFor(() =>
+          expect(client.getQueryState([...key, "comments"])?.status).toBe("success"),
+        );
+      }
+      await act(async () => {
+        release();
+      });
+      if (held === "content") {
+        expect(await screen.findByText("Delayed linked review")).toBeVisible();
+      } else {
+        await waitFor(() => expect(client.isFetching({ queryKey: [...key, "comments"] })).toBe(0));
+        expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(2);
+        expect(screen.queryByText("Delayed linked review")).toBeNull();
+      }
+    },
+  );
+
   it.each([
     ["notes.md", "text/markdown", false, 1],
     ["notes.md", "text/markdown", false, 2],
@@ -913,6 +968,8 @@ describe("Factory files", () => {
       expect
         .soft(screen.getByRole("link", { name: "External guide" }))
         .toHaveAttribute("href", "https://example.com/guide");
+      expect(fireEvent.click(screen.getByRole("link", { name: "External guide" }))).toBe(false);
+      expect(opened.pop()).toBe("about:blank");
       fireEvent.click(related, { ctrlKey: true });
       expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}`);
       fireEvent.click(screen.getByRole("link", { name: "Download" }));

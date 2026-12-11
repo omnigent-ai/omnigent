@@ -1237,7 +1237,7 @@ function FileViewerBody({
       (c) => c.id === commentId,
     );
     if (!comment) {
-      if (!project || !open || !projectPaging) return;
+      if (!project || !open || !projectPaging || projectReadDenied || readRecoveryPending) return;
       setLinkedCommentStatus("Finding linked comment…");
       if (projectPaging.loading) return;
       if (
@@ -1261,6 +1261,9 @@ function FileViewerBody({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    fileQuery.data,
+    projectReadDenied,
+    readRecoveryPending,
     openComments,
     addressedComments,
     linkedCommentId,
