@@ -16,6 +16,7 @@ from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.conftest import ControllableMockClient
 from tests.server.integration import test_scheduled_tasks_routes as routes_tests
 from tests.server.integration.test_scheduled_tasks_routes import (
@@ -375,3 +376,51 @@ async def test_continued_session_can_edit_only_its_own_omnigent_trigger_subscrip
         headers=_headers(),
     )
     assert not_event.status_code == 400, not_event.text
+
+
+async def test_a_subscription_update_merges_into_a_concurrent_edit(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}/trigger-subscription"
+    update = SqlAlchemyScheduledTaskStore.update
+    raced: list[bool] = []
+
+    def racing_update(self, scheduled_task_id, **kwargs):  # type: ignore[no-untyped-def]
+        if not raced and "trigger_config" in kwargs:
+            # Another edit lands between the route's read and its write.
+            raced.append(True)
+            current = self.get(scheduled_task_id)
+            update(
+                self,
+                scheduled_task_id,
+                trigger_config={**current.trigger_config, "muted_session_ids": ["s_other"]},
+            )
+        return update(self, scheduled_task_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "update", racing_update)
+    muted = await client.patch(url, json={"mute_session_ids": ["s_mine"]}, headers=_headers())
+    assert muted.status_code == 200, muted.text
+    assert muted.json()["trigger_config"]["muted_session_ids"] == ["s_mine", "s_other"]
+
+
+async def test_an_oversized_subscription_update_is_refused(client: httpx.AsyncClient) -> None:
+    created = await client.post(
+        "/v1/scheduled-tasks",
+        json=_trigger_body(
+            trigger_config={
+                **_TRIGGER,
+                "session_ids": [uuid.uuid4().hex for _ in range(128)],
+            }
+        ),
+        headers=_headers(),
+    )
+    assert created.status_code == 200, created.text
+    response = await client.patch(
+        f"/v1/scheduled-tasks/{created.json()['id']}/trigger-subscription",
+        json={"muted_session_ids": [uuid.uuid4().hex for _ in range(256)]},
+        headers=_headers(),
+    )
+    assert response.status_code == 400, response.text
+    assert "larger than" in response.text

@@ -437,6 +437,10 @@ class UpdateScheduledTaskRequest(BaseModel):
         return self
 
 
+# Tries to merge a subscription update before a run of concurrent edits is a conflict.
+_SUBSCRIPTION_UPDATE_ATTEMPTS = 3
+
+
 class UpdateTriggerSubscriptionRequest(BaseModel):
     """Body for ``PATCH /v1/scheduled-tasks/{id}/trigger-subscription``.
 
@@ -3154,30 +3158,56 @@ def create_scheduled_tasks_router(
                 )
             return parsed
 
-        current_config = _check_target(stored)
+        _check_target(stored)
+        # A project-scoped agent may not widen what an event trigger lets it hear of.
+        await require_automation_scope(
+            request, stored.session_id, stored.project_id, rrule=stored.rrule
+        )
         patch_fields = body.model_dump(exclude_unset=True)
-        try:
-            next_config = apply_trigger_subscription_update(current_config, patch_fields)
-        except (ValidationError, ValueError) as exc:
-            raise OmnigentError(
-                f"invalid trigger subscription update: {exc}", code=ErrorCode.INVALID_INPUT
-            ) from exc
-        next_trigger = next_config.model_dump(exclude_none=True)
-
-        def guard(locked: ScheduledTask) -> None:
-            _check_target(locked)
-
-        async with _task_lock(scheduled_task_id):
-            updated = await asyncio.to_thread(
-                store.update,
-                scheduled_task_id,
-                expected_schedule=stored,
-                guard=guard,
-                trigger_config=next_trigger,
+        updated: ScheduledTask | None = None
+        # Merged into the trigger as read; a concurrent edit makes the write a conflict,
+        # so the merge is redone on the trigger as it is then.
+        for attempt in range(_SUBSCRIPTION_UPDATE_ATTEMPTS):
+            current = (
+                stored
+                if attempt == 0
+                else await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
             )
-            if updated is None:
-                raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
-            session_triggers.invalidate_tasks()
+            try:
+                next_config = apply_trigger_subscription_update(
+                    _check_target(current), patch_fields
+                )
+            except (ValidationError, ValueError) as exc:
+                raise OmnigentError(
+                    f"invalid trigger subscription update: {exc}", code=ErrorCode.INVALID_INPUT
+                ) from exc
+            next_trigger = _validate_trigger_or_400(
+                request,
+                next_config.model_dump(exclude_none=True),
+                session_mode=current.session_mode,
+                execution_target=current.execution_target,
+            )
+
+            def guard(locked: ScheduledTask) -> None:
+                _check_target(locked)
+
+            try:
+                async with _task_lock(scheduled_task_id):
+                    updated = await asyncio.to_thread(
+                        store.update,
+                        scheduled_task_id,
+                        expected_schedule=current,
+                        guard=guard,
+                        trigger_config=next_trigger,
+                    )
+            except OmnigentError as exc:
+                if exc.code != ErrorCode.CONFLICT or attempt + 1 == _SUBSCRIPTION_UPDATE_ATTEMPTS:
+                    raise
+                continue
+            break
+        if updated is None:
+            raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+        session_triggers.invalidate_tasks()
         return {
             "id": updated.id,
             "trigger_config": updated.trigger_config,
