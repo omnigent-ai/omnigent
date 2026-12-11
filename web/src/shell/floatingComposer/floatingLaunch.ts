@@ -95,9 +95,9 @@ async function launchMessageForShell(
   }
 }
 
-/** A route held for an offer, and the page location it was held against. */
+/** A route held for an offer, and the page path it was held against. */
 interface HeldRoute {
-  route: { navigate: () => void; href: string } | null;
+  route: { navigate: () => void; pathname: string } | null;
 }
 
 /** Routes held for an offer, by the path they open. The shell sends an offer before its route. */
@@ -110,12 +110,12 @@ const heldLaunchRoutes = new Map<string, HeldRoute>();
 export function routeOpenedPath(path: string, navigate: (path: string) => void): void {
   const held = heldLaunchRoutes.get(path);
   if (held === undefined) navigate(path);
-  else held.route = { navigate: () => navigate(path), href: window.location.href };
+  else held.route = { navigate: () => navigate(path), pathname: window.location.pathname };
 }
 
-/** Whether a route is still held for an offer: nothing has navigated since it was held. */
+/** Whether a held route still stands: the page is still on the path it was held against. */
 function holdsRoute(held: HeldRoute): boolean {
-  return held.route !== null && window.location.href === held.route.href;
+  return held.route !== null && window.location.pathname === held.route.pathname;
 }
 
 /**
@@ -162,7 +162,7 @@ export async function acceptLaunchOffer({
     decline();
   } finally {
     if (heldLaunchRoutes.get(path) === held) heldLaunchRoutes.delete(path);
-    // Only a route nothing has navigated away from. Same task as the store update above, so no
+    // Only a route the page hasn't left. Same task as the store update above, so no
     // React commit sees the session without its route.
     if (holdsRoute(held)) held.route?.navigate();
   }

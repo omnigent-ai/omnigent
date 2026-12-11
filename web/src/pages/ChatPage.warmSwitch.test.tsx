@@ -458,6 +458,7 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   consumePendingInitialPrompt("conv_a");
+  consumePendingInitialPrompt("conv_c");
   launchShell.current = undefined;
   useChatStore.setState(initialStoreState);
   commitLog.length = 0;
@@ -1021,9 +1022,9 @@ describe("ChatPage warm switch", () => {
     expect(transcriptNode()).not.toBe(surfaceBefore);
   });
 
-  it.each([false, true])(
-    "shows a floating-panel launch's prompt and Working until its send (route committed first: %s)",
-    async (routeFirst) => {
+  it.each([["offer first"], ["route first"], ["URL advanced, router not yet committed"]] as const)(
+    "shows a floating-panel launch's prompt and Working until its send (%s)",
+    async (ordering) => {
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       initChatStore(qc);
       seedLiveEntry("conv_a", "alpha transcript");
@@ -1045,27 +1046,36 @@ describe("ChatPage warm switch", () => {
         declineLaunchOffer: vi.fn().mockResolvedValue(true),
       };
 
-      // The route is held until the offer shows the message. Routed first (an older shell), it
-      // commits at once and the page shows the placeholder until the offer lands.
-      const shownAtRoute: boolean[] = [];
+      // Offer first: the route waits for the message. Route first: it commits at once and shows
+      // the placeholder. URL advanced: the URL moves before the router commits.
+      const mutations: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => mutations.push(...records));
+      observer.observe(document.body, { childList: true, subtree: true });
+      const commitRoute = () =>
+        fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+      const promptShownAtRoute: boolean[] = [];
       const routeToSession = vi.fn(() => {
-        shownAtRoute.push(
+        promptShownAtRoute.push(
           useChatStore.getState().pendingUserMessages.some((p) => p.initialDraft !== undefined),
         );
         window.history.pushState({}, "", "/c/conv_c");
-        fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+        commitRoute();
       });
-      if (routeFirst) {
-        routeOpenedPath("/c/conv_c", routeToSession);
-        expect(screen.getByText("Loading conversation…")).toBeInTheDocument();
-        await act(() => acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" }));
-      } else {
-        const offered = acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" });
+      const offer = { offerId: 1, sessionId: "conv_c" };
+      if (ordering === "offer first") {
+        const offered = acceptLaunchOffer(offer);
         routeOpenedPath("/c/conv_c", routeToSession);
         await act(() => offered);
+        expect(promptShownAtRoute).toEqual([true]);
+      } else if (ordering === "route first") {
+        routeOpenedPath("/c/conv_c", routeToSession);
+        expect(screen.getByText("Loading conversation…")).toBeInTheDocument();
+        await act(() => acceptLaunchOffer(offer));
+        expect(promptShownAtRoute).toEqual([false]);
+      } else {
+        window.history.pushState({}, "", "/c/conv_c");
+        await act(() => acceptLaunchOffer(offer));
       }
-      expect(routeToSession).toHaveBeenCalledTimes(1);
-      expect(shownAtRoute).toEqual([!routeFirst]);
 
       expect(launchShell.current.declineLaunchOffer).not.toHaveBeenCalled();
       expect(launchShell.current.confirmLaunchOffer).toHaveBeenCalledWith(1);
@@ -1073,11 +1083,21 @@ describe("ChatPage warm switch", () => {
         conversationId: "conv_c",
         loadingConversation: true,
       });
+      expect(screen.queryByText("Loading conversation…")).toBeNull();
+      expect(screen.getByText("Fix the build")).toBeInTheDocument();
+      expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+
+      if (ordering === "URL advanced, router not yet committed") commitRoute();
+      const placeholderMounted = [...mutations, ...observer.takeRecords()].some((record) =>
+        [...record.addedNodes].some((node) => node.textContent?.includes("Loading conversation…")),
+      );
+      observer.disconnect();
+      // Only the route-first order mounts the placeholder; the others never show it.
+      expect(placeholderMounted).toBe(ordering === "route first");
       expect(commitLog.at(-1)).toMatchObject({
         urlConvId: "conv_c",
         activeConversationId: "conv_c",
       });
-      expect(screen.queryByText("Loading conversation…")).toBeNull();
       expect(screen.getByText("Fix the build")).toBeInTheDocument();
       expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
       expect(send).not.toHaveBeenCalled();
@@ -1097,54 +1117,6 @@ describe("ChatPage warm switch", () => {
     },
   );
 
-  it("commits a floating-panel launch's route with its prompt shown, and never the loading placeholder", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    initChatStore(qc);
-    seedLiveEntry("conv_a", "alpha transcript");
-    // conv_c is the launched session, never opened here; its snapshot never lands.
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => new Promise<Response>(() => {})),
-    );
-    const send = vi.fn().mockResolvedValue(undefined);
-    useChatStore.setState({ send });
-    renderPage(qc, { deferNavigation: true });
-    await screen.findByText("alpha transcript");
-    launchShell.current = {
-      takeLaunchOffer: vi.fn().mockResolvedValue({ text: "Fix the build", skill: null, files: [] }),
-      confirmLaunchOffer: vi.fn().mockResolvedValue(true),
-      declineLaunchOffer: vi.fn().mockResolvedValue(true),
-    };
-
-    // The shell sends the offer before the route; the route waits until the message is shown.
-    const mutations: MutationRecord[] = [];
-    const observer = new MutationObserver((records) => mutations.push(...records));
-    observer.observe(document.body, { childList: true, subtree: true });
-    const routeToSession = vi.fn(() => {
-      window.history.pushState({}, "", "/c/conv_c");
-      fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
-    });
-    const offered = acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" });
-    routeOpenedPath("/c/conv_c", routeToSession);
-    await act(() => offered);
-    const placeholderMounted = [...mutations, ...observer.takeRecords()].some((record) =>
-      [...record.addedNodes].some((node) => node.textContent?.includes("Loading conversation…")),
-    );
-    observer.disconnect();
-
-    expect(placeholderMounted).toBe(false);
-    expect(routeToSession).toHaveBeenCalledTimes(1);
-    expect(launchShell.current.confirmLaunchOffer).toHaveBeenCalledWith(1);
-    expect(commitLog.at(-1)).toMatchObject({ urlConvId: "conv_c", activeConversationId: "conv_c" });
-    expect(screen.getByText("Fix the build")).toBeInTheDocument();
-    expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
-    expect(send).not.toHaveBeenCalled();
-
-    // Unmounting hands the unsent prompt back to the store, where the next visit finds it.
-    cleanup();
-    expect(consumePendingInitialPrompt("conv_c")).toMatchObject({ text: "Fix the build" });
-  });
-
   it("lets a newer navigation win over a held launch route, and queues its prompt", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     initChatStore(qc);
@@ -1158,7 +1130,7 @@ describe("ChatPage warm switch", () => {
     useChatStore.setState({ send });
     renderPage(qc, { deferNavigation: true });
     await screen.findByText("alpha transcript");
-    // The shell's confirm stays pending until the test resolves it.
+    // Hold the confirm open so a navigation can land mid-offer.
     let replyToConfirm: (confirmed: boolean) => void = () => {};
     const shell = {
       takeLaunchOffer: vi.fn().mockResolvedValue({ text: "Fix the build", skill: null, files: [] }),
@@ -1196,6 +1168,62 @@ describe("ChatPage warm switch", () => {
     // The prompt waits for conv_c, to be sent when the session next opens.
     cleanup();
     expect(consumePendingInitialPrompt("conv_c")).toMatchObject({ text: "Fix the build" });
+  });
+
+  it("keeps a held launch route through a same-path query change", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(qc);
+    seedLiveEntry("conv_a", "alpha transcript");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    const send = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ send });
+    renderPage(qc, { deferNavigation: true });
+    await screen.findByText("alpha transcript");
+    // Hold the confirm open so a navigation can land mid-offer.
+    let replyToConfirm: (confirmed: boolean) => void = () => {};
+    const shell = {
+      takeLaunchOffer: vi.fn().mockResolvedValue({ text: "Fix the build", skill: null, files: [] }),
+      confirmLaunchOffer: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            replyToConfirm = resolve;
+          }),
+      ),
+      declineLaunchOffer: vi.fn().mockResolvedValue(true),
+    };
+    launchShell.current = shell;
+    const routeToSession = vi.fn(() => {
+      window.history.pushState({}, "", "/c/conv_c");
+      fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+    });
+    const offered = acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" });
+    routeOpenedPath("/c/conv_c", routeToSession);
+    await waitFor(() => expect(shell.confirmLaunchOffer).toHaveBeenCalledWith(1));
+
+    // Alpha's file view replaces only its query, so the page is still on alpha's own path.
+    window.history.replaceState({}, "", "/c/conv_a?file=x");
+    replyToConfirm(true);
+    await act(() => offered);
+
+    expect(routeToSession).toHaveBeenCalledTimes(1);
+    expect(window.location.pathname).toBe("/c/conv_c");
+    expect(useChatStore.getState().conversationId).toBe("conv_c");
+    expect(commitLog.at(-1)).toMatchObject({ urlConvId: "conv_c", activeConversationId: "conv_c" });
+    expect(screen.getByText("Fix the build")).toBeInTheDocument();
+    expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
+
+    // Once conv_c loads, its prompt is sent under the shown bubble, and none is left queued.
+    act(() =>
+      conversationRegistry
+        .peek("conv_c")!
+        .setState({ loadingConversation: false, boundAgentId: "agent_example" }),
+    );
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(consumePendingInitialPrompt("conv_c")).toBeNull();
   });
 
   it("keeps C mounted through two warm clicks before the router commits", async () => {
