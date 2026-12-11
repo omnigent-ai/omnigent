@@ -1128,7 +1128,7 @@ async def test_restore_resumes_a_child_its_current_tunnel_has_not_set_up(
             tunnel.generation = 2
         elif history == "moved_away_and_back":
             store.replace_runner_id(row.id, "elsewhere")
-        else:
+        elif history == "failed_to_start":
             store.set_session_live_status(row.id, "failed")
             store.set_labels(
                 row.id,
