@@ -104,6 +104,8 @@ export interface FactorySessionDefaults {
   base_branch: string | null;
   agent_id: string | null;
   agent_name: string | null;
+  /** The agent's harness, so its model and effort choices show without listing it. */
+  harness?: string | null;
   model: string | null;
   effort: string | null;
   can_edit: ("model" | "effort")[];
