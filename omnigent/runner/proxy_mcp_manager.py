@@ -343,10 +343,14 @@ class ProxyMcpManager:
             self._registry_services = {
                 c.name for c in spec.mcp_servers if c.transport == "registry"
             }
-            service, separator, _ = tool_name.partition("__")
-            for config in spec.mcp_servers:
-                if separator and config.name == service and config.timeout is not None:
-                    cover_tool_call_deadline(config.timeout)
+            # Same owner as runner routing: the longest matching ``<server>__`` prefix.
+            owner = max(
+                (c for c in spec.mcp_servers if tool_name.startswith(f"{c.name}__")),
+                key=lambda c: len(c.name),
+                default=None,
+            )
+            if owner is not None and owner.timeout is not None:
+                cover_tool_call_deadline(owner.timeout)
 
         operation_id = f"mcpop_{uuid.uuid4().hex}"
         registry = self._execution_registry

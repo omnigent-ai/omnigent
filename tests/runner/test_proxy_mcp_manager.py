@@ -400,6 +400,37 @@ async def test_call_tool_raises_relay_budget_to_the_servers_own_timeout() -> Non
     assert fast.seconds == 300
 
 
+@pytest.mark.parametrize(
+    ("servers", "tool_name", "expected"),
+    [
+        ([("team", 900), ("team__fast", None)], "team__fast__wait", 300),
+        ([("team", None), ("team__slow", 900)], "team__slow__wait", 915),
+        ([("team_", 900)], "team___wait", 915),
+    ],
+)
+@pytest.mark.asyncio
+async def test_call_tool_takes_the_timeout_of_the_server_routing_picks(
+    servers: list[tuple[str, int | None]], tool_name: str, expected: int
+) -> None:
+    """As in runner routing, the longest ``<server>__`` prefix owns the tool, timeout or not."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    manager = _make_manager(_StubTransport([_json_resp(result)]))
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name=name, transport="stdio", command=f"{name}-mcp", timeout=timeout)
+            for name, timeout in servers
+        ],
+    )
+    deadline = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(deadline):
+        await manager.call_tool(spec, tool_name, {})
+
+    assert deadline.seconds == expected
+
+
 @pytest.mark.asyncio
 async def test_call_tool_recreates_approval_after_server_reconnect() -> None:
     """A reconnect discards stale requestState and repeats the original call."""
