@@ -1046,6 +1046,19 @@ def test_linux_process_age_ms_is_none_without_procfs(tmp_path: Path) -> None:
     assert _proc.linux_process_age_ms(str(tmp_path / "missing")) is None
 
 
+def test_process_age_ms_counts_from_a_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A standby that idled for minutes reports the time since it was put to work."""
+    monkeypatch.setattr(_proc, "_process_age_origin", None)
+    monkeypatch.setattr(_proc, "linux_process_age_ms", lambda: 600_000)
+    monkeypatch.setattr(_proc.time, "monotonic", lambda: 100.0)
+    assert _proc.process_age_ms() == 600_000
+
+    _proc.restart_process_age()
+    monkeypatch.setattr(_proc.time, "monotonic", lambda: 100.25)
+
+    assert _proc.process_age_ms() == 250
+
+
 def test_process_age_ms_falls_back_to_psutil_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     """Without procfs, the age is wall time since psutil's creation time."""
 

@@ -661,11 +661,16 @@ def _render_host_command(server_url: str) -> list[str]:
     :param server_url: URL of this server the host dials back to.
     :returns: The ``["bash", "-lc", script]`` command.
     """
-    script = (
-        f"exec python3 -c {shlex.quote(_REAPER_SRC)} "
-        f"omnigent host --server {shlex.quote(server_url)}"
-    )
+    script = f"exec python3 -c {shlex.quote(_REAPER_SRC)} {shlex.join(host_arguments(server_url))}"
     return ["bash", "-lc", script]
+
+
+def host_arguments(server_url: str) -> list[str]:
+    """Return the host's own argv, e.g. ``["omnigent", "host", "--server", "https://srv"]``.
+
+    :param server_url: URL of this server the host dials back to.
+    """
+    return ["omnigent", "host", "--server", server_url]
 
 
 def build_token_secret_manifest(

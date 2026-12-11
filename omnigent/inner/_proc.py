@@ -246,13 +246,26 @@ def _walk_descendants(pid: int) -> list[psutil.Process]:
     return procs
 
 
+# When a process that idled as a standby was put to work; ``None`` for any other.
+_process_age_origin: float | None = None
+
+
+def restart_process_age() -> None:
+    """Count this process's age from now, e.g. when an idle standby is assigned work."""
+    global _process_age_origin
+    _process_age_origin = time.monotonic()
+
+
 def process_age_ms() -> int | None:
     """Milliseconds since this process was created, or ``None`` if unknown.
 
     On Linux both readings come from the kernel's boot-relative clock, so the
     age is exact to a clock tick. psutil's creation time there is built on a
     whole-second boot timestamp, which can be off by up to a second.
+    A standby counts from :func:`restart_process_age` instead.
     """
+    if _process_age_origin is not None:
+        return round((time.monotonic() - _process_age_origin) * 1000)
     linux_age = linux_process_age_ms()
     if linux_age is not None:
         return linux_age
