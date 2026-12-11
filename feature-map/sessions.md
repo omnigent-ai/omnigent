@@ -132,7 +132,8 @@ the header menu), and each place is a separate entry point.
   On the Inbox, ⌘K lists under **Inbox** the **Inbox filter** setting (the tabs)
   and, for each card, what the card itself offers: Open, Open to respond, Mark
   as read, Reply…, which expands the card and focuses its reply field where the
-  viewer can reply, and an automation's Open or Mark failed as read. Under
+  viewer can reply, an automation's Open or Mark failed as read, and an
+  interrupted run's Open or Dismiss. Under
   **Sessions**, Mark all as read clears every loaded unread session, and the
   open session's **Conversation** group adds Resume sandbox while its sandbox
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
@@ -554,6 +555,16 @@ the header menu), and each place is a separate entry point.
   a hidden system-tagged prompt; Stop, newer input, approvals, and archive win.
   Completed turns stay stopped. Automatic launch retries are bounded and survive
   a server restart. Embedded deployments stay off until their deployment gate allows it.
+- `interrupted-run-inbox`: when a host or runner disconnect stops a top-level
+  session's turn (or automatic recovery fails), the Inbox lists a red **Run
+  interrupted** card in place of its unread card, counted in the badge. It stays
+  after the host reconnects, until the agent produces output, a new turn starts,
+  the user stops it, or the viewer dismisses it. **Resume** (editors only) sends the
+  same system-tagged continue prompt host recovery uses; an offline host keeps the
+  card with a retry note. **Dismiss**, Mark all as read and ⌘K hide that one
+  interruption for this browser; a later one shows again
+  (`web/src/pages/InboxPage.test.tsx`,
+  `tests/server/routes/test_disconnect_outcome_recovery.py`).
 - `workspace-recovery`: a missing-workspace error offers **Continue in another
   directory…**. Choose an existing host directory, optionally with a new git
   worktree of it, to fork the conversation into a new session; the original
@@ -855,8 +866,11 @@ the header menu), and each place is a separate entry point.
   mandate (not while edits are unsaved) or **Dismiss** it, and others only read
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
-  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
-  headers show each stage's color, icon and, on hover, its instructions. Editors
+  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
+  While proposals wait, the owner and Managers see their count on the menu's
+  **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
+  count re-reads every minute and clears as each one is accepted or dismissed.
+  Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
   lanes that don't fit collapse from the right. Phones show one stage at a time
@@ -1309,20 +1323,19 @@ toast while the dot keeps spinning on the server's stage.
 Reloading during the wake keeps it spinning, with the stage (for example
 "Provisioning sandbox") in the chip's tooltip and in the chat. Reconnect host
 stays in the menu then, in case that stage never finishes.
-Opening such a session presses Reconnect host for the user once the session
-has stayed open for a second in a visible tab, and so does picking Files,
-Changes or Pull Requests in the Workspace rail. This only happens for editors,
-on an idle session whose launch isn't already running, and does exactly what
-pressing Reconnect host does. Each opening checks once, so a session that sleeps again
-while it stays open waits for Reconnect host, a Files, Changes or Pull
-Requests pick, or a message. Reconnect host, opening the session, a Files,
-Changes or Pull Requests pick, the terminal's Resume and a tabs-sidebar shell
-tab's Resume session join one wake per session, including after switching to
-another session and back. The Resume sandbox notices (the Changes view, the
-tabs sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume
-of their own, so the two groups show their own progress until the server
-reports the launch, which every surface then shows. The Files and Pull Requests
-views say the sandbox is starting while it runs or the server reports its launch.
+Merely opening such a session leaves the sandbox asleep; picking Files,
+Changes, or Pull Requests (in the Workspace rail or the mobile session menu)
+presses Reconnect host for the user. This only happens for editors, on an idle
+session whose launch isn't already running, and does exactly what pressing
+Reconnect host does (a pick made while session liveness is still loading wakes
+once eligibility resolves for that session). Reconnect host, a Files, Changes,
+or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
+Resume session join one wake per session, including after switching to another
+session and back. The Resume sandbox notices (the Changes view, the tabs
+sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume of
+their own, so the two groups show their own progress until the server reports
+the launch, which every surface then shows. The Files and Pull Requests views
+say the sandbox is starting while it runs or the server reports its launch.
 
 **Message recovery:** send the first prompt while a runner is starting, or send
 another message after its runner restarts. Also open a sub-agent's conversation
@@ -1989,17 +2002,21 @@ feature overrides cannot enable unavailable ticket routes.
   and a message that waits for the host, not live SSH or the desktop's consent
   console.
 - **`reconnect`, asleep sandbox:**
-  `tests/e2e_ui/sessions/test_host_asleep_composer.py::test_opening_asleep_session_wakes_sandbox_in_status_dot`
+  `tests/e2e_ui/sessions/test_host_asleep_composer.py::test_reconnect_host_wakes_asleep_sandbox_in_status_dot`
   drives the real SPA and server with the session patched to an asleep Arclet
-  host. It checks that opening the session sends `retry_session` on its own,
-  spins the chip and menu dots with no toast, and turns them green once
-  `/health` reports the host online. Sibling tests cover a failed wake's error
-  toast and Reconnect host retry, a session opened mid-wake, and a wake whose
-  stage outlasts its limit. The open dwell, Files/Changes/Pull Requests picks, and the
-  one-wake-per-session sharing are covered by
-  `web/src/hooks/useSandboxAutoWake.test.ts` and
-  `web/src/hooks/useSessionReconnect.test.ts`. None
-  of them resume a live sandbox.
+  host. It checks that opening the session leaves the sandbox asleep (does not
+  send `retry_session` on its own), and clicking Reconnect host sends
+  `retry_session`, spins the chip and menu dots with no toast, and turns them
+  green once `/health` reports the host online. Sibling tests cover a failed
+  wake's error toast and Reconnect host retry, a session opened mid-wake, and a
+  wake whose stage outlasts its limit. No passive open wake, Files/Changes/Pull
+  Requests picks (including loading-time deferred picks and mobile menu
+  drawers), and the one-wake-per-session sharing are covered by
+  `web/src/hooks/useSandboxAutoWake.test.ts`,
+  `web/src/hooks/useSessionReconnect.test.ts`,
+  `web/src/shell/WorkspacePanel.test.tsx`, and
+  `web/src/shell/AppShell.test.tsx`. None of them resume a live
+  sandbox.
 - **`host-recovery`, host request, store ordering, and runner initialization:**
   `tests/server/test_host_session_recovery.py`,
   `tests/server/integration/test_host_tunnel_route.py::test_host_requests_recovery_without_blocking_tunnel`,

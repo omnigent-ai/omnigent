@@ -48,6 +48,7 @@ import {
 } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
 import { sumPendingApprovals } from "@/lib/inbox";
+import { useInterruptedRuns } from "./useInterruptedRuns";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
@@ -254,11 +255,13 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
+  const interruptedRuns = useInterruptedRuns(inboxRows);
   const proactiveInbox = useProactiveInbox(identityReady);
   const inboxCount =
     sumPendingApprovals(inboxRows) +
     comments.items.length +
     automationInbox.items.length +
+    interruptedRuns.items.length +
     proactiveInbox.unreadCount;
   // The server stops counting unread suggestions at its limit.
   const inboxCountCapped = proactiveInbox.unreadCountCapped;
@@ -410,6 +413,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxCountCapped,
     comments,
     automationInbox,
+    interruptedRuns,
     proactiveInbox,
     watchedIds,
     registerFolder,

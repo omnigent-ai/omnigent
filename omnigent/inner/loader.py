@@ -10,6 +10,8 @@ from typing import Any, TypeAlias, cast
 
 import yaml
 
+from omnigent.util import yaml_load
+
 from .datamodel import (
     AgentDef,
     ExecutorSpec,
@@ -109,7 +111,7 @@ def load_agent_def(
     if isinstance(path_or_dict, (str, Path)):
         path = Path(path_or_dict)
         with open(path) as f:
-            data = yaml.load(f, Loader=_OmnigentYamlLoader)
+            data = yaml_load.load(f, _OmnigentYamlLoader)
         instructions_root: Path | None = path.parent
     else:
         data = path_or_dict

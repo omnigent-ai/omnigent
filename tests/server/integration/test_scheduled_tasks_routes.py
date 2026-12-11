@@ -43,6 +43,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_RE
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes.sessions import routes_events
 from omnigent.server.scheduled import harness_settings
 from omnigent.server.scheduled.dispatch_scheduler import (
@@ -390,6 +391,8 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
         ),
         ("GET", "/{id}/runs", {"get", "list_runs", "update_run", "get_session_activity"}),
         ("GET", "/{id}/run-steps", {"get", "list_runs"}),
+        ("GET", "/inbox", {"list_inbox_failures"}),
+        ("GET", "/{id}/run-stats", {"get", "list_run_statuses"}),
         ("GET", "/{id}/run-pull-requests", {"get", "list_runs"}),
         ("PATCH", "/{id}", {"get", "update", "list_latest_run_status_for_tasks"}),
         ("DELETE", "/{id}", {"get", "delete"}),
@@ -439,6 +442,8 @@ async def test_route_store_calls_leave_the_event_loop(
         "update_run",
         "list_running_runs_for_tasks",
         "list_latest_run_status_for_tasks",
+        "list_inbox_failures",
+        "list_run_statuses",
     ):
         monkeypatch.setattr(store, name, checked(getattr(store, name)))
     monkeypatch.setattr(
@@ -4804,6 +4809,7 @@ async def test_create_can_continue_a_session_the_owner_picked(
 ) -> None:
     auth_app.state.one_time_automations_enabled = True
     project = await _make_project(auth_client, "Agent project")
+    _turn_factory_on(db_uri, project)
     session_id = _owned_session(db_uri, project_id=project)
     headers = _agent_headers(db_uri)
     SqlAlchemyConversationStore(db_uri).set_conversation_project(
@@ -4823,20 +4829,31 @@ async def test_create_can_continue_a_session_the_owner_picked(
     body = resp.json()
     assert (body["session_mode"], body["session_id"]) == ("continue", session_id)
     other = await _make_project(auth_client, "Other project")
-    for extra in ({"project_id": other, "rrule": "FREQ=DAILY;COUNT=1"}, {"rrule": "FREQ=DAILY"}):
-        refused = await auth_client.post(
-            "/v1/scheduled-tasks",
-            json=_create_body(session_mode="continue", session_id=session_id, **extra),
-            headers=headers,
-        )
-        assert refused.status_code == 403, refused.text
-        refused = await auth_client.patch(
-            f"/v1/scheduled-tasks/{body['id']}", json=extra, headers=headers
-        )
-        assert refused.status_code == 403, refused.text
-        assert (
-            await auth_client.get(f"/v1/scheduled-tasks/{body['id']}", headers=_headers())
-        ).json() == body
+    refused = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(
+            session_mode="continue",
+            session_id=session_id,
+            project_id=other,
+            rrule="FREQ=DAILY;COUNT=1",
+        ),
+        headers=headers,
+    )
+    assert refused.status_code == 403, refused.text
+    # The project's owner is its Manager, so a recurring rule on its own session is allowed.
+    recurring = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(session_mode="continue", session_id=session_id, rrule="FREQ=DAILY"),
+        headers=headers,
+    )
+    assert recurring.status_code == 200, recurring.text
+    refused = await auth_client.patch(
+        f"/v1/scheduled-tasks/{body['id']}", json={"project_id": other}, headers=headers
+    )
+    assert refused.status_code == 403, refused.text
+    assert (
+        await auth_client.get(f"/v1/scheduled-tasks/{body['id']}", headers=_headers())
+    ).json() == body
     # The task runs the session's own agent rather than taking a copy.
     assert body["agent_id"] == builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
 
@@ -7326,6 +7343,144 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
         "scheduled_tasks"
     ]
     assert [task["id"] for task in tasks] == [task_id]
+
+
+def _turn_factory_on(db_uri: str, project_id: str) -> None:
+    """Enable Factory on a project, which also inserts its Lead, so the project is active."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id="alice@example.com", changes={"enabled": True}
+    )
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_manager_agent_creates_a_recurring_automation_in_its_project(
+    auth_app, auth_client, db_uri
+):
+    """A Manager-level agent (its project's owner) may schedule a recurring continuation."""
+    project_id = await _make_project(auth_client, "Manager project")
+    _turn_factory_on(db_uri, project_id)
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project_id
+    )
+    target = _owned_session(db_uri, project_id=project_id)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(
+            session_mode="continue",
+            session_id=target,
+            project_id=project_id,
+            rrule="FREQ=HOURLY",
+            host_id=None,
+            workspace=None,
+        ),
+        headers=headers,
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["rrule"] == "FREQ=HOURLY"
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_manager_agent_edits_a_recurring_automation_in_its_project(
+    auth_app, auth_client, db_uri
+):
+    """A Manager-level agent may change the rule of a recurring automation in its project."""
+    project_id = await _make_project(auth_client, "Manager project")
+    _turn_factory_on(db_uri, project_id)
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project_id
+    )
+    target = _owned_session(db_uri, project_id=project_id)
+    task_id = await _create_task(
+        auth_client, session_mode="continue", session_id=target, host_id=None, workspace=None
+    )
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    edited = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"rrule": "FREQ=HOURLY"}, headers=headers
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["rrule"] == "FREQ=HOURLY"
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_an_editor_agent_is_refused_recurring_rules_but_keeps_one_time_ones(
+    auth_app, auth_client, db_uri
+):
+    """An agent capped at Editor in its own project stays limited to one-time automations."""
+    project_id = await _make_project(auth_client, "Capped project")
+    _turn_factory_on(db_uri, project_id)
+    headers = _agent_headers(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source = headers[ORCHESTRATION_SOURCE_HEADER]
+    conversations.set_conversation_project(source, project_id)
+    conversations.set_labels(source, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    target = _owned_session(db_uri, project_id=project_id)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    body = _create_body(
+        session_mode="continue",
+        session_id=target,
+        project_id=project_id,
+        host_id=None,
+        workspace=None,
+    )
+    recurring = await auth_client.post("/v1/scheduled-tasks", json=body, headers=headers)
+    assert recurring.status_code == 403, recurring.text
+    assert "one-time automations" in recurring.text
+
+    auth_app.state.one_time_automations_enabled = True
+    one_time = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={**body, "rrule": "FREQ=DAILY;COUNT=1"},
+        headers=headers,
+    )
+    assert one_time.status_code == 200, one_time.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_runner_token_alone_cannot_borrow_a_manager_session_for_recurring_rules(
+    auth_app, auth_client, db_uri
+):
+    """A token-only call speaks for every session on its runner, so a capped one can't borrow."""
+    project_id = await _make_project(auth_client, "Manager project")
+    _turn_factory_on(db_uri, project_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    token = f"runner-{uuid.uuid4().hex}"
+    managed = conversations.create_conversation()
+    capped = conversations.create_conversation()
+    for session in (managed, capped):
+        conversations.set_conversation_project(session.id, project_id)
+        conversations.set_runner_id(session.id, token_bound_runner_id(token))
+        permissions.grant("alice@example.com", session.id, LEVEL_OWNER)
+    conversations.set_labels(capped.id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    target = _owned_session(db_uri, project_id=project_id)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    resp = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(
+            session_mode="continue",
+            session_id=target,
+            project_id=project_id,
+            rrule="FREQ=HOURLY",
+            host_id=None,
+            workspace=None,
+        ),
+        headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token},
+    )
+    assert resp.status_code == 403, resp.text
+    assert "one-time automations" in resp.text
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)

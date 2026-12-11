@@ -107,6 +107,7 @@ export const GOLDEN_ROWS: readonly GoldenRow[] = [
   /* 66 */ row("Previous session", "⌃ ⇧ Tab", "Ctrl ⇧ Tab"),
   /* 67 */ row("Next session", "⌃ ⌥ ⇧ ↓", "Ctrl Alt ⇧ ↓"),
   /* 68 */ row("Previous session", "⌃ ⌥ ⇧ ↑", "Ctrl Alt ⇧ ↑"),
+  /* 69 */ row("Run task in background", "⌃ B", "Ctrl B"),
 ];
 
 /**
@@ -136,35 +137,35 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
   },
   "In chats: -": {
     title: "In chats",
-    rows: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+    rows: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: submitWithModEnter": {
     title: "In chats",
-    rows: [38, 39, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+    rows: [38, 39, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: preventsKeyboardSubmit": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21],
+    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: submitWithModEnter+preventsKeyboardSubmit": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21],
+    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: alwaysSteer": {
     title: "In chats",
-    rows: [6, 63, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+    rows: [6, 63, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: submitWithModEnter+alwaysSteer": {
     title: "In chats",
-    rows: [38, 64, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+    rows: [38, 64, 40, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21],
+    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "In chats: submitWithModEnter+preventsKeyboardSubmit+alwaysSteer": {
     title: "In chats",
-    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21],
+    rows: [9, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 69],
   },
   "Navigation: -": { title: "Navigation", rows: [22] },
   "Navigation: native": { title: "Navigation", rows: [32] },

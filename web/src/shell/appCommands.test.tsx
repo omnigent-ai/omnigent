@@ -180,6 +180,7 @@ const HOTKEYS_WITHOUT_COMMANDS: Partial<Record<ShortcutId, string>> = {
   "composer.nextPrompt": WHERE_PRESSED,
   "composer.cyclePermissionMode": WHERE_PRESSED,
   "response.stop": WHERE_PRESSED,
+  "response.runInBackground": WHERE_PRESSED,
   "slash.previous": WHERE_PRESSED,
   "slash.next": WHERE_PRESSED,
   "slash.apply": WHERE_PRESSED,

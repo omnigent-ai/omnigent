@@ -45,11 +45,13 @@ export function FactoryTicketNumberLabel({
 export function FactoryTicketNumberCopy({
   number,
   ticketId,
+  projectId,
 }: {
   number: number | null | undefined;
   ticketId: string;
+  projectId: string;
 }) {
-  const url = useFactoryTicketLink(ticketId);
+  const url = useFactoryTicketLink(ticketId, projectId, number);
   const label = factoryTicketNumberLabel(number);
   if (label === null) return null;
   const copyLabel = label;
