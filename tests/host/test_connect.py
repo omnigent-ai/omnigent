@@ -483,6 +483,14 @@ async def test_rate_limited_skill_discovery_says_so(
     """A bundle read still refused once the wait runs out is reported as a rate limit."""
     import httpx
 
+    reads: list[httpx.Request] = []
+
+    def respond(_self: object, request: httpx.Request) -> httpx.Response:
+        reads.append(request)
+        # A hint past the retry budget ends the wait at once.
+        return httpx.Response(429, headers={"Retry-After": "30"}, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
     host = _make_host_process()
     frame = HostSkillsFrame(
         request_id="r",
@@ -492,14 +500,10 @@ async def test_rate_limited_skill_discovery_says_so(
         agent_id="agent-a",
         agent_version="1",
     )
-    request = httpx.Request("GET", "https://server.test/v1/sessions/session-a/agent/contents")
-    monkeypatch.setattr(
-        host._skill_discovery,
-        "_fetch_bundle",
-        lambda _frame: httpx.Response(429, headers={"Retry-After": "30"}, request=request),
-    )
 
     result = host._handle_skills(frame)
+
+    assert [read.url.path for read in reads] == ["/v1/sessions/session-a/agent/contents"]
 
     assert result.status == "failed"
     assert result.error_code == "rate_limited"
