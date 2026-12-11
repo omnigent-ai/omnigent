@@ -76,6 +76,13 @@ import {
   resetChromeBrowser,
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
+import {
+  actsOnPage,
+  chromeBrowserDesignTabId,
+  isChromeBrowserDrawing,
+  useChromeBrowserDrawing,
+} from "./chromeBrowserDrawing";
+import { ChromeBrowserDrawTools } from "./LazyChromeBrowserDrawTools";
 
 type Status =
   | "connecting"
@@ -277,6 +284,8 @@ export function ChromeBrowserPane({
   const moveFrameRef = useRef<number | null>(null);
   const stopTrackingPressRef = useRef<(() => void) | null>(null);
   const heldKeysRef = useRef(new Map<string, KeyboardEvent>());
+  // Each mouse button held down on the page, by the press that sent it.
+  const heldButtonsRef = useRef(new Map<string, ChromeBrowserClientMessage>());
   const browserRef = useRef<ChromeBrowserState | null>(null);
   // A sign-in redirect leaves no trace of the page asked for, so remember what was
   // typed, and every page shown after it.
@@ -298,8 +307,15 @@ export function ChromeBrowserPane({
   // A page this tab couldn't open, offered as a link where nothing else can take it.
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
 
-  /** Send on the current connection; false when there is none open to take it. */
-  const send = useCallback((message: ChromeBrowserClientMessage): boolean => {
+  /**
+   * Send on the current connection; false when there is none open to take it. While Draw is
+   * open nothing that acts on the page goes, whatever asks; only `settling` (letting go of
+   * keys and buttons held as it opened) does, so nothing stays pressed in Chrome.
+   */
+  const send = useCallback((message: ChromeBrowserClientMessage, settling = false): boolean => {
+    if (!settling && actsOnPage(message) && isChromeBrowserDrawing(sessionRef.current)) {
+      return false;
+    }
     const socket = socketRef.current;
     if (socket?.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify(message));
@@ -392,7 +408,13 @@ export function ChromeBrowserPane({
 
   const openLinkHere = useCallback(() => {
     const link = linkRef.current;
-    if (link === null || link.navigated || !liveRef.current) return;
+    if (link === null || link.navigated) return;
+    // Draw holds a still of this page, so the link opens elsewhere rather than moving it.
+    if (isChromeBrowserDrawing(sessionRef.current)) {
+      fallBackFromLink();
+      return;
+    }
+    if (!liveRef.current) return;
     // Counts as opened only once a live connection took it; else the next ready opens it.
     if (!send({ type: "navigate", url: link.url })) return;
     link.navigated = true;
@@ -404,7 +426,7 @@ export function ChromeBrowserPane({
     // A sign-in the page needs shows soon after; past that the page counts as opened.
     if (linkTimerRef.current !== null) clearTimeout(linkTimerRef.current);
     linkTimerRef.current = setTimeout(clearLink, LINK_WAIT_MS);
-  }, [clearLink, send]);
+  }, [clearLink, fallBackFromLink, send]);
 
   useEffect(() => {
     const take = () => {
@@ -679,8 +701,23 @@ export function ChromeBrowserPane({
       : null);
   // A copy shows its own card while it runs or after it was refused.
   const copyCovers = copyState !== null && copyState.kind !== "copied";
-  // The card hides the page, so input must not reach it.
-  const interactive = status === "live" && !viewOnly && cardProfile === null && !copyCovers;
+  const shownProfile: ChromeBrowserProfile =
+    status === "setting-up" && profile.status !== "setting_up" ? { status: "setting_up" } : profile;
+  const profileMessage =
+    viewOnly && (status === "live" || status === "setting-up") ? profileText(shownProfile) : null;
+  // The live page, with no card or message over it.
+  const pageVisible =
+    status === "live" && cardProfile === null && !copyCovers && profileMessage === null;
+  // Draw holds a still of the page, so nothing reaches the page until it closes.
+  const drawing = useChromeBrowserDrawing(conversationId);
+  useEffect(() => {
+    if (!drawing) return;
+    // Opening Draw is the user acting on this page, so a setup finishing later doesn't offer
+    // to reopen another (send() wouldn't let it go).
+    userActionsRef.current += 1;
+  }, [drawing]);
+  // Input reaches the page only while it's visible, editable and not held still by Draw.
+  const interactive = pageVisible && !viewOnly && !drawing;
 
   // Move focus off the hidden page onto the card, unless the user is typing elsewhere.
   const cardStatus = cardProfile?.status ?? null;
@@ -743,15 +780,19 @@ export function ChromeBrowserPane({
     if (kind === "down") userActionsRef.current += 1;
     // A queued move must land before the press it led up to.
     flushPendingMove();
-    send({
+    const button = mouseButtonName(event.button);
+    const message: ChromeBrowserClientMessage = {
       type: "mouse",
       event: kind,
       ...pointFor(event),
-      button: mouseButtonName(event.button),
+      button,
       buttons: event.buttons,
       modifiers: modifierMask(event),
       click_count: Math.min(Math.max(event.detail, 1), 3),
-    });
+    };
+    if (kind === "down") heldButtonsRef.current.set(button, message);
+    else heldButtonsRef.current.delete(button);
+    send(message);
   };
 
   const sendMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
@@ -800,13 +841,25 @@ export function ChromeBrowserPane({
 
   // Release keys still held when focus leaves, so no modifier stays stuck in Chrome.
   const releaseHeldKeys = useCallback(() => {
-    for (const held of heldKeysRef.current.values()) send(keyMessage(held, "up"));
+    for (const held of heldKeysRef.current.values()) send(keyMessage(held, "up"), true);
     heldKeysRef.current.clear();
   }, [send]);
 
+  // When input stops (Draw, a card), buttons still held are let go now, and their later
+  // release isn't sent: nothing stays pressed in Chrome, and nothing reaches it after.
+  const releaseHeldButtons = useCallback(() => {
+    stopTrackingPressRef.current?.();
+    for (const press of heldButtonsRef.current.values()) {
+      send({ ...press, event: "up", buttons: 0 } as ChromeBrowserClientMessage, true);
+    }
+    heldButtonsRef.current.clear();
+  }, [send]);
+
   useEffect(() => {
-    if (!interactive) releaseHeldKeys();
-  }, [interactive, releaseHeldKeys]);
+    if (interactive) return;
+    releaseHeldKeys();
+    releaseHeldButtons();
+  }, [interactive, releaseHeldKeys, releaseHeldButtons]);
 
   useEffect(() => () => stopTrackingPressRef.current?.(), []);
 
@@ -929,10 +982,6 @@ export function ChromeBrowserPane({
   };
 
   const drawn = fitPage(pageSize, stageSize);
-  const shownProfile: ChromeBrowserProfile =
-    status === "setting-up" && profile.status !== "setting_up" ? { status: "setting_up" } : profile;
-  const profileMessage =
-    viewOnly && (status === "live" || status === "setting-up") ? profileText(shownProfile) : null;
   let setupUnsupportedText: string | null = null;
   if (!serverHasSetup) setupUnsupportedText = SERVER_SETUP_NOT_SUPPORTED_TEXT;
   else if (setupNotSupported) setupUnsupportedText = SETUP_NOT_SUPPORTED_TEXT;
@@ -1017,6 +1066,15 @@ export function ChromeBrowserPane({
             </SelectContent>
           </Select>
         )}
+        <ChromeBrowserDrawTools
+          tabId={chromeBrowserDesignTabId(conversationId)}
+          url={browser?.url ?? ""}
+          page={`${browser?.tabId ?? ""} ${browser?.url ?? ""}`}
+          frame={canvasRef}
+          stage={stageRef}
+          usable={pageVisible && pageSize.width > 0}
+          active={active}
+        />
         {status === "live" && viewOnly && (
           <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs">
             View only

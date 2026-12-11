@@ -775,6 +775,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
     # so tests can shrink it to exercise multi-page pagination cheaply.
     _active_boot_batch_size = 10_000
     _cleanup_batch_size = 100
+    # Each purge page holds the deleted task's row lock, which in-flight runs of that
+    # task need to finish; a small page keeps those waits short.
+    _deleted_task_purge_batch_size = 20
 
     def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
@@ -1468,7 +1471,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     SqlScheduledTaskRun.scheduled_task_id == task_id,
                 )
                 .order_by(*columns)
-                .limit(self._cleanup_batch_size)
+                .limit(self._deleted_task_purge_batch_size)
                 .with_for_update()
             )
             if after is not None:

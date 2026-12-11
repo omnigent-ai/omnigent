@@ -3085,6 +3085,33 @@ describe("Factory Summary navigation", () => {
     expect(reads()).toHaveLength(5);
   });
 
+  it("counts waiting mandate proposals on Rules' Edit mandate for a Manager", async () => {
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
+          ? [
+              200,
+              {
+                items: [{ id: "p1", text: "Ship daily.", source_session_id: null, updated_at: 1 }],
+                next_cursor: null,
+              },
+            ]
+          : roster(method, path),
+    });
+    renderHome(true, "/projects/Payments?tab=rules&rules_section=mandate", {
+      factoryAvailable: true,
+    });
+    const content = await screen.findByTestId("factory-rules-content");
+    const edit = await within(content).findByRole("button", {
+      name: "Edit mandate, 1 proposal waiting",
+    });
+    expect(within(edit).getByTestId("attention-count")).toHaveTextContent("1");
+  });
+
   it("keeps ticket drafts and scroll through Rules navigation", async () => {
     // The Summary window must survive the Rules and history round trip.
     const recorded = serveNavigation(true);
@@ -5069,7 +5096,7 @@ describe("Factory team session panel", () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
     renderHome(true, undefined, { reactStrictMode: true });
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
   });
@@ -5078,8 +5105,10 @@ describe("Factory team session panel", () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
     renderHome(true);
     const board = await screen.findByTestId("factory-ticket-board");
-    const lead = await screen.findByRole("button", { name: "Lead" });
-    expect(lead).toHaveAttribute("aria-expanded", "false");
+    const lead = await screen.findByRole("button", { name: "Lead chat" });
+    expect(lead).toHaveAttribute("aria-pressed", "false");
+    // Wider screens open the Lead only from the tool rail, not from the header too.
+    expect(screen.queryByTestId("project-lead-button")).not.toBeInTheDocument();
 
     fireEvent.click(lead);
     const panel = await screen.findByRole("complementary", { name: "Lead chat" });
@@ -5087,7 +5116,7 @@ describe("Factory team session panel", () => {
     expect(board).toBeVisible();
     expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Lead");
     expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
-    expect(lead).toHaveAttribute("aria-expanded", "true");
+    expect(lead).toHaveAttribute("aria-pressed", "true");
 
     fireEvent.click(within(panel).getByRole("link", { name: "Open full session" }));
     expect(screen.getByText("Full session page")).toBeInTheDocument();
@@ -5097,13 +5126,13 @@ describe("Factory team session panel", () => {
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
-    fireEvent.click(screen.getByRole("button", { name: "Lead" }));
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     let composer = await screen.findByRole("textbox", { name: "Message" });
     composer.focus();
     expect(composer).toHaveFocus();
@@ -5113,21 +5142,21 @@ describe("Factory team session panel", () => {
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
-    await waitFor(() => expect(screen.getByRole("button", { name: "Lead" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
 
-    fireEvent.click(screen.getByRole("button", { name: "Lead" }));
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     composer = await screen.findByRole("textbox", { name: "Message" });
     fireEvent.keyDown(composer, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
-    await waitFor(() => expect(screen.getByRole("button", { name: "Lead" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
   });
 
   it("closes the Lead panel when a project view takes over", async () => {
     serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
     renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
     await screen.findByRole("complementary", { name: "Lead chat" });
 
     const views = within(screen.getByRole("navigation", { name: "Project views" }));
@@ -5139,8 +5168,9 @@ describe("Factory team session panel", () => {
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
     fireEvent.click(views.getByRole("link", { name: "Board" }));
-    expect(await screen.findByRole("button", { name: "Lead" })).toHaveAttribute(
-      "aria-expanded",
+    expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Lead chat" })).toHaveAttribute(
+      "aria-pressed",
       "false",
     );
   });
@@ -5171,7 +5201,7 @@ describe("Factory team session panel", () => {
       },
     });
     renderHome(true);
-    const lead = await screen.findByRole("button", { name: "Lead" });
+    const lead = await screen.findByRole("button", { name: "Lead chat" });
     lead.focus();
 
     fireEvent.click(lead);
@@ -5197,12 +5227,15 @@ describe("Factory team session panel", () => {
     });
     renderHome(true);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     await waitFor(() =>
       expect(error).toHaveBeenCalledExactlyOnceWith("Couldn’t open Lead chat. Try again."),
     );
-    expect(screen.getByRole("button", { name: "Lead" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Lead chat" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
   });
 
@@ -5235,10 +5268,10 @@ describe("Factory team session panel", () => {
     });
     renderHome(true);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     await waitFor(() => expect(info).toHaveBeenCalledExactlyOnceWith("Lead has no session"));
-    expect(screen.queryByRole("button", { name: "Lead" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Lead chat" })).not.toBeInTheDocument();
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
   });
 
@@ -5280,7 +5313,7 @@ describe("Factory team session panel", () => {
     renderHome(true, `/projects/Payments?session=${sessionId}`);
 
     await screen.findByTestId("factory-ticket-board");
-    await screen.findByRole("button", { name: "Lead" });
+    await screen.findByRole("button", { name: "Lead chat" });
     expect(screen.queryByRole("complementary")).toBeNull();
   });
 
@@ -5354,6 +5387,7 @@ describe("Factory team session panel", () => {
       expect(recorded.some(({ path }) => path.endsWith("/identities?limit=100"))).toBe(true),
     );
     expect(screen.queryByTestId("project-lead-button")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Lead chat/ })).not.toBeInTheDocument();
   });
 });
 
@@ -5703,18 +5737,18 @@ describe("Factory project tools", () => {
       "/c/lead-1",
     );
     // Team origin belongs to this opening only. Toggling Team's Lead closed while its
-    // header trigger keeps focus must not redirect a later header opening back to Team.
+    // rail trigger keeps focus must not redirect a later rail opening back to Team.
     fireEvent.click(within(members).getByRole("link", { name: "Lead" }));
     await screen.findByRole("complementary", { name: "Lead chat" });
-    const headerLead = screen.getByRole("button", { name: "Lead" });
-    headerLead.focus();
-    fireEvent.click(headerLead);
+    const railLead = screen.getByRole("button", { name: "Lead chat" });
+    railLead.focus();
+    fireEvent.click(railLead);
     await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull());
-    expect(headerLead).toHaveFocus();
-    fireEvent.click(headerLead);
+    expect(railLead).toHaveFocus();
+    fireEvent.click(railLead);
     const leadComposer = await screen.findByRole("textbox", { name: "Message" });
     fireEvent.keyDown(leadComposer, { key: "Escape" });
-    await waitFor(() => expect(headerLead).toHaveFocus());
+    await waitFor(() => expect(railLead).toHaveFocus());
 
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     panel = await screen.findByRole("tabpanel", { name: "Team" });

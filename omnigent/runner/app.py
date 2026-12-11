@@ -86,6 +86,8 @@ from omnigent.native.native_coding_agents import (
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
+from omnigent.runner.acp_model_options import forget_delivered as forget_acp_model_options
+from omnigent.runner.acp_model_options import report_acp_model_options
 from omnigent.runner.acp_subagent_sessions import (
     _chain_acp_subagent_post,
     _complete_acp_subagent_child,
@@ -3366,6 +3368,13 @@ def create_runner_app(
         # landing anywhere in init — including that probe — must fence the
         # memoizing writes at the end of init.
         spec_cache_generation = _session_cache_generation(session_id)
+        # Only a session's first spec load adopts init's revision; caches a turn
+        # already built must still be rebuilt when a turn's revision differs.
+        adopts_init_revision = not (
+            session_id in _session_spec_cache
+            or session_id in _session_root_spec_cache
+            or session_id in _session_agent_revisions
+        )
 
         try:
             init_context = await _load_session_init_context(
@@ -3558,6 +3567,15 @@ def create_runner_app(
             if _session_cache_generation_is_current(session_id, spec_cache_generation):
                 _session_spec_cache[session_id] = spec_entry
                 _session_spec_start_harness[session_id] = (spec_entry, harness_name)
+                # The server read this revision before the runner fetched the spec,
+                # so the cached spec is at least as new as the revision recorded.
+                init_revision = (
+                    init_context.envelope.agent_revision
+                    if init_context.envelope is not None
+                    else None
+                )
+                if adopts_init_revision and init_revision:
+                    _session_agent_revisions.setdefault(session_id, init_revision)
         else:
             if spec_resolver is not None:
                 # spec_resolver was configured but returned no spec for this
@@ -8146,6 +8164,20 @@ def create_runner_app(
                                     )
                                     continue
 
+                                if _evt_type == "harness.model_options":
+                                    # An ACP agent's own model list, kept by the
+                                    # server for the session's picker. Never relayed.
+                                    _advertised = event.get("models")
+                                    if isinstance(_advertised, list):
+                                        # Detached: the turn does not wait for it.
+                                        report_acp_model_options(
+                                            server_client,
+                                            session_id=conv_id,
+                                            models=_advertised,
+                                            background=_background_tasks,
+                                        )
+                                    continue
+
                                 if _evt_type == "subagent.started":
                                     # A harness reported spawning a sub-agent; mint
                                     # a child session so it shows in the Subagents
@@ -10203,6 +10235,8 @@ def create_runner_app(
         # below (which skips native harnesses entirely).
         # A server that rejected the background flag may have been upgraded.
         background_reports.resume()
+        # A restarted server lost the ACP model lists it was sent.
+        forget_acp_model_options()
         if resource_registry is not None:
             try:
                 resource_registry.resync_session_statuses()

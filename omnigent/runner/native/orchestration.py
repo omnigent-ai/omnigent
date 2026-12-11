@@ -2720,12 +2720,9 @@ def _build_pi_native_args(
     extension_path: Path,
     session_dir: Path,
     external_session_id: str | None,
-    approve: bool = False,
     instructions_path: Path | None = None,
     context_files: bool = True,
     system_prompt_mode: str = "append",
-    workspace: Path,
-    agent_dir: Path,
 ) -> list[str]:
     """
     Build Pi CLI args for a runner-owned native TUI session.
@@ -2734,53 +2731,23 @@ def _build_pi_native_args(
     :param extension_path: Generated Omnigent Pi extension path.
     :param session_dir: Per-Omnigent-session Pi session directory.
     :param external_session_id: Captured Pi session id, if any.
-    :param approve: When ``True``, pass ``--approve`` to pre-accept Pi's
-        project-folder trust dialog (supported from Pi 0.79+).
     :param instructions_path: Session-local file containing authored instructions.
     :param context_files: Allow Pi to discover workspace and global context files.
     :param system_prompt_mode: Append to Pi’s base prompt, or replace it.
-    :param workspace: Pi's launch directory for project prompt discovery.
-    :param agent_dir: Effective Pi config directory for global prompt discovery.
     :returns: Complete Pi arg vector excluding the executable.
     """
     user_args = list(terminal_launch_args or [])
     args = ["--extension", str(extension_path)]
-    if (
-        instructions_path is not None
-        and system_prompt_mode == "append"
-        and "--append-system-prompt" not in user_args
-    ):
-        project_trusted = approve
-        for arg in user_args:
-            if arg in ("--approve", "-a"):
-                project_trusted = True
-            elif arg in ("--no-approve", "-na"):
-                project_trusted = False
-        candidates = []
-        if project_trusted:
-            candidates.append(workspace / ".pi" / "APPEND_SYSTEM.md")
-        candidates.append(agent_dir / "APPEND_SYSTEM.md")
-        # Our append flag disables Pi's discovery, so pass its selected file explicitly.
-        for path in candidates:
-            try:
-                if not path.is_file():
-                    continue
-                resolved = path.resolve()
-            except OSError:
-                continue
-            args.extend(["--append-system-prompt", str(resolved)])
-            break
-    args.extend(
-        pi_prompt_args(str(instructions_path) if instructions_path else None, system_prompt_mode)
-    )
+    # A user append suppresses Pi discovery, so retain CLI ordering in that case.
+    # Otherwise the extension appends our instructions after Pi resolves trust.
+    if system_prompt_mode == "replace" or "--append-system-prompt" in user_args:
+        args.extend(
+            pi_prompt_args(
+                str(instructions_path) if instructions_path else None, system_prompt_mode
+            )
+        )
     if not context_files:
         args.append("--no-context-files")
-    if approve:
-        # Pre-accept the project-folder trust dialog. Pi 0.79+ shows a
-        # blocking TUI prompt on first launch in a directory with .pi/
-        # resources. In a web-UI-driven session there is nobody at the
-        # terminal to answer it — mirroring ensure_claude_workspace_trusted.
-        args.append("--approve")
     if not _pi_args_have_session_control(user_args):
         args.extend(["--session-dir", str(session_dir)])
         if external_session_id:
@@ -2981,7 +2948,6 @@ async def _auto_create_pi_terminal(
     )
     from omnigent.harnesses.pi_native.bridge import extension_path as pi_extension_path
     from omnigent.harnesses.pi_native.credentials import (
-        PI_CODING_AGENT_DIR_ENV_VAR,
         global_pi_agent_dir,
     )
     from omnigent.harnesses.pi_native.main import resolve_pi_executable
@@ -3061,10 +3027,7 @@ async def _auto_create_pi_terminal(
         usage_baseline=launch_config.native_usage_baseline,
     )
     pi_command = resolve_pi_executable()
-    # One ``pi --version`` probe feeds both the floor gate and the --approve
-    # feature check below. An unknown version fails open, as before.
     from omnigent.harnesses.pi_native.main import (
-        PI_APPROVE_MIN_VERSION,
         check_pi_cli_version_floor,
         pi_version,
     )
@@ -3100,6 +3063,13 @@ async def _auto_create_pi_terminal(
     pi_env = {
         PI_NATIVE_CONFIG_ENV_VAR: str(config),
         "OMNIGENT_PI_NATIVE_BRIDGE_DIR": str(bridge_dir),
+        "OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS": (
+            str(instructions_path)
+            if instructions_path is not None
+            and system_prompt_mode == "append"
+            and "--append-system-prompt" not in (launch_config.terminal_launch_args or [])
+            else ""
+        ),
     }
     # Route the runner-owned Pi process through the provider configured by
     # ``omnigent setup`` (Databricks gateway / API key), so a separate
@@ -3168,9 +3138,6 @@ async def _auto_create_pi_terminal(
             own_login_model = pi_own_login_model_arg(spec_model)
             if own_login_model is not None:
                 provider_args.extend(["--model", own_login_model])
-    agent_dir = Path(pi_env.get(PI_CODING_AGENT_DIR_ENV_VAR) or global_pi_agent_dir()).expanduser()
-    if not agent_dir.is_absolute():
-        agent_dir = launch_config.workspace / agent_dir
     pi_args = _build_pi_native_args(
         terminal_launch_args=launch_config.terminal_launch_args,
         extension_path=pi_extension,
@@ -3179,9 +3146,6 @@ async def _auto_create_pi_terminal(
         system_prompt_mode=system_prompt_mode,
         session_dir=session_dir,
         external_session_id=resume_session_id,
-        approve=pi_cli_version is not None and pi_cli_version >= PI_APPROVE_MIN_VERSION,
-        workspace=launch_config.workspace,
-        agent_dir=agent_dir,
     )
     pi_args.extend(provider_args)
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
@@ -7472,7 +7436,6 @@ async def _auto_create_antigravity_terminal(
         **await asyncio.to_thread(
             seed_isolated_agy_home,
             bridge_dir,
-            trusted_workspace=workspace,
         ),
     }
     startup_instructions = await _native_startup_instructions(

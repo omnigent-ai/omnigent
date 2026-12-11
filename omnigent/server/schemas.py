@@ -5221,7 +5221,7 @@ class SessionCreatedEvent(_SSEEventBase):
 
 
 # Why a session's work moved to another session (``session.superseded``).
-SupersessionReason = Literal["clear", "rewind"]
+SupersessionReason = Literal["clear", "rewind", "role_restart"]
 
 
 class SessionSupersededEvent(_SSEEventBase):
@@ -5254,7 +5254,8 @@ class SessionSupersededEvent(_SSEEventBase):
     :param target_conversation_id: The conversation to follow to, e.g.
         ``"conv_new"``.
     :param reason: Why the session was superseded: ``"clear"`` (a
-        ``/clear``) or ``"rewind"`` (a ``/rewind`` onto a truncated fork).
+        ``/clear``), ``"rewind"`` (a ``/rewind`` onto a truncated fork),
+        or ``"role_restart"`` (a teammate replacement keeping its history).
     """
 
     type: Literal["session.superseded"]
@@ -6523,10 +6524,28 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class HarnessModelOptionsEvent(_SSEEventBase):
+    """
+    Runner-internal marker: the models the harness agent itself offers.
+
+    Emitted by the adapter from a
+    :class:`~omnigent.inner.executor.ModelOptionsReported`. The runner POSTs it to
+    the server as ``external_model_options`` so the session's model picker lists
+    them. **Never** relayed to external clients.
+
+    :param type: Always ``"harness.model_options"``.
+    :param models: Picker rows; ``isDefault`` marks the model a reset returns to.
+    """
+
+    type: Literal["harness.model_options"]
+    models: list[NativeModelOption]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
+    | HarnessModelOptionsEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent

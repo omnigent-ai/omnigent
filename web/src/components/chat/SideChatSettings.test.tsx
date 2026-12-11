@@ -20,6 +20,7 @@ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
     codex: "openai",
     "antigravity-native": "gemini",
   }),
+  useAcpHarnessIds: () => new Set<string>(),
 }));
 
 const models: NativeModelOption[] = [

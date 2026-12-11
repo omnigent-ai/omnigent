@@ -13,7 +13,7 @@ import {
   promoteSessionDraft,
   setSessionDraft,
 } from "@/lib/sessionDrafts";
-import { RATE_LIMITED_RETRIES_MAX } from "@/lib/rateLimitedRetry";
+import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
 import { latestActivityErrorState } from "@/lib/sessionError";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import {
@@ -1652,7 +1652,7 @@ describe("chatStore — send (first-send ordering)", () => {
           ...released("q_held", "held", 1),
           requiresRetry: true,
           rateLimit: {
-            retries: RATE_LIMITED_RETRIES_MAX,
+            retries: 4,
             since: Date.now(),
             resendAt: null,
             order: 1,
@@ -1715,7 +1715,7 @@ describe("chatStore — send (first-send ordering)", () => {
           ...released("q_a", "A", 1),
           requiresRetry: true,
           rateLimit: {
-            retries: RATE_LIMITED_RETRIES_MAX,
+            retries: 4,
             since: Date.now(),
             resendAt: null,
             order: 1,
@@ -1871,7 +1871,7 @@ describe("chatStore — send (first-send ordering)", () => {
           ...released("q_a", "A", 1),
           requiresRetry: true,
           rateLimit: {
-            retries: RATE_LIMITED_RETRIES_MAX,
+            retries: 4,
             since: Date.now(),
             resendAt: null,
             order: 1,
@@ -2006,7 +2006,7 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(queued.map((m) => m.text)).toEqual(["B"]);
     });
 
-    it("keeps a queued message for the user's Retry once its retries run out", async () => {
+    it("keeps a queued message for the user's Retry once its retry budget runs out", async () => {
       const stableId = "a".repeat(32);
       idleSession([
         {
@@ -2016,8 +2016,8 @@ describe("chatStore — send (first-send ordering)", () => {
           agentId: "agent_xyz",
           stableId,
           rateLimit: {
-            retries: RATE_LIMITED_RETRIES_MAX,
-            since: Date.now(),
+            retries: 4,
+            since: Date.now() - RATE_LIMITED_WAIT_MAX_MS + 1_000,
             resendAt: null,
             order: 1,
           },
@@ -2065,8 +2065,8 @@ describe("chatStore — send (first-send ordering)", () => {
           agentId: "agent_xyz",
           stableId,
           rateLimit: {
-            retries: RATE_LIMITED_RETRIES_MAX,
-            since: Date.now(),
+            retries: 4,
+            since: Date.now() - RATE_LIMITED_WAIT_MAX_MS + 1_000,
             resendAt: null,
             order: 1,
           },

@@ -1129,7 +1129,13 @@ interface TitleSnapshot {
  */
 const renameBaselines = new Map<
   string,
-  { previous: TitleSnapshot; pending: number; confirmedSeq: number }
+  {
+    previous: TitleSnapshot;
+    pending: number;
+    confirmedSeq: number;
+    landedAt: number;
+    landedSeq: number;
+  }
 >();
 let renameSeq = 0;
 
@@ -1191,6 +1197,8 @@ export function useRenameConversation() {
         previous: chain?.previous ?? previous,
         pending: (chain?.pending ?? 0) + 1,
         confirmedSeq: chain?.confirmedSeq ?? 0,
+        landedAt: chain?.landedAt ?? 0,
+        landedSeq: chain?.landedSeq ?? 0,
       });
       overlayTitle(id, title);
       renameSeq += 1;
@@ -1234,6 +1242,21 @@ export function useRenameConversation() {
       // initiated this themselves. Anchor the seen-baseline to the
       // server's new updated_at so the next refetch reports not unseen.
       markConversationSeen(updated.id, updated.updated_at);
+      // An answer the server wrote before one already shown arrived late: its title is stale.
+      // `updated_at` is in seconds, so within one second the order renames were made decides.
+      const chain = renameBaselines.get(updated.id);
+      const seq = context?.seq ?? Number.MAX_SAFE_INTEGER;
+      if (
+        chain !== undefined &&
+        (updated.updated_at < chain.landedAt ||
+          (updated.updated_at === chain.landedAt && seq < chain.landedSeq))
+      ) {
+        return;
+      }
+      if (chain !== undefined) {
+        chain.landedAt = updated.updated_at;
+        chain.landedSeq = seq;
+      }
       // Reconcile with the server-confirmed title + authoritative updated_at.
       overlayTitle(updated.id, updated.title, updated.updated_at);
       if (context) confirmRename(updated.id, context.seq, updated.title);
