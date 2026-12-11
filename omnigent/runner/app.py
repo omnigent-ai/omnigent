@@ -5829,11 +5829,13 @@ def create_runner_app(
                 next_body = all_bodies[-1]
                 # A merged turn is credited to the last person who sent into it, even when
                 # a later system-driven body is the one that starts the turn.
+                # The last human-named input wins; sender-less inputs name the turn only alone.
                 merged_input_id = next(
                     (
-                        body["turn_input_id"]
+                        body[field]
+                        for field in ("turn_input_id", "turn_input_unattributed_id")
                         for body in reversed(all_bodies)
-                        if isinstance(body.get("turn_input_id"), str) and body["turn_input_id"]
+                        if isinstance(body.get(field), str) and body[field]
                     ),
                     None,
                 )
@@ -6581,7 +6583,9 @@ def create_runner_app(
             try:
                 # Pin the sender once per turn; forwards that arrive mid-turn don't change it.
                 # The server resolves this stored input's sender into the turn-actor label.
-                turn_input_id = msg_body.get("turn_input_id")
+                turn_input_id = msg_body.get("turn_input_id") or msg_body.get(
+                    "turn_input_unattributed_id"
+                )
                 if isinstance(turn_input_id, str) and turn_input_id:
                     from omnigent.runner.tool_dispatch import (
                         _TURN_ACTOR_LABEL,
@@ -6592,9 +6596,18 @@ def create_runner_app(
                         server_client, conv, _TURN_ACTOR_LABEL, turn_input_id
                     )
                     if turn_actor_failure is not None:
-                        # Fail closed: a queued turn must not run under the previous sender.
-                        raise RuntimeError(
-                            f"turn actor could not be recorded: {turn_actor_failure}"
+                        from omnigent.runner.tool_dispatch import _is_pre_pin_server_refusal
+
+                        if not _is_pre_pin_server_refusal(turn_actor_failure):
+                            # Fail closed: a queued turn must not run under the previous sender.
+                            raise RuntimeError(
+                                f"turn actor could not be recorded: {turn_actor_failure}"
+                            )
+                        # A server from before the pin cannot record senders; run as main does.
+                        _logger.warning(
+                            "Server predates the turn-actor pin; running session=%s unpinned",
+                            conv,
+                            extra={"session_id": conv},
                         )
                 await _run_turn_bg_setup_and_stream(msg_body, conv, handed_off)
             except _ContextWindowOverflow:

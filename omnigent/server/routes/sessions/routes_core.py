@@ -4513,6 +4513,13 @@ def register_core_routes(
                 session_id,
                 {_TURN_ACTOR_LABEL: stored.created_by},
             )
+        else:
+            # No sender on record: the turn runs with none rather than the previous sender.
+            await asyncio.to_thread(conversation_store.delete_label, session_id, _TURN_ACTOR_LABEL)
+            _logger.info(
+                "Cleared turn actor for session=%s: queued input has no recorded sender",
+                session_id,
+            )
         return JSONResponse({"id": session_id})
 
     @router.patch(
@@ -4805,6 +4812,12 @@ def register_core_routes(
                 if not body.labels:
                     body.labels = None
         if body.labels:
+            if _TURN_ACTOR_LABEL in body.labels and not turn_actor_writer:
+                # Worded apart from main's refusal, so a runner can tell this one from an old server.
+                raise OmnigentError(
+                    f"label {_TURN_ACTOR_LABEL!r} is set only by the session's own runner",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             _reject_server_reserved_label_seed(body.labels, allow_turn_actor=turn_actor_writer)
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any

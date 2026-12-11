@@ -494,7 +494,7 @@ async def test_only_the_bound_runner_can_record_the_turn_actor(
     db_uri,
     monkeypatch,
 ) -> None:
-    """The bound runner's label write takes the sender of a stored input, and nothing else."""
+    """The bound runner's label write takes the sender of a stored input, or clears the label."""
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
 
@@ -525,6 +525,7 @@ async def test_only_the_bound_runner_can_record_the_turn_actor(
         f"/v1/sessions/{lead_id}", headers=HEADERS, json=label(bob_input_id)
     )
     assert refused.status_code == 400, refused.text
+    assert "set only by the session's own runner" in refused.text
     assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
 
     accepted = await client.patch(
@@ -538,7 +539,7 @@ async def test_only_the_bound_runner_can_record_the_turn_actor(
         f"/v1/sessions/{lead_id}", headers=runner_headers, json=label("mallory@example.com")
     )
     assert forged.status_code == 200, forged.text
-    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
 
     role_forward = await client.post(
         f"/v1/sessions/{role_id}/events",
@@ -546,13 +547,14 @@ async def test_only_the_bound_runner_can_record_the_turn_actor(
         json=_message("Role note"),
     )
     assert role_forward.status_code == 202, role_forward.text
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
     other_session = await client.patch(
         f"/v1/sessions/{lead_id}",
         headers=runner_headers,
         json=label(captured["body"]["persisted_item_id"]),
     )
     assert other_session.status_code == 200, other_session.text
-    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
 
 
 async def test_the_runner_pin_is_one_label_write(
@@ -597,6 +599,43 @@ async def test_the_runner_pin_is_one_label_write(
     # The generic session update reads the access set, snapshot and usage: about 89
     # statements here. The pin is a few point lookups plus one write, about 25.
     assert len(statements) <= 40
+
+
+async def test_a_queued_input_without_a_sender_clears_the_turn_actor(
+    factory_client_for,  # noqa: F811
+    db_uri,
+) -> None:
+    """A queued input with no recorded sender clears the label, so its turn never runs as A."""
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    client, lead_id, _, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    [unattributed] = store.append(
+        lead_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_automation",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "scheduled"}]
+                ),
+            )
+        ],
+    )
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+    started = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={"labels": {_TURN_ACTOR_LABEL: unattributed.id}},
+    )
+    assert started.status_code == 200, started.text
+    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
 
 
 @pytest.mark.parametrize(

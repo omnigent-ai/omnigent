@@ -9079,13 +9079,17 @@ async def _forward_event_to_runner(
         runner_body["caller_user_id"] = caller_user_id
     # Client data never sets the turn input id.
     runner_body.pop("turn_input_id", None)
-    queued_sender_input = False
+    runner_body.pop("turn_input_unattributed_id", None)
+    queued_input_field: str | None = None
     if _session_status_from_cache(conv.id, conv.live_status) != "running":
         # Idle: this forward starts the turn, so it records the sender now.
         await _record_turn_actor(conversation_store, session_id, created_by)
-    elif created_by is not None:
-        # Mid-turn: the runner queues it and names this input when its turn starts.
-        queued_sender_input = True
+    else:
+        # Mid-turn: the runner queues it and names this input when its turn starts. A
+        # sender-less input is named separately, so it clears only a turn of its own.
+        queued_input_field = (
+            "turn_input_id" if created_by is not None else "turn_input_unattributed_id"
+        )
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
     # merges these into the harness tool list (_merge_request_client_tools).
@@ -9408,8 +9412,8 @@ async def _forward_event_to_runner(
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
-    if queued_sender_input:
-        runner_body["turn_input_id"] = persisted_items[0].id
+    if queued_input_field is not None:
+        runner_body[queued_input_field] = persisted_items[0].id
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming

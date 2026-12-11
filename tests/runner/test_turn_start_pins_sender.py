@@ -273,3 +273,167 @@ async def test_queued_turn_does_not_start_when_its_pin_fails() -> None:
         await asyncio.sleep(0.2)
 
     assert len(harness.posted_bodies) == 1
+
+
+class _PreVersionPinServerClient(_RecordingServerClient):
+    """Server fake answering as main does: it rejects the reserved turn-actor label with 400."""
+
+    async def patch(self, url: str, **kwargs: object) -> object:
+        self.patches.append((url, kwargs.get("json")))  # type: ignore[arg-type]
+
+        class _Refused:
+            status_code = 400
+            text = (
+                '{"error":{"code":"invalid_input","message":"label \'omnigent.turn_actor\' '
+                'is server-internal and cannot be set by clients"}}'
+            )
+
+        return _Refused()
+
+
+@pytest.mark.asyncio
+async def test_queued_turn_runs_unpinned_on_a_server_from_before_the_pin() -> None:
+    """A server that predates the pin refuses the label once; the queued turn still runs."""
+    gate = asyncio.Event()
+    harness = _GatedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp-turn"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp-turn"}}),
+        ],
+        gate,
+    )
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="plain-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "runner-test-default"}),
+        )
+
+    server_client = _PreVersionPinServerClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+
+    def message(text: str, input_id: str | None) -> dict[str, object]:
+        body: dict[str, object] = {
+            "type": "message",
+            "role": "user",
+            "agent_id": _AGENT_ID,
+            "model": "plain-agent",
+            "content": [{"type": "input_text", "text": text}],
+            "harness": "runner-test-default",
+        }
+        if input_id is not None:
+            body["turn_input_id"] = input_id
+        return body
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": _SESSION_ID, "agent_id": _AGENT_ID}
+        )
+        assert created.status_code == 201
+        first = await client.post(
+            f"/v1/sessions/{_SESSION_ID}/events", json=message("first", None)
+        )
+        assert first.status_code == 202
+        queued = await client.post(
+            f"/v1/sessions/{_SESSION_ID}/events", json=message("second", "item-bob")
+        )
+        assert queued.status_code == 202
+        gate.set()
+        await poll_until_async(lambda: len(harness.posted_bodies) == 2)
+        await asyncio.sleep(0.2)
+
+    assert len(server_client.patches) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queued", "expected_inputs"),
+    [
+        pytest.param(
+            [
+                ("second", "turn_input_id", "item-bob"),
+                ("sub-agent", "turn_input_unattributed_id", "item-sys"),
+            ],
+            ["item-bob"],
+            id="human-then-system-keeps-the-human",
+        ),
+        pytest.param(
+            [("sub-agent", "turn_input_unattributed_id", "item-sys")],
+            ["item-sys"],
+            id="system-alone-names-its-own-input",
+        ),
+    ],
+)
+async def test_merged_turn_names_the_last_human_input(
+    queued: list[tuple[str, str, str]], expected_inputs: list[str]
+) -> None:
+    """A merged turn keeps the last human sender; a sender-less turn of its own names itself."""
+    gate = asyncio.Event()
+    harness = _GatedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp-turn"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp-turn"}}),
+        ],
+        gate,
+    )
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="plain-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "runner-test-default"}),
+        )
+
+    server_client = _RecordingServerClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+
+    def message(text: str, field: str | None, input_id: str | None) -> dict[str, object]:
+        body: dict[str, object] = {
+            "type": "message",
+            "role": "user",
+            "agent_id": _AGENT_ID,
+            "model": "plain-agent",
+            "content": [{"type": "input_text", "text": text}],
+            "harness": "runner-test-default",
+        }
+        if field is not None and input_id is not None:
+            body[field] = input_id
+        return body
+
+    def pinned_inputs() -> list[object]:
+        return [
+            payload["labels"][_TURN_ACTOR_LABEL]  # type: ignore[index]
+            for url, payload in server_client.patches
+            if url.endswith(f"/v1/sessions/{_SESSION_ID}")
+            and isinstance(payload, dict)
+            and _TURN_ACTOR_LABEL in (payload.get("labels") or {})
+        ]
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": _SESSION_ID, "agent_id": _AGENT_ID}
+        )
+        assert created.status_code == 201
+        first = await client.post(
+            f"/v1/sessions/{_SESSION_ID}/events", json=message("first", None, None)
+        )
+        assert first.status_code == 202
+        for text, field, input_id in queued:
+            queued_post = await client.post(
+                f"/v1/sessions/{_SESSION_ID}/events", json=message(text, field, input_id)
+            )
+            assert queued_post.status_code == 202
+        gate.set()
+        await poll_until_async(lambda: len(pinned_inputs()) == len(expected_inputs))
+        await asyncio.sleep(0.2)
+
+    assert pinned_inputs() == expected_inputs
