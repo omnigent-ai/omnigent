@@ -688,14 +688,13 @@ async def test_number_search_continues_an_older_servers_cursor_without_skipping(
 ) -> None:
     """Guards rolling deploys: an older server's search cursor loses no ticket here."""
     call = board.request
-    # Newest first: ticket 15, then the named ticket 12, then ticket 14.
-    order = (15, 12, 14)
+    order = (15, 14, 12)
     ids = {}
     for number in range(1, 16):
         title = "Work T-12" if number in order else f"Filler {number}"
         ids[number] = (await call("POST", title=title))["id"]
-    # Pin the newest-first order, so the resume point and what follows are fixed.
-    stamps = {number: 1_700_000_100 - rank for rank, number in enumerate(order)}
+    # Each match gets its own creation second, the highest number newest, as on a real board.
+    stamps = {number: 1_700_000_000 + number for number in order}
     with sa.create_engine(db_uri).begin() as connection:
         for number, stamp in stamps.items():
             connection.execute(
@@ -706,12 +705,18 @@ async def test_number_search_continues_an_older_servers_cursor_without_skipping(
     matches = [ids[number] for number in order]
     resume = f"{stamps[order[0]]}:{matches[0]}"
     mark = _main_search_mark(board.project, "t-12", ALICE)
-    for filtered, cursor in (("", resume), (f"&owner={ALICE}", f"f1.{mark}.{resume}")):
+    for filtered, cursor, old_mark in (
+        ("", resume, None),
+        (f"&owner={ALICE}", f"f1.{mark}.{resume}", mark),
+    ):
         delivered = [matches[0]]
         while cursor:
             page = await call("GET", f"/search?q=T-12&limit=1{filtered}&after={cursor}")
             delivered += [item["id"] for item in page["data"]]
-            cursor = page["next_cursor"]
+            if cursor := page["next_cursor"]:
+                # Every cursor this server hands out is one an older server refuses.
+                with pytest.raises(OmnigentError):
+                    tickets._store_cursor(cursor, old_mark)
         assert delivered == matches, filtered
 
 

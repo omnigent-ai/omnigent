@@ -1600,6 +1600,11 @@ def _number_mark(mark: str, number: int) -> str:
     return hashlib.sha256(f"{mark}:number:{number}".encode()).hexdigest()[:16]
 
 
+def _pending_mark(mark: str) -> str:
+    """The fingerprint of a number search that hasn't shown its named ticket yet."""
+    return hashlib.sha256(f"{mark}:pending".encode()).hexdigest()[:16]
+
+
 def _number_cursor(after: str | None, mark: str, legacy: str | None) -> tuple[str | None, bool]:
     """The store cursor a number search's *after* carries, and whether the named ticket
     was already shown. A cursor marked *legacy*, or an unmarked one when *legacy* is
@@ -1611,11 +1616,26 @@ def _number_cursor(after: str | None, mark: str, legacy: str | None) -> tuple[st
         return None, True
     if after.startswith(_FILTER_CURSOR_PREFIX):
         found, _, cursor = after.removeprefix(_FILTER_CURSOR_PREFIX).partition(".")
-        if found in (mark, legacy):
+        if found in (mark, _pending_mark(mark), legacy):
             return cursor, found == mark
     elif legacy is None:
         return after, False
     raise _invalid("This cursor belongs to a different filter; start again from the first page")
+
+
+def _number_next(
+    cursor: str | None,
+    mark: str,
+    shown: bool,
+    found: list[tuple[Ticket, dict[str, str]]],
+    number: int,
+) -> str | None:
+    """The next cursor of a number search: marked pending until the named ticket shows."""
+    if cursor is None:
+        return None
+    if not (shown or any(ticket.number == number for ticket, _ in found)):
+        mark = _pending_mark(mark)
+    return f"{_FILTER_CURSOR_PREFIX}{mark}.{cursor}"
 
 
 @dataclass(frozen=True)
@@ -1829,12 +1849,19 @@ def _board_listing(
         _page(limit),
     )
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
+    next_cursor = (
+        _number_next(cursor, mark, shown, found, number)
+        if number is not None
+        else f"{_FILTER_CURSOR_PREFIX}{mark}.{cursor}"
+        if cursor
+        else None
+    )
     return {
         "data": [
             {**ticket_view(ticket, roles), **({"match": hit} if mode == "search" else {})}
             for ticket, hit in found
         ],
-        "next_cursor": f"{_FILTER_CURSOR_PREFIX}{mark}.{cursor}" if cursor else None,
+        "next_cursor": next_cursor,
     }
 
 
@@ -2469,7 +2496,7 @@ def _number_search(
         ),
         limit,
     )
-    return found, f"{_FILTER_CURSOR_PREFIX}{mark}.{cursor}" if cursor else None
+    return found, _number_next(cursor, mark, shown, found, number)
 
 
 def search_tickets(
