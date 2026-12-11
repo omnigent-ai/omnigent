@@ -6597,6 +6597,34 @@ async def _get_runner_client_impl(
     return cast("httpx.AsyncClient | None", get_runner_client())
 
 
+async def _raise_if_session_runner_on_another_replica(
+    session_id: str,
+    runner_router: RunnerRouter | None,
+    *,
+    conversation: Conversation | None = None,
+) -> None:
+    """Raise ``WRONG_REPLICA`` when the session's runner tunnel is on another replica.
+
+    :func:`_get_runner_client` reports that miss as ``None``; callers that would
+    turn ``None`` into a terminal error use this first so the client re-addresses.
+    Other routing misses are left to the caller.
+
+    :raises WrongReplicaError: The runner's host is live on another replica.
+    """
+    if runner_router is None:
+        return
+    try:
+        if conversation is None:
+            await asyncio.to_thread(runner_router.client_for_session_control, session_id)
+        else:
+            await asyncio.to_thread(
+                runner_router.client_for_session_control, session_id, conversation=conversation
+            )
+    except OmnigentError as exc:
+        if exc.code == ErrorCode.WRONG_REPLICA:
+            raise
+
+
 async def _query_host_runner_status(
     host_conn: HostConnection,
     host_registry: HostRegistry,
@@ -13331,7 +13359,9 @@ async def _handle_mcp_tools_list(
         at the session's runner. ``None`` returns an error.
     :returns: A JSON-RPC 2.0 ``tools/list`` result response, or an
         error response when the runner is unavailable.
+    :raises WrongReplicaError: The session's runner is on another replica.
     """
+    await _raise_if_session_runner_on_another_replica(session_id, runner_router)
     runner_client = await _get_runner_client(session_id, runner_router)
     if runner_client is None:
         # Fall back to the in-process runner client (local single-user mode).

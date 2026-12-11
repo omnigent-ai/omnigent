@@ -45,6 +45,8 @@ class _RaisingRunnerRouter:
             client=_RaisingRunnerClient(),  # type: ignore[arg-type]
         )
 
+    client_for_session_control = client_for_session_resources
+
 
 @pytest.mark.asyncio
 async def test_mcp_tools_list_runner_failure_is_genericized(

@@ -81,7 +81,7 @@ async def test_tunnel_disconnect_marks_retained_execution_as_detached(
         },
         conversation_store=_ConversationStore(),  # type: ignore[arg-type]
         agent_store=object(),  # type: ignore[arg-type]
-        runner_router=object(),  # type: ignore[arg-type]
+        runner_router=None,
     )
 
     payload = json.loads(bytes(response.body))
