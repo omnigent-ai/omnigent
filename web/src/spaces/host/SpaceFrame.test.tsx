@@ -2952,6 +2952,32 @@ describe("ticket read consent", () => {
     expect(screen.queryByText(PROMPT)).toBeNull();
   });
 
+  it("reads nothing, looks nothing up and asks nothing while a space outside a Home is hidden", async () => {
+    stubProjects({ "project-2": "Platform", "project-3": "Billing" });
+    rememberSpaceConsent({
+      kind: "tickets",
+      viewerId: MANAGER_APP.viewer_principal_id!,
+      spaceId: MANAGER_APP.id,
+      projectId: "project-3",
+      revisionId: CONTENT.revision_id,
+      ownsSpace: false,
+    });
+    // Its panel is closed: the space still runs, but is not on screen.
+    const { list, responseFor } = connectTickets({ project: null, active: false });
+
+    list("t1", { projectId: "project-2" });
+    list("t2", { projectId: "project-3" });
+    for (const id of ["t1", "t2"]) {
+      // oxlint-disable-next-line no-await-in-loop -- each response is checked in turn
+      await waitFor(() =>
+        expect(responseFor(id)).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } }),
+      );
+    }
+    expect(projectsApi.getProject).not.toHaveBeenCalled();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
   it("lets the next question show when the call ahead of it gives up while its lookup stalls", async () => {
     const finishLookup = deferProjects();
     const { list, cancel, responseFor } = connectTickets({ project: null });

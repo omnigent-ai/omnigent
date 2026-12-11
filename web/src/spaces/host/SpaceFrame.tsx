@@ -355,7 +355,7 @@ export interface SpaceFrameProps {
   ticketsProject?: { id: string; name: string };
   /** The signed-in viewer's Factory user id, so ticket reads can say which tickets are theirs. */
   ticketsViewerId?: string | null;
-  /** Whether the project's Home tab is on screen; in a Home frame, ticket reads wait for it. */
+  /** Whether the space is on screen (its project's Home tab, or its panel); ticket reads and prompts wait for it. */
   ticketsActive?: boolean;
   /**
    * Kept running off screen by the frame cache, to show again later. Its polls wait, and
@@ -1328,10 +1328,7 @@ export function SpaceFrame({
                   );
                 }
                 // A frame parked off screen reads nothing; a Home frame also waits for its Home tab.
-                const hidden = () =>
-                  parkedRef.current ||
-                  (latestRef.current.ticketsProject !== undefined &&
-                    !latestRef.current.ticketsActive);
+                const hidden = () => parkedRef.current || !latestRef.current.ticketsActive;
                 if (hidden()) throw ticketsHiddenError(home !== undefined);
                 const homeName =
                   home !== undefined && projectId === home.id ? home.name : undefined;
@@ -1675,7 +1672,7 @@ export function SpaceFrame({
       )}
       <Dialog
         // Away from a Home space's Home tab, or while parked, the question waits, as a session's does.
-        open={ticketsAccess !== null && !parked && (ticketsProject === undefined || ticketsActive)}
+        open={ticketsAccess !== null && !parked && ticketsActive}
         onOpenChange={(open) => !open && settleTicketsAccess(false)}
       >
         <DialogContent

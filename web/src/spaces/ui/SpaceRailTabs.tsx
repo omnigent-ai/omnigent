@@ -96,6 +96,8 @@ export interface SpaceRailNewItem {
 
 /** How a space tab is shown. */
 export interface SpaceTabView {
+  /** Whether the viewer can see it now. A hidden space reads no tickets and asks nothing. */
+  shown: boolean;
   /** Whether it fills the screen, alone in its panel. */
   fullScreen: boolean;
   /** In full screen, the panel's bar where the tab puts its controls; null otherwise. */
@@ -158,6 +160,7 @@ function SpaceRailPane({
       space={space}
       sessionId={sessionId}
       ticketsViewerId={viewerId}
+      ticketsActive={view.shown}
       onReloadSpace={() => invalidateSpaces(queryClient)}
       onContentLoaded={setContent}
       toolbarTarget={view.toolbar}
@@ -1003,7 +1006,7 @@ function SpaceMobileBody({ state }: { state: SpaceRailTabState }) {
           </div>,
           header.title,
         )}
-      {state.render(state.selected, { fullScreen: true, toolbar: slot })}
+      {state.render(state.selected, { shown: state.mobileOpen, fullScreen: true, toolbar: slot })}
     </>
   );
 }
@@ -1423,7 +1426,11 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
           <SpaceNewSessionPane
             key={coverSpaceId}
             spaceId={coverSpaceId}
-            view={{ fullScreen: panelMaximized, toolbar: panelMaximized ? toolbar : null }}
+            view={{
+              shown: active,
+              fullScreen: panelMaximized,
+              toolbar: panelMaximized ? toolbar : null,
+            }}
             onOpenSession={() => setFullScreen(false)}
             onDeleted={onDeleted}
           />

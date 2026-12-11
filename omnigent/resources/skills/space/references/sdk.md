@@ -457,7 +457,7 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   as they do for the Home project. A page load asks about at most five named projects; a sixth is refused without a
   prompt. A project that does not exist, or that the viewer cannot see, is refused with `PERMISSION_DENIED` and the
   same message as a declined prompt, without a prompt. If the project can't be looked up in time, the call fails with
-  `UNAVAILABLE`; call again. While the space is off screen, a ticket call
+  `UNAVAILABLE`; call again. While the space is off screen (its panel closed, or kept running in the background), a ticket call
   for a project fails with `UNAVAILABLE` and reads nothing, as it does for the Home project.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
