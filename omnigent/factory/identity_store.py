@@ -797,6 +797,36 @@ class SqlAlchemyProjectIdentityStore:
         )
         return {active: name for (_, active), name in zip(rows, names, strict=True)}
 
+    def identity_names(self, project_id: str) -> dict[str, str]:
+        """Read only ids and names from the project's bounded role range, never instructions."""
+        parsed = parse_id(project_id)
+        if parsed is None:
+            return {}
+        identity = SqlProjectIdentity
+        statement = (
+            select(identity.id, type_coerce(identity.name, LargeBinary))
+            .with_hint(
+                identity, "FORCE INDEX (ix_project_identities_created)", dialect_name="mysql"
+            )
+            .where(
+                identity.workspace_id == current_workspace_id(),
+                identity.project_id == parsed,
+            )
+            .order_by(identity.created_at, identity.id)
+            .limit(IDENTITY_MAX_COUNT + 1)
+        )
+        with self._session("read_project_role_names") as session:
+            rows = list(session.execute(statement))
+        column_type = identity.__table__.c.name.type
+        assert isinstance(column_type, EnvelopedText)
+        names = open_text_envelopes(
+            current_workspace_id(),
+            [name for _, name in rows],
+            max_stored_bytes=column_type.max_stored_bytes,
+            domain=column_type.domain,
+        )
+        return {row_id: name for (row_id, _), name in zip(rows, names, strict=True)}
+
     def list_identities(
         self, project_id: str, *, after: str | None = None, limit: int = 50
     ) -> Page[ProjectIdentity]:
