@@ -29,6 +29,7 @@ import dataclasses
 import fnmatch
 import logging
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -315,24 +316,56 @@ def _find_git_root(path: Path) -> Path | None:
         current = parent
 
 
+# A ``.git`` link or ``commondir`` file is one short line; a larger one isn't either.
+_GIT_MARKER_MAX_BYTES = 4096
+
+
+def _read_git_marker(path: Path) -> str | None:
+    """Read a ``.git`` link or ``commondir`` file, or ``None`` when it can't be one.
+
+    Only a regular file of at most :data:`_GIT_MARKER_MAX_BYTES` is read, and it is opened
+    without blocking, so a FIFO, a device or an oversized file in a workspace can't stall
+    or exhaust the reader.
+
+    :param path: The marker file, e.g. ``repo/.git``.
+    :returns: Its text, stripped; ``None`` when it is missing, not a small regular file,
+        or not UTF-8.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _GIT_MARKER_MAX_BYTES:
+            return None
+        data = os.read(fd, _GIT_MARKER_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > _GIT_MARKER_MAX_BYTES:
+        return None
+    try:
+        return data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+
+
 def _git_common_dir(git_root: Path) -> Path:
     """Return the Git directory shared by a repository and its worktrees."""
     git_entry = git_root / ".git"
     if git_entry.is_dir():
         return git_entry.resolve()
-    try:
-        marker = git_entry.read_text(encoding="utf-8").strip()
-    except OSError:
-        return git_entry
-    if not marker.startswith("gitdir:"):
+    marker = _read_git_marker(git_entry)
+    if marker is None or not marker.startswith("gitdir:"):
         return git_entry
     git_dir = Path(marker.removeprefix("gitdir:").strip())
     if not git_dir.is_absolute():
         git_dir = git_root / git_dir
     git_dir = git_dir.resolve()
-    try:
-        common_marker = (git_dir / "commondir").read_text(encoding="utf-8").strip()
-    except OSError:
+    common_marker = _read_git_marker(git_dir / "commondir")
+    if common_marker is None:
         return git_dir
     common_dir = Path(common_marker)
     if not common_dir.is_absolute():
@@ -346,11 +379,8 @@ def _resolve_gitfile(git_entry: Path) -> Path | None:
     :returns: The resolved git directory, or ``None`` when the file is not
         a readable ``gitdir:`` link or its target is not a directory.
     """
-    try:
-        marker = git_entry.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not marker.startswith("gitdir:"):
+    marker = _read_git_marker(git_entry)
+    if marker is None or not marker.startswith("gitdir:"):
         return None
     git_dir = Path(marker.removeprefix("gitdir:").strip())
     if not git_dir.is_absolute():

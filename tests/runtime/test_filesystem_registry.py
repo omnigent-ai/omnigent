@@ -2078,6 +2078,40 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
         entry.chmod(0o755)
 
 
+@pytest.mark.posix_only
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "marker", ["fifo_commondir", "device_commondir", "oversized_link", "fifo_link"]
+)
+def test_multi_repo_discovery_reads_git_markers_without_blocking(
+    tmp_path: Path, marker: str
+) -> None:
+    """A sibling's git metadata can't stall or exhaust discovery or routing."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / "file.txt").write_text("changed")
+    entry = tmp_path / "tooling"
+    entry.mkdir()
+    linked_git_dir = tmp_path / "linked-git-dir"
+    linked_git_dir.mkdir()
+    (linked_git_dir / "HEAD").write_text("ref: refs/heads/main\n")
+    if marker == "fifo_commondir":
+        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n")
+        os.mkfifo(linked_git_dir / "commondir")
+    elif marker == "device_commondir":
+        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n")
+        (linked_git_dir / "commondir").symlink_to("/dev/zero")
+    elif marker == "oversized_link":
+        (entry / ".git").write_text("gitdir: " + "x" * (1 << 20) + "\n")
+    else:
+        os.mkfifo(entry / ".git")
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = reader.list_changed_files("session", limit=100)
+    assert [row["path"] for row in rows] == ["repo/file.txt"]
+    assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+
+
 def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path) -> None:
     """Routing keeps each verdict until a listing or a changed ``.git`` entry renews it."""
     clone = tmp_path / "clone"
