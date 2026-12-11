@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
+from collections.abc import Coroutine
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
@@ -180,6 +182,41 @@ class RunnerSessionInitializer:
             ):
                 return True
         return False
+
+    def _drop_failed(
+        self, key: tuple[str, int, str, str, str | None, bool], done: asyncio.Task[httpx.Response]
+    ) -> None:
+        if self._tasks.get(key) is not done:
+            return
+        if done.cancelled() or done.exception() is not None or done.result().status_code >= 400:
+            self._tasks.pop(key, None)
+
+    async def record(
+        self,
+        conversation: Conversation,
+        runner_client: httpx.AsyncClient,
+        send: Coroutine[Any, Any, httpx.Response],
+    ) -> httpx.Response:
+        """Await *send*, a caller's own session-init request, as this tunnel's attempt.
+
+        Recovery on the same tunnel then joins or reuses it instead of starting another.
+        The request keeps going if the caller stops waiting.
+        """
+        runner_id, agent_id = conversation.runner_id, conversation.agent_id
+        if runner_id is None or agent_id is None:
+            return await send
+        key = (
+            runner_id,
+            self.generation_for(runner_id, runner_client),
+            conversation.id,
+            agent_id,
+            conversation.sub_agent_name,
+            False,
+        )
+        task = asyncio.create_task(send, name=f"runner-session-init-{uuid4().hex}")
+        self._tasks[key] = task
+        task.add_done_callback(functools.partial(self._drop_failed, key))
+        return await asyncio.shield(task)
 
     async def initialized_on(self, conversation: Conversation, generation: int) -> bool:
         """Whether *generation* initialized this session, waiting for an attempt in flight.
@@ -365,19 +402,7 @@ class RunnerSessionInitializer:
                 name=f"runner-session-init-{init_attempt_id}",
             )
             self._tasks[key] = task
-
-            def _drop_failed(done: asyncio.Task[httpx.Response]) -> None:
-                failed = done.cancelled() or done.exception() is not None
-                if self._tasks.get(key) is not done:
-                    return
-                if failed:
-                    self._tasks.pop(key, None)
-                    return
-                response = done.result()
-                if response.status_code >= 400:
-                    self._tasks.pop(key, None)
-
-            task.add_done_callback(_drop_failed)
+            task.add_done_callback(functools.partial(self._drop_failed, key))
         self.log_decision(
             conversation,
             generation=generation,

@@ -268,7 +268,8 @@ async def restore_active_children(
                 return False
             initializer.require_generation(runner_id, client, generation)
             try:
-                if child.runner_id != parent.runner_id:
+                moved = child.runner_id != parent.runner_id
+                if moved:
                     if router is not None and router.runner_is_online(child.runner_id):
                         return False
                     previous_runner_id = child.runner_id
@@ -285,8 +286,11 @@ async def restore_active_children(
                         return_exceptions=True,
                     )
                 mirrored = is_parent_owned_subagent(child)
-                # A child this tunnel already set up is live there; resuming would rerun its turn.
-                if not mirrored and not await initializer.initialized_on(child, generation):
+                # A child this tunnel set up, and that recovery didn't just move here, is live
+                # there: resuming it would run its turn again.
+                if not mirrored and (
+                    moved or not await initializer.initialized_on(child, generation)
+                ):
                     response = await initializer.initialize(
                         child,
                         client,

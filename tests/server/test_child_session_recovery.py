@@ -1042,6 +1042,15 @@ def _running_child_on_parents_runner(store: Any, parent: Conversation) -> Conver
     return store.get_conversation(row.id)
 
 
+def _create_notify(client: httpx.AsyncClient, row: Conversation) -> Any:
+    # The create's own session-init request, as the create route sends it.
+    return client.post("/v1/sessions", json={"session_id": row.id, "agent_id": row.agent_id})
+
+
+def _resumes(bodies: list[dict[str, Any]]) -> list[bool]:
+    return [bool(body.get("session_init", {}).get("resume_interrupted_turn")) for body in bodies]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("setup", ["finished", "in_flight"])
 async def test_restore_leaves_a_child_its_current_tunnel_set_up(
@@ -1072,11 +1081,7 @@ async def test_restore_leaves_a_child_its_current_tunnel_set_up(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), base_url="http://runner"
     ) as client:
-        created = asyncio.create_task(
-            initializer.initialize(
-                row, client, timeout=10.0, suppress_recovery_turn=True, trigger="session_create"
-            )
-        )
+        created = asyncio.create_task(initializer.record(row, client, _create_notify(client, row)))
         await asyncio.wait_for(sent.wait(), 5)
         if setup == "finished":
             release.set()
@@ -1089,14 +1094,17 @@ async def test_restore_leaves_a_child_its_current_tunnel_set_up(
         await asyncio.wait_for(restore, 5)
         await created
 
-    assert [body["session_init"]["resume_interrupted_turn"] for body in bodies] == [False]
+    assert _resumes(bodies) == [False]
     assert relay.call_count == 1
 
 
 @pytest.mark.asyncio
-async def test_restore_resumes_a_child_an_earlier_tunnel_set_up(recovery_tree: Any) -> None:
-    # The runner reconnected mid-turn: the new tunnel holds none of the child's state, so
-    # its running turn was interrupted and resumes.
+@pytest.mark.parametrize("history", ["reconnected", "moved_away_and_back"])
+async def test_restore_resumes_a_child_its_current_tunnel_has_not_set_up(
+    recovery_tree: Any, history: str
+) -> None:
+    # The child's runner state is gone: the runner reconnected mid-turn (a new tunnel), or
+    # the child ran on another runner since this tunnel set it up. Its turn resumes.
     store, parent, _, relay, _, _ = recovery_tree
     tunnel = SimpleNamespace(generation=1)
     initializer = RunnerSessionInitializer(Mock(get=lambda _: tunnel), server_version="test")
@@ -1110,11 +1118,13 @@ async def test_restore_resumes_a_child_an_earlier_tunnel_set_up(recovery_tree: A
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(respond), base_url="http://runner"
     ) as client:
-        await initializer.initialize(
-            row, client, timeout=10.0, suppress_recovery_turn=True, trigger="session_create"
-        )
-        tunnel.generation = 2
+        await initializer.record(row, client, _create_notify(client, row))
+        if history == "reconnected":
+            tunnel.generation = 2
+        else:
+            store.replace_runner_id(row.id, "elsewhere")
         await restore_active_children(parent, client, store, initializer)
 
-    assert [body["session_init"]["resume_interrupted_turn"] for body in bodies] == [False, True]
+    assert _resumes(bodies) == [False, True]
+    assert store.get_conversation(row.id).runner_id == parent.runner_id
     assert relay.call_count == 1
