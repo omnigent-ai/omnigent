@@ -1,11 +1,4 @@
-"""A new Codex session's goal reads say "unavailable", not a gateway error, until Codex starts.
-
-The web polls ``GET /v1/sessions/{id}/codex_goal`` from the moment a session opens.
-Until the session's Codex thread starts there is no goal to read, and the runner has
-no bridge state for it yet. Reads in that window must answer ``available: false``
-(a strict read gets a 503 saying Codex isn't running), and a launch that failed must
-still fail. The server, host, host-launched runner, Codex app-server and TUI are
-real; only model replies are scripted.
+"""Before a new Codex session's thread starts, goal reads say "unavailable", not 502.
 
 Run::
 
@@ -256,17 +249,19 @@ def test_goal_reads_before_codex_starts_report_the_goal_unavailable(
                 target=lambda: ensured.append(_ensure_codex_terminal(client, session_id))
             )
             opener.start()
-            _wait(
-                lambda: (
-                    sum(read.launching and not read.strict for read in list(poller.reads)) >= 3
-                    and any(read.launching and read.strict for read in list(poller.reads))
-                ),
-                "goal reads while Codex is starting",
-                _LAUNCH_TIMEOUT_S,
-                stack,
-            )
-            release.touch()
-            opener.join(timeout=_LAUNCH_TIMEOUT_S)
+            try:
+                _wait(
+                    lambda: (
+                        sum(read.launching and not read.strict for read in list(poller.reads)) >= 3
+                        and any(read.launching and read.strict for read in list(poller.reads))
+                    ),
+                    "goal reads while Codex is starting",
+                    _LAUNCH_TIMEOUT_S,
+                    stack,
+                )
+            finally:
+                release.touch()
+                opener.join(timeout=_LAUNCH_TIMEOUT_S)
             assert ensured and ensured[0].is_success, f"{ensured}\n{stack.log_tail()}"
             _wait(
                 lambda: read_bridge_state(bridge_dir), "the Codex thread", _LAUNCH_TIMEOUT_S, stack
@@ -351,7 +346,7 @@ def test_goal_read_after_a_failed_codex_launch_is_still_an_error(
         _evidence(tmp_path, "failed_launch", summary)
 
         for response in (background, strict):
-            assert response.status_code >= 500, summary
+            assert response.status_code == 502, summary
             body = _body(response)
             assert isinstance(body, dict) and body.get("error") == "codex_native_goal_failed", (
                 summary

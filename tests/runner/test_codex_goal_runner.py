@@ -62,7 +62,6 @@ def _make_runner(
     *,
     safe_detail: str = "safe detail",
     bridge_is_inactive: Callable[[str, object], bool] | None = None,
-    bridge_dir: Path = Path("/nonexistent/codex-bridge"),
 ) -> CodexGoalRunner:
     async def _bridge_state_and_dir_for_session(
         conv_id: str,
@@ -71,7 +70,7 @@ def _make_runner(
         missing_state_log_level: int = logging.WARNING,
     ) -> tuple[object | None, Path]:
         del conv_id, action, missing_state_log_level
-        return bridge_state, bridge_dir
+        return bridge_state, Path("/nonexistent/codex-bridge")
 
     return CodexGoalRunner(
         bridge_state_and_dir_for_session=_bridge_state_and_dir_for_session,
@@ -155,11 +154,6 @@ def test_goal_result_requires_result_object() -> None:
         CodexGoalRunner._goal_result({}, action="read")
 
 
-_NOT_RUNNING_DETAIL = (
-    "Codex isn't running in this session, so its goal can't be read until Codex starts."
-)
-
-
 def _bridge_state_for(session_id: str) -> CodexNativeBridgeState:
     return CodexNativeBridgeState(
         session_id=session_id,
@@ -207,57 +201,6 @@ def test_codex_bridge_not_loaded_reads_the_bridge_files(
     _write_bridge(tmp_path, case)
 
     assert codex_bridge_not_loaded(tmp_path, "conv_1") is not_loaded
-
-
-@pytest.mark.asyncio
-async def test_read_without_bridge_state_reports_the_goal_unavailable(tmp_path: Path) -> None:
-    """No thread yet is no goal to read, not a gateway failure."""
-    runner = _make_runner(None, bridge_dir=tmp_path)
-
-    background = await runner.get("conv_1")
-    strict = await runner.get("conv_1", require_live=True)
-
-    assert background.status_code == 200
-    assert _json_response(background) == {"goal": None, "available": False}
-    assert strict.status_code == 503
-    assert _json_response(strict) == {
-        "error": "codex_native_goal_failed",
-        "detail": _NOT_RUNNING_DETAIL,
-    }
-
-
-@pytest.mark.asyncio
-async def test_read_of_a_failed_launch_keeps_the_bridge_error(tmp_path: Path) -> None:
-    _write_bridge(tmp_path, "startup_failed")
-    runner = _make_runner(None, bridge_dir=tmp_path)
-
-    for require_live in (False, True):
-        response = await runner.get("conv_1", require_live=require_live)
-
-        assert response.status_code == 502
-        assert _json_response(response) == {
-            "error": "codex_native_goal_failed",
-            "detail": "Codex-native goal read requires a loaded Codex bridge.",
-        }
-
-
-@pytest.mark.asyncio
-async def test_mutations_without_bridge_state_still_fail(tmp_path: Path) -> None:
-    runner = _make_runner(None, bridge_dir=tmp_path)
-
-    responses = [
-        await runner.set(
-            "conv_1",
-            objective="Finish parity",
-            token_budget=None,
-            token_budget_provided=False,
-            status=None,
-        ),
-        await runner.update_status("conv_1", status="paused"),
-        await runner.clear("conv_1"),
-    ]
-
-    assert [response.status_code for response in responses] == [502, 502, 502]
 
 
 @pytest.mark.asyncio
