@@ -126,7 +126,6 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_PREFIX,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MAX_PENDING_INPUTS,
-    MAX_SESSION_FAMILY_MEMBERS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
@@ -140,6 +139,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SESSION_FAMILY_MEMBERS_CEILING,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     STARTUP_LABEL,
@@ -202,12 +202,17 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
-# Runners show agents only the first 200 characters of an error body; this fits.
-FAMILY_FULL_MESSAGE = (
-    f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
-    "Archive finished sessions to free room; the oldest archived workers leave the family "
-    "automatically."
-)
+
+
+def family_full_message(cap: int) -> str:
+    """The refusal for a full family; runners show agents only 200 characters, and this fits."""
+    return (
+        f"Session family full: {cap} sessions. "
+        "Archive finished sessions to free room; the oldest archived workers leave the family "
+        "automatically."
+    )
+
+
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
@@ -2447,10 +2452,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.family_id == family_id,
                 )
                 .order_by(SqlConversationMetadata.id)
-                .limit(MAX_SESSION_FAMILY_MEMBERS + 1)
+                .limit(SESSION_FAMILY_MEMBERS_CEILING + 1)
             )
         )
-        if len(ids) > MAX_SESSION_FAMILY_MEMBERS:
+        if len(ids) > SESSION_FAMILY_MEMBERS_CEILING:
             raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
         return ids
 
@@ -2494,14 +2499,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationMetadata.family_id.in_(family_batch),
                     )
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
-                    .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
+                    .limit(len(family_batch) * SESSION_FAMILY_MEMBERS_CEILING + 1)
                 ).all()
             members = self.get_conversations([row.id for row in rows])
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])
         for family_id, family in families.items():
-            if len(family) > MAX_SESSION_FAMILY_MEMBERS:
+            if len(family) > SESSION_FAMILY_MEMBERS_CEILING:
                 raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
             family.sort(key=lambda member: (member.id != family_id, member.created_at, member.id))
         return families
@@ -2514,6 +2519,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ConversationNotFoundError(source_id)
         family_id = source.family_id or self._conversation_storage_id(source.id)
         target = self.get_conversation(session_id) if move_existing else None
+        cap = self.max_session_family_members
         if source.family_id is None:
             with self._session("prepare_sibling_membership") as session:
                 members = self._family_member_ids(session, family_id)
@@ -2634,7 +2640,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "This session ID is still used by another family",
                         code=ErrorCode.CONFLICT,
                     )
-                overflow = len(set(members) | {source_id, session_id}) - MAX_SESSION_FAMILY_MEMBERS
+                overflow = len(set(members) | {source_id, session_id}) - cap
                 if overflow > 0:
                     # Keep the member naming the family: it is the representative's first choice.
                     # The live source must also stay available for this admission.
@@ -2644,7 +2650,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         overflow,
                     )
                     if len(leaving) < overflow:
-                        raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+                        raise OmnigentError(family_full_message(cap), code=ErrorCode.INVALID_INPUT)
                     if self._conv_engine is not self._engine:
                         # The pin commit precedes detachment; a retry can safely clear it again.
                         clear_departing_pins(labels_session, leaving)

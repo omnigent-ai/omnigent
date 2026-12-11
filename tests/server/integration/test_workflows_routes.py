@@ -914,29 +914,34 @@ async def test_a_session_filter_lists_its_current_run_for_anyone_who_can_read_it
 
 
 async def test_each_family_lists_the_runs_below_it_up_to_its_own_cap(
-    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    runtime_init: None, db_uri: str, tmp_path: Path, mock_llm: ControllableMockClient
 ) -> None:
-    monkeypatch.setattr("omnigent.server.workflows.MAX_SESSION_FAMILY_MEMBERS", 2)
-    stack = await _save_workflow(client, "Land a stack")
-    ready = await _save_workflow(client, "Ready a PR")
-    conversations = SqlAlchemyConversationStore(db_uri)
-    roots = []
-    for name in ("First", "Second"):
-        root = _session(db_uri, title=f"{name} stack")
-        await _run(client, root, stack, f"{name}-run")
-        for number in range(2):
-            worker = _session(
-                db_uri, title=f"{name} #{number}", labels={CREATED_BY_SESSION_LABEL_KEY: root}
-            )
-            conversations.add_new_sibling(root, worker, user_id=ALICE)
-            await _run(client, worker, ready, f"{name}-{number}")
-        roots.append(root)
+    # The server's configured family cap bounds the listing; workers join through a
+    # default-capped store, so each family is larger than this server's cap.
+    app = _build_app(db_uri, tmp_path, workflows=True, max_session_family_members=2)
+    for user in (ALICE, BOB):
+        _make_user(db_uri, user)
+    async with _serve(app, mock_llm, tmp_path) as client:
+        stack = await _save_workflow(client, "Land a stack")
+        ready = await _save_workflow(client, "Ready a PR")
+        conversations = SqlAlchemyConversationStore(db_uri)
+        roots = []
+        for name in ("First", "Second"):
+            root = _session(db_uri, title=f"{name} stack")
+            await _run(client, root, stack, f"{name}-run")
+            for number in range(3):
+                worker = _session(
+                    db_uri, title=f"{name} #{number}", labels={CREATED_BY_SESSION_LABEL_KEY: root}
+                )
+                conversations.add_new_sibling(root, worker, user_id=ALICE)
+                await _run(client, worker, ready, f"{name}-{number}")
+            roots.append(root)
 
-    listed = (await client.get(f"/v1/workflows/{stack['id']}/runs", headers=_headers())).json()
-    # Together the families pass the cap, but neither does alone.
-    assert {
-        run["session_id"]: run["descendant_run_count"] for run in listed["data"]
-    } == dict.fromkeys(roots, 2)
+        listed = (await client.get(f"/v1/workflows/{stack['id']}/runs", headers=_headers())).json()
+        # Each family lists up to the configured cap on its own, though together they pass it.
+        assert {
+            run["session_id"]: run["descendant_run_count"] for run in listed["data"]
+        } == dict.fromkeys(roots, 2)
 
 
 async def test_a_run_whose_session_waits_on_its_sandbox_is_launching(

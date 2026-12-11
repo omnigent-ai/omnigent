@@ -59,6 +59,7 @@ CONVERSATION_READS = frozenset(
         "has_other_live_session_in_workspace",
         "storage_location",
         "conversation_storage_location",
+        "max_session_family_members",
         "supports_session_recovery",
     }
 )

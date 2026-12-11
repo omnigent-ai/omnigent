@@ -11352,6 +11352,45 @@ def test_full_family_protects_its_key_member_and_source(conversation_store, coll
     assert departed.archived and departed.family_id is None
 
 
+def test_configured_family_cap_admits_past_the_default(conversation_store):
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    store = conversation_store
+    store.max_session_family_members = MAX_SESSION_FAMILY_MEMBERS + 2
+    source = store.create_conversation()
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS + 1):
+        store.add_new_sibling(source.id, store.create_conversation().id, user_id="alice")
+    assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS + 2
+    with pytest.raises(OmnigentError, match=f"family full: {MAX_SESSION_FAMILY_MEMBERS + 2} "):
+        store.add_new_sibling(source.id, store.create_conversation().id, user_id="alice")
+
+
+def test_lowered_family_cap_keeps_larger_families_readable(conversation_store):
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY
+
+    store = conversation_store
+    source = store.create_conversation()
+    workers = [store.create_conversation().id for _ in range(4)]
+    for worker in workers:
+        store.add_new_sibling(source.id, worker, user_id="alice")
+    store.max_session_family_members = 3
+    assert len(store.get_session_family(source.id)) == 5
+    assert len(store.get_session_families([source.id])[source.id]) == 5
+    with pytest.raises(OmnigentError, match="family full: 3 sessions"):
+        store.add_new_sibling(source.id, store.create_conversation().id, user_id="alice")
+
+    # Admission drops enough archived workers to bring the family back under the cap.
+    for worker, stamp in zip(workers[:3], ("100", "200", "300"), strict=True):
+        store.update_conversation(worker, archived=True)
+        store.set_labels(worker, {ARCHIVED_AT_LABEL_KEY: stamp})
+    admitted = store.create_conversation()
+    store.add_new_sibling(source.id, admitted.id, user_id="alice")
+    members = {member.id for member in store.get_session_family(source.id)}
+    assert members == {source.id, workers[3], admitted.id}
+
+
 @pytest.mark.parametrize(
     "split_database,retry_from_member,failure_boundary",
     [(False, False, None), (True, False, None), (True, True, None)]

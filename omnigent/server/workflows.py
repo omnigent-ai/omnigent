@@ -81,7 +81,6 @@ from omnigent.server.workflow_telemetry import log_workflow_saved
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
-    MAX_SESSION_FAMILY_MEMBERS,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
@@ -219,17 +218,20 @@ def _progress(plan: JournalEntry, statuses: dict[str, JournalEntry]) -> Workflow
 
 
 def _sessions_below(
-    direct: Sequence[Conversation], started: Mapping[str, Sequence[Conversation]]
+    direct: Sequence[Conversation],
+    started: Mapping[str, Sequence[Conversation]],
+    limit: int,
 ) -> list[str]:
     """The sessions below a run: each one it started, then the ones that one started.
 
     :param direct: The sessions the run's session started while the run was current.
     :param started: Each session's own sessions, oldest first, by its ID.
+    :param limit: The most IDs to return: the server's family cap, e.g. ``100``.
     :returns: Their IDs, each right after the session that started it.
     """
     ordered: list[str] = []
     stack = list(reversed(direct))
-    while stack and len(ordered) < MAX_SESSION_FAMILY_MEMBERS:
+    while stack and len(ordered) < limit:
         session = stack.pop()
         if session.id in ordered:
             continue
@@ -722,12 +724,13 @@ def create_workflows_router(
         # Each family gets its own budget, so a page of runs in different
         # families lists every one's runs, as each run's own page does.
         visited: Counter[str] = Counter()
+        family_cap = conversation_store.max_session_family_members
         frontier = [member.id for members in direct.values() for member in members]
         while frontier:
             level = []
             for session_id in dict.fromkeys(frontier):
                 family = known[session_id].family_id or session_id
-                if session_id in children or visited[family] >= MAX_SESSION_FAMILY_MEMBERS:
+                if session_id in children or visited[family] >= family_cap:
                     continue
                 visited[family] += 1
                 level.append(session_id)
@@ -746,7 +749,7 @@ def create_workflows_router(
         below = {
             run_id: [
                 session_id
-                for session_id in _sessions_below(members, children)
+                for session_id in _sessions_below(members, children, family_cap)
                 if session_id in first_runs and _readable(user_id, known[session_id])
             ]
             for run_id, members in direct.items()

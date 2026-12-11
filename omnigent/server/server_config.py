@@ -119,6 +119,31 @@ def automation_trigger_poll_minutes(config: Mapping[str, Any]) -> int:
     return value
 
 
+def max_session_family_members(config: Mapping[str, Any]) -> int:
+    """Read how many sessions one session family admits, e.g. ``300``.
+
+    :param config: The resolved server config mapping.
+    :returns: ``max_session_family_members``, or the built-in default of 100.
+    :raises ValueError: When the value is not an integer from 2 to the ceiling.
+    """
+    from omnigent.stores.conversation_store import (
+        MAX_SESSION_FAMILY_MEMBERS,
+        SESSION_FAMILY_MEMBERS_CEILING,
+    )
+
+    value = config.get("max_session_family_members", MAX_SESSION_FAMILY_MEMBERS)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 2 <= value <= SESSION_FAMILY_MEMBERS_CEILING
+    ):
+        raise ValueError(
+            "max_session_family_members must be an integer from 2 to "
+            f"{SESSION_FAMILY_MEMBERS_CEILING}"
+        )
+    return value
+
+
 def normalize_session_title_instructions(raw: object, *, source: str) -> str | None:
     """Validate custom title guidance from the server config or a user setting.
 
