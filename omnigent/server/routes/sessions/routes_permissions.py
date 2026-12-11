@@ -164,7 +164,10 @@ def register_permissions_routes(
                     "Public access requires the exact public grantee ID",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            require_public_grant_allowed(request.app.state, level=body.level)
+            # Reads the admin's public-sharing override files, so it runs off the event loop.
+            await asyncio.to_thread(
+                require_public_grant_allowed, request.app.state, level=body.level
+            )
         target = await asyncio.to_thread(permission_store.get_user, grantee)
         with target_account_scope(grantee, target.account_generation if target else None):
             existing = await asyncio.to_thread(permission_store.get, grantee, session_id)

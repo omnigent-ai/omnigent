@@ -390,6 +390,8 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
         ),
         ("GET", "/{id}/runs", {"get", "list_runs", "update_run", "get_session_activity"}),
         ("GET", "/{id}/run-steps", {"get", "list_runs"}),
+        ("GET", "/inbox", {"list_inbox_failures"}),
+        ("GET", "/{id}/run-stats", {"get", "list_run_statuses"}),
         ("GET", "/{id}/run-pull-requests", {"get", "list_runs"}),
         ("PATCH", "/{id}", {"get", "update", "list_latest_run_status_for_tasks"}),
         ("DELETE", "/{id}", {"get", "delete"}),
@@ -439,6 +441,8 @@ async def test_route_store_calls_leave_the_event_loop(
         "update_run",
         "list_running_runs_for_tasks",
         "list_latest_run_status_for_tasks",
+        "list_inbox_failures",
+        "list_run_statuses",
     ):
         monkeypatch.setattr(store, name, checked(getattr(store, name)))
     monkeypatch.setattr(
