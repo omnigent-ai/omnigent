@@ -1091,14 +1091,22 @@ class ManagedStartupInputs:
                             return
                         if not self.drains_here(app, conv):
                             continue
-                        if conv.id in pending:
-                            await restore_pending_inputs(self.conversations, conv.id)
-                            await self.deliver_pending(app, conv.id, conv)
-                        elif parse_automatic_expiry(
-                            conv.labels.get(EXPIRED_AUTOMATIC_LABEL)
-                        ).count:
-                            if await self._catch_up(app, conv.id):
+                        try:
+                            if conv.id in pending:
+                                await restore_pending_inputs(self.conversations, conv.id)
                                 await self.deliver_pending(app, conv.id, conv)
+                            elif parse_automatic_expiry(
+                                conv.labels.get(EXPIRED_AUTOMATIC_LABEL)
+                            ).count:
+                                if await self._catch_up(app, conv.id):
+                                    await self.deliver_pending(app, conv.id, conv)
+                        except Exception:
+                            # One unreadable session must not end the page for the others.
+                            _logger.exception(
+                                "Unable to recover saved inputs for session %s on runner %s",
+                                conv.id,
+                                runner_id,
+                            )
                     attempts = 0
                     if len(page) < 32:
                         return

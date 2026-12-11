@@ -19,7 +19,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from omnigent.db.db_models import SqlConversation, current_workspace_id
+from omnigent.db.db_models import SqlConversation, SqlConversationItem, current_workspace_id
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
@@ -876,3 +876,50 @@ async def test_runner_recovery_retries_a_failed_catch_up_read(
             )
         finally:
             sa.event.remove(env.store._conv_engine, "before_cursor_execute", fail_first_catch_up)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("features", ["saved_message_delivery"])
+async def test_runner_recovery_keeps_going_past_an_unreadable_session(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A saved row that cannot be decoded must not hold back a healthy session on the same runner.
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    caplog.set_level(logging.ERROR, logger="omnigent.server.startup_inputs")
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        # Sorted first, the unreadable session would abort a page-wide pass before the healthy one.
+        unreadable, healthy = sorted([env.session(), env.session()], key=lambda conv: conv.id)
+        await env.save(unreadable, "Saved row the server cannot decode.")
+        text = "Deliver the healthy session's saved input."
+        await env.save(healthy, text)
+        with env.store._conv_engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlConversationItem)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == unreadable.id,
+                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                )
+                .values(data="{not json")
+            )
+        await env.connect()
+        async with asyncio.timeout(20):
+            while not any(text in json.dumps(row) for row in await env.requests()):
+                await asyncio.sleep(0.05)
+        failed = [
+            record.getMessage()
+            for record in caplog.records
+            if "Unable to recover saved inputs" in record.getMessage()
+        ]
+        assert failed == [
+            f"Unable to recover saved inputs for session {unreadable.id} on runner {env.runner_id}"
+        ]
