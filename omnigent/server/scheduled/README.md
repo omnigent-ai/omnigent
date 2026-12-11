@@ -171,7 +171,8 @@ is saved.
   that `app.state.dependency_throttle_classifier(exc)` accepts, for a
   deployment whose clients raise errors it can't mark. A session the run
   created is deleted first when its owner grant, or the record of a continue
-  task's first session, was throttled, as for any failure there, and a new
+  task's first session, was throttled, as for any failure there; the run is
+  deferred only once that delete succeeds, and otherwise fails as before. A new
   session's runner that already started is stopped, since the deferred try
   launches its own. Off, these fail as before (`session_create_failed`,
   `owner_grant_failed`, `session_record_failed`, `launch_failed`).
