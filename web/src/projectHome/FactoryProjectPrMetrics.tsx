@@ -36,7 +36,7 @@ type RebuildPause = "steps" | "time" | "busy" | "stopped";
 type RebuildRun =
   | { status: "idle" }
   | { status: "running"; steps: number; stopping: boolean }
-  | { status: "paused"; steps: number; reason: RebuildPause }
+  | { status: "paused"; steps: number; reason: RebuildPause; settledAt: number }
   | { status: "failed"; message: string };
 type RebuildOutcome = { kind: "done" } | { kind: "paused"; reason: RebuildPause; steps: number };
 
@@ -66,12 +66,18 @@ function retryDelayMs(retry: number, retryAfterMs: number | null): number {
   return Math.max(scheduled, retryAfterMs ?? 0);
 }
 
+function isAbortError(error: unknown): boolean {
+  return (error as { name?: unknown } | null)?.name === "AbortError";
+}
+
 /** Resolves after `ms`, or at once when the signal aborts. */
 function waitUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const finishOnAbort = () => finish();
     const finish = () => {
       clearTimeout(timer);
+      signal.removeEventListener("abort", finishOnAbort);
       resolve();
     };
     if (signal.aborted) {
@@ -79,11 +85,36 @@ function waitUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
       return;
     }
     timer = setTimeout(finish, ms);
-    signal.addEventListener("abort", finish, { once: true });
+    signal.addEventListener("abort", finishOnAbort, { once: true });
   });
 }
 
-/** Runs build steps one after another, each awaiting the last, until a stop condition. */
+/** Rejects as soon as the signal aborts, even if the request itself never settles. */
+function untilAborted<T>(request: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new DOMException("The request was aborted.", "AbortError"));
+    if (signal.aborted) {
+      abort();
+      return;
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    request.then(
+      (value) => {
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Runs build steps one after another, each awaiting the last, until a stop condition.
+ * Stop, leaving the view and the wall-clock budget all abort the pending request.
+ */
 async function runRebuildSteps(
   projectId: string,
   signal: AbortSignal,
@@ -92,24 +123,34 @@ async function runRebuildSteps(
   const startedAt = Date.now();
   // The retry budget is shared by every step of one click.
   const count = { steps: 0, retries: 0 };
+  // Aborted by Stop, leaving the view, or the budget running out.
+  const live = new AbortController();
+  const abortLive = () => live.abort();
+  signal.addEventListener("abort", abortLive, { once: true });
+  const deadline = setTimeout(abortLive, REBUILD_BUDGET_MS);
   const elapsedMs = () => Date.now() - startedAt;
+  // A live abort is a stop when the user stopped, and otherwise the budget.
+  const pausedBy = (reason: RebuildPause): RebuildOutcome => ({
+    kind: "paused",
+    reason: signal.aborted ? "stopped" : reason,
+    steps: count.steps,
+  });
   async function nextStep(): Promise<RebuildOutcome> {
-    if (signal.aborted) return { kind: "paused", reason: "stopped", steps: count.steps };
+    if (live.signal.aborted) return pausedBy("time");
     // Nothing is sent or waited for once the wall-clock budget is spent.
-    if (elapsedMs() >= REBUILD_BUDGET_MS)
-      return { kind: "paused", reason: "time", steps: count.steps };
+    if (elapsedMs() >= REBUILD_BUDGET_MS) return pausedBy("time");
     let build: FactoryPrBuild;
     try {
-      build = await rebuildFactoryMergedPrs(projectId);
+      build = await untilAborted(rebuildFactoryMergedPrs(projectId, live.signal), live.signal);
     } catch (error) {
+      if (live.signal.aborted && isAbortError(error)) return pausedBy("time");
       if (!busyOrRateLimited(error)) throw error;
       count.retries += 1;
       if (count.retries > REBUILD_RETRY_BUDGET)
         return { kind: "paused", reason: "busy", steps: count.steps };
       const delayMs = retryDelayMs(count.retries, error.retryAfterMs);
-      if (elapsedMs() + delayMs >= REBUILD_BUDGET_MS)
-        return { kind: "paused", reason: "time", steps: count.steps };
-      await waitUnlessAborted(delayMs, signal);
+      if (elapsedMs() + delayMs >= REBUILD_BUDGET_MS) return pausedBy("time");
+      await waitUnlessAborted(delayMs, live.signal);
       return nextStep();
     }
     count.steps += 1;
@@ -117,12 +158,16 @@ async function runRebuildSteps(
     if (!build.building) return { kind: "done" };
     if (count.steps >= REBUILD_MAX_STEPS)
       return { kind: "paused", reason: "steps", steps: count.steps };
-    if (elapsedMs() >= REBUILD_BUDGET_MS)
-      return { kind: "paused", reason: "time", steps: count.steps };
-    await waitUnlessAborted(REBUILD_STEP_GAP_MS, signal);
+    if (elapsedMs() >= REBUILD_BUDGET_MS) return pausedBy("time");
+    await waitUnlessAborted(REBUILD_STEP_GAP_MS, live.signal);
     return nextStep();
   }
-  return nextStep();
+  try {
+    return await nextStep();
+  } finally {
+    clearTimeout(deadline);
+    signal.removeEventListener("abort", abortLive);
+  }
 }
 
 function stepsLabel(count: number): string {
@@ -231,7 +276,12 @@ export function FactoryProjectPrMetrics({
       setRun(
         outcome.kind === "done"
           ? { status: "idle" }
-          : { status: "paused", steps: outcome.steps, reason: outcome.reason },
+          : {
+              status: "paused",
+              steps: outcome.steps,
+              reason: outcome.reason,
+              settledAt: Date.now(),
+            },
       );
       void client.invalidateQueries({ queryKey: mergedKey, exact: true });
     } catch (error) {
@@ -277,9 +327,17 @@ export function FactoryProjectPrMetrics({
   const marker = pages[0]?.refresh;
   // The latest step's reply is newer than a list read; a 409 without the flag is a capacity conflict.
   // A paused build is unfinished on the server; a failed step leaves the list's own flag.
+  // A later read that shows a finished build overrides a paused run, so Continue goes away.
+  // Only a list read that finished after the pause can end it; an older cached read cannot.
+  const listSaysFinished =
+    marker?.complete === true &&
+    marker.building !== true &&
+    run.status === "paused" &&
+    merged.dataUpdatedAt >= run.settledAt;
+  const paused = run.status === "paused" && !listSaysFinished;
   const building =
     run.status === "running" ||
-    run.status === "paused" ||
+    paused ||
     (run.status !== "failed" && (marker ? marker.building === true : listError?.building === true));
   const notBuilt = readConflict && !building && listError?.building === false;
   const buildingWithoutSnapshot = readConflict && building;
@@ -436,14 +494,14 @@ export function FactoryProjectPrMetrics({
             {consistent && pages.length > 0 ? " The previous list stays." : ""}
           </p>
         )}
-        {run.status === "paused" && (
+        {paused && run.status === "paused" && (
           <p role="status" className="text-sm">
             {run.reason === "stopped"
               ? `Stopped after ${stepsLabel(run.steps)} — Continue`
               : `Paused after ${stepsLabel(run.steps)} — Continue`}
           </p>
         )}
-        {building && run.status !== "paused" && (
+        {building && !paused && (
           <p role="status" className="text-sm">
             Building the PR list{sourcesText}.
             {consistent && pages.length > 0 ? " Entries below are from the previous snapshot." : ""}
