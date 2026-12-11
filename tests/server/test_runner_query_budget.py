@@ -921,11 +921,16 @@ async def test_runner_recovery_keeps_going_past_an_unreadable_session(
         async with asyncio.timeout(20):
             while not any(text in json.dumps(row) for row in await env.requests()):
                 await asyncio.sleep(0.05)
+        await poll_until_async(
+            lambda: not env.app.state.session_inputs._runner_workers, timeout_s=15
+        )
         failed = [
             record.getMessage()
             for record in caplog.records
             if "Unable to recover saved inputs" in record.getMessage()
         ]
-        assert failed == [
+        # The unreadable session fails once in the page and once in the deferred retry.
+        message = (
             f"Unable to recover saved inputs for session {unreadable.id} on runner {env.runner_id}"
-        ]
+        )
+        assert failed == [message, message]

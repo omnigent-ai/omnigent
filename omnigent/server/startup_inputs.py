@@ -1091,6 +1091,7 @@ class ManagedStartupInputs:
                             ids,
                         )
                     )
+                    failed_sessions: list[Conversation] = []
                     for conv in conversations.values():
                         if tunnels.get(runner_id) is not connection or not _feature_enabled(
                             app, Feature.SAVED_MESSAGE_DELIVERY
@@ -1099,14 +1100,7 @@ class ManagedStartupInputs:
                         if not self.drains_here(app, conv):
                             continue
                         try:
-                            if conv.id in pending:
-                                await restore_pending_inputs(self.conversations, conv.id)
-                                await self.deliver_pending(app, conv.id, conv)
-                            elif parse_automatic_expiry(
-                                conv.labels.get(EXPIRED_AUTOMATIC_LABEL)
-                            ).count:
-                                if await self._catch_up(app, conv.id):
-                                    await self.deliver_pending(app, conv.id, conv)
+                            await self._deliver_recovered_session(app, conv, pending)
                         except Exception:
                             # One unreadable session must not end the page for the others.
                             _logger.exception(
@@ -1114,6 +1108,23 @@ class ManagedStartupInputs:
                                 conv.id,
                                 runner_id,
                             )
+                            failed_sessions.append(conv)
+                    if failed_sessions:
+                        # A transient read fault gets one more try after the rest of the page.
+                        await asyncio.sleep(5)
+                        for conv in failed_sessions:
+                            if tunnels.get(runner_id) is not connection or not _feature_enabled(
+                                app, Feature.SAVED_MESSAGE_DELIVERY
+                            ):
+                                return
+                            try:
+                                await self._deliver_recovered_session(app, conv, pending)
+                            except Exception:
+                                _logger.exception(
+                                    "Unable to recover saved inputs for session %s on runner %s",
+                                    conv.id,
+                                    runner_id,
+                                )
                     attempts = 0
                     if len(page) < 32:
                         return
@@ -1140,6 +1151,17 @@ class ManagedStartupInputs:
                 self._runner_workers.pop(key, None)
 
         task.add_done_callback(remove_worker)
+
+    async def _deliver_recovered_session(
+        self, app: Any, conv: Conversation, pending: set[str]
+    ) -> None:
+        """Deliver one recovered session's saved inputs, or catch up its expiry labels."""
+        if conv.id in pending:
+            await restore_pending_inputs(self.conversations, conv.id)
+            await self.deliver_pending(app, conv.id, conv)
+        elif parse_automatic_expiry(conv.labels.get(EXPIRED_AUTOMATIC_LABEL)).count:
+            if await self._catch_up(app, conv.id):
+                await self.deliver_pending(app, conv.id, conv)
 
     def drains_here(self, app: Any, conv: Conversation) -> bool:
         """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
