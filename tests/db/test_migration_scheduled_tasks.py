@@ -1856,6 +1856,19 @@ def test_trigger_config_is_bounded_varbinary_on_mysql() -> None:
     assert "BLOB" not in sql
 
 
+def test_trigger_index_builds_concurrently_in_offline_postgresql() -> None:
+    """Offline PostgreSQL SQL renders the concurrent index build without reading a catalog."""
+    config = _build_alembic_config("postgresql://")
+    config.output_buffer = StringIO()
+    command.upgrade(config, f"{_TRIGGER_CONFIG_PREVIOUS}:{_TRIGGER_CONFIG_REVISION}", sql=True)
+    sql = config.output_buffer.getvalue()
+    assert (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_scheduled_tasks_trigger "
+        "ON scheduled_tasks (workspace_id, trigger_provider, state, id)" in sql
+    )
+    assert "pg_index" not in sql
+
+
 @pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
 def test_trigger_config_migration_keeps_tasks_and_round_trips(
     dispatch_migration_engine: Engine,

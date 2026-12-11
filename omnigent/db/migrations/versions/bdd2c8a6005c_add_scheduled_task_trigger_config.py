@@ -89,18 +89,23 @@ def _create_trigger_index_concurrently() -> None:
     # CONCURRENTLY can't run in a transaction; autocommit lets writers proceed.
     with op.get_context().autocommit_block():
         # A failed concurrent build leaves an INVALID index that IF NOT EXISTS would keep.
+        # Offline SQL has no catalog to read, so it only emits the build.
         invalid = (
-            op.get_bind()
-            .execute(
-                sa.text(
-                    "SELECT i.indexrelid::regclass::text FROM pg_index i "
-                    "JOIN pg_class c ON c.oid = i.indexrelid "
-                    "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
-                    "AND NOT i.indisvalid"
-                ),
-                {"table": "scheduled_tasks", "name": _TRIGGER_INDEX},
+            None
+            if context.is_offline_mode()
+            else (
+                op.get_bind()
+                .execute(
+                    sa.text(
+                        "SELECT i.indexrelid::regclass::text FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
+                        "AND NOT i.indisvalid"
+                    ),
+                    {"table": "scheduled_tasks", "name": _TRIGGER_INDEX},
+                )
+                .scalar()
             )
-            .scalar()
         )
         if invalid:
             op.execute(f"DROP INDEX CONCURRENTLY {invalid}")
