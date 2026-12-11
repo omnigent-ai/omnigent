@@ -18,15 +18,15 @@ level it needs, so routes and tools share one set of rules.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Project
+from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
-from omnigent.factory.agent_rules import require_identity_agent
+from omnigent.factory.agent_rules import find_agent, require_identity_agent, resolved_agent_id
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     OWNER_ONLY_OVERRIDE_KEYS,
@@ -42,13 +42,140 @@ from omnigent.factory.identity_store import (
     reviewer_settings,
 )
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
+from omnigent.factory.role_launch import (
+    role_default_permission_mode,
+    role_offered_permission_modes,
+    role_permission_args,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
+from omnigent.harness_aliases import canonicalize_harness
+from omnigent.models.model_catalog import spec_harness
+from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    created_session_launch_args,
+)
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.spec import AgentSpec
+
+# An agent's parsed spec, or None when the agent or its spec can't be read.
+_AgentAndSpec = tuple[Agent | None, AgentSpec | None]
+
+
+class _RolePermission(NamedTuple):
+    """A role's harness and permission modes, as its next session resolves them."""
+
+    harness: str | None
+    saved_mode: str | None
+    effective_mode: str | None
 
 
 def _identity_not_found() -> OmnigentError:
     return OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+
+
+def _role_agent_id(
+    factory: FactoryRuntime, project: Project, identity_agent_id: str | None
+) -> str | None:
+    """The agent a role's sessions run: its own usable agent, else the project's."""
+    return resolved_agent_id(factory, project, identity_agent_id) or project.config.get("agent_id")
+
+
+def _role_agent_and_spec(
+    factory: FactoryRuntime, agent_id: str | None, cache: dict[str, _AgentAndSpec]
+) -> _AgentAndSpec:
+    if agent_id is None:
+        return None, None
+    if agent_id not in cache:
+        agent = find_agent(factory, agent_id)
+        spec = None
+        if agent is not None and factory.agent_cache is not None:
+            try:
+                spec = factory.agent_cache.load_spec(
+                    agent.id, agent.bundle_location, expand_env=agent.operator_authored
+                )
+            except (KeyError, ValueError, OSError):
+                spec = None
+        cache[agent_id] = (agent, spec)
+    return cache[agent_id]
+
+
+def _role_permission(
+    factory: FactoryRuntime,
+    project: Project,
+    overrides: Mapping[str, Any],
+    agent_id: str | None,
+    cache: dict[str, _AgentAndSpec],
+) -> _RolePermission:
+    """Resolve the harness and modes the create path would use for these overrides.
+
+    The role's override wins, then the project's mode, then its agent's mode when the
+    agent runs on this harness, then the harness default.
+    """
+    agent, spec = _role_agent_and_spec(factory, agent_id, cache)
+    native = native_coding_agent_for_agent_name(agent.name) if agent is not None else None
+    declared = spec_harness(spec)
+    declared = canonicalize_harness(declared) or declared
+    setting = overrides.get("harness") or project.config.get("harness")
+    if native is not None:
+        harness: str | None = native.harness
+    elif setting:
+        harness = canonicalize_harness(setting) or setting
+    else:
+        harness = declared
+    saved = overrides.get("permission_mode")
+    saved = saved if isinstance(saved, str) else None
+    project_mode = project.config.get("permission_mode")
+    project_mode = project_mode if isinstance(project_mode, str) else None
+    spec_mode = None
+    if spec is not None and declared == harness:
+        spec_mode = spec.executor.config.get("permission_mode")
+        spec_mode = spec_mode if isinstance(spec_mode, str) else None
+    effective = saved or project_mode or spec_mode or role_default_permission_mode(harness)
+    return _RolePermission(harness, saved, effective)
+
+
+def _require_offered_mode(
+    factory: FactoryRuntime, project: Project, overrides: Mapping[str, Any], agent_id: str | None
+) -> None:
+    """Refuse a saved mode its role's harness doesn't support, as the launch would."""
+    mode = overrides["permission_mode"]
+    if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return  # The store refuses these with its own message.
+    permission = _role_permission(
+        factory, project, overrides, _role_agent_id(factory, project, agent_id), {}
+    )
+    if permission.harness is None:
+        return  # Without a harness there is nothing to check the mode against; launch refuses it.
+    # The create path checks every requested mode against its harness before the role's rules.
+    try:
+        created_session_launch_args(permission.harness, mode)
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    role_permission_args(permission.harness, mode)
+
+
+def _permission_view(
+    factory: FactoryRuntime,
+    project: Project,
+    identity: ProjectIdentity,
+    cache: dict[str, _AgentAndSpec],
+) -> dict[str, Any]:
+    """The role's saved, effective and harness modes, and the modes its harness offers."""
+    permission = _role_permission(
+        factory,
+        project,
+        identity.session_overrides,
+        _role_agent_id(factory, project, identity.agent_id),
+        cache,
+    )
+    return {
+        "saved_permission_mode": permission.saved_mode,
+        "effective_permission_mode": permission.effective_mode,
+        "effective_harness": permission.harness,
+        "available_permission_modes": role_offered_permission_modes(permission.harness),
+    }
 
 
 def _require_level(
@@ -146,12 +273,15 @@ def _view(
     project: Project | None = None,
 ) -> dict[str, Any]:
     project = project or caller.project
-    return identity_view(
-        identity,
-        factory_settings(project.config),
-        router_identity(factory, project),
-        owner=caller.is_owner,
-    )
+    return {
+        **identity_view(
+            identity,
+            factory_settings(project.config),
+            router_identity(factory, project),
+            owner=caller.is_owner,
+        ),
+        **_permission_view(factory, project, identity, {}),
+    }
 
 
 def list_identities(
@@ -170,15 +300,19 @@ def list_identities(
     )
     router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
+    agents: dict[str, _AgentAndSpec] = {}
     return {
         "object": "list",
         "data": [
-            identity_view(
-                item,
-                settings,
-                router_id,
-                owner=caller.is_owner,
-            )
+            {
+                **identity_view(
+                    item,
+                    settings,
+                    router_id,
+                    owner=caller.is_owner,
+                ),
+                **_permission_view(factory, project, item, agents),
+            }
             for item in page.items
         ],
         "next_cursor": page.next_cursor,
@@ -281,6 +415,24 @@ def update_identity(
         if current is None:
             raise _identity_not_found()
         require_identity_agent(factory, caller.project, agent_id, current.name)
+    if (
+        session_overrides is not None
+        and isinstance(session_overrides.get("permission_mode"), str)
+        and _owner_in_person(caller)
+    ):
+        # Only a changed mode is checked; a stored one re-sent with other edits is left alone.
+        current = current or factory.identities.get_identity(caller.project.id, identity_id)
+        if current is None:
+            raise _identity_not_found()
+        stored_mode = current.session_overrides.get("permission_mode")
+        if session_overrides["permission_mode"] != stored_mode:
+            checked_agent_id = current.agent_id if agent_id is UNCHANGED_AGENT else agent_id
+            _require_offered_mode(
+                factory,
+                caller.project,
+                session_overrides,
+                checked_agent_id if isinstance(checked_agent_id, str) else None,
+            )
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,

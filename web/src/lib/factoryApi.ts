@@ -1365,6 +1365,13 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /** The role's own saved permission mode; null when it inherits one. */
+  saved_permission_mode?: string | null;
+  /** The mode its next session runs in, after the agent's and the harness's defaults. */
+  effective_permission_mode?: string | null;
+  effective_harness?: string | null;
+  /** The modes the effective harness accepts for this role, besides its default. */
+  available_permission_modes?: string[];
   retired: { retired_at: number; reason: string } | null;
 }
 

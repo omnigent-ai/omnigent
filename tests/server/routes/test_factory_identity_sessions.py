@@ -3567,14 +3567,77 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     # It starts in its harness's default, whatever mode its starter runs in, and where
     # the identity works, not on the agent's own workspace.
     assert await start() == (["--permission-mode", "default"], "/work/reviewer")
-    # With a mode of its own, it runs in that one.
+    # A mode saved through the identity route reaches the next start, not a running session.
+    running = await _start(client, project_id, identity_id, agent)
+    assert running.status_code == 200, running.text
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/identities/{identity_id}",
+        json={"session_overrides": {**placement, "permission_mode": "acceptEdits"}},
+        headers=HEADERS,
+    )
+    assert saved.status_code == 200, saved.text
+    running_session = conversations.get_conversation(running.json()["session_id"])
+    assert running_session is not None
+    assert running_session.terminal_launch_args == ["--permission-mode", "default"]
+    conversations.update_conversation(running_session.id, archived=True)
+    # With its saved mode, the next start runs in that one.
+    assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "mode"),
+    # claude-native has no codex mode; claude-sdk has no role modes at all.
+    [(NATIVE_AGENT_ID, "approve-for-me"), (IDENTITY_AGENT_ID, "plan")],
+)
+async def test_a_mode_the_roles_harness_does_not_offer_is_refused_at_save(
+    client_for: Any, db_uri: str, agent_id: str, mode: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    placement = {"workspace": "/work/reviewer"}
     identities.update_identity(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        session_overrides={**placement, "permission_mode": "acceptEdits"},
+        agent_id=agent_id,
+        session_overrides=placement,
     )
-    assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
+
+    refused = await client.patch(
+        f"/v1/projects/{project_id}/identities/{identity_id}",
+        json={"session_overrides": {**placement, "permission_mode": mode}},
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "is not a mode of" in refused.text, refused.text
+    stored = identities.get_identity(project_id, identity_id)
+    assert stored is not None and stored.session_overrides == placement
+
+
+async def test_a_manager_reads_each_roles_permission_mode_and_harness(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=NATIVE_AGENT_ID,
+        session_overrides={"workspace": "/work/reviewer", "permission_mode": "acceptEdits"},
+    )
+    _share(db_uri, project_id, LEVEL_MANAGE)
+
+    read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=AS_BOB)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert body["saved_permission_mode"] == "acceptEdits"
+    assert body["effective_permission_mode"] == "acceptEdits"
+    assert body["effective_harness"] == "claude-native"
+    assert "acceptEdits" in body["available_permission_modes"]
+    # The overlay a Manager sees still omits the owner-only mode.
+    assert "permission_mode" not in body["session_overrides"]
 
 
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(

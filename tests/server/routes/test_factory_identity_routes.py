@@ -224,8 +224,8 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     assert charter.status_code == 200 and charter.json()["instructions"] == "Run the board."
     chosen_agent = _server_agent(db_uri, tmp_path)
     picked = {
-        "harness": "codex",
-        "permission_mode": "plan",
+        "harness": "codex-native",
+        "permission_mode": "read-only",
     }
     owned = await client.patch(
         _url(project_id, f"/{pm}"),
