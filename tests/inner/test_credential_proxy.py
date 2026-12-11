@@ -33,6 +33,7 @@ from omnigent.inner.credential_proxy import (
     CredentialSourceUnavailable,
     DatabricksProfileTokenProvider,
     _prepare_databricks_runtime,
+    _run_bounded_cli_token_command,
     prepare_credential_proxy_runtime,
 )
 from omnigent.inner.datamodel import (
@@ -561,6 +562,28 @@ def test_gateway_databricks_pat_profile_authenticates_through_sdk(
     assert rule.resolve_secret() == "profile-token"
 
 
+def test_gateway_databricks_sdk_config_failure_hides_sdk_detail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sdk_config = pytest.importorskip("databricks.sdk.config")
+    _clear_databricks_auth_env(monkeypatch)
+    monkeypatch.setattr(sdk_config.Config, "_resolve_host_metadata", lambda _self: None)
+    # An explicit PAT strategy without a token fails inside SDK config construction.
+    _write_profile(
+        monkeypatch, tmp_path, "host = https://workspace.example.com\nauth_type = pat\n"
+    )
+
+    with pytest.raises(OmnigentError, match="Cannot load Databricks profile") as failure:
+        prepare_credential_proxy_runtime(
+            _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
+        )
+    # The SDK message echoes the resolved config; only generic guidance remains.
+    assert "cannot configure default credentials" not in "".join(
+        traceback.format_exception(failure.value)
+    )
+    assert "databricks auth login --profile security-profile" in str(failure.value)
+
+
 _SUPPORTED_CLI = {"Major": 0, "Minor": 250, "Patch": 0}
 _FUTURE = "2999-01-01T00:00:00"
 
@@ -635,6 +658,67 @@ def test_gateway_databricks_cli_auth_stays_pinned_to_profile(
     token_commands = [argv for argv in commands if argv[1] == "auth"]
     expected = [[cli_path, "auth", "token", "--profile", "security-profile"]]
     assert token_commands == (expected if supported else [])
+
+
+def test_gateway_databricks_cli_token_command_is_bounded_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
+    _clear_databricks_auth_env(monkeypatch)
+    token_timeouts: list[object] = []
+    hang_next_token_command = True
+
+    def run_cli(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        nonlocal hang_next_token_command
+        if argv[1] == "version":
+            return subprocess.CompletedProcess(argv, 0, json.dumps(_SUPPORTED_CLI).encode(), b"")
+        token_timeouts.append(kwargs.get("timeout"))
+        if hang_next_token_command:
+            hang_next_token_command = False
+            raise subprocess.TimeoutExpired(argv, float(kwargs["timeout"]))  # type: ignore[arg-type]
+        payload = {"access_token": "cli-token", "token_type": "Bearer", "expiry": _FUTURE}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(payload).encode(), b"")
+
+    monkeypatch.setattr(credentials_provider, "_run_subprocess", run_cli)
+    cli = _fake_cli(tmp_path / "bin")
+    _write_profile(
+        monkeypatch,
+        tmp_path,
+        "host = https://workspace.example.com\nauth_type = databricks-cli\n"
+        f"databricks_cli_path = {cli}\n",
+    )
+    rule = prepare_credential_proxy_runtime(
+        _managed_gateway_spec(),
+        parent_env={},
+        sandbox=_worker_policy(tmp_path),
+        allow_managed_codex_gateway=True,
+    ).rewrites[0]
+
+    # A hung CLI fails this request instead of holding the provider lock forever.
+    with pytest.raises(CredentialSourceUnavailable) as failure:
+        rule.resolve_secret()
+    assert "timed out" not in str(failure.value)
+    assert rule.resolve_secret() == "cli-token"
+    assert token_timeouts == [30, 30]
+
+
+def test_bounded_cli_token_command_kills_and_reaps_on_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("databricks.sdk.credentials_provider")
+    monkeypatch.setattr("omnigent.inner.credential_proxy._COMMAND_SOURCE_TIMEOUT_SECONDS", 0.5)
+    pid_file = tmp_path / "pid"
+    script = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)"
+    )
+
+    with pytest.raises(OSError, match="timed out"):
+        _run_bounded_cli_token_command([sys.executable, "-c", script])
+
+    # The child is killed and reaped, so its pid no longer exists.
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
 
 
 @pytest.mark.parametrize(

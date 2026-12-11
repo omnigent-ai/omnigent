@@ -28,6 +28,7 @@ This module owns two pieces:
 from __future__ import annotations
 
 import http.client
+import json
 import os
 import secrets
 import shlex
@@ -221,6 +222,48 @@ def _file_signature(path: Path) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _run_bounded_cli_token_command(cmd: list[str]) -> bytes:
+    """Run a CLI token command with a deadline, killing and reaping it on timeout.
+
+    CLI errors are summarized because the SDK's message embeds the command output.
+    """
+    from databricks.sdk import credentials_provider
+
+    try:
+        completed = credentials_provider._run_subprocess(
+            cmd, capture_output=True, check=True, timeout=_COMMAND_SOURCE_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired:
+        raise OSError("Databricks CLI token command timed out") from None
+    except subprocess.CalledProcessError:
+        raise OSError("Databricks CLI token command failed") from None
+    return completed.stdout
+
+
+def _bounded_databricks_cli_token_source(pinned_config: Any) -> Any:
+    """Build the SDK CLI token source with a deadline on its token subprocess.
+
+    The SDK runs ``databricks auth token`` with no timeout, so a hung CLI would
+    otherwise hold the provider lock and every waiting request indefinitely.
+    """
+    from databricks.sdk import oauth
+    from databricks.sdk.credentials_provider import DatabricksCliTokenSource
+
+    class BoundedCliTokenSource(DatabricksCliTokenSource):
+        def _exec_cli_command(self, cmd: list[str]) -> oauth.Token:
+            try:
+                result = json.loads(_run_bounded_cli_token_command(cmd).decode())
+                return oauth.Token(
+                    access_token=result[self._access_token_field],
+                    token_type=result[self._token_type_field],
+                    expiry=self._parse_expiry(result[self._expiry_field]),
+                )
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("cannot unmarshal Databricks CLI token result") from None
+
+    return BoundedCliTokenSource(pinned_config)
+
+
 def _profile_pinned_authenticate(
     profile: str, cli: tuple[Path, tuple[int, ...]] | None = None
 ) -> Callable[[object], str]:
@@ -243,8 +286,6 @@ def _profile_pinned_authenticate(
         if _file_signature(cli_path) != signature:
             raise PermissionError("trusted Databricks CLI changed after validation")
         if cli_source is None:
-            from databricks.sdk.credentials_provider import DatabricksCliTokenSource
-
             # Omit host so CLIs without profile support cannot select another same-host profile.
             pinned_config: Any = SimpleNamespace(
                 databricks_cli_path=str(cli_path),
@@ -254,7 +295,7 @@ def _profile_pinned_authenticate(
                 get_scopes=getattr(config, "get_scopes", lambda: None),
                 disable_async_token_refresh=True,
             )
-            cli_source = DatabricksCliTokenSource(pinned_config)
+            cli_source = _bounded_databricks_cli_token_source(pinned_config)
         token = cli_source.token()
         # The CLI can return a stale cached token; never forward an expired one.
         if str(token.token_type).lower() != "bearer" or not token.valid:
