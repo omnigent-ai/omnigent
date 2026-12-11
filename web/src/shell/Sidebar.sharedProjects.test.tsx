@@ -13,7 +13,7 @@ import { sidebarConfig } from "@/lib/sidebarConfig";
 import { ProjectHomeTitle, ProjectNewSessionButton } from "@/projectHome/ProjectHomeHeader";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { resetLandingDraft } from "./NewChatDialog";
-import { useFactoryProject } from "@/projectHome/useFactoryProject";
+import { FACTORY_SHARED_PROJECT_KEY, useFactoryProject } from "@/projectHome/useFactoryProject";
 import { Sidebar } from "./Sidebar";
 import { SIDEBAR_ACTIVE_HIGHLIGHT } from "./sidebarStyles";
 
@@ -48,6 +48,8 @@ afterEach(() => {
 it("lists the server's shared projects only in the selected owner scope and removes revoked access", async () => {
   localStorage.clear();
   let shared = true;
+  let sharedListFails = false;
+  let sharedListFailures = 0;
   const own = { id: "b".repeat(32), name: "Personal roadmap" };
   const other = {
     id: "a".repeat(32),
@@ -109,9 +111,13 @@ it("lists the server's shared projects only in the selected owner scope and remo
         body = namesake;
       } else if (url.pathname === "/v1/projects/order")
         body = { sort_mode: "name", ordered_project_ids: [] };
-      else if (url.pathname === "/v1/factory/shared-projects")
+      else if (url.pathname === "/v1/factory/shared-projects") {
+        if (sharedListFails) {
+          sharedListFailures += 1;
+          return new Response("{}", { status: 500 });
+        }
         body = { object: "list", data: shared ? [other] : [], next_cursor: null };
-      else if (url.pathname === `/v1/projects/${other.id}/factory`) {
+      } else if (url.pathname === `/v1/projects/${other.id}/factory`) {
         status = shared ? 200 : 404;
         body = shared
           ? { enabled: true, permission_level: 1, stages: { stages: [] } }
@@ -227,6 +233,17 @@ it("lists the server's shared projects only in the selected owner scope and remo
     "aria-current",
     "page",
   );
+  // A failed background refetch keeps the board on its last answer, and the row with it.
+  sharedListFails = true;
+  await act(async () => {
+    await client.refetchQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
+  });
+  expect(client.getQueryState([...FACTORY_SHARED_PROJECT_KEY, other.name])?.status).toBe("error");
+  expect(sharedListFailures).toBeGreaterThan(0);
+  expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`);
+  expect(sharedLink).toHaveAttribute("aria-current", "page");
+  expect(sharedLink).toHaveClass(...activeHighlight);
+  sharedListFails = false;
   fireEvent.click(sharedLink);
   expect(screen.getByTestId("opened-location")).toHaveTextContent(
     `/projects/Shared%20launch%20plan?projectId=${other.id}`,

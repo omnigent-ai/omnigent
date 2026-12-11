@@ -157,13 +157,7 @@ import {
   useSortable,
 } from "@dnd-kit/sortable";
 import { useProjectOrder, useSaveProjectOrder } from "@/hooks/useProjectOrder";
-import {
-  skipToken,
-  useIsMutating,
-  useQueries,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useIsMutating, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import {
   canFlagUnread,
@@ -471,7 +465,11 @@ import {
   projectHomePath,
   projectNameFromHomePath,
 } from "@/projectHome/projectHomeNavigation";
-import { FACTORY_SHARED_PROJECT_KEY } from "@/projectHome/useFactoryProject";
+import {
+  FACTORY_SHARED_PROJECT_KEY,
+  findSharedProject,
+  resolvedSharedProjectId,
+} from "@/projectHome/useFactoryProject";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 import {
@@ -3505,10 +3503,11 @@ function ConversationList({
   const projectHomeRowActive = (project: { name: string; id?: string | null }) =>
     projectHomeName === project.name && (projectHomeId === null || projectHomeId === project.id);
   // By name alone the board opens the viewer's own namesake first, else the one shared
-  // project it finds; read that lookup from the cache, so the row adds no request.
+  // project it finds. This observer never fetches; it shares the board's query function
+  // so a refetch it happens to drive still runs the real lookup.
   const sharedProjectLookup = useQuery<string | null>({
     queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectHomeName ?? ""],
-    queryFn: skipToken,
+    queryFn: () => findSharedProject(projectHomeName ?? ""),
     enabled: false,
   });
   // An id in the URL names the shared project even under a stale name.
@@ -3518,8 +3517,7 @@ function ConversationList({
       ? projectHomeId === project.id
       : projectHomeName === project.name &&
         !projects.some((owned) => owned.name === project.name) &&
-        sharedProjectLookup.status === "success" &&
-        sharedProjectLookup.data === project.id);
+        resolvedSharedProjectId(sharedProjectLookup) === project.id);
   const handleProjectRenamed = useStableCallback(
     (oldName: string, newName: string, projectId?: string | null) => {
       renameExpandedProject(oldName, newName);
