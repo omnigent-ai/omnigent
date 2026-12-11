@@ -4927,8 +4927,8 @@ def test_a_pin_written_during_an_idle_archive_waits_for_its_commit(
         ARCHIVED_AT_LABEL_KEY,
         family_pinned_label_key,
         pinned_label_key,
+        sqlalchemy_store,
     )
-    from omnigent.stores.conversation_store import sqlalchemy_store
 
     store, owner, workspace_id = conversation_store, "alice@example.com", current_workspace_id()
     root = store.create_conversation(title="run")
