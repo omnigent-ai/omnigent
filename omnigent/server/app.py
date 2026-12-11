@@ -50,6 +50,7 @@ from omnigent.debug_logging import (
     current_request_audit_attrs,
     debug_event,
     debug_sink_enabled,
+    end_debug_log_linger,
     reset_request_audit_attrs,
     runner_log_scope,
     set_current_request_id,
@@ -2956,6 +2957,9 @@ def create_app(
             with monitor_event_loop():
                 yield
         finally:
+            # Ship queued debug-log rows now: a launcher with no shutdown mark (a bare
+            # uvicorn.run) re-raises SIGTERM after this, which skips the sink's drain.
+            end_debug_log_linger()
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()
