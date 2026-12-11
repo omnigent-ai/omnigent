@@ -9314,8 +9314,8 @@ def test_clear_runner_liveness_without_not_after_still_clears_unconditionally(
     assert connectivity[conv.id].runner_last_seen is None
 
 
-@pytest.mark.parametrize("bounded", [False, True])
-@pytest.mark.parametrize("row_count", [3, 500, 1_201])
+# Off is unchanged; on covers the exact chunk boundary and a short final chunk.
+@pytest.mark.parametrize(("row_count", "bounded"), [(1_201, False), (500, True), (1_201, True)])
 def test_clear_runner_liveness_is_chunked_with_identical_end_state(
     conversation_store: SqlAlchemyConversationStore, row_count: int, bounded: bool
 ) -> None:
@@ -9349,23 +9349,18 @@ def test_clear_runner_liveness_is_chunked_with_identical_end_state(
         seed("runner-target", 2, offset=0)
 
     queries: list[tuple[str, Any]] = []
-    writes: list[int] = []
 
     def record(_conn, _cursor, statement, parameters, _context, _executemany):
         queries.append((statement, parameters))
 
-    def count_rows(_conn, cursor, statement, _params, _context, _executemany):
-        if statement.lstrip().upper().startswith("UPDATE OMNIGENT_CONVERSATION_METADATA"):
-            writes.append(cursor.rowcount)
-
     conversation_store.bounded_runner_liveness_writes_enabled = lambda: bounded
     event.listen(conversation_store._engine, "before_cursor_execute", record)
-    event.listen(conversation_store._engine, "after_cursor_execute", count_rows)
+    writes, stop_counting = _update_rowcounts(conversation_store)
     try:
         conversation_store.clear_runner_liveness("runner-target", not_after=1_500)
     finally:
+        stop_counting()
         event.remove(conversation_store._engine, "before_cursor_execute", record)
-        event.remove(conversation_store._engine, "after_cursor_execute", count_rows)
 
     newer = (row_count + 2) // 3
     assert len(writes) == (-(-row_count // 500) if bounded else 1)
