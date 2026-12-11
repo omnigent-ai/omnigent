@@ -208,6 +208,14 @@ server returns HTTP 401 for an unexpired access token, the registry refreshes it
 without retrying the call, and concurrent rejections of the same token share that
 refresh.
 
+Server replicas share each refresh too. Before refreshing, a replica writes a
+`refresh_claim` (a random id and an expiry 60 seconds out) into the grant's metadata
+with a write that succeeds only while the metadata is what it read, so exactly one
+replica claims it. The claimant saves the new tokens and clears the claim with the same
+kind of write, and deletes a refused grant only while its claim is still there. Other
+replicas re-read the grant every half second, for up to 25 seconds, and use the new
+token. A failed refresh clears its claim; a crashed replica's claim expires.
+
 ## Sessions the server creates
 
 Two kinds of session are created for an owner rather than from the composer,
