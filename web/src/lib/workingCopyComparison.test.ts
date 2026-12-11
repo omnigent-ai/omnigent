@@ -1,6 +1,7 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
+import type * as CapabilitiesModule from "@/lib/capabilities";
 
 import {
   ChangedFileProblem,
@@ -358,6 +359,13 @@ const BASE: WorkingCopyBase = {
   headDisplay: "HEAD",
   headIsWorkingCopy: true,
 };
+
+// The `comparison_patch_diffs` flag, read at each page; on by default, as on the server.
+const patchDiffs = vi.hoisted(() => ({ on: true }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  comparisonPatchDiffsEnabled: () => patchDiffs.on,
+}));
 
 function changedFile(path: string, extra: Partial<ChangedFile> = {}): ChangedFile {
   return {
@@ -1227,6 +1235,44 @@ describe("fetchComparisonFilePatch", () => {
     await expect(fetchComparisonFilePatch(SESSION, id, "c.ts", false)).resolves.toBeNull();
     expect(pages).toHaveBeenCalledTimes(2);
     await expect(fetchComparisonFilePatch(SESSION, id, "b.ts", false)).resolves.toBe("diff b\n");
+  });
+
+  it("stops paging once comparison_patch_diffs turns off, and reads afresh once it's back on", async () => {
+    const answers: ((page: unknown) => void)[] = [];
+    const pages = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          answers.push(resolve as (page: unknown) => void);
+        }),
+    );
+    serving(pages as unknown as WorkspaceSidebarSource["readComparisonPatch"]);
+    const id = listed([committed("a.ts"), committed("b.ts")]);
+    const first = fetchComparisonFilePatch(SESSION, id, "a.ts", false);
+    const second = fetchComparisonFilePatch(SESSION, id, "b.ts", false);
+    await vi.waitFor(() => expect(pages).toHaveBeenCalledTimes(1));
+
+    // Turned off while page one is under way: its files are kept, the rest read whole.
+    patchDiffs.on = false;
+    try {
+      answers[0]!({ files: [{ path: "a.ts", patch: "diff a\n" }], nextStartAfter: "a.ts" });
+      await expect(first).resolves.toBe("diff a\n");
+      await expect(second).resolves.toBeNull();
+      expect(pages).toHaveBeenCalledTimes(1);
+    } finally {
+      patchDiffs.on = true;
+    }
+
+    // Back on, the next load reads the patch again rather than keep the cut-off read.
+    const again = fetchComparisonFilePatch(SESSION, id, "b.ts", false);
+    await vi.waitFor(() => expect(pages).toHaveBeenCalledTimes(2));
+    answers[1]!({
+      files: [
+        { path: "a.ts", patch: "diff a\n" },
+        { path: "b.ts", patch: "diff b\n" },
+      ],
+      nextStartAfter: "",
+    });
+    await expect(again).resolves.toBe("diff b\n");
   });
 
   it("stops a file's wait when its reader goes away, and the read goes on for the rest", async () => {

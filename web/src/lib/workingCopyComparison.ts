@@ -5,6 +5,7 @@
 // module holds the comparison views, the user-facing texts, and the decision of
 // which base a session shows.
 
+import { comparisonPatchDiffsEnabled } from "@/lib/capabilities";
 import { Code, ConnectError } from "@connectrpc/connect";
 
 import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
@@ -625,10 +626,14 @@ class ComparisonPatch {
     signal: AbortSignal,
   ) => Promise<ComparisonPatchPage | null>;
 
+  private readonly onFlagOff: () => void;
+
   constructor(
     read: (startAfter: string, signal: AbortSignal) => Promise<ComparisonPatchPage | null>,
+    onFlagOff: () => void,
   ) {
     this.read = read;
+    this.onFlagOff = onFlagOff;
     void this.readAll();
   }
 
@@ -675,6 +680,11 @@ class ComparisonPatch {
         // A cursor asked before would read the same pages again, without end.
         if (asked.has(startAfter)) break;
         asked.add(startAfter);
+        // Read at each page: turned off, the rest is read whole, and a later load reads afresh.
+        if (startAfter && !comparisonPatchDiffsEnabled()) {
+          this.onFlagOff();
+          break;
+        }
       } while (startAfter);
       /* oxlint-enable no-await-in-loop */
     } catch {
@@ -721,14 +731,19 @@ export async function fetchComparisonFilePatch(
   let patch = comparisonPatches.get(key);
   if (!patch) {
     const read = source.readComparisonPatch;
-    patch = new ComparisonPatch((startAfter, patchSignal) =>
-      read(
-        sessionId,
-        { base: baseOid, head: headOid, startAfter, ignoreWhitespace },
-        patchSignal,
-        repository,
-      ),
+    const created: ComparisonPatch = new ComparisonPatch(
+      (startAfter, patchSignal) =>
+        read(
+          sessionId,
+          { base: baseOid, head: headOid, startAfter, ignoreWhitespace },
+          patchSignal,
+          repository,
+        ),
+      () => {
+        if (comparisonPatches.get(key) === created) comparisonPatches.delete(key);
+      },
     );
+    patch = created;
     comparisonPatches.set(key, patch);
     while (comparisonPatches.size > COMPARISON_PATCH_LIMIT) {
       const [oldestKey, oldest] = comparisonPatches.entries().next().value!;
