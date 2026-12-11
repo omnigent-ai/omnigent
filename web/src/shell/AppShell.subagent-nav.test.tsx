@@ -35,6 +35,7 @@ import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/ses
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
 import { subagentTabId } from "@/lib/subagentTabs";
 import type { Session } from "@/lib/types";
+import { readSharedWorkspacePanelWidth } from "@/lib/workspacePanelWidthPreferences";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 
 // Match the AppShell.test.tsx mocks except DO NOT mock SubagentsPanel —
@@ -651,6 +652,7 @@ describe("click sub-agent in rail (real SubagentsPanel)", () => {
       key: "ArrowLeft",
     });
     expect(readSessionWorkspaceState("conv_cold_child").widthPx).toBeUndefined();
+    expect(readSharedWorkspacePanelWidth()).toBeNull();
   });
 
   it("shows the Agents tab with count 1 while a childless session's initial fetch is loading", () => {

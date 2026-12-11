@@ -15,14 +15,14 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import {
-  PANEL_SIZE_PREFERENCES_STORAGE_KEY,
-  readPanelSizePreference,
-  writePanelSizePreference,
-} from "@/lib/panelSizePreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { isStorageEventFor } from "@/lib/storedChoicePreference";
-import { useShareWorkspacePanelWidth } from "@/lib/workspacePanelWidthPreferences";
+import {
+  SHARED_WORKSPACE_PANEL_WIDTH_STORAGE_KEY,
+  readSharedWorkspacePanelWidth,
+  useShareWorkspacePanelWidth,
+  writeSharedWorkspacePanelWidth,
+} from "@/lib/workspacePanelWidthPreferences";
 
 const MIN_WIDTH_PX = 240;
 const MAX_WIDTH_RATIO = 0.99;
@@ -100,14 +100,14 @@ const listeners = new Set<() => void>();
 function readSavedWidth(sessionId: string | null, shared: boolean): number | null {
   if (sessionId === null) return null;
   const own = readSessionWorkspaceState(sessionId).widthPx ?? null;
-  return shared ? (readPanelSizePreference("sharedWorkspacePanelWidthPx") ?? own) : own;
+  return shared ? (readSharedWorkspacePanelWidth() ?? own) : own;
 }
 
 function persistWidth(value: number | null) {
   preferredWidth = value;
   if (currentSessionId === null || value === null) return;
   // Sharing leaves each session's own width in place for when sharing is turned off.
-  if (currentShared) writePanelSizePreference("sharedWorkspacePanelWidthPx", value);
+  if (currentShared) writeSharedWorkspacePanelWidth(value);
   else writeSessionWorkspaceState(currentSessionId, { widthPx: value });
 }
 
@@ -258,7 +258,7 @@ export function useResizableInlinePanel(
   useEffect(() => {
     if (!shared) return;
     function onStorage(event: StorageEvent) {
-      if (!isStorageEventFor(event, PANEL_SIZE_PREFERENCES_STORAGE_KEY)) return;
+      if (!isStorageEventFor(event, SHARED_WORKSPACE_PANEL_WIDTH_STORAGE_KEY)) return;
       if (isDraggingRef.current || !isLoaded(sessionId, true)) return;
       reloadSavedWidth();
     }

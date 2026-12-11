@@ -9,8 +9,6 @@ export interface PanelSizePreferences {
   pushPanelWidthPx?: number;
   /** Width for the always-visible desktop right rail. */
   inlinePanelWidthPx?: number;
-  /** Width for the right Workspace panel while every session shares one width. */
-  sharedWorkspacePanelWidthPx?: number;
   /** Width for the always-visible desktop left sidebar (conversations). */
   sidebarWidthPx?: number;
   /** Width for the comments panel inside the file viewer. */
@@ -36,7 +34,6 @@ export interface PanelSizePreferences {
 const WIDTH_KEYS = [
   "pushPanelWidthPx",
   "inlinePanelWidthPx",
-  "sharedWorkspacePanelWidthPx",
   "sidebarWidthPx",
   "commentsPanelWidthPx",
   "projectSessionPanelWidthPx",
@@ -57,7 +54,7 @@ export type PanelSizePreferenceKey = (typeof WIDTH_KEYS)[number];
 /** A panel remembered as its share of the container it's in. */
 export type PanelSharePreferenceKey = (typeof SHARE_KEYS)[number];
 
-export const PANEL_SIZE_PREFERENCES_STORAGE_KEY = "omnigent:panel-size-preferences";
+const STORAGE_KEY = "omnigent:panel-size-preferences";
 
 function isValidWidth(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -77,7 +74,7 @@ function isValidShare(value: unknown): value is number {
 export function readPanelSizePreferences(): PanelSizePreferences {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(PANEL_SIZE_PREFERENCES_STORAGE_KEY);
+    const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
@@ -110,7 +107,7 @@ export function readPanelSizePreference(key: PanelSizePreferenceKey): number | n
 function writePanelSizePreferences(prefs: PanelSizePreferences): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(PANEL_SIZE_PREFERENCES_STORAGE_KEY, JSON.stringify(prefs));
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // Storage quota/access errors should not break resize interactions.
   }
