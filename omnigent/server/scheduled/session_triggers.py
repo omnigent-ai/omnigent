@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 import cachetools
-
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
