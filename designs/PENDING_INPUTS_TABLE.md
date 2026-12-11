@@ -214,8 +214,8 @@ Design choices:
   every move and rebind. Workers keep paging sessions by binding and probe
   this table for the page.
 - **Not partitioned.** Rows are deleted when their input settles. The table
-  holds at most 100 rows per session, plus `failed` rows until they are
-  retried or cancelled, which matches what `conversation_items` holds today.
+  holds at most 100 rows per session, `failed` rows included, which matches
+  what `conversation_items` holds today.
 - **No foreign key.** This follows `conversation_items`: deletes are
   explicit, in the same transaction.
 
@@ -268,7 +268,7 @@ only in places where a wrong "no" would be covered:
 
 | Caller | Today | With the index |
 | --- | --- | --- |
-| Host and runner worker page filter | Per-session `list_pending_inputs` | One `ix_pending_inputs_status_conversation` probe per page, joined with the sessions whose startup label is set |
+| Host and runner worker page filter | Per-session `list_pending_inputs` | One `ix_pending_inputs_status_conversation` probe per page, joined with the sessions whose startup label or catch-up ledger label is set |
 | `sessions_with_pending_inputs(ids)` | Response-id index on items, `status IN (2, 3)` | Same probe on the index, joined with the startup-label sessions in `ids` |
 
 Every older server writes the startup label after it saves an input, and
@@ -305,8 +305,9 @@ structure:
   commits after it. An idle page costs two queries instead of four to eight
   SELECTs per session.
 - **Runner worker.** The same page probe replaces both `restore_pending_inputs`
-  and `has_undelivered` for conversations without pending input. For the rest,
-  one `list_pending_inputs` feeds both.
+  and `has_undelivered` for conversations without pending input. Conversations
+  with a catch-up ledger label still get `_housekeeping`, as today. For the
+  rest, one `list_pending_inputs` feeds both.
 - **Claims and receipts.** `transition_pending_input` drops the `get_item`
   read and payload decode that run outside the lock today.
 - **Workspace view (optional).** `SELECT conversation_id FROM pending_inputs
@@ -405,10 +406,12 @@ Feature-flag checks:
     predicate from the app instead of a value cached at construction.
   - Reads are checked at the top of each worker pass.
 
-  Nothing caches the value. A deployment whose provider resolves flags live
-  gets a live switch. With the default provider, built once from
-  `OMNIGENT_FEATURES`, a change takes effect on restart, as it does for every
-  other server flag.
+  Nothing caches the value, so the switch is as live as the provider.
+- Prerequisite: turn either flag on only under a provider that resolves
+  flags live. That means a `FeatureFlags` subclass overriding `enabled` and
+  `enabled_for`, which the class already supports. The default provider is
+  built once from `OMNIGENT_FEATURES` and can't change without a restart, so
+  under it both flags stay off. Off is today's behavior.
 - Turning reads off goes back to item reads, which are always complete
   because items are always written.
 - Turning writes off also turns reads off. Turning writes back on requires
