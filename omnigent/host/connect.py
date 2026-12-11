@@ -608,6 +608,8 @@ _FIRST_RUNNER_HEAD_START_MAX_S = 10.0
 _FIRST_RUNNER_HEAD_START_POLL_S = 0.05
 # How often a host started ahead of its workspace looks for the launcher's go-ahead.
 _DIAL_GATE_POLL_S = 0.05
+# A launcher silent for this long is not coming back; the host then exits.
+_DIAL_GATE_MAX_WAIT_S = 1800.0
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
@@ -1491,6 +1493,7 @@ class HostProcess:
         self._credential_setup = credential_setup
         # Set once background work has waited for the first runner, so it waits only once.
         self._first_runner_head_start_given = False
+        self._dial_gate_passed = False
         self._credential_setup_wait: asyncio.Future[bool] | None = None
         self._chrome_browser: ChromeBrowserHost | None = None
         self._chrome_profile_setup: ChromeProfileSetup | None = None
@@ -4665,18 +4668,27 @@ class HostProcess:
             )
 
     async def _wait_for_dial_gate(self) -> None:
-        """Hold the dial until the launcher's gate file exists, if it named one.
+        """Wait for the launcher's workspace gate before the first dial.
 
-        A launcher may start this host while it is still cloning the workspace,
-        so the imports, the zygote and credential setup overlap the clone. It
-        creates the file once a runner could be launched into the workspace.
+        :raises HostConnectError: When the launcher abandoned the launch or
+            never opened the gate, so the host exits instead of idling.
         """
-        # A stat of a local path; cheap enough to make on the loop.
-        if _dial_gate_open():
+        if self._dial_gate_passed:
             return
-        _print_host_status("Waiting for the workspace to be ready before connecting.")
-        while not _dial_gate_open():
-            await asyncio.sleep(_DIAL_GATE_POLL_S)
+        # A stat of a local path; cheap enough to make on the loop.
+        if not _dial_gate_open():
+            _print_host_status("Waiting for the workspace to be ready before connecting.")
+            deadline = time.monotonic() + _DIAL_GATE_MAX_WAIT_S
+            while not _dial_gate_open():
+                if self._lifecycle_lost.is_set():
+                    return
+                if time.monotonic() >= deadline:
+                    raise HostConnectError("The launcher never reported the workspace ready.")
+                await asyncio.sleep(_DIAL_GATE_POLL_S)
+        if _dial_gate_abandoned():
+            raise HostConnectError("The launcher could not prepare the workspace.")
+        # Later reconnects must not depend on a file in a temporary directory.
+        self._dial_gate_passed = True
 
     async def _give_first_runner_a_head_start(self) -> None:
         """Wait until a server-launched host's first runner has connected.
@@ -7688,9 +7700,23 @@ def _dial_gate_open() -> bool:
     return not gate or os.path.exists(gate)
 
 
+def _dial_gate_abandoned() -> bool:
+    """Return whether the launcher wrote that it gave up on this launch."""
+    from omnigent.host.identity_env import HOST_DIAL_GATE_ABANDONED, HOST_DIAL_GATE_ENV_VAR
+
+    gate = os.environ.get(HOST_DIAL_GATE_ENV_VAR, "").strip()
+    if not gate:
+        return False
+    try:
+        return Path(gate).read_text(encoding="utf-8").strip() == HOST_DIAL_GATE_ABANDONED
+    except OSError:
+        return False
+
+
 def _block_until_dial_gate_opens() -> None:
-    """Sleep on the calling thread until the launcher's dial gate is open."""
-    while not _dial_gate_open():
+    """Sleep on the calling thread until the dial gate opens or its wait runs out."""
+    deadline = time.monotonic() + _DIAL_GATE_MAX_WAIT_S
+    while not _dial_gate_open() and time.monotonic() < deadline:
         time.sleep(_DIAL_GATE_POLL_S)
 
 
