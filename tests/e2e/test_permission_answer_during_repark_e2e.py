@@ -150,6 +150,8 @@ def _run_repark(tmp_path: Path) -> dict[str, Any]:
                 log=tmp_path / "ingress.jsonl",
             )
         )
+        # A failure before the release must not leave the held re-POST blocking shutdown.
+        resources.callback(ingress.release_held.set)
         client = resources.enter_context(
             httpx.Client(
                 base_url=ingress.url,
@@ -290,6 +292,7 @@ def _assert_verdict_delivered_once(summary: dict[str, Any]) -> None:
         and summary["hook_stdout_lines"] == 1
         and summary["decision_behavior"] == _DECISION
     )
+    assert summary["resolve_status"] == 202, summary
     assert delivered and summary["pending_after"] == [], (
         "The allow verdict did not reach the re-parking permission hook once, "
         f"or the prompt stayed pending. Evidence: {json.dumps(summary, sort_keys=True)}"
