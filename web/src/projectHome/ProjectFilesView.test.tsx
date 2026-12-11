@@ -881,6 +881,44 @@ describe("Factory files", () => {
     await screen.findByText("1 / 1");
   });
 
+  // A document capture listener must not steal the Files list's explicit new-tab action.
+  it("leaves saved-link external-open navigation to the browser with the viewer closed or open", async () => {
+    const state = await serve();
+    state.onRequest = (request) =>
+      request.url.pathname.endsWith("/files")
+        ? json(
+            page([
+              state.file,
+              {
+                ...state.file,
+                id: "saved",
+                type: "link",
+                title: "Saved review",
+                link_url: `${window.location.origin}/projects/Example?projectId=project&artifact=other`,
+              },
+            ]),
+          )
+        : undefined;
+    mount(
+      <>
+        <URLState />
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />
+        <ProjectFileViewerHost projectId="project" level={2} />
+      </>,
+    );
+    const external = await screen.findByRole("link", { name: "Open link: Saved review" });
+    expect(external).toHaveAttribute("target", "_blank");
+    expect(fireEvent.click(external)).toBe(true);
+    expect(screen.getByTestId("url").textContent).toBe("");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Design notes/ }));
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=file"));
+    expect(fireEvent.click(external)).toBe(true);
+    expect(screen.getByTestId("url").textContent).toBe("?artifact=file");
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  });
+
   // Authored links may already contain the deployment prefix, including absolute same-origin URLs.
   it.each([
     ["", "", false, "canonical"],
