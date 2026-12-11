@@ -8793,24 +8793,60 @@ describe("CreateScheduledTaskDialog policies", () => {
     { name: "call_limit", handler: "h.limit", factoryParams: { limit: 5 } },
   ];
 
-  it.each([false, true])("offers policies only on a server that has them=%s", async (supported) => {
+  it.each([false, true])(
+    "offers adding policies only on a server that has them=%s",
+    async (supported) => {
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ policies: savedPolicies })}
+        />,
+        { info: { scheduled_task_policies: supported } },
+      );
+      // Off, an automation that still has policies shows them, to be removed only.
+      expect(screen.getByTestId("task-policies-list").textContent).toContain("ask_guard");
+      expect(screen.queryByTestId("task-policies-add") !== null).toBe(supported);
+      expect(screen.queryByTestId("task-policies-clear") !== null).toBe(!supported);
+
+      // An unrelated edit leaves the saved policies alone, either way.
+      fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input).toMatchObject({ name: "Renamed" });
+      expect(input).not.toHaveProperty("policies");
+    },
+  );
+
+  it("removes every policy on a server that has them turned off", async () => {
     render(
       <CreateScheduledTaskDialog
         open
         onOpenChange={vi.fn()}
         editingTask={scheduledTask({ policies: savedPolicies })}
       />,
-      { info: { scheduled_task_policies: supported } },
+      { info: { scheduled_task_policies: false } },
     );
-    expect(screen.queryByTestId("task-policies-field") !== null).toBe(supported);
 
-    // An unrelated edit leaves the saved policies alone, shown or not.
-    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("task-policies-clear"));
+    expect(screen.queryByTestId("task-policies-list")).toBeNull();
+    expect(screen.getByTestId("task-policies-field").textContent).toContain(
+      "removed when you save",
+    );
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
-    const input = updateMutateAsync.mock.calls[0][0].input;
-    expect(input).toMatchObject({ name: "Renamed" });
-    expect(input).not.toHaveProperty("policies");
+    expect(updateMutateAsync.mock.calls[0][0].input.policies).toEqual([]);
+  });
+
+  it("shows no policies row on such a server for an automation without policies", () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+      { info: { scheduled_task_policies: false } },
+    );
+
+    expect(screen.queryByTestId("task-policies-field")).toBeNull();
   });
 
   it("follows policies saved elsewhere while it is open, and does not write them back", async () => {

@@ -56,7 +56,10 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
 import { AutomationOverlapField } from "@/components/scheduled/AutomationOverlapField";
-import { AutomationPoliciesField } from "@/components/scheduled/AutomationPoliciesField";
+import {
+  AutomationPoliciesClearField,
+  AutomationPoliciesField,
+} from "@/components/scheduled/AutomationPoliciesField";
 import { AutomationRetryField } from "@/components/scheduled/AutomationRetryField";
 import {
   TriggerTemplateFields,
@@ -1903,8 +1906,9 @@ function ScheduledTaskDialogContent({
           ? { overlapMode }
           : {}),
         // Sent only when the row changed them: a server without them takes the save,
-        // and a list the dialog never showed edited is never written back.
-        ...(policiesSupported && policiesTouched ? { policies } : {}),
+        // and a list the dialog never showed edited is never written back. A server
+        // with them turned off takes only the empty list its row can produce.
+        ...(policiesTouched && (policiesSupported || policies.length === 0) ? { policies } : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2798,7 +2802,7 @@ function ScheduledTaskDialogContent({
                             />
                           )}
 
-                          {policiesSupported && (
+                          {policiesSupported ? (
                             <AutomationPoliciesField
                               policies={policies}
                               onPoliciesChange={(next) => {
@@ -2806,6 +2810,16 @@ function ScheduledTaskDialogContent({
                                 setPoliciesTouched(true);
                               }}
                             />
+                          ) : (
+                            (savedPolicies?.length ?? 0) > 0 && (
+                              <AutomationPoliciesClearField
+                                policies={policies}
+                                onClear={() => {
+                                  setPolicies([]);
+                                  setPoliciesTouched(true);
+                                }}
+                              />
+                            )
                           )}
 
                           {(!sandboxMode || sandboxRepoCatalog.length > 0) && (
