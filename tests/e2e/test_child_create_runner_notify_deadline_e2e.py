@@ -60,6 +60,12 @@ _SLOW_SETUP_SITECUSTOMIZE = textwrap.dedent(
     import sys
 
     _DELAY_S = float(os.environ["E2E_RUNNER_SETUP_DELAY_S"])
+    _LOG = os.environ["E2E_RUNNER_SETUP_LOG"]
+
+
+    def _note(event):
+        with open(_LOG, "a") as log:
+            log.write(event + "\\n")
 
 
     def _patch(routing):
@@ -74,7 +80,12 @@ _SLOW_SETUP_SITECUSTOMIZE = textwrap.dedent(
             ):
                 import asyncio
 
-                await asyncio.sleep(_DELAY_S)
+                _note("start")
+                try:
+                    await asyncio.sleep(_DELAY_S)
+                    return await handle(self, scope, receive, send)
+                finally:
+                    _note("done")
             return await handle(self, scope, receive, send)
 
         routing.Route.handle = slow_setup
@@ -111,6 +122,13 @@ def test_sub_agent_create_returns_by_its_runner_notify_deadline(
     stub = tmp_path / "slow-runner-setup"
     stub.mkdir()
     (stub / "sitecustomize.py").write_text(_SLOW_SETUP_SITECUSTOMIZE)
+    setup_log = tmp_path / "runner-setups.log"
+    setup_log.touch()
+
+    def setups() -> tuple[int, int]:
+        events = setup_log.read_text().split()
+        return events.count("start"), events.count("done")
+
     run = uuid.uuid4().hex[:8]
     with server_runner(
         tmp_path / "stack",
@@ -122,8 +140,9 @@ def test_sub_agent_create_returns_by_its_runner_notify_deadline(
             env={
                 **env,
                 "PYTHONPATH": str(stub),
-                "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "E2E_RUNNER_SETUP_DELAY_S",
+                "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "E2E_RUNNER_SETUP_DELAY_S,E2E_RUNNER_SETUP_LOG",
                 "E2E_RUNNER_SETUP_DELAY_S": str(_SLOW_SETUP_S),
+                "E2E_RUNNER_SETUP_LOG": str(setup_log),
             },
             cwd=_REPO,
         )
@@ -192,7 +211,27 @@ def test_sub_agent_create_returns_by_its_runner_notify_deadline(
             child = result.get("conversation_id")
             assert child and result.get("kind") == "sub_agent", result
             poll_until(lambda: reply in _transcript(client, child), timeout_s=120)
+
+            def turn_requests() -> list[str]:
+                """The sub-agent's own model requests: its task, its prompt, not the lead's."""
+                bodies = [json.dumps(request) for request in get_mock_requests(mock)]
+                return [
+                    body
+                    for body in bodies
+                    if task in body and spec["prompt"] in body and ask not in body
+                ]
+
+            answered_with = len(turn_requests())
+            # Every runner setup that started has finished, the sub-agent's late one included,
+            # and the sub-agent is idle: a first turn the late setup re-ran would show now.
+            poll_until(lambda: setups()[0] >= 2 and setups()[0] == setups()[1], timeout_s=120)
+            poll_until(
+                lambda: client.get(f"/v1/sessions/{child}").json().get("status") == "idle",
+                timeout_s=60,
+            )
             child_transcript = _transcript(client, child)
+            assert len(turn_requests()) == answered_with, turn_requests()
+            child_items = json.loads(child_transcript)
 
         logs = sorted((stack.server_home / ".omnigent" / "logs" / "server").glob("server-*.log"))
         creates = [
@@ -201,6 +240,10 @@ def test_sub_agent_create_returns_by_its_runner_notify_deadline(
             for match in _ACCESS_LINE.finditer(log.read_text(errors="replace"))
         ]
 
+    # One first turn: its task once, one assistant answer, after the late setup finished.
+    messages = [item for item in child_items if item.get("type") == "message"]
+    roles = [message.get("role") or message.get("data", {}).get("role") for message in messages]
+    assert roles.count("assistant") == 1, roles
     assert child_transcript.count(task) == 1, child_transcript
     assert child_transcript.count(reply) == 1, child_transcript
     # The runner's one create of the sub-agent, timed by the server itself.
