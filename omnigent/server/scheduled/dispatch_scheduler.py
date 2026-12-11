@@ -18,7 +18,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.server.feature_flags import deployment_gate_enabled
-from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
+from omnigent.server.proactive_agent import is_proactive_task
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
@@ -1270,8 +1270,7 @@ class PersistentTaskScheduler:
                             host_id=host_id,
                             lease_seconds=self._lease_seconds,
                             # The proactive agent's hidden task has no pause its owner can see.
-                            pause_after_failures=pausing
-                            and task.agent_id not in PROACTIVE_AGENT_IDS,
+                            pause_after_failures=pausing and not is_proactive_task(task),
                             **recheck,
                         )
                     if run is None:
