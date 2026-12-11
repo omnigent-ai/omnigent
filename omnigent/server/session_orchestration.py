@@ -31,17 +31,6 @@ from omnigent.tools.builtins.session_message import (
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 
-def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionStore) -> bool:
-    """Whether anyone besides the owner holds a stored grant that can add input."""
-    cursor: str | None = None
-    while True:
-        grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
-        if any(g.user_id != user_id and g.level >= LEVEL_EDIT for g in grants):
-            return True
-        if cursor is None:
-            return False
-
-
 def _unusable_session_error(
     identifier: str, session: Conversation, unusable: Conversation
 ) -> OmnigentError:
@@ -128,19 +117,9 @@ def require_owned_session(
         if grant is None or grant.level < min_level:
             break
         if private:
-            # Child access comes from the root. Read-only viewers, including the
-            # public grant, cannot add input, so they cannot steer other sessions.
-            if _shared_with_editors(current.id, user_id, permissions) or (
-                project_shares_input(user_id, current)
-                and not (
-                    project_message_check is not None and project_message_check(current, chain)
-                )
-            ):
-                raise OmnigentError(
-                    "Sessions shared with edit access cannot send messages, launch "
-                    "independent sessions or organize other sessions and projects",
-                    code=ErrorCode.FORBIDDEN,
-                )
+            # Same-project messages record their author here. Grants still gate access.
+            if project_message_check is not None and project_shares_input(user_id, current):
+                project_message_check(current, chain)
             if current.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
                 # Side chats keep their own grants but inherit source restrictions.
                 source_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
@@ -229,7 +208,7 @@ def require_named_source_private(
     permissions: PermissionStore | None,
 ) -> None:
     """
-    Refuse an agent-tool write whose named calling session is shared with edit access.
+    Verify the named calling session as a private owned session for an agent-tool write.
 
     Requests without the orchestration-source header, and servers without
     per-user sharing (no auth or the local user), are left alone.

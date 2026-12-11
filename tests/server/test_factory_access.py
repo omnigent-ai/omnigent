@@ -16,7 +16,6 @@ from fastapi.testclient import TestClient
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
-from omnigent.errors import OmnigentError
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -384,9 +383,9 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("granted", "refused"), [(LEVEL_READ, False), (LEVEL_EDIT, True)])
-async def test_a_session_a_project_shares_for_editing_counts_as_shared_for_agent_writes(
-    runtime_init: None, db_uri: str, tmp_path: Path, granted: int, refused: bool
+@pytest.mark.parametrize("granted", [LEVEL_READ, LEVEL_EDIT])
+async def test_a_session_a_project_shares_for_editing_stays_owned_for_agent_writes(
+    runtime_init: None, db_uri: str, tmp_path: Path, granted: int
 ) -> None:
     app, _ = _app(db_uri, tmp_path, "factory")
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -395,13 +394,8 @@ async def test_a_session_a_project_shares_for_editing_counts_as_shared_for_agent
         session_id, _ = await _seed(db_uri, client, opted_in=True, level=granted)
     # Outside a request no project is consulted, as on main.
     assert require_owned_session(session_id, ALICE, conversations, permissions, private=True)
-    refusal = (
-        pytest.raises(OmnigentError, match="shared with edit access")
-        if refused
-        else contextlib.nullcontext()
-    )
-    with project_session_access_scope(app.state.factory), refusal:
-        require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+    with project_session_access_scope(app.state.factory):
+        assert require_owned_session(session_id, ALICE, conversations, permissions, private=True)
 
 
 @pytest.mark.asyncio

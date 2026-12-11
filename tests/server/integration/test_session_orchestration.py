@@ -736,26 +736,18 @@ async def test_shared_factory_messages_do_not_borrow_the_askers_authority(
     assert pending[0].created_by == (actor or "alice@example.com")
 
 
-@pytest.mark.parametrize(
-    "restriction",
-    [
-        "private-target",
-        "other-project",
-        "direct-edit-share",
-        "side-chat",
-        "side-chat-child",
-        "native-side-chat-child",
-        "sibling-launch",
-    ],
-)
+@pytest.mark.parametrize("restriction", ["private-target", "other-project"])
 async def test_shared_factory_project_messages_keep_private_boundaries(
     factory_client_for,  # noqa: F811
     db_uri,
     restriction,
 ):
-    """Guard the security grid against privacy and launch-boundary regressions."""
+    """Guard the security grid against privacy boundary regressions.
+
+    Editor-shared sessions and side chats are no longer refused, so only
+    messages that leave the project boundary remain refused here.
+    """
     from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
     from tests.server.routes.test_factory_identity_sessions import _agent_in
 
     client, source_id, target_id, headers = await _factory_message_peers(
@@ -764,70 +756,33 @@ async def test_shared_factory_project_messages_keep_private_boundaries(
     app = client._transport.app
     store = app.state.factory.conversation_store
     source = store.get_conversation(source_id)
-    if restriction in ("private-target", "other-project"):
-        other_project_id = source.project_id
-        if restriction == "other-project":
-            project = await client.post(
-                "/v1/projects",
-                json={"name": "Other board"},
-                headers={"X-Forwarded-Email": "alice@example.com"},
-            )
-            assert project.status_code == 200, project.text
-            other_project_id = project.json()["id"]
-            SqlAlchemyFactorySettingsStore(db_uri).update(
-                other_project_id, actor_user_id="alice@example.com", changes={"enabled": True}
-            )
-        target_headers = _agent_in(db_uri, other_project_id)
-        target_id = target_headers[ORCHESTRATION_SOURCE_HEADER]
-        if restriction == "private-target":
-            store.set_conversation_project(target_id, None)
-        store.set_labels(target_id, {"omnigent.startup": "pending"})
-    elif restriction == "direct-edit-share":
-        app.state.permission_store.ensure_user("outsider@example.com")
-        app.state.permission_store.grant("outsider@example.com", source_id, LEVEL_EDIT)
-    elif restriction == "native-side-chat-child":
-        child = store.create_conversation(
-            title="Native side chat",
-            parent_conversation_id=source_id,
-            agent_id=source.agent_id,
-            runner_id=source.runner_id,
-            project_id=source.project_id,
-            side_chat_parent_id=source_id,
+    other_project_id = source.project_id
+    if restriction == "other-project":
+        project = await client.post(
+            "/v1/projects",
+            json={"name": "Other board"},
+            headers={"X-Forwarded-Email": "alice@example.com"},
         )
-        headers = {**headers, ORCHESTRATION_SOURCE_HEADER: child.id}
-    elif restriction.startswith("side-chat"):
-        side_headers = _agent_in(db_uri, source.project_id)
-        side_id = side_headers[ORCHESTRATION_SOURCE_HEADER]
-        store.set_labels(
-            side_id, {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source_id}
+        assert project.status_code == 200, project.text
+        other_project_id = project.json()["id"]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            other_project_id, actor_user_id="alice@example.com", changes={"enabled": True}
         )
-        headers = (
-            _agent_in(db_uri, source.project_id, parent_session_id=side_id)
-            if restriction == "side-chat-child"
-            else side_headers
-        )
-    if restriction == "sibling-launch":
-        response = await client.post(
-            "/v1/sessions/orchestrated",
-            headers=headers,
-            json={"agent_id": source.agent_id, "placement": "same_host"},
-        )
-    else:
-        response = await client.post(
-            f"/v1/sessions/{target_id}/events",
-            headers=headers,
-            json={"type": "session_message", "data": {"message": "Inspect this change"}},
-        )
+    target_headers = _agent_in(db_uri, other_project_id)
+    target_id = target_headers[ORCHESTRATION_SOURCE_HEADER]
+    if restriction == "private-target":
+        store.set_conversation_project(target_id, None)
+    store.set_labels(target_id, {"omnigent.startup": "pending"})
+    response = await client.post(
+        f"/v1/sessions/{target_id}/events",
+        headers=headers,
+        json={"type": "session_message", "data": {"message": "Inspect this change"}},
+    )
     refused_as_missing = restriction in ("other-project", "private-target")
     assert response.status_code == (404 if refused_as_missing else 403), response.text
     assert any(
         text in response.text
-        for text in (
-            "shared with edit access",
-            "bound runner",
-            "cannot change that session",
-            "Conversation not found",
-        )
+        for text in ("bound runner", "cannot change that session", "Conversation not found")
     ), response.text
     assert store.list_pending_inputs(target_id) == []
 
@@ -888,6 +843,41 @@ async def _factory_message_peers(
         ORCHESTRATION_SOURCE_HEADER: source_id,
     }
     return client, source_id, target_id, headers
+
+
+async def test_role_session_in_a_shared_project_launches_and_messages_its_project(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+):
+    """A role session in an editor-shared project can launch and message in its project."""
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    client, role_id, lead_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="role-to-lead"
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    role = store.get_conversation(role_id)
+    host_id = uuid4().hex
+    _register_online_host(app, host_id, "alice@example.com")
+    store.set_host_id(role_id, host_id, workspace="/work/agent")
+    monkeypatch.setattr(app.state.host_registry, "send_text", _answer_workspace_and_launch)
+
+    launched = await client.post(
+        "/v1/sessions/orchestrated",
+        headers=headers,
+        json={"agent_id": role.agent_id, "placement": "same_host"},
+    )
+    assert launched.status_code == 201, launched.text
+    assert store.get_conversation(launched.json()["id"]).project_id == role.project_id
+
+    sent = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers=headers,
+        json={"type": "session_message", "data": {"message": "Status update"}},
+    )
+    assert sent.status_code == 202, sent.text
 
 
 @pytest.mark.parametrize(
@@ -963,15 +953,16 @@ async def test_factory_off_peer_messages_add_no_factory_reads(
         finally:
             if live_toggle:
                 event.remove(engine, "after_cursor_execute", disable_factory)
-    expected = 403 if direct_share else 202
-    if live_toggle and not direct_share:
+    # A direct edit share no longer changes the outcome: it matches the no-share case.
+    expected = 202
+    if live_toggle:
         assert off_after
         if actor is None:
             expected = 202 if batch else 403
         elif actor != ALICE:
             expected = 404
     assert response.status_code == expected, response.text
-    if live_toggle and not direct_share:
+    if live_toggle:
         if actor is None and not batch:
             assert "initiating author is required" in response.text
         elif actor is not None and actor != ALICE:
@@ -1209,9 +1200,7 @@ async def test_runner_is_trusted_for_other_owned_sessions_it_hosts(auth_client, 
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
     permissions.grant("bob", sibling["id"], LEVEL_EDIT)
-    assert (
-        "shared with edit access cannot" in (await _send(auth_client, sibling, target))["detail"]
-    )
+    assert (await _send(auth_client, sibling, target)).get("queued") is True
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -1241,8 +1230,6 @@ async def test_peer_message_tracks_runner_startup(auth_client, peers, monkeypatc
     "condition",
     [
         "flag_off",
-        "shared_edit",
-        "public_edit",
         "other_owner",
         "admin",
         "missing_binding",
@@ -1258,10 +1245,6 @@ async def test_refusal_before_delivery(condition, auth_client, auth_app, peers, 
     permissions = SqlAlchemyPermissionStore(db_uri)
     if condition == "flag_off":
         auth_app.state.feature_flags = FeatureFlags()
-    if condition in {"shared_edit", "public_edit"}:
-        user = "__public__" if condition == "public_edit" else "bob"
-        permissions.ensure_user(user)
-        permissions.grant(user, source["id"], LEVEL_EDIT)
     if condition in {"other_owner", "admin"}:
         other = await _create_session_as(auth_client, "", "bob")
         target = other
@@ -1389,16 +1372,14 @@ async def test_view_only_sharing_keeps_new_controls(auth_client, peers, db_uri, 
     captured.clear()
     assert (await _send(auth_client, manager, target)).get("queued") is True
     assert "Please inspect the PR" in json.dumps(captured)
-    # Upgrading any viewer to edit restores the refusal.
+    # Upgrading a viewer to edit no longer blocks the same controls.
     permissions.grant("bob", source["id"], LEVEL_EDIT)
     captured.clear()
-    assert (
-        "shared with edit access cannot" in (await _send(auth_client, manager, target))["detail"]
-    )
-    assert not captured.get("posts")
+    assert (await _send(auth_client, manager, target)).get("queued") is True
+    assert "Please inspect the PR" in json.dumps(captured)
 
 
-async def test_editor_beyond_first_grant_page_blocks_controls(auth_client, peers, db_uri):
+async def test_editor_beyond_first_grant_page_does_not_block_controls(auth_client, peers, db_uri):
     source, target, captured = peers
     permissions = SqlAlchemyPermissionStore(db_uri)
     for index in range(100):
@@ -1412,28 +1393,22 @@ async def test_editor_beyond_first_grant_page_blocks_controls(auth_client, peers
     _, cursor = permissions.list_for_session(source["id"])
     assert cursor is not None
     captured.clear()
-    assert "shared with edit access cannot" in (await _send(auth_client, source, target))["detail"]
-    assert not captured.get("posts")
-    assert (await auth_client.post("/v1/sessions", json=metadata)).status_code == 403
+    assert (await _send(auth_client, source, target)).get("queued") is True
+    assert "Please inspect the PR" in json.dumps(captured)
+    assert (await auth_client.post("/v1/sessions", json=metadata)).status_code == 201
 
 
-@pytest.mark.parametrize("restriction", ["sharing", "admin_messaging"])
-async def test_sharing_during_receiver_startup_blocks_delivery(
-    auth_client, peers, db_uri, monkeypatch, restriction
+async def test_disabling_peer_messaging_during_startup_blocks_delivery(
+    auth_client, peers, monkeypatch
 ):
     from omnigent.server.routes import sessions
 
     source, target, captured = peers
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user("bob")
 
-    async def share_while_starting(*args, **kwargs):
-        if restriction == "sharing":
-            permissions.grant("bob", source["id"], LEVEL_EDIT)
-        else:
-            write_peer_session_messaging_override(False)
+    async def disable_while_starting(*args, **kwargs):
+        write_peer_session_messaging_override(False)
 
-    monkeypatch.setattr(sessions, "_ensure_runner_relay_ready", share_while_starting)
+    monkeypatch.setattr(sessions, "_ensure_runner_relay_ready", disable_while_starting)
     result = await _send(auth_client, source, target)
     assert "error" in result, result
     assert not any("/events" in path for path, _ in captured.get("posts", []))
@@ -1441,7 +1416,7 @@ async def test_sharing_during_receiver_startup_blocks_delivery(
     assert "Please inspect" not in items.text
 
 
-async def test_child_inherits_source_sharing(auth_client, peers, db_uri):
+async def test_child_is_not_blocked_by_source_sharing(auth_client, peers, db_uri):
     source, target, captured = peers
     response = await auth_client.post(
         "/v1/sessions",
@@ -1457,14 +1432,14 @@ async def test_child_inherits_source_sharing(auth_client, peers, db_uri):
     permissions.ensure_user("bob")
     permissions.grant("bob", source["id"], LEVEL_EDIT)
     captured.clear()
-    assert "shared with edit access cannot" in (await _send(auth_client, child, target))["detail"]
-    assert not captured.get("posts")
+    assert (await _send(auth_client, child, target)).get("queued") is True
+    assert "Please inspect the PR" in json.dumps(captured)
 
 
 @pytest.mark.parametrize("descendant", ["side_chat", "nested_side_chat", "child"])
 @pytest.mark.parametrize("share", ["source", "side_chat"])
-async def test_side_chat_inherits_sharing_for_new_controls(
-    auth_client, peers, db_uri, descendant, share
+async def test_side_chat_is_not_blocked_by_sharing(
+    auth_client, peers, db_uri, monkeypatch, descendant, share
 ):
     source, target, captured = peers
     response = await auth_client.post(
@@ -1492,27 +1467,27 @@ async def test_side_chat_inherits_sharing_for_new_controls(
     permissions.ensure_user("bob")
     shared_id = source["id"] if share == "source" else side["id"]
     permissions.grant("bob", shared_id, LEVEL_EDIT)
-    store = SqlAlchemyConversationStore(db_uri)
-    before_sessions = {s.id for s in store.list_conversations().data}
-    before_grants = permissions.list_for_user("alice")
     captured.clear()
-    assert (
-        "shared with edit access cannot" in (await _send(auth_client, manager, target))["detail"]
-    )
-    for placement in ("same_host", "managed"):
-        result = json.loads(
-            await execute_tool(
-                tool_name="sys_session_create",
-                arguments=json.dumps({"agent_id": side["agent_id"], "placement": placement}),
-                server_client=auth_client,
-                conversation_id=manager["id"],
-            )
+    assert (await _send(auth_client, manager, target)).get("queued") is True
+    assert "Please inspect the PR" in json.dumps(captured)
+    # A side chat still launches through its source, and the launch grants no one else access.
+    from omnigent.server.routes.sessions import routes_core
+
+    async def launch(**_kwargs):
+        return None
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    before_grants = permissions.list_for_user("bob")
+    launched = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": side["agent_id"], "placement": "managed"}),
+            server_client=auth_client,
+            conversation_id=manager["id"],
         )
-        assert "shared with edit access cannot" in result["detail"], result
-    assert not captured.get("posts")
-    assert {s.id for s in store.list_conversations().data} == before_sessions
-    assert permissions.list_for_user("alice") == before_grants
-    # Sharing restricts new controls, not existing owner reads or incoming work.
+    )
+    assert "error" not in launched, launched
+    assert permissions.list_for_user("bob") == before_grants
     history = await auth_client.get(f"/v1/sessions/{manager['id']}/items")
     assert history.status_code == 200, history.text
     _bind_runner(db_uri, target["id"])
@@ -2268,7 +2243,7 @@ async def test_a_launch_the_automation_shares_with_no_one_stays_private(
 @pytest.mark.parametrize("siblings_enabled", [False, True])
 @pytest.mark.parametrize(
     "condition,orchestration_environment",
-    [("flag_off", "-session_orchestration"), ("shared", None), ("binding", None)],
+    [("flag_off", "-session_orchestration"), ("binding", None)],
     indirect=["orchestration_environment"],
 )
 async def test_creation_refuses_before_launch(
@@ -2285,11 +2260,7 @@ async def test_creation_refuses_before_launch(
     _register_online_host(auth_app, host_id, "alice")
     SqlAlchemyConversationStore(db_uri).set_host_id(source["id"], host_id, workspace="/tmp")
     assert auth_app.state.sandbox_config.managed_launch_supported
-    if condition == "shared":
-        permissions = SqlAlchemyPermissionStore(db_uri)
-        permissions.ensure_user("bob")
-        permissions.grant("bob", source["id"], LEVEL_EDIT)
-    elif condition == "binding":
+    if condition == "binding":
         auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "wrong"
     store = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -2305,7 +2276,6 @@ async def test_creation_refuses_before_launch(
     )
     expected = {
         "flag_off": "Session orchestration is disabled",
-        "shared": "shared with edit access cannot",
         "binding": "requires the sender's bound runner",
     }[condition]
     assert expected in result["detail"], result
@@ -3747,33 +3717,21 @@ async def test_orchestrated_endpoint_requires_source(auth_client, peers, monkeyp
     assert response.status_code == 403, response.text
 
 
-@pytest.mark.parametrize(
-    "restriction,before_admission",
-    [("sharing", False), ("sharing", True), ("admin_messaging", False)],
-)
+@pytest.mark.parametrize("before_admission", [False, True])
 async def test_startup_queue_admission_and_replay(
-    auth_client, auth_app, peers, db_uri, monkeypatch, restriction, before_admission
+    auth_client, auth_app, peers, db_uri, monkeypatch, before_admission
 ):
     from omnigent.server.startup_inputs import STARTUP_LABEL
 
     source, target, captured = peers
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user("bob")
     startup = auth_app.state.startup_inputs
     accepts = startup.accepts
-    refusal = (
-        "shared with edit access cannot"
-        if restriction == "sharing"
-        else "Messaging other sessions is disabled"
-    )
+    refusal = "Messaging other sessions is disabled"
 
     def restrict_source():
-        if restriction == "sharing":
-            permissions.grant("bob", source["id"], LEVEL_EDIT)
-        else:
-            write_peer_session_messaging_override(False)
+        write_peer_session_messaging_override(False)
 
     async def check_startup(*args):
         result = await accepts(*args)
@@ -4544,7 +4502,7 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     response = await auth_client.post(
         "/v1/sessions", json={"agent_id": source["agent_id"], **metadata}
     )
-    assert response.status_code == 403, response.text
+    assert response.status_code == 201, response.text
 
 
 @pytest.mark.parametrize(
@@ -4799,7 +4757,7 @@ async def test_family_project_removal_precedes_archive(auth_client, peers, db_ur
     assert not snapshot["family"]["pinned"]
 
 
-@pytest.mark.parametrize("scenario", ["allowed", "foreign_host", "restricted", "shared_source"])
+@pytest.mark.parametrize("scenario", ["allowed", "foreign_host", "restricted"])
 @pytest.mark.parametrize("nested", [False, True])
 async def test_scripted_host_worktree_respects_ownership_and_policy(
     auth_client, auth_app, peers, db_uri, monkeypatch, scenario, nested
@@ -4830,10 +4788,6 @@ async def test_scripted_host_worktree_respects_ownership_and_policy(
         auth_app.state.sibling_session_destinations = lambda: (
             SiblingSessionDestinations.CURRENT_HOST
         )
-    if scenario == "shared_source":
-        permissions = SqlAlchemyPermissionStore(db_uri)
-        permissions.ensure_user("bob")
-        permissions.grant("bob", source["id"], LEVEL_EDIT)
     frames = []
 
     def answer_host(connection, payload):
@@ -4892,7 +4846,6 @@ async def test_scripted_host_worktree_respects_ownership_and_policy(
     [
         "allowed",
         "disabled",
-        "shared_source",
         "read_only_target",
         "edit_only_target",
         "missing_source",
@@ -4917,8 +4870,6 @@ async def test_scripted_pr_link_checks_source_and_target(
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
-    if scenario == "shared_source":
-        permissions.grant("bob", source["id"], LEVEL_EDIT)
     if scenario in ("read_only_target", "edit_only_target"):
         target = await _create_session_as(auth_client, "", "bob")
         level = LEVEL_READ if scenario == "read_only_target" else LEVEL_EDIT

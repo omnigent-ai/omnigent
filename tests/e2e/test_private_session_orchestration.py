@@ -436,7 +436,7 @@ def test_private_manager_launch_send_read_and_sharing(
                     ]
                 } == before_managed
 
-                # Read-only viewers cannot add input; an editor could steer the manager.
+                # An editor can already steer the manager, so its messages reach workers too.
                 shared = client.put(
                     f"/v1/sessions/{manager}/permissions",
                     json={"user_id": "bob", "level": 2},
@@ -449,18 +449,24 @@ def test_private_manager_launch_send_read_and_sharing(
                             "tool_calls": [
                                 tool(
                                     "sys_session_message",
-                                    {"session_id": worker, "message": "MUST_NOT_DELIVER"},
-                                    "blocked",
+                                    {"session_id": worker, "message": "EDITOR_MESSAGE_DELIVERS"},
+                                    "delivered",
                                 )
                             ]
                         },
-                        {"text": "MANAGER_BLOCKED"},
+                        {"text": "MANAGER_SENT"},
                     ],
                 )
                 send(manager, "MANAGER_SEND_READ_CREATE_MANAGED_BLOCK")
-                wait_text(manager, "MANAGER_BLOCKED")
-                assert "MUST_NOT_DELIVER" not in json.dumps(items(worker))
-                assert "shared with edit access cannot" in json.dumps(get_mock_requests(mock))
+                wait_text(manager, "MANAGER_SENT")
+                # The worker is still starting, so the editor's message is queued for it.
+                assert any(
+                    '"queued": true' in str(entry.get("output"))
+                    for request in get_mock_requests(mock)
+                    for entry in request.get("input", [])
+                    if isinstance(entry, dict) and entry.get("type") == "function_call_output"
+                )
+                assert "shared with edit access cannot" not in json.dumps(get_mock_requests(mock))
 
                 configure(
                     "SCHEDULED_MANAGER_TASK",
@@ -557,18 +563,17 @@ def test_private_manager_launch_send_read_and_sharing(
                                     "sys_session_message",
                                     {
                                         "session_id": worker,
-                                        "message": "SIDE_CHAT_MUST_NOT_DELIVER",
+                                        "message": "SIDE_CHAT_MESSAGE_DELIVERS",
                                     },
                                     "side-chat-message",
                                 )
                             ]
                         },
-                        {"text": "SIDE_CHAT_BLOCKED"},
+                        {"text": "SIDE_CHAT_SENT"},
                     ],
                 )
                 send(side_chat, "MANAGER_SEND_READ_CREATE_MANAGED_BLOCK_SIDE_CHAT")
-                wait_text(side_chat, "SIDE_CHAT_BLOCKED")
-                assert "SIDE_CHAT_MUST_NOT_DELIVER" not in json.dumps(items(worker))
+                wait_text(side_chat, "SIDE_CHAT_SENT")
                 # Native tool results reach the model without entering the UI transcript.
                 side_chat_results = tool_results("side-chat-message")
-                assert "shared with edit access cannot" in json.dumps(side_chat_results)
+                assert any('"queued": true' in entry["output"] for entry in side_chat_results)
