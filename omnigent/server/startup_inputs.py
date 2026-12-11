@@ -1238,6 +1238,8 @@ class ManagedStartupInputs:
         if state != "cancelled":
             await self._housekeeping(app, session_id, enabled=housekeeping_enabled)
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        # The runner scan leaves this session to us, so restore receipt matching here.
+        await restore_pending_inputs(self.conversations, session_id, items)
         if state == "cancelled":
             interrupted = [item for item in items if item.status == "incomplete"]
             if interrupted:

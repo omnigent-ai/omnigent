@@ -208,8 +208,12 @@ def test_runner_recovery_reads_match_their_unbatched_forms(db_uri):
     ids = sorted(store.create_conversation(runner_id=runner_id).id for _ in range(3))
     store.set_host_id(ids[1], host_id, "/tmp/workspace")
     record_expired_automatic(store, ids[2], trigger=uuid4().hex, since=1)
+    store.append(ids[0], [_input()])
+    store.append(ids[1], [_input().model_copy(update={"status": "failed"})])
     expected_page = [(ids[0], None), (ids[1], host_id)]
     for read in (SqlAlchemyConversationStore, ConversationStore):
+        # A failed-only queue has nothing to deliver, so neither form reports it.
+        assert read.sessions_with_pending_inputs(store, ids) == [ids[0]]
         assert read.list_runner_session_hosts(store, runner_id, limit=2) == expected_page
         assert read.list_runner_session_hosts(store, runner_id, after=ids[1]) == [(ids[2], None)]
         assert read.get_automatic_expiries(store, ids) == {

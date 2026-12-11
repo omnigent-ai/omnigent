@@ -635,9 +635,16 @@ class ConversationStore(ABC):
     """
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
-        """Find saved inputs among at most 200 sessions in the current workspace."""
-        del session_ids
-        return []
+        """Find undelivered saved inputs among at most 200 sessions in the current workspace."""
+        # Callers skip sessions this omits, so the default reads each session's queue.
+        return [
+            session_id
+            for session_id in session_ids
+            if any(
+                item.status in ("in_progress", "incomplete")
+                for item in self.list_pending_inputs(session_id)
+            )
+        ]
 
     def list_pending_inputs_page(
         self,

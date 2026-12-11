@@ -2941,6 +2941,51 @@ async def test_runner_scan_restores_and_delivers_from_one_pending_read(
         await inputs.shutdown()
 
 
+async def test_host_recovery_restores_receipt_matching_the_runner_scan_leaves_to_it(
+    db_uri: str,
+) -> None:
+    """After a restart, the host worker rebuilds receipt matching from its own pending read."""
+    from types import SimpleNamespace
+
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+    from tests.server.test_host_registry import FakeWebSocket, _make_hello
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid4().hex
+    session = store.create_conversation(
+        agent_id=uuid4().hex, runner_id=uuid4().hex, host_id=host_id, workspace="/repo"
+    )
+    [submitted] = store.append(
+        session.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Hi"}]),
+                status="incomplete",
+            )
+        ],
+    )
+    hosts = HostRegistry()
+    connection = hosts.register(
+        host_id, FakeWebSocket(), _make_hello(), owner=None, registered_with_managed_token=True
+    )
+    app = SimpleNamespace(state=SimpleNamespace(feature_flags=FeatureFlags()))
+    inputs = ManagedStartupInputs(store, hosts)
+    try:
+        assert not await inputs._recover_session(
+            app, session.id, connection, housekeeping_enabled=False
+        )
+        pending_id = pending_inputs.pending_id_for_stable_id(session.id, submitted.id)
+        assert pending_id is not None
+    finally:
+        pending_inputs.resolve(
+            session.id, pending_inputs.pending_id_for_stable_id(session.id, submitted.id)
+        )
+        await inputs.shutdown()
+
+
 async def test_host_scan_resumes_saved_input_on_next_event_after_enable(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
