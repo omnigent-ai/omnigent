@@ -2677,10 +2677,101 @@ async def test_native_submission_without_saved_delivery_writes_no_send_time(
         conv = store.get_conversation(session_id)
         assert conv is not None and SENT_AT_LABEL not in conv.labels
         # The in-memory hold still applies with the flag off.
-        assert startup._hold_end(conv, entry) is not None
+        assert startup._hold_end(env.app, conv, entry) is not None
         # Only the startup-label swap may write the label table; a send-time upsert would add one.
         label_writes = [statement for statement in writes if "conversation_labels" in statement]
         assert len(label_writes) == 1, label_writes
+    finally:
+        await startup.shutdown()
+        await asyncio.gather(*echoes, return_exceptions=True)
+
+
+_MALFORMED_SEND_TIMES = [
+    pytest.param("nan", id="nan"),
+    pytest.param("inf", id="inf"),
+    pytest.param(str(time.time() + 3600), id="future"),
+    pytest.param("soon", id="garbage"),
+]
+# Drain reads over the window below. A spinning drain reads thousands of rows; a settled one, tens.
+_MALFORMED_TIME_READ_BOUND = 150
+
+
+@pytest.mark.parametrize("raw_time", _MALFORMED_SEND_TIMES)
+async def test_malformed_persisted_send_time_releases_the_next_input(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, raw_time: str
+) -> None:
+    """A persisted send time that is not a real past time releases the next input on schedule."""
+    from tests._helpers.statements import recorded_statements
+
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 30.0)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    await startup.enqueue(
+        session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
+    )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: len(forwarded) == 1, timeout_s=10)
+    head = env.conv_store.list_pending_inputs(session_id)[0]
+    await startup.shutdown()
+
+    restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    restarted.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    try:
+        # The stored value is what a restart reads; no in-memory send time survives it.
+        env.conv_store.set_labels(session_id, {SENT_AT_LABEL: f"{head.id}:{raw_time}"})
+        with recorded_statements(engines=[env.conv_store._engine, env.conv_store._conv_engine]) as statements:
+            await restarted.deliver_pending(env.app, session_id)
+            await asyncio.sleep(3.0)
+        reads = [statement for statement in statements if statement.lstrip().upper().startswith("SELECT")]
+        assert [text for text, _ in forwarded] == [_TEXT, "Second message"]
+        assert len(reads) <= _MALFORMED_TIME_READ_BOUND, len(reads)
+    finally:
+        await restarted.shutdown()
+        await asyncio.gather(*echoes, return_exceptions=True)
+
+
+async def test_failed_send_time_write_keeps_the_delivery(
+    startup_env: _Env, db_uri: str
+) -> None:
+    """A send-time label the store refuses to write does not fail a submission already sent."""
+    from omnigent.entities.conversation import ErrorData
+
+    class _SendTimeWriteRefused(SqlAlchemyConversationStore):
+        def set_labels(self, conversation_id: str, updates: dict[str, str], *args: Any, **kwargs: Any) -> None:
+            if SENT_AT_LABEL in updates:
+                raise RuntimeError("label store refused the write")
+            return super().set_labels(conversation_id, updates, *args, **kwargs)
+
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    startup.conversations = _SendTimeWriteRefused(db_uri)
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    try:
+        await startup.deliver_pending(env.app, session_id)
+        await poll_until_async(lambda: len(forwarded) == 1, timeout_s=10)
+        [head] = env.conv_store.list_pending_inputs(session_id)
+        assert head.status == "incomplete"
+        notices = [
+            item
+            for item in env.conv_store.list_items(session_id).data
+            if isinstance(item.data, ErrorData)
+        ]
+        assert notices == []
     finally:
         await startup.shutdown()
         await asyncio.gather(*echoes, return_exceptions=True)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import random
 import re
 import time
@@ -82,6 +83,8 @@ _RECEIPT_HOLD_S = 30.0
 # "<item id>:<unix time>" of the input last submitted to a native harness, so its hold
 # survives a server restart. Written only with saved-message delivery on.
 SENT_AT_LABEL = "omnigent.startup.sent"
+# A stored send time may run this far ahead of this server's clock before it is rejected.
+_SEND_TIME_CLOCK_SKEW_S = 5.0
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
@@ -119,6 +122,17 @@ def _feature_enabled(app: Any, feature: Feature) -> bool:
     if flags is None:
         flags = resolve_feature_flags({})
     return flags.enabled(feature)
+
+
+def _persisted_send_time(raw_time: str) -> float | None:
+    """A stored send time, or None when it is malformed, not finite, or later than now."""
+    try:
+        sent_at = float(raw_time)
+    except ValueError:
+        return None
+    if not math.isfinite(sent_at) or sent_at > time.time() + _SEND_TIME_CLOCK_SKEW_S:
+        return None
+    return sent_at
 
 
 def _settled_startup(conv: Conversation) -> str | None:
@@ -1247,7 +1261,7 @@ class ManagedStartupInputs:
                         if not await self.has_undelivered(session_id) and not wake.is_set():
                             return
                         continue
-                    deliver, hold_end = self._next_input(session_id, conv, items)
+                    deliver, hold_end = self._next_input(app, session_id, conv, items)
                     if deliver is not None and deliver.id != input_id:
                         input_id = deliver.id
                         attempts = 0
@@ -1469,11 +1483,19 @@ class ManagedStartupInputs:
                     self._watch_receipt(session_id, item.id, str(pending_id))
                     # Only with saved-message delivery: the flag-off path must add no write.
                     if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
-                        await asyncio.to_thread(
-                            self.conversations.set_labels,
-                            session_id,
-                            {SENT_AT_LABEL: f"{item.id}:{sent_at}"},
-                        )
+                        try:
+                            await asyncio.to_thread(
+                                self.conversations.set_labels,
+                                session_id,
+                                {SENT_AT_LABEL: f"{item.id}:{sent_at}"},
+                            )
+                        except Exception:
+                            # The receipt watch and hold already run from memory.
+                            _logger.warning(
+                                "Unable to record the send time for session %s",
+                                session_id,
+                                exc_info=True,
+                            )
                 # A Stop committed during delivery must remain cancelled.
                 await asyncio.to_thread(
                     self.conversations.replace_label_if,
@@ -1728,7 +1750,7 @@ class ManagedStartupInputs:
         watch.add_done_callback(forget)
 
     def _next_input(
-        self, session_id: str, conv: Conversation, items: list[ConversationItem]
+        self, app: Any, session_id: str, conv: Conversation, items: list[ConversationItem]
     ) -> tuple[ConversationItem | None, float | None]:
         """
         The saved input to deliver now, else when the submitted one holding the rest ends.
@@ -1743,7 +1765,7 @@ class ManagedStartupInputs:
                 continue
             if item.status == "incomplete":
                 self._watch_receipt(session_id, item.id)
-                if (hold_end := self._hold_end(conv, item)) is not None:
+                if (hold_end := self._hold_end(app, conv, item)) is not None:
                     return None, hold_end
                 continue
             if automatic_kind(item, session_id) is None:
@@ -1751,15 +1773,14 @@ class ManagedStartupInputs:
             first_automatic = first_automatic or item
         return first_automatic, None
 
-    def _hold_end(self, conv: Conversation, item: ConversationItem) -> float | None:
+    def _hold_end(self, app: Any, conv: Conversation, item: ConversationItem) -> float | None:
         """When a submitted input awaiting its echo stops holding back the inputs behind it."""
         sent_at = self._sent_at.get((current_workspace_id(), conv.id, item.id))
-        if sent_at is None:
+        if sent_at is None and _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
             # After a restart only the input last sent has its send time recorded.
             recorded_id, _, raw_time = (conv.labels.get(SENT_AT_LABEL) or "").partition(":")
             if recorded_id == item.id:
-                with contextlib.suppress(ValueError):
-                    sent_at = float(raw_time)
+                sent_at = _persisted_send_time(raw_time)
         if sent_at is None or time.time() - sent_at >= _RECEIPT_HOLD_S:
             return None
         return sent_at + _RECEIPT_HOLD_S
