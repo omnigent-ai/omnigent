@@ -668,8 +668,11 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             if on_stage is not None:
                 on_stage("starting")
             self.run(sandbox_id, self._bootstrap_command)
+        # Resumable: always (re)write, so a removed host_config is cleaned up.
+        config_write = render_host_config_write_command(host_config or {})
+        # With repos the write shares the workspace exec, which pays for opening the gate.
         workspace_root, host_waits = self._resolve_workspace_root(
-            sandbox_id, repos, ask_host=bool(repos)
+            sandbox_id, repos, config_write=config_write if repos else None
         )
         workspace = workspace_root
         dial_gate = new_host_dial_gate_path() if host_waits else None
@@ -680,8 +683,8 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
             if on_stage is not None:
                 on_stage("starting")
-        # Resumable: always (re)write, so a removed host_config is cleaned up.
-        self.run(sandbox_id, render_host_config_write_command(host_config or {}))
+        if not repos:
+            self.run(sandbox_id, config_write)
         # The launch token rides in the exec request's `envs`, inherited by the
         # detached supervisor and every host restart — never in argv, where any
         # process in the sandbox could read it from `ps`.
@@ -705,8 +708,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             },
         )
         if dial_gate is not None:
-            workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
-            if on_stage is not None:
-                on_stage("starting")
-            self.run(sandbox_id, f"touch {dial_gate}")
+            workspace = self._clone_then_open_dial_gate(
+                sandbox_id, workspace_root, repos, on_stage, dial_gate
+            )
         return workspace
