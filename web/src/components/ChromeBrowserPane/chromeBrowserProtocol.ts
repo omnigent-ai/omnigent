@@ -87,7 +87,7 @@ export type ChromeBrowserServerMessage =
   /**
    * `tabControls`: the runner opens and closes tabs; an older one only selects them.
    * `tabRequests`: it also answers each new tab's `request_id`, in every `state`.
-   * `tabsGeneration`: names this run of the session's tabs; see ChromeBrowserTabsReport.
+   * `tabsGeneration`: names this generation of the session's tabs; see ChromeBrowserTabsReport.
    */
   | {
       type: "ready";

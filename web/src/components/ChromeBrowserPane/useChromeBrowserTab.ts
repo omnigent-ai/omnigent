@@ -50,7 +50,7 @@ interface RailState {
   tabs?: ChromeBrowserTab[];
   /** The tab the host shows. */
   shown: string | null;
-  /** The host's name for this run of the session's tabs, as it last said. */
+  /** The host's name for this generation of the session's tabs, as it last said. */
   generation?: string;
   /** The tab the user picked, until the host shows it or can't. */
   pick: string | null;
@@ -500,12 +500,14 @@ export function useChromeBrowserTab(conversationId: string) {
         const answers = report.requests;
         if (report.firstOfConnection) {
           const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
-          // The host names each run of the session's tabs. Under a new name it lost them, as
-          // after a Stop or a Chrome restart; under the same one, they were closed, as from
-          // another window, and stay closed.
-          const newRun =
-            report.tabsGeneration !== undefined && report.tabsGeneration !== previous.generation;
-          const lostAll = newRun && saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
+          // The host names each generation of the session's tabs. Under a new one it lost them,
+          // as after a Stop or a Chrome restart; under the same one, they were closed, as from
+          // another window, and stay closed. A host that couldn't name one is taken at its word
+          // that the tabs are gone, so remembered pages aren't dropped for good.
+          const newGeneration =
+            report.tabsGeneration === undefined || report.tabsGeneration !== previous.generation;
+          const lostAll =
+            newGeneration && saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
           // A new connection shows whichever tab the host attached first, which needn't be the
           // one the rail showed, as after the pane was hidden: the rail asks for that one back,
           // unless the user has asked for another since.

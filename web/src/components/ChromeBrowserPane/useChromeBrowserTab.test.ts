@@ -16,10 +16,10 @@ const TABS = [
 ];
 const blank = (id: string) => ({ id, title: "about:blank", url: "about:blank" });
 const NONE: TabRequestAnswers = { opened: {}, failed: [] };
-/** The host's name for the run of the session's tabs its reports come from. */
-let generation = "g1";
-/** The host drops the session's tabs, as on a Stop, and names their next run anew. */
-const stopSession = () => {
+/** The host's name for the generation of the session's tabs its reports come from. */
+let generation: string | undefined = "g1";
+/** The host drops the session's tabs, as on a Stop, and names their next generation anew. */
+const hostDropsTheTabs = () => {
   generation = "g2";
 };
 
@@ -52,7 +52,7 @@ const report = (
       shownTabId,
       tabControls: true,
       firstOfConnection: false,
-      tabsGeneration: generation,
+      ...(generation !== undefined && { tabsGeneration: generation }),
       requests: NONE,
       ...options,
     }),
@@ -263,7 +263,7 @@ describe("useChromeBrowserTab picks and restores", () => {
     });
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
     // Lost on a restart: both are asked for.
-    stopSession();
+    hostDropsTheTabs();
     report(result.current, [blank("b0")], "b0", { firstOfConnection: true });
     const sent = sendQueued(() => result.current);
     expect(sent.map((tab) => tab.url)).toEqual([same.url, same.url]);
@@ -294,7 +294,7 @@ describe("useChromeBrowserTab picks and restores", () => {
   it("reopens each remembered page once for two windows of the session after a Stop", () => {
     // Both windows remember the tabs from before the Stop.
     const { result: first } = renderHook(() => useChromeBrowserTab("conv_h"));
-    stopSession();
+    hostDropsTheTabs();
     report(first.current, [blank("b0")], "b0", { firstOfConnection: true });
     const sent = sendQueued(() => first.current);
     expect(sent.map((tab) => tab.url)).toEqual(TABS.map((tab) => tab.url));
@@ -337,7 +337,7 @@ describe("useChromeBrowserTab picks and restores", () => {
     act(() => other.current.close("t2"));
     expect(takeChromeBrowserCloses("conv_h")).toEqual(["t1", "t2"]);
 
-    // This window's pane is shown again, on the same run of the session's tabs.
+    // This window's pane is shown again, on the same generation of the session's tabs.
     report(away.current, [blank("b0")], "b0", { firstOfConnection: true });
 
     expect(takeChromeBrowserNewTabs("conv_h")).toEqual([]);
@@ -345,10 +345,22 @@ describe("useChromeBrowserTab picks and restores", () => {
     expect(away.current.tabs?.map((tab) => tab.id)).toEqual(["b0"]);
   });
 
+  it("reopens the remembered pages when the host has none of them and can't name their generation", () => {
+    // The host couldn't record a generation, as with its request file locked.
+    generation = undefined;
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+
+    report(result.current, [blank("b0")], "b0", { firstOfConnection: true });
+
+    expect(sendQueued(() => result.current).map((tab) => tab.url)).toEqual(
+      TABS.map((tab) => tab.url),
+    );
+  });
+
   it("asks again for a refused page by the next request every window would use", () => {
     writeSessionWorkspaceState("conv_h", { chromeBrowserOpen: true, chromeBrowserTabs: [TABS[0]] });
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
-    stopSession();
+    hostDropsTheTabs();
     report(result.current, [blank("b0")], "b0", { firstOfConnection: true });
     const [first] = sendQueued(() => result.current);
     const failed = { opened: {}, failed: [first.requestId] };
@@ -368,7 +380,7 @@ describe("useChromeBrowserTab picks and restores", () => {
         chromeBrowserTabs: [TABS[0]],
       });
       const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
-      stopSession();
+      hostDropsTheTabs();
       report(result.current, [blank("b0")], "b0", { firstOfConnection: true });
       const [first] = sendQueued(() => result.current);
       // Reopening Home fails, and the user goes somewhere in the host's blank tab.

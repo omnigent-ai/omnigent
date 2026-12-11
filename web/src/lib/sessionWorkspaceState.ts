@@ -52,7 +52,7 @@ export interface SessionWorkspaceState {
   chromeBrowserTabs?: SavedChromeBrowserTab[];
   /** The Chrome tab the host showed last. */
   shownChromeBrowserTab?: string | null;
-  /** The host's name for this run of the session's Chrome tabs, which a Stop or restart changes. */
+  /** The host's name for this generation of the session's Chrome tabs, which a Stop or restart changes. */
   chromeBrowserTabsGeneration?: string;
   /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
   closingChromeBrowserTabs?: string[];

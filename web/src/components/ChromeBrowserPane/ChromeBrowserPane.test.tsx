@@ -2092,7 +2092,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     failed_requests: [...answers.failed],
   });
   const NEW_TAB = { id: "t3", title: "about:blank", url: "about:blank" };
-  /** A host that answers new tabs by request, in its run *generation* of the session's tabs. */
+  /** A host that answers new tabs by request, in *generation* of the session's tabs. */
   const ready = (generation = "g1") => ({
     type: "ready",
     read_only: false,

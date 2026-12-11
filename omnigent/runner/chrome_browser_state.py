@@ -57,7 +57,8 @@ CLOSING_TAB_OWNER: Final[str] = "<closing>"
 # connection left unanswered, which are recent.
 MAX_TAB_REQUESTS: Final[int] = 100
 # Sessions whose answers the request file keeps, the most recently answered: an older host never
-# clears a stopped session's.
+# clears a stopped session's. A session dropped here gets a new tabs generation, which its viewers
+# take as its tabs lost, so keep this well above the sessions a host shows at once.
 MAX_TAB_REQUEST_SESSIONS: Final[int] = 200
 
 
@@ -94,9 +95,9 @@ class ChromeTabRequests(BaseModel):
     answers: list[TabRequestAnswer] = Field(default_factory=list)
     # When the latest answer came (seconds since the epoch), which decides which sessions stay.
     answered_at: float = 0.0
-    # Names this run of the session's tabs. Forgotten with the answers when the host drops the
-    # session's tabs, as on a Stop or a Chrome restart, so a new one tells viewers their tabs
-    # were lost rather than closed.
+    # Names this generation of the session's tabs. Forgotten with the answers when the host
+    # drops the session's tabs, as on a Stop or a Chrome restart, so a new one tells viewers
+    # their tabs were lost rather than closed.
     generation: str | None = None
 
     @property

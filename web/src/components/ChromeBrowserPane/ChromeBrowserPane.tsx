@@ -257,7 +257,7 @@ interface RailConnection {
    * by its request id. An older host gets one rail tab, and the pane's dropdown.
    */
   railTabs: boolean;
-  /** The host's name for this run of the session's tabs. */
+  /** The host's name for this generation of the session's tabs. */
   tabsGeneration?: string;
   /**
    * Whether this connection has sent the session's state. Until then the pane's state is the

@@ -77,7 +77,7 @@ export interface ChromeBrowserTabsReport {
   /** The first report of a connection, when the host may have lost the session's tabs. */
   firstOfConnection: boolean;
   /**
-   * The host's name for this run of the session's tabs, the same on every connection until it
+   * The host's name for this generation of the session's tabs, the same on every connection until it
    * loses them, as on a Stop or a Chrome restart; tabs gone under the same name were closed.
    */
   tabsGeneration?: string;

@@ -1783,6 +1783,9 @@ async def test_a_request_a_cut_short_connection_left_unanswered_opens_on_the_oth
     second.say(type="new_tab", url="https://example.org/docs", request_id="r1")
     await _settle()
     assert other.sent("Target.createTarget") == []
+    # Its viewer's input goes on while it waits.
+    second.say(type="reload")
+    await poll_until_async(lambda: other.sent("Page.reload"), timeout_s=5)
 
     # The first is cut short before its tab is shown, so it closes that tab, unanswered.
     first_task.cancel()
@@ -1796,9 +1799,6 @@ async def test_a_request_a_cut_short_connection_left_unanswered_opens_on_the_oth
     )
     assert other.sent("Page.navigate") == [{"url": "https://example.org/docs"}]
     assert chrome.sent("Target.closeTarget") == [{"targetId": "new-1"}]
-    # Its input went on meanwhile.
-    second.say(type="reload")
-    await poll_until_async(lambda: other.sent("Page.reload"), timeout_s=5)
     await _finish(second, second_task)
 
 
