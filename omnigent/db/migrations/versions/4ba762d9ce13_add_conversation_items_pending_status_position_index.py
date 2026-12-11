@@ -1,7 +1,7 @@
 """Index saved inputs by status and submission order.
 
 Revision ID: 4ba762d9ce13
-Revises: 6f11a0d98172
+Revises: oe1a2b3c4d5f
 
 Support waiting-input reads, oldest-first failed-input retries, and the newest
 failed-input preview with (workspace_id, conversation_id, response_id, status,
@@ -32,7 +32,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "4ba762d9ce13"
-down_revision: str | None = "6f11a0d98172"
+down_revision: str | None = "oe1a2b3c4d5f"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

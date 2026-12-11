@@ -291,7 +291,7 @@ def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engi
             "conversation_items",
             "ix_conversation_items_pending_status_position",
             "4ba762d9ce13",
-            "6f11a0d98172",
+            "oe1a2b3c4d5f",
             False,
         ),
     ],
