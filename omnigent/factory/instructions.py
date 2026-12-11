@@ -29,7 +29,9 @@ import unicodedata
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.factory import role_guidance
+from omnigent.factory.background import background_scope
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -207,6 +209,11 @@ class FactoryInstructionsProvider:
         project_id = conversation.project_id
         if not project_id or not self.applies(conversation):
             return None
+        # Session-init reads run with no principal, so the sealed settings need the scope.
+        with background_scope(current_workspace_id()):
+            return self._instructions_in_scope(conversation, project_id)
+
+    def _instructions_in_scope(self, conversation: Conversation, project_id: str) -> str | None:
         project = self._runtime.project(project_id)
         if project is None or not self._runtime.project_active(project):
             return None

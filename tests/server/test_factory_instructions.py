@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -16,7 +19,10 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.entities import Conversation
+from omnigent.factory.background import set_background_scope
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
@@ -47,8 +53,10 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.db.test_envelope import _XorCipher
 from tests.server.test_factory_feature_gate import _AllowlistFlags
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 from tests.server.test_session_instructions import _initializer, _recording_runner
@@ -110,6 +118,64 @@ async def _launch_text(session_id: str) -> str:
         spec_version=1, name="claude_code", instructions="Be concise.", executor=ExecutorSpec()
     )
     return await _native_startup_instructions(spec, None, session_id)
+
+
+_principal: ContextVar[int | None] = ContextVar("test_background_principal", default=None)
+
+
+@contextmanager
+def _principal_scope(workspace_id: int) -> Iterator[None]:
+    """The background principal a deployment's provider enters for a workspace."""
+    token = _principal.set(workspace_id)
+    try:
+        yield
+    finally:
+        _principal.reset(token)
+
+
+class _PrincipalCipher(_XorCipher):
+    """A key service that refuses any decrypt made without a background principal."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.decrypt_principals: list[int | None] = []
+
+    def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        principal = _principal.get()
+        self.decrypt_principals.append(principal)
+        if principal is None:
+            raise RuntimeError("key service refused a decrypt with no principal")
+        return super().decrypt(metadata, ciphertext)
+
+
+@pytest.mark.asyncio
+async def test_session_init_reads_sealed_settings_only_under_the_workspace_principal(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A recovered session's init opens its sealed mandate under the workspace's principal."""
+    cipher = _PrincipalCipher()
+    set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
+    set_background_scope(_principal_scope)
+    try:
+        app = _app(db_uri, tmp_path, "factory")
+        with _principal_scope(DEFAULT_WORKSPACE_ID):
+            conversation = _reviewer_session(db_uri)
+        clear_opened_settings_cache()
+        cipher.decrypt_principals.clear()
+        async with app.router.lifespan_context(app):
+            [provider] = [
+                p
+                for p in session_instructions._providers
+                if isinstance(p, FactoryInstructionsProvider)
+            ]
+            text = provider.current_instructions(conversation)
+    finally:
+        set_background_scope(None)
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+        clear_opened_settings_cache()
+    assert text is not None and mandate_block("Ship weekly.") in text
+    assert cipher.decrypt_principals
+    assert set(cipher.decrypt_principals) == {DEFAULT_WORKSPACE_ID}
 
 
 # Last in the file: locally, a server lifespan in a test can stall later thread hand-offs.
