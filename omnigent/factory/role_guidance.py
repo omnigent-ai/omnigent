@@ -46,9 +46,9 @@ _BOARD_BASICS = """\
 ### The board's tools
 The board's tools are the `omnigent_factory__*` tools. Your harness may show them with a
 prefix, as in `mcp__omnigent__omnigent_factory__ticket_get`. Each one works on this
-session's project as the person whose turn it is, so it can do only what that person's
-access allows. When a call is refused, the reply says why; don't look for another way
-to make the same change.
+session's project under your own role and the project's grants, not the asker's access.
+The asker is recorded for audit. When a call is refused, the reply says why; don't look
+for another way to make the same change.
 
 ### Your instructions are a snapshot
 This session received the project's instructions and its role's instructions when it
@@ -306,7 +306,7 @@ with its accountable role; the Lead continues coordinating rather than implement
 When the project has a Reviewer and a review stage (the stages' names and instructions say
 which one), every change gets an independent review. The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
-ran. Only the owner in person or the Reviewer acting for an owner or Manager sets
+ran. Only the owner in person or the project's current Reviewer sets
 `approved`, naming that SHA, and a newer commit
 needs a new review. If the worker and the Reviewer still disagree after a few rounds,
 decide or ask the owner.

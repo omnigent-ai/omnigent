@@ -4194,29 +4194,40 @@ describe("Right workspace card visibility", () => {
     });
   }
   const workspaceRail = () => screen.queryByRole("complementary", { name: "Workspace" });
-  const tasksTabShown = () =>
-    waitFor(() => expect(readSessionWorkspaceState("conv_tasks").rightRailTab).toBe("tasks"));
+  // Lets the session's tasks load, which once selected the Tasks tab, before checking the rail.
+  const tasksSettled = () =>
+    act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 50);
+        }),
+    );
 
   it.each([
     ["follows the collapsed default", "collapsed", undefined, false],
     ["keeps the rail the user left open", "collapsed", true, true],
     ["keeps the rail the user collapsed", "open", false, false],
   ] as const)(
-    "opening a session with tasks %s, on the Tasks tab",
+    "opening a session with tasks %s, on the tab it last showed",
     async (_, panelDefault, savedOpen, expectOpen) => {
       writeWorkspacePanelDefault(panelDefault);
-      if (savedOpen !== undefined) writeSessionWorkspaceState("conv_tasks", { open: savedOpen });
+      writeSessionWorkspaceState("conv_tasks", {
+        ...(savedOpen === undefined ? {} : { open: savedOpen }),
+        rightRailTab: "changes",
+      });
       bindSessionWithTasks();
       renderShell("/c/conv_tasks", serverInfo());
 
-      await tasksTabShown();
+      await tasksSettled();
       if (expectOpen) {
         expect(workspaceRail()).toBeInTheDocument();
       } else {
         expect(workspaceRail()).toBeNull();
         fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
       }
-      expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "false");
+      expect(readSessionWorkspaceState("conv_tasks").rightRailTab).toBe("changes");
     },
   );
 
@@ -4236,34 +4247,25 @@ describe("Right workspace card visibility", () => {
         )}
       </CapabilitiesProvider>,
     );
-    await tasksTabShown();
-    expect(workspaceRail()).toBeInTheDocument();
+    await waitFor(() => expect(workspaceRail()).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
     fireEvent.click(screen.getByRole("link", { name: "Other chat" }));
-    const requests: string[] = [];
-    onTestFinished(
-      useSessionTasksActions.subscribe(({ tasksTabToOpen }) => {
-        if (tasksTabToOpen) requests.push(tasksTabToOpen);
-      }),
-    );
     fireEvent.click(screen.getByRole("link", { name: "Chat with tasks" }));
 
-    await waitFor(() => {
-      expect(requests).toContain("conv_tasks");
-      expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull();
-    });
+    await tasksSettled();
+    expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull();
     expect(workspaceRail()).toBeNull();
   });
 
   it.each([
-    ["the agent's first plan", () => showTasksTabBesideChat("conv_tasks", "first-plan")],
+    ["the agent's first plan", () => showTasksTabBesideChat("conv_tasks")],
     ["a click", () => openTasksTab("conv_tasks")],
   ])("opens a collapsed rail on the Tasks tab for %s", async (_, requestTasksTab) => {
     writeWorkspacePanelDefault("collapsed");
     bindSessionWithTasks();
     renderShell("/c/conv_tasks", serverInfo());
-    await tasksTabShown();
+    await tasksSettled();
     expect(workspaceRail()).toBeNull();
 
     act(requestTasksTab);
@@ -4291,8 +4293,7 @@ describe("Right workspace card visibility", () => {
   });
 
   it.each([
-    ["the session opening", "closed", () => showTasksTabBesideChat("conv_tasks", "session-open")],
-    ["the agent's first plan", "closed", () => showTasksTabBesideChat("conv_tasks", "first-plan")],
+    ["the agent's first plan", "closed", () => showTasksTabBesideChat("conv_tasks")],
     ["a click", "open", () => openTasksTab("conv_tasks")],
   ] as const)("on a phone, %s leaves the Tasks drawer %s", async (_, state, requestTasksTab) => {
     bindSessionWithTasks({ phone: true });

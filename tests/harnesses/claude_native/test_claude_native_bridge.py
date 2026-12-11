@@ -56,6 +56,7 @@ from omnigent.harnesses.claude_native.bridge import (
     display_cost_approval_popup,
     ensure_claude_workspace_trusted,
     inject_interrupt,
+    inject_run_in_background,
     inject_user_message,
     is_auth_slash_command,
     kill_session,
@@ -81,6 +82,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
+from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
 from tests._helpers.native_bridge import isolated_subprocess_bridge_root, write_dead_owner_marker
@@ -415,7 +417,12 @@ def test_serve_mcp_offers_only_relay_tools(tmp_path: Path) -> None:
         bridge_dir,
     )
     assert called["isError"] is True
-    assert json.loads(called["content"][0]["text"]) == {"error": "unknown tool: 'sys_os_shell'"}
+    assert json.loads(called["content"][0]["text"]) == {
+        "error": (
+            "Omnigent tools aren't available: this session's connection files are missing. "
+            "If this doesn't clear within a few seconds, restart the session."
+        )
+    }
 
 
 def test_ensure_secure_dir_succeeds_without_getuid(
@@ -7434,17 +7441,23 @@ def test_inject_slash_command_outlasts_slow_submit_acceptance(
     ]
 
 
-def test_inject_interrupt_sends_escape_keystroke(
+@pytest.mark.parametrize(
+    ("inject", "key"),
+    [(inject_interrupt, "Escape"), (inject_run_in_background, "C-b")],
+)
+def test_inject_control_key_sends_named_keystroke(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    inject: Callable[[Path], None],
+    key: str,
 ) -> None:
     """
-    inject_interrupt issues ``tmux send-keys ... Escape`` on the pane.
+    The interrupt and run-in-background helpers send one named tmux key.
 
-    Without the ``-l`` flag, tmux interprets ``Escape`` as the key
-    name (the single ASCII byte 0x1b). If the flag leaks in or the
-    keyword changes, Claude won't see a cancel and the Omnigent stop
-    button silently degrades back to a no-op.
+    Without the ``-l`` flag, tmux interprets ``Escape`` and ``C-b`` as
+    key names (0x1b and Ctrl+B). If the flag leaks in or the keyword
+    changes, Claude won't see a cancel or a background request and the
+    web control silently does nothing.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(
@@ -7475,9 +7488,9 @@ def test_inject_interrupt_sends_escape_keystroke(
         return _FakeCompleted()
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    inject_interrupt(bridge_dir)
+    inject(bridge_dir)
 
-    # One tmux call: send Escape (no literal flag). If 2+, a stray
+    # One tmux call: send the key (no literal flag). If 2+, a stray
     # Enter or extra key was appended; if 0, the call was skipped.
     assert len(captured) == 1, f"Expected 1 tmux send-keys call, got {len(captured)}."
     assert captured[0] == [
@@ -7488,7 +7501,7 @@ def test_inject_interrupt_sends_escape_keystroke(
         "send-keys",
         "-t",
         "claude:0.0",
-        "Escape",
+        key,
     ]
 
 
@@ -8806,6 +8819,106 @@ async def test_channel_server_relays_active_omnigent_tools(
         if relay is not None:
             relay.close()
         terminate_process(proc, timeout_s=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["advertisement", "url", "token"])
+async def test_missing_relay_context_explains_restart_and_recovers(
+    tmp_path: Path, missing: str
+) -> None:
+    """Guard actionable errors without preventing a restored real relay from working."""
+
+    async def execute_tool(name: str, arguments: dict[str, object]) -> object:
+        return {"tool": name, "arguments": arguments}
+
+    relay = start_tool_relay(
+        bridge_dir=tmp_path,
+        tools=[{"name": "sys_custom", "parameters": {"type": "object"}}],
+        tool_executor=execute_tool,
+        loop=asyncio.get_running_loop(),
+    )
+    advertisement = tmp_path / "tool_relay.json"
+    saved = advertisement.read_text()
+    params = {"name": "sys_custom", "arguments": {"value": "hello"}}
+    try:
+        if missing == "advertisement":
+            advertisement.unlink()
+        else:
+            damaged = json.loads(saved)
+            del damaged[missing]
+            advertisement.write_text(json.dumps(damaged))
+        result = await asyncio.to_thread(
+            claude_native_bridge._handle_mcp_request, "tools/call", params, tmp_path
+        )
+        assert result == {
+            "isError": True,
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {
+                            "error": (
+                                "Omnigent tools aren't available: this session's connection "
+                                "files are missing. If this doesn't clear within a few "
+                                "seconds, restart the session."
+                            )
+                        }
+                    ),
+                }
+            ],
+        }
+        advertisement.write_text(saved)
+        restored = await asyncio.to_thread(
+            claude_native_bridge._handle_mcp_request, "tools/call", params, tmp_path
+        )
+        assert json.loads(restored["content"][0]["text"]) == {
+            "tool": "sys_custom",
+            "arguments": {"value": "hello"},
+        }
+    finally:
+        relay.close()
+
+
+@pytest.mark.parametrize("state", ["starting", "lost"])
+def test_missing_relay_discovery_distinguishes_startup_and_lost_folders(
+    tmp_path: Path, state: str
+) -> None:
+    """Real folders catch startup false alarms and one session hiding another's warning."""
+    folders = [tmp_path / "first_session", tmp_path / "second_session"]
+    for folder in folders:
+        folder.mkdir()
+        if state == "starting":
+            (folder / "bridge.json").write_text(json.dumps({"active_session_id": folder.name}))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""\
+            import json
+            import logging
+            import sys
+            from pathlib import Path
+            from omnigent.harnesses.claude_native.bridge import _handle_mcp_request
+
+            logging.basicConfig(level=logging.WARNING)
+            for folder in sys.argv[1:]:
+                for _ in range(3):
+                    print(json.dumps(_handle_mcp_request("tools/list", {}, Path(folder))))
+            """),
+            *(str(folder) for folder in folders),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [{"tools": []}] * 6
+    if state == "starting":
+        assert result.stderr == ""
+    else:
+        for folder in folders:
+            assert result.stderr.count(f"session={folder.name} ") == 1
+            assert result.stderr.count(f"missing={folder / 'tool_relay.json'}") == 1
+        assert result.stderr.count("Omnigent tools aren't available:") == 2
 
 
 def test_call_relay_tool_returns_mcp_error_on_read_timeout(
@@ -19279,3 +19392,56 @@ def test_read_resume_cost_baseline_ignores_a_malformed_record(
     (tmp_path / "resume_cost_baseline.json").write_text(json.dumps(record), encoding="utf-8")
 
     assert claude_native_bridge.read_resume_cost_baseline(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        ("sys_os_shell", {"command": "ls"}, None),
+        ("sys_os_shell", {"timeout": 900}, 900.0),
+        ("sys_os_shell", {"timeout": True}, None),
+        ("sys_os_shell", {"timeout": "900"}, None),
+        ("sys_os_shell", {"timeout": 10**400}, claude_native_bridge._TOOL_CALL_MAX_TIMEOUT_S),
+        ("sys_os_shell", {"timeout": -(10**400)}, 0.0),
+        ("slow__wait", {"timeout": 900}, None),
+    ],
+)
+def test_shell_timeout_reads_only_a_shell_command_timeout(
+    name: str, arguments: dict[str, object], expected: float | None
+) -> None:
+    """Only ``sys_os_shell`` defines a ``timeout`` argument as its own time limit."""
+    assert claude_native_bridge._shell_timeout_s(name, arguments) == expected
+
+
+@pytest.mark.asyncio
+async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A call that asks for a longer timeout outlives the default budget, but not its own."""
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_MAX_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_MARGIN_S", 0.0)
+
+    async def executor(name: str, arguments: dict[str, object]) -> object:
+        if name == "slow__wait":
+            cover_tool_call_deadline(0.5)
+        await asyncio.sleep(0.2)
+        return {"ok": True}
+
+    loop = asyncio.get_running_loop()
+    default = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {}
+    )
+    extended = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.5}
+    )
+    covered = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "slow__wait", {}
+    )
+    outlived = await asyncio.to_thread(
+        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.08}
+    )
+
+    assert default["isError"]
+    assert "timed out after 0.05s" in json.loads(default["content"][0]["text"])["error"]
+    assert "timed out after 0.08s" in json.loads(outlived["content"][0]["text"])["error"]
+    assert not extended.get("isError")
+    assert not covered.get("isError")

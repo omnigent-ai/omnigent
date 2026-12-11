@@ -7,7 +7,19 @@ import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
-import { ChromeBrowserPane } from "./ChromeBrowserPane";
+import { ChromeBrowserPane, type ChromeBrowserPaneProps } from "./ChromeBrowserPane";
+import {
+  queueChromeBrowserNewTab,
+  queueChromeBrowserClose,
+  takeChromeBrowserNewTabs,
+} from "@/lib/chromeBrowserCommands";
+import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { resetChromeBrowserTabsForTests, useChromeBrowserTab } from "./useChromeBrowserTab";
+import { chromeBrowserDesignTabId, isChromeBrowserDrawing } from "./chromeBrowserDrawing";
+import {
+  closeTool,
+  resetDesignTools,
+} from "@/components/BrowserPane/designTools/core/designToolsStore";
 import type * as SetupApiModule from "./chromeBrowserSetupApi";
 import { PAGE_AWAY_GRACE_MS } from "./ChromeBrowserDrawTools";
 import {
@@ -2061,5 +2073,595 @@ describe("ChromeBrowserPane", () => {
   it("holds no connection while it is off screen", () => {
     render(<ChromeBrowserPane conversationId="conv_1" active={false} />);
     expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+});
+
+describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
+  const TABS = [
+    { id: "t1", title: "Home", url: "https://example.com/" },
+    { id: "t2", title: "Docs", url: "https://example.org/" },
+  ];
+  // What the host has answered of the new tabs asked for, by request id.
+  let answers: { opened: Record<string, string>; failed: string[] } = { opened: {}, failed: [] };
+  const stateOn = (tabId: string, tabs = TABS) => ({
+    ...STATE,
+    url: tabs.find((tab) => tab.id === tabId)?.url ?? "",
+    tab_id: tabId,
+    tabs,
+    opened_requests: { ...answers.opened },
+    failed_requests: [...answers.failed],
+  });
+  const NEW_TAB = { id: "t3", title: "about:blank", url: "about:blank" };
+  const ready = () => ({ type: "ready", read_only: false, tab_controls: true, tab_requests: true });
+  /** Every new tab the pane sent, on any connection, oldest first. */
+  const newTabsSent = () => FakeWebSocket.instances.flatMap((each) => each.sentOfType("new_tab"));
+  /** The host opened the *index*th new tab sent as *tabId*, or none for it. */
+  const answer = (index: number, tabId: string | null) => {
+    const requestId = String(newTabsSent()[index]?.request_id);
+    if (tabId === null) answers.failed.push(requestId);
+    else answers.opened[requestId] = tabId;
+  };
+  const urlsOf = (sent: { url?: unknown }[]) => sent.map((message) => message.url);
+
+  beforeEach(() => {
+    localStorage.clear();
+    resetChromeBrowserTabsForTests();
+    answers = { opened: {}, failed: [] };
+  });
+  afterEach(() => {
+    resetChromeBrowserTabsForTests();
+    resetDesignTools();
+    localStorage.clear();
+  });
+
+  function renderWithRail(props: Partial<ChromeBrowserPaneProps> = {}) {
+    const onTabsChange = vi.fn();
+    const onNewTabsDropped = vi.fn();
+    const pane = (next: Partial<ChromeBrowserPaneProps>) => (
+      <ChromeBrowserPane
+        conversationId="conv_1"
+        onTabsChange={onTabsChange}
+        onNewTabsDropped={onNewTabsDropped}
+        {...props}
+        {...next}
+      />
+    );
+    const view = render(pane({}));
+    return {
+      onTabsChange,
+      onNewTabsDropped,
+      rerender: (next: Partial<ChromeBrowserPaneProps>) => view.rerender(pane(next)),
+    };
+  }
+
+  async function connect(index = 0, readyMessage: Record<string, unknown> = ready(), tabId = "t1") {
+    await act(async () => {
+      // The host sends its first state before ready.
+      socket(index).receiveJson(stateOn(tabId));
+      socket(index).receiveJson({ type: "ready", read_only: false, ...readyMessage });
+    });
+  }
+  const receive = (message: unknown, index = 0) =>
+    act(async () => socket(index).receiveJson(message));
+
+  it("tells the rail the tabs once the host says it opens and closes them", async () => {
+    const { onTabsChange } = renderWithRail();
+    await receive(stateOn("t1"));
+    expect(onTabsChange).not.toHaveBeenCalled();
+
+    await receive(ready());
+    await receive({ ...stateOn("t1"), title: "Home again" });
+
+    const requests = { opened: {}, failed: [] };
+    const reported = {
+      tabs: TABS,
+      shownTabId: "t1",
+      tabControls: true,
+      requests,
+    };
+    expect(onTabsChange.mock.calls.map(([report]) => report)).toEqual([
+      { ...reported, firstOfConnection: true },
+      { ...reported, firstOfConnection: false },
+    ]);
+    // The rail lists the tabs, so the pane's picker is gone.
+    expect(screen.queryByRole("combobox", { name: "Browser tab" })).toBeNull();
+  });
+
+  it("sends each new pick once, even of a tab picked before", async () => {
+    const { rerender } = renderWithRail({ pickedTabId: "t2" });
+    await connect();
+    expect(socket().sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t2" }]);
+    await receive({ ...stateOn("t1"), title: "Home again" });
+    expect(socket().sentOfType("select_tab")).toHaveLength(1);
+
+    // The host shows it and the rail lets the pick go; after another tab, it is picked again.
+    await receive(stateOn("t2"));
+    rerender({ pickedTabId: null });
+    await receive(stateOn("t1"));
+    rerender({ pickedTabId: "t2" });
+    expect(
+      socket()
+        .sentOfType("select_tab")
+        .map((message) => message.id),
+    ).toEqual(["t2", "t2"]);
+  });
+
+  it("sends the closes the rail recorded, once per connection unless the host refused one", async () => {
+    vi.useFakeTimers();
+    writeSessionWorkspaceState("conv_1", { closingChromeBrowserTabs: ["t2"] });
+    renderWithRail();
+    await connect();
+    act(() => queueChromeBrowserClose("conv_1", "t2"));
+    expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
+
+    // Refused: closing it again asks again.
+    await receive({
+      type: "notice",
+      message: "The browser didn't accept that. Try again.",
+      failed_tab_action: "close_tab",
+      tab_id: "t2",
+    });
+    act(() => queueChromeBrowserClose("conv_1", "t2"));
+    expect(socket().sentOfType("close_tab")).toHaveLength(2);
+
+    // A new connection asks again for a close the host never carried out.
+    act(() => socket(0).drop(4502));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    await connect(1);
+    expect(socket(1).sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
+  });
+
+  it("opens a queued new tab once live, and passes on the host's answer", async () => {
+    const { onTabsChange } = renderWithRail();
+    act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+    expect(socket().sentOfType("new_tab")).toEqual([]);
+
+    await connect();
+
+    expect(socket().sentOfType("new_tab")).toEqual([{ type: "new_tab", request_id: "r1" }]);
+    const address = screen.getByRole("textbox", { name: "Address bar" });
+    expect(address).toHaveValue("");
+    expect(address).toHaveFocus();
+    answers.opened.r1 = "t3";
+    await receive(stateOn("t3", [...TABS, NEW_TAB]));
+    expect(onTabsChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ requests: { opened: { r1: "t3" }, failed: [] } }),
+    );
+  });
+
+  it.each([
+    ["doesn't say it opens tabs", { tab_requests: true }],
+    ["opens tabs but doesn't answer them by request", { tab_controls: true }],
+  ])(
+    "keeps its picker and drops the rail's new tabs for a host that %s",
+    async (_case, readyMessage) => {
+      const { onTabsChange, onNewTabsDropped } = renderWithRail();
+      act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+      await connect(0, readyMessage);
+
+      expect(onTabsChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ tabControls: false }),
+      );
+      expect(screen.getByRole("combobox", { name: "Browser tab" })).toBeInTheDocument();
+      expect(socket().sentOfType("new_tab")).toEqual([]);
+      expect(onNewTabsDropped).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps the rail's new tabs through a dropped stream and while off screen", async () => {
+    vi.useFakeTimers();
+    const { onNewTabsDropped, rerender } = renderWithRail();
+    await connect();
+    act(() => socket(0).drop(4502));
+    act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+    expect(socket(0).sentOfType("new_tab")).toEqual([]);
+
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    await connect(1);
+    expect(socket(1).sentOfType("new_tab")).toEqual([{ type: "new_tab", request_id: "r1" }]);
+
+    rerender({ active: false });
+    act(() => queueChromeBrowserNewTab("conv_1", "https://example.org/", "r2"));
+    rerender({ active: true });
+    await connect(2);
+    expect(socket(2).sentOfType("new_tab")).toEqual([
+      { type: "new_tab", url: "https://example.org/", request_id: "r2" },
+    ]);
+    expect(onNewTabsDropped).not.toHaveBeenCalled();
+  });
+
+  it.each(["queued", "sent"])(
+    "tells the rail once it stops dialing, with its new tabs %s",
+    async (phase) => {
+      vi.useFakeTimers();
+      const { onNewTabsDropped } = renderWithRail();
+      if (phase === "sent") {
+        await connect();
+        act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+        expect(socket(0).sentOfType("new_tab")).toHaveLength(1);
+        act(() => socket(0).drop(4502));
+        act(() => {
+          vi.advanceTimersByTime(120_000);
+        });
+      } else {
+        act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+      }
+
+      act(() => socket(phase === "sent" ? 1 : 0).closed(4404));
+
+      expect(takeChromeBrowserNewTabs("conv_1")).toEqual([]);
+      expect(onNewTabsDropped).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  describe("with the rail's state", () => {
+    let rail: ReturnType<typeof useChromeBrowserTab> | null = null;
+    function Rail({ shown = true, id = "conv_1" }: { shown?: boolean; id?: string }) {
+      rail = useChromeBrowserTab(id);
+      return rail.open && shown ? (
+        // Keyed by session, as the workspace mounts it.
+        <ChromeBrowserPane
+          key={id}
+          conversationId={id}
+          pickedTabId={rail.pickedTabId}
+          onTabsChange={rail.applyReport}
+          onNewTabsDropped={rail.dropOpening}
+          onNewTabSent={rail.markNewTabSent}
+        />
+      ) : null;
+    }
+    const railTabs = () => rail?.tabs?.map((tab) => tab.id);
+
+    it("shows a new tab asked for while hidden once the host opens it, not the old one", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      const view = render(<Rail shown={false} />);
+      act(() => rail?.openTab());
+      act(() => rail?.openTab());
+      // Asked twice with no pane to send it: one new tab, shown in the rail meanwhile.
+      expect(rail?.opening).toHaveLength(1);
+      expect(rail?.selectedOpeningKey).not.toBeNull();
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      view.rerender(<Rail />);
+      await connect();
+      expect(socket().sentOfType("new_tab")).toEqual([
+        { type: "new_tab", request_id: expect.any(String) },
+      ]);
+      await receive({ ...stateOn("t1"), title: "Home again" });
+      // Listed before the host says it opened it: still opening.
+      await receive({ ...stateOn("t1", [...TABS, NEW_TAB]), title: "Home again" });
+      expect(rail?.opening).toHaveLength(1);
+      answer(0, "t3");
+      await receive(stateOn("t3", [...TABS, NEW_TAB]));
+
+      expect(rail?.selectedTabId).toBe("t3");
+      expect(rail?.opening).toEqual([]);
+      expect(socket().sentOfType("select_tab")).toEqual([]);
+    });
+
+    it("finishes closing the last shown tab across a session round trip", async () => {
+      writeSessionWorkspaceState("conv_1", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: [TABS[0]],
+      });
+      writeSessionWorkspaceState("conv_2", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      const view = render(<Rail id="conv_1" />);
+      await act(async () => {
+        socket().receiveJson(stateOn("t1", [TABS[0]]));
+        socket().receiveJson(ready());
+      });
+      act(() => rail?.close("t1", { whileShown: true }));
+      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t1" }]);
+
+      view.rerender(<Rail id="conv_2" />);
+      view.rerender(<Rail id="conv_1" />);
+      expect(rail?.open).toBe(true);
+      const last = FakeWebSocket.instances.length - 1;
+      await act(async () => {
+        socket(last).receiveJson(
+          stateOn("b1", [{ id: "b1", title: "about:blank", url: "about:blank" }]),
+        );
+        socket(last).receiveJson(ready());
+      });
+
+      expect(rail?.open).toBe(false);
+    });
+
+    it("closes the last tab on screen once the host replaces it, and brings it back if refused", async () => {
+      writeSessionWorkspaceState("conv_1", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: [TABS[0]],
+      });
+      render(<Rail />);
+      await act(async () => {
+        socket().receiveJson(stateOn("t1", [TABS[0]]));
+        socket().receiveJson(ready());
+      });
+
+      act(() => rail?.close("t1", { whileShown: true }));
+      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t1" }]);
+      await receive({
+        type: "notice",
+        message: "The browser didn't accept that. Try again.",
+        failed_tab_action: "close_tab",
+        tab_id: "t1",
+      });
+      expect(railTabs()).toEqual(["t1"]);
+      expect(rail?.open).toBe(true);
+
+      act(() => rail?.close("t1", { whileShown: true }));
+      await receive(stateOn("b1", [{ id: "b1", title: "about:blank", url: "about:blank" }]));
+      expect(rail?.open).toBe(false);
+      expect(screen.queryByRole("textbox", { name: "Address bar" })).toBeNull();
+    });
+
+    it.each(["the host's late answer", "the wait running out"])(
+      "keeps a tab reopened right after the last one closed, despite %s",
+      async (ending) => {
+        vi.useFakeTimers();
+        writeSessionWorkspaceState("conv_1", {
+          chromeBrowserOpen: true,
+          chromeBrowserTabs: [TABS[0]],
+        });
+        render(<Rail />);
+        await act(async () => {
+          socket().receiveJson(stateOn("t1", [TABS[0]]));
+          socket().receiveJson(ready());
+        });
+        act(() => rail?.close("t1", { whileShown: true }));
+        act(() => rail?.openTab({ url: "https://example.com/" }));
+
+        if (ending === "the wait running out") {
+          act(() => {
+            vi.advanceTimersByTime(60_000);
+          });
+        } else {
+          await receive(stateOn("b1", [{ id: "b1", title: "about:blank", url: "about:blank" }]));
+        }
+
+        expect(rail?.open).toBe(true);
+        expect(rail?.opening).toHaveLength(1);
+        expect(screen.getByRole("textbox", { name: "Address bar" })).toBeInTheDocument();
+      },
+    );
+
+    it("holds what the rail asks while Draw is open, and sends it once Draw closes", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      await openDrawOnFrame();
+      expect(isChromeBrowserDrawing("conv_1")).toBe(true);
+
+      // Asked meanwhile, as by an agent's or another part of the app's request.
+      act(() => rail?.openTab({ url: "https://example.net/" }));
+      act(() => rail?.select("t2"));
+      act(() => rail?.close("t1"));
+      await receive({ ...stateOn("t1"), title: "Home again" });
+      expect(socket().sentOfType("select_tab")).toEqual([]);
+      expect(socket().sentOfType("new_tab")).toEqual([]);
+      expect(socket().sentOfType("close_tab")).toEqual([]);
+
+      act(() => closeTool(chromeBrowserDesignTabId("conv_1")));
+
+      expect(socket().sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t2" }]);
+      expect(urlsOf(socket().sentOfType("new_tab"))).toEqual(["https://example.net/"]);
+      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t1" }]);
+    });
+
+    it("shows the tab the host attaches on a reconnect, asking for no other", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      const view = render(<Rail />);
+      await connect();
+      act(() => rail?.select("t2"));
+      await receive(stateOn("t2"));
+      expect(rail?.pickedTabId).toBeNull();
+
+      // Off to another rail tab, and back by clicking the Chrome tab that was on screen.
+      view.rerender(<Rail shown={false} />);
+      act(() => rail?.select("t2"));
+      view.rerender(<Rail />);
+      // The new connection shows the first tab: the rail follows the host's choice.
+      await connect(FakeWebSocket.instances.length - 1);
+
+      const last = FakeWebSocket.instances.length - 1;
+      expect(socket(last).sentOfType("select_tab")).toEqual([]);
+      expect(rail?.selectedTabId).toBe("t1");
+    });
+
+    it.each([
+      ["opens it, and the page needs a sign-in", true],
+      ["can't open it", false],
+    ])("opens a chat link in a new Chrome tab when the host %s", async (_case, opens) => {
+      openElsewhere.mockReset().mockReturnValue(true);
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<Rail />);
+      await connect();
+
+      // A tab of its own, shown once it opens, so no switch between tabs can hide the page.
+      const [asked] = socket().sentOfType("new_tab");
+      expect(asked).toEqual({
+        type: "new_tab",
+        url: "https://wiki.example.com/page",
+        request_id: expect.any(String),
+      });
+      expect(socket().sentOfType("navigate")).toEqual([]);
+      const wiki = { id: "w1", title: "Wiki", url: "https://wiki.example.com/page" };
+      if (opens) {
+        answers.opened[String(asked.request_id)] = "w1";
+        await receive(stateOn("w1", [...TABS, wiki]));
+        expect(rail?.selectedTabId).toBe("w1");
+        expect(openElsewhere).not.toHaveBeenCalled();
+        // Its page needs a sign-in this profile lacks, as a navigated link's would.
+        await showProfile({ status: "needs_setup" });
+      } else {
+        answers.failed.push(String(asked.request_id));
+        await receive(stateOn("t1"));
+      }
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+    });
+
+    it.each(["the session's runner is offline", "no connection comes in time"])(
+      "sends a chat link to another browser when %s, though the rail has saved tabs",
+      (reason) => {
+        vi.useFakeTimers();
+        openElsewhere.mockReset().mockReturnValue(true);
+        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+        render(<Rail />);
+
+        if (reason === "no connection comes in time") {
+          act(() => {
+            vi.advanceTimersByTime(10_000);
+          });
+        } else {
+          act(() => socket().drop(4503));
+        }
+
+        expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+      },
+    );
+
+    it("turns down a new tab asked for once the pane has stopped dialing", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      act(() => socket().closed(4404));
+
+      const results: unknown[] = [];
+      act(() => rail?.openTab({}, (result) => results.push(result)));
+
+      expect(results).toEqual([{ ok: false, reason: "failed" }]);
+      expect(rail?.opening).toEqual([]);
+      expect(takeChromeBrowserNewTabs("conv_1")).toEqual([]);
+    });
+
+    it("keeps the highlight, the page shown and Close on one tab when a new tab opens behind a pick", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      const view = render(<Rail shown={false} />);
+      act(() => rail?.openTab());
+      act(() => rail?.select("t2"));
+
+      view.rerender(<Rail />);
+      await connect();
+      expect(socket().sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t2" }]);
+      await receive(stateOn("t2"));
+      // The new tab opens and the host shows it: the pick is sent again.
+      answer(0, "t3");
+      await receive(stateOn("t3", [...TABS, NEW_TAB]));
+      expect(socket().sentOfType("select_tab")).toEqual([
+        { type: "select_tab", id: "t2" },
+        { type: "select_tab", id: "t2" },
+      ]);
+      await receive(stateOn("t2", [...TABS, NEW_TAB]));
+
+      expect(rail?.selectedTabId).toBe("t2");
+      expect(rail?.pickedTabId).toBeNull();
+      expect(railTabs()).toEqual(["t1", "t2", "t3"]);
+    });
+
+    it.each(["without", "with"])(
+      "switches back when the tab on screen is picked again before an earlier pick lands, %s a report between",
+      async (between) => {
+        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        render(<Rail />);
+        await connect();
+
+        act(() => rail?.select("t2"));
+        act(() => rail?.select("t1"));
+        if (between === "with") await receive({ ...stateOn("t1"), title: "Home again" });
+        await receive(stateOn("t2"));
+
+        expect(
+          socket()
+            .sentOfType("select_tab")
+            .map((message) => message.id),
+        ).toEqual(["t2", "t1"]);
+        await receive(stateOn("t1"));
+        expect(rail?.selectedTabId).toBe("t1");
+        expect(rail?.pickedTabId).toBeNull();
+      },
+    );
+
+    it("closes the Chrome browser once closing its last tab gets no answer in time", async () => {
+      vi.useFakeTimers();
+      writeSessionWorkspaceState("conv_1", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: [TABS[0]],
+      });
+      render(<Rail />);
+      await act(async () => {
+        socket().receiveJson(stateOn("t1", [TABS[0]]));
+        socket().receiveJson(ready());
+      });
+
+      act(() => rail?.close("t1", { whileShown: true }));
+      expect(rail?.open).toBe(true);
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+
+      expect(rail?.open).toBe(false);
+    });
+
+    it("lets a refused pick go, so the rail shows the tab the host kept", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+
+      act(() => rail?.select("t2"));
+      expect(socket().sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t2" }]);
+      // A notice that isn't about the switch leaves the pick alone.
+      await receive({
+        type: "notice",
+        message: "The page opened a dialog (alert), which was accepted.",
+      });
+      expect(rail?.pickedTabId).toBe("t2");
+      await receive({
+        type: "notice",
+        message: "Chrome doesn't allow showing that tab.",
+        failed_tab_action: "select_tab",
+        tab_id: "t2",
+      });
+
+      expect(rail?.pickedTabId).toBeNull();
+      expect(rail?.selectedTabId).toBe("t1");
+    });
+
+    it("still closes a tab when storage refuses to save the close", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("Storage unavailable", "SecurityError");
+      });
+
+      act(() => rail?.close("t2"));
+
+      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
+      expect(railTabs()).toEqual(["t1"]);
+    });
+
+    it("puts a tab back that the host couldn't close", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+
+      act(() => rail?.close("t2"));
+      expect(railTabs()).toEqual(["t1"]);
+      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
+      await receive({
+        type: "notice",
+        message: "The browser didn't accept that. Try again.",
+        failed_tab_action: "close_tab",
+        tab_id: "t2",
+      });
+
+      expect(railTabs()).toEqual(["t1", "t2"]);
+      expect(readSessionWorkspaceState("conv_1").closingChromeBrowserTabs).toEqual([]);
+    });
   });
 });

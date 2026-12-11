@@ -175,11 +175,18 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertNotIn("First question", prompt)
 
     def test_resumed_session_compact_is_a_separate_prompt(self):
+        from omnigent.server.message_sender import runner_message_content
+
         executor = self._make_executor()
         for compact_content in (
             "/compact",
             [{"type": "text", "text": "/compact"}],
             [{"type": "input_text", "text": "/compact"}],
+            # What a Factory session sends live and replays: the sender line must not
+            # turn the command into an ordinary prompt.
+            runner_message_content(
+                [{"type": "input_text", "text": "/compact"}], "bob@example.com", "claude-sdk"
+            ),
         ):
             with self.subTest(content=compact_content):
                 # The runner dispatches pending input before the compact control.
@@ -6478,6 +6485,10 @@ def test_claude_auth_failure_text_matches_claude_code_wording(result_text: str) 
         "Credit balance too low · Run /login to switch accounts",
         "Run /login to enroll it as a trusted device",
         "Please run `/login` to enroll this device",
+        # Signing in again can't fix a full disk, so this must not point at /login.
+        "Failed to refresh OAuth token: the disk that holds the Claude Code config directory "
+        "(~/.claude by default), or your disk quota on it, is full. Delete files you no longer "
+        "need on that disk and retry; signing in again won't help",
     ],
 )
 def test_claude_auth_failure_text_ignores_other_failures(result_text: str) -> None:
@@ -6544,7 +6555,17 @@ async def _only_executor_error(executor, fake_sdk):
 
 
 @pytest.mark.asyncio
-async def test_result_message_auth_failure_names_the_fix() -> None:
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+        # An expired login whose refresh waited out another process's refresh lock.
+        "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited "
+        "mid-refresh. This is usually transient; retry in a minute, and if it persists close "
+        "other Claude Code processes or sign in again",
+    ],
+)
+async def test_result_message_auth_failure_names_the_fix(failure: str) -> None:
     """Claude Code's own login failure surfaces with a headline and a next step.
 
     Without a gateway the harness runs on Claude Code's claude.ai login, so the
@@ -6556,7 +6577,6 @@ async def test_result_message_auth_failure_names_the_fix() -> None:
         ClaudeSDKExecutor,
     )
 
-    failure = "Failed to authenticate: OAuth session expired and could not be refreshed"
     error = await _only_executor_error(ClaudeSDKExecutor(), _failed_result_sdk(failure))
 
     assert error.code == CLAUDE_AUTH_FAILED_CODE

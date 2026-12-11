@@ -632,6 +632,42 @@ def strip_browser_tool_schemas(schemas: list[_JsonObject]) -> list[_JsonObject]:
     return _strip_tool_schemas(schemas, _BROWSER_TOOLS)
 
 
+async def shape_turn_browser_tools(
+    schemas: list[_JsonObject],
+    msg_body: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None,
+    agent_spec: object,
+) -> list[_JsonObject]:
+    """
+    Fit a request-driven turn's spec tools to the browser that will perform them.
+
+    Without a renderer subscribed to the session stream the browser tools are
+    dropped; native harnesses ignore this per-turn list and keep their relay
+    surface. An absent hint from an older server keeps them. When the session's
+    host Chrome performs them, no renderer is needed and the schemas show what
+    that Chrome performs. Request-supplied tools are the caller's and untouched.
+
+    :param schemas: The turn's spec tool schemas.
+    :param msg_body: The runner message for the turn.
+    :param server_client: The runner's server client.
+    :param agent_spec: The session's agent spec.
+    :returns: The schemas the model may see this turn.
+    """
+    from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
+    from omnigent.runner.chrome_browser_agent_routing import host_chrome_browser_enabled
+    from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
+
+    host_chrome = await host_chrome_browser_enabled(server_client, agent_spec)
+    if msg_body.get("browser_renderer_available") is False and not host_chrome:
+        schemas = strip_browser_tool_schemas(schemas)
+    return filter_turn_browser_tools(
+        schemas,
+        msg_body,
+        host_chrome_tools=HOST_CHROME_BROWSER_TOOLS if host_chrome else None,
+    )
+
+
 def filter_workflow_tool_schemas(
     schemas: list[_JsonObject], *, enabled: bool
 ) -> list[_JsonObject]:
@@ -5357,12 +5393,18 @@ async def _execute_browser_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None,
+    agent_spec: object = None,
+    harness: str | None = None,
 ) -> str:
     """
     Runner-local handler for the ``browser_*`` embedded-browser tools.
 
-    Does the blocking round-trip that drives the Omnigent desktop app's
-    embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
+    When ``host_chrome_browser_enabled`` says the session's host Chrome drives the
+    agent's browser tools, the action runs there
+    (``omnigent/runner/chrome_browser_agent.py``).
+
+    Otherwise it does the blocking round-trip that drives the Omnigent desktop
+    app's embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
     action_request`` with ``{action, args}`` (where ``action`` is the
     tool name minus the ``browser_`` prefix) and return the server's JSON
     response as the tool output, preserving screenshots as native images.
@@ -5384,12 +5426,41 @@ async def _execute_browser_tool(
         ``{"url": "https://example.com"}``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: Current session id, e.g. ``"conv_abc123"``.
+    :param agent_spec: The session's agent spec, whose sandbox can rule host Chrome out.
+    :param harness: The harness the session runs; one that can't follow a routing change
+        stays on the desktop app's browser.
     :returns: The server action-result JSON string, or a timeout/error JSON.
     """
     if server_client is None:
         return json.dumps({"error": f"{tool_name} requires server access"})
     if conversation_id is None:
         return json.dumps({"error": f"{tool_name} requires a session id"})
+    from omnigent.runner.chrome_browser_agent import (
+        HOST_CHROME_BROWSER_TOOLS,
+        run_host_chrome_browser_action,
+    )
+    from omnigent.runner.chrome_browser_agent_routing import (
+        host_chrome_browser_enabled,
+        session_browser_mode,
+        watch_the_flag,
+    )
+    from omnigent.runner.chrome_browser_agent_watch import watch_generation
+
+    # Taken before the awaits below: an off answer arriving during them refuses the call.
+    admitted = watch_generation()
+
+    # A host-owned Chrome is preferred: the user watches it from any client, with the
+    # host's sign-ins. Tools it doesn't perform keep the desktop fallback.
+    if tool_name in HOST_CHROME_BROWSER_TOOLS and await host_chrome_browser_enabled(
+        server_client, agent_spec, harness=harness
+    ):
+        # The desktop app's switch, as the session recorded it, still limits the tools.
+        mode = await session_browser_mode(server_client, conversation_id)
+        output = await run_host_chrome_browser_action(
+            tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
+        )
+        watch_the_flag(server_client)
+        return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
@@ -9071,6 +9142,12 @@ async def execute_tool(
                 args,
                 server_client=server_client,
                 conversation_id=conversation_id,
+                agent_spec=agent_spec,
+                harness=(
+                    _effective_harness_name(agent_spec, effective_harness)
+                    if agent_spec is not None
+                    else effective_harness
+                ),
             )
         elif _is_spec_local_python_tool(tool_name, agent_spec):
             output = await _execute_local_python_tool(

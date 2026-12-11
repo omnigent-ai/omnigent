@@ -27,7 +27,12 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-from omnigent.planes.api import PLANE_API_VERSION, RoleSessionRequest
+from omnigent.planes.api import (
+    DELEGATED_ROLE_SESSION_PATH,
+    PLANE_API_VERSION,
+    ROLE_SESSION_PATH,
+    RoleSessionRequest,
+)
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpRoleSessions
 from omnigent.runner.identity import (
@@ -62,6 +67,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
@@ -613,6 +619,122 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         app.state.role_sessions = HttpRoleSessions(
             token="role-test-token", transport=httpx.ASGITransport(app=internal)
         )
+
+
+class _UnavailableRolePlane(httpx.AsyncBaseTransport):
+    """Refuse role-session creates with 503, then pass requests to the real plane."""
+
+    def __init__(self, plane: httpx.AsyncBaseTransport, *, refused_requests: int | None) -> None:
+        self._plane = plane
+        self._refused_requests = refused_requests
+        self.role_requests = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path in (
+            ROLE_SESSION_PATH,
+            DELEGATED_ROLE_SESSION_PATH,
+        ):
+            self.role_requests += 1
+            # None refuses every request, so the plane stays down for the whole window.
+            if self._refused_requests is None or self.role_requests <= self._refused_requests:
+                return httpx.Response(503, request=request)
+        return await self._plane.handle_async_request(request)
+
+
+def _use_unavailable_role_plane(
+    client: httpx.AsyncClient, *, refused_requests: int | None
+) -> _UnavailableRolePlane:
+    app = client._transport.app
+    internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+    plane = _UnavailableRolePlane(
+        httpx.ASGITransport(app=internal), refused_requests=refused_requests
+    )
+    app.state.role_sessions = HttpRoleSessions(token="role-test-token", transport=plane)
+    return plane
+
+
+def _virtual_late_start_clock(
+    monkeypatch: pytest.MonkeyPatch, factory: FactoryRuntime
+) -> list[float]:
+    """Run late-start retries on a virtual clock and return the delays they sleep.
+
+    Only sleeps in a role-start finisher are virtual. A delay that would pass the join
+    window raises TimeoutError, as the finisher's own timeout does.
+    """
+    from omnigent.factory import runtime
+
+    real_sleep = asyncio.sleep
+    delays: list[float] = []
+    elapsed = 0.0
+
+    async def sleep(delay: float, result: Any = None) -> Any:
+        nonlocal elapsed
+        if asyncio.current_task() not in set(factory._role_finishers.values()):
+            return await real_sleep(delay, result)
+        if elapsed + delay > runtime._ROLE_FINISH_TTL:
+            raise TimeoutError
+        elapsed += delay
+        delays.append(delay)
+        await real_sleep(0)
+        return result
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    return delays
+
+
+async def test_a_plane_down_for_the_whole_join_window_gets_a_bounded_number_of_late_creates(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Backoff keeps an unavailable plane to a few late creates across the whole join window.
+    client = client_for("factory")
+    app = client._transport.app
+    plane = _use_unavailable_role_plane(client, refused_requests=None)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    delays = _virtual_late_start_clock(monkeypatch, app.state.factory)
+    response = await _start(client, project_id, identity_id)
+    assert response.status_code == 503, response.text
+    await poll_until_async(lambda: not app.state.factory._role_finishers, timeout_s=30)
+    # HttpRoleSessions retries each 503 once in-client, so one create is two plane requests.
+    create_attempts = plane.role_requests // 2
+    assert create_attempts <= 18, f"{create_attempts} creates during the join window"
+    assert create_attempts == len(delays) + 1
+    assert "finisher expired" in caplog.text
+    assert delays[0] == 1.0
+    for attempt, delay in enumerate(delays[1:], start=2):
+        cap = min(60.0, 2.0 ** (attempt - 1))
+        assert 0.8 * cap <= delay <= cap, (attempt, delay)
+    assert max(delays) <= 60.0
+    assert (
+        SqlAlchemyProjectIdentityStore(db_uri)
+        .get_identity(project_id, identity_id)
+        .active_session_id
+        is None
+    )
+
+
+async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A plane that refuses a few creates and then answers adopts the one session it creates.
+    client = client_for("factory")
+    app = client._transport.app
+    _use_unavailable_role_plane(client, refused_requests=4)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    _virtual_late_start_clock(monkeypatch, app.state.factory)
+    response = await _start(client, project_id, identity_id)
+    assert response.status_code == 503, response.text
+    await poll_until_async(lambda: not app.state.factory._role_finishers, timeout_s=30)
+    store = SqlAlchemyConversationStore(db_uri)
+    [session] = store.list_conversations(limit=10, include_archived=True).data
+    identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert identity.active_session_id == session.id
+    assert session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
+    assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels
 
 
 @pytest.mark.parametrize(
@@ -2389,7 +2511,7 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
     from omnigent.db.db_models import SqlUser
     from omnigent.db.query_context import current_query_name
     from omnigent.db.utils import get_or_create_engine
-    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.access import FactoryAuthority, FactoryCaller
     from omnigent.factory.identity_sessions import start_identity_session
 
     client = client_for("factory")
@@ -2479,11 +2601,19 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
             assert calls == [*manager_calls, ("POST", "/internal/v1/role-sessions")]
             session = app.state.factory.conversation_store.get_conversation(owner["session_id"])
             assert session is not None and FACTORY_STARTED_BY_LABEL_KEY not in session.labels
+            _share(db_uri, project_id, LEVEL_EDIT)
+            source_headers = _agent_in(db_uri, project_id)
             with account_authority_scope(ALICE, None):
                 routed = await start_identity_session(
                     request,
                     app.state.factory,
-                    FactoryCaller(ALICE, project, LEVEL_OWNER, source_session_id=session.id),
+                    FactoryCaller(
+                        BOB,
+                        project,
+                        LEVEL_OWNER,
+                        source_session_id=source_headers[ORCHESTRATION_SOURCE_HEADER],
+                        authority=FactoryAuthority(ALICE),
+                    ),
                     role,
                 )
             assert calls == [

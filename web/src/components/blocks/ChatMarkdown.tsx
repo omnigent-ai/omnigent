@@ -22,6 +22,8 @@ import {
   FolderIcon,
   GitPullRequestIcon,
   MessageSquareIcon,
+  PinIcon,
+  PinOffIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
@@ -61,6 +63,15 @@ import { withBasePath } from "@/lib/basePath";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import {
+  isPinned,
+  normalizePinnableUrl,
+  pinResultMessage,
+  pinSessionLink,
+  shortUrlLabel,
+  unpinSessionLink,
+  usePinnedSessionLinks,
+} from "@/lib/pinnedSessionLinks";
 import { cn } from "@/lib/utils";
 import {
   parseMentionPillTitle,
@@ -377,6 +388,55 @@ function ServerSessionLink({
   );
 }
 
+function ChatLinkPin({
+  href,
+  conversationId,
+  label,
+  children,
+}: {
+  href: string | undefined;
+  conversationId: string | undefined;
+  label: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const pins = usePinnedSessionLinks(conversationId);
+  const url = href ? normalizePinnableUrl(href) : null;
+  if (!url || !conversationId) return children;
+  const link = {
+    kind: "url" as const,
+    target: url.href,
+    label: typeof label === "string" && label.trim() ? label.trim() : shortUrlLabel(url),
+  };
+  const pinned = isPinned(pins, link);
+  const action = `${pinned ? "Unpin" : "Pin"} ${link.label}`;
+  return (
+    <span className="group/pinnable-link inline">
+      {children}
+      <button
+        type="button"
+        aria-label={action}
+        aria-pressed={pinned}
+        title={action}
+        data-testid="chat-link-pin"
+        className="ml-1 inline-flex align-middle text-muted-foreground opacity-60 hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 group-hover/pinnable-link:opacity-100"
+        onClick={() => {
+          const result = pinned
+            ? unpinSessionLink(conversationId, link)
+            : pinSessionLink(conversationId, link);
+          const message = pinResultMessage(result);
+          if (message) toast.error(message);
+        }}
+      >
+        {pinned ? (
+          <PinOffIcon className="size-3.5" aria-hidden />
+        ) : (
+          <PinIcon className="size-3.5" aria-hidden />
+        )}
+      </button>
+    </span>
+  );
+}
+
 /**
  * Anchor renderer for markdown links. A link to a workspace file, its href
  * parked on a fragment by `markWorkspaceFileLinks` and the real path moved to
@@ -472,26 +532,30 @@ function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <WithChatPullRequestMenu
-          href={rebased}
-          reference={{
-            linkProps: { ...props, onClick },
-            plain: {
-              className: cn(STREAMDOWN_LINK_CLASS, className),
-              title: linkTitle,
-              attributes: STREAMDOWN_LINK_DATA,
-              children: label,
-            },
-            written: children === href ? undefined : children,
-          }}
-        >
-          {link}
-        </WithChatPullRequestMenu>
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          <WithChatPullRequestMenu
+            href={rebased}
+            reference={{
+              linkProps: { ...props, onClick },
+              plain: {
+                className: cn(STREAMDOWN_LINK_CLASS, className),
+                title: linkTitle,
+                attributes: STREAMDOWN_LINK_DATA,
+                children: label,
+              },
+              written: children === href ? undefined : children,
+            }}
+          >
+            {link}
+          </WithChatPullRequestMenu>
+        </ChatLinkPin>
       );
     }
     return (
       <>
-        {link}
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          {link}
+        </ChatLinkPin>
         <MessageVideo
           src={video}
           title={typeof children === "string" ? children : "Video recording"}

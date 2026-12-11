@@ -28,8 +28,7 @@ export async function copyText(text: string): Promise<void> {
 /** Copy a linked label, falling back to plain text when rich copying is unavailable. */
 export async function copyLink(label: string, url: string): Promise<void> {
   const html = `<a href="${escapeHtmlAttr(url)}">${escapeHtmlAttr(label)}</a>`;
-  if (await writeFlavorsWithClipboardApi({ html, text: label })) return;
-  await copyText(label);
+  await copyRichText({ html, text: label });
 }
 
 /**

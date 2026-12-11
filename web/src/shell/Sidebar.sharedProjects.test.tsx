@@ -10,6 +10,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { sidebarConfig } from "@/lib/sidebarConfig";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { ProjectHomeTitle, ProjectNewSessionButton } from "@/projectHome/ProjectHomeHeader";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { resetLandingDraft } from "./NewChatDialog";
@@ -45,11 +46,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("lists the server's shared projects only in the selected owner scope and removes revoked access", async () => {
+function renderSharedProjects(ownerFilter?: "mine" | "shared") {
   localStorage.clear();
-  let shared = true;
-  let sharedListFails = false;
-  let sharedListFailures = 0;
+  if (ownerFilter) writeSidebarOwnerFilter(ownerFilter);
+  const sharing = {
+    shared: true,
+    sharedListFails: false,
+    sharedListFailures: 0,
+    sharedTwin: false,
+  };
   const own = { id: "b".repeat(32), name: "Personal roadmap" };
   const other = {
     id: "a".repeat(32),
@@ -98,10 +103,10 @@ it("lists the server's shared projects only in the selected owner scope and remo
             : visibility === "mine"
               ? [mine]
               : visibility === "shared"
-                ? shared
+                ? sharing.shared
                   ? [theirs]
                   : []
-                : shared
+                : sharing.shared
                   ? [mine, theirs]
                   : [mine],
         );
@@ -112,14 +117,19 @@ it("lists the server's shared projects only in the selected owner scope and remo
       } else if (url.pathname === "/v1/projects/order")
         body = { sort_mode: "name", ordered_project_ids: [] };
       else if (url.pathname === "/v1/factory/shared-projects") {
-        if (sharedListFails) {
-          sharedListFailures += 1;
+        if (sharing.sharedListFails) {
+          sharing.sharedListFailures += 1;
           return new Response("{}", { status: 500 });
         }
-        body = { object: "list", data: shared ? [other] : [], next_cursor: null };
+        const twin = { ...other, id: "e".repeat(32) };
+        body = {
+          object: "list",
+          data: sharing.shared ? (sharing.sharedTwin ? [other, twin] : [other]) : [],
+          next_cursor: null,
+        };
       } else if (url.pathname === `/v1/projects/${other.id}/factory`) {
-        status = shared ? 200 : 404;
-        body = shared
+        status = sharing.shared ? 200 : 404;
+        body = sharing.shared
           ? { enabled: true, permission_level: 1, stages: { stages: [] } }
           : { error: { message: "Project not found" } };
       } else if (url.pathname === "/v1/user/settings") body = {};
@@ -156,30 +166,37 @@ it("lists the server's shared projects only in the selected owner scope and remo
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
-  await screen.findByRole("button", { name: own.name });
+  return { own, other, mine, theirs, namesake, sharing };
+}
+
+it("lists the server's shared projects only in the selected owner scope", async () => {
+  const { own, other, mine, theirs } = renderSharedProjects();
+  const conversations = within(await screen.findByTestId("sidebar-conversation-list"));
+  await conversations.findByRole("button", { name: own.name });
   await screen.findByText(mine.title);
   expect(screen.queryByText(theirs.title)).toBeNull();
   const openOwners = () => {
     fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
-    expect(screen.getByRole("menuitemcheckbox", { name: "Archived" })).toBeInTheDocument();
-    expect(screen.getByTestId("session-property-visibility-menu")).toHaveTextContent(
+    const displayMenu = within(screen.getByRole("menu"));
+    expect(displayMenu.getByRole("menuitemcheckbox", { name: "Archived" })).toBeInTheDocument();
+    expect(displayMenu.getByTestId("session-property-visibility-menu")).toHaveTextContent(
       "Property visibility",
     );
-    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    fireEvent.keyDown(displayMenu.getByTestId("session-display-menu"), { key: "ArrowRight" });
   };
   openOwners();
   chooseSidebarOwners("shared");
   await waitFor(() =>
     expect(screen.getByTitle(`Shared project: ${other.name}`)).toBeInTheDocument(),
   );
-  expect(screen.queryByRole("button", { name: own.name })).toBeNull();
+  expect(conversations.queryByRole("button", { name: own.name })).toBeNull();
   await screen.findByText(theirs.title);
   expect(screen.queryByText(mine.title)).toBeNull();
   openOwners();
   fireEvent.click(screen.getByTestId("session-owner-mine"));
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-  await screen.findByRole("button", { name: own.name });
+  await conversations.findByRole("button", { name: own.name });
   await screen.findByText(mine.title);
   expect(screen.getByTitle(`Shared project: ${other.name}`)).toBeInTheDocument();
   expect(screen.getByText(theirs.title)).toBeInTheDocument();
@@ -187,8 +204,11 @@ it("lists the server's shared projects only in the selected owner scope and remo
   chooseSidebarOwners("mine");
   expect(screen.queryByTitle(`Shared project: ${other.name}`)).toBeNull();
   expect(screen.queryByText(theirs.title)).toBeNull();
-  openOwners();
-  chooseSidebarOwners("shared");
+});
+
+// Keeps board identity and revocation covered without replaying the owner-filter journey.
+it("opens shared boards by ID or name and removes revoked access", async () => {
+  const { other, namesake, sharing } = renderSharedProjects("shared");
   const sharedLink = await screen.findByTitle(`Shared project: ${other.name}`);
   expect(sharedLink).toHaveAttribute(
     "href",
@@ -202,7 +222,8 @@ it("lists the server's shared projects only in the selected owner scope and remo
   expect(sharedLink).toHaveClass(...activeHighlight);
   expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
   expect(screen.queryByTestId("project-floating-composer")).toBeNull();
-  openOwners();
+  fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+  fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
   fireEvent.click(screen.getByTestId("session-owner-mine"));
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
@@ -234,16 +255,16 @@ it("lists the server's shared projects only in the selected owner scope and remo
     "page",
   );
   // A failed background refetch keeps the board on its last answer, and the row with it.
-  sharedListFails = true;
+  sharing.sharedListFails = true;
   await act(async () => {
     await client.refetchQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
   });
   expect(client.getQueryState([...FACTORY_SHARED_PROJECT_KEY, other.name])?.status).toBe("error");
-  expect(sharedListFailures).toBeGreaterThan(0);
+  expect(sharing.sharedListFailures).toBeGreaterThan(0);
   expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`);
   expect(sharedLink).toHaveAttribute("aria-current", "page");
   expect(sharedLink).toHaveClass(...activeHighlight);
-  sharedListFails = false;
+  sharing.sharedListFails = false;
   fireEvent.click(sharedLink);
   expect(screen.getByTestId("opened-location")).toHaveTextContent(
     `/projects/Shared%20launch%20plan?projectId=${other.id}`,
@@ -251,7 +272,26 @@ it("lists the server's shared projects only in the selected owner scope and remo
   await waitFor(() =>
     expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`),
   );
-  shared = false;
+  // Back on the name alone, a second shared project with that name makes it ambiguous: the
+  // board drops its last answer and says so, and no shared row stays active.
+  fireEvent.click(screen.getByRole("link", { name: "Name-only project link" }));
+  await waitFor(() => expect(sharedLink).toHaveAttribute("aria-current", "page"));
+  sharing.sharedTwin = true;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
+  });
+  await waitFor(() =>
+    expect(screen.getByTestId("opened-project")).toHaveTextContent("null:false:false"),
+  );
+  expect(await screen.findByText(/More than one shared project has this name/)).toBeVisible();
+  expect(sharedLink).not.toHaveAttribute("aria-current");
+  expect(sharedLink).not.toHaveClass(activeHighlight[0]);
+  sharing.sharedTwin = false;
+  fireEvent.click(sharedLink);
+  await waitFor(() =>
+    expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`),
+  );
+  sharing.shared = false;
   await act(async () => {
     await client.invalidateQueries();
   });

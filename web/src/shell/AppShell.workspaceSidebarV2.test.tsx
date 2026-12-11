@@ -238,11 +238,7 @@ import { LEVEL_READ } from "@/lib/permissionsApi";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
 import { TEMP_CONV_ID_PREFIX } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
-import {
-  openTasksTab,
-  showTasksTabBesideChat,
-  useSessionTasksActions,
-} from "@/store/sessionTasksActions";
+import { openTasksTab, showTasksTabBesideChat } from "@/store/sessionTasksActions";
 import { AppShell } from "./AppShell";
 import { setSplitOnScreen } from "./chatPaneToolbarHost";
 import { FileViewerContext, useOpenGithubTab, useShowPullRequests } from "./FileViewerContext";
@@ -675,8 +671,6 @@ describe("workspace_sidebar_v2", () => {
     renderShell(withFlag(true));
     vi.mocked(workspaceTabsSessions.openWorkspacePage).mockClear();
 
-    act(() => showTasksTabBesideChat("conv_ws", "session-open"));
-    await waitFor(() => expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull());
     // A click goes through the same route to the tabs sidebar, so once it has shown Tasks, any
     // call the session opening made would have landed too: the click's must be the only one.
     act(() => openTasksTab("conv_ws"));
@@ -706,9 +700,7 @@ describe("workspace_sidebar_v2", () => {
       expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
 
       act(() =>
-        requestedBy === "click"
-          ? openTasksTab("conv_ws")
-          : showTasksTabBesideChat("conv_ws", requestedBy),
+        requestedBy === "click" ? openTasksTab("conv_ws") : showTasksTabBesideChat("conv_ws"),
       );
 
       await waitFor(() =>

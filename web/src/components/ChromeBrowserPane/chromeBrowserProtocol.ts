@@ -29,6 +29,14 @@ export interface ChromeBrowserTab {
   url: string;
 }
 
+/** How this connection's new-tab requests ended, by request id. */
+export interface TabRequestAnswers {
+  /** Request id -> the tab it opened. */
+  opened: Record<string, string>;
+  /** Requests no tab opened for. */
+  failed: string[];
+}
+
 export interface ChromeBrowserState {
   url: string;
   title: string;
@@ -37,6 +45,8 @@ export interface ChromeBrowserState {
   loading: boolean;
   tabId: string | null;
   tabs: ChromeBrowserTab[];
+  /** From a host that answers requests by id; an older one leaves it out. */
+  requests?: TabRequestAnswers;
 }
 
 /** Whether the host's Chrome profile can open the shown page; see the runner's `chrome_browser_profile.py`. */
@@ -74,8 +84,11 @@ function failedTabAction(message: Record<string, unknown>): FailedTabAction | un
 }
 
 export type ChromeBrowserServerMessage =
-  /** `tabControls`: the runner opens and closes tabs; an older one only selects them. */
-  | { type: "ready"; readOnly: boolean; tabControls: boolean }
+  /**
+   * `tabControls`: the runner opens and closes tabs; an older one only selects them.
+   * `tabRequests`: it also answers each new tab's `request_id`, in every `state`.
+   */
+  | { type: "ready"; readOnly: boolean; tabControls: boolean; tabRequests: boolean }
   | { type: "state"; state: ChromeBrowserState }
   /** `failed`: the tab action the notice says the runner couldn't carry out. */
   | { type: "notice"; message: string; failed?: FailedTabAction }
@@ -110,8 +123,8 @@ export type ChromeBrowserClientMessage =
   | { type: "navigate"; url: string }
   | { type: "back" | "forward" | "reload" }
   | { type: "select_tab"; id: string }
-  /** Open a tab, blank without `url`, and show it. */
-  | { type: "new_tab"; url?: string }
+  /** Open a tab, blank without `url`, and show it; one `request_id` opens one tab. */
+  | { type: "new_tab"; url?: string; request_id?: string }
   | { type: "close_tab"; id: string };
 
 export type MouseButtonName = "none" | "left" | "middle" | "right";
@@ -159,6 +172,19 @@ function tabsFrom(value: unknown): ChromeBrowserTab[] {
   );
 }
 
+function requestAnswersFrom(message: Record<string, unknown>): TabRequestAnswers | undefined {
+  const { opened_requests: opened, failed_requests: failed } = message;
+  if (typeof opened !== "object" || opened === null || Array.isArray(opened)) return undefined;
+  return {
+    opened: Object.fromEntries(
+      Object.entries(opened).filter(
+        (entry): entry is [string, string] => typeof entry[1] === "string",
+      ),
+    ),
+    failed: Array.isArray(failed) ? failed.filter((id) => typeof id === "string") : [],
+  };
+}
+
 /** Parse a text message from the runner; null for anything this build does not know. */
 export function parseServerMessage(text: string): ChromeBrowserServerMessage | null {
   let payload: unknown;
@@ -174,6 +200,7 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
       type: "ready",
       readOnly: message.read_only === true,
       tabControls: message.tab_controls === true,
+      tabRequests: message.tab_requests === true,
     };
   }
   if (message.type === "notice" && typeof message.message === "string") {
@@ -204,6 +231,7 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
         loading: message.loading === true,
         tabId: typeof message.tab_id === "string" ? message.tab_id : null,
         tabs: tabsFrom(message.tabs),
+        ...(requestAnswersFrom(message) && { requests: requestAnswersFrom(message) }),
       },
     };
   }

@@ -61,6 +61,7 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
 from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
@@ -2320,6 +2321,96 @@ async def test_transfer_terminal_surfaces_a_runner_conflict_as_409(
     )
     assert "id" not in body
     assert fake_runner.calls == [("POST", path)]
+
+
+async def _next_resource_event(events: SessionStreamCollector) -> dict[str, Any]:
+    """The next ``session.resource.*`` event a live subscriber receives."""
+    while True:
+        event = await events.queue.get()
+        if str(event.get("type", "")).startswith("session.resource."):
+            return event
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_terminal_transfer_still_announces_the_terminal_on_both_sessions(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transfer announces both sides at once and records both, even if cancelled.
+
+    The source's ``deleted`` event and the target's ``created`` event go out back to
+    back on the loop, as the synchronous calls did, so no other request's event can
+    land between them; then both are appended in one worker call. Live subscribers
+    of both sessions must get both events while the source's append is still held,
+    and a request cancelled during the appends must still persist both, in order,
+    before the cancellation propagates. Otherwise the target never learns it owns
+    the terminal.
+    """
+    source_id = "79b22ebd2309e48fdeb450c65611d51b"
+    target_id = "5d29bee4350489d66feafecfebd94a97"
+    store: _ConversationStore = app.state.test_conversation_store
+    terminal = {
+        "id": "terminal_bash_s1",
+        "object": "session.resource",
+        "type": "terminal",
+        "session_id": target_id,
+        "name": "bash:s1",
+        "environment": DEFAULT_ENVIRONMENT_ID,
+        "metadata": {"terminal_name": "bash", "session_key": "s1", "running": True},
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=terminal)))  # type: ignore[arg-type]
+    entered, release = threading.Event(), threading.Event()
+    append = store.append
+
+    def _held_source_append(conversation_id: str, items: list[Any], **kwargs: Any) -> list[Any]:
+        if conversation_id == source_id:
+            entered.set()
+            assert release.wait(30), "the test never released the source append"
+        return append(conversation_id, items, **kwargs)
+
+    monkeypatch.setattr(store, "append", _held_source_append)
+    source_events = await start_session_stream_collector(source_id)
+    target_events = await start_session_stream_collector(target_id)
+    try:
+        transfer = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{source_id}/resources/terminals/terminal_bash_s1/transfer",
+                json={"target_session_id": target_id},
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 30), "the source append never started"
+            # Both announcements are out while the first append is still held.
+            deleted = await asyncio.wait_for(_next_resource_event(source_events), 5)
+            created = await asyncio.wait_for(_next_resource_event(target_events), 5)
+            assert (deleted["type"], deleted["resource_id"]) == (
+                "session.resource.deleted",
+                "terminal_bash_s1",
+            )
+            assert (created["type"], created["resource"]["id"]) == (
+                "session.resource.created",
+                "terminal_bash_s1",
+            )
+            transfer.cancel()
+            await asyncio.sleep(0.1)  # Let the cancellation reach the handler first.
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await transfer
+    finally:
+        await source_events.stop()
+        await target_events.stop()
+
+    persisted = [
+        (item.response_id, item.data.event_type)
+        for item in store.appended_items
+        if item.type == "resource_event"
+    ]
+    assert persisted == [
+        (source_id, "session.resource.deleted"),
+        (target_id, "session.resource.created"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -12656,6 +12747,58 @@ async def test_environment_id_is_one_runner_url_segment(
             == (base + quote(environment_id, safe="") + suffix).encode()
         )
         assert forwarded.fragment == ""
+
+
+def _changes_listing_payload(count: int) -> dict[str, object]:
+    """A runner's changes listing, with non-ASCII paths and null line counts."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "object": "session.environment.filesystem.entry",
+                "path": f"build/générés/module_{i // 100:03d}/artifact_{i:05d}.json",
+                "name": f"artifact_{i:05d}.json",
+                "status": "untracked",
+                "bytes": 18,
+                "modified_at": 1765432100.25 + i,
+                "lines_added": None,
+                "lines_removed": None,
+                "untracked_lines": 1,
+            }
+            for i in range(count)
+        ],
+        "has_more": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_changes_listing_is_forwarded_unparsed_as_the_same_response(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The changes listing reaches the client unparsed, as the server's own JSON response.
+
+    Guards against parsing and re-rendering changes listings on the event loop.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Refuses to parse the runner's reply.
+    :returns: None.
+    """
+    payload = _changes_listing_payload(2000)
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    def refuse_to_parse(self: httpx.Response, **kwargs: object) -> object:
+        raise AssertionError("the runner's listing was parsed")
+
+    with monkeypatch.context() as parsing_refused:
+        parsing_refused.setattr(httpx.Response, "json", refuse_to_parse)
+        forwarded = await client.get(f"{_FS_BASE}/changes")
+    expected = JSONResponse(payload)
+
+    assert forwarded.status_code == 200
+    assert forwarded.content == expected.body
+    assert forwarded.headers["content-type"] == expected.headers["content-type"]
+    assert forwarded.headers["content-length"] == expected.headers["content-length"]
+    assert "content-encoding" not in forwarded.headers
 
 
 @pytest.mark.asyncio

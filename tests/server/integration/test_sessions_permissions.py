@@ -45,6 +45,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from tests.budgets import budget
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import (
     build_agent_bundle,
@@ -3949,7 +3950,7 @@ async def test_stream_presence_spans_subagent_conversations(
         )
     )
     try:
-        join = await root_collector.next_event()
+        join = await root_collector.next_event(timeout=budget(2.0))
         assert join["type"] == "session.presence"
         assert [v["user_id"] for v in join["viewers"]] == ["alice@example.com"]
 
@@ -3966,7 +3967,7 @@ async def test_stream_presence_spans_subagent_conversations(
             # Alice's root stream learns of Bob. Pre-fix this never
             # fired: Bob's registration lived under the child id and
             # the root stream got no presence event at all.
-            both = await root_collector.next_event()
+            both = await root_collector.next_event(timeout=budget(2.0))
             assert both["type"] == "session.presence"
             assert both["conversation_id"] == parent_id
             assert [v["user_id"] for v in both["viewers"]] == [
@@ -3975,7 +3976,7 @@ async def test_stream_presence_spans_subagent_conversations(
             ]
             # Bob's child stream gets the SAME tree-wide list, stamped
             # with the child id his client guards incoming events by.
-            child_event = await child_collector.next_event()
+            child_event = await child_collector.next_event(timeout=budget(2.0))
             assert child_event["type"] == "session.presence"
             assert child_event["conversation_id"] == child.id
             assert [v["user_id"] for v in child_event["viewers"]] == [

@@ -1,4 +1,4 @@
-// Team journeys guard runtime attention, incomplete cache reads and role session replacement.
+// Team journeys guard role status from loaded lists without requests, from the session's own read when no list holds it, and session replacement.
 import {
   QueryClient,
   QueryClientProvider,
@@ -10,7 +10,10 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
+import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
+import { resolveServerInfo } from "@/lib/capabilities";
 import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
@@ -29,31 +32,84 @@ const REVIEWER: ProjectIdentity = {
   reviewer: true,
   retired: null,
 };
+
+// Only the browser transports are replaced; the update socket, cache and panel run together.
+class TeamSocket {
+  static OPEN = 1;
+  static instances: TeamSocket[] = [];
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  sent: { session_ids: string[] }[] = [];
+  constructor() {
+    TeamSocket.instances.push(this);
+  }
+  send(message: string) {
+    this.sent.push(JSON.parse(message));
+  }
+  open() {
+    this.readyState = TeamSocket.OPEN;
+    this.onopen?.();
+  }
+  close() {
+    this.readyState = 3;
+  }
+  emit(frame: unknown) {
+    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+  }
+}
+
 let client: QueryClient;
+let members: ProjectIdentity[];
 let unwatch: (() => void)[];
+let sessionReads: string[];
+let detail: (id: string) => Response;
 const openSession = vi.fn();
 
-beforeEach(() => {
+beforeEach(async () => {
+  vi.stubGlobal("WebSocket", TeamSocket);
+  sessionReads = [];
+  unwatch = [];
+  detail = () => new Response("{}", { status: 503 });
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (url.pathname === "/v1/info") {
+      return new Response(JSON.stringify({ features: { reduced_ui_polling: true } }));
+    }
+    if (url.pathname.endsWith("/identities")) {
+      return new Response(JSON.stringify({ data: members, next_cursor: null }));
+    }
+    const session = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
+    if (session) {
+      sessionReads.push(session[1]);
+      return detail(session[1]);
+    }
+    return new Response(JSON.stringify({ object: "list", data: [], has_more: false }));
+  });
+  const info = await resolveServerInfo();
+  info.features = { ...info.features, reduced_ui_polling: true };
   client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
   });
-  unwatch = [];
   openSession.mockReset();
-  vi.stubGlobal("fetch", () => {
-    throw new Error("The Team panel must reuse loaded data without new requests");
-  });
   setMembers([REVIEWER]);
 });
 
 afterEach(() => {
   cleanup();
   for (const stop of unwatch) stop();
+  sessionUpdatesSocket.stop();
+  TeamSocket.instances = [];
   client.clear();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
-function setMembers(members: ProjectIdentity[]) {
-  client.setQueryData(factoryKeys.identities(PROJECT_ID), { data: members });
+function setMembers(next: ProjectIdentity[]) {
+  members = next;
+  client.setQueryData(factoryKeys.identities(PROJECT_ID), { data: next, next_cursor: null });
 }
 
 function watch(queryKey: QueryKey) {
@@ -75,148 +131,57 @@ function renderTeam() {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={["/projects/Payments?tool=team"]}>
-        <Routes>
-          <Route
-            path="/projects/:name"
-            element={
-              <FactoryTeamPanel
-                projectId={PROJECT_ID}
-                reviewerSetupNeeded={false}
-                focusOnOpen={false}
-                onClose={() => {}}
-                onEditTeam={() => {}}
-                onOpenSession={openSession}
-              />
-            }
-          />
-          <Route path="/c/:sessionId" element={<h1>Session chat</h1>} />
-        </Routes>
+        <SessionUpdatesProvider>
+          <Routes>
+            <Route
+              path="/projects/:name"
+              element={
+                <FactoryTeamPanel
+                  projectId={PROJECT_ID}
+                  reviewerSetupNeeded={false}
+                  focusOnOpen={false}
+                  onClose={() => {}}
+                  onEditTeam={() => {}}
+                  onOpenSession={openSession}
+                />
+              }
+            />
+            <Route path="/c/:sessionId" element={<h1>Session chat</h1>} />
+          </Routes>
+        </SessionUpdatesProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );
 }
 
-it("updates runtime status through approval, cancellation and terminal-block transitions without exposing prompts", () => {
+const reviewer = () => screen.getByRole("link", { name: "Reviewer" });
+
+it("follows a listed role session through its states without any request", () => {
   setSession({ status: "running" });
   renderTeam();
-  const reviewer = screen.getByRole("link", { name: "Reviewer" });
-  expect(reviewer).toHaveAccessibleDescription("Running");
-  expect(reviewer).toHaveAttribute("title", "Open session");
+  expect(reviewer()).toHaveAccessibleDescription("Running");
+  expect(reviewer()).toHaveAttribute("title", "Open session");
 
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
-  expect(reviewer).toHaveAccessibleDescription("Needs response");
+  expect(reviewer()).toHaveAccessibleDescription("Needs response");
   expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
-
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
-  expect(reviewer).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Idle");
   act(() => setSession({ status: "running", blocked_on: "private permission prompt" }));
-  expect(reviewer).toHaveAccessibleDescription("Needs response");
+  expect(reviewer()).toHaveAccessibleDescription("Needs response");
   expect(screen.queryByText(/private permission prompt/)).not.toBeInTheDocument();
-
-  act(() => setSession({ status: "running", blocked_on: null }));
-  expect(reviewer).toHaveAccessibleDescription("Running");
   act(() => setSession({ status: "idle", background_work_running: true }));
-  expect(reviewer).toHaveAccessibleDescription("Running in background");
+  expect(reviewer()).toHaveAccessibleDescription("Running in background");
   act(() => setSession({ status: "failed" }));
-  expect(reviewer).toHaveAccessibleDescription("Failed");
-  act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
-  expect(reviewer).toHaveAccessibleDescription("Failed");
+  expect(reviewer()).toHaveAccessibleDescription("Failed");
   act(() =>
     setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "disconnected" } }),
   );
-  expect(reviewer).toHaveAccessibleDescription("Disconnected");
-  act(() => setSession({ status: "idle" }));
-  expect(reviewer).toHaveAccessibleDescription("Idle");
-  act(() => setSession({ status: "idle", pending_elicitations_count: 1 }));
-  expect(reviewer).toHaveAccessibleDescription("Needs response");
+  expect(reviewer()).toHaveAccessibleDescription("Disconnected");
+  expect(sessionReads).toEqual([]);
 });
 
-it("shows Unknown for absent, incomplete and failed reads, then recovers from a successful update", async () => {
-  renderTeam();
-  const reviewer = screen.getByRole("link", { name: "Reviewer" });
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
-  act(() => setSession({ status: undefined }));
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
-  act(() => setSession({ status: "idle" }));
-  expect(reviewer).toHaveAccessibleDescription("Idle");
-
-  await act(async () => {
-    await client
-      .fetchQuery({
-        queryKey: LIST_KEY,
-        staleTime: 0,
-        queryFn: () => Promise.reject(new Error("Session list unavailable")),
-      })
-      .catch(() => {});
-  });
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
-  act(() => setSession({ status: "running" }));
-  expect(reviewer).toHaveAccessibleDescription("Running");
-
-  act(() => setSession({ status: "running", blocked_on: "terminal permission" }));
-  act(() => {
-    const key = ["conversation-backfill", "reviewer-1"];
-    client.setQueryData(
-      key,
-      wireListRow("reviewer-1", {
-        status: "running",
-        blocked_on: undefined,
-        background_work_running: undefined,
-      }),
-      { updatedAt: client.getQueryState(LIST_KEY)!.dataUpdatedAt + 1_000 },
-    );
-    watch(key);
-  });
-  expect(reviewer).toHaveAccessibleDescription("Needs response");
-  act(() => {
-    setSession({ status: "idle", background_work_running: true });
-    client.setQueryData(
-      ["conversation-backfill", "reviewer-1"],
-      wireListRow("reviewer-1", {
-        status: "idle",
-        blocked_on: null,
-        background_work_running: undefined,
-      }),
-      { updatedAt: client.getQueryState(LIST_KEY)!.dataUpdatedAt + 1_000 },
-    );
-  });
-  expect(reviewer).toHaveAccessibleDescription("Running in background");
-  act(() => client.removeQueries({ queryKey: LIST_KEY }));
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
-  act(() => setSession({ status: "running" }));
-  expect(reviewer).toHaveAccessibleDescription("Running");
-
-  act(() => {
-    const key = ["conversation-backfill", "reviewer-1"];
-    client.setQueryData(key, null);
-    watch(key);
-  });
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
-  act(() => client.removeQueries({ queryKey: ["conversation-backfill"] }));
-  expect(reviewer).toHaveAccessibleDescription("Running");
-  act(() => client.removeQueries({ queryKey: LIST_KEY }));
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
-});
-
-it("rebinds the status and session link when a role gets a replacement session, with keyboard navigation", async () => {
-  setSession({ status: "running", pending_elicitations_count: 1 });
-  renderTeam();
-  const reviewer = screen.getByRole("link", { name: "Reviewer" });
-  expect(reviewer).toHaveAccessibleDescription("Needs response");
-  act(() => setMembers([{ ...REVIEWER, active_session_id: "reviewer-2" }]));
-  await waitFor(() => expect(reviewer).toHaveAttribute("href", "/c/reviewer-2"));
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
-  act(() => setSession({ status: "idle" }, "reviewer-2"));
-  expect(reviewer).toHaveAccessibleDescription("Idle");
-  reviewer.focus();
-  await userEvent.keyboard("{Enter}");
-  expect(openSession).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ id: "reviewer", active_session_id: "reviewer-2" }),
-  );
-  expect(screen.queryByRole("heading", { name: "Session chat" })).toBeNull();
-});
-
-it("reads existing global and pinned session caches for different team roles", () => {
+it("reads global and pinned session caches for different team roles", () => {
   setMembers([
     { ...REVIEWER, id: "orchestrator", name: "Lead", is_lead: true, active_session_id: "lead-1" },
     REVIEWER,
@@ -234,24 +199,90 @@ it("reads existing global and pinned session caches for different team roles", (
   watch(["pinned-conversations"]);
   renderTeam();
   expect(screen.getByRole("link", { name: "Lead" })).toHaveAccessibleDescription("Running");
-  expect(screen.getByRole("link", { name: "Reviewer" })).toHaveAccessibleDescription(
-    "Needs response",
-  );
+  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  expect(sessionReads).toEqual([]);
 });
 
-it("does not report healthy status from an inactive list snapshot", () => {
+it("shows Unknown for a failed list or session read, and recovers when a list holds the session", async () => {
   client.setQueryData(LIST_KEY, {
     pages: [sessionRowsPage([wireListRow("reviewer-1", { status: "idle" })])],
     pageParams: [undefined],
   });
   renderTeam();
-  const reviewer = screen.getByRole("link", { name: "Reviewer" });
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
-  let stop: () => void;
-  act(() => {
-    stop = watch(LIST_KEY);
+  // An inactive list snapshot isn't trusted, and the session's own read fails.
+  await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
+  expect(sessionReads).toEqual(["reviewer-1"]);
+  act(() => setSession({ status: "idle" }));
+  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  await act(async () => {
+    await client
+      .fetchQuery({
+        queryKey: LIST_KEY,
+        staleTime: 0,
+        queryFn: () => Promise.reject(new Error("Session list unavailable")),
+      })
+      .catch(() => {});
   });
-  expect(reviewer).toHaveAccessibleDescription("Idle");
-  act(() => stop());
-  expect(reviewer).toHaveAccessibleDescription("Unknown");
+  expect(reviewer()).toHaveAccessibleDescription("Unknown");
+  act(() => setSession({ status: "running" }));
+  expect(reviewer()).toHaveAccessibleDescription("Running");
+});
+
+it("reads a role session that no loaded list holds, then follows live updates without polling", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  detail = (id) =>
+    new Response(
+      JSON.stringify({ id, created_at: 1, status: "running", blocked_on: "permission prompt" }),
+    );
+  renderTeam();
+  // The session's own read reports the terminal prompt.
+  await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Needs response"));
+  expect(screen.queryByText(/permission prompt/)).not.toBeInTheDocument();
+  await act(async () => {
+    TeamSocket.instances.at(-1)!.open();
+    await vi.advanceTimersByTimeAsync(1_000);
+  });
+  expect(TeamSocket.instances.at(-1)!.sent.at(-1)?.session_ids).toContain("reviewer-1");
+
+  async function emit(fields: Partial<Conversation>, type = "changed") {
+    await act(async () => {
+      TeamSocket.instances.at(-1)!.emit({ type, items: [wireListRow("reviewer-1", fields)] });
+      // Query updates reach components on the next timer tick.
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+  await emit({ status: "running", blocked_on: null }, "snapshot");
+  expect(reviewer()).toHaveAccessibleDescription("Running");
+  await emit({ status: "idle", background_work_running: true });
+  expect(reviewer()).toHaveAccessibleDescription("Running in background");
+  await emit({ status: "idle" });
+  expect(reviewer()).toHaveAccessibleDescription("Idle");
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(120_000);
+  });
+  expect(sessionReads).toEqual(["reviewer-1"]);
+});
+
+it("shows Unknown when the session's own read finds no session", async () => {
+  detail = () => new Response("{}", { status: 404 });
+  renderTeam();
+  await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
+});
+
+it("rebinds the status and session link when a role gets a replacement session, with keyboard navigation", async () => {
+  setSession({ status: "running", pending_elicitations_count: 1 });
+  detail = (id) => new Response(JSON.stringify({ id, created_at: 1, status: "idle" }));
+  renderTeam();
+  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  act(() => setMembers([{ ...REVIEWER, active_session_id: "reviewer-2" }]));
+  await waitFor(() => expect(reviewer()).toHaveAttribute("href", "/c/reviewer-2"));
+  await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Idle"));
+  expect(sessionReads).toEqual(["reviewer-2"]);
+  reviewer().focus();
+  await userEvent.keyboard("{Enter}");
+  expect(openSession).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: "reviewer", active_session_id: "reviewer-2" }),
+  );
+  expect(screen.queryByRole("heading", { name: "Session chat" })).toBeNull();
 });

@@ -1423,6 +1423,88 @@ it("shows a question once, as its full comment, and lands a link and unread mark
   expect(entry("3")).toHaveTextContent(/asked a question.*Ship it\?/);
 });
 
+it("centers a linked activity entry in its own scroller and leaves the page where it was", async () => {
+  // jsdom has no layout, so the scroller and the linked entry get fixed boxes here.
+  const box = (top: number, height: number) =>
+    ({ top, bottom: top + height, height, left: 0, right: 0, width: 0, x: 0, y: top }) as DOMRect;
+  const boxes = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: Element,
+  ) {
+    if (this.getAttribute("data-testid") === "activity-scroller") return box(100, 200);
+    if ((this as HTMLElement).dataset.ticketEventPosition === "2") {
+      const scroller = document.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
+      return box(100 + 600 - scroller.scrollTop, 40);
+    }
+    return box(0, 0);
+  });
+  const heights = vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (
+    this: Element,
+  ) {
+    return this.getAttribute("data-testid") === "activity-scroller" ? 200 : 0;
+  });
+  const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
+  const windowScroll = vi.spyOn(window, "scrollTo");
+  const server = serve();
+  server.events.push(comment(1, "First note"), comment(2, "Linked note"), comment(3, "Last note"));
+  server.ticket.last_position = 3;
+  await resolveIdentity();
+  const { container } = mount(
+    <div data-testid="page-scroller" style={{ overflowY: "auto", height: 300 }}>
+      <div style={{ height: 800 }} />
+      <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
+        <FactoryTicketActivity
+          projectId={PROJECT_ID}
+          ticketId={TICKET_ID}
+          firstUnreadPosition={null}
+          viewerId={OWNER}
+        />
+      </div>
+    </div>,
+    `/projects/Payments?ticket=${TICKET_ID}&event=2`,
+  );
+  const pageScroller = container.querySelector<HTMLElement>('[data-testid="page-scroller"]')!;
+  const activity = container.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
+  pageScroller.scrollTop = 150;
+  await screen.findByText("Linked note");
+  const linked = container.querySelector<HTMLElement>('[data-ticket-event-position="2"]')!;
+  // Centering the 40px entry in the 200px scroller puts its top at 600 - 80 = 520.
+  await waitFor(() => expect(activity.scrollTop).toBe(520));
+  expect(scrollIntoView.mock.contexts).not.toContain(linked);
+  expect(windowScroll).not.toHaveBeenCalled();
+  expect(pageScroller.scrollTop).toBe(150);
+  boxes.mockRestore();
+  heights.mockRestore();
+  scrollIntoView.mockRestore();
+  windowScroll.mockRestore();
+});
+
+it("shows an automatic board check as System, not as the project owner who authorizes it", async () => {
+  // The entry keeps the owner's user id for authorization; the feed only changes its display.
+  const server = serve();
+  server.events.push(
+    { ...comment(1, "Board check: this ticket has stalled."), system: true },
+    comment(2, "Looking into it"),
+  );
+  server.ticket.last_position = 2;
+  await resolveIdentity();
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={null}
+      viewerId={PERSON}
+    />,
+  );
+  await screen.findByText("Looking into it");
+  const entry = (position: string) =>
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .find((item) => item.dataset.ticketEventPosition === position)!;
+  expect(within(entry("1")).getByText("System")).toBeVisible();
+  expect(within(entry("1")).queryByTestId("factory-avatar")).toBeNull();
+  expect(within(entry("2")).getByTestId("factory-avatar")).toBeVisible();
+});
+
 it("folds a long ask on its card, then jumps to and expands the whole comment", async () => {
   // The card's question is capped at 500 characters, so the rest exists only in the ask's
   // comment, which may not be on the loaded activity page yet.

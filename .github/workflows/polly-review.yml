@@ -282,24 +282,25 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install tmux
+      - name: Install sandbox tools
         if: steps.creds.outputs.available == 'true'
         # tmux: Polly uses it for its shell terminal.
         run: |
           sudo apt-get update
-          sudo apt-get install -y tmux
+          sudo apt-get install -y tmux bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Cache virtualenv
         if: steps.creds.outputs.available == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv
-          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
+          key: polly-copy-venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
 
       - name: Install dependencies
         if: steps.creds.outputs.available == 'true'
         # Reviews a prefetched diff against trusted main; it does not run PR checks.
-        run: uv sync --extra all
+        run: uv sync --extra all --link-mode copy --no-editable
 
       - name: Install Claude Code CLI
         if: steps.creds.outputs.available == 'true'
@@ -312,80 +313,6 @@ jobs:
         uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
         with:
           harness: codex
-
-      - name: Set LLM credentials
-        if: steps.creds.outputs.available == 'true'
-        env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-        run: echo "LLM_API_KEY=${LLM_API_KEY}" >> "$GITHUB_ENV"
-
-      - name: Write gateway profile (~/.databrickscfg)
-        if: steps.creds.outputs.available == 'true'
-        env:
-          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-        run: |
-          # Use python to write the config safely — avoids interpolating
-          # secrets into a heredoc where special chars could break YAML.
-          python3 -c "
-          import pathlib, os
-          cfg = '[default]\nhost  = {host}\ntoken = {token}\n'.format(
-              host=os.environ['GATEWAY_BASE_URL'].removesuffix('/serving-endpoints'),
-              token=os.environ['LLM_API_KEY'],
-          )
-          pathlib.Path.home().joinpath('.databrickscfg').write_text(cfg)
-          "
-          echo "DATABRICKS_BEARER=${LLM_API_KEY}" >> "$GITHUB_ENV"
-
-      - name: Write Omnigent provider config
-        if: steps.creds.outputs.available == 'true'
-        env:
-          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
-          OMNIGENT_ANTHROPIC_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_MODEL }}
-          OMNIGENT_ANTHROPIC_OPUS_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_OPUS_MODEL }}
-          OMNIGENT_OPENAI_MODEL: ${{ vars.OMNIGENT_CI_OPENAI_MODEL }}
-        run: |
-          : "${OMNIGENT_ANTHROPIC_MODEL:?Set OMNIGENT_CI_ANTHROPIC_MODEL}"
-          : "${OMNIGENT_ANTHROPIC_OPUS_MODEL:?Set OMNIGENT_CI_ANTHROPIC_OPUS_MODEL}"
-          : "${OMNIGENT_OPENAI_MODEL:?Set OMNIGENT_CI_OPENAI_MODEL}"
-          mkdir -p "$HOME/.omnigent"
-          # Use python to write the config safely — avoids interpolating
-          # secrets/URLs into a heredoc where special chars could break YAML.
-          # Uses json (stdlib) instead of yaml to avoid needing PyYAML on
-          # the system python; the output is valid YAML (JSON is a subset).
-          python3 -c "
-          import pathlib, os, json
-          from omnigent.databricks_ai_gateway import ci_gateway_base_url, ci_request_tags
-          if not ci_request_tags(strict=True).get('pipeline'):
-              raise ValueError('CI pipeline is required')
-          gw = os.environ['GATEWAY_BASE_URL']
-          cfg = {
-              'providers': {
-                  'databricks-gateway': {
-                      'kind': 'gateway',
-                      'default': ['anthropic', 'openai'],
-                      'anthropic': {
-                          'base_url': ci_gateway_base_url(gw, 'anthropic'),
-                          'api_key_ref': 'env:LLM_API_KEY',
-                          # Fable's auto-permission classifier needs a routable Opus fallback.
-                          'models': {
-                              'default': os.environ['OMNIGENT_ANTHROPIC_MODEL'],
-                              'opus': os.environ['OMNIGENT_ANTHROPIC_OPUS_MODEL'],
-                          },
-                      },
-                      'openai': {
-                          'base_url': ci_gateway_base_url(gw, 'codex/v1'),
-                          'api_key_ref': 'env:LLM_API_KEY',
-                          'wire_api': 'responses',
-                          'models': {'default': os.environ['OMNIGENT_OPENAI_MODEL']},
-                      },
-                  }
-              }
-          }
-          pathlib.Path.home().joinpath('.omnigent', 'config.yaml').write_text(
-              json.dumps(cfg, indent=2)
-          )
-          "
 
       - name: Collect PR context
         if: steps.creds.outputs.available == 'true'
@@ -936,19 +863,15 @@ jobs:
           HEAD_SHA: ${{ steps.ctx.outputs.head_sha }}
         run: ':'
 
-      - name: Mint App token
-        id: app-token
-        if: steps.creds.outputs.available == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
-          private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
-
       - name: Run Polly review
         if: steps.creds.outputs.available == 'true'
         id: polly
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
+          OMNIGENT_ANTHROPIC_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_MODEL }}
+          OMNIGENT_ANTHROPIC_OPUS_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_OPUS_MODEL }}
+          OMNIGENT_OPENAI_MODEL: ${{ vars.OMNIGENT_CI_OPENAI_MODEL }}
           OMNIGENT_CI_PIPELINE: polly-review
           OMNIGENT_CI_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           OMNIGENT_CI_REVIEWED_SHA: ${{ steps.ctx.outputs.head_sha }}
@@ -958,7 +881,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          prompt=$(cat /tmp/review_prompt.txt)
           review_started=$(date +%s)
           review_timeout=$(( POLLY_REVIEW_DEADLINE - review_started ))
           if [ "$review_timeout" -le 0 ]; then
@@ -966,15 +888,12 @@ jobs:
             exit 124
           fi
 
-          # Run Polly headlessly with -p; it starts a local server, sends
-          # one turn, prints the assistant response, and exits.
-          # --no-session: ephemeral run, no persistent session state.
+          # The outer jail contains the coordinator, tools, server, and all workers.
           review_status=0
           OMNIGENT_HEADLESS_TIMEOUT_S="$review_timeout" \
-            timeout --signal=INT --kill-after=30s "$review_timeout" uv run omnigent run examples/polly/ \
-            --harness "$OMNIGENT_POLLY_HARNESS" --model "$OMNIGENT_POLLY_MODEL" \
-            -p "$prompt" \
-            --no-session \
+            timeout --signal=INT --kill-after=30s "$review_timeout" uv run --no-sync python -m dev.polly_review \
+            --prompt /tmp/review_prompt.txt --diff /tmp/pr_diff.txt \
+            --process-logs /tmp/polly-process-logs \
             2>polly-stderr.log \
             | tee /tmp/polly_output.txt \
             || review_status=$?
@@ -1026,7 +945,7 @@ jobs:
       - name: Note model-capacity failure
         if: ${{ !cancelled() && steps.polly.outputs.model_at_capacity == 'true' }}
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -1067,6 +986,17 @@ jobs:
             exit 1
           fi
 
+      - name: Mint App token
+        id: app-token
+        if: steps.polly.outputs.review_ready == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+
       - name: Post review comment
         id: publish
         if: steps.polly.outputs.review_ready == 'true'
@@ -1100,7 +1030,8 @@ jobs:
           GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
         run: |
           python3 <<'PY'
-          import os, pathlib
+          import os, pathlib, runpy
+          process_logs = runpy.run_path('.github/scripts/polly-review-summary.py')['process_logs']
           destination = pathlib.Path('/tmp/polly-diagnostics')
           destination.mkdir(parents=True, exist_ok=True)
           sources = {
@@ -1109,13 +1040,11 @@ jobs:
               'polly-review.txt': pathlib.Path('/tmp/polly_review.txt'),
               'diff-summary.json': pathlib.Path('/tmp/pr_diff_summary.json'),
           }
-          logs = pathlib.Path.home() / '.omnigent' / 'logs'
-          for source in logs.rglob('*.log'):
-              sources['process-logs/' + str(source.relative_to(logs))] = source
-          for name, source in sources.items():
-              if not source.is_file():
-                  continue
-              text = source.read_text(errors='replace')
+          texts = {name: source.read_text(errors='replace')
+                   for name, source in sources.items() if source.is_file()}
+          for name, text in process_logs(pathlib.Path('/tmp/polly-process-logs')):
+              texts['process-logs/' + name] = text
+          for name, text in texts.items():
               for key in ('LLM_API_KEY', 'GATEWAY_BASE_URL'):
                   value = os.environ.get(key)
                   if value:

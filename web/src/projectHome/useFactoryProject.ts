@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 import { useProjects } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -61,6 +61,19 @@ export async function findSharedProject(
 }
 
 /**
+ * The shared-project lookup by name. Every observer of it uses these options, so a refetch
+ * that one of them drives never retries and always runs the real lookup.
+ */
+export function sharedProjectLookupOptions(projectName: string) {
+  return queryOptions({
+    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
+    queryFn: () => findSharedProject(projectName),
+    retry: false,
+    staleTime: 30_000,
+  });
+}
+
+/**
  * A project's Factory settings, as every view of them reads them, so a refusal (403 or 404)
  * drops the unsent ticket text of whoever made the read, even after a switch of person.
  */
@@ -113,13 +126,7 @@ export function useFactoryProject(projectName: string): {
   const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
   const lookShared =
     featureOn && !requestedId && projects.data !== undefined && ownProject === undefined;
-  const shared = useQuery({
-    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
-    queryFn: () => findSharedProject(projectName),
-    enabled: lookShared,
-    retry: false,
-    staleTime: 30_000,
-  });
+  const shared = useQuery({ ...sharedProjectLookupOptions(projectName), enabled: lookShared });
   const sharedAmbiguous = shared.error instanceof AmbiguousFactoryProjectError;
   const sharedLookupFailed =
     lookShared &&

@@ -77,6 +77,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "floating_composer": False,
         "sidebar_saved_views": False,
         "chrome_browser": False,
+        "chrome_browser_agent_tools": False,
         "floating_panes": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,

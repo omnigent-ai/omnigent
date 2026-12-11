@@ -95,6 +95,10 @@ _STOP_SESSION_TYPE: str = "stop_session"
 _RETRY_SESSION_TYPE: str = "retry_session"
 
 
+# Moves a native session's running tasks to the background (Claude Code's Ctrl+B).
+_RUN_IN_BACKGROUND_TYPE: str = "run_in_background"
+
+
 _EXTERNAL_ASSISTANT_MESSAGE_TYPE: str = "external_assistant_message"
 
 
@@ -596,6 +600,7 @@ CLIENT_SESSION_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.key
     _CLEAR_TYPE,
     _STOP_SESSION_TYPE,
     _RETRY_SESSION_TYPE,
+    _RUN_IN_BACKGROUND_TYPE,
     # The web posts this when the user closes its /btw side chat.
     _EXTERNAL_BTW_DISMISS_TYPE,
 }
@@ -1295,6 +1300,7 @@ __all__ = [
     "_RUNNER_FORWARD_TIMEOUT",
     "_RUNNER_RELAY_READY_TIMEOUT_S",
     "_RUNNER_SESSION_INIT_TIMEOUT_S",
+    "_RUN_IN_BACKGROUND_TYPE",
     "_SERVER_STREAM_EVENT_ADAPTER",
     "_SESSION_STREAM_HEARTBEAT_INTERVAL_S",
     "_SESSION_TURN_END_HISTORY_LIMIT",

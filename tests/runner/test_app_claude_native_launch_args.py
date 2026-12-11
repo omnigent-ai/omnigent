@@ -21,6 +21,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
@@ -393,6 +394,153 @@ async def test_claude_prompt_in_history_stops_on_a_stalled_cursor(
         assert await _claude_prompt_in_history(client, "conv_legacy", "old prompt") is None
 
     assert requested_cursors == [None, "item_0"][:requests]
+
+
+def _session_items_transport(
+    history: list[dict[str, object]],
+    *,
+    honors_type_filter: bool,
+    page_requests: list[dict[str, str]],
+) -> httpx.MockTransport:
+    """
+    Serve a session's items with cursor and page semantics.
+
+    :param history: Items in chronological order, each with a unique ``id``.
+    :param honors_type_filter: ``False`` models a server that predates the ``type``
+        parameter: it ignores the parameter and returns every item.
+    :param page_requests: Receives the query parameters of every items request.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_long/items"
+        page_requests.append(dict(request.url.params))
+        wanted_type = request.url.params.get("type") if honors_type_filter else None
+        rows = [row for row in history if wanted_type is None or row["type"] == wanted_type]
+        after = request.url.params.get("after")
+        start = (
+            0
+            if after is None
+            else next(index for index, row in enumerate(rows) if row["id"] == after) + 1
+        )
+        limit = int(request.url.params["limit"])
+        page = rows[start : start + limit]
+        return httpx.Response(
+            200,
+            json={
+                "data": page,
+                "has_more": start + limit < len(rows),
+                "last_id": page[-1]["id"] if page else None,
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _tool_call_item(index: int) -> dict[str, object]:
+    return {"id": f"item_{index}", "type": "function_call", "name": "Bash", "arguments": "{}"}
+
+
+def _user_message_item(index: int, text: str) -> dict[str, object]:
+    return {
+        "id": f"item_{index}",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }
+
+
+def _assistant_message_item(index: int, text: str) -> dict[str, object]:
+    return {
+        "id": f"item_{index}",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
+
+
+@pytest.mark.parametrize(
+    "honors_type_filter", [True, False], ids=["current-server", "legacy-server"]
+)
+async def test_claude_prompt_in_history_requests_message_items_and_matches_user_turns_only(
+    honors_type_filter: bool,
+) -> None:
+    """
+    The scan asks for message items on any server, and a mixed history still matches correctly.
+
+    The assistant copy of the prompt must not count as a user turn, and the user turn after
+    it must. A legacy server returns all four items, and the user-turn check still finds it.
+    """
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_prompt_in_history
+
+    history = [
+        _tool_call_item(0),
+        _assistant_message_item(1, "old prompt"),
+        _tool_call_item(2),
+        _user_message_item(3, "old prompt"),
+    ]
+    page_requests: list[dict[str, str]] = []
+    transport = _session_items_transport(
+        history, honors_type_filter=honors_type_filter, page_requests=page_requests
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        assert await _claude_prompt_in_history(client, "conv_long", "old prompt") is True
+
+    assert len(page_requests) == 1
+    assert page_requests[0]["type"] == "message"
+    assert page_requests[0]["order"] == "asc"
+
+
+@pytest.mark.parametrize(
+    ("honors_type_filter", "prompt", "expected", "expected_requests"),
+    [
+        (True, "turn 7497", True, 3),
+        (True, "never sent", False, 3),
+        (False, "turn 7497", True, 8),
+        (False, "never sent", False, 8),
+    ],
+    ids=[
+        "current-server-found-on-last-message-page",
+        "current-server-absent",
+        "legacy-server-found-on-last-page",
+        "legacy-server-absent",
+    ],
+)
+async def test_claude_prompt_in_history_pages_a_long_tool_call_history(
+    honors_type_filter: bool,
+    prompt: str,
+    expected: bool,
+    expected_requests: int,
+) -> None:
+    """
+    A 7,500-item history of which 2,500 are user messages.
+
+    A server that honors ``type`` pages only the messages (three pages); a legacy server that
+    ignores it pages every item (eight pages). The prompt is the last user message, so both
+    reach it.
+    """
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_prompt_in_history
+
+    history: list[dict[str, object]] = []
+    for index in range(7500):
+        if index % 3 == 0:
+            history.append(_user_message_item(index, f"turn {index}"))
+        else:
+            history.append(_tool_call_item(index))
+    page_requests: list[dict[str, str]] = []
+    transport = _session_items_transport(
+        history, honors_type_filter=honors_type_filter, page_requests=page_requests
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        assert await _claude_prompt_in_history(client, "conv_long", prompt) is expected
+
+    assert len(page_requests) == expected_requests
+    assert all(request["type"] == "message" for request in page_requests)
 
 
 def test_build_claude_native_base_args_carries_pinned_permission_mode_into_resume() -> None:

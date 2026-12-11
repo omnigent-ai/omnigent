@@ -148,6 +148,11 @@ if args[:1] == ["api"] and commit_lookup and not on_branch():
     answer([])
 if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
     answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
+# The merge methods the classic page's Merge offers, read once a PR's overview shows.
+merge_fields = "viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"
+if args[:2] == ["repo", "view"] and args[-2:] == ["--json", merge_fields]:
+    answer({"viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True,
+            "squashMergeAllowed": True, "rebaseMergeAllowed": True})
 # A slow GitHub keeps the PR's files and patch back, though its overview answers at once.
 slow_changes = state.get("slow_changes", False)
 if args[:2] == ["pr", "diff"] and number in args:

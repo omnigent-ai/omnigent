@@ -731,7 +731,10 @@ def register_resource_routes(
         The relay binding already knows the bridge dir; the session labels
         (a server round trip) are the fallback. Best-effort.
         """
-        from omnigent.harnesses.claude_native.bridge import bridge_dir_for_bridge_id
+        from omnigent.harnesses.claude_native.bridge import (
+            bridge_dir_for_bridge_id,
+            warn_if_connection_files_missing,
+        )
 
         binding = _session_comment_relays.get(conv_id)
         if binding is not None:
@@ -753,6 +756,7 @@ def register_resource_routes(
                 )
                 return
             bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        await asyncio.to_thread(warn_if_connection_files_missing, bridge_dir, conv_id)
         await asyncio.to_thread(
             _readvertise_live_claude_tmux_target,
             bridge_dir,
