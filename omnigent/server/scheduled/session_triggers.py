@@ -266,7 +266,8 @@ class SessionTriggerConfig(BaseModel):
             ids.add(self.agent_id)
         return frozenset(ids)
 
-    def _effective_project_ids(self) -> frozenset[str] | None:
+    def effective_project_ids(self) -> frozenset[str] | None:
+        """The projects the trigger is limited to, or ``None`` for all the owner can read."""
         if self.project_id is None and self.project_ids is None:
             return None
         ids = set(self.project_ids or ())
@@ -274,8 +275,13 @@ class SessionTriggerConfig(BaseModel):
             ids.add(self.project_id)
         return frozenset(ids)
 
-    def matches(self, event_type: str, conversation: Conversation) -> bool:
-        """Whether a session event and its conversation pass this trigger's filters."""
+    def matches(
+        self, event_type: str, conversation: Conversation, root: Conversation | None = None
+    ) -> bool:
+        """Whether a session event and its conversation pass this trigger's filters.
+
+        :param root: The session's root, whose project a sub-agent without its own inherits.
+        """
         if event_type not in self.events:
             return False
         if (
@@ -287,8 +293,8 @@ class SessionTriggerConfig(BaseModel):
         agent_ids = self._effective_agent_ids()
         if agent_ids is not None and conversation.agent_id not in agent_ids:
             return False
-        project_ids = self._effective_project_ids()
-        if project_ids is not None and conversation.project_id not in project_ids:
+        project_ids = self.effective_project_ids()
+        if project_ids is not None and _session_project(conversation, root) not in project_ids:
             return False
         if self.session_ids is not None and conversation.id not in self.session_ids:
             return False
@@ -314,7 +320,7 @@ class SessionTriggerConfig(BaseModel):
         """Whether a project/Factory ticket event passes this trigger's filters."""
         if event_type not in self.events:
             return False
-        project_ids = self._effective_project_ids()
+        project_ids = self.effective_project_ids()
         if project_ids is not None and ticket.project_id not in project_ids:
             return False
         if self.labels:
@@ -331,6 +337,13 @@ class SessionTriggerConfig(BaseModel):
             if self.title_contains.casefold() not in title:
                 return False
         return True
+
+
+def _session_project(conversation: Conversation, root: Conversation | None) -> str | None:
+    """A session's project: its own, or for a sub-agent filed nowhere, its root's."""
+    if conversation.project_id is not None or root is None:
+        return conversation.project_id
+    return root.project_id
 
 
 def parse_session_trigger(trigger_config: dict[str, Any] | None) -> SessionTriggerConfig | None:
@@ -666,7 +679,7 @@ def _record_for_task(
     from_automation: bool = False,
 ) -> None:
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
-        if event.type not in config.events or not config.matches(event.type, conv):
+        if event.type not in config.events or not config.matches(event.type, conv, root):
             return False
         if not config.include_own_sessions and (
             from_automation or _is_own_session(task, conv, root)
@@ -867,10 +880,15 @@ def _enrich_session_entry(
         root_id = _access_root_id(conv)
         if permission_store.get(owner, root_id) is None:
             return entry
+    root = None
+    if conv.project_id is None and (root_id := _access_root_id(conv)) != conv.id:
+        if root_id not in conv_cache:
+            conv_cache[root_id] = conversation_store.get_conversation(root_id)
+        root = conv_cache[root_id]
     enriched = dict(entry)
     for key, value in (
         ("agent_id", conv.agent_id),
-        ("project_id", conv.project_id),
+        ("project_id", _session_project(conv, root)),
         ("parent_session_id", conv.parent_conversation_id),
     ):
         if value is not None:

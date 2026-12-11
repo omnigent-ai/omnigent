@@ -755,3 +755,18 @@ def test_an_edit_on_another_replica_loses_no_event(stores: _Stores) -> None:
     )
     _notify("turn.completed", conv.id, occurrence="resp_2")
     assert len(stores.events(task)) == 1
+
+
+def test_a_sub_agent_matches_its_roots_project(stores: _Stores) -> None:
+    project = uuid.uuid4().hex
+    task = stores.task(project_ids=[project])
+    root = stores.session(project_id=project)
+    child = stores.conversations.create_conversation(
+        agent_id=AGENT, parent_conversation_id=root.id, kind="sub_agent"
+    )
+    assert child.project_id is None
+    _notify("turn.completed", child.id, occurrence="r")
+    [run] = stores.tasks.list_runs(task.id)[0]
+    assert stores.events(task) == [{"type": "turn.completed", "session_id": child.id}]
+    rendered = render_event_prompt("Watch.", run.trigger_key, owner_user_id=ALICE)
+    assert f'"project_id": "{project}"' in rendered

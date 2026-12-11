@@ -748,6 +748,27 @@ def _validate_trigger_or_400(
     return stored
 
 
+async def require_scoped_trigger_projects(request: Request, trigger: dict[str, Any]) -> None:
+    """A project-scoped agent's event trigger must hear only its own projects.
+
+    Without a project filter, a trigger hears every session and ticket its owner can
+    read, which would reach past the agent's project.
+    """
+    scope = getattr(request.app.state, "agent_session_scope", None)
+    if scope is None or not agent_scope_enabled(request):
+        return
+    source = await asyncio.to_thread(scope.source, request)
+    if source is None:
+        return
+    own = {project for _, project in source.sessions if project is not None}
+    projects = SessionTriggerConfig.model_validate(trigger).effective_project_ids()
+    if source.unresolved or not own or projects is None or not projects <= own:
+        raise OmnigentError(
+            "A project-scoped agent's event trigger must set project_ids to its own projects",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
 async def _validate_rrule_or_400(rrule: str, *, allow_single_fire: bool) -> None:
     """Raise a 400 ``OmnigentError`` if the RRULE is invalid."""
     try:
@@ -1830,6 +1851,8 @@ def create_scheduled_tasks_router(
                 execution_target=body.execution_target,
             )
         )
+        if trigger_config is not None:
+            await require_scoped_trigger_projects(request, trigger_config)
         if body.first_run_at is not None and not one_time_schedules_supported(request):
             # Only the database scheduler saves the next run the check compares.
             raise OmnigentError(
@@ -2717,6 +2740,7 @@ def create_scheduled_tasks_router(
                 session_mode=target_session_mode,
                 execution_target=target_execution,
             )
+            await require_scoped_trigger_projects(request, fields["trigger_config"])
             # The scheduled task becomes an event-triggered one, which keeps the server's rule.
             fields["rrule"] = EVENT_TRIGGER_RULE
         elif "trigger_config" in fields:
