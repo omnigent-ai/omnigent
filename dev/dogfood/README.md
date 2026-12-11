@@ -44,7 +44,7 @@ setup stops and explains what a host run from source drops. Set
 |---|---|
 | `setup [--replace-existing]` | Clone, build the latest commit, then start the host and UI. |
 | `login` | Sign the release's omnigent in to the server. Interactive, so run it yourself. |
-| `update [--force]` | Move to the latest commit (detached; returns at once). |
+| `update [--force]` | Move to the latest commit (detached; returns at once). `--force` re-activates the latest release even if it is current. |
 | `rollback` | Go back to the previous release (detached). |
 | `status [--fetch]` | Releases, service states, last update; `--fetch` adds commits behind. |
 | `logs [-n N]` | Tail the latest setup, update or rollback log. |
@@ -53,7 +53,11 @@ setup stops and explains what a host run from source drops. Set
 
 `update` and `rollback` start themselves in a transient `systemd-run --user` unit
 (macOS: a new session). That way restarting the host can't stop them, or the
-terminal you ran them from if that terminal belongs to the host. Each update:
+terminal you ran them from if that terminal belongs to the host. They inherit only
+an allowlist of variables (paths, locale, proxies, CA bundles, package indexes,
+`OMNIGENT_DOGFOOD_*` and the Databricks profile name), never tokens. Credentials
+must come from files the host already reads, such as your Databricks CLI profile or
+`~/.omnigent`. Add other names with `OMNIGENT_DOGFOOD_PASS_ENV`. Each update:
 
 1. Fetches, and stops if the commit is already current.
 2. Builds `releases/<sha>`: `uv sync`, then `pnpm install` and `vite build` for the UI.
@@ -63,7 +67,8 @@ terminal you ran them from if that terminal belongs to the host. Each update:
 4. Points `current` at the new release and `previous` at the old one, runs
    `omnigent host enable` from it and restarts the UI.
 5. Waits for a new host process that the server reports online. If none appears,
-   it rolls back.
+   or any step after switching `current` fails, it puts `current` and `previous`
+   back and restarts the old release.
 6. Deletes releases beyond `OMNIGENT_DOGFOOD_KEEP`, never `current` or `previous`.
 
 ## Restarts and running sessions
@@ -74,7 +79,12 @@ A host restart ends its runners and their terminals. With
 were cut off are then resumed after the restart, on servers that allow recovery
 (the stock `omnigent server` does). Idle sessions start a new runner on their
 next message. `status` lists the sessions the last update interrupted and their
-state afterwards.
+state afterwards. The setting also applies to any other host you run, so setup
+records its previous value and `uninstall` puts it back.
+
+`state.json` records the host unit dogfood wrote (path and hash), so setup can tell
+it from one you wrote yourself even when it runs through a wrapper. A backup in
+`backup/` is never overwritten.
 
 ## Settings
 
@@ -93,6 +103,7 @@ state afterwards.
 | `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` | `900` | Seconds to wait for running turns before restarting. |
 | `OMNIGENT_DOGFOOD_HEALTH_TIMEOUT` | `120` | Seconds for the new host to come online before rolling back. |
 | `OMNIGENT_DOGFOOD_RESUME` | `1` | Opt the host into interrupted-turn recovery. |
+| `OMNIGENT_DOGFOOD_PASS_ENV` | unset | Extra variable names (comma-separated) a detached update inherits. |
 | `OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED` | `0` | Run the host from source where `OMNIGENT_REQUIRE_WRAPPER` is set. |
 
 `OMNIGENT_DATABRICKS_ORG_PIN` and other variables `omnigent host enable` already
