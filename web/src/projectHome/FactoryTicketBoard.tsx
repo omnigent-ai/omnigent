@@ -1041,6 +1041,22 @@ const TICKET_MIN_WIDTH_PX = 360;
 /** How long after a drop a card's click is ignored, so the drop doesn't also open it. */
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
+/** Whether the viewer can still filter by *id*: their own, no owner, or any owner the server offers. */
+function usableOwner(
+  id: string,
+  check: {
+    viewerId: string | null;
+    candidatesAvailable: boolean;
+    supported: boolean;
+    reported: boolean;
+  },
+): boolean {
+  return (
+    (check.supported || !check.reported) &&
+    (id === check.viewerId || id === "" || check.candidatesAvailable)
+  );
+}
+
 export function FactoryTicketBoard({
   betaViews,
   viewNavigation,
@@ -1243,6 +1259,17 @@ export function FactoryTicketBoard({
   const requestedNeeds = requested.needs;
   const requestedOwnersKey = requested.owners.join();
   const savedFilters = savedChoice;
+  const savedOwnersLost =
+    actionsAvailable &&
+    savedFilters.owners.some(
+      (id) =>
+        !usableOwner(id, {
+          viewerId,
+          candidatesAvailable: ownerCandidatesAvailable,
+          supported: ownerSupported,
+          reported: groupingsReported,
+        }),
+    );
   const requestedKey = JSON.stringify(requested);
   const savedKey = JSON.stringify(savedFilters);
   useEffect(() => {
@@ -1261,6 +1288,22 @@ export function FactoryTicketBoard({
       // Owners this board can't filter by leave the URL; the remembered choice is only saved by
       // an explicit change.
       replaceSearchParams(withTicketFilters(searchParams, { needs: requestedNeeds, owners: [] }));
+    } else if (savedOwnersLost) {
+      // An owner the viewer can no longer filter by also leaves the remembered choice, so it
+      // doesn't return when eligibility does. Needs are kept as they were saved.
+      const kept: TicketFilters = {
+        needs: savedFilters.needs,
+        owners: savedFilters.owners.filter((id) =>
+          usableOwner(id, {
+            viewerId,
+            candidatesAvailable: ownerCandidatesAvailable,
+            supported: ownerSupported,
+            reported: groupingsReported,
+          }),
+        ),
+      };
+      writeSavedTicketFilters(filterKey, kept);
+      setSaved({ key: filterKey, filters: kept });
     } else if (hasUrlFilters && !urlBelongsHere) {
       // Another project's or viewer's URL filters are replaced by this board's applied choice,
       // and only once the URL shows that choice does this board own its filters.
@@ -1297,6 +1340,10 @@ export function FactoryTicketBoard({
     restoresSaved,
     navigationType,
     ownerLost,
+    savedOwnersLost,
+    ownerCandidatesAvailable,
+    ownerSupported,
+    groupingsReported,
     requestedNeeds,
     requestedKey,
     savedKey,
