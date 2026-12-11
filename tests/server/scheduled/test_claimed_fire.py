@@ -905,6 +905,32 @@ async def test_a_throttle_is_not_deferred_once_the_prompt_send_began_or_with_the
     )
 
 
+async def test_a_throttled_write_after_a_continued_prompt_went_in_is_not_deferred(store) -> None:
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ConversationStore()
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+    )
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        progress = fire_mod._PROMPT_SEND_PROGRESS.get()
+        assert progress is not None
+        await progress.begin()
+
+    # The write that records the delivered prompt as succeeded.
+    _throttle_once(store, "transition_starting_run")
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        launch_dispatch=dispatch,
+    )
+    with pytest.raises(_Throttled):
+        await executor.fire(claimed.task, claimed.lease)
+
+    # The prompt went in, so no deferred try may send it again; recovery settles the run.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.prompt_dispatch) == ("starting", "started")
+
+
 class _ForeignThrottle(Exception):
     """A client's throttle error that the deployment can't mark."""
 

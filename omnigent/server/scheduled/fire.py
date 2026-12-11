@@ -4137,8 +4137,9 @@ class ClaimedRunExecutor:
                 )
             except Exception as exc:
                 # A throttle no step records, such as one reading the session a run continues.
+                # Deferred only while the lease shows the prompt never began to leave.
                 throttled = None
-                if lease.run.status == "starting":
+                if lease.run.status == "starting" and lease.run.prompt_dispatch == "not_started":
                     throttled = await _throttled_start(deps, exc)
                 if throttled is None:
                     raise
