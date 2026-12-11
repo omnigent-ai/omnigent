@@ -1503,7 +1503,36 @@ describe("Factory ticket owner", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
     let chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
     fireEvent.click(await within(chooser).findByRole("button", { name: "More people" }));
-    fireEvent.click(await within(chooser).findByRole("button", { name: "Next next@example.test" }));
+    // Rows show one line per person; the email moves to a tooltip on keyboard focus and hover.
+    const nextRow = await within(chooser).findByRole("button", { name: "Next next@example.test" });
+    expect(within(nextRow).queryByText(target)).toBeNull();
+    expect(within(nextRow).getByText("Next")).toBeInTheDocument();
+    fireEvent.focus(nextRow);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(target);
+    // Above the row and wrapping, so the email isn't cut off at the screen edge on a phone.
+    const emailTip = document.querySelector('[data-slot="tooltip-content"]');
+    expect(emailTip).toHaveAttribute("data-side", "top");
+    expect(emailTip).toHaveClass("break-all");
+    fireEvent.blur(nextRow);
+    // The disabled current owner's email must stay reachable by Tab and hover, without activating it.
+    const keys = userEvent.setup();
+    nextRow.focus();
+    await keys.tab({ shift: true });
+    const currentRow = within(chooser).getByRole("group", {
+      name: "Owner (you) owner@example.com",
+    });
+    expect(currentRow).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("owner@example.com");
+    const ownerWrites = () => recorded.filter((r) => r.path === ticketPath + "/owner").length;
+    await keys.keyboard("{Enter} ");
+    expect(ownerWrites()).toBe(0);
+    currentRow.blur();
+    await keys.hover(currentRow);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("owner@example.com");
+    await keys.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Choose ticket owner" })).toBeInTheDocument();
+    fireEvent.click(nextRow);
     expect(await within(chooser).findByRole("alert")).toHaveTextContent("Owner changed");
     reloadFails = true;
     fireEvent.click(within(chooser).getByRole("button", { name: "Reload ticket" }));
