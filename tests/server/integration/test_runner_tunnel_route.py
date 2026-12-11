@@ -369,6 +369,9 @@ async def test_ws_tunnel_status_reports_registration(
         if getattr(r, "event_name", None) == "runner_tunnel"
     }
     assert rows["connected"]["connection_id"] == "conn-status-1"
+    # The connected row splits its wait since accept into the runner's side and the server's.
+    assert rows["connected"]["hello_wait_ms"] >= 0
+    assert rows["connected"]["registration_ms"] >= 0
     ends = _tunnel_end_events(caplog)
     assert len(ends) == 1
     disconnected = ends[0]

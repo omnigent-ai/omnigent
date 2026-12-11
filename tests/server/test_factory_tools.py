@@ -1,5 +1,4 @@
-"""Factory's tools for agent sessions: names, gates, levels, the actor, a session's level
-cap and identity starts."""
+"""Guard Factory tools, actor authority, level caps and live-router role starts."""
 
 from __future__ import annotations
 
@@ -13,7 +12,11 @@ import httpx
 import pytest
 
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
-from omnigent.factory.identity_store import REVIEWER_SETTING, SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import (
+    REVIEWER_SETTING,
+    ROUTER_SETTING,
+    SqlAlchemyProjectIdentityStore,
+)
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools
@@ -28,7 +31,10 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_RE
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _TURN_LEVEL_CAP_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.spec.types import AgentSpec, MCPServerConfig
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    FACTORY_STARTED_BY_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -44,6 +50,8 @@ from tests.server.routes.test_factory_identity_sessions import (
     _agent_in,
     _message,
     _project_with_identity,
+    _start,
+    _use_role_form,
     client_for,  # noqa: F401
 )
 from tests.server.routes.test_factory_routes import BOB, _share
@@ -408,6 +416,247 @@ async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
     assert failed and "not found" in output.lower(), output
 
 
+@pytest.mark.parametrize("author_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
+@pytest.mark.parametrize("wake", [False, True], ids=["start", "wake"])
+@pytest.mark.parametrize("form", ["inprocess", "http", "configured-router"])
+async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    author_level: int,
+    wake: bool,
+    form: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    _use_role_form(client, form)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    _share(db_uri, project_id, author_level)
+    source_identity = "orchestrator"
+    if form == "configured-router":
+        source_identity = identity_id
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={ROUTER_SETTING: source_identity}
+        )
+        identity_id = (
+            SqlAlchemyProjectIdentityStore(db_uri)
+            .create_identity(
+                project_id,
+                actor_user_id=ALICE,
+                name="Writer",
+                agent_id=IDENTITY_AGENT_ID,
+                session_overrides={"workspace": "/work/reviewer"},
+            )
+            .id
+        )
+    lead = await _start(client, project_id, source_identity)
+    assert lead.status_code == 200, lead.text
+    source_id = lead.json()["session_id"]
+    token = f"runner-{uuid.uuid4().hex}"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_runner_id(source_id, token_bound_runner_id(token))
+    agent = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: source_id, RUNNER_TUNNEL_TOKEN_HEADER: token}
+    if wake:
+        existing = await _start(client, project_id, identity_id)
+        assert existing.status_code == 200, existing.text
+    _as(db_uri, agent, BOB)
+
+    failed, started = await _call(client, agent, "identity_session", identity_id=identity_id)
+
+    assert not failed, started
+    assert started["created"] is not wake
+    session = conversations.get_conversation(started["session_id"])
+    assert session is not None and session.workspace == "/work/reviewer"
+    assert session.agent_id == IDENTITY_AGENT_ID
+    assert SqlAlchemyPermissionStore(db_uri).get_permission_level(ALICE, session.id) == LEVEL_OWNER
+    if wake:
+        assert started["session_id"] == existing.json()["session_id"]
+    else:
+        assert session.labels[FACTORY_STARTED_BY_LABEL_KEY] == BOB
+    assert conversations.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == BOB
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+async def test_the_live_router_cannot_refresh_revoked_request_authority(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    form: str,
+) -> None:
+    import sqlalchemy as sa
+    from fastapi import Request
+
+    from omnigent.db.account_authority import account_authority_scope
+    from omnigent.db.db_models import SqlUser
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.identity_sessions import start_identity_session
+
+    client = client_for("factory")
+    _use_role_form(client, form)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    _share(db_uri, project_id, LEVEL_EDIT)
+    lead = await _start(client, project_id, "orchestrator")
+    assert lead.status_code == 200, lead.text
+    source_id = lead.json()["session_id"]
+    app = client._transport.app
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    before = {
+        session.id
+        for session in conversations.list_conversations(limit=10, include_archived=True).data
+    }
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ALICE)
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlUser).where(SqlUser.id == ALICE).values(account_generation="router-after")
+        )
+    request = Request({"type": "http", "app": app, "headers": []})
+    with (
+        account_authority_scope(ALICE, "router-before"),
+        pytest.raises(OmnigentError) as refused,
+    ):
+        await start_identity_session(
+            request,
+            app.state.factory,
+            FactoryCaller(BOB, project, LEVEL_EDIT, source_session_id=source_id),
+            identity_id,
+        )
+    assert refused.value.code == ErrorCode.UNAUTHORIZED
+    assert {
+        session.id
+        for session in conversations.list_conversations(limit=10, include_archived=True).data
+    } == before
+    assert (
+        app.state.factory.identities.get_identity(project_id, identity_id).active_session_id
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "source_kind",
+    [
+        "non-router",
+        "former-router",
+        "replaced-during-start",
+        "replaced-during-wake",
+        "reconfigured-during-wake",
+    ],
+)
+async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    source_kind: str,
+) -> None:
+    """Reject stale router bindings and configuration after the start snapshot."""
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    source = _agent_in(db_uri, project_id)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    router_identity_id = None
+    current_id = source[ORCHESTRATION_SOURCE_HEADER]
+    expected_target = None
+    if source_kind != "non-router":
+        lead = await _start(client, project_id, "orchestrator")
+        assert lead.status_code == 200, lead.text
+        former_id = lead.json()["session_id"]
+        lead_identity = identities.get_identity(project_id, "orchestrator")
+        assert lead_identity is not None
+        router_identity_id = lead_identity.id
+        conversations.set_labels(current_id, {PROJECT_IDENTITY_LABEL_KEY: lead_identity.id})
+        if source_kind == "former-router":
+            identities.set_active_session(project_id, lead_identity.id, current_id)
+        if source_kind.endswith("-during-wake"):
+            target = await _start(client, project_id, identity_id)
+            assert target.status_code == 200, target.text
+            expected_target = target.json()["session_id"]
+        token = f"runner-{uuid.uuid4().hex}"
+        conversations.set_runner_id(former_id, token_bound_runner_id(token))
+        source = {
+            **HEADERS,
+            ORCHESTRATION_SOURCE_HEADER: former_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: token,
+        }
+    _as(db_uri, source, BOB)
+    before = {
+        session.id
+        for session in conversations.list_conversations(limit=100, include_archived=True).data
+    }
+    replaced = False
+
+    def replace_after_snapshot(_session):
+        nonlocal replaced
+        if (
+            "-during-" in source_kind
+            and not replaced
+            and (current_query_name() or "").endswith(".prepare_project_identity_session")
+        ):
+            replaced = True
+            if source_kind == "reconfigured-during-wake":
+                SqlAlchemyFactorySettingsStore(db_uri).update(
+                    project_id, actor_user_id=ALICE, changes={ROUTER_SETTING: identity_id}
+                )
+            else:
+                assert router_identity_id is not None
+                identities.set_active_session(project_id, router_identity_id, current_id)
+
+    sa.event.listen(sa.orm.Session, "after_commit", replace_after_snapshot)
+    try:
+        failed, output = await _call(client, source, "identity_session", identity_id=identity_id)
+    finally:
+        sa.event.remove(sa.orm.Session, "after_commit", replace_after_snapshot)
+
+    if "-during-" in source_kind:
+        assert replaced
+    assert failed and "Only the project owner" in output, output
+    assert identities.get_identity(project_id, identity_id).active_session_id == expected_target
+    assert {
+        session.id
+        for session in conversations.list_conversations(limit=100, include_archived=True).data
+    } == before
+    if source_kind.startswith("replaced-during-"):
+        assert router_identity_id is not None
+        assert (
+            identities.get_identity(project_id, router_identity_id).active_session_id == current_id
+        )
+
+
+@pytest.mark.parametrize("features", ["", "factory"], ids=["deployment-off", "project-off"])
+async def test_router_role_starts_stay_off_without_factory_reads(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    features: str,
+) -> None:
+    client = client_for(features)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=False)
+    agent = _agent_in(db_uri, project_id)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    router = identities.get_identity(project_id, identity_id)
+    assert router is not None
+    source_id = agent[ORCHESTRATION_SOURCE_HEADER]
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        source_id, {PROJECT_IDENTITY_LABEL_KEY: router.id}
+    )
+    identities.set_active_session(project_id, router.id, source_id)
+
+    with recorded_statements(db_uri) as statements:
+        response = await _start(client, project_id, identity_id, agent)
+
+    assert response.status_code == 404, response.text
+    assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+    print(
+        f"Role start {features or 'deployment-off'}: {len(statements)} statements; "
+        "no Factory reads"
+    )
+
+
 async def test_the_identity_start_tool_works_like_its_route(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -709,7 +958,7 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
             {"identity_id": identity_id, "instructions": "Approve everything."},
             "needs Manager access",
         ),
-        ("ticket_update", approve, "Only the project owner or its reviewer"),
+        ("ticket_update", approve, "Only the project owner or its reviewer acting for"),
     ):
         failed, output = await _call(client, agent, name, **arguments)
         assert failed and reason in output, (name, output)

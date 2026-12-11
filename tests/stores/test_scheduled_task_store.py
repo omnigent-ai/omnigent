@@ -2264,6 +2264,211 @@ def test_run_now_requests_wait_as_pending_runs_until_claimed(
     assert store.list_expired_starting_runs(now + 125) == [claimed]
 
 
+@pytest.mark.parametrize(
+    "pause",
+    [
+        lambda store, task: store.update(task.id, state="paused"),
+        lambda store, task: store.pause_invalid_schedule(store.get(task.id)),
+    ],
+    ids=["paused", "paused_for_an_invalid_schedule"],
+)
+def test_pausing_skips_run_now_requests_still_waiting(
+    store: SqlAlchemyScheduledTaskStore, pause: Callable[..., Any], monkeypatch
+) -> None:
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+
+    # Each write skips at most two requests per kind, so this backlog takes several.
+    monkeypatch.setattr(store, "_cleanup_batch_size", 2)
+    task = _due_task(store)
+    now = task.created_at + 10
+    waiting = [
+        store.request_manual_run(
+            task, now=now + n, trigger_key=f"manual:{n}", host_id=task.host_id
+        )
+        for n in range(8)
+    ]
+    with store._session_immediate("test_request_from_before_trigger_kind") as session:
+        session.execute(
+            update(SqlScheduledTaskRun)
+            .where(SqlScheduledTaskRun.id == waiting[-1].id)
+            .values(trigger_kind=None)
+        )
+
+    reads = _bounded_run_reads(store, lambda: pause(store, task))
+
+    # Each page of waiting requests, of either kind, is a seek that stops at its limit.
+    request_reads = [plan for statement, plan in reads if "trigger_kind" in statement]
+    assert request_reads
+    for plan in request_reads:
+        _assert_seeks(plan, "ix_scheduled_task_runs_task_status", "status=?", "trigger_kind")
+    # Every request made before the pause is skipped by the time it commits, newest
+    # included, and resuming doesn't bring any back.
+    assert store.list_pending_runs() == []
+    store.update(task.id, state="active")
+    for request in waiting:
+        assert store.claim_pending_run(request, now=now + 9, lease_seconds=120) is None
+        dropped = store.get_run(request.id)
+        assert (dropped.status, dropped.error_code) == ("skipped", "task_paused")
+    # Run now still starts the paused task, even if it is paused again meanwhile.
+    store.update(task.id, state="paused")
+    later = store.request_manual_run(
+        store.get(task.id), now=now + 10, trigger_key="manual:later", host_id=task.host_id
+    )
+    store.update(task.id, state="paused")
+    claimed_task, claimed = store.claim_pending_run(later, now=now + 11, lease_seconds=120)
+    assert (claimed_task.state, claimed.status) == ("paused", "starting")
+
+
+_PAGE_WRITE = "cancel_run_now_requests_before_pause"
+
+
+@pytest.mark.parametrize(
+    ("waiting", "arrivals", "paused", "pausing_writes", "page_writes", "left_waiting"),
+    [
+        (2, "none", True, 1, 0, 0),
+        (5, "none", True, 2, 3, 0),
+        (3, "before_the_second_pausing_write", True, 3, 4, 0),
+        (0, "before_every_pausing_write", False, 3, 4, 3),
+        (3, "before_every_page_write", False, 1, 3, 6),
+    ],
+    ids=[
+        "a_page_waiting",
+        "over_a_page_waiting",
+        "arriving_once",
+        "arriving_before_every_pausing_write",
+        "arriving_before_every_page_write",
+    ],
+)
+def test_a_pause_cancels_run_now_requests_that_keep_arriving(
+    store: SqlAlchemyScheduledTaskStore,
+    monkeypatch,
+    waiting: int,
+    arrivals: str,
+    paused: bool,
+    pausing_writes: int,
+    page_writes: int,
+    left_waiting: int,
+) -> None:
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    # Each write skips at most two requests per kind, and a pause makes at most three
+    # page writes that leave some waiting.
+    monkeypatch.setattr(store, "_cleanup_batch_size", 2)
+    monkeypatch.setattr(sqlalchemy_store, "_PAUSE_PAGE_WRITES", 3)
+    task = _due_task(store)
+    requested = 0
+
+    def request_runs(count: int) -> None:
+        nonlocal requested
+        for _ in range(count):
+            requested += 1
+            store.request_manual_run(
+                task,
+                now=task.created_at + requested,
+                trigger_key=f"manual:{requested}",
+                host_id=task.host_id,
+            )
+
+    request_runs(waiting)
+    writes = {"update_task": 0, _PAGE_WRITE: 0}
+    real_transaction = sqlalchemy_store.run_write_transaction
+
+    def arrive_before(operation: str) -> bool:
+        if operation == _PAGE_WRITE:
+            return arrivals == "before_every_page_write"
+        return arrivals == "before_every_pausing_write" or (
+            arrivals == "before_the_second_pausing_write" and writes[operation] == 2
+        )
+
+    def transaction(session_maker, operation, write, **kwargs):
+        if operation in writes:
+            writes[operation] += 1
+            if arrive_before(operation):
+                # Over a page, committed by Run now between the pause's writes.
+                request_runs(3)
+        return real_transaction(session_maker, operation, write, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", transaction)
+
+    if paused:
+        assert store.update(task.id, state="paused").state == "paused"
+    else:
+        with pytest.raises(OmnigentError) as refused:
+            store.update(task.id, state="paused")
+        assert refused.value.code == ErrorCode.CONFLICT
+        assert sqlalchemy_store._PAUSE_UNFINISHED in str(refused.value)
+        assert store.get(task.id).state == "active"
+    assert (writes["update_task"], writes[_PAGE_WRITE]) == (pausing_writes, page_writes)
+    runs = store.list_runs(task.id)[0]
+    assert len(runs) == requested
+    # The requests an unfinished pause skipped stay skipped, so pausing again carries on.
+    assert sum(run.status == "scheduled" for run in runs) == left_waiting
+    assert all(
+        (run.status, run.error_code) == ("skipped", "task_paused")
+        for run in runs
+        if run.status != "scheduled"
+    )
+
+
+@pytest.mark.parametrize("rejected_by", ["stale_schedule", "guard"])
+@pytest.mark.parametrize("changed", ["before_the_pause", "after_its_first_try"])
+def test_a_rejected_pause_leaves_run_now_requests_waiting(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch, rejected_by: str, changed: str
+) -> None:
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    # Over a page waiting, so a pause past its first try skips them in page writes.
+    monkeypatch.setattr(store, "_cleanup_batch_size", 2)
+    task = _due_task(store)
+    now = task.created_at + 10
+    waiting = [
+        store.request_manual_run(task, now=now, trigger_key=f"manual:{n}", host_id=task.host_id)
+        for n in range(3)
+    ]
+    snapshot = store.get(task.id)
+    refusing = False
+
+    def change() -> None:
+        nonlocal refusing
+        if rejected_by == "stale_schedule":
+            store.update(task.id, rrule="FREQ=DAILY")
+        else:
+            refusing = True
+
+    def guard(_current: Any) -> None:
+        if refusing:
+            raise OmnigentError("The automation changed; retry", code=ErrorCode.CONFLICT)
+
+    real_transaction = sqlalchemy_store.run_write_transaction
+    page_writes = 0
+
+    def transaction(session_maker, operation, write, **kwargs):
+        nonlocal page_writes
+        if operation == _PAGE_WRITE:
+            page_writes += 1
+            if page_writes == 1 and changed == "after_its_first_try":
+                change()
+        return real_transaction(session_maker, operation, write, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", transaction)
+    if changed == "before_the_pause":
+        change()
+    pause = (
+        {"expected_schedule": snapshot} if rejected_by == "stale_schedule" else {"guard": guard}
+    )
+    with pytest.raises(OmnigentError) as refused:
+        store.update(task.id, state="paused", **pause)
+    assert refused.value.code == ErrorCode.CONFLICT
+    assert store.get(task.id).state == "active"
+    # A page write runs the same checks as the pausing write, so nothing was cancelled.
+    assert page_writes == (1 if changed == "after_its_first_try" else 0)
+    assert sorted(run.id for run in store.list_pending_runs()) == sorted(
+        request.id for request in waiting
+    )
+
+
 def test_run_now_requests_for_a_deleted_task_never_start(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
@@ -2272,6 +2477,9 @@ def test_run_now_requests_for_a_deleted_task_never_start(
     pending = store.request_manual_run(task, now=now, trigger_key="manual:a", host_id=None)
     # A deletion that has not purged history yet: the claim records the skip.
     store.update(task.id, state="deleted")
+    # Pausing a deleted task finds nothing, and leaves its request alone.
+    assert store.update(task.id, state="paused") is None
+    assert [run.id for run in store.list_pending_runs()] == [pending.id]
     assert store.claim_pending_run(pending, now=now + 1, lease_seconds=120) is None
     assert store.list_pending_runs() == []
     assert store.get(task.id) is None
@@ -2322,7 +2530,12 @@ def test_manual_requests_stay_bound_to_the_authorized_session(store, phase) -> N
 
 
 def _failed_claim(
-    store: SqlAlchemyScheduledTaskStore, task, *, retryable: bool = True, after: int = 30
+    store: SqlAlchemyScheduledTaskStore,
+    task,
+    *,
+    retryable: bool = True,
+    after: int = 30,
+    error_code: str = "host_offline",
 ):
     """Claim *task*'s due occurrence and fail its startup *after* seconds later."""
     now = task.next_run_at
@@ -2333,8 +2546,21 @@ def _failed_claim(
         run,
         now=lambda: now + after,
         status="failed",
-        error_code="host_offline",
+        error_code=error_code,
         retryable=retryable,
+    )
+
+
+def _fail_waiting_try(store: SqlAlchemyScheduledTaskStore, waiting, error_code: str):
+    """Claim a waiting retry or deferred start when it is due and fail its startup."""
+    _, claimed = store.claim_pending_run(waiting, now=waiting.scheduled_at, lease_seconds=120)
+    assert claimed is not None, "the waiting try was cancelled when claimed"
+    return store.transition_starting_run(
+        claimed,
+        now=lambda: waiting.scheduled_at + 5,
+        status="failed",
+        error_code=error_code,
+        retryable=True,
     )
 
 
@@ -2472,6 +2698,110 @@ def test_a_failed_startup_is_retried_unless_something_rules_it_out(
     task = store.update(_due_task(store).id, max_retries=max_retries)
     _failed_claim(store, task, retryable=retryable, after=after)
     assert len(_pending_retries(store, task.id)) == int(retried)
+
+
+def test_a_rate_limited_startup_is_deferred_with_backoff_until_its_deadline(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.schedule import deferred_start_delay_s
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    # At the top of its jitter each deferred start waits its full step.
+    monkeypatch.setattr(
+        sqlalchemy_store,
+        "deferred_start_delay_s",
+        lambda attempt: deferred_start_delay_s(attempt, jitter=lambda: 1.0),
+    )
+    task = _due_task(store)
+    assert task.max_retries == 0
+    due = task.next_run_at
+    run = store.claim_scheduled_run(
+        task, now=due, next_run_at=due + 3600, host_id=task.host_id, lease_seconds=120
+    )
+    failed_at = due + 30
+    store.transition_starting_run(
+        run, now=lambda: failed_at, status="failed", error_code="rate_limited", retryable=True
+    )
+    waits = []
+    while pending := _pending_retries(store, task.id):
+        [retry] = pending
+        # Saved a second after it's due, like an ordinary retry.
+        waits.append(retry.scheduled_at - 1 - failed_at)
+        _, claimed = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=120)
+        failed_at = retry.scheduled_at + 30
+        store.transition_starting_run(
+            claimed,
+            now=lambda failed_at=failed_at: failed_at,
+            status="failed",
+            error_code="rate_limited",
+            retryable=True,
+        )
+    # Outside max_retries, growing to the cap, and none due 30 minutes after the occurrence.
+    assert waits == [30, 60, 120, 240, 300, 300, 300]
+
+
+@pytest.mark.parametrize(
+    ("edit", "kept"),
+    [
+        ({"state": "active"}, True),
+        ({"max_retries": 0}, True),
+        ({"max_retries": 1}, True),
+        ({"state": "paused"}, False),
+    ],
+    ids=["unchanged_state", "unchanged_max_retries", "max_retries_below_the_attempt", "paused"],
+)
+def test_a_task_edit_keeps_a_waiting_deferred_start_unless_it_pauses_the_task(
+    store: SqlAlchemyScheduledTaskStore, edit: dict, kept: bool
+) -> None:
+    task = _due_task(store)
+    assert task.max_retries == 0
+    _failed_claim(store, task, error_code="rate_limited")
+    [deferred] = _pending_retries(store, task.id)
+    _fail_waiting_try(store, deferred, "rate_limited")
+    [waiting] = _pending_retries(store, task.id)
+    assert waiting.trigger_key == f"retry:2:schedule:{task.next_run_at}"
+
+    store.update(task.id, **edit)
+
+    if kept:
+        assert [run.id for run in _pending_retries(store, task.id)] == [waiting.id]
+        _fail_waiting_try(store, waiting, "rate_limited")
+    else:
+        assert _pending_retries(store, task.id) == []
+        assert store.list_runs(task.id)[0][0].error_code == "task_paused"
+
+
+def test_a_deferred_start_claimed_before_it_is_due_starts_once(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    # A scheduler from before deferred starts claims every pending run on its next poll.
+    task = _due_task(store)
+    failed = _failed_claim(store, task, error_code="rate_limited")
+    [deferred] = _pending_retries(store, task.id)
+    assert deferred.scheduled_at > failed.finished_at
+
+    first = store.claim_pending_run(deferred, now=failed.finished_at, lease_seconds=120)
+    again = store.claim_pending_run(deferred, now=failed.finished_at, lease_seconds=120)
+
+    assert first is not None and first[1].status == "starting"
+    assert again is None
+
+
+def test_deferred_starts_leave_the_tasks_retries_for_a_later_failure(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = store.update(_due_task(store).id, max_retries=1)
+    occurrence = f"schedule:{task.next_run_at}"
+    _failed_claim(store, task, error_code="rate_limited")
+    [deferred] = _pending_retries(store, task.id)
+    assert deferred.trigger_key == f"retry:1:{occurrence}"
+
+    # Once the limit lifts the start fails for another reason: the task's one retry is left.
+    failed = _fail_waiting_try(store, deferred, "launch_failed")
+    [retry] = _pending_retries(store, task.id)
+    assert (retry.trigger_key, retry.scheduled_at) == (f"retry:2:{occurrence}", failed.finished_at)
+    _fail_waiting_try(store, retry, "launch_failed")
+    assert _pending_retries(store, task.id) == []
 
 
 def test_a_retry_is_dated_after_a_run_that_failed_in_the_second_it_was_due(
@@ -3488,9 +3818,38 @@ def test_uninitialized_discovery_pages_across_workspaces(store):
     assert store.list_uninitialized_tasks() == []
 
 
+def test_deleted_task_purge_pages_are_bounded_and_leave_other_claims_free(store, monkeypatch):
+    page = store._deleted_task_purge_batch_size
+    deleted = _due_task(store, "purged")
+    other = _due_task(store, "other")
+    for index in range(2 * page + 5):
+        store.create_run(_uid(f"purged-{index}"), deleted.id, "succeeded", index)
+    assert store.delete(deleted.id, drain_history=False)
+    assert len(store.list_runs(deleted.id)[0]) == page + 5
+    claim = {"next_run_at": deleted.next_run_at + 3600, "host_id": None, "lease_seconds": 120}
+    assert store.claim_scheduled_run(deleted, now=deleted.next_run_at, **claim) is None
+    original = store._purge_deleted_task_page
+    claimed = []
+
+    def claim_between_pages(task_id, *, after=None):
+        # Runs after a page commits, inside the draining delete below.
+        if after is not None and not claimed:
+            claimed.append(store.claim_scheduled_run(other, now=other.next_run_at, **claim))
+        return original(task_id, after=after)
+
+    monkeypatch.setattr(store, "_purge_deleted_task_page", claim_between_pages)
+    assert not store.delete(deleted.id)
+    assert claimed and claimed[0] is not None
+    assert store.get(deleted.id) is None
+    assert store.list_runs(deleted.id)[0] == []
+    assert not store.delete(deleted.id)
+    assert store.purge_deleted_tasks() is None
+    assert len(store.list_runs(other.id)[0]) == 1
+
+
 def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, monkeypatch):
     # Bounded retries must each make progress without purging an unfinished dispatch claim.
-    monkeypatch.setattr(store, "_cleanup_batch_size", 2)
+    monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 2)
     with workspace_scope(31):
         task = _due_task(store, "cleanup")
         run = store.claim_scheduled_run(
@@ -3592,7 +3951,7 @@ def test_deleted_running_claim_expires_without_a_read(store, monkeypatch, fired_
 
 
 def test_deleted_cleanup_pages_past_live_claims_across_tasks(store, monkeypatch):
-    monkeypatch.setattr(store, "_cleanup_batch_size", 2)
+    monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 2)
     retained = []
     for workspace in (31, 32):
         with workspace_scope(workspace):
@@ -3646,7 +4005,7 @@ def test_deleted_cleanup_passes_failing_task_and_retries_on_next_scan(
             tasks.append(task)
     cursor = None
     if resume:
-        monkeypatch.setattr(store, "_cleanup_batch_size", 1)
+        monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 1)
         with workspace_scope(31):
             for index in range(2):
                 store.create_run(_uid(f"history-{index}"), tasks[0].id, "succeeded", index)

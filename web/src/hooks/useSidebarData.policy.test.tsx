@@ -1,3 +1,4 @@
+// Guards sidebar loading and polling policy across view changes, paging and query invalidation.
 import {
   QueryClient,
   QueryClientProvider,
@@ -43,7 +44,10 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
   getCurrentUserId: () => identity.viewerId,
   resolveIdentity: () => identity.resolution,
 }));
-vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: () => true }));
+const stream = vi.hoisted(() => ({ connected: true }));
+vi.mock("./useSessionUpdatesConnected", () => ({
+  useSessionUpdatesConnected: () => stream.connected,
+}));
 const fetchMock = vi.fn();
 const row = (id: string, shared = false): Conversation => ({
   id,
@@ -89,6 +93,7 @@ const response = (rows: Conversation[], more = false) => ({
   json: async () => sessionRowsPage(rows, more),
 });
 beforeEach(() => {
+  stream.connected = true;
   groupingUi = false;
   localStorage.clear();
   identity.viewerId = null;
@@ -186,6 +191,7 @@ it.each(["all", "shared"] as const)(
 
 it("stops polling on unmount and separates polling disablement from entry and explicit loading", async () => {
   vi.useFakeTimers();
+  stream.connected = false;
   config = { ...config, mineRefreshMs: false, sharedRefreshMs: 1000 };
   view = "all";
   const { result, rerender } = renderHook(useSidebarData, { wrapper });

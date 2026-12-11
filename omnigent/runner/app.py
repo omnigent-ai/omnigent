@@ -86,6 +86,8 @@ from omnigent.native.native_coding_agents import (
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
+from omnigent.runner.acp_model_options import forget_delivered as forget_acp_model_options
+from omnigent.runner.acp_model_options import report_acp_model_options
 from omnigent.runner.acp_subagent_sessions import (
     _chain_acp_subagent_post,
     _complete_acp_subagent_child,
@@ -248,6 +250,7 @@ from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
+_CATCH_UP_ACCEPTED_RERUNS = itertools.count(1)
 _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-bridge-notify")
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
@@ -8145,6 +8148,20 @@ def create_runner_app(
                                     )
                                     continue
 
+                                if _evt_type == "harness.model_options":
+                                    # An ACP agent's own model list, kept by the
+                                    # server for the session's picker. Never relayed.
+                                    _advertised = event.get("models")
+                                    if isinstance(_advertised, list):
+                                        # Detached: the turn does not wait for it.
+                                        report_acp_model_options(
+                                            server_client,
+                                            session_id=conv_id,
+                                            models=_advertised,
+                                            background=_background_tasks,
+                                        )
+                                    continue
+
                                 if _evt_type == "subagent.started":
                                     # A harness reported spawning a sub-agent; mint
                                     # a child session so it shows in the Subagents
@@ -10202,6 +10219,8 @@ def create_runner_app(
         # below (which skips native harnesses entirely).
         # A server that rejected the background flag may have been upgraded.
         background_reports.resume()
+        # A restarted server lost the ACP model lists it was sent.
+        forget_acp_model_options()
         if resource_registry is not None:
             try:
                 resource_registry.resync_session_statuses()
@@ -10257,6 +10276,18 @@ def create_runner_app(
                     and new_items
                     and new_items[-1].get("role") == "user"
                 ):
+                    if (
+                        _message_already_taken(
+                            session_id, {"persisted_item_id": new_items[-1].get("id")}
+                        )
+                        is not None
+                    ):
+                        _logger.info(
+                            "catch-up re-run of an input this runner already accepted: "
+                            "session_id=%s count=%d",
+                            session_id,
+                            next(_CATCH_UP_ACCEPTED_RERUNS),
+                        )
                     _begin_turn_slot(session_id)
                     _publish_turn_status(session_id, "running")
                     agent_id = _session_agent_ids.get(session_id)

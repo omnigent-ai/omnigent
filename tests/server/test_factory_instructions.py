@@ -218,3 +218,19 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     launch = await _launch_text(conversation.id)
     provider_less = await _launch_text("conv_never_initialized")
     assert launch == (f"{provider_less}\n\n{expected}" if enabled else provider_less)
+
+
+async def test_the_factory_provider_reads_the_spaces_gate_at_each_use(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app = _app(db_uri, tmp_path, "factory")
+    async with app.router.lifespan_context(app):
+        [provider] = [
+            p
+            for p in session_instructions._providers
+            if isinstance(p, FactoryInstructionsProvider)
+        ]
+        app.state.spaces_available = lambda: True
+        assert provider._spaces_on() is True
+        app.state.spaces_available = lambda: False
+        assert provider._spaces_on() is False

@@ -2757,8 +2757,10 @@ async def test_external_subagent_start_is_idempotent_on_subagent_id(
     assert len(children) == 1
 
 
+@pytest.mark.parametrize("archived", [False, True])
 async def test_external_subagent_start_adopts_unlabeled_title_collision(
     client: httpx.AsyncClient,
+    archived: bool,
 ) -> None:
     """
     Redelivery adopts (and heals) an existing child row that carries the
@@ -2772,7 +2774,8 @@ async def test_external_subagent_start_adopts_unlabeled_title_collision(
     ``NameAlreadyExistsError`` became a 500, and after retry exhaustion
     the forwarder parked the sub-agent — it silently never appeared in
     the rail. The handler must adopt the row by title, re-stamp its
-    labels, and return its id instead.
+    labels, and return its id instead. An archived row still holds its
+    title in the unique index, so it's adopted the same way and stays archived.
     """
     agent = await create_test_agent(client)
     parent = await _create_session(
@@ -2795,35 +2798,130 @@ async def test_external_subagent_start_adopts_unlabeled_title_collision(
     )
     assert seeded.status_code == 201, seeded.text
     seeded_id = seeded.json()["id"]
+    if archived:
+        archive = await client.patch(f"/v1/sessions/{seeded_id}", json={"archived": True})
+        assert archive.status_code == 200, archive.text
 
-    payload = {
-        "type": "external_subagent_start",
-        "data": {
-            "subagent_id": "a5c7effac5a9a35ab",
-            "agent_type": "Explore",
-            "description": "Trace the auth flow",
-            "tool_use_id": "toolu_016PwCnwmHv8h7kVpWLVd9YX",
-        },
-    }
-    resp = await client.post(f"/v1/sessions/{parent['id']}/events", json=payload)
+    resp = await client.post(f"/v1/sessions/{parent['id']}/events", json=_EXPLORE_SUBAGENT_START)
     # 200/202, NOT 500 — the duplicate-title collision must be adopted,
     # not escape as an unhandled NameAlreadyExistsError.
     assert resp.status_code in (200, 202), f"unexpected status {resp.status_code}: {resp.text}"
     assert resp.json()["child_session_id"] == seeded_id
 
     children = (await client.get(f"/v1/sessions/{parent['id']}/child_sessions")).json()["data"]
-    # Exactly one child: adoption must not mint a sibling row.
-    assert len(children) == 1
-    child = children[0]
-    assert child["id"] == seeded_id
+    # Adoption must not mint a sibling row; the rail lists live children only.
+    assert [child["id"] for child in children] == ([] if archived else [seeded_id])
+    child = (await client.get(f"/v1/sessions/{seeded_id}")).json()
+    assert child["archived"] is archived
     # Labels are healed so the NEXT delivery resolves via the fast
     # label lookup instead of re-tripping the unique index.
     assert child["labels"]["omnigent.claude_native.subagent_id"] == "a5c7effac5a9a35ab"
     assert child["labels"]["omnigent.claude_native.description"] == "Trace the auth flow"
 
-    # Redelivery now takes the label-lookup path to the same id.
-    again = await client.post(f"/v1/sessions/{parent['id']}/events", json=payload)
+    again = await client.post(f"/v1/sessions/{parent['id']}/events", json=_EXPLORE_SUBAGENT_START)
     assert again.json()["child_session_id"] == seeded_id
+
+
+_EXPLORE_SUBAGENT_START = {
+    "type": "external_subagent_start",
+    "data": {
+        "subagent_id": "a5c7effac5a9a35ab",
+        "agent_type": "Explore",
+        "description": "Trace the auth flow",
+        "tool_use_id": "toolu_016PwCnwmHv8h7kVpWLVd9YX",
+    },
+}
+
+
+async def test_new_subagent_start_lists_one_page_beside_archived_children(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A new sub-agent's start under a parent with more than a page of archived
+    children reads one page of live children; archived rows are read only when
+    the insert collides.
+    """
+    from omnigent.server import session_live_state
+
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.wrapper": "claude-code-native-ui"},
+    )
+    events_url = f"/v1/sessions/{parent['id']}/events"
+    for index in range(101):
+        start = {"subagent_id": f"archived-{index}", "agent_type": "Explore", "description": ""}
+        child_id = (
+            await client.post(events_url, json={"type": "external_subagent_start", "data": start})
+        ).json()["child_session_id"]
+        archive = await client.patch(f"/v1/sessions/{child_id}", json={"archived": True})
+        assert archive.status_code == 200, archive.text
+    store = session_live_state.conversation_store()
+    listed_pages: list[bool] = []
+    real_list = store.list_conversations
+
+    def counting_list(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("parent_conversation_id") == parent["id"]:
+            listed_pages.append(bool(kwargs.get("include_archived")))
+        return real_list(*args, **kwargs)
+
+    monkeypatch.setattr(store, "list_conversations", counting_list)
+
+    resp = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
+
+    assert resp.status_code in (200, 202), f"unexpected status {resp.status_code}: {resp.text}"
+    assert listed_pages == [False], f"listed pages (include_archived per page): {listed_pages}"
+
+
+async def test_external_subagent_start_conflicts_when_the_colliding_child_vanishes(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A title collision whose row is deleted before it's looked up answers a
+    retryable 409, never a 500, and the retry registers the sub-agent.
+    """
+    from omnigent.server import session_live_state
+    from omnigent.server.routes._sessions import helpers
+
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.wrapper": "claude-code-native-ui"},
+    )
+    seeded = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent["id"],
+            "title": "Explore:a5c7effac5a9a35ab",
+        },
+    )
+    assert seeded.status_code == 201, seeded.text
+    seeded_id = seeded.json()["id"]
+    loop = asyncio.get_running_loop()
+    real_lookup = helpers._find_subagent_child_by_title
+
+    def lookup_after_deletion(*args: Any, **kwargs: Any) -> Any:
+        # The colliding row is deleted between the insert's check and this lookup.
+        deletion = session_live_state.conversation_store().delete_conversation(seeded_id)
+        asyncio.run_coroutine_threadsafe(deletion, loop).result(timeout=30)
+        return real_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(helpers, "_find_subagent_child_by_title", lookup_after_deletion)
+    events_url = f"/v1/sessions/{parent['id']}/events"
+
+    resp = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
+
+    assert resp.status_code == 409, f"unexpected status {resp.status_code}: {resp.text}"
+    assert resp.json()["error"]["code"] == "conflict"
+    monkeypatch.setattr(helpers, "_find_subagent_child_by_title", real_lookup)
+    retry = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
+    assert retry.status_code in (200, 202), f"unexpected status {retry.status_code}: {retry.text}"
+    assert retry.json()["child_session_id"] != seeded_id
 
 
 async def test_external_subagent_start_idempotency_pages_beyond_first_100(
@@ -14034,8 +14132,10 @@ async def test_external_antigravity_subagent_start_title_survives_a_colon_in_the
     assert child["labels"]["omnigent.antigravity_native.agent_role"] == "Review: routing and auth"
 
 
+@pytest.mark.parametrize("archived", [False, True])
 async def test_external_codex_subagent_start_adopts_unlabeled_title_collision(
     client: httpx.AsyncClient,
+    archived: bool,
 ) -> None:
     """
     Codex re-registration adopts an existing child row that carries the
@@ -14045,7 +14145,8 @@ async def test_external_codex_subagent_start_adopts_unlabeled_title_collision(
     between ``create_conversation`` and ``set_labels`` leaves a row the
     label-based recovery lookup can't see, so without the title
     fallback every redelivery re-trips the ``(parent, title)`` unique
-    index and 500s forever.
+    index and 500s forever. An archived row is adopted the same way and
+    stays archived.
     """
     agent = await create_test_agent(client)
     parent = await _create_session(
@@ -14065,6 +14166,9 @@ async def test_external_codex_subagent_start_adopts_unlabeled_title_collision(
     )
     assert seeded.status_code == 201, seeded.text
     seeded_id = seeded.json()["id"]
+    if archived:
+        archive = await client.patch(f"/v1/sessions/{seeded_id}", json={"archived": True})
+        assert archive.status_code == 200, archive.text
 
     resp = await client.post(
         f"/v1/sessions/{parent['id']}/events",
@@ -14082,14 +14186,13 @@ async def test_external_codex_subagent_start_adopts_unlabeled_title_collision(
     assert resp.json()["child_session_id"] == seeded_id
 
     children = (await client.get(f"/v1/sessions/{parent['id']}/child_sessions")).json()["data"]
-    # Exactly one child: adoption must not mint a sibling row.
-    assert len(children) == 1
-    assert children[0]["id"] == seeded_id
+    # Adoption must not mint a sibling row; the rail lists live children only.
+    assert [child["id"] for child in children] == ([] if archived else [seeded_id])
+    child = (await client.get(f"/v1/sessions/{seeded_id}")).json()
+    assert child["archived"] is archived
     # Thread-id label is healed so future deliveries resolve via the
     # normal label lookup.
-    assert (
-        children[0]["labels"]["omnigent.codex_native.subagent_thread_id"] == "thread_child_gamma"
-    )
+    assert child["labels"]["omnigent.codex_native.subagent_thread_id"] == "thread_child_gamma"
 
     # Redelivery now takes the label-lookup path to the same id.
     again = await client.post(

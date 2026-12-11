@@ -3190,6 +3190,35 @@ describe("PullRequestPanel", () => {
 describe("on the new pull request page", () => {
   beforeEach(() => pageV2.set(true));
 
+  it("shows the diff size and file count from the PR's first read, before its files load", () => {
+    Object.assign(state.info!.data!.pr!, { additions: 120, deletions: 7, changed_files: 4 });
+    state.changes = { data: undefined, isLoading: true, error: null, isFetching: true };
+    renderPanel();
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("4");
+    const overview = screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview).getByText("+120")).toBeVisible();
+    expect(within(overview).getByText("−7")).toBeVisible();
+  });
+
+  it("keeps GitHub's totals once the files load, and sums the files where a host has none", () => {
+    Object.assign(state.info!.data!.pr!, { additions: 120, deletions: 7, changed_files: 4 });
+    renderPanel();
+    // The two listed files sum to +4 −1; the PR's own totals win.
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("4");
+    const overview = () => screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview()).getByText("+120")).toBeVisible();
+    expect(within(overview()).queryByText("+4")).toBeNull();
+    cleanup();
+
+    delete state.info!.data!.pr!.additions;
+    delete state.info!.data!.pr!.deletions;
+    delete state.info!.data!.pr!.changed_files;
+    renderPanel();
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("2");
+    expect(within(overview()).getByText("+4")).toBeVisible();
+    expect(within(overview()).getByText("−1")).toBeVisible();
+  });
+
   it("opens the Link a PR field in the empty state's place, not the picker", async () => {
     const user = userEvent.setup();
     state.access = 2;
@@ -4548,6 +4577,54 @@ describe("on the new pull request page", () => {
       expect(screen.getByRole("link", { name: "Open on GitHub" })).toHaveAttribute("href", PR);
       expect(screen.queryByRole("button", { name: "Add a comment…" })).toBeNull();
     });
+  });
+
+  it("keeps the PR and a half-written comment through a read that comes back without it", async () => {
+    state.realPrHooks = true;
+    const url = state.info!.data!.pr!.url;
+    const loaded = {
+      ...state.info!.data!,
+      selected_pr_url: url,
+      capabilities: {
+        account_switching: true,
+        base_remote_selection: true,
+        line_counts: true,
+        linked_pr_diff: true,
+        comment_posting: true,
+      },
+    };
+    // What the host answers once `gh pr view` fails, as when gh is rate limited: its account
+    // still checks out, but the repository didn't open.
+    const account = { login: "octocat", host: "github.com", active: true, state: "success" };
+    const unopened = { ...loaded, authenticated: false, accounts: [account], pr: null };
+    let answer: object = loaded;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response(JSON.stringify(answer)))),
+    );
+    const { client } = renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+    const box = await screen.findByRole("textbox", { name: "New PR comment" });
+    fireEvent.change(box, { target: { value: "Looks good once CI passes" } });
+
+    answer = unopened;
+    await act(() => client.refetchQueries({ queryKey: ["pr-page-github-info", "conv_1"] }));
+
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("alert")
+          .some((alert) =>
+            /^Couldn’t update this pull request: .+ Showing what was loaded before\.$/.test(
+              alert.textContent ?? "",
+            ),
+          ),
+      ).toBe(true),
+    );
+    expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+    // The same editor, never remounted: a restored copy would be a new node.
+    expect(screen.getByRole("textbox", { name: "New PR comment" })).toBe(box);
+    expect(box).toHaveValue("Looks good once CI passes");
   });
 
   it("keeps a half-written comment when the page switches", async () => {

@@ -115,6 +115,8 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         STAGES_SETTING: LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
+        REVIEWER_SETTING: LEVEL_MANAGE,
+        EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
         RETIRED_SETTING: LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
@@ -158,6 +160,11 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     """The Factory settings in a project's *config*, or ``{}`` when it has none."""
     settings = config.get(FACTORY_CONFIG_KEY)
     return dict(settings) if isinstance(settings, dict) else {}
+
+
+def home_space_id_or_none(value: object) -> str | None:
+    """*value* as the stored Home space ID, or ``None`` when unset or not a valid ID."""
+    return value if isinstance(value, str) and _SPACE_ID.fullmatch(value) else None
 
 
 @dataclass
@@ -287,7 +294,7 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
-    if key == HOME_SPACE_SETTING and not (isinstance(value, str) and _SPACE_ID.fullmatch(value)):
+    if key == HOME_SPACE_SETTING and home_space_id_or_none(value) is None:
         raise _invalid("home_space_id must be a space id")
     if key == MAX_CONCURRENT_HELPERS_SETTING:
         return validate_max_concurrent_helpers(value)
@@ -491,16 +498,18 @@ class SqlAlchemyFactorySettingsStore:
         changes: Mapping[str, Any],
         actor_level: int | None = None,
         expected_config: Mapping[str, Any] | None = None,
+        authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
         The owner, the locked row's ``user_id`` and never a level, may change any key,
         so a Manager can't change an owner-only one. Anyone else needs *actor_level*,
         their level in the project as the caller resolved it, to reach each key's level
-        in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. Turning
-        ``enabled`` on also creates the project's Lead when it has none, in the same
-        transaction. The first enable discards settings accepted before owner opt-in;
-        other settings writes require an existing Lead.
+        in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. An
+        *authorize* callback may recheck live access on the locked write connection.
+        Turning ``enabled`` on also creates the project's Lead when it has none, in the
+        same transaction. The first enable discards settings accepted before owner
+        opt-in; other settings writes require an existing Lead.
 
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
@@ -531,6 +540,8 @@ class SqlAlchemyFactorySettingsStore:
             if row is None:
                 return None
             _require_allowed(row, list(checked), actor_user_id, actor_level)
+            if authorize is not None:
+                authorize(project_entity(row), session)
             config = decode_config(row.config)
             if expected_config is not None and config != expected_config:
                 raise OmnigentError(

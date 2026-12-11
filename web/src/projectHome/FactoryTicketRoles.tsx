@@ -2,13 +2,16 @@
 // read under the viewer's own access reports it (unavailable when it can't be read),
 // and a way into its chat.
 
-import { useEffect, useMemo, useRef } from "react";
+import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, ChevronRightIcon } from "lucide-react";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
-import { fetchConversationById } from "@/hooks/useOpenSessionRow";
+import { fetchConversationById, sessionReadSucceeded } from "@/hooks/useOpenSessionRow";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
+import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
+import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import {
   factoryKeys,
   listIdentities,
@@ -27,7 +30,7 @@ import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
 
-/** How often an open ticket rereads its role sessions' status. */
+/** How often an open ticket rereads session status while HTTP polling is active. */
 const SESSION_STATUS_REFRESH_MS = 30_000;
 const LEAD_INVOLVEMENT = "Coordinates work and handles questions";
 
@@ -54,16 +57,33 @@ export function rolesBySession(page: IdentityPage | undefined): Map<string, Proj
  * access still follows.
  */
 export function useTicketSessionRow(sessionId: string | null) {
+  const reducedPolling = useReducedUiPolling();
   const queryClient = useQueryClient();
+  const connected = useSessionUpdatesConnected();
+  const streamedIds = useContext(StreamedSessionIdsContext);
   const query = useQuery({
     queryKey: ["conversation-backfill", sessionId],
+    meta: { sessionUpdates: reducedPolling === true },
     queryFn: () => fetchConversationById(sessionId!, queryClient),
     initialData: () => (sessionId ? findCachedListRow(queryClient, sessionId) : undefined),
     initialDataUpdatedAt: 0,
-    staleTime: SESSION_STATUS_REFRESH_MS,
-    refetchInterval: SESSION_STATUS_REFRESH_MS,
+    staleTime: () =>
+      reducedPolling && !sessionReadSucceeded(queryClient, sessionId)
+        ? 0
+        : SESSION_STATUS_REFRESH_MS,
+    // The server caps its watch-set; an omitted card still needs the HTTP fallback.
+    refetchInterval: (sessionQuery) =>
+      reducedPolling &&
+      connected &&
+      sessionId !== null &&
+      streamedIds.has(sessionId) &&
+      sessionQuery.state.data &&
+      sessionReadSucceeded(queryClient, sessionId) &&
+      !sessionDenied(sessionQuery.state.data, sessionQuery.state.error)
+        ? false
+        : SESSION_STATUS_REFRESH_MS,
     retry: false,
-    enabled: sessionId !== null,
+    enabled: sessionId !== null && reducedPolling !== undefined,
   });
   return { query, denied: sessionDenied(query.data, query.error) };
 }
@@ -74,20 +94,36 @@ function sessionDenied(row: unknown, error: unknown): boolean {
 }
 
 /**
- * Whether the viewer can open *sessionId* now, from reads of its own: other views'
- * writes to the session's cached row don't count as one.
+ * Whether the selected session query has read a row the viewer can open.
+ * A list row used as initial data is stale until that read succeeds.
  */
 export function useSessionReadable(sessionId: string | null): boolean {
+  const reducedPolling = useReducedUiPolling();
   const queryClient = useQueryClient();
-  const query = useQuery({
+  const { query } = useTicketSessionRow(reducedPolling ? sessionId : null);
+  const legacy = useQuery({
     queryKey: ["factory", "session-readable", sessionId],
     queryFn: async () => (await fetchConversationById(sessionId!, queryClient)) !== null,
     staleTime: SESSION_STATUS_REFRESH_MS,
     refetchInterval: SESSION_STATUS_REFRESH_MS,
     retry: false,
-    enabled: sessionId !== null,
+    enabled: reducedPolling === false && sessionId !== null,
   });
-  return query.data === true && !sessionDenied(undefined, query.error);
+  const readable = useSyncExternalStore(
+    (notify) =>
+      queryClient.getQueryCache().subscribe((event) => {
+        if (
+          event.query.queryKey[0] === "conversation-backfill" &&
+          event.query.queryKey[1] === sessionId
+        )
+          notify();
+      }),
+    () => sessionReadSucceeded(queryClient, sessionId),
+    () => false,
+  );
+  return reducedPolling
+    ? readable && Boolean(query.data)
+    : legacy.data === true && !sessionDenied(undefined, legacy.error);
 }
 
 /** One card on a ticket: a session, the role it works as, and what it did here. */

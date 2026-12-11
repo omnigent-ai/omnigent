@@ -125,6 +125,7 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
+CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -3228,8 +3229,10 @@ def augment_claude_args(
         ``--setting-sources`` exactly as the SDK executor maps it onto
         ``setting_sources``. Defaults to ``"all"``.
     :param append_system_prompt: Optional startup instructions, placed before
-        a caller-supplied inline prompt. With a caller prompt file, delivered
-        through SessionStart context so Claude reads the file in its sandbox;
+        a caller-supplied inline prompt. Fresh launches read the composed text
+        from a private file through Claude's native append-prompt file option.
+        With a caller prompt file, Omnigent instructions are delivered through
+        SessionStart context so Claude reads the caller file in its sandbox;
         a launch that resumes a conversation uses SessionStart context too.
     :param allowed_tools: Optional narrowly scoped Claude tool names to merge
         into ``--allowedTools`` without replacing the user's allowlist.
@@ -3314,6 +3317,32 @@ def augment_claude_args(
     from omnigent.harnesses.claude_native.diagnostics import augment_claude_debug_args
 
     return augment_claude_debug_args(args, bridge_dir)
+
+
+def apply_claude_launch_shell_settings(
+    bridge_dir: Path,
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    claude_args: Sequence[str],
+) -> None:
+    """Select the static shell through Claude settings without changing the terminal env."""
+    from omnigent.harnesses.claude_native.shell_stdin import (
+        claude_empty_stdin_env,
+        claude_shell_launch_env,
+    )
+
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    shell_env = claude_empty_stdin_env(
+        claude_shell_launch_env(
+            env, cwd=cwd, claude_args=claude_args, flag_env=settings.get("env", {})
+        ),
+        cwd=cwd,
+    )
+    if shell_env:
+        settings["env"] = {**settings.get("env", {}), **shell_env}
+        _write_json_file(settings_path, settings)
 
 
 def apply_claude_launch_mcp_policy(
@@ -3592,30 +3621,31 @@ _CLAUDE_RESUME_FLAGS = frozenset({"--resume", "-r", "--continue", "-c", "--from-
 def _merge_append_system_prompt(
     args: list[str], extra: str | None, *, bridge_dir: Path
 ) -> list[str]:
-    """Put ``extra`` before the caller's ``--append-system-prompt`` value.
+    """Route ``extra`` through Claude's native prompt file or SessionStart.
 
-    Claude Code keeps only the last value of the flag, so ``extra`` joins that
-    value in place, or a new flag carries it. The scan stops at a bare ``--``.
-    Caller prompt files stay in Claude's sandbox. With a file flag, deliver only
-    ``extra`` through SessionStart so older CLIs do not receive a second flag.
-    A resumed conversation can replay the system prompt recorded when it began
-    and ignore the flag, so resuming launches also use SessionStart.
+    Fresh launches pass a private file to Claude. Caller prompt files stay in
+    Claude's sandbox, and resumed conversations use SessionStart context. On
+    a fresh launch, ``extra`` precedes the caller's final inline prompt value.
 
     :param args: Claude CLI argument list to mutate-and-return.
     :param extra: Instructions Omnigent appends, e.g. the agent's instructions.
-    :param bridge_dir: Owner-only directory for generated startup context.
-    :returns: ``args`` with inline instructions merged, or the caller's
-        prompt flags intact when SessionStart carries ``extra``.
+    :param bridge_dir: Owner-only directory for generated startup files.
+    :returns: ``args`` with the appended instructions loaded from a private file
+        or SessionStart context.
     """
     startup_context = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
+    startup_prompt = bridge_dir / CLAUDE_STARTUP_PROMPT_FILE
     if not extra:
         startup_context.unlink(missing_ok=True)
+        startup_prompt.unlink(missing_ok=True)
         return args
     flag = "--append-system-prompt"
     file_flag = f"{flag}-file"
-    location: tuple[int, int] | None = None
     has_prompt_file = False
     resumes_conversation = False
+    prompt_spans: dict[int, int] = {}
+    prompt_start: int | None = None
+    caller_prompt = ""
     idx = 0
     while idx < len(args) and args[idx] != "--":
         if args[idx] == file_flag:
@@ -3624,23 +3654,42 @@ def _merge_append_system_prompt(
         elif args[idx].startswith(f"{file_flag}="):
             has_prompt_file = True
         elif args[idx].startswith(f"{flag}="):
-            location = (idx, len(flag) + 1)
+            prompt_spans[idx] = idx + 1
+            prompt_start = idx
+            caller_prompt = args[idx][len(flag) + 1 :]
         elif args[idx] == flag and idx + 1 < len(args):
-            location = (idx + 1, 0)
+            prompt_spans[idx] = idx + 2
+            prompt_start = idx
+            caller_prompt = args[idx + 1]
             idx += 1
         elif args[idx].partition("=")[0] in _CLAUDE_RESUME_FLAGS:
             resumes_conversation = True
         idx += 1
     if has_prompt_file or resumes_conversation:
+        startup_prompt.unlink(missing_ok=True)
         _write_private_file(startup_context, extra)
         return args
     startup_context.unlink(missing_ok=True)
-    if location is None:
-        args.extend([flag, extra])
-        return args
-    value_idx, offset = location
-    existing = args[value_idx][offset:]
-    args[value_idx] = args[value_idx][:offset] + (f"{extra}\n\n{existing}" if existing else extra)
+    prompt_text = f"{extra}\n\n{caller_prompt}" if caller_prompt else extra
+    _write_private_file(startup_prompt, prompt_text)
+
+    delimiter = idx
+    merged: list[str] = []
+    idx = 0
+    inserted = False
+    while idx < delimiter:
+        span_end = prompt_spans.get(idx)
+        if span_end is not None:
+            if idx == prompt_start:
+                merged.extend([file_flag, str(startup_prompt)])
+                inserted = True
+            idx = span_end
+            continue
+        merged.append(args[idx])
+        idx += 1
+    if not inserted:
+        merged.extend([file_flag, str(startup_prompt)])
+    args[:] = [*merged, *args[delimiter:]]
     return args
 
 

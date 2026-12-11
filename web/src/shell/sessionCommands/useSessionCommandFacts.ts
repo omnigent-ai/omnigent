@@ -20,6 +20,7 @@ import { isInMutedProject, isSessionMuted, useMutedProjects } from "@/lib/sessio
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { isSessionStoppable } from "@/lib/sessionStop";
 import { PinCapacityContext } from "@/lib/sidebarConfig";
+import { useFactorySessionProjectFixed } from "@/projectHome/useFactorySessionRole";
 
 import { useCommandContext } from "../commandContext";
 import { type SessionCommandFacts, sessionOwnership } from "./model";
@@ -28,6 +29,7 @@ import { type SessionCommandFacts, sessionOwnership } from "./model";
 export function useSessionCommandFacts(
   conversation: Conversation | null,
 ): SessionCommandFacts | null {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const sessionId = conversation?.id ?? null;
   const viewerId = useSidebarViewerId();
   const serverInfo = useServerInfo();
@@ -68,6 +70,7 @@ export function useSessionCommandFacts(
       // As the row decides it, so a family pinned through its leader reads as pinned.
       pinned: isSessionPinned(conversation, new Set(pinnedRows?.map((row) => row.id))),
       indentedSibling: isIndentedSibling(conversation),
+      factoryRole: hasFixedFactoryProject(conversation),
       atPinCapacity,
       pinSaving,
       unread: readState.unseen && (!active || readState.explicitlyUnread),
@@ -104,6 +107,7 @@ export function useSessionCommandFacts(
     };
   }, [
     conversation,
+    hasFixedFactoryProject,
     viewerId,
     projects,
     routedRoot,

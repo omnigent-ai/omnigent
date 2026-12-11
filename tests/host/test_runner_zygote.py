@@ -248,6 +248,7 @@ def test_zygote_loads_the_deferred_graph_once_nothing_is_pending(monkeypatch) ->
 
     monkeypatch.setattr(_zygote, "_send", _record_send)
     monkeypatch.setattr(_zygote, "_import_deferred_graph", _record_import)
+    monkeypatch.setattr(_zygote, "_DEFERRED_IMPORT_IDLE_S", 0.05)
 
     def _record_thread_check() -> None:
         order.append("thread-check")
@@ -277,6 +278,56 @@ def test_zygote_loads_the_deferred_graph_once_nothing_is_pending(monkeypatch) ->
     assert not thread.is_alive()
     # The refreeze and fork-safety check run after the import, before any later fork.
     assert order == ["reply", "import", "freeze", "thread-check", "reply"]
+
+
+def test_zygote_serves_a_request_that_follows_the_startup_ping_before_importing(
+    monkeypatch,
+) -> None:
+    """A cold host's first fork is sent once the startup ping answers; it must not queue
+    behind the deferred import."""
+    order: list[str] = []
+    real_send = _zygote._send
+
+    def _record_send(conn: socket.socket, payload: dict) -> None:
+        order.append("reply")
+        real_send(conn, payload)
+
+    imported = threading.Event()
+
+    def _record_import() -> None:
+        order.append("import")
+        imported.set()
+
+    monkeypatch.setattr(_zygote, "_send", _record_send)
+    monkeypatch.setattr(_zygote, "_import_deferred_graph", _record_import)
+    monkeypatch.setattr(_zygote, "_exit_unless_single_threaded", lambda: None)
+    monkeypatch.setattr(_zygote.gc, "freeze", lambda: None)
+    monkeypatch.setattr(_zygote, "_DEFERRED_IMPORT_IDLE_S", 0.3)
+
+    daemon_side, zygote_side = socket.socketpair()
+    server = _ZygoteServer(zygote_side)
+    thread = threading.Thread(target=server.serve, daemon=True)
+    thread.start()
+    replies = daemon_side.makefile("r")
+    try:
+        daemon_side.sendall(b'{"cmd": "ping"}\n')
+        assert json.loads(replies.readline()) == {"pong": True}
+        # Nothing was pending when the ping was answered; the next request still wins.
+        daemon_side.sendall(b'{"cmd": "ping"}\n')
+        assert json.loads(replies.readline()) == {"pong": True}
+        assert order == ["reply", "reply"]
+        # A live runner's exit-status polls must not keep the import waiting forever.
+        while not imported.is_set():
+            daemon_side.sendall(b'{"cmd": "poll", "pid": 1}\n')
+            assert "returncode" in json.loads(replies.readline())
+            time.sleep(0.05)
+    finally:
+        replies.close()
+        daemon_side.close()
+        thread.join(timeout=5)
+
+    assert order[:2] == ["reply", "reply"]
+    assert order.count("import") == 1
 
 
 def test_failed_deferred_preload_does_not_stop_the_zygote(monkeypatch) -> None:
@@ -314,6 +365,7 @@ def test_threaded_deferred_preload_preserves_children_and_refuses_new_forks(
             f"    Path({str(marker)!r}).write_text(str(next(iter(server._live))))",
             # The real server is the subject; the optional import is the fault boundary.
             "z._import_deferred_graph = preload_with_thread",
+            "z._DEFERRED_IMPORT_IDLE_S = 0.05",
             "sock = socket.socket(fileno=int(os.environ[z.ZYGOTE_CONTROL_FD_ENV_VAR]))",
             "server = z._ZygoteServer(sock)",
             "server.serve()",

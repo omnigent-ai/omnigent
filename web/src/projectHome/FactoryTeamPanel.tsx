@@ -1,37 +1,112 @@
 // A Factory project's team beside its board: the Lead and the active roles, each opening
 // its session. Editing the team opens the Team dialog, which keeps its own permissions.
 
-import { useEffect, useRef } from "react";
-import { useQuery } from "@tanstack/react-query";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useSyncExternalStore,
+  type MouseEvent,
+} from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, UserPlusIcon, XIcon } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import type { Conversation } from "@/hooks/useConversations";
+import { getSessionState } from "@/hooks/useSessionState";
 import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { latestErrorFromLabels } from "@/lib/sessionError";
+import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
+import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
   "cursor-pointer hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
 
+function useTeamSessionStatus(sessionId: string | null): string {
+  const client = useQueryClient();
+  const cache = client.getQueryCache();
+  const subscribe = useCallback(
+    (onChange: () => void) =>
+      cache.subscribe(({ query }) => {
+        const root = query.queryKey[0];
+        if (
+          LIST_ROW_QUERY_ROOTS.some((key) => key === root) ||
+          root === "pinned-conversations" ||
+          (root === "conversation-backfill" && query.queryKey[1] === sessionId)
+        ) {
+          onChange();
+        }
+      }),
+    [cache, sessionId],
+  );
+  return useSyncExternalStore(subscribe, () => {
+    if (!sessionId) return "Unknown";
+    let latest: Conversation | undefined;
+    let latestRead = -1;
+    for (const query of cache.getAll()) {
+      if (!query.isActive()) continue;
+      const root = query.queryKey[0];
+      let row: Conversation | undefined;
+      if (LIST_ROW_QUERY_ROOTS.some((key) => key === root)) {
+        row = (query.state.data as ConversationsInfiniteData | undefined)?.pages
+          .flatMap((page) => page.data)
+          .find((item) => item.id === sessionId);
+      } else if (root === "pinned-conversations") {
+        row = (
+          query.state.data as { conversations: Conversation[] } | undefined
+        )?.conversations.find((item) => item.id === sessionId);
+      } else if (root === "conversation-backfill" && query.queryKey[1] === sessionId) {
+        row = query.state.data as Conversation | undefined;
+      } else {
+        continue;
+      }
+      if (!row && !(root === "conversation-backfill" && query.queryKey[1] === sessionId)) continue;
+      if (query.state.status !== "success" || !row) return "Unknown";
+      if (
+        typeof row.pending_elicitations_count !== "number" ||
+        typeof row.background_work_running !== "boolean" ||
+        (root === "conversation-backfill" && row.blocked_on === undefined)
+      )
+        continue;
+      const readAt = query.state.dataUpdatedAt;
+      if (readAt < latestRead) continue;
+      latestRead = readAt;
+      latest = row;
+    }
+    if (!latest) return "Unknown";
+    const state = getSessionState(latest, latestErrorFromLabels(latest.labels, latest.host_online));
+    if (state?.kind === "awaiting") return "Needs response";
+    if (state?.kind === "running") return state.background ? "Running in background" : "Running";
+    if (state?.kind === "error") return "Failed";
+    if (state?.kind === "disconnected") return "Disconnected";
+    return latest.status === "idle" ? "Idle" : "Unknown";
+  });
+}
+
 export function FactoryTeamPanel({
   projectId,
-  owner,
-  reviewWorkflow,
+  reviewerSetupNeeded,
   focusOnOpen,
   onClose,
   onEditTeam,
+  onOpenSession,
 }: {
   projectId: string;
-  owner: boolean;
-  /** Whether the project hands tickets to a reviewer automatically, whose status shows here. */
-  reviewWorkflow: boolean;
+  /** Whether tickets enter review with no reviewer set, which the panel points to fixing. */
+  reviewerSetupNeeded: boolean;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
-  /** Opens the Team dialog, on *memberId* when given. */
+  /** Opens the Team dialog, on *memberId* or `TEAM_ROUTING` when given. */
   onEditTeam: (memberId?: string) => void;
+  /** Opens an active member's session beside the board. */
+  onOpenSession: (identity: ProjectIdentity) => void;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
@@ -74,22 +149,37 @@ export function FactoryTeamPanel({
         {identities.isPending && (
           <Spinner className="size-5 text-muted-foreground" aria-label="Loading team" />
         )}
+        {reviewerSetupNeeded && (
+          <section
+            aria-label="Needs attention"
+            className="flex items-start gap-2 rounded-md border p-3 text-sm"
+          >
+            <AttentionDot className="mt-1.5" />
+            <div className="flex min-w-0 flex-col items-start gap-2">
+              <p>
+                <span className="font-medium">{reviewerEmptyStateText(true)}.</span>{" "}
+                <span className="text-muted-foreground">
+                  Reviews won’t be handed off until you pick a reviewer.
+                </span>
+              </p>
+              <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
+                Choose reviewer
+              </Button>
+            </div>
+          </section>
+        )}
         {identities.data !== undefined && (
           <ul aria-label="Team members" className="flex flex-col gap-1">
             {members.map((identity) => (
               <li key={identity.id}>
-                <TeamMemberRow identity={identity} onOpenInTeam={() => onEditTeam(identity.id)} />
+                <TeamMemberRow
+                  identity={identity}
+                  onOpenInTeam={() => onEditTeam(identity.id)}
+                  onOpenSession={() => onOpenSession(identity)}
+                />
               </li>
             ))}
           </ul>
-        )}
-        {reviewWorkflow && identities.data !== undefined && (
-          <FactoryReviewerStatus
-            projectId={projectId}
-            owner={owner}
-            reviewWorkflow
-            label="Agent review"
-          />
         )}
       </div>
     </div>
@@ -99,11 +189,15 @@ export function FactoryTeamPanel({
 function TeamMemberRow({
   identity,
   onOpenInTeam,
+  onOpenSession,
 }: {
   identity: ProjectIdentity;
   onOpenInTeam: () => void;
+  onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
+  const status = useTeamSessionStatus(sessionId);
+  const statusId = useId();
   const name = (
     <>
       <FactoryAvatar name={identity.name} colorKey={identity.id} />
@@ -123,9 +217,34 @@ function TeamMemberRow({
       </button>
     );
   }
+  function openBesideBoard(event: MouseEvent<HTMLAnchorElement>) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+      return;
+    event.preventDefault();
+    onOpenSession();
+  }
   return (
-    <Link to={`/c/${encodeURIComponent(sessionId)}`} className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}>
+    <Link
+      to={`/c/${encodeURIComponent(sessionId)}`}
+      className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}
+      aria-label={identity.name}
+      aria-describedby={statusId}
+      title="Open session"
+      onClick={openBesideBoard}
+    >
       {name}
+      {status === "Needs response" ? (
+        <Badge
+          id={statusId}
+          className="shrink-0 border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning"
+        >
+          {status}
+        </Badge>
+      ) : (
+        <span id={statusId} className="shrink-0 text-xs text-muted-foreground">
+          {status}
+        </span>
+      )}
       <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
     </Link>
   );

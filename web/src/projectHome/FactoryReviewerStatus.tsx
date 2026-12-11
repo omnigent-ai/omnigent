@@ -9,7 +9,6 @@ import {
   writeErrorMessage,
   type IdentityPage,
 } from "@/lib/factoryApi";
-import { cn } from "@/lib/utils";
 import {
   REVIEWER_HANDOFF_MISSING_MESSAGE,
   reviewerAssignmentSupported,
@@ -22,8 +21,25 @@ function configuredReviewerIds(page: IdentityPage): string[] {
   return page.reviewer_identity_id ? [page.reviewer_identity_id] : [];
 }
 
-export function hasReviewWorkflow(reviewStage: string | null | undefined): boolean {
-  return reviewStage !== null && reviewStage !== undefined;
+/** For owner-only setup surfaces: whether tickets enter review with nobody to review. */
+export function useReviewerSetupNeeded(
+  projectId: string | null,
+  owner: boolean,
+  reviewWorkflow: boolean,
+): boolean {
+  const enabled = projectId !== null && owner && reviewWorkflow;
+  const identities = useQuery({
+    queryKey: factoryKeys.identities(projectId ?? ""),
+    queryFn: () => listIdentities(projectId as string),
+    enabled,
+  });
+  const page = identities.data;
+  return (
+    enabled &&
+    page !== undefined &&
+    reviewerAssignmentSupported(page) &&
+    configuredReviewerIds(page).length === 0
+  );
 }
 
 function configuredReviewerText(identityIds: string[], names: string[]): string {
@@ -37,23 +53,18 @@ export function FactoryReviewerStatus({
   repair = false,
   reviewWorkflow = false,
   label,
-  compact = false,
-  fetchIdentities = true,
 }: {
   projectId: string;
   owner: boolean;
   repair?: boolean;
   reviewWorkflow?: boolean;
   label: string;
-  compact?: boolean;
-  fetchIdentities?: boolean;
 }) {
   const queryClient = useQueryClient();
   const { cacheAssignment, cacheReviewers, refresh } = useTeamCache(projectId);
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
-    enabled: fetchIdentities,
   });
   const multipleReviewers = identities.data?.reviewer_identity_ids !== undefined;
   const mutationKey = [
@@ -84,21 +95,6 @@ export function FactoryReviewerStatus({
   );
   const available = page?.data.filter((identity) => !identity.retired) ?? [];
 
-  if (!fetchIdentities && page === undefined) {
-    return (
-      <section
-        aria-label={label}
-        className={cn(
-          "flex text-sm",
-          compact ? "items-center gap-2" : "flex-col gap-1 rounded-md border p-3",
-        )}
-      >
-        <span className="font-medium">{label}</span>
-        <span className="text-muted-foreground">Reviewer details in Team</span>
-      </section>
-    );
-  }
-
   if (identities.isPending) {
     return (
       <section aria-label={label} className="flex items-center gap-2 text-sm">
@@ -121,13 +117,7 @@ export function FactoryReviewerStatus({
   if (!page || !supported) return null;
 
   return (
-    <section
-      aria-label={label}
-      className={cn(
-        "flex text-sm",
-        compact ? "items-center gap-2" : "flex-col gap-1 rounded-md border p-3",
-      )}
-    >
+    <section aria-label={label} className="flex flex-col gap-1 rounded-md border p-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-medium">{label}</span>
         <span
@@ -145,7 +135,7 @@ export function FactoryReviewerStatus({
       {reviewWorkflow && identityIds.length === 0 && (
         <p className="text-muted-foreground">{REVIEWER_HANDOFF_MISSING_MESSAGE}</p>
       )}
-      {fetchIdentities && identities.isError && (
+      {identities.isError && (
         <div className="flex flex-wrap items-center gap-2" role="alert">
           <span className="text-muted-foreground">Reviewer details may be out of date.</span>
           <Button
