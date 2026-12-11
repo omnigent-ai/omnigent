@@ -1123,12 +1123,6 @@ export function FactoryTicketBoard({
     openedProjectId === projectId && (openedViewerId === null || openedViewerId === viewerId);
   const location = useLocation();
   const navigationType = useNavigationType();
-  // A bare load of the first history entry, which the router keys "default".
-  const [bareArrival] = useState(() =>
-    navigationType === "POP" && !hasTicketFilterParams(searchParams) && location.key === "default"
-      ? location.key
-      : null,
-  );
   const hasUrlFilters = hasTicketFilterParams(searchParams);
   // A link return takes the saved choice; Back and Forward show the entry's own filters.
   const restoresSaved = !hasUrlFilters && navigationType !== "POP";
@@ -1204,7 +1198,6 @@ export function FactoryTicketBoard({
   const savedFilters = savedChoice;
   // Set by each new history entry and cleared once a Back or Forward entry is handled.
   const entryChanged = useRef(true);
-  const bareArrivalPending = useRef(bareArrival !== null);
   const seenEntry = useRef<string | null>(null);
   useEffect(() => {
     // A replayed effect under StrictMode is the same entry, so it doesn't count as a new one.
@@ -1244,10 +1237,8 @@ export function FactoryTicketBoard({
       }
     } else if (navigationType === "POP" && actionsAvailable && entryChanged.current) {
       // Each Back or Forward entry is saved once, so a URL change still pending can't undo a new choice.
-      // A bare first load shows the defaults and keeps the remembered choice.
-      const bareFirstLoad =
-        bareArrivalPending.current && bareArrival === location.key && !hasUrlFilters;
-      bareArrivalPending.current = false;
+      // The router's "default" entry is the bare first load, which keeps the remembered choice.
+      const bareFirstLoad = location.key === "default" && !hasUrlFilters;
       entryChanged.current = false;
       if (!bareFirstLoad && JSON.stringify(appliedRef.current) !== JSON.stringify(savedFilters)) {
         writeSavedTicketFilters(filterKey, appliedRef.current);
@@ -1277,7 +1268,6 @@ export function FactoryTicketBoard({
     navigationType,
     ownerLost,
     requestedNeeds,
-    bareArrival,
   ]);
   const selectionAtRequest = selectionGeneration.current;
   const actions: TicketActions = actionsAvailable

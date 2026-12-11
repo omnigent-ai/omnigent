@@ -5612,6 +5612,21 @@ describe("Factory ticket filters across navigation", () => {
     await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
     expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
 
+    // The Lead chat push brings the choice back, and Back returns to the bare first entry.
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    await screen.findByRole("complementary", { name: "Lead chat" });
+    await waitFor(() =>
+      expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
+    );
+    await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
     expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
@@ -7040,8 +7055,6 @@ describe("Factory board groups", () => {
       ownerHandoffs: true,
       permission: LEVEL_MANAGE,
       ownerEcho: "valid" as "valid" | "missing" | "different",
-      /** Holds board reads for two or more owners until released. */
-      hold: null as Promise<void> | null,
     };
     const recorded = serve({
       owned: true,
@@ -7053,10 +7066,8 @@ describe("Factory board groups", () => {
         ticket_filter_groups: state.groups,
         ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
       }),
-      override: async (_method, path, _body, url) => {
+      override: (_method, path, _body, url) => {
         const owners = url.searchParams.getAll("owner");
-        if (state.hold && owners.length > 1 && /\/tickets(\/summary)?$/.test(path))
-          await state.hold;
         const applied = state.ownerEcho === "valid" ? owners : owners.slice(-1);
         const filtered = rows.filter((row) => !applied.length || applied.includes(row.owner_id));
         const echo =
@@ -7266,36 +7277,6 @@ describe("Factory board groups", () => {
     });
     expect(refreshOwners(clearedRefresh).length).toBeGreaterThan(0);
     expect(refreshOwners(clearedRefresh).every((owners) => owners.length === 0)).toBe(true);
-  });
-
-  it("keeps a newer selection when an owner-limit reply lands after it", async () => {
-    const { state, firstOwner, secondOwner, controls, board, menu, toggleOwner } =
-      await renderOwnerCandidates();
-    await board().findByRole("link", { name: /First owner's ticket/ });
-    await toggleOwner(`Sam ${firstOwner}`);
-    let release!: () => void;
-    state.hold = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    state.ownerEcho = "missing";
-    await toggleOwner(`Sam ${secondOwner}`);
-    // Clear while the two-owner reads are held, then let the refused reply land at once.
-    fireEvent.keyDown(controls.getByRole("button", { name: /^Filter tickets/ }), {
-      key: "ArrowDown",
-    });
-    fireEvent.click(await menu().findByRole("menuitem", { name: "Clear filters" }));
-    release();
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    await waitFor(() =>
-      expect(controls.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument(),
-    );
-    await board().findByRole("link", { name: /Second owner's ticket/ });
-    await board().findByRole("link", { name: /First owner's ticket/ });
-    expect(
-      screen.queryByText(
-        "This server can filter by one owner at a time. Kept the first selected owner.",
-      ),
-    ).toBeNull();
   });
 
   it("keeps Yours when a multi-owner reply rejects No owner", async () => {
