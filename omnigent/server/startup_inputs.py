@@ -80,7 +80,7 @@ _RECEIPT_TIMEOUT_S = 600.0
 # it. After that they go out in order; its receipt watch still runs to _RECEIPT_TIMEOUT_S.
 _RECEIPT_HOLD_S = 30.0
 # "<item id>:<unix time>" of the input last submitted to a native harness, so its hold
-# survives a server restart.
+# survives a server restart. Written only with saved-message delivery on.
 SENT_AT_LABEL = "omnigent.startup.sent"
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
@@ -1467,11 +1467,13 @@ class ManagedStartupInputs:
                     sent_at = time.time()
                     self._sent_at[(current_workspace_id(), session_id, item.id)] = sent_at
                     self._watch_receipt(session_id, item.id, str(pending_id))
-                    await asyncio.to_thread(
-                        self.conversations.set_labels,
-                        session_id,
-                        {SENT_AT_LABEL: f"{item.id}:{sent_at}"},
-                    )
+                    # Only with saved-message delivery: the flag-off path must add no write.
+                    if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+                        await asyncio.to_thread(
+                            self.conversations.set_labels,
+                            session_id,
+                            {SENT_AT_LABEL: f"{item.id}:{sent_at}"},
+                        )
                 # A Stop committed during delivery must remain cancelled.
                 await asyncio.to_thread(
                     self.conversations.replace_label_if,
