@@ -1102,6 +1102,11 @@ export function FactoryTicketBoard({
     setSaved({ key: filterKey, filters: readSavedTicketFilters(filterKey) });
   }
   const [ownerLimitedKey, setOwnerLimitedKey] = useState<string | null>(null);
+  const [ownerFallback, setOwnerFallback] = useState<{
+    key: string | null;
+    from: string;
+    owners: string[];
+  } | null>(null);
   // The URL's filters belong to the project and viewer the board opened for; a switch drops them.
   const [opened, setOpened] = useState({ projectId, viewerId });
   const openedProjectId = opened.projectId;
@@ -1130,10 +1135,17 @@ export function FactoryTicketBoard({
     actionsAvailable &&
     requested.owners.length > 0 &&
     ((groupingsReported && !ownerSupported) || !ownerAllowed);
+  // The owner the server could keep, applied at once; the URL catches up after the router's transition.
+  const fallbackOwners =
+    ownerFallback !== null &&
+    ownerFallback.key === filterKey &&
+    ownerFallback.from === requested.owners.join()
+      ? ownerFallback.owners
+      : null;
   const applied: TicketFilters = actionsAvailable
     ? {
         needs: requested.needs,
-        owners: ownerSupported && ownerAllowed ? requested.owners : [],
+        owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
       }
     : { owners: [] };
   const appliedRef = useRef(applied);
@@ -1146,6 +1158,7 @@ export function FactoryTicketBoard({
     (next: TicketFilters) => {
       appliedRef.current = next;
       setOwnerLimitedKey(null);
+      setOwnerFallback(null);
       replaceSearchParams(withTicketFilters(searchParamsRef.current, next));
       writeSavedTicketFilters(filterKey, next);
       setSaved({ key: filterKey, filters: next });
@@ -1153,10 +1166,13 @@ export function FactoryTicketBoard({
     [replaceSearchParams, filterKey],
   );
   const requestedNeeds = requested.needs;
+  const requestedOwnersKey = requested.owners.join();
   const savedFilters = savedChoice;
   const handledEntry = useRef<string | null>(null);
   useEffect(() => {
-    if (openedViewerId === null && viewerId !== null) {
+    if (ownerFallback !== null && ownerFallback.from !== requestedOwnersKey) {
+      setOwnerFallback(null);
+    } else if (openedViewerId === null && viewerId !== null) {
       // The board opened before identity resolved; the viewer it resolves to is its own.
       setOpened({ projectId: openedProjectId, viewerId });
     } else if (ownerLost) {
@@ -1200,6 +1216,8 @@ export function FactoryTicketBoard({
     viewerId,
     openedProjectId,
     openedViewerId,
+    ownerFallback,
+    requestedOwnersKey,
     hasUrlFilters,
     urlBelongsHere,
     actionsAvailable,
@@ -1215,10 +1233,15 @@ export function FactoryTicketBoard({
         needs: applied.needs,
         owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
         onUnsupportedOwnerFilter: () => {
-          const current = appliedRef.current;
-          // A reply for a choice the viewer has since changed is out of date.
-          if (current.owners.length < 2 || current.owners.join() !== applied.owners.join()) return;
-          applyFilters({ needs: current.needs, owners: current.owners.slice(0, 1) });
+          // A reply for owners the viewer has since changed is out of date.
+          if (
+            applied.owners.length < 2 ||
+            appliedRef.current.owners.join() !== applied.owners.join()
+          )
+            return;
+          const kept = applied.owners.slice(0, 1);
+          applyFilters({ needs: appliedRef.current.needs, owners: kept });
+          setOwnerFallback({ key: filterKey, from: applied.owners.join(), owners: kept });
           setOwnerLimitedKey(filterKey);
         },
       }
