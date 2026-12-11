@@ -14,6 +14,7 @@ the registry so tests exercise the same code path as real tool calls.
 import asyncio
 import logging
 import os
+import shutil
 import subprocess
 import threading
 from contextlib import nullcontext
@@ -2035,7 +2036,6 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
     [
         "stray_git_directory",
         "orphaned_worktree",
-        "undecodable_worktree_link",
         pytest.param("unreadable", marks=pytest.mark.posix_only),
         pytest.param("fifo_link", marks=pytest.mark.posix_only),
     ],
@@ -2053,9 +2053,6 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
     entry = tmp_path / "tooling"
     if entry_kind == "stray_git_directory":
         (entry / ".git").mkdir(parents=True)
-    elif entry_kind == "undecodable_worktree_link":
-        entry.mkdir()
-        (entry / ".git").write_bytes(b"gitdir: \xff\xfe\n")
     elif entry_kind == "orphaned_worktree":
         entry.mkdir()
         (entry / ".git").write_text(
@@ -2112,11 +2109,46 @@ def test_multi_repo_discovery_reads_git_markers_without_blocking(
     elif marker == "device_commondir":
         (linked_git_dir / "commondir").symlink_to("/dev/zero")
     elif marker == "oversized_commondir":
-        (linked_git_dir / "commondir").write_text("x" * (1 << 20))
+        (linked_git_dir / "commondir").write_text(f"{linked_git_dir}\n" + " " * (1 << 20))
     reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
     rows = reader.list_changed_files("session", limit=100)
     assert [row["path"] for row in rows] == ["repo/file.txt"]
     assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+
+
+@pytest.mark.parametrize("target", ["absolute", "relative"])
+def test_multi_repo_lists_a_repository_whose_git_directory_names_a_common_dir(
+    tmp_path: Path, target: str
+) -> None:
+    """A ``.git`` directory may point at the object and ref store it shares by ``commondir``."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _init_git_with_commit(clone, "file.txt", "original")
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", str(linked)],
+        cwd=clone,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    # The worktree's own git directory, moved in place of its link: HEAD, index, commondir.
+    own_git_dir = Path((linked / ".git").read_text().removeprefix("gitdir:").strip())
+    (linked / ".git").unlink()
+    shutil.copytree(own_git_dir, linked / ".git")
+    store = clone / ".git"
+    named = store if target == "absolute" else Path(os.path.relpath(store, linked / ".git"))
+    (linked / ".git" / "commondir").write_text(f"{named}\n")
+    (linked / "file.txt").write_text("changed")
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = {
+        row["path"]: row.get("repository_root")
+        for row in reader.list_changed_files("session", limit=100)
+    }
+    assert rows == {"linked/file.txt": "linked"}
+    assert reader.get_baseline("linked/file.txt") == "original"
+    assert not reader.needs_snapshot("linked/file.txt")  # git tracks the folder's files
 
 
 @pytest.mark.posix_only

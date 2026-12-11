@@ -357,14 +357,16 @@ def _git_common_dir(git_root: Path) -> Path:
     """Return the Git directory shared by a repository and its worktrees."""
     git_entry = git_root / ".git"
     if git_entry.is_dir():
-        return git_entry.resolve()
-    marker = _read_git_marker(git_entry)
-    if marker is None or not marker.startswith("gitdir:"):
-        return git_entry
-    git_dir = Path(marker.removeprefix("gitdir:").strip())
-    if not git_dir.is_absolute():
-        git_dir = git_root / git_dir
-    git_dir = git_dir.resolve()
+        git_dir = git_entry.resolve()
+    else:
+        marker = _read_git_marker(git_entry)
+        if marker is None or not marker.startswith("gitdir:"):
+            return git_entry
+        git_dir = Path(marker.removeprefix("gitdir:").strip())
+        if not git_dir.is_absolute():
+            git_dir = git_root / git_dir
+        git_dir = git_dir.resolve()
+    # Either form of git directory may name the store it shares in ``commondir``.
     common_marker = _read_git_marker(git_dir / "commondir")
     if common_marker is None:
         return git_dir
