@@ -240,7 +240,21 @@ def test_operator_wrapper_requirement_stops_every_host_command(
 
     for command in (["setup"], ["update"], ["rollback"], ["login"]):
         assert dogfood.main(command) == 1
-        assert "OMNIGENT_REQUIRE_WRAPPER" in capsys.readouterr().err
+        assert "OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED=1" in capsys.readouterr().err
 
     assert started == []
     assert not (tmp_path / "home").exists()
+
+
+def test_unwrapped_opt_in_bypasses_the_guard_for_its_own_commands_only(tmp_path: Path) -> None:
+    caller = {"PATH": "/bin", "OMNIGENT_REQUIRE_WRAPPER": "1"}
+
+    assert "OMNIGENT_WRAPPER_BYPASS" not in dogfood.host_enable_environment(
+        make_config(tmp_path), caller
+    )
+    opted_in = make_config(tmp_path, OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED="1")
+    dogfood.check_wrapper_policy(opted_in, caller)
+    assert dogfood.host_enable_environment(opted_in, caller)["OMNIGENT_WRAPPER_BYPASS"] == "1"
+    assert "OMNIGENT_WRAPPER_BYPASS" not in dogfood.host_enable_environment(
+        opted_in, {"PATH": "/bin"}
+    )

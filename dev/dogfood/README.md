@@ -33,7 +33,10 @@ code under a running host.
 
 A host from a CLI wrapper runs the wrapper's own omnigent, so the dogfood host
 runs without one. Set `OMNIGENT_DOGFOOD_WRAPPER_COMMAND` only for a wrapper that
-can run a given checkout's code. If `OMNIGENT_REQUIRE_WRAPPER` is set, setup stops.
+can run a given checkout's code. Where an operator sets `OMNIGENT_REQUIRE_WRAPPER`,
+setup stops and explains what a host run from source drops. Set
+`OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED=1` to go ahead anyway. The script then passes
+`OMNIGENT_WRAPPER_BYPASS=1` to its own omnigent commands only; it never exports it.
 
 ## Commands
 
@@ -90,6 +93,7 @@ state afterwards.
 | `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` | `900` | Seconds to wait for running turns before restarting. |
 | `OMNIGENT_DOGFOOD_HEALTH_TIMEOUT` | `120` | Seconds for the new host to come online before rolling back. |
 | `OMNIGENT_DOGFOOD_RESUME` | `1` | Opt the host into interrupted-turn recovery. |
+| `OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED` | `0` | Run the host from source where `OMNIGENT_REQUIRE_WRAPPER` is set. |
 
 `OMNIGENT_DATABRICKS_ORG_PIN` and other variables `omnigent host enable` already
 persists are taken from the environment you run `setup` or `update` in.

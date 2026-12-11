@@ -64,6 +64,7 @@ class Config:
     drain_timeout: float
     health_timeout: float
     resume: bool
+    allow_unwrapped: bool
 
     @property
     def repo(self) -> Path:
@@ -110,6 +111,10 @@ SETTINGS: dict[str, tuple[str, str]] = {
     "OMNIGENT_DOGFOOD_DRAIN_TIMEOUT": ("900", "Seconds to wait for running turns."),
     "OMNIGENT_DOGFOOD_HEALTH_TIMEOUT": ("120", "Seconds for the new host to come online."),
     "OMNIGENT_DOGFOOD_RESUME": ("1", "Opt the host into interrupted-turn recovery (1/0)."),
+    "OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED": (
+        "0",
+        "Run the host from source where OMNIGENT_REQUIRE_WRAPPER is set (1/0).",
+    ),
 }
 
 
@@ -178,6 +183,7 @@ def load_config(environ: Mapping[str, str]) -> Config:
         drain_timeout=drain_timeout,
         health_timeout=health_timeout,
         resume=_truthy(get("OMNIGENT_DOGFOOD_RESUME")),
+        allow_unwrapped=_truthy(get("OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED")),
     )
 
 
@@ -211,6 +217,9 @@ def host_enable_environment(config: Config, environ: Mapping[str, str]) -> dict[
     env.pop("VIRTUAL_ENV", None)
     if config.wrapper_command:
         env["OMNIGENT_WRAPPER_COMMAND"] = config.wrapper_command
+    if wrapper_required(environ) and config.allow_unwrapped:
+        # Only these omnigent calls pass the guard; nothing is exported globally.
+        env["OMNIGENT_WRAPPER_BYPASS"] = "1"
     return env
 
 
@@ -799,13 +808,24 @@ def lingering() -> bool:
     return result.returncode != 0 or result.stdout.strip() == "Linger=yes"
 
 
-def check_wrapper_policy(environ: Mapping[str, str]) -> None:
-    """Refuse to run a host from a checkout where an operator requires the CLI wrapper."""
-    if _truthy(environ.get("OMNIGENT_REQUIRE_WRAPPER", "")):
-        raise DogfoodError(
-            "OMNIGENT_REQUIRE_WRAPPER is set: an operator requires the CLI wrapper here, "
-            "so a host from a checkout isn't allowed. Ask whoever manages this machine."
-        )
+def wrapper_required(environ: Mapping[str, str]) -> bool:
+    return _truthy(environ.get("OMNIGENT_REQUIRE_WRAPPER", ""))
+
+
+UNWRAPPED_EXPLANATION = (
+    "OMNIGENT_REQUIRE_WRAPPER is set: whoever manages this machine runs omnigent through\n"
+    "a CLI wrapper. A dogfood host runs from source without that wrapper, so it drops\n"
+    "whatever the wrapper sets up before omnigent starts (for example its own omnigent\n"
+    "build, its server default, sign-in and harness tool setup). To run it anyway, set\n"
+    "OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED=1. The script then passes OMNIGENT_WRAPPER_BYPASS=1\n"
+    "to its own omnigent commands only."
+)
+
+
+def check_wrapper_policy(config: Config, environ: Mapping[str, str]) -> None:
+    """Stop where an operator requires the wrapper, unless the user opted in."""
+    if wrapper_required(environ) and not config.allow_unwrapped:
+        raise DogfoodError(UNWRAPPED_EXPLANATION)
 
 
 def check_tools(config: Config) -> list[str]:
@@ -1081,7 +1101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"{name}={environ.get(name, default)!s:<28} {text}")
             return 0
         if args.command in {"setup", "update", "rollback", "login"}:
-            check_wrapper_policy(environ)
+            check_wrapper_policy(config, environ)
         if args.command in {"update", "rollback"} and not args.foreground:
             if not config.server:
                 raise DogfoodError("Run setup first (OMNIGENT_DOGFOOD_SERVER is not set).")
