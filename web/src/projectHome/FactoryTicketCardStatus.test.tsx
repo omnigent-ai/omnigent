@@ -78,12 +78,12 @@ function stubNetwork({
   return comments;
 }
 
-function renderCard(ticket: Ticket) {
+function renderCard(ticket: Ticket, { canEdit = true }: { canEdit?: boolean } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <CardStatusProvider projectId="project" enabled visible>
+        <CardStatusProvider projectId="project" enabled visible canEdit={canEdit}>
           <ul>
             <TicketCard ticket={ticket} unread={false} cancelled={false} selected={false} />
           </ul>
@@ -115,7 +115,7 @@ describe("ticket card stall note", () => {
     await waitFor(() => expect(comments).toHaveLength(1));
     expect(comments[0]).toEqual({
       url: expect.stringContaining("/tickets/ticket-stuck/comments"),
-      text: `@Lead ${WAKE_TEXT}`,
+      text: `@Lead\n${WAKE_TEXT}`,
     });
   });
 
@@ -135,7 +135,7 @@ describe("ticket card stall note", () => {
     expect(comments).toHaveLength(0);
     fireEvent.click(wake);
     await waitFor(() => expect(comments).toHaveLength(1));
-    expect(comments[0].text).toBe(`@Product Manager ${WAKE_TEXT}`);
+    expect(comments[0].text).toBe(`@Product Manager\n${WAKE_TEXT}`);
   });
 
   it("lets Wake be sent again after a rejected comment", async () => {
@@ -151,8 +151,8 @@ describe("ticket card stall note", () => {
     fireEvent.click(screen.getByRole("button", { name: "Wake the Lead" }));
     expect(await screen.findByText("Wake sent to the Lead")).toBeInTheDocument();
     expect(comments.map((comment) => comment.text)).toEqual([
-      `@Lead ${WAKE_TEXT}`,
-      `@Lead ${WAKE_TEXT}`,
+      `@Lead\n${WAKE_TEXT}`,
+      `@Lead\n${WAKE_TEXT}`,
     ]);
   });
 
@@ -181,7 +181,7 @@ describe("ticket card stall note", () => {
           client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
         >
           <MemoryRouter>
-            <CardStatusProvider projectId="project" enabled visible>
+            <CardStatusProvider projectId="project" enabled visible canEdit>
               <ul>
                 <TicketCard ticket={ticket} unread={false} cancelled={false} selected={false} />
               </ul>
@@ -215,6 +215,18 @@ describe("ticket card stall note", () => {
     ).toBeInTheDocument();
     const wake = screen.getByRole("button", { name: "Wake" });
     expect(wake).toBeDisabled();
+    fireEvent.click(wake);
+    expect(comments).toHaveLength(0);
+  });
+
+  it("shows the stall note to a read-only viewer, with Wake disabled and nothing sent", async () => {
+    const comments = stubNetwork();
+    renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }), {
+      canEdit: false,
+    });
+    expect(screen.getByText("Stalled · no one on this for 2h")).toBeInTheDocument();
+    const wake = await screen.findByRole("button", { name: "Wake the Lead" });
+    await waitFor(() => expect(wake).toBeDisabled());
     fireEvent.click(wake);
     expect(comments).toHaveLength(0);
   });
