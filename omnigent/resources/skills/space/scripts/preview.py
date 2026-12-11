@@ -436,122 +436,163 @@ def run_combination(
             "sync_height": sync_height,
         }
         checks: list[Check] = []
-        sync_height()
-        for index, step in enumerate(steps):
-            if frame_page.is_detached():
-                # A space that navigated its frame away has no frame left to read or drive.
+        try:
+            sync_height()
+            for index, step in enumerate(steps):
+                if frame_page.is_detached():
+                    # A space that navigated its frame away has no frame left to read or drive.
+                    checks.append(
+                        Check(
+                            f"step {index}: the space frame is still attached",
+                            False,
+                            "the space navigated its frame away",
+                        )
+                    )
+                    break
+                try:
+                    checks.extend(run_step(step, index, page, frame_page, ctx))
+                except Exception as error:  # noqa: BLE001 - one failed step is one failed check
+                    checks.append(
+                        Check(f"step {index}: {next(iter(step))}", False, str(error)[:300])
+                    )
+                try:
+                    sync_height()
+                except Exception as error:  # noqa: BLE001 - the space navigated during the step
+                    checks.append(
+                        Check(
+                            f"step {index}: the space frame stayed readable",
+                            False,
+                            f"{type(error).__name__}: {str(error)[:200]}",
+                        )
+                    )
+                    break
+            # Measured on the state that is captured, after every step. A frame that navigated
+            # away cannot be measured; that is a failed check, not an error that ends the run.
+            overflow = None
+            try:
+                sync_height()
+                overflow = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
+            except Exception as error:  # noqa: BLE001 - reported as the check's detail
                 checks.append(
                     Check(
-                        f"step {index}: the space frame is still attached",
+                        "the captured state could be measured",
                         False,
-                        "the space navigated its frame away",
+                        f"{type(error).__name__}: {str(error)[:200]}",
                     )
                 )
-                break
-            try:
-                checks.extend(run_step(step, index, page, frame_page, ctx))
-            except Exception as error:  # noqa: BLE001 - one failed step is one failed check
-                checks.append(Check(f"step {index}: {next(iter(step))}", False, str(error)[:300]))
-            if not frame_page.is_detached():
-                sync_height()
-        attached = not frame_page.is_detached()
-        if attached:
-            sync_height()
-            # Measured on the state that is captured, after every step.
-            overflow = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
-            result["horizontal_overflow_px"] = overflow["overflowX"]
-            checks.append(
-                Check(
-                    "no horizontal overflow in the captured state",
-                    overflow["overflowX"] <= 0,
-                    f"{overflow['overflowX']}px",
+            if overflow is not None:
+                result["horizontal_overflow_px"] = overflow["overflowX"]
+                checks.append(
+                    Check(
+                        "no horizontal overflow in the captured state",
+                        overflow["overflowX"] <= 0,
+                        f"{overflow['overflowX']}px",
+                    )
                 )
-            )
-        page.screenshot(path=str(out / f"{label}.png"), full_page=True)
-        shots.insert(0, str(out / f"{label}.png"))
+            page.screenshot(path=str(out / f"{label}.png"), full_page=True)
+            shots.insert(0, str(out / f"{label}.png"))
 
-        reports_before_probe = page.evaluate("() => window.OmnigentPreviewHost.reports()")
-        errors_before_probe = list(console_errors)
-        if not args.skip_sandbox_check and attached:
-            probing["active"] = True
-            try:
-                probe = frame_page.evaluate(CHECK_FRAME_SCRIPT)
-            finally:
-                probing["active"] = False
-            result["sandbox_probe"] = probe
-            checks.append(
-                Check("frame origin is opaque", probe["origin"] == "null", probe["origin"])
-            )
-            checks.append(
-                Check(
-                    "fetch is blocked by the frame's CSP",
-                    probe["fetch"].startswith("rejected"),
-                    probe["fetch"],
+            reports_before_probe = page.evaluate("() => window.OmnigentPreviewHost.reports()")
+            errors_before_probe = list(console_errors)
+            probe = None
+            if not args.skip_sandbox_check and overflow is not None:
+                probing["active"] = True
+                try:
+                    probe = frame_page.evaluate(CHECK_FRAME_SCRIPT)
+                except Exception as error:  # noqa: BLE001 - reported as the check's detail
+                    checks.append(
+                        Check(
+                            "the sandbox probe ran",
+                            False,
+                            f"{type(error).__name__}: {str(error)[:200]}",
+                        )
+                    )
+                finally:
+                    probing["active"] = False
+            if probe is not None:
+                result["sandbox_probe"] = probe
+                checks.append(
+                    Check("frame origin is opaque", probe["origin"] == "null", probe["origin"])
                 )
-            )
-            checks.append(
-                Check(
-                    "localStorage throws in the sandbox",
-                    probe["localStorage"].startswith("threw"),
-                    probe["localStorage"],
+                checks.append(
+                    Check(
+                        "fetch is blocked by the frame's CSP",
+                        probe["fetch"].startswith("rejected"),
+                        probe["fetch"],
+                    )
                 )
-            )
+                checks.append(
+                    Check(
+                        "localStorage throws in the sandbox",
+                        probe["localStorage"].startswith("threw"),
+                        probe["localStorage"],
+                    )
+                )
 
-        result["reports"] = reports_before_probe
-        result["navigations"] = page.evaluate("() => window.OmnigentPreviewHost.navigations()")
-        result["calls"] = page.evaluate("() => window.OmnigentPreviewHost.log()")
-        result["received"] = page.evaluate("() => window.OmnigentPreviewHost.received()")
-        result["records_at_end"] = page.evaluate("() => window.OmnigentPreviewHost.state()")
-        result["evaluated"] = evaluated
-        result["screenshots"] = shots
-        result["page_errors"] = page_errors
-        result["console_errors"] = errors_before_probe
-        result["blocked_requests"] = egress_attempts
-        result["probe_requests"] = probe_attempts
-        result["navigation_attempts"] = navigation_attempts
-        probe_start = (
-            len(errors_before_probe) if not args.skip_sandbox_check else len(console_errors)
-        )
-        unexpected_console = unexpected_console_errors(console_errors, probe_start)
-        result["console_errors_after_probe"] = unexpected_console
-        report_errors = [
-            report
-            for report in reports_before_probe
-            if report.get("category") in FAILING_REPORT_CATEGORIES
-        ]
-        checks.append(
-            Check(
-                "no frame script errors, CSP violations or navigation reports",
-                not report_errors,
-                json.dumps(report_errors)[:300],
+            result["reports"] = reports_before_probe
+            result["navigations"] = page.evaluate("() => window.OmnigentPreviewHost.navigations()")
+            result["calls"] = page.evaluate("() => window.OmnigentPreviewHost.log()")
+            result["received"] = page.evaluate("() => window.OmnigentPreviewHost.received()")
+            result["records_at_end"] = page.evaluate("() => window.OmnigentPreviewHost.state()")
+            result["evaluated"] = evaluated
+            result["screenshots"] = shots
+            result["page_errors"] = page_errors
+            result["console_errors"] = errors_before_probe
+            result["blocked_requests"] = egress_attempts
+            result["probe_requests"] = probe_attempts
+            result["navigation_attempts"] = navigation_attempts
+            probe_start = (
+                len(errors_before_probe) if not args.skip_sandbox_check else len(console_errors)
             )
-        )
-        checks.append(
-            Check(
-                "no outbound requests from the preview",
-                not egress_attempts,
-                "; ".join(egress_attempts)[:300],
-            )
-        )
-        checks.append(
-            Check(
-                "the space did not navigate its frame",
-                not navigation_attempts,
-                "; ".join(navigation_attempts)[:300],
-            )
-        )
-        checks.append(
-            Check("no uncaught page errors", not page_errors, "; ".join(page_errors)[:300])
-        )
-        if not args.allow_console_errors:
+            unexpected_console = unexpected_console_errors(console_errors, probe_start)
+            result["console_errors_after_probe"] = unexpected_console
+            report_errors = [
+                report
+                for report in reports_before_probe
+                if report.get("category") in FAILING_REPORT_CATEGORIES
+            ]
             checks.append(
                 Check(
-                    "no console errors",
-                    not unexpected_console,
-                    "; ".join(unexpected_console)[:300],
+                    "no frame script errors, CSP violations or navigation reports",
+                    not report_errors,
+                    json.dumps(report_errors)[:300],
                 )
             )
-        result["checks"].extend(check.as_dict() for check in checks)
+            checks.append(
+                Check(
+                    "no outbound requests from the preview",
+                    not egress_attempts,
+                    "; ".join(egress_attempts)[:300],
+                )
+            )
+            checks.append(
+                Check(
+                    "the space did not navigate its frame",
+                    not navigation_attempts,
+                    "; ".join(navigation_attempts)[:300],
+                )
+            )
+            checks.append(
+                Check("no uncaught page errors", not page_errors, "; ".join(page_errors)[:300])
+            )
+            if not args.allow_console_errors:
+                checks.append(
+                    Check(
+                        "no console errors",
+                        not unexpected_console,
+                        "; ".join(unexpected_console)[:300],
+                    )
+                )
+        except Exception as error:  # noqa: BLE001 - the rendering failed; keep what ran
+            checks.append(
+                Check(
+                    "the rendering finished without an error",
+                    False,
+                    f"{type(error).__name__}: {error}"[:300],
+                )
+            )
+        finally:
+            result["checks"].extend(check.as_dict() for check in checks)
         return result
     finally:
         browser.close()
@@ -611,33 +652,46 @@ def main(argv: list[str]) -> int:
             raise PreviewError(f"--scheme takes light or dark, got {scheme!r}")
     args.out.mkdir(parents=True, exist_ok=True)
 
-    results = []
+    results: list[dict[str, Any]] = []
+    unavailable: BrowserUnavailable | None = None
     try:
         with sync_playwright() as playwright:
             for scheme in schemes:
                 for width in widths:
-                    results.append(
-                        run_combination(
-                            playwright,
-                            args,
-                            html,
-                            seed,
-                            steps,
-                            palette,
-                            assets,
-                            scheme,
-                            width,
-                            args.out,
+                    try:
+                        results.append(
+                            run_combination(
+                                playwright,
+                                args,
+                                html,
+                                seed,
+                                steps,
+                                palette,
+                                assets,
+                                scheme,
+                                width,
+                                args.out,
+                            )
                         )
-                    )
+                    except BrowserUnavailable:
+                        raise
+                    except Exception as error:  # noqa: BLE001 - the rendering failed; the run goes on
+                        results.append(
+                            {
+                                "label": f"{scheme}-{width}",
+                                "scheme": scheme,
+                                "width": width,
+                                "checks": [
+                                    Check(
+                                        "the rendering finished without an error",
+                                        False,
+                                        f"{type(error).__name__}: {str(error)[:300]}",
+                                    ).as_dict()
+                                ],
+                            }
+                        )
     except BrowserUnavailable as error:
-        print(
-            f"{BROWSER_UNAVAILABLE}: {error}\n"
-            "Install Chromium with `python3 -m playwright install chromium`,"
-            " or pass --browser PATH.",
-            file=sys.stderr,
-        )
-        return 2
+        unavailable = error
 
     failed = [
         f"{result['label']}: {check['name']} ({check['detail']})"
@@ -647,6 +701,14 @@ def main(argv: list[str]) -> int:
     ]
     report = {"page": str(args.page), "results": results, "failed_checks": failed}
     (args.out / "report.json").write_text(json.dumps(report, indent=2))
+    if unavailable is not None:
+        print(
+            f"{BROWSER_UNAVAILABLE}: {unavailable}\n"
+            "Install Chromium with `python3 -m playwright install chromium`,"
+            " or pass --browser PATH.",
+            file=sys.stderr,
+        )
+        return 2
     for result in results:
         print(
             f"{result['label']}: {len(result['checks'])} checks,"
