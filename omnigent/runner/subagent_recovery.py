@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -14,8 +14,11 @@ if TYPE_CHECKING:
 import httpx
 from fastapi import FastAPI
 
+from omnigent.runner.native.orchestration import _SESSION_METADATA_PARAMS
 from omnigent.runner.subagent_work import (
     _SUBAGENT_TERMINAL_STATUSES,
+    SubagentFollowUpTarget,
+    _child_session_parents,
     _deliver_subagent_completion,
     _drained_delivered_subagent_children,
     _recover_subagent_results_from_server,
@@ -25,8 +28,12 @@ from omnigent.runner.subagent_work import (
     _SubagentRecoveryReadError,
     _SubagentWorkEntry,
     get_subagent_work,
+    is_framework_message,
     list_subagent_work,
     register_subagent_work,
+    start_subagent_follow_up,
+    subagent_follow_up_can_start,
+    undelivered_subagent_dispatch_id,
 )
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -35,6 +42,12 @@ _logger = logging.getLogger("omnigent.runner.app")
 
 class _ScheduleSubagentWakeFn(Protocol):
     def __call__(self, entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None: ...
+
+
+class _ResolveSubagentFollowUpFn(Protocol):
+    def __call__(
+        self, conv_id: str, body: Mapping[str, object], *, native: bool
+    ) -> Coroutine[Any, Any, SubagentFollowUpTarget | None]: ...
 
 
 @dataclasses.dataclass(frozen=True)
@@ -48,6 +61,8 @@ class SubagentRecovery:
     recover_sub_agent_name: Callable[[str], Coroutine[Any, Any, str | None]]
     recover_undrained_subagent_results: Callable[[str], Coroutine[Any, Any, None]]
     start_subagent_recovery: Callable[[str], asyncio.Task[None]]
+    resolve_subagent_follow_up: _ResolveSubagentFollowUpFn
+    start_subagent_follow_up: Callable[[SubagentFollowUpTarget | None], _SubagentWorkEntry | None]
 
 
 def build_subagent_recovery(
@@ -100,6 +115,147 @@ def build_subagent_recovery(
             title=snapshot.sub_agent_name or "",
             wrapper_label=snapshot.wrapper_label,
         )
+
+    async def _parent_accepts_follow_up(parent_id: str) -> bool:
+        """
+        Whether a parent can still be handed a follow-up result.
+
+        A deleted or archived parent is left alone. An unreadable parent is
+        treated as live, so a transient read failure never drops a result.
+
+        :param parent_id: Parent session id, e.g. ``"conv_parent123"``.
+        :returns: ``False`` only for a parent the server reports gone or archived.
+        """
+        try:
+            resp = await server_client.get(
+                f"/v1/sessions/{parent_id}", params=_SESSION_METADATA_PARAMS, timeout=10.0
+            )
+            if resp.status_code == 404:
+                return False
+            body = resp.json() if resp.status_code == 200 else None
+        except (httpx.HTTPError, ValueError):
+            return True
+        return not (isinstance(body, dict) and body.get("archived") is True)
+
+    async def _read_child_session(conv_id: str) -> Mapping[str, object]:
+        """Read a child's current title and labels, or nothing when unreadable."""
+        from omnigent.runner.tool_dispatch import _get_session_metadata
+
+        try:
+            resp = await _get_session_metadata(server_client, conv_id, timeout=10.0)
+            body = resp.json() if resp.status_code == 200 else None
+        except (httpx.HTTPError, ValueError):
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    async def _resolve_subagent_follow_up(
+        conv_id: str, body: Mapping[str, object], *, native: bool
+    ) -> SubagentFollowUpTarget | None:
+        """
+        Find the parent a turn started directly in a sub-agent session reports to.
+
+        A parent's dispatch registers work before it posts, so a message that
+        finds no live dispatch was sent to the child by a person, typically
+        answering the child's question in its own session. Framework messages
+        are skipped, so a child woken by its own sub-agent or a timer never
+        reports that turn upward.
+
+        :param conv_id: Session receiving the message, e.g. ``"conv_child456"``.
+        :param body: The runner message body.
+        :param native: Whether the session runs a native harness.
+        :returns: The follow-up target, or ``None`` when the turn is not one.
+        """
+        if is_framework_message(body) or not subagent_follow_up_can_start(conv_id, native=native):
+            return None
+        snapshot = await _session_snapshot(conv_id)
+        parent_id = snapshot.parent_session_id
+        if not parent_id or parent_id == conv_id:
+            return None
+        if not await _parent_accepts_follow_up(parent_id):
+            _logger.info(
+                "Not reporting sub-agent follow-up turn; parent=%s is archived or deleted",
+                parent_id,
+                extra={"session_id": conv_id},
+            )
+            return None
+        from omnigent.runner.tool_dispatch import _parse_session_title
+
+        child = await _read_child_session(conv_id)
+        raw_title = child.get("title")
+        parsed = _parse_session_title(raw_title if isinstance(raw_title, str) else None)
+        meta = _child_session_parents.get(conv_id)
+        if meta is not None and meta.parent_id == parent_id:
+            agent, title = meta.tool, meta.session_name
+        else:
+            agent = parsed.agent or snapshot.sub_agent_name or snapshot.agent_name or "sub-agent"
+            title = parsed.title or ""
+        labels = child.get("labels")
+        outstanding = (
+            undelivered_subagent_dispatch_id(labels) if isinstance(labels, Mapping) else None
+        )
+        # A dispatch the runner lost (e.g. a restart) is resumed, not reported anew.
+        resumes = get_subagent_work(conv_id) is None and (
+            conv_id not in _drained_delivered_subagent_children
+        )
+        caller = body.get("caller_user_id")
+        return SubagentFollowUpTarget(
+            parent_session_id=parent_id,
+            child_session_id=conv_id,
+            agent=agent,
+            title=title,
+            wrapper_label=snapshot.wrapper_label,
+            created_by=caller if isinstance(caller, str) and caller else None,
+            resumed_dispatch_id=outstanding if resumes else None,
+            native=native,
+        )
+
+    def _stamp_follow_up_dispatch(entry: _SubagentWorkEntry) -> None:
+        """
+        Stamp a follow-up's id like a dispatch so restart recovery and receipts agree.
+
+        The write is queued now, in order with every other dispatch-id write for
+        the child, so a stalled stamp cannot land over a later dispatch's id.
+
+        :param entry: The follow-up whose id is written.
+        """
+        from omnigent.runner.tool_dispatch import _stamp_subagent_dispatch_id
+
+        child_id = entry.child_session_id
+        stamp = _stamp_subagent_dispatch_id(server_client, child_id, entry.work_id)
+
+        def _report(done: asyncio.Task[str | None]) -> None:
+            # Live delivery does not depend on the stamp; only recovery does.
+            if done.cancelled():
+                return
+            exc = done.exception()
+            error = repr(exc) if exc is not None else done.result()
+            if error is not None:
+                _logger.warning(
+                    "Sub-agent follow-up dispatch-id stamp failed for child=%s: %s",
+                    child_id,
+                    error,
+                    extra={"session_id": child_id},
+                )
+
+        _background_tasks.add(stamp)
+        stamp.add_done_callback(_background_tasks.discard)
+        stamp.add_done_callback(_report)
+
+    def _start_subagent_follow_up(
+        target: SubagentFollowUpTarget | None,
+    ) -> _SubagentWorkEntry | None:
+        """
+        Track a resolved follow-up once its message is accepted into a turn.
+
+        :param target: The resolved follow-up, or ``None`` when there is none.
+        :returns: The registered entry, or ``None``.
+        """
+        if target is None:
+            return None
+        entry = start_subagent_follow_up(target)
+        if entry is not None and entry.follow_up:
+            _stamp_follow_up_dispatch(entry)
+        return entry
 
     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:
         """
@@ -253,4 +409,6 @@ def build_subagent_recovery(
         recover_sub_agent_name=_recover_sub_agent_name,
         recover_undrained_subagent_results=_recover_undrained_subagent_results,
         start_subagent_recovery=_start_subagent_recovery,
+        resolve_subagent_follow_up=_resolve_subagent_follow_up,
+        start_subagent_follow_up=_start_subagent_follow_up,
     )

@@ -22,7 +22,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -5824,6 +5824,7 @@ def create_runner_app(
                     _sdk_compact_inprogress.add(session_id)
                 _begin_turn_slot(session_id, next_body, inputs=all_bodies)
                 _publish_turn_status(session_id, "running")
+                _start_queued_follow_ups(all_bodies)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(next_body, session_id),
                     name=f"turn-cont-{session_id}",
@@ -5937,6 +5938,7 @@ def create_runner_app(
                 title=entry.title,
                 status=entry.status,
                 pending=None,
+                follow_up=entry.follow_up,
             ),
             source_id=entry.child_session_id,
             trigger_id=f"subagent:{entry.work_id}:{entry.status}",
@@ -6131,6 +6133,15 @@ def create_runner_app(
     _recover_sub_agent_name = _subagent_recovery.recover_sub_agent_name
     _recover_undrained_subagent_results = _subagent_recovery.recover_undrained_subagent_results
     _start_subagent_recovery = _subagent_recovery.start_subagent_recovery
+    _resolve_subagent_follow_up = _subagent_recovery.resolve_subagent_follow_up
+    _start_subagent_follow_up = _subagent_recovery.start_subagent_follow_up
+
+    def _start_queued_follow_ups(bodies: Iterable[Mapping[str, Any]]) -> None:
+        """Start the follow-ups of queued messages a turn has now taken, once each."""
+        for body in bodies:
+            if isinstance(body, _TurnMessage) and body.subagent_follow_up is not None:
+                target, body.subagent_follow_up = body.subagent_follow_up, None
+                _start_subagent_follow_up(target)
 
     def _subagent_work_id_for_session(conv_id: str) -> str | None:
         entry = get_subagent_work(conv_id)
@@ -7886,6 +7897,7 @@ def create_runner_app(
                                             _m for _m in _buf if _m.get("injection_id") != _inj_id
                                         ]
                                         _session_message_buffers[conv_id] = _remaining
+                                        _start_queued_follow_ups(_consumed)
                                         for _m in _consumed:
                                             _remember_taken_input(conv_id, _m, active=True)
                                             _pending_id = _m.get("pending_id")
@@ -8697,6 +8709,17 @@ def create_runner_app(
                         session_id=conversation_id,
                         server_client=server_client,
                     )
+                # Tracked only once the message is taken into a turn below.
+                follow_up = (
+                    await _resolve_subagent_follow_up(
+                        conversation_id,
+                        message_body,
+                        native=_is_native_harness(conversation_id),
+                    )
+                    if _is_sub_agent_session(conversation_id)
+                    or conversation_id in _session_sub_agent_names
+                    else None
+                )
 
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)
@@ -8716,6 +8739,9 @@ def create_runner_app(
                         _awaiting_approval,
                         extra={"session_id": conversation_id},
                     )
+                    if not _native:
+                        # Started by the turn that takes it; a native pane's queue is excluded.
+                        message_body.subagent_follow_up = follow_up
                     _session_message_buffers.setdefault(
                         conversation_id,
                         [],
@@ -8831,8 +8857,12 @@ def create_runner_app(
                             conversation_id,
                             error=_harness_error_response_error(response),
                         )
+                        return response
+                    # Refused input is no follow-up; the stream's turn runs only after return.
+                    _start_subagent_follow_up(follow_up)
                     return response
 
+                _start_subagent_follow_up(follow_up)
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(message_body, conversation_id),
                     name=f"turn-{conversation_id}",

@@ -32,6 +32,8 @@ def _isolated_work_registries(monkeypatch: pytest.MonkeyPatch) -> None:
         "_session_inboxes_ref",
         "_subagent_recovery_locks",
         "_in_flight_send_locks",
+        "_dispatch_label_write_tails",
+        "_dispatches_being_recorded",
         "_drained_delivered_subagent_children",
         "_subagent_recovery_done",
     ):
