@@ -30,7 +30,13 @@ import {
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
-import { authenticatedFetch, getCurrentUserId, supersedeRateLimitedWrite } from "@/lib/identity";
+import {
+  authenticatedFetch,
+  getCurrentUserId,
+  releaseReplacementWrite,
+  reserveReplacementWrite,
+  type ReplacementWrite,
+} from "@/lib/identity";
 import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
@@ -276,17 +282,24 @@ const sessionWrites = new Map<string, Promise<void>>();
 /**
  * Run `write` after every earlier archive or filing write for the same session, even one
  * still waiting in a queue, so a later click (Undo, a single unarchive or move) lands last.
- * When `replacesKey` is given, any earlier write of the same field currently waiting out a
- * 429 retry is superseded right away rather than delaying the newer write.
+ * When `replacesKey` is given, claim the replacement slot before queuing so any earlier
+ * write of that field — whether already waiting out a 429 or still queued — is superseded
+ * on 429 rather than delaying the newer write.
  */
 function inSessionWriteOrder<T>(
   sessionId: string,
-  write: () => Promise<T>,
+  write: (replacement?: ReplacementWrite) => Promise<T>,
   replacesKey?: string,
 ): Promise<T> {
-  if (replacesKey !== undefined) supersedeRateLimitedWrite(replacesKey);
+  const replacement = replacesKey === undefined ? undefined : reserveReplacementWrite(replacesKey);
   const previous = sessionWrites.get(sessionId) ?? Promise.resolve();
-  const result = previous.then(write);
+  const result = previous.then(async () => {
+    try {
+      return await write(replacement);
+    } finally {
+      if (replacement !== undefined) releaseReplacementWrite(replacement);
+    }
+  });
   const settled = result.then(
     () => undefined,
     () => undefined,
@@ -1114,6 +1127,7 @@ export async function archiveConversation(
   id: string,
   archived: boolean,
   deleteWorktree = false,
+  replacement?: ReplacementWrite,
 ): Promise<Conversation> {
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(id)}${SKIP_USAGE_QUERY}`,
@@ -1122,7 +1136,7 @@ export async function archiveConversation(
       // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
       // which would otherwise archive the session again after it.
       retryRateLimited: true,
-      replaces: archiveReplacesKey(id),
+      replaces: replacement ?? archiveReplacesKey(id),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(
         archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
@@ -1450,7 +1464,7 @@ export function useArchiveConversation() {
     }) =>
       inSessionWriteOrder(
         id,
-        () => archiveConversation(id, archived, deleteWorktree),
+        (replacement) => archiveConversation(id, archived, deleteWorktree, replacement),
         archiveReplacesKey(id),
       ),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
@@ -1814,8 +1828,10 @@ export function useBulkArchiveConversations() {
         ids.map((id) =>
           inSessionWriteOrder(
             id,
-            () =>
-              limit(() => archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true)),
+            (replacement) =>
+              limit(() =>
+                archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true, replacement),
+              ),
             archiveReplacesKey(id),
           ),
         ),
@@ -1942,7 +1958,7 @@ export async function undoArchiveConversations(
       ids.map((id) =>
         inSessionWriteOrder(
           id,
-          () => limit(() => archiveConversation(id, false)),
+          (replacement) => limit(() => archiveConversation(id, false, false, replacement)),
           archiveReplacesKey(id),
         ),
       ),
@@ -2095,7 +2111,7 @@ export function useBulkMoveToProject() {
         ids.map((id) =>
           inSessionWriteOrder(
             id,
-            () => limit(() => moveConversationToProject(id, project)),
+            (replacement) => limit(() => moveConversationToProject(id, project, replacement)),
             projectReplacesKey(id),
           ),
         ),
@@ -2999,6 +3015,7 @@ export function useResolveOrCreateProjectId(): (name: string) => Promise<string>
 export async function moveConversationToProject(
   id: string,
   project: string,
+  replacement?: ReplacementWrite,
 ): Promise<Conversation> {
   const projectId = project === "" ? "" : await resolveOrCreateProjectId(project);
   const res = await authenticatedFetch(
@@ -3007,7 +3024,7 @@ export async function moveConversationToProject(
       method: "PATCH",
       // A newer move supersedes this one's rate-limited retry, which would undo it.
       retryRateLimited: true,
-      replaces: projectReplacesKey(id),
+      replaces: replacement ?? projectReplacesKey(id),
       headers: { "Content-Type": "application/json" },
       // "" clears membership (unfile); a non-empty id files into that project.
       // Clear the legacy label either way so the two representations don't diverge.
@@ -3236,7 +3253,11 @@ export function useMoveToProject() {
 
   return useMutation({
     mutationFn: ({ id, project }: { id: string; project: string }) =>
-      inSessionWriteOrder(id, () => moveConversationToProject(id, project), projectReplacesKey(id)),
+      inSessionWriteOrder(
+        id,
+        (replacement) => moveConversationToProject(id, project, replacement),
+        projectReplacesKey(id),
+      ),
     onMutate: async ({ id, project }) => {
       // `""` unfiles (no id needed); a file target must exist in the cached
       // projects list for the overlay to be truthful about the outcome — an
@@ -3559,7 +3580,8 @@ export function useDeleteProject() {
             ? representative
             : inSessionWriteOrder(
                 member.id,
-                () => limit(() => archiveConversation(member.id, true)),
+                (replacement) =>
+                  limit(() => archiveConversation(member.id, true, false, replacement)),
                 archiveReplacesKey(member.id),
               );
         }),

@@ -709,12 +709,19 @@ export interface AuthenticatedRequestInit extends RequestInit {
    */
   retryRateLimited?: boolean;
   /**
-   * What this write replaces, such as `session:<id>:title`. A newer write with
+   * What this write replaces, such as `session:<id>:title`, or a handle reserved via
+   * {@link reserveReplacementWrite} before client-side queuing. A newer write with
    * the same key supersedes this one while it waits out a rate limit, since its
    * retry would land after the newer write and undo it; this one then rejects
    * with a superseded-write error. A write without a key retries on its own.
    */
-  replaces?: string;
+  replaces?: string | ReplacementWrite;
+}
+
+/** A replacement slot claimed via {@link reserveReplacementWrite} before queuing a write. */
+export interface ReplacementWrite {
+  readonly key: string;
+  readonly seq: number;
 }
 
 export async function authenticatedFetch(
@@ -726,18 +733,15 @@ export async function authenticatedFetch(
   const method = (options?.method ?? "GET").toUpperCase();
   const retries = options?.retryRateLimited === true && method !== "GET" && method !== "HEAD";
   if (!retries) return send();
-  const key = options?.replaces;
-  if (key === undefined) return sendRetryingRateLimits(send, options?.signal, null);
+  const replaces = options?.replaces;
+  if (replaces === undefined) return sendRetryingRateLimits(send, options?.signal, null);
   // This write replaces what an older one with the same key set: if that one is still
   // retrying, its retry would land after this write and undo it.
-  replacementSeq += 1;
-  const write = { key, seq: replacementSeq };
-  latestReplacements.set(key, write.seq);
-  waitingReplacements.get(key)?.abort(supersededWriteError());
+  const write = typeof replaces === "string" ? reserveReplacementWrite(replaces) : replaces;
   try {
     return await sendRetryingRateLimits(send, options?.signal, write);
   } finally {
-    if (latestReplacements.get(key) === write.seq) latestReplacements.delete(key);
+    releaseReplacementWrite(write);
   }
 }
 
@@ -748,12 +752,21 @@ const waitingReplacements = new Map<string, AbortController>();
 let replacementSeq = 0;
 
 /**
- * Supersede any earlier write with `key` that is waiting to retry a rate limit (429),
- * so a newer write queued behind it doesn't wait out a stale retry before sending.
+ * Claim the latest replacement slot for `key` before a write waits in a client-side queue,
+ * aborting any earlier write currently waiting out a 429 retry. Pass the returned handle
+ * as `options.replaces` so a write superseded while queued never enters a 429 retry loop.
  */
-export function supersedeRateLimitedWrite(key: string): void {
-  latestReplacements.delete(key);
+export function reserveReplacementWrite(key: string): ReplacementWrite {
+  replacementSeq += 1;
+  const write: ReplacementWrite = { key, seq: replacementSeq };
+  latestReplacements.set(key, write.seq);
   waitingReplacements.get(key)?.abort(supersededWriteError());
+  return write;
+}
+
+/** Clear a reserved replacement slot when its write settles (even if it never reached fetch). */
+export function releaseReplacementWrite(write: ReplacementWrite): void {
+  if (latestReplacements.get(write.key) === write.seq) latestReplacements.delete(write.key);
 }
 
 /** Send, and while a rate limiter refuses it, send again once the page's window passes. */

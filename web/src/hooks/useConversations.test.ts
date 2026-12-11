@@ -5222,13 +5222,7 @@ describe("useArchiveConversation", () => {
     // Undo while conv_8 is still queued behind the first eight archive slots.
     const undo = undoArchiveConversations(
       queryClient,
-      ids.map((id) => ({
-        id,
-        object: "conversation" as const,
-        title: id,
-        created_at: 0,
-        updated_at: 10,
-      })),
+      ids.map((id) => conversation({ id, title: id, created_at: 0, updated_at: 10 })),
     );
     for (const release of held) release();
     await Promise.all([bulk, undo]);
