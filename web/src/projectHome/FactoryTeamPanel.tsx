@@ -1,5 +1,5 @@
 // A Factory project's team beside its board: the Lead and the active roles, each opening
-// its session. Editing the team opens the Team dialog, which keeps its own permissions.
+// its session. Editing the team opens the full editor, which keeps its own permissions.
 
 import {
   useCallback,
@@ -115,7 +115,7 @@ export function FactoryTeamPanel({
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
-  /** Opens the Team dialog, on *memberId* or `TEAM_ROUTING` when given. */
+  /** Opens the full editor, on *memberId* or `TEAM_ROUTING` when given. */
   onEditTeam: (memberId?: string) => void;
   /** Opens an active member's session beside the board. */
   onOpenSession: (identity: ProjectIdentity) => void;
@@ -130,7 +130,7 @@ export function FactoryTeamPanel({
     if (focusHeading.current) heading.current?.focus();
   }, []);
   const all = identities.data?.data ?? [];
-  // Retired roles start no sessions, so they stay in the Team dialog only.
+  // Retired roles start no sessions, so they stay in the full editor only.
   const members = [
     ...all.filter((identity) => identity.is_lead),
     ...all.filter((identity) => !identity.is_lead && !identity.retired),
@@ -216,7 +216,7 @@ function TeamMemberRow({
       <span className="min-w-0 flex-1 truncate">{identity.name}</span>
     </>
   );
-  // With no session to open, the row opens the member in the Team dialog, where it starts.
+  // With no session to open, the row opens the member in the full editor, where it starts.
   if (!sessionId) {
     return (
       <button

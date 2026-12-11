@@ -22,6 +22,23 @@ def wait_for_sidebar_collapse(page: Page) -> None:
     )
 
 
+def wait_for_sidebar_peek(page: Page) -> Locator:
+    """Wait for the peeking sidebar to open and finish its slide-in animation."""
+    aside = page.locator("aside.conversations-sidebar")
+    expect(aside).to_have_class(re.compile(r"\bis-peek\b"))
+    expect(aside).to_have_css("pointer-events", "auto")
+    aside.evaluate(
+        """async (el) => {
+            await new Promise((done) => requestAnimationFrame(done));
+            await Promise.allSettled(el.getAnimations().map((animation) => animation.finished));
+            await new Promise((done) =>
+                requestAnimationFrame(() => requestAnimationFrame(done))
+            );
+        }"""
+    )
+    return aside
+
+
 def sidebar_row(page: Page, session_id: str) -> Locator:
     """Locate the sidebar row (``<li>``) for *session_id* by its href."""
     return page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]'))

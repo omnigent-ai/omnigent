@@ -1351,11 +1351,11 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
 
 
 @pytest.mark.asyncio
-async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
+async def test_delivered_turns_keep_their_author_but_use_the_roles_authority(
     board: _Board,
     tmp_path: Path,
 ) -> None:
-    """Delivered turns preserve their author and use current grants lowered by any level cap."""
+    """Input trust checks the author's grant, while an admitted turn uses its role's authority."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
@@ -1394,7 +1394,7 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
     assert [turn.user_id for turn in board.sent.turns] == [EDITOR]
     assert turn_level(board.factory, project, TurnActor(EDITOR)) == LEVEL_READ
     replied = await call("ticket_comment", EDITOR, ticket_id=ticket, text="Done.")
-    assert replied["isError"] and "Editor" in replied["result"]["output"]
+    assert not replied["isError"], replied
     assert not (await call("ticket_get", EDITOR, ticket_id=ticket))["isError"]
     # A cap lowers the level a turn acts at, and never raises it.
     assert turn_level(board.factory, project, TurnActor(OWNER, level_cap=LEVEL_EDIT)) == LEVEL_EDIT
