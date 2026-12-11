@@ -315,4 +315,8 @@ def test_retention_and_eviction_plans_use_ordered_indexes(
         assert expected in {row._mapping["key"] for row in rows}, plan
     else:
         assert re.search(rf"\b{re.escape(expected)}\b", plan), plan
+    if workload == "pending-settle" and dialect == "postgresql":
+        # Settlement reads every pending row, so its limit never stops the scan early;
+        # PostgreSQL may then sort those rows instead of reading them in index order.
+        return
     assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan
