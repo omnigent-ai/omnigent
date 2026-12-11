@@ -17526,6 +17526,164 @@
         "title": "UpdateSessionRequest",
         "type": "object"
       },
+      "UpdateTriggerSubscriptionRequest": {
+        "additionalProperties": false,
+        "description": "Body for `PATCH /v1/scheduled-tasks/{id}/trigger-subscription`.\n\nUpdates only the filter and mute conditions of an `omnigent` event\ntrigger. Prompt, permission mode, execution target, schedule, state, and\n`include_own_sessions` cannot be changed through this endpoint.",
+        "properties": {
+          "agent_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Ids"
+          },
+          "created_by_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By Session Id"
+          },
+          "events": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "session.created",
+                    "session.renamed",
+                    "session.archived",
+                    "session.unarchived",
+                    "session.deleted",
+                    "turn.completed",
+                    "turn.failed",
+                    "input.requested",
+                    "input.resolved",
+                    "comment.created",
+                    "ticket.created",
+                    "ticket.updated",
+                    "ticket.ask",
+                    "ticket.comment"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Events"
+          },
+          "labels": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Labels"
+          },
+          "mute_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mute Session Ids"
+          },
+          "muted_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Muted Session Ids"
+          },
+          "project_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Ids"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Ids"
+          },
+          "title_contains": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Contains"
+          },
+          "unmute_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unmute Session Ids"
+          }
+        },
+        "title": "UpdateTriggerSubscriptionRequest",
+        "type": "object"
+      },
       "UpdateWorkflowRequest": {
         "additionalProperties": false,
         "description": "Request body for `PATCH /v1/workflows/{workflow_id}`; `None` keeps a field.",
@@ -23817,6 +23975,61 @@
           }
         },
         "summary": "List Scheduled Task Runs",
+        "tags": [
+          "scheduled_tasks"
+        ]
+      }
+    },
+    "/v1/scheduled-tasks/{scheduled_task_id}/trigger-subscription": {
+      "patch": {
+        "description": "Update only the filter/mute conditions of an `omnigent` event trigger.\n\nWhen called from an agent session, the server requires a verified calling\nsession and allows edits only to an `omnigent` trigger that continues\nthat exact session. Safety events (`UNMUTABLE_EVENTS`) can never be\nsuppressed by per-session muting.",
+        "operationId": "update_trigger_subscription_v1_scheduled_tasks__scheduled_task_id__trigger_subscription_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scheduled_task_id",
+            "required": true,
+            "schema": {
+              "title": "Scheduled Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTriggerSubscriptionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Trigger Subscription V1 Scheduled Tasks  Scheduled Task Id  Trigger Subscription Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Trigger Subscription",
         "tags": [
           "scheduled_tasks"
         ]

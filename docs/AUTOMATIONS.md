@@ -262,6 +262,8 @@ An automation can run when something happens in Omnigent instead of on a schedul
 
 Agents create such a task with `sys_scheduled_task_create` and its `trigger_config` argument.
 
+The session such a task continues can change its own filters and mutes with `PATCH /v1/scheduled-tasks/{id}/trigger-subscription` (agent tool `sys_trigger_subscription_update`), without an approval prompt. The body takes `events`, `agent_ids`, `project_ids`, `session_ids`, `created_by_session_id`, `labels`, `title_contains`, and either `muted_session_ids` (replaces the list) or `mute_session_ids`/`unmute_session_ids` (add and remove). An agent's request must come from the session the task continues (`session_mode: "continue"`, verified against the calling runner); it cannot change the prompt, permission mode, schedule, state, `include_own_sessions`, or any other automation. The owner can call it directly too.
+
 ## Telling tools whether a session is automated
 
 Every harness the runner launches for a session gets `OMNIGENT_EXECUTION_SOURCE` in its environment, so a CLI or script the session runs can check how the session came to exist. It has one of three values:
