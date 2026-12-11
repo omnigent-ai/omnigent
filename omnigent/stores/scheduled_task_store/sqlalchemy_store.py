@@ -88,6 +88,7 @@ from omnigent.server.scheduled.schedule import (
     is_event_trigger_key,
     is_queued_trigger_key,
     is_trigger_automation,
+    join_event_trigger,
     manual_session_id,
     next_scheduled_time,
     occurrence_host_id,
@@ -95,6 +96,7 @@ from omnigent.server.scheduled.schedule import (
     retry_attempt,
     retry_trigger_key,
     scheduled_trigger_key,
+    split_event_trigger,
     trigger_kind,
 )
 from omnigent.stores.host_store import delete_unused_host_in_session
@@ -141,29 +143,17 @@ _PENDING_RUN_FILTER = (
 _EVENT_RATE_WINDOW_SECONDS = 60
 
 
-def _trigger_provider(trigger_config: dict[str, Any] | None) -> str | None:
-    """The provider an event trigger names, stored as its scalar discriminator."""
+def _bounded_trigger_config(trigger_config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Check an event trigger's provider and encoded size before it joins the prompt."""
     if trigger_config is None:
         return None
     provider = trigger_config.get("provider")
-    if not isinstance(provider, str) or not provider or len(provider) > 32:
-        raise ValueError("An event trigger needs a provider of at most 32 characters.")
-    return provider
-
-
-def _bounded_trigger_config(trigger_config: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Check a trigger config's encoded size before EnvelopedJSON seals it."""
-    if trigger_config is None:
-        return None
+    if not isinstance(provider, str) or not provider:
+        raise ValueError("An event trigger needs a provider.")
     encoded = json.dumps(trigger_config, separators=(",", ":"), sort_keys=True)
     if len(encoded) > MAX_TRIGGER_CONFIG_CHARS:
         raise ValueError(f"An event trigger exceeds {MAX_TRIGGER_CONFIG_CHARS} characters.")
     return dict(trigger_config)
-
-
-def _load_trigger_config(raw: dict[str, Any] | None) -> dict[str, Any] | None:
-    """A stored trigger config; anything but a mapping reads as absent."""
-    return dict(raw) if isinstance(raw, dict) else None
 
 
 # A retry or queued occurrence only starts for an automation that can still fire; a
@@ -714,7 +704,9 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
     return ScheduledTask(
         id=row.id,
         name=row.name,
-        prompt=row.prompt,
+        # The stored prompt carries an event trigger as its first line.
+        prompt=split_event_trigger(row.prompt)[1],
+        trigger_config=split_event_trigger(row.prompt)[0],
         user_id=row.user_id,
         account_generation=row.account_generation,
         agent_id=row.agent_id,
@@ -746,7 +738,6 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         next_run_at=row.next_run_at,
         project_id=row.project_id,
         delegation_ref=row.delegation_ref,
-        trigger_config=_load_trigger_config(row.trigger_config),
     )
 
 
@@ -878,7 +869,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         that cannot read the trigger.
         """
         trigger_config = _bounded_trigger_config(trigger_config)
-        trigger_provider = _trigger_provider(trigger_config)
         encoded_kind = encode_scheduled_task_kind(kind)
         if kind == "reminder" and not fits_reminder(
             ScheduledTask(
@@ -908,7 +898,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 account_generation=generation,
                 id=scheduled_task_id,
                 name=name,
-                prompt=prompt,
+                prompt=join_event_trigger(trigger_config, prompt),
                 rrule=rrule,
                 user_id=user_id,
                 agent_id=agent_id,
@@ -932,8 +922,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 host_id=host_id,
                 project_id=project_id,
                 delegation_ref=delegation_ref,
-                trigger_config=trigger_config,
-                trigger_provider=trigger_provider,
                 state=encode_scheduled_task_state(state),
                 last_run_at=None,
                 last_run_conversation_id=None,
@@ -1199,17 +1187,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if name is not None and row.name != name:
                 row.name = name
                 changed = True
-            if prompt is not None and row.prompt != prompt:
-                row.prompt = prompt
+            stored_trigger, stored_prompt = split_event_trigger(row.prompt)
+            joined = join_event_trigger(
+                stored_trigger if trigger_config is _UNSET else trigger_config,
+                stored_prompt if prompt is None else prompt,
+            )
+            if row.prompt != joined:
+                row.prompt = joined
                 changed = True
             if rrule is not None and row.rrule != rrule:
                 row.rrule = rrule
-                changed = True
-            if trigger_config is not _UNSET and (
-                _load_trigger_config(row.trigger_config) != trigger_config
-            ):
-                row.trigger_config = trigger_config
-                row.trigger_provider = _trigger_provider(trigger_config)
                 changed = True
             if agent_id is not None and row.agent_id != agent_id:
                 row.agent_id = agent_id
@@ -2567,27 +2554,34 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
     def list_event_triggered_tasks(
         self, *, provider: str, after: str | None = None, limit: int = 500
-    ) -> builtins.list[ScheduledTask]:
-        """One page of the current workspace's active tasks for *provider*, by id.
+    ) -> tuple[builtins.list[ScheduledTask], str | None]:
+        """The active tasks for *provider* among one primary-key page of the workspace's tasks.
 
-        An equality seek on ``ix_scheduled_tasks_trigger``.
+        No column marks an event trigger, so each page reads *limit* tasks of any kind
+        and keeps the ones whose prompt carries a trigger for *provider*.
+
+        :returns: Those tasks, and the cursor for the next page, or ``None`` after the last.
         """
         if limit < 1:
             raise ValueError("The event-triggered task page size must be at least 1.")
         with self._session("list_event_triggered_tasks") as session:
             stmt = (
                 select(SqlScheduledTask)
-                .where(
-                    SqlScheduledTask.workspace_id == current_workspace_id(),
-                    SqlScheduledTask.trigger_provider == provider,
-                    SqlScheduledTask.state == encode_scheduled_task_state("active"),
-                )
+                .where(SqlScheduledTask.workspace_id == current_workspace_id())
                 .order_by(SqlScheduledTask.id)
                 .limit(limit)
             )
             if after is not None:
                 stmt = stmt.where(SqlScheduledTask.id > after)
-            return [_to_entity(row) for row in session.scalars(stmt)]
+            rows = list(session.scalars(stmt))
+        tasks = [
+            task
+            for task in (_to_entity(row) for row in rows)
+            if task.state == "active"
+            and task.trigger_config is not None
+            and task.trigger_config.get("provider") == provider
+        ]
+        return tasks, rows[-1].id if len(rows) == limit else None
 
     def record_event_run(
         self,
@@ -2610,17 +2604,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         def write(session: Session) -> EventRunOutcome:
             row = session.get(SqlScheduledTask, (workspace_id, task.id), with_for_update=True)
+            stored_trigger = split_event_trigger(row.prompt)[0] if row is not None else None
             if (
                 row is None
                 or row.state != encode_scheduled_task_state("active")
-                or row.trigger_config is None
+                or stored_trigger is None
                 or task.trigger_config is None
             ):
                 return "inactive"
-            if (
-                _load_trigger_config(row.trigger_config) != task.trigger_config
-                or row.session_id != task.session_id
-            ):
+            if stored_trigger != task.trigger_config or row.session_id != task.session_id:
                 # Matched against a cached copy: the caller matches the stored task again.
                 return "stale"
             task_runs = (

@@ -55,8 +55,6 @@ _MCP_SERVICES_PREVIOUS = "1ad1db53f99d"
 _MCP_SERVICES_REVISION = "f2c6a9d1b3e8"
 _COMMENT_ANCHOR_REVISION = "f9b3e6c2a401"
 _MCP_SERVICES_MERGE_REVISION = "a7d4c2e9f610"
-_TRIGGER_CONFIG_PREVIOUS = "oe1a2b3c4d5f"
-_TRIGGER_CONFIG_REVISION = "bdd2c8a6005c"
 _KIND_PREVIOUS = "b4e2d7a91c35"
 _KIND_REVISION = "27d16059fab9"
 _SHARES_PREVIOUS = "a7d4c2e9f610"
@@ -124,8 +122,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["source_session_id"]["nullable"] is True
     assert columns["workflow_id"]["nullable"] is True
     assert columns["mcp_services"]["nullable"] is True
-    assert columns["trigger_config"]["nullable"] is True
-    assert columns["trigger_provider"]["nullable"] is True
     assert columns["kind"]["nullable"] is False
     assert columns["smart_routing"]["nullable"] is True
     assert columns["notifications"]["nullable"] is False
@@ -162,8 +158,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "session_mode",
         "session_id",
         "source_session_id",
-        "trigger_config",
-        "trigger_provider",
         "workflow_id",
         "kind",
         "smart_routing",
@@ -339,12 +333,6 @@ def test_expected_indexes(db_engine: Engine) -> None:
         "state",
         "next_run_at",
         "workspace_id",
-        "id",
-    ]
-    assert scheduled_tasks_idx_cols["ix_scheduled_tasks_trigger"] == [
-        "workspace_id",
-        "trigger_provider",
-        "state",
         "id",
     ]
     assert "ix_scheduled_tasks_agent_id" not in scheduled_tasks_idx
@@ -1805,157 +1793,3 @@ def test_notifications_migration_keeps_existing_tasks_notifying_and_round_trips(
     _migrate_on_one_connection(engine, _NOTIFICATIONS_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.notifications)).scalars().all() == [True] * 3
-
-
-_TRIGGER_TASK_VALUES = {
-    "name": "watcher",
-    "prompt": b"p",
-    "rrule": "FREQ=WEEKLY",
-    "agent_id": b"g" * 16,
-    "timezone": "UTC",
-    "created_at": 1,
-}
-
-
-@pytest.mark.parametrize("db_engine", ["migration", "metadata"], indirect=True)
-def test_trigger_columns_are_bounded_on_sqlite(db_engine: Engine) -> None:
-    """SQLite enforces the provider's 32 characters and the envelope's 16,383 bytes."""
-    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
-    with db_engine.begin() as conn:
-        conn.execute(
-            tasks.insert().values(
-                id=b"a" * 16,
-                trigger_provider="\U0001f600" * 32,
-                trigger_config=b"x" * 16_383,
-                **_TRIGGER_TASK_VALUES,
-            )
-        )
-    for oversized in ({"trigger_provider": "\U0001f600" * 33}, {"trigger_config": b"x" * 16_384}):
-        with pytest.raises(IntegrityError):
-            with db_engine.begin() as conn:
-                conn.execute(
-                    tasks.insert().values(id=b"b" * 16, **oversized, **_TRIGGER_TASK_VALUES)
-                )
-
-
-def test_trigger_config_is_bounded_varbinary_on_mysql() -> None:
-    """MySQL declares trigger_config VARBINARY(16383), through migration and metadata."""
-    from sqlalchemy.dialects import mysql
-    from sqlalchemy.schema import CreateTable
-
-    table = SqlScheduledTask.__table__
-    assert table.c["trigger_config"].type.max_stored_bytes == 16_383
-    assert "trigger_config VARBINARY(16383)" in str(
-        CreateTable(table).compile(dialect=mysql.dialect())
-    )
-    config = _build_alembic_config("mysql://")
-    config.output_buffer = StringIO()
-    command.upgrade(config, f"{_TRIGGER_CONFIG_PREVIOUS}:{_TRIGGER_CONFIG_REVISION}", sql=True)
-    sql = config.output_buffer.getvalue()
-    assert "ADD COLUMN trigger_config VARBINARY(16383)" in sql
-    assert "BLOB" not in sql
-
-
-def test_trigger_index_builds_concurrently_in_offline_postgresql() -> None:
-    """Offline PostgreSQL SQL renders the concurrent index build without reading a catalog."""
-    config = _build_alembic_config("postgresql://")
-    config.output_buffer = StringIO()
-    command.upgrade(config, f"{_TRIGGER_CONFIG_PREVIOUS}:{_TRIGGER_CONFIG_REVISION}", sql=True)
-    sql = config.output_buffer.getvalue()
-    assert (
-        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_scheduled_tasks_trigger "
-        "ON scheduled_tasks (workspace_id, trigger_provider, state, id)" in sql
-    )
-    assert "pg_index" not in sql
-
-
-@pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
-def test_trigger_config_migration_keeps_tasks_and_round_trips(
-    dispatch_migration_engine: Engine,
-) -> None:
-    """Existing tasks are unchanged; a repeated upgrade is a no-op; downgrade keeps every task."""
-    engine = dispatch_migration_engine
-    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
-    with engine.begin() as conn:
-        conn.execute(before.insert().values(id=b"a" * 16, **_TRIGGER_TASK_VALUES))
-    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
-    # Re-running the upgrade after a lost version stamp adds nothing twice.
-    command.stamp(
-        _build_alembic_config(engine.url.render_as_string(hide_password=False)),
-        _TRIGGER_CONFIG_PREVIOUS,
-    )
-    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
-    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
-    with engine.begin() as conn:
-        assert conn.execute(
-            sa.select(tasks.c.rrule, tasks.c.trigger_config, tasks.c.trigger_provider)
-        ).one() == ("FREQ=WEEKLY", None, None)
-        # The ORM type seals on write; a raw insert only needs a non-NULL value.
-        conn.execute(
-            tasks.insert().values(
-                id=b"b" * 16,
-                trigger_config=b"{}",
-                trigger_provider="omnigent",
-                **_TRIGGER_TASK_VALUES,
-            )
-        )
-    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_PREVIOUS, downgrade=True)
-    inspector = sa.inspect(engine)
-    columns = {c["name"] for c in inspector.get_columns("scheduled_tasks")}
-    assert not {"trigger_config", "trigger_provider"} & columns
-    assert "ix_scheduled_tasks_trigger" not in {
-        i["name"] for i in inspector.get_indexes("scheduled_tasks")
-    }
-    with engine.connect() as conn:
-        assert conn.execute(
-            sa.select(before.c.id, before.c.rrule).order_by(before.c.id)
-        ).all() == [
-            (b"a" * 16, "FREQ=WEEKLY"),
-            (b"b" * 16, "FREQ=WEEKLY"),
-        ]
-    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
-    assert "ix_scheduled_tasks_trigger" in {
-        i["name"] for i in sa.inspect(engine).get_indexes("scheduled_tasks")
-    }
-
-
-@pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
-@pytest.mark.parametrize("stopped_before", ["index", "trigger_provider"])
-def test_trigger_config_upgrade_completes_a_partially_applied_schema(
-    dispatch_migration_engine: Engine, stopped_before: str
-) -> None:
-    """A retry after an interrupted upgrade adds only what is missing and keeps every task."""
-    from alembic.operations import Operations
-
-    engine = dispatch_migration_engine
-    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
-    with engine.begin() as conn:
-        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=conn)
-        conn.execute(tasks.insert().values(id=b"a" * 16, **_TRIGGER_TASK_VALUES))
-        # Undo the upgrade's later steps, newest first, to reproduce the interruption.
-        [trigger_index] = [i for i in tasks.indexes if i.name == "ix_scheduled_tasks_trigger"]
-        trigger_index.drop(conn)
-        if stopped_before == "trigger_provider":
-            with Operations(MigrationContext.configure(conn)).batch_alter_table(
-                "scheduled_tasks"
-            ) as batch:
-                if conn.dialect.name == "sqlite":
-                    batch.drop_constraint(
-                        "ck_scheduled_tasks_trigger_provider_bytes", type_="check"
-                    )
-                batch.drop_column("trigger_provider")
-    command.stamp(
-        _build_alembic_config(engine.url.render_as_string(hide_password=False)),
-        _TRIGGER_CONFIG_PREVIOUS,
-    )
-    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
-    inspector = sa.inspect(engine)
-    assert {"trigger_config", "trigger_provider"} <= {
-        c["name"] for c in inspector.get_columns("scheduled_tasks")
-    }
-    assert "ix_scheduled_tasks_trigger" in {
-        i["name"] for i in inspector.get_indexes("scheduled_tasks")
-    }
-    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
-    with engine.connect() as conn:
-        assert conn.execute(sa.select(tasks.c.id)).scalars().all() == [b"a" * 16]

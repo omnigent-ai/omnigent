@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import random
 import re
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from omnigent.entities import ScheduledTask
@@ -339,6 +341,41 @@ _TRIGGER_PROMPT_OPENINGS = tuple(
 # The trigger form saves its state as the prompt's first line; the model never sees it.
 # Keep in sync with TRIGGER_HEADER_PATTERN in web/src/components/scheduled/triggerTemplates.ts.
 _TRIGGER_HEADER = re.compile(r"<!-- omnigent-trigger v\d+ [^\n]* -->\n")
+
+
+# An event-triggered task keeps its trigger as the stored prompt's first line, so no
+# column holds it. The store splits it off: tasks carry it as ``trigger_config``.
+_EVENT_TRIGGER_HEADER = re.compile(r"<!-- omnigent-event-trigger v1 ([^\n]*) -->\n")
+
+
+def split_event_trigger(stored_prompt: str) -> tuple[dict[str, Any] | None, str]:
+    """The event trigger a stored prompt starts with, if any, and the prompt after it.
+
+    A header that doesn't hold a JSON object reads as no trigger and stays in the prompt.
+    """
+    match = _EVENT_TRIGGER_HEADER.match(stored_prompt)
+    if match is None:
+        return None, stored_prompt
+    try:
+        config = json.loads(match.group(1))
+    except ValueError:
+        return None, stored_prompt
+    if not isinstance(config, dict):
+        return None, stored_prompt
+    return config, stored_prompt[match.end() :]
+
+
+def join_event_trigger(trigger_config: dict[str, Any] | None, prompt: str) -> str:
+    """The stored prompt for *prompt* with *trigger_config* as its first line."""
+    if trigger_config is None:
+        return prompt
+    # Escaping < and > keeps a value such as "-->" from ending the comment early.
+    encoded = (
+        json.dumps(trigger_config, separators=(",", ":"), sort_keys=True)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    return f"<!-- omnigent-event-trigger v1 {encoded} -->\n{prompt}"
 
 
 def strip_trigger_header(prompt: str) -> str:

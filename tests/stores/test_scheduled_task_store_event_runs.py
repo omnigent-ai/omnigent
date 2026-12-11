@@ -69,6 +69,38 @@ def _record(
     )
 
 
+def _listed(store: SqlAlchemyScheduledTaskStore, provider: str = "omnigent") -> list:
+    """Every active task for *provider*, read page by page."""
+    tasks, after = store.list_event_triggered_tasks(provider=provider)
+    while after is not None:
+        page, after = store.list_event_triggered_tasks(provider=provider, after=after)
+        tasks.extend(page)
+    return tasks
+
+
+def test_the_trigger_is_stored_as_the_prompts_first_line(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlScheduledTask
+
+    task = _event_task(store)
+    # Tasks carry the trigger apart from the prompt the agent receives.
+    assert (task.prompt, task.trigger_config) == ("Review the session", _TRIGGER)
+    with store._session("read_prompt") as session:
+        stored = session.scalar(select(SqlScheduledTask.prompt))
+    assert stored == (
+        '<!-- omnigent-event-trigger v1 {"events":["turn.completed"],"provider":"omnigent"} -->\n'
+        "Review the session"
+    )
+    # A prompt edit keeps the trigger, and removing the trigger keeps the prompt.
+    edited = store.update(task.id, prompt="Review it again")
+    assert (edited.prompt, edited.trigger_config) == ("Review it again", _TRIGGER)
+    cleared = store.update(task.id, trigger_config=None)
+    assert (cleared.prompt, cleared.trigger_config) == ("Review it again", None)
+
+
 def test_an_event_task_keeps_its_rule_and_is_found_by_provider(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
@@ -76,21 +108,21 @@ def test_an_event_task_keeps_its_rule_and_is_found_by_provider(
     assert (task.rrule, task.trigger_config) == (EVENT_TRIGGER_RULE, _TRIGGER)
     # Its rule is scheduled as usual; the scheduler skips the occurrences.
     assert task.next_run_at is not None
-    assert store.list_event_triggered_tasks(provider="omnigent") == [task]
-    assert store.list_event_triggered_tasks(provider="jira") == []
+    assert _listed(store) == [task]
+    assert _listed(store, "jira") == []
     assert store.update(task.id, state="paused").state == "paused"
-    assert store.list_event_triggered_tasks(provider="omnigent") == []
+    assert _listed(store) == []
 
 
 def test_switching_between_schedule_and_events(store: SqlAlchemyScheduledTaskStore) -> None:
     scheduled = store.create(_uid("s"), "s", "p", "FREQ=HOURLY", None, _uid("agent"), "UTC")
-    assert store.list_event_triggered_tasks(provider="omnigent") == []
+    assert _listed(store) == []
     evented = store.update(scheduled.id, rrule=EVENT_TRIGGER_RULE, trigger_config=_TRIGGER)
     assert (evented.rrule, evented.trigger_config) == (EVENT_TRIGGER_RULE, _TRIGGER)
-    assert store.list_event_triggered_tasks(provider="omnigent") == [evented]
+    assert _listed(store) == [evented]
     back = store.update(scheduled.id, rrule="FREQ=DAILY", trigger_config=None)
     assert (back.rrule, back.trigger_config) == ("FREQ=DAILY", None)
-    assert store.list_event_triggered_tasks(provider="omnigent") == []
+    assert _listed(store) == []
 
 
 def test_event_runs_wait_as_pending_runs_and_drop_repeats(
@@ -118,11 +150,21 @@ def test_an_oversized_trigger_is_refused(store: SqlAlchemyScheduledTaskStore) ->
 
 def test_event_tasks_are_listed_in_id_pages(store: SqlAlchemyScheduledTaskStore) -> None:
     tasks = sorted((_event_task(store, f"page{i}") for i in range(5)), key=lambda t: t.id)
-    store.create(_uid("scheduled"), "s", "p", "FREQ=HOURLY", None, _uid("agent"), "UTC")
-    first = store.list_event_triggered_tasks(provider="omnigent", limit=2)
-    second = store.list_event_triggered_tasks(provider="omnigent", after=first[-1].id, limit=2)
-    third = store.list_event_triggered_tasks(provider="omnigent", after=second[-1].id, limit=2)
-    assert [t.id for t in [*first, *second, *third]] == [t.id for t in tasks]
+    for index in range(3):
+        store.create(
+            _uid(f"scheduled{index}"), "s", "p", "FREQ=HOURLY", None, _uid("agent"), "UTC"
+        )
+    # Each page reads two tasks of any kind, so some pages hold no event task.
+    seen, after, pages = [], None, 0
+    while True:
+        page, after = store.list_event_triggered_tasks(provider="omnigent", after=after, limit=2)
+        seen.extend(page)
+        pages += 1
+        if after is None:
+            break
+    assert [t.id for t in seen] == [t.id for t in tasks]
+    # Eight tasks fill four pages; the empty fifth ends the read.
+    assert pages == 5
 
 
 def test_the_per_minute_cap_drops_events_and_records_one_skip(
