@@ -73,7 +73,11 @@ def codex_bridge_not_loaded(bridge_dir: Path, conv_id: str) -> bool:
         return state_read.state is not None and state_read.state.session_id == conv_id
     if state_read.status != "missing":
         return False
-    failure = read_bridge_startup_failure(bridge_dir)
+    try:
+        failure = read_bridge_startup_failure(bridge_dir)
+    except UnicodeDecodeError:
+        # An undecodable record counts as no record, like an unreadable one.
+        failure = None
     return failure is None or failure.code == CODEX_STARTUP_PENDING_CODE
 
 

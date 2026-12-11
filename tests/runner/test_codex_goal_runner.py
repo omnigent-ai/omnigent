@@ -21,7 +21,7 @@ from omnigent.harnesses.codex_native.bridge import (
     write_bridge_startup_error,
     write_bridge_state,
 )
-from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.runner.codex.goal import CodexGoalRunner, codex_bridge_not_loaded
 
 
 class _FakeCodexClient:
@@ -160,14 +160,58 @@ _NOT_RUNNING_DETAIL = (
 )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("startup_code", [None, CODEX_STARTUP_PENDING_CODE])
-async def test_read_without_bridge_state_reports_the_goal_unavailable(
-    tmp_path: Path, startup_code: str | None
+def _bridge_state_for(session_id: str) -> CodexNativeBridgeState:
+    return CodexNativeBridgeState(
+        session_id=session_id,
+        socket_path="ws://127.0.0.1:1",
+        thread_id="thread_1",
+        codex_home="/tmp/codex-home",
+    )
+
+
+def _write_bridge(bridge_dir: Path, case: str) -> None:
+    if case == "startup_pending":
+        write_bridge_startup_error(
+            bridge_dir, "Codex is still starting.", code=CODEX_STARTUP_PENDING_CODE
+        )
+    elif case == "startup_failed":
+        write_bridge_startup_error(
+            bridge_dir, "Codex stopped before it could start.", code="codex_thread_not_started"
+        )
+    elif case == "undecodable_startup_record":
+        (bridge_dir / "startup_error.json").write_bytes(b"\xff\xfe{")
+    elif case == "malformed_state":
+        (bridge_dir / "state.json").write_text("{not json", encoding="utf-8")
+    elif case == "own_state":
+        write_bridge_state(bridge_dir, _bridge_state_for("conv_1"))
+    elif case == "other_session_state":
+        write_bridge_state(bridge_dir, _bridge_state_for("conv_other"))
+
+
+@pytest.mark.parametrize(
+    ("case", "not_loaded"),
+    [
+        ("no_files", True),
+        ("startup_pending", True),
+        ("undecodable_startup_record", True),
+        # Codex published this session's thread after the caller's lookup.
+        ("own_state", True),
+        ("startup_failed", False),
+        ("malformed_state", False),
+        ("other_session_state", False),
+    ],
+)
+def test_codex_bridge_not_loaded_reads_the_bridge_files(
+    tmp_path: Path, case: str, not_loaded: bool
 ) -> None:
-    """No thread yet (or still starting) is no goal to read, not a gateway failure."""
-    if startup_code is not None:
-        write_bridge_startup_error(tmp_path, "Codex is still starting.", code=startup_code)
+    _write_bridge(tmp_path, case)
+
+    assert codex_bridge_not_loaded(tmp_path, "conv_1") is not_loaded
+
+
+@pytest.mark.asyncio
+async def test_read_without_bridge_state_reports_the_goal_unavailable(tmp_path: Path) -> None:
+    """No thread yet is no goal to read, not a gateway failure."""
     runner = _make_runner(None, bridge_dir=tmp_path)
 
     background = await runner.get("conv_1")
@@ -182,52 +226,16 @@ async def test_read_without_bridge_state_reports_the_goal_unavailable(
     }
 
 
-def _bridge_state_for(session_id: str) -> CodexNativeBridgeState:
-    return CodexNativeBridgeState(
-        session_id=session_id,
-        socket_path="ws://127.0.0.1:1",
-        thread_id="thread_1",
-        codex_home="/tmp/codex-home",
-    )
-
-
 @pytest.mark.asyncio
-async def test_read_reports_unavailable_when_codex_publishes_just_after_the_lookup(
-    tmp_path: Path,
-) -> None:
-    """The resolver saw no state, then Codex published this session's thread."""
-    write_bridge_state(tmp_path, _bridge_state_for("conv_1"))
-    runner = _make_runner(None, bridge_dir=tmp_path)
-
-    response = await runner.get("conv_1")
-
-    assert response.status_code == 200
-    assert _json_response(response) == {"goal": None, "available": False}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bridge", ["startup_failure", "unusable_state", "other_session_state"])
-async def test_read_keeps_the_bridge_error_for_a_failed_or_unusable_bridge(
-    tmp_path: Path, bridge: str
-) -> None:
-    if bridge == "startup_failure":
-        write_bridge_startup_error(
-            tmp_path, "Codex stopped before it could start.", code="codex_thread_not_started"
-        )
-    elif bridge == "unusable_state":
-        (tmp_path / "state.json").write_text("{not json", encoding="utf-8")
-    else:
-        write_bridge_state(tmp_path, _bridge_state_for("conv_other"))
+async def test_read_of_a_failed_launch_keeps_the_bridge_error(tmp_path: Path) -> None:
+    _write_bridge(tmp_path, "startup_failed")
     runner = _make_runner(None, bridge_dir=tmp_path)
 
     for require_live in (False, True):
-        result = await runner._request(
-            "conv_1", action="read", method="thread/goal/get", params={}, require_live=require_live
-        )
+        response = await runner.get("conv_1", require_live=require_live)
 
-        assert isinstance(result, JSONResponse)
-        assert result.status_code == 502
-        assert _json_response(result) == {
+        assert response.status_code == 502
+        assert _json_response(response) == {
             "error": "codex_native_goal_failed",
             "detail": "Codex-native goal read requires a loaded Codex bridge.",
         }
