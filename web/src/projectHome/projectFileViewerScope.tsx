@@ -15,6 +15,7 @@ export interface ProjectFileScope {
   readRecoveryRevision?: number;
   onReadDenied: (refusedAt?: number) => void;
   onReadRefusal: (refused: boolean) => void;
+  onOpenLink?: (href: string, newTab?: boolean) => boolean;
 }
 
 export const ProjectFileScopeContext = createContext<ProjectFileScope | null>(null);

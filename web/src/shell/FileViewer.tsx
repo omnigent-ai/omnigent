@@ -676,6 +676,11 @@ function FileViewerBody({
   ]);
   const commentsInitializedRef = useRef(false);
   const linkedCommentAppliedRef = useRef(false);
+  useEffect(() => {
+    if (!projectDocument) return;
+    initialCommentIdRef.current = linkedCommentId ?? null;
+    linkedCommentAppliedRef.current = false;
+  }, [projectDocument, linkedCommentId]);
   const viewModeInitializedRef = useRef(false);
   const prevOpenRef = useRef(open);
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
@@ -1224,7 +1229,9 @@ function FileViewerBody({
     if (linkedCommentAppliedRef.current) return;
     const commentId = initialCommentIdRef.current;
     if (!commentId || fileQuery.data === undefined) return;
-    const comment = openComments.find((c) => c.id === commentId);
+    const comment = (project ? [...openComments, ...addressedComments] : openComments).find(
+      (c) => c.id === commentId,
+    );
     if (!comment) return;
     linkedCommentAppliedRef.current = true;
     commentsInitializedRef.current = true;
@@ -1235,7 +1242,7 @@ function FileViewerBody({
       anchor_content: comment.anchor_content ?? "",
       comment_id: comment.id,
     });
-  }, [openComments]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [openComments, addressedComments, linkedCommentId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -2770,7 +2777,7 @@ function FileViewerBody({
               activeSelection={activeSelection}
               viewedSelection={viewedSelection ?? activeSelection}
               pendingBodyRef={pendingBodyRef}
-              onCopyCommentLink={project ? undefined : copyCommentLink}
+              onCopyCommentLink={copyCommentLink}
               onAddComment={(body) => {
                 if (project) {
                   if (activeSelection !== null && viewerSelection === null)
