@@ -6,11 +6,11 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import Engine, asc, desc, select
+from sqlalchemy import Engine, asc, desc, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
-from omnigent.db.db_models import SqlFile, current_workspace_id, normalize_uuid
+from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
 from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
@@ -23,7 +23,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import PagedList, StoredFile
-from omnigent.stores.file_store import FileStore
+from omnigent.stores.file_store import FileStore, SessionFilesPartiallyDeletedError
 
 
 def _to_entity(row: SqlFile) -> StoredFile:
@@ -56,26 +56,46 @@ def _effective_blob_key(row: SqlFile) -> str:
 _SESSION_FILE_DELETE_BATCH_SIZE = 100
 
 
-def _blob_key_referenced(session: Session, blob_key: str) -> bool:
-    """Whether any file row's effective blob key, ``COALESCE(blob_key, id)``, is *blob_key*.
+def _delete_rows_returning_orphans(
+    session: Session, rows: builtins.list[SqlFile]
+) -> builtins.list[str]:
+    """Delete *rows* and return the blob keys no surviving row (any session) still uses."""
+    blob_keys = {_effective_blob_key(row) for row in rows}
+    for row in rows:
+        session.delete(row)
+    session.flush()
+    orphaned: builtins.list[str] = []
+    for blob_key in blob_keys:
+        with query_name_scope("omnigent.file_store.count_blob_key_refs"):
+            still_referenced = session.execute(
+                select(SqlFile.id)
+                .where(
+                    SqlFile.workspace_id == current_workspace_id(),
+                    func.coalesce(SqlFile.blob_key, SqlFile.id, type_=Uuid16())
+                    == normalize_uuid(blob_key),
+                )
+                .limit(1)
+            ).first()
+        if still_referenced is None:
+            orphaned.append(blob_key)
+    return orphaned
 
-    Two LIMIT 1 probes instead of one COALESCE predicate, so each can seek an
-    index: a pre-``blob_key`` row by primary key, a newer row by ``blob_key``.
-    """
-    normalized_blob_key = normalize_uuid(blob_key)
-    probes = (
-        (SqlFile.id == normalized_blob_key, SqlFile.blob_key.is_(None)),
-        (SqlFile.blob_key == normalized_blob_key,),
+
+def _select_session_files_batch(
+    session: Session, session_id: str, limit: int
+) -> builtins.list[SqlFile]:
+    """Read up to *limit* of a session's oldest file rows through its creation-time index."""
+    stmt = (
+        select(SqlFile)
+        .where(
+            SqlFile.workspace_id == current_workspace_id(),
+            SqlFile.session_id == session_id,
+        )
+        .order_by(asc(SqlFile.created_at), asc(SqlFile.id))
+        .limit(limit)
     )
-    for predicates in probes:
-        referencing_row = session.execute(
-            select(SqlFile.id)
-            .where(SqlFile.workspace_id == current_workspace_id(), *predicates)
-            .limit(1)
-        ).first()
-        if referencing_row is not None:
-            return True
-    return False
+    with query_name_scope("omnigent.file_store.list_session_files_batch_for_delete"):
+        return list(session.execute(stmt).scalars().all())
 
 
 def merge_file_metadata(
@@ -211,7 +231,18 @@ class SqlAlchemyFileStore(FileStore):
         :returns: ``True`` when the blob is safe to delete (no referrers).
         """
         with self._session("count_blob_key_refs") as session:
-            return not _blob_key_referenced(session, blob_key)
+            row = session.execute(
+                select(SqlFile.id)
+                .where(
+                    SqlFile.workspace_id == current_workspace_id(),
+                    # id/blob_key are Uuid16 (binary); type the COALESCE so the
+                    # bound value is encoded the same way, not compared as text.
+                    func.coalesce(SqlFile.blob_key, SqlFile.id, type_=Uuid16())
+                    == normalize_uuid(blob_key),
+                )
+                .limit(1)
+            ).first()
+            return row is None
 
     def get(
         self,
@@ -347,22 +378,37 @@ class SqlAlchemyFileStore(FileStore):
         **orphaned** — the caller deletes exactly those artifact bytes, so a
         fork's shared blob survives its source session's deletion.
 
-        Rows go in bounded batches; their blobs are checked only once the
-        session has no rows left, so no check scans the session's own rows.
-        A failing batch propagates and keeps the rows it did not reach.
+        Each transaction deletes at most one batch of rows and checks their
+        blobs, so a failed check rolls its batch back for a retry. A blob
+        shared with a later batch's row is returned with that batch.
 
         :param session_id: Owning session/conversation id.
         :returns: The now-orphaned artifact-store keys to clean up.
+        :raises SessionFilesPartiallyDeletedError: When a batch fails after
+            earlier ones committed, carrying the blobs they orphaned.
         """
-        blob_keys: set[str] = set()
-        while True:
-            deleted, batch_blob_keys = self.delete_session_files_batch(
-                session_id, limit=_SESSION_FILE_DELETE_BATCH_SIZE
+
+        def write(session: Session) -> tuple[int, builtins.list[str]]:
+            rows = _select_session_files_batch(
+                session, session_id, _SESSION_FILE_DELETE_BATCH_SIZE
             )
-            blob_keys.update(batch_blob_keys)
+            return len(rows), _delete_rows_returning_orphans(session, rows)
+
+        orphaned: builtins.list[str] = []
+        committed_batch = False
+        while True:
+            try:
+                deleted, batch_orphaned = run_write_transaction(
+                    self._session_immediate, "delete_session_files", write
+                )
+            except Exception as exc:
+                if committed_batch:
+                    raise SessionFilesPartiallyDeletedError(session_id, orphaned) from exc
+                raise
+            committed_batch = True
+            orphaned.extend(batch_orphaned)
             if deleted < _SESSION_FILE_DELETE_BATCH_SIZE:
-                break
-        return [blob_key for blob_key in sorted(blob_keys) if self.is_blob_key_orphaned(blob_key)]
+                return orphaned
 
     def delete_session_files_batch(
         self, session_id: str, *, limit: int
@@ -381,17 +427,7 @@ class SqlAlchemyFileStore(FileStore):
             raise ValueError("limit must be positive")
 
         def write(session: Session) -> tuple[int, builtins.list[str]]:
-            stmt = (
-                select(SqlFile)
-                .where(
-                    SqlFile.workspace_id == current_workspace_id(),
-                    SqlFile.session_id == session_id,
-                )
-                .order_by(asc(SqlFile.created_at), asc(SqlFile.id))
-                .limit(limit)
-            )
-            with query_name_scope("omnigent.file_store.list_session_files_batch_for_delete"):
-                rows = list(session.execute(stmt).scalars().all())
+            rows = _select_session_files_batch(session, session_id, limit)
             blob_keys = sorted({_effective_blob_key(row) for row in rows})
             for row in rows:
                 session.delete(row)

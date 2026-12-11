@@ -12,6 +12,18 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 
+class SessionFilesPartiallyDeletedError(Exception):
+    """A session's file deletion failed after some batches committed.
+
+    ``orphaned_blob_keys`` holds the blobs those committed batches left
+    unreferenced; the rows are gone, so the caller must clean them up now.
+    """
+
+    def __init__(self, session_id: str, orphaned_blob_keys: builtins.list[str]) -> None:
+        super().__init__(f"Deleting the files of session {session_id} stopped partway")
+        self.orphaned_blob_keys = orphaned_blob_keys
+
+
 class FileStore(ABC):
     """
     Abstract base for file metadata persistence.
@@ -178,6 +190,8 @@ class FileStore(ABC):
 
         :param session_id: Owning session/conversation id.
         :returns: The now-orphaned artifact-store keys to clean up.
+        :raises SessionFilesPartiallyDeletedError: When a failure follows
+            committed deletions, carrying the blobs they orphaned.
         """
         ...
 

@@ -10,6 +10,8 @@ from sqlalchemy import event, update
 from omnigent.db.db_models import SqlFile
 from omnigent.db.utils import run_write_transaction
 from omnigent.entities import StoredFile
+from omnigent.stores.file_store import SessionFilesPartiallyDeletedError
+from omnigent.stores.file_store import sqlalchemy_store as sqlalchemy_store_module
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
 
 # Files are always listed per session, so pagination/ordering tests
@@ -347,7 +349,9 @@ def test_list_include_unscoped_pages_follow_one_merged_order(
             assert len(connection.exec_driver_sql(statement, parameters).all()) <= 4
         if file_store._engine.dialect.name == "sqlite":
             plan = _sqlite_plan(file_store, statement, parameters)
+            # The cursor bounds the index range itself, so a deep page still seeks.
             assert "ix_files_session_id_created_at" in plan
+            assert "session_id=? AND (created_at,id)" in plan
             assert "TEMP B-TREE" not in plan
 
 
@@ -484,25 +488,18 @@ def _clear_blob_key(file_store: SqlAlchemyFileStore, file_id: str) -> None:
         connection.execute(update(SqlFile).where(SqlFile.id == file_id).values(blob_key=None))
 
 
-def test_is_blob_key_orphaned_counts_legacy_rows_by_id(file_store: SqlAlchemyFileStore) -> None:
-    """A row with NULL blob_key references its own id, probed without COALESCE."""
-    legacy = file_store.create("legacy.png", 8, session_id=_SID)
-    _clear_blob_key(file_store, legacy.id)
+def _record_delete_batches(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record how many rows each delete transaction of a session's files reads."""
+    batch_sizes: list[int] = []
+    original_select = sqlalchemy_store_module._select_session_files_batch
 
-    selects, capture = _capture_selects(file_store)
-    try:
-        assert file_store.is_blob_key_orphaned(legacy.id) is False
-    finally:
-        event.remove(file_store._engine, "before_cursor_execute", capture)
-    assert len(selects) == 1
-    statement, parameters = selects[0]
-    assert "coalesce" not in statement.lower()
-    if file_store._engine.dialect.name == "sqlite":
-        plan = _sqlite_plan(file_store, statement, parameters)
-        assert "SEARCH files USING INDEX sqlite_autoindex_files_1" in plan
+    def recording_select(session: Any, session_id: str, limit: int) -> list[SqlFile]:
+        rows = original_select(session, session_id, limit)
+        batch_sizes.append(len(rows))
+        return rows
 
-    assert file_store.delete(legacy.id) is True
-    assert file_store.is_blob_key_orphaned(legacy.id) is True
+    monkeypatch.setattr(sqlalchemy_store_module, "_select_session_files_batch", recording_select)
+    return batch_sizes
 
 
 def test_delete_all_for_session_deletes_in_bounded_batches(
@@ -513,28 +510,68 @@ def test_delete_all_for_session_deletes_in_bounded_batches(
     files = [file_store.create(f"f{i}.txt", 1, session_id=_SID) for i in range(250)]
     legacy = file_store.create("legacy.txt", 1, session_id=_SID)
     _clear_blob_key(file_store, legacy.id)
-    shared = files[0]
+    # A later row of the same session sharing the first row's blob.
+    same_session_copy = file_store.create("copy.txt", 1, session_id=_SID, blob_key=files[0].id)
+    shared = files[1]
     file_store.create("fork.txt", 1, session_id=fork_session, blob_key=shared.blob_key)
     unscoped = file_store.create("global.txt", 1)
 
-    batch_sizes: list[int] = []
-    original_batch = file_store.delete_session_files_batch
-
-    def recording_batch(session_id: str, *, limit: int) -> tuple[int, list[str]]:
-        assert limit <= 100
-        deleted, blob_keys = original_batch(session_id, limit=limit)
-        batch_sizes.append(deleted)
-        return deleted, blob_keys
-
-    monkeypatch.setattr(file_store, "delete_session_files_batch", recording_batch)
+    batch_sizes = _record_delete_batches(monkeypatch)
     orphaned = file_store.delete_all_for_session(_SID)
 
-    assert batch_sizes == [100, 100, 51]
-    assert sorted(orphaned) == sorted([*(f.id for f in files[1:]), legacy.id])
+    assert batch_sizes == [100, 100, 52]
+    assert sorted(orphaned) == sorted([files[0].id, *(f.id for f in files[2:]), legacy.id])
+    assert file_store.get(same_session_copy.id) is None
     assert file_store.list(_SID).data == []
     assert len(file_store.list(fork_session).data) == 1
     assert file_store.get(unscoped.id) is not None
     assert file_store.delete_all_for_session(fork_session) == [shared.blob_key]
+
+
+def test_delete_all_for_session_reports_committed_orphans_when_a_later_batch_fails(
+    file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed batch keeps its rows, and the error names the blobs earlier batches orphaned."""
+    monkeypatch.setattr(sqlalchemy_store_module, "_SESSION_FILE_DELETE_BATCH_SIZE", 2)
+    files = [file_store.create(f"f{i}.txt", 1, session_id=_SID) for i in range(5)]
+    original_delete = sqlalchemy_store_module._delete_rows_returning_orphans
+    calls = 0
+
+    def delete_failing_second_batch(session: Any, rows: list[SqlFile]) -> list[str]:
+        nonlocal calls
+        calls += 1
+        orphaned = original_delete(session, rows)
+        if calls == 2:
+            raise RuntimeError("orphan check failed")
+        return orphaned
+
+    monkeypatch.setattr(
+        sqlalchemy_store_module, "_delete_rows_returning_orphans", delete_failing_second_batch
+    )
+    with pytest.raises(SessionFilesPartiallyDeletedError) as raised:
+        file_store.delete_all_for_session(_SID)
+
+    # Batches go oldest first by (created_at, id), the listing's ascending order.
+    oldest_first = [f.id for f in sorted(files, key=lambda f: (f.created_at, f.id))]
+    assert sorted(raised.value.orphaned_blob_keys) == sorted(oldest_first[:2])
+    assert [f.id for f in file_store.list(_SID, order="asc").data] == oldest_first[2:]
+    retried = file_store.delete_all_for_session(_SID)
+    assert sorted([*raised.value.orphaned_blob_keys, *retried]) == sorted(f.id for f in files)
+
+
+def test_delete_all_for_session_first_batch_failure_keeps_every_row(
+    file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nothing committed, the original error propagates and every row stays."""
+    files = [file_store.create(f"f{i}.txt", 1, session_id=_SID) for i in range(3)]
+
+    def failing_delete(session: Any, rows: list[SqlFile]) -> list[str]:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(sqlalchemy_store_module, "_delete_rows_returning_orphans", failing_delete)
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        file_store.delete_all_for_session(_SID)
+    assert len(file_store.list(_SID).data) == len(files)
 
 
 def _merge(file_store: SqlAlchemyFileStore, *args: Any, **kwargs: Any) -> StoredFile | None:

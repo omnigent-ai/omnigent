@@ -204,6 +204,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     muted_labels,
 )
+from omnigent.stores.file_store import SessionFilesPartiallyDeletedError
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -1971,7 +1972,12 @@ async def _discard_session(deps: FireDeps, conv: Conversation) -> bool:
                 )
         # A run's copy has file rows; blobs its source still uses stay.
         if deps.file_store is not None:
-            orphaned = await asyncio.to_thread(deps.file_store.delete_all_for_session, conv.id)
+            partial_failure: SessionFilesPartiallyDeletedError | None = None
+            try:
+                orphaned = await asyncio.to_thread(deps.file_store.delete_all_for_session, conv.id)
+            except SessionFilesPartiallyDeletedError as exc:
+                # Free the deleted rows' blobs; the session stays for a retry.
+                orphaned, partial_failure = exc.orphaned_blob_keys, exc
             if deps.artifact_store is not None:
                 for blob_key in orphaned:
                     try:
@@ -1981,6 +1987,8 @@ async def _discard_session(deps: FireDeps, conv: Conversation) -> bool:
                         _logger.warning(
                             "scheduled fire: could not delete blob %s", blob_key, exc_info=True
                         )
+            if partial_failure is not None:
+                raise partial_failure
         await deps.conversation_store.delete_conversation(conv.id)
         return True
     except Exception:
