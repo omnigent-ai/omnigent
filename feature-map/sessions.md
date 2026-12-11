@@ -130,9 +130,9 @@ the header menu), and each place is a separate entry point.
   `web/src/canvas/useCanvasHeaderPaletteCommands.test.tsx`,
   `web/src/grid/useGridPaletteCommands.test.tsx`).
   On the Inbox, ⌘K lists under **Inbox** the **Inbox filter** setting (the tabs)
-  and, for each card, what the card itself offers: Open, Open to respond, Mark
-  as read, Reply…, which expands the card and focuses its reply field where the
-  viewer can reply, and an automation's Open or Mark failed as read. Under
+  and, for each card, what the card itself offers: Open to respond for an
+  approval or question, Open for a file comment, and an automation's Open or
+  Mark failed as read. Under
   **Sessions**, Mark all as read clears every loaded unread session, and the
   open session's **Conversation** group adds Resume sandbox while its sandbox
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
@@ -449,6 +449,9 @@ the header menu), and each place is a separate entry point.
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
   unread dot offers Mark as read instead. Bulk selection also offers these actions.
+  Unread sessions are not listed in the Inbox and add nothing to its sidebar
+  badge; their approvals and questions still are and do
+  (`tests/e2e_ui/approvals/test_inbox_unread.py`).
   Behind `automations_v2`, an automation's detail page shows the same unread state
   on each run that started a session: a run that succeeds while the page is open
   is marked unread, and opening its session from the run row clears it there and
@@ -1052,7 +1055,7 @@ an idle row shows a muted bell in its trailing status slot, while active status
 indicators and unsent drafts take priority. A muted
 session sends no browser or desktop notifications, shows no unread dot in the
 sidebar, Kanban board, or Canvas, counts toward no app badge, and stays out of
-the Unread status group, the Kanban Unread lane, and the Inbox's Unread list.
+the Unread status group and the Kanban Unread lane.
 It can still be marked read, but not unread: the menus hide Mark as unread,
 bulk Mark as unread skips it, the unread shortcut declines, and its Kanban card
 can't be dragged into Unread. Its approvals

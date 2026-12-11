@@ -3,13 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // Tests for the Inbox page (`/inbox`) — the cross-session list of pending
-// approval prompts and unseen file comments.
+// approval prompts, unseen file comments, failed automations and suggestions.
 //
 // The page composes several live data sources, so we mock at their seams:
 //  - `useConversations` (the session list + its paging drain),
 //  - `useCommentInbox` (the comment side of the inbox),
-//  - `getSession` / `approve` (per-session snapshot fetch + the verdict POST),
-//  - `postEvent` (the reply POST).
+//  - `getSession` / `approve` (per-session snapshot fetch + the verdict POST).
 // The pure assembly helper `collectInboxItems` and the display helpers are
 // left REAL, so raw events follow the production parse path. Native delivery
 // tests also use the real ApprovalCard; other prompts use an Accept-button stub.
@@ -48,10 +47,8 @@ import {
   saveAskUserQuestionDraft,
 } from "@/lib/askUserQuestionDrafts";
 import type { CommentInbox } from "@/hooks/useCommentInbox";
-import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import {
   isConversationUnseen,
-  isExplicitlyUnread,
   resetReadStateForTests,
   seedReadState,
 } from "@/hooks/useUnseenConversations";
@@ -139,7 +136,6 @@ vi.mock("@/lib/sessionsApi", async (importActual) => ({
   getSession: vi.fn(),
   approve: vi.fn(),
   fetchSessionItemsPage: vi.fn(),
-  postEvent: vi.fn(),
 }));
 
 function conversation(overrides: Partial<Conversation> = {}): Conversation {
@@ -281,7 +277,6 @@ beforeEach(() => {
     {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
   );
   vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({ items: [], hasMore: false });
-  vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
 });
 
 it("refreshes suggestions when the Inbox page opens", async () => {
@@ -331,13 +326,20 @@ function unreadConversation(overrides: Partial<Conversation> = {}): Conversation
   return row;
 }
 
-function assistantReply(text: string) {
+/** An unseen file comment another user left on `sess_1`, created at `createdAt`. */
+function unseenComment(createdAt = 1_700_000_000): CommentInbox["items"][number] {
   return {
-    id: "item_reply",
-    type: "message",
-    role: "assistant",
-    content: [{ type: "output_text", text }],
-  } as unknown as Awaited<ReturnType<typeof sessionsApi.fetchSessionItemsPage>>["items"][number];
+    row: conversation({ id: "sess_1", pending_elicitations_count: 0 }),
+    comment: {
+      id: "cm_1",
+      path: "src/app.ts",
+      body: "Please reconsider this line.",
+      created_by: "alice",
+      created_at: createdAt,
+      updated_at: createdAt * 1000,
+      status: "draft",
+    } as CommentInbox["items"][number]["comment"],
+  };
 }
 
 function selectTab(name: string) {
@@ -542,25 +544,6 @@ describe("InboxPage approval items", () => {
       expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "responded"),
     );
     expect(getAskUserQuestionDraft("eli_1", draftSignature)).toBeUndefined();
-  });
-
-  it("keeps an answered approval of an unseen idle session out of the unread list", async () => {
-    // WHY: answering lowers the sidebar's count at once, but the card stays listed
-    // until the server drops the prompt, so the session must not also read as unread.
-    const row = unreadConversation({ pending_elicitations_count: 1 });
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
-      pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-    vi.mocked(sessionsApi.approve).mockReturnValue(new Promise(() => {}));
-    renderPage();
-
-    fireEvent.click(await screen.findByRole("button", { name: "Stub Accept" }));
-
-    await waitFor(() =>
-      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-status", "responded"),
-    );
-    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
   });
 
   it("offers auto mode from a snapshot and sends the choice to the owning session", async () => {
@@ -872,833 +855,55 @@ describe("InboxPage comments and errors", () => {
   });
 });
 
-describe("InboxPage unread sessions", () => {
-  it("lists a session with unseen output, previewing its latest reply", async () => {
-    // WHY: agents often finish with output that needs follow-up but raise no
-    // approval; the inbox surfaces the same sessions the sidebar dots.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
-      items: [assistantReply("Refactor finished; 3 files changed.")],
-      hasMore: false,
-    });
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    expect(item).toHaveAttribute("data-kind", "done");
-    expect(within(item).getByText("Unread Session")).toBeInTheDocument();
-    expect(
-      await within(item).findByText(/Refactor finished; 3 files changed\./),
-    ).toBeInTheDocument();
-    expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledWith("sess_unread", { limit: 12 });
-    expect(screen.getByText("1 unread")).toBeInTheDocument();
-    expect(screen.queryByText("Nothing waiting on you")).not.toBeInTheDocument();
-  });
-
-  it("labels a failed unseen turn as an error", async () => {
-    const row = unreadConversation({ status: "failed" });
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    expect(item).toHaveAttribute("data-kind", "error");
-    expect(within(item).getByText("Error")).toBeInTheDocument();
-  });
-
-  it("leaves sessions the viewer has already read out of the inbox", async () => {
-    const row = conversation({ id: "sess_read", status: "idle", pending_elicitations_count: 0 });
-    seedReadState([{ id: row.id, viewer_last_seen: row.updated_at }]);
+describe("InboxPage leaves unread sessions to the sidebar", () => {
+  it.each([
+    { status: "idle" as const, label: "a finished" },
+    { status: "failed" as const, label: "a failed" },
+  ])("neither lists nor counts $label turn the viewer hasn't read", async ({ status }) => {
+    // WHY: the sidebar dot and Kanban board already flag unread sessions; the
+    // Inbox keeps to items that need the viewer, so a finished turn adds nothing.
+    const row = unreadConversation({ status });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     renderPage();
 
     expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
-  });
-
-  it("expands to the session actions and drops the row on Mark as read", async () => {
-    // WHY: marking read writes the shared read-state mirror, which the page
-    // subscribes to — the row must clear at once, not on the next list poll.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    expect(item).toHaveAttribute("data-expanded", "false");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    expect(item).toHaveAttribute("data-expanded", "true");
-    expect(within(item).getByRole("link", { name: /Open session/ })).toHaveAttribute(
-      "href",
-      "/c/sess_unread",
-    );
-
-    fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
-  });
-
-  it("clears an explicitly marked-unread session when opened from the inbox", async () => {
-    // WHY: a freshly mounted chat keeps an explicit "Mark as unread" override,
-    // so Open session must mark the session read itself or the row lingers.
-    const row = conversation({
-      id: "sess_flagged",
-      title: "Flagged Session",
-      status: "idle",
-      pending_elicitations_count: 0,
-    });
-    seedReadState([{ id: row.id, viewer_last_seen: row.updated_at - 1, viewer_unread: true }]);
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Flagged Session/ }));
-    fireEvent.click(within(item).getByRole("link", { name: /Open session/ }));
-
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-    expect(isExplicitlyUnread("sess_flagged")).toBe(false);
-  });
-
-  it("re-surfaces a row collapsed after it was expanded and marked read", async () => {
-    // WHY: the expand toggle is dropped on read, so a later reply on the same
-    // session lands collapsed like any new unread row.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const tree = () => (
-      <QueryClientProvider client={queryClient}>
-        <SidebarDataProvider>
-          <MemoryRouter>
-            <InboxPage />
-          </MemoryRouter>
-        </SidebarDataProvider>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(tree());
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-
-    // A new reply lands after the read baseline (which is anchored at "now").
-    const replied = { ...row, updated_at: Math.floor(Date.now() / 1000) + 60 };
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([replied]));
-    rerender(tree());
-
-    expect(await screen.findByTestId("inbox-unread")).toHaveAttribute("data-expanded", "false");
-  });
-
-  it("shows the whole latest reply on hover when the preview cut it", async () => {
-    // WHY: the preview keeps 3 lines and 280 characters, but the full reply is
-    // already loaded, so hovering shows the rest without another request.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    const reply = ["First line.", "Second line.", "Third line.", "**Fourth** has the verdict."];
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
-      items: [assistantReply(reply.join("\n"))],
-      hasMore: false,
-    });
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    const preview = await within(item).findByText(/Third line\./);
-    expect(preview).toHaveAttribute("tabindex", "0");
-    expect(screen.queryByText(/has the verdict/)).not.toBeInTheDocument();
-
-    fireEvent.pointerEnter(preview);
-
-    // Rendered like the chat: the markdown bold renders as bold, not asterisks.
-    expect(await screen.findByText("Fourth")).toHaveAttribute("data-streamdown", "strong");
-    expect(screen.getByText(/has the verdict/)).toBeInTheDocument();
-    expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledTimes(1);
-  });
-
-  it("offers no hover card when the preview already shows the whole reply", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
-      items: [assistantReply("All done.\n\nNothing else to report.")],
-      hasMore: false,
-    });
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    const preview = await within(item).findByText(/Nothing else to report\./);
-    expect(preview).not.toHaveAttribute("data-slot", "hover-card-trigger");
-    expect(preview).not.toHaveAttribute("tabindex");
-  });
-
-  it("keeps the row usable when its preview fetch fails", async () => {
-    // WHY: a missing preview isn't a load failure — the row still renders
-    // without one, raises no error banner, and can be marked read.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockRejectedValue(new Error("boom"));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    // The preview query retries once before settling into its error state.
-    await waitFor(() => expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledTimes(2), {
-      timeout: 3_000,
-    });
-    expect(item).toHaveTextContent("Unread Session");
-    expect(item).not.toHaveTextContent("—");
-    expect(screen.queryByTestId("inbox-load-error")).not.toBeInTheDocument();
-
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    fireEvent.click(within(item).getByRole("button", { name: /Mark as read/ }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-  });
-});
-
-describe("InboxPage replies", () => {
-  function expandUnread(): HTMLElement {
-    const item = screen.getByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    return item;
-  }
-
-  /** Types a reply and sends it once the preview has loaded and Send is live. */
-  async function typeAndSend(item: HTMLElement, text: string): Promise<HTMLElement> {
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: text } });
-    const send = within(item).getByRole("button", { name: "Send" });
-    await waitFor(() => expect(send).toBeEnabled());
-    fireEvent.click(send);
-    return box;
-  }
-
-  /** Renders the page and returns a hook that pushes refetched session rows. */
-  function renderWithRows(initial: Conversation[]): (rows: Conversation[]) => void {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const tree = () => (
-      <QueryClientProvider client={queryClient}>
-        <SidebarDataProvider>
-          <MemoryRouter>
-            <InboxPage />
-          </MemoryRouter>
-        </SidebarDataProvider>
-      </QueryClientProvider>
-    );
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub(initial));
-    const { rerender } = render(tree());
-    return (rows) => {
-      vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub(rows));
-      rerender(tree());
-    };
-  }
-
-  function sessionItems(...items: unknown[]) {
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({
-      items: items as Awaited<ReturnType<typeof sessionsApi.fetchSessionItemsPage>>["items"],
-      hasMore: false,
-    });
-  }
-
-  /** Sends "Ship it" from a Done row whose preview shows "Refactor done.". */
-  async function sendFromDoneRow(initial: Conversation) {
-    sessionItems({ ...assistantReply("Refactor done."), id: "item_done" });
-    const pushRows = renderWithRows([initial]);
-    await within(await screen.findByTestId("inbox-unread")).findByText(/Refactor done\./);
-    await typeAndSend(expandUnread(), "Ship it");
-    await within(screen.getByTestId("inbox-unread")).findByRole("status");
-    return pushRows;
-  }
-
-  it("posts the reply as a user message and waits for the agent's answer", async () => {
-    const toasts: unknown[] = [];
-    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
-    window.addEventListener("omnigent:toast", onToast);
-    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
-    const row = unreadConversation();
-    sessionItems(assistantReply("Refactor done."));
-    renderWithRows([row]);
-
-    await within(await screen.findByTestId("inbox-unread")).findByText(/Refactor done\./);
-    const item = expandUnread();
-    expect(within(item).getByRole("button", { name: "Send" })).toBeDisabled();
-    await typeAndSend(item, "Ship it");
-
-    expect(await within(item).findByRole("status")).toHaveTextContent("Reply sent.");
-    expect(within(item).queryByRole("textbox")).not.toBeInTheDocument();
-    expect(sessionsApi.postEvent).toHaveBeenCalledWith(
-      "sess_unread",
-      {
-        type: "message",
-        data: {
-          role: "user",
-          content: [{ type: "input_text", text: "Ship it" }],
-          stable_id: expect.any(String),
-        },
-      },
-      { holdWhenHostOffline: true },
-    );
-    expect(toasts).toEqual(["Reply sent to Unread Session"]);
-    // The baseline didn't move: only the session's next output decides.
-    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
-  });
-
-  it("brings the row back when the replied turn fails in the same second", async () => {
-    // WHY: `updated_at` has whole-second precision, so a baseline moved to
-    // "now" on send would read a failure recorded in that second as seen.
-    const row = unreadConversation();
-    const pushRows = await sendFromDoneRow(row);
-
-    sessionItems(
-      { ...assistantReply("Refactor done."), id: "item_done" },
-      { id: "item_failed", type: "error", message: "The host is offline." },
-    );
-    pushRows([{ ...row, status: "failed", updated_at: Math.floor(Date.now() / 1000) }]);
-
-    const failed = screen.getByTestId("inbox-unread");
-    await waitFor(() => expect(failed).toHaveAttribute("data-kind", "error"));
-    expect(await within(failed).findByText("The host is offline.")).toBeInTheDocument();
-    expect(within(failed).queryByRole("status")).not.toBeInTheDocument();
-    expect(within(failed).getByRole("textbox", { name: /Reply to/ })).toHaveValue("");
-  });
-
-  it("shows an answer that lands in the second whose preview was already fetched", async () => {
-    // WHY: persisting the reply bumps `updated_at` before the runner reports
-    // running, and the preview for that second is cached with the old output.
-    // An answer in the same second must still replace it.
-    const row = unreadConversation();
-    const pushRows = await sendFromDoneRow(row);
-    const replySecond = row.updated_at + 1;
-
-    pushRows([{ ...row, updated_at: replySecond }]);
-    await waitFor(() => expect(sessionsApi.fetchSessionItemsPage).toHaveBeenCalledTimes(2));
-    await act(async () => {});
-    expect(within(screen.getByTestId("inbox-unread")).getByRole("status")).toHaveTextContent(
-      "Reply sent.",
-    );
-
-    pushRows([{ ...row, status: "running", updated_at: replySecond }]);
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-
-    sessionItems(
-      { ...assistantReply("Refactor done."), id: "item_done" },
-      { ...assistantReply("Shipped."), id: "item_answer" },
-    );
-    pushRows([{ ...row, status: "idle", updated_at: replySecond }]);
-    const answered = await screen.findByTestId("inbox-unread");
-    expect(await within(answered).findByText("Shipped.")).toBeInTheDocument();
-    expect(within(answered).queryByRole("status")).not.toBeInTheDocument();
-    expect(within(answered).getByRole("textbox", { name: /Reply to/ })).toHaveValue("");
-  });
-
-  it("shows a same-second answer even when the running turn is never seen", async () => {
-    // WHY: with no status change and no new `updated_at`, nothing would
-    // refetch the preview; the post-send re-check catches the answer.
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    onTestFinished(() => {
-      vi.useRealTimers();
-    });
-    const row = unreadConversation();
-    await sendFromDoneRow(row);
-
-    sessionItems(
-      { ...assistantReply("Refactor done."), id: "item_done" },
-      { ...assistantReply("Shipped."), id: "item_answer" },
-    );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2_000);
-    });
-
-    const item = screen.getByTestId("inbox-unread");
-    expect(await within(item).findByText("Shipped.")).toBeInTheDocument();
-    expect(within(item).queryByRole("status")).not.toBeInTheDocument();
-  });
-
-  it("keeps the sent note when a preview refetch fails", async () => {
-    // WHY: a failed fetch carries no output, so it says nothing about an answer.
-    const row = unreadConversation();
-    const pushRows = await sendFromDoneRow(row);
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockRejectedValue(new Error("boom"));
-    const callsBefore = vi.mocked(sessionsApi.fetchSessionItemsPage).mock.calls.length;
-
-    pushRows([{ ...row, updated_at: row.updated_at + 1 }]);
-    // The preview query retries once before settling into its error state.
-    await waitFor(
-      () =>
-        expect(vi.mocked(sessionsApi.fetchSessionItemsPage).mock.calls.length).toBe(
-          callsBefore + 2,
-        ),
-      { timeout: 3_000 },
-    );
-    await act(async () => {});
-    expect(within(screen.getByTestId("inbox-unread")).getByRole("status")).toHaveTextContent(
-      "Reply sent.",
-    );
-  });
-
-  it("waits on the turn after replying from an Error row", async () => {
-    const row = unreadConversation({ status: "failed" });
-    sessionItems({ id: "item_failed", type: "error", message: "Model overloaded" });
-    renderWithRows([row]);
-
-    const item = await screen.findByTestId("inbox-unread");
-    expect(item).toHaveAttribute("data-kind", "error");
-    await within(item).findByText(/Model overloaded/);
-    fireEvent.click(within(item).getByRole("button", { name: /Unread Session/ }));
-    await typeAndSend(item, "Try a smaller model");
-
-    // The row is still failed until the new turn runs; that alone settles nothing.
-    expect(await within(item).findByRole("status")).toHaveTextContent("Reply sent.");
-  });
-
-  it("drops the sent note when the turn fails without writing an error item", async () => {
-    const row = unreadConversation();
-    const pushRows = await sendFromDoneRow(row);
-
-    pushRows([{ ...row, status: "failed" }]);
-
-    const failed = screen.getByTestId("inbox-unread");
-    await waitFor(() => expect(failed).toHaveAttribute("data-kind", "error"));
-    expect(within(failed).queryByRole("status")).not.toBeInTheDocument();
-    expect(within(failed).getByRole("textbox", { name: /Reply to/ })).toBeInTheDocument();
-  });
-
-  it("holds Send until the row's preview has loaded", async () => {
-    // WHY: the send records the current output to tell the answer from it.
-    let loadPreview!: (page: { items: never[]; hasMore: boolean }) => void;
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockReturnValueOnce(
-      new Promise((resolve) => {
-        loadPreview = resolve;
-      }),
-    );
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Ship it" } });
-    const send = within(item).getByRole("button", { name: "Send" });
-    expect(send).toBeDisabled();
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    await act(async () => loadPreview({ items: [], hasMore: false }));
-    await waitFor(() => expect(send).toBeEnabled());
-  });
-
-  it("won't send until a preview loads, even after the preview fetch fails", async () => {
-    // WHY: a failed fetch carries no baseline; sending anyway would record
-    // `null` and read the next fetch's old reply as the agent's answer.
-    const row = unreadConversation();
-    vi.mocked(sessionsApi.fetchSessionItemsPage).mockRejectedValue(new Error("boom"));
-    const pushRows = renderWithRows([row]);
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Ship it" } });
-    // The preview query retries once before settling into its error state.
     expect(
-      await within(item).findByText(/replying here is paused/, {}, { timeout: 3_000 }),
-    ).toBeInTheDocument();
-    const send = within(item).getByRole("button", { name: "Send" });
-    expect(send).toBeDisabled();
-    fireEvent.keyDown(box, { key: "Enter" });
-    fireEvent.click(send);
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    // A later successful fetch supplies the baseline.
-    sessionItems({ ...assistantReply("Refactor done."), id: "item_done" });
-    pushRows([{ ...row, updated_at: row.updated_at + 1 }]);
-    await waitFor(() => expect(send).toBeEnabled());
-    expect(within(item).queryByText(/replying here is paused/)).not.toBeInTheDocument();
-    fireEvent.click(send);
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("sends on Enter and leaves Shift+Enter to the textarea", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Line one" } });
-    await waitFor(() => expect(within(item).getByRole("button", { name: "Send" })).toBeEnabled());
-    fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("sends only on Mod+Enter when that preference is on", async () => {
-    localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "true");
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Ship it" } });
-    await waitFor(() => expect(within(item).getByRole("button", { name: "Send" })).toBeEnabled());
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("never sends on Enter in the mobile layout", async () => {
-    const realMatchMedia = window.matchMedia;
-    window.matchMedia = ((query: string) => ({
-      matches: query.includes("max-width"),
-      media: query,
-      onchange: null,
-      addListener: () => {},
-      removeListener: () => {},
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      dispatchEvent: () => false,
-    })) as typeof window.matchMedia;
-    onTestFinished(() => {
-      window.matchMedia = realMatchMedia;
-    });
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "Ship it" } });
-    const send = within(item).getByRole("button", { name: "Send" });
-    await waitFor(() => expect(send).toBeEnabled());
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    fireEvent.click(send);
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("inserts a newline on Alt+Enter instead of sending", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const box = within(expandUnread()).getByRole<HTMLTextAreaElement>("textbox", {
-      name: /Reply to/,
-    });
-    fireEvent.change(box, { target: { value: "firstsecond" } });
-    box.setSelectionRange(5, 5);
-
-    expect(fireEvent.keyDown(box, { key: "Enter", altKey: true })).toBe(false);
-    expect(box).toHaveValue("first\nsecond");
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-  });
-
-  it("never sends the Enter that confirms an IME candidate", async () => {
-    // WHY: Safari confirms a candidate with an Enter that isn't flagged as
-    // composing (keyCode 229), which would send a half-typed reply.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = within(item).getByRole("textbox", { name: /Reply to/ });
-    fireEvent.change(box, { target: { value: "にほんご" } });
-    await waitFor(() => expect(within(item).getByRole("button", { name: "Send" })).toBeEnabled());
-
-    fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
-    fireEvent.compositionStart(box);
-    fireEvent.keyDown(box, { key: "Enter" });
-    fireEvent.compositionEnd(box);
-    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
-
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1));
-  });
-
-  it("locks the reply while it sends, keeping focus and refusing a second send", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockReturnValueOnce(new Promise(() => {}));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Ship it");
-
-    expect(box).toHaveAttribute("readonly");
-    expect(box).not.toBeDisabled();
-    const send = within(item).getByRole("button", { name: "Send" });
-    expect(send).toBeDisabled();
-    // Leaving would drop reply state the pending POST is about to write.
-    expect(within(item).getByRole("button", { name: /Mark as read/ })).toBeDisabled();
-    expect(within(item).getByRole("link", { name: /Open session/ })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    fireEvent.keyDown(box, { key: "Enter" });
-    fireEvent.click(send);
-    // Alt+Enter's fallback edits even a read-only box; it must not unlock it.
-    expect(fireEvent.keyDown(box, { key: "Enter", altKey: true })).toBe(false);
-    fireEvent.change(box, { target: { value: "Ship it twice" } });
-    expect(box).toHaveValue("Ship it");
-    expect(send).toBeDisabled();
-    expect(sessionsApi.postEvent).toHaveBeenCalledTimes(1);
-  });
-
-  it("leaves a sending reply's row and draft to Mark all as read, so a refusal can hand it back", async () => {
-    // WHY: the bulk action must not drop text whose POST may still fail.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
-      commentInboxStub({
-        items: [
-          {
-            row: conversation({ id: "sess_1", pending_elicitations_count: 0 }),
-            comment: {
-              id: "cm_1",
-              path: "src/app.ts",
-              body: "Please reconsider this line.",
-              created_by: "alice",
-              created_at: 1_700_000_000,
-              updated_at: 1_700_000_000_000,
-              status: "draft",
-            } as CommentInbox["items"][number]["comment"],
-          },
-        ],
-      }),
-    );
-    let refuse: (error: Error) => void = () => {};
-    vi.mocked(sessionsApi.postEvent).mockReturnValueOnce(
-      new Promise((_resolve, reject) => {
-        refuse = reject;
-      }),
-    );
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Ship it");
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-
-    expect(getSeenCommentIds().has("cm_1")).toBe(true);
-    expect(screen.getByTestId("inbox-unread")).toBe(item);
-    expect(box).toHaveValue("Ship it");
-    await act(async () => refuse(new Error("Policy denied the message.")));
-    expect(await within(item).findByRole("alert")).toHaveTextContent("Policy denied the message.");
-    expect(within(item).getByRole("textbox", { name: /Reply to/ })).toHaveValue("Ship it");
-    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
-  });
-
-  it("keeps the draft and the row when the reply is refused", async () => {
-    // WHY: a failed send has no server-side record, so the inbox must hand
-    // the text back rather than drop it with the row.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-      new Error("No host can restart this session's runner, so your message was not sent."),
-    );
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Try again");
-
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "No host can restart this session's runner",
-    );
-    expect(box).toHaveValue("Try again");
-    expect(box).not.toHaveAttribute("readonly");
-    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
-
-    // Editing the draft clears the stale error.
-    fireEvent.change(box, { target: { value: "Try again now" } });
-    expect(within(item).queryByRole("alert")).not.toBeInTheDocument();
-  });
-
-  it("says the reply wasn't sent when the session's host is offline", async () => {
-    // WHY: the server's hold message promises a resend that only the chat
-    // composer performs.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-      new sessionsApi.ApiError(
-        "The host for this session is offline. Your message will be sent when it reconnects.",
-        503,
-        sessionsApi.HOST_OFFLINE_CODE,
+      screen.getByText(
+        "When an agent needs your input, or someone comments on a file, it will show up here.",
       ),
-    );
-    renderPage();
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^\d+ unread$/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+    // No latest-reply preview is fetched for a session the Inbox doesn't show.
+    expect(sessionsApi.fetchSessionItemsPage).not.toHaveBeenCalled();
+    // The session stays unread for the sidebar's dot.
+    expect(isConversationUnseen(row.id, row.updated_at, row.status)).toBe(true);
 
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Wake up");
-
-    const alert = await within(item).findByRole("alert");
-    expect(alert).toHaveTextContent(
-      "The host for this session is offline, so the reply wasn’t sent.",
-    );
-    expect(alert).not.toHaveTextContent("will be sent when it reconnects");
-    expect(box).toHaveValue("Wake up");
+    selectTab("Unread");
+    expect(screen.getByText("You’re all caught up")).toBeInTheDocument();
+    expect(
+      screen.getByText("Unseen file comments and failed automations will show up here."),
+    ).toBeInTheDocument();
   });
 
-  it("retries an untouched failed reply under the same stable id, an edited one under a new id", async () => {
-    // WHY: an untouched retry reuses the id so the server dedupes a reply that
-    // already landed, after a lost response or a refusal after saving.
-    const row = unreadConversation();
+  it("still lists the approval of a session that also has unseen output", async () => {
+    const row = unreadConversation({ pending_elicitations_count: 1 });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent)
-      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
-      .mockRejectedValueOnce(
-        new sessionsApi.ApiError("The runner didn't come online", 503, "runner_unavailable"),
-      )
-      .mockRejectedValueOnce(new Error("still down"))
-      .mockResolvedValueOnce({ queued: true });
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     renderPage();
 
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "Ship it");
-    expect(await within(item).findByRole("alert")).toHaveTextContent("Failed to fetch");
-    fireEvent.click(within(item).getByRole("button", { name: "Send" }));
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "The runner didn't come online",
-    );
-    fireEvent.click(within(item).getByRole("button", { name: "Send" }));
-    expect(await within(item).findByRole("alert")).toHaveTextContent("still down");
-    fireEvent.change(box, { target: { value: "Ship it now" } });
-    fireEvent.click(within(item).getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(4));
-
-    const stableIds = vi
-      .mocked(sessionsApi.postEvent)
-      .mock.calls.map(([, event]) => (event.data as { stable_id: string }).stable_id);
-    expect(stableIds[1]).toBe(stableIds[0]);
-    expect(stableIds[2]).toBe(stableIds[0]);
-    expect(stableIds[3]).not.toBe(stableIds[0]);
-  });
-
-  it("settles a successful retry at once, since the server may have deduped it", async () => {
-    // WHY: a retry that matches a send that already ran starts no new turn,
-    // so a "Reply sent" note would never clear.
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent)
-      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
-      .mockResolvedValueOnce({ queued: true });
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    await typeAndSend(item, "Ship it");
-    await within(item).findByRole("alert");
-    fireEvent.click(within(item).getByRole("button", { name: "Send" }));
-
-    await waitFor(() =>
-      expect(within(item).getByRole("textbox", { name: /Reply to/ })).toHaveValue(""),
-    );
-    expect(within(item).queryByRole("status")).not.toBeInTheDocument();
-    expect(within(item).queryByRole("alert")).not.toBeInTheDocument();
-  });
-
-  it("reports a policy-denied reply and keeps the draft and the row", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.postEvent).mockResolvedValueOnce({ queued: false, denied: true });
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    const box = await typeAndSend(item, "rm -rf /");
-
-    expect(await within(item).findByRole("alert")).toHaveTextContent(
-      "A policy blocked this reply.",
-    );
-    expect(box).toHaveValue("rm -rf /");
-    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
-  });
-
-  it("keeps a draft across collapsing and re-expanding the card", async () => {
-    const row = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    fireEvent.change(within(item).getByRole("textbox", { name: /Reply to/ }), {
-      target: { value: "Half-written" },
-    });
-    const toggle = within(item).getByRole("button", { name: /Unread Session/ });
-    fireEvent.click(toggle);
-    expect(within(item).queryByRole("textbox")).not.toBeInTheDocument();
-    fireEvent.click(toggle);
-
-    expect(within(item).getByRole("textbox", { name: /Reply to/ })).toHaveValue("Half-written");
-  });
-
-  it.each([
-    ["Mark as read", "button"],
-    ["Open session", "link"],
-  ] as const)("drops a stale draft and error once %s clears the row", async (name, role) => {
-    const row = unreadConversation();
-    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(new Error("boom"));
-    const pushRows = renderWithRows([row]);
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    await typeAndSend(item, "Never mind");
-    await within(item).findByRole("alert");
-    fireEvent.click(within(item).getByRole(role, { name: new RegExp(name) }));
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-
-    pushRows([{ ...row, updated_at: Math.floor(Date.now() / 1000) + 60 }]);
-    await screen.findByTestId("inbox-unread");
-    const resurfaced = expandUnread();
-    expect(within(resurfaced).getByRole("textbox", { name: /Reply to/ })).toHaveValue("");
-    expect(within(resurfaced).queryByRole("alert")).not.toBeInTheDocument();
-  });
-
-  it("undoes an explicit Mark as unread when a reply is sent", async () => {
-    const row = conversation({
-      id: "sess_flagged",
-      title: "Flagged Session",
-      status: "idle",
-      pending_elicitations_count: 0,
-    });
-    seedReadState([{ id: row.id, viewer_last_seen: row.updated_at - 1, viewer_unread: true }]);
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Flagged Session/ }));
-    await typeAndSend(item, "Ship it");
-
-    await within(item).findByRole("status");
-    expect(isExplicitlyUnread("sess_flagged")).toBe(false);
-  });
-
-  it("offers no reply box on a session shared read-only", async () => {
-    // WHY: the server refuses user messages below edit access.
-    const row = unreadConversation({ permission_level: 1 });
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    await screen.findByTestId("inbox-unread");
-    const item = expandUnread();
-    expect(within(item).queryByRole("textbox")).not.toBeInTheDocument();
-    expect(within(item).queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
-    expect(within(item).getByRole("link", { name: /Open session/ })).toBeInTheDocument();
+    expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
+    expect(screen.getByText("1 approval")).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
   });
 });
 
 describe("InboxPage recency groups", () => {
   it("interleaves kinds newest first under recency headers", async () => {
-    // WHY: items of every kind share one timeline, so a fresh reply sits
+    // WHY: items of every kind share one timeline, so a fresh comment sits
     // above an older approval — the approval still opens by default.
     const nowSeconds = Math.floor(Date.now() / 1000);
     const approvalRow = conversation({
@@ -1706,9 +911,9 @@ describe("InboxPage recency groups", () => {
       title: "Approval Session",
       updated_at: nowSeconds - 3 * 86_400,
     });
-    const unreadRow = unreadConversation({ updated_at: nowSeconds - 30 });
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(
-      conversationsStub([approvalRow, unreadRow]),
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([approvalRow]));
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment(nowSeconds - 30)] }),
     );
     vi.mocked(sessionsApi.getSession).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
@@ -1718,19 +923,19 @@ describe("InboxPage recency groups", () => {
     await screen.findByTestId("inbox-item");
     const regions = screen.getAllByRole("region");
     expect(regions.map((r) => r.getAttribute("aria-label"))).toEqual(["Just now", "This week"]);
-    expect(within(regions[0]).getByTestId("inbox-unread")).toBeInTheDocument();
+    expect(within(regions[0]).getByTestId("inbox-comment")).toBeInTheDocument();
     expect(within(regions[1]).getByTestId("inbox-item")).toHaveAttribute("data-expanded", "true");
     // The header pill totals every kind; its label spells out the breakdown.
-    expect(screen.getByText("1 approval · 1 unread")).toBeInTheDocument();
+    expect(screen.getByText("1 approval · 1 comment")).toBeInTheDocument();
   });
 });
 
 describe("InboxPage filter tabs", () => {
   function renderMixedInbox() {
     const approvalRow = conversation({ id: "sess_approval", title: "Approval Session" });
-    const unreadRow = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(
-      conversationsStub([approvalRow, unreadRow]),
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([approvalRow]));
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment()] }),
     );
     vi.mocked(sessionsApi.getSession).mockResolvedValue({
       pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
@@ -1741,18 +946,18 @@ describe("InboxPage filter tabs", () => {
   it("shows every kind under All, then narrows to one kind per tab", async () => {
     renderMixedInbox();
     expect(await screen.findByTestId("inbox-item")).toBeInTheDocument();
-    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-comment")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
 
     selectTab("Awaiting response");
     expect(screen.getByTestId("inbox-item")).toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-comment")).not.toBeInTheDocument();
 
     selectTab("Unread");
-    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-comment")).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-item")).not.toBeInTheDocument();
     // The header still totals every kind, so other tabs' contents stay visible.
-    expect(screen.getByText("1 approval · 1 unread")).toBeInTheDocument();
+    expect(screen.getByText("1 approval · 1 comment")).toBeInTheDocument();
   });
 
   it("restores the persisted tab on the next visit", async () => {
@@ -1764,7 +969,7 @@ describe("InboxPage filter tabs", () => {
 
     renderMixedInbox();
     expect(screen.getByRole("tab", { name: "Unread" })).toHaveAttribute("aria-selected", "true");
-    expect(await screen.findByTestId("inbox-unread")).toBeInTheDocument();
+    expect(await screen.findByTestId("inbox-comment")).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-item")).not.toBeInTheDocument();
   });
 
@@ -2324,8 +1529,9 @@ describe("InboxPage mark all as read", () => {
     };
   }
 
-  it("clears every unread kind in one click and leaves approvals for an answer", async () => {
+  it("clears every unread kind in one click and leaves approvals and sessions alone", async () => {
     // WHY: each kind keeps its own read state; one click must reach all of them.
+    // An unread session isn't listed, so its sidebar dot is not the Inbox's to clear.
     const unread = unreadConversation();
     const approval = conversation({ id: "sess_approval", title: "Approval Session" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
@@ -2335,22 +1541,7 @@ describe("InboxPage mark all as read", () => {
       pendingElicitations: [rawElicitation("eli_1", "Run the migration?")],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
     vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
-      commentInboxStub({
-        items: [
-          {
-            row: conversation({ id: "sess_1", pending_elicitations_count: 0 }),
-            comment: {
-              id: "cm_1",
-              path: "src/app.ts",
-              body: "Please reconsider this line.",
-              created_by: "alice",
-              created_at: 1_700_000_000,
-              updated_at: 1_700_000_000_000,
-              status: "draft",
-            } as CommentInbox["items"][number]["comment"],
-          },
-        ],
-      }),
+      commentInboxStub({ items: [unseenComment()] }),
     );
     const markRead = vi.fn();
     vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
@@ -2377,13 +1568,13 @@ describe("InboxPage mark all as read", () => {
       }),
     );
     renderPage();
-    await screen.findByTestId("inbox-unread");
+    await screen.findByTestId("inbox-comment");
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-    expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(false);
     expect(getSeenCommentIds().has("cm_1")).toBe(true);
+    expect(isConversationUnseen(unread.id, unread.updated_at, unread.status)).toBe(true);
     expect(markRead).toHaveBeenCalledWith("run");
     expect(update).toHaveBeenCalledOnce();
     expect(update).toHaveBeenCalledWith("sug_unread", { status: "read" }, expect.anything());
@@ -2591,10 +1782,20 @@ describe("InboxPage mark all as read", () => {
     expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
     cleanup();
 
-    const unread = unreadConversation();
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([unread]));
+    // An unread session alone offers nothing to mark: the Inbox doesn't list it.
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
     renderPage();
-    await screen.findByTestId("inbox-unread");
+    await screen.findByText("Nothing waiting on you");
+    expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
+    cleanup();
+
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment()] }),
+    );
+    renderPage();
+    await screen.findByTestId("inbox-comment");
     expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
     selectTab("Awaiting response");
     expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
@@ -2638,11 +1839,11 @@ describe("the Inbox in ⌘K", () => {
   afterEach(() => usePaletteCommandsStore.setState({ groups: {} }));
 
   it("mounts nothing with quick_pick_palette off, and the page renders the same", async () => {
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(
-      conversationsStub([unreadConversation()]),
+    vi.mocked(commentInboxHook.useCommentInbox).mockReturnValue(
+      commentInboxStub({ items: [unseenComment()] }),
     );
     const off = renderPage(undefined, false, { quick_pick_palette: false });
-    await screen.findByTestId("inbox-unread");
+    await screen.findByTestId("inbox-comment");
     const withoutCommands = markup(off.container);
     expect(inboxPaletteCommands.renders).toBe(0);
     expect(registeredPaletteCommands()).toEqual([]);
@@ -2650,20 +1851,33 @@ describe("the Inbox in ⌘K", () => {
 
     // The commands render nothing themselves, so turning the flag on changes no markup.
     const on = renderPage(undefined, false, { quick_pick_palette: true });
-    await screen.findByTestId("inbox-unread");
+    await screen.findByTestId("inbox-comment");
     expect(inboxPaletteCommands.renders).toBeGreaterThan(0);
     expect(markup(on.container)).toBe(withoutCommands);
   });
 
-  it("marks an unread card read and switches the tab from ⌘K, as the card and tabs do", async () => {
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(
-      conversationsStub([unreadConversation()]),
+  it("marks a failed automation read and switches the tab from ⌘K, as the card and tabs do", async () => {
+    const markRead = vi.fn();
+    vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(
+      automationInboxStub({
+        markRead,
+        items: [
+          {
+            taskId: "task",
+            taskName: "Daily report",
+            runId: "run",
+            scheduledAt: 1_700_000_000,
+            finishedAt: 1_700_000_010,
+            errorCode: "host_offline",
+          },
+        ],
+      }),
     );
     renderPage(undefined, false, { quick_pick_palette: true });
-    await screen.findByTestId("inbox-unread");
+    await screen.findByTestId("inbox-automation-item");
 
-    act(() => command("Mark “Unread Session” as read")!.run());
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
+    act(() => command("Mark failed “Daily report” as read")!.run());
+    expect(markRead).toHaveBeenCalledWith("run");
 
     const filter = expectSetting(registeredPaletteCommands(), "Inbox filter", { current: "All" });
     await act(async () => chooseSettingValue(filter, "Unread"));
@@ -2671,37 +1885,12 @@ describe("the Inbox in ⌘K", () => {
     expect(localStorage.getItem("omnigent:inbox-filter")).toBe("unread");
   });
 
-  it("expands a collapsed unread card and focuses its reply field from ⌘K's Reply", async () => {
+  it("offers no commands for an unread session, which the Inbox doesn't list", async () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([unreadConversation()]),
     );
     renderPage(undefined, false, { quick_pick_palette: true });
-    const item = await screen.findByTestId("inbox-unread");
-    expect(within(item).queryByRole("textbox", { name: /Reply to/ })).toBeNull();
-
-    act(() => command("Reply to “Unread Session”…")!.run());
-    const box = await within(item).findByRole<HTMLTextAreaElement>("textbox", {
-      name: /Reply to/,
-    });
-    await waitFor(() => expect(box).toHaveFocus());
-    // Replying from ⌘K leaves the card unread until the reply sends.
-    expect(screen.getByTestId("inbox-unread")).toBeInTheDocument();
-
-    // Asked again on the open card, it comes back to the draft with the caret after it.
-    fireEvent.change(box, { target: { value: "Check the parser" } });
-    act(() => box.blur());
-    act(() => command("Reply to “Unread Session”…")!.run());
-    await waitFor(() => expect(box).toHaveFocus());
-    expect([box.selectionStart, box.selectionEnd]).toEqual([16, 16]);
-  });
-
-  it("offers no Reply on a card the viewer can't edit", async () => {
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(
-      conversationsStub([unreadConversation({ permission_level: 1 })]),
-    );
-    renderPage(undefined, false, { quick_pick_palette: true });
-    await screen.findByTestId("inbox-unread");
-    expect(command("Open “Unread Session”")).toBeDefined();
-    expect(command("Reply to “Unread Session”…")).toBeUndefined();
+    await screen.findByText("Nothing waiting on you");
+    expect(registeredPaletteCommands().map(({ label }) => label)).toEqual(["Inbox filter"]);
   });
 });

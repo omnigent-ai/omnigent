@@ -17,15 +17,14 @@ import {
   type InboxPaletteHandlers,
   type InboxPaletteState,
   inboxPaletteCommands,
-  REPLY_SENDING_REASON,
 } from "./inboxPaletteCommands";
 
-const row = (id: string, title: string, updatedAt = 10) => ({
+const row = (id: string, title: string) => ({
   id,
   object: "conversation",
   title,
   created_at: 1,
-  updated_at: updatedAt,
+  updated_at: 10,
   labels: {},
   permission_level: null,
 });
@@ -46,13 +45,6 @@ const fileComment = {
     comment: { id: "c1", path: "docs/a b.md", anchor_metadata: null },
   },
 } as unknown as InboxEntry;
-const unread = (title = "Nightly build", updatedAt = 10) =>
-  ({
-    kind: "unread",
-    key: "unread:s3",
-    at: 1,
-    item: { row: row("s3", title, updatedAt) },
-  }) as unknown as InboxEntry;
 const automation = {
   kind: "automation",
   key: "automation:r1",
@@ -76,10 +68,8 @@ function state(overrides: Partial<InboxPaletteState> = {}): InboxPaletteState {
   return {
     filter: "all",
     tabs: TABS,
-    entries: [approval, fileComment, unread(), automation, suggestion],
+    entries: [approval, fileComment, automation, suggestion],
     taskDetailsEnabled: true,
-    replySending: () => false,
-    canReply: () => false,
     ...overrides,
   };
 }
@@ -88,9 +78,7 @@ function handlers(): InboxPaletteHandlers {
   return {
     chooseFilter: vi.fn(),
     navigate: vi.fn(),
-    markUnreadRead: vi.fn(),
     markAutomationRead: vi.fn(),
-    replyTo: vi.fn(),
   };
 }
 
@@ -107,8 +95,6 @@ describe("inboxPaletteCommands", () => {
       INBOX_FILTER_SETTING_LABEL,
       "Open “Fix the parser” to respond",
       "Open file in “Review docs”",
-      "Open “Nightly build”",
-      "Mark “Nightly build” as read",
       "Open automation “Daily digest”",
       "Mark failed “Daily digest” as read",
     ]);
@@ -125,29 +111,6 @@ describe("inboxPaletteCommands", () => {
     });
     await chooseSettingValue(filter, "Awaiting response");
     expect(run.chooseFilter).toHaveBeenCalledWith("awaiting");
-  });
-
-  it("greys an unread card's actions while its reply sends", () => {
-    const { commands } = build({ replySending: (id) => id === "s3" });
-    for (const label of ["Open “Nightly build”", "Mark “Nightly build” as read"]) {
-      expect(commands.find((command) => command.label === label)?.availability).toEqual({
-        available: false,
-        reason: REPLY_SENDING_REASON,
-      });
-    }
-  });
-
-  it("offers Reply on an unread card only where its reply field shows, greyed while one sends", () => {
-    const replyLabel = "Reply to “Nightly build”…";
-    expect(labels(build().commands)).not.toContain(replyLabel);
-    const { commands } = build({ canReply: (id) => id === "s3" });
-    const reply = commands.find((command) => command.label === replyLabel);
-    expect(reply).toMatchObject({ movesFocus: true, availability: { available: true } });
-    const sending = build({ canReply: () => true, replySending: () => true }).commands;
-    expect(sending.find((command) => command.label === replyLabel)?.availability).toEqual({
-      available: false,
-      reason: REPLY_SENDING_REASON,
-    });
   });
 
   it("names a session comment's action Open, as its card does", () => {
@@ -181,67 +144,37 @@ describe("InboxPaletteCommands", () => {
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label)!;
 
-  it("runs each card's handlers: open links, unread opens are reads, and both mark-reads", () => {
+  it("runs each card's handlers: open links and the automation's mark-read", () => {
     const run = handlers();
     render(mount({ ...state(), handlers: run }));
+    act(() => command("Open “Fix the parser” to respond").run());
+    expect(run.navigate).toHaveBeenLastCalledWith("/c/s1");
     act(() => command("Open file in “Review docs”").run());
     expect(run.navigate).toHaveBeenLastCalledWith("/c/s2?file=docs%2Fa%20b.md&comment=c1");
-    act(() => command("Open “Nightly build”").run());
-    expect(run.markUnreadRead).toHaveBeenCalledWith(expect.objectContaining({ key: "unread:s3" }));
-    expect(run.navigate).toHaveBeenLastCalledWith("/c/s3");
     act(() => command("Mark failed “Daily digest” as read").run());
     expect(run.markAutomationRead).toHaveBeenCalledWith("r1");
     act(() => command("Open automation “Daily digest”").run());
     expect(run.navigate).toHaveBeenLastCalledWith("/tasks/t1");
   });
 
-  it("runs Reply as the card's reply handler, without reading or leaving the page", () => {
-    const run = handlers();
-    render(mount({ ...state({ canReply: () => true }), handlers: run }));
-    act(() => command("Reply to “Nightly build”…").run());
-    expect(run.replyTo).toHaveBeenCalledWith(expect.objectContaining({ key: "unread:s3" }));
-    expect(run.markUnreadRead).not.toHaveBeenCalled();
-    expect(run.navigate).not.toHaveBeenCalled();
-  });
-
   it("keeps its rows across re-renders with the same cards, and runs the newest handlers", () => {
     const { rerender } = render(mount({ ...state(), handlers: handlers() }));
-    const listed = command("Mark “Nightly build” as read");
+    const listed = command("Mark failed “Daily digest” as read");
     const latest = handlers();
     // The page rebuilds its entries each render; the same cards keep the same rows.
     rerender(mount({ ...state(), handlers: latest }));
     expect(command(listed.label)).toBe(listed);
     act(() => listed.run());
-    expect(latest.markUnreadRead).toHaveBeenCalledOnce();
+    expect(latest.markAutomationRead).toHaveBeenCalledOnce();
   });
 
-  it("does nothing for a row accepted after its card left or began sending a reply", () => {
+  it("does nothing for a row accepted after its card left", () => {
     const run = handlers();
     const { rerender } = render(mount({ ...state(), handlers: run }));
-    const listed = command("Mark “Nightly build” as read");
-    rerender(mount({ ...state({ replySending: (id) => id === "s3" }), handlers: run }));
-    act(() => listed.run());
+    const listed = command("Mark failed “Daily digest” as read");
     rerender(mount({ ...state({ entries: [approval] }), handlers: run }));
     act(() => listed.run());
-    expect(run.markUnreadRead).not.toHaveBeenCalled();
-  });
-
-  it("does nothing for a row accepted after its unread card got new output", () => {
-    const run = handlers();
-    const { rerender } = render(mount({ ...state(), handlers: run }));
-    const markRead = command("Mark “Nightly build” as read");
-    const open = command("Open “Nightly build”");
-    // The session wrote more since the rows were listed; reading it now would hide that output.
-    rerender(
-      mount({
-        ...state({ entries: [approval, fileComment, unread("Nightly build", 20)] }),
-        handlers: run,
-      }),
-    );
-    act(() => markRead.run());
-    act(() => open.run());
-    expect(run.markUnreadRead).not.toHaveBeenCalled();
-    expect(run.navigate).not.toHaveBeenCalled();
+    expect(run.markAutomationRead).not.toHaveBeenCalled();
   });
 
   it("registers nothing with quick_pick_palette off", () => {

@@ -1673,12 +1673,20 @@ describe("Sidebar session list", () => {
     }
   });
 
-  it.each(["/", "/inbox"])("counts an unread session in the Inbox badge on %s", (route) => {
-    seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
-    mockConversations([conv("conv_unread", "Codex", { status: "idle", updated_at: 200 })]);
+  it.each(["/", "/inbox"])("leaves unread sessions out of the Inbox badge on %s", (route) => {
+    // The row dot already flags them; the badge counts only what needs the viewer.
+    seedReadState([
+      { id: "conv_done", viewer_last_seen: 199 },
+      { id: "conv_failed", viewer_last_seen: 199 },
+    ]);
+    mockConversations([
+      conv("conv_done", "Codex", { status: "idle", updated_at: 200 }),
+      conv("conv_failed", "Codex", { status: "failed", updated_at: 200 }),
+      conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 1 }),
+    ]);
     renderSidebar(true, route);
 
-    const row = screen.getByRole("link", { name: /conv_unread/ }).closest("li")!;
+    const row = screen.getByRole("link", { name: /conv_done/ }).closest("li")!;
     expect(within(row).getByRole("img", { name: "New messages" })).toBeInTheDocument();
     expect(
       within(screen.getByTestId("inbox-button")).getByLabelText("1 inbox item waiting"),
@@ -5077,7 +5085,7 @@ describe("Sidebar active-row auto-scroll", () => {
     expect(screen.queryByTestId("mark-read-conversation")).toBeNull();
   });
 
-  it("leaves the open session out of the Inbox badge until it is marked unread", () => {
+  it("keeps the Inbox badge empty when the open session is marked unread", () => {
     vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
     seedReadState([{ id: "conv_active", viewer_last_seen: 199 }]);
     mockConversations([conv("conv_active", "Codex", { status: "idle", updated_at: 200 })]);
@@ -5085,10 +5093,9 @@ describe("Sidebar active-row auto-scroll", () => {
     renderAtRoute("/c/conv_active");
 
     const inbox = screen.getByTestId("inbox-button");
-    expect(within(inbox).queryByLabelText(/inbox items? waiting/)).toBeNull();
+    const row = screen.getByRole("link", { name: "conv_active" }).closest("li")!;
     act(() => markConversationUnread("conv_active", 200));
-    expect(within(inbox).getByLabelText("1 inbox item waiting")).toHaveTextContent("1");
-    act(() => markConversationRead("conv_active", 200));
+    expect(within(row).getByRole("img", { name: "New messages" })).toBeInTheDocument();
     expect(within(inbox).queryByLabelText(/inbox items? waiting/)).toBeNull();
     vi.restoreAllMocks();
   });
