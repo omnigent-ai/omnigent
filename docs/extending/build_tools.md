@@ -100,7 +100,8 @@ Only pinned tools, protected runner source and an isolated interpreter run durin
 setup. RootlessKit uses the existing mapping helpers with `net=none`. The builder
 gets a child user namespace whose UID 0 maps to outer UID 1; no inside ID maps
 to the agent's outer UID 0. Verified builder-owned tool copies are mounted
-read-only, so this separation requires no access to runner-owned executables.
+read-only. The bootstrap and guard still require a protected, readable runner
+interpreter and its import locations, outside all agent write grants.
 
 The retained outer mapping reads Bubblewrap's own `--info-fd` namespace record
 and opens the recorded child's network namespace. The runner validates that FD

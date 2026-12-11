@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -37,13 +38,20 @@ _PROXY_KEYS = {
 }
 
 
-def trusted_path(path: Path, write_grants: tuple[Path, ...]) -> Path:
-    resolved = path.resolve(strict=True)
+def refuse_write_grants(path: Path, write_grants: tuple[Path, ...]) -> None:
+    resolved = path.resolve()
     if any(
-        resolved == grant.resolve() or grant.resolve() in resolved.parents
+        resolved == grant.resolve()
+        or grant.resolve() in resolved.parents
+        or resolved in grant.resolve().parents
         for grant in write_grants
     ):
         raise ValueError("Trusted builder inputs overlap an agent write grant")
+
+
+def trusted_path(path: Path, write_grants: tuple[Path, ...]) -> Path:
+    resolved = path.resolve(strict=True)
+    refuse_write_grants(resolved, write_grants)
     root_owner = Path("/").stat().st_uid
     for entry in (resolved, *resolved.parents):
         info = entry.stat()
@@ -277,6 +285,15 @@ def prepare_builder(
     grants = (*policy.write_roots, *policy.write_files)
     environment = proxy_environment(egress_environment)
     interpreter = trusted_path(Path(sys.executable), grants)
+    import_paths = sysconfig.get_paths()
+    locations = {
+        *(import_paths[name] for name in ("stdlib", "platstdlib", "purelib", "platlib")),
+        sysconfig.get_config_var("DESTSHARED"),
+        *(entry for entry in sys.path if entry.endswith(".zip")),
+    }
+    for location in locations:
+        if location:
+            refuse_write_grants(Path(location), grants)
     bwrap = trusted_path(
         Path(shutil.which("bwrap", path=_SYSTEM_PATH) or "/missing-bwrap"), grants
     )

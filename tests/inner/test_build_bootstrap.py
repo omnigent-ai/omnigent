@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+import sysconfig
 import tomllib
 from pathlib import Path
 
@@ -43,6 +44,8 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targe
     [
         "trusted-bootstrap",
         "existing-helpers",
+        "existing-helpers-import-directory",
+        "existing-helpers-import-module",
         "mapping-failure",
         "filtered-view",
         "builtin-frontend",
@@ -75,16 +78,20 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         assert command[command.index("--") + 1 :][:3] == ["/usr/bin/python3", "-I", "-S"]
         assert set(environment) == {"PATH", "HOME", "LISTEN_PID", "LISTEN_FDS"}
         assert environment["PATH"] == "/usr/bin:/bin"
-    elif case == "existing-helpers":
+    elif case.startswith("existing-helpers"):
         assert "--subid-source=static" in command
         assert not any("setuid" in arg or "sudo" in arg for arg in command)
         with pytest.raises(ValueError, match="existing setuid"):
             mapping_helper(Path("/bin/false"), ())
-        # Either kind of write grant must be rejected before downloading or launching.
-        for roots, files in [
+        grants = [
             ([Path(sys.executable).resolve().parent], []),
             ([], [Path(sys.executable).resolve()]),
-        ]:
+        ]
+        if case == "existing-helpers-import-directory":
+            grants = [([Path(sysconfig.get_path("stdlib"))], [])]
+        elif case == "existing-helpers-import-module":
+            grants = [([], [Path(os.__file__)])]
+        for roots, files in grants:
             policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
             with pytest.raises(ValueError, match="write grant"):
                 prepare_builder(
