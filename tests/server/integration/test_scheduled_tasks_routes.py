@@ -60,6 +60,8 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_CLEARED,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -131,6 +133,7 @@ def _build_app(
     automations_feature: bool = True,
     workflows: bool = False,
     policies: bool = False,
+    policy_store: bool | None = None,
 ) -> FastAPI:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.stores.host_store import HostStore
@@ -149,7 +152,12 @@ def _build_app(
         # ``app.state.host_store`` is None and the route skips the check.
         host_store=HostStore(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri) if projects else None,
-        policy_store=SqlAlchemyPolicyStore(db_uri) if policies else None,
+        # A store without the release feature shows the feature gates on its own.
+        policy_store=(
+            SqlAlchemyPolicyStore(db_uri)
+            if (policies if policy_store is None else policy_store)
+            else None
+        ),
         automations=automations,
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=local_single_user),
         feature_flags=resolve_feature_flags(
@@ -201,6 +209,7 @@ def auth_app(
             "queue",
             "queue_without_overlap",
             "policies",
+            "policy_store_without_feature",
         ),
         one_time=param in ("one_time", "one_time_without_dispatch"),
         retries=param in ("retries", "retries_without_dispatch", "retries_and_overlap"),
@@ -209,6 +218,7 @@ def auth_app(
         timers=param in (True, "one_time"),
         loops=param in (True, "one_time"),
         policies=param == "policies",
+        policy_store=param in ("policies", "policy_store_without_feature"),
     )
     _make_user(db_uri)
     _register_host(app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
@@ -9161,9 +9171,9 @@ _BLOCK_POLICY = {
 # policies, so saving them waits for the release feature.
 @pytest.mark.parametrize(
     ("auth_app", "enabled"),
-    [(True, False), ("policies", True)],
+    [(True, False), ("policy_store_without_feature", False), ("policies", True)],
     indirect=["auth_app"],
-    ids=["no_release_feature", "enabled"],
+    ids=["no_policy_store", "store_without_release_feature", "enabled"],
 )
 async def test_policies_need_the_release_feature(
     auth_client: httpx.AsyncClient, enabled: bool
@@ -9292,9 +9302,26 @@ async def test_an_update_takes_dropped_policies_off_the_session_the_task_continu
         "no_deploy",
         "mine",
     }
+    conversations = SqlAlchemyConversationStore(db_uri)
+    assert (
+        conversations.get_conversation(session_id).labels[SCHEDULED_TASK_POLICIES_LABEL_KEY]
+        == created["id"]
+    )
+
+    # A session the automation stops continuing no longer holds its policies.
+    repointed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{created['id']}", json={"session_id": None}, headers=_headers()
+    )
+
+    assert repointed.status_code == 200, repointed.text
+    assert {policy.name for policy in policies.list_for_session(session_id)} == {"mine"}
+    assert (
+        conversations.get_conversation(session_id).labels[SCHEDULED_TASK_POLICIES_LABEL_KEY]
+        == SCHEDULED_TASK_POLICIES_CLEARED
+    )
 
 
-@_ON_DATABASE_SCHEDULER
+@pytest.mark.parametrize("auth_app", [True, "policy_store_without_feature"], indirect=True)
 async def test_saved_policies_stay_and_are_not_copied_while_the_feature_is_off(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:

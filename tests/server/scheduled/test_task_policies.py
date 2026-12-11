@@ -8,11 +8,13 @@ import pytest
 
 from omnigent.entities import Conversation
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.errors import OmnigentError
 from omnigent.server.scheduled.task_policies import (
     TaskPoliciesNotSet,
     TaskPolicyConflict,
     launch_policies,
     resolve_launch_tree,
+    set_launched_session_policies,
     sync_task_policies,
     task_policy_id,
 )
@@ -170,9 +172,7 @@ async def test_a_session_with_more_policies_than_a_sync_reads_is_refused_unchang
     assert _saved(store, session_id) == before
 
 
-def _run_session(
-    conversations: SqlAlchemyConversationStore, labels: dict[str, str]
-) -> Conversation:
+def _labelled(conversations: SqlAlchemyConversationStore, labels: dict[str, str]) -> Conversation:
     session = conversations.create_conversation()
     conversations.set_labels(session.id, labels)
     loaded = conversations.get_conversation(session.id)
@@ -184,92 +184,141 @@ _RUN_LABELS = {
     SCHEDULED_TASK_ORIGIN_LABEL_KEY: _TASK_ID,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run",
 }
+# A run's session the automation set policies on.
+_GUARDED_RUN_LABELS = {**_RUN_LABELS, SCHEDULED_TASK_POLICIES_LABEL_KEY: _TASK_ID}
+_Found = tuple[str | None, str | None, tuple[ScheduledTaskPolicy, ...]]
 
 
 def _found(
-    source: Conversation,
-    conversations: SqlAlchemyConversationStore,
-    tasks: Any,
-    store: Any,
-) -> tuple[str, tuple[ScheduledTaskPolicy, ...]] | None:
+    source: Conversation, conversations: SqlAlchemyConversationStore, tasks: Any, store: Any
+) -> _Found | None:
+    """The run's automation, the policies' automation, and the policies a launch gets."""
     tree = resolve_launch_tree(
         source, conversation_store=conversations, scheduled_task_store=tasks
     )
-    return None if tree is None else (tree.via, launch_policies(tree, store))
+    if tree is None:
+        return None
+    return tree.run_task_id, tree.policy_task_id, launch_policies(tree, store)
 
 
-def test_a_launch_gets_the_policies_of_the_automation_its_tree_belongs_to(
-    db_uri: str, conversations: SqlAlchemyConversationStore, store: _CountingStore
-) -> None:
-    tasks = SqlAlchemyScheduledTaskStore(db_uri)
-    task = tasks.create(
-        scheduled_task_id=_TASK_ID,
+def _task(tasks: SqlAlchemyScheduledTaskStore, task_id: str, *policies: ScheduledTaskPolicy):
+    return tasks.create(
+        scheduled_task_id=task_id,
         name="n",
         prompt="p",
         rrule="FREQ=DAILY",
         user_id="alice",
         agent_id="a" * 32,
         timezone="UTC",
-        policies=(_ASK_POLICY,),
+        policies=policies,
     )
-    run = _run_session(conversations, _RUN_LABELS)
-    worker = _run_session(conversations, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: task.id})
-    # A session its owner picked for the automation to continue has no run labels.
-    picked = _run_session(conversations, {SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id})
-    cleared = _run_session(
-        conversations, {SCHEDULED_TASK_POLICIES_LABEL_KEY: SCHEDULED_TASK_POLICIES_CLEARED}
-    )
-    # A fork keeps the origin label, and is neither a run's session nor the continued one.
-    fork = _run_session(conversations, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id})
-    plain = conversations.create_conversation()
-
-    assert _found(run, conversations, tasks, store) == ("origin", (_ASK_POLICY,))
-    assert _found(worker, conversations, tasks, store) == ("launch", (_ASK_POLICY,))
-    assert _found(picked, conversations, tasks, store) == ("policies", (_ASK_POLICY,))
-    for outside in (cleared, fork, plain):
-        assert _found(outside, conversations, tasks, store) is None
-
-    # A deleted automation's run still hands its policies on.
-    tasks.update(task.id, state="deleted")
-    assert _found(run, conversations, tasks, store) == ("origin", (_ASK_POLICY,))
 
 
-def test_a_launch_from_a_run_whose_automation_never_had_policies_reads_none(
-    db_uri: str, conversations: SqlAlchemyConversationStore
-) -> None:
-    # The automation's row is gone, and nothing says it set policies on its run's session.
-    run = _run_session(conversations, _RUN_LABELS)
-
-    class _NeverRead:
-        def list_managed(self, *args: Any, **kwargs: Any) -> None:
-            raise AssertionError("a policy-free tree must not read the policy table")
-
-    found = _found(run, conversations, SqlAlchemyScheduledTaskStore(db_uri), _NeverRead())
-
-    assert found == ("origin", ())
-
-
-async def test_a_launch_from_a_run_whose_automation_is_gone_gets_the_run_sessions_policies(
+def test_a_launch_gets_the_policies_of_the_automation_that_keeps_them_on_its_root(
     db_uri: str, conversations: SqlAlchemyConversationStore, store: _CountingStore
 ) -> None:
-    run = _run_session(conversations, {**_RUN_LABELS, SCHEDULED_TASK_POLICIES_LABEL_KEY: _TASK_ID})
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    task = _task(tasks, _TASK_ID, _ASK_POLICY)
+    other = _task(tasks, "f" * 32)
+    kept = {SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id}
+    guarded = (task.id, task.id, (_ASK_POLICY,))
+
+    def found(labels: dict[str, str]) -> _Found | None:
+        return _found(_labelled(conversations, labels), conversations, tasks, store)
+
+    assert found(_GUARDED_RUN_LABELS) == guarded
+    assert found({SCHEDULED_TASK_LAUNCH_LABEL_KEY: task.id, **kept}) == guarded
+    # A session its owner picked for the automation to continue has no run labels.
+    assert found(kept) == (None, task.id, (_ASK_POLICY,))
+    # Another automation started the session; this one continues it with policies.
+    started_by_other = {
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY: other.id,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run",
+    }
+    assert found({**started_by_other, **kept}) == (other.id, task.id, (_ASK_POLICY,))
+    # A run's session from before the automation had policies holds none to hand on.
+    assert found(_RUN_LABELS) == (task.id, None, ())
+    assert found({SCHEDULED_TASK_POLICIES_LABEL_KEY: SCHEDULED_TASK_POLICIES_CLEARED}) is None
+    # A fork keeps only the origin label, which names no run tree.
+    assert found({SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id}) is None
+    assert _found(conversations.create_conversation(), conversations, tasks, store) is None
+
+    # A deleted automation's session still hands its policies on.
+    tasks.update(task.id, state="deleted")
+    assert found(_GUARDED_RUN_LABELS) == guarded
+
+
+class _NeverRead:
+    def list_managed(self, *args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a session no automation keeps policies on must not be read")
+
+
+async def test_a_launch_after_its_automation_is_gone_gets_what_it_left_on_the_root(
+    db_uri: str, conversations: SqlAlchemyConversationStore, store: _CountingStore
+) -> None:
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    run = _labelled(conversations, _GUARDED_RUN_LABELS)
     await sync_task_policies(store, _TASK_ID, (_BLOCK_POLICY,), run.id)
     store.create(policy_id="f" * 32, session_id=run.id, name="mine", type="python", handler=_ASK)
 
-    found = _found(run, conversations, SqlAlchemyScheduledTaskStore(db_uri), store)
-
     # Only what the automation set, not what the session's owner added.
-    assert found == ("origin", (_BLOCK_POLICY,))
+    assert _found(run, conversations, tasks, store) == (_TASK_ID, _TASK_ID, (_BLOCK_POLICY,))
+    # A run of an automation that never had policies costs no policy read.
+    unguarded = _labelled(conversations, _RUN_LABELS)
+    assert _found(unguarded, conversations, tasks, _NeverRead()) == (_TASK_ID, None, ())
 
 
-def test_a_launch_that_cannot_look_up_its_automation_is_not_taken_for_one_without_policies(
+class _Unreachable:
+    def get(self, task_id: str) -> None:
+        raise RuntimeError("store unreachable")
+
+
+def test_a_failed_automation_lookup_is_not_taken_for_one_without_policies(
     conversations: SqlAlchemyConversationStore, store: _CountingStore
 ) -> None:
-    run = _run_session(conversations, _RUN_LABELS)
+    guarded = _labelled(conversations, _GUARDED_RUN_LABELS)
+    picked = _labelled(conversations, {SCHEDULED_TASK_POLICIES_LABEL_KEY: _TASK_ID})
+    for source in (guarded, picked):
+        with pytest.raises(RuntimeError, match="store unreachable"):
+            _found(source, conversations, _Unreachable(), store)
 
-    class _Unreachable:
-        def get(self, task_id: str) -> None:
-            raise RuntimeError("store unreachable")
+    # Sharing is best effort: a run no automation keeps policies on still launches.
+    unguarded = _labelled(conversations, _RUN_LABELS)
+    assert _found(unguarded, conversations, _Unreachable(), _NeverRead()) == (_TASK_ID, None, ())
+    # And a caller that will refuse the launch anyway does not read the automation.
+    tree = resolve_launch_tree(
+        picked,
+        conversation_store=conversations,
+        scheduled_task_store=_Unreachable(),
+        read_policy_task=False,
+    )
+    assert tree is not None and tree.policy_task_id == _TASK_ID
 
-    with pytest.raises(RuntimeError, match="store unreachable"):
-        _found(run, conversations, _Unreachable(), store)
+
+async def test_while_the_feature_is_off_a_guarded_session_launches_nothing_and_reads_nothing(
+    conversations: SqlAlchemyConversationStore, store: _CountingStore
+) -> None:
+    def tree(labels: dict[str, str]) -> Any:
+        return resolve_launch_tree(
+            _labelled(conversations, labels),
+            conversation_store=conversations,
+            scheduled_task_store=_Unreachable(),
+            read_policy_task=False,
+        )
+
+    launched = conversations.create_conversation().id
+    stores = {"conversation_store": conversations, "policy_store": _NeverRead()}
+
+    with pytest.raises(OmnigentError, match="turned off"):
+        await set_launched_session_policies(
+            tree(_GUARDED_RUN_LABELS), launched, enabled=False, **stores
+        )
+    # Everything else launches as it did before automations had policies.
+    await set_launched_session_policies(tree(_RUN_LABELS), launched, enabled=False, **stores)
+    await set_launched_session_policies(None, launched, enabled=False, **stores)
+    await set_launched_session_policies(RuntimeError("down"), launched, enabled=False, **stores)
+
+    assert store.list_for_session(launched) == []
+    # On, a lookup that failed refuses the launch.
+    with pytest.raises(OmnigentError, match="was not started"):
+        await set_launched_session_policies(RuntimeError("down"), launched, enabled=True, **stores)

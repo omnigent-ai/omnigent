@@ -360,6 +360,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    # Nor does the automation keep policies on a fork, or on what a fork launches.
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,

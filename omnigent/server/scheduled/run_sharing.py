@@ -42,9 +42,6 @@ from omnigent.server.scheduled.task_policies import LaunchTree, resolve_launch_t
 from omnigent.server.session_sharing import require_sharing_mode_allows_grant
 from omnigent.server.sharing_settings import host_is_managed_sandbox
 from omnigent.stores import permission_store as permission_store_module
-from omnigent.stores.conversation_store import (
-    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
-)
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -499,19 +496,13 @@ def shared_launch_task(tree: LaunchTree | None, user_id: str | None) -> Schedule
     :param tree: What :func:`resolve_launch_tree` found for the launching session.
     :param user_id: The launching user, who must own the automation.
     """
-    # A session the automation only keeps policies on is not one of its runs'.
-    if tree is None or tree.via == "policies":
+    if tree is None:
         return None
-    task = tree.task
+    task = tree.run_task
     # ``get`` still returns a deleted automation, whose grants are gone.
     if task is None or task.state == "deleted":
         return None
     if (task.user_id or RESERVED_USER_LOCAL) != (user_id or RESERVED_USER_LOCAL):
-        return None
-    if tree.via == "origin" and not (
-        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in tree.root.labels
-        or (task.continues_session and task.session_id == tree.root.id)
-    ):
         return None
     return task
 

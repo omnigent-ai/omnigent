@@ -10,6 +10,7 @@ policies it had.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
 )
 from omnigent.stores.policy_store import ManagedSessionPolicy
+
+_logger = logging.getLogger(__name__)
 
 # The session policy a task's cost budget is set under, which no task policy may take.
 COST_BUDGET_POLICY_NAME = "__scheduled_task_cost_budget"
@@ -101,38 +104,59 @@ async def sync_task_policies(
         invalidate_session_policy_specs_cache(session_id)
 
 
+class AutomationPoliciesDisabled(Exception):
+    """The automation policies feature is off, so guarded work must not start."""
+
+
 @dataclass(frozen=True)
 class LaunchTree:
-    """The automation run tree a launching session is in.
+    """What a launching session's root says about automations.
+
+    Two separate facts. Which automation's run the tree belongs to decides who a
+    launch is shared with. Which automation keeps policies on the root decides
+    the policies a launch is given; a session one automation started and another
+    now continues with policies has both, naming different automations.
 
     :param root: The tree's root session.
-    :param task_id: The automation the root's labels name.
-    :param task: That automation's row, deleted or not; ``None`` once it is gone.
-    :param via: Which of the root's labels named it: a run's session (``"origin"``),
-        a session launched from one (``"launch"``), or a session the automation
-        only keeps policies on, such as one its owner picked for it to continue
-        (``"policies"``).
+    :param run_task_id: The automation whose run tree the root heads, if any.
+    :param run_task: That automation's row, deleted or not; ``None`` once it is gone.
+    :param via: Which label named it: a run's session (``"origin"``) or a session
+        launched from one (``"launch"``).
+    :param policy_task_id: The automation that keeps policies on the root, if any.
+    :param policy_task: That automation's row, deleted or not; ``None`` once it
+        is gone, or when the lookup was told not to read it.
     """
 
     root: Conversation
-    task_id: str
-    task: ScheduledTask | None
-    via: Literal["launch", "origin", "policies"]
+    run_task_id: str | None = None
+    run_task: ScheduledTask | None = None
+    via: Literal["launch", "origin"] | None = None
+    policy_task_id: str | None = None
+    policy_task: ScheduledTask | None = None
 
 
 def resolve_launch_tree(
-    source: Conversation, *, conversation_store: Any, scheduled_task_store: Any | None
+    source: Conversation,
+    *,
+    conversation_store: Any,
+    scheduled_task_store: Any | None,
+    read_policy_task: bool = True,
 ) -> LaunchTree | None:
-    """Find the automation whose run's session tree *source* is in.
+    """Find the automations a launch from *source* depends on.
 
-    Reads the root, unless *source* is one, and then the automation: at most two
-    primary-key reads, and none for a root that names no automation. Blocking.
+    Reads the root, unless *source* is one, and then each automation its labels
+    name: at most three primary-key reads, and none for a root that names no
+    automation. Blocking.
 
-    A store that fails raises, so a caller that must not take a failed lookup
-    for "no automation" can tell them apart.
+    Raises when the root, or the automation that keeps policies on it, cannot
+    be read, so a caller that must not take a failed lookup for "no policies"
+    can tell them apart. A run's automation that cannot be read only leaves the
+    launch unshared, unless it is also the one that keeps the policies.
 
-    :returns: ``None`` when the root names no automation, or names one whose
-        tree it does not head (a fork keeps the origin label but not the run's).
+    :param read_policy_task: ``False`` skips reading the automation that keeps
+        policies on the root, for a caller that will refuse the launch anyway.
+    :returns: ``None`` when the root names no automation. A fork names none: it
+        drops the run's labels and the policies label.
     """
     root = (
         source
@@ -141,52 +165,79 @@ def resolve_launch_tree(
     )
     if root is None:
         raise LookupError(f"session {source.id} has no root session")
-    via: Literal["launch", "origin", "policies"]
-    kept_by = root.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY)
-    if task_id := root.labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY):
+
+    def read(task_id: str) -> ScheduledTask | None:
+        return scheduled_task_store.get(task_id) if scheduled_task_store is not None else None
+
+    via: Literal["launch", "origin"] | None = None
+    run_task: ScheduledTask | None = None
+    run_error: Exception | None = None
+    if run_task_id := root.labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY):
         via = "launch"
-    elif task_id := root.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY):
+    elif run_task_id := root.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY):
         via = "origin"
-    elif kept_by and kept_by != SCHEDULED_TASK_POLICIES_CLEARED:
-        task_id, via = kept_by, "policies"
-    else:
+    if run_task_id:
+        try:
+            run_task = read(run_task_id)
+        except Exception as exc:
+            _logger.exception("could not load the automation session %s launches from", source.id)
+            run_error = exc
+        heads_run_tree = via == "launch" or (
+            SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in root.labels
+            or (
+                run_task is not None
+                and run_task.continues_session
+                and run_task.session_id == root.id
+            )
+        )
+        if not heads_run_tree:
+            run_task_id, run_task, via = None, None, None
+    policy_task_id = root.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) or None
+    if policy_task_id == SCHEDULED_TASK_POLICIES_CLEARED:
+        policy_task_id = None
+    policy_task: ScheduledTask | None = None
+    if policy_task_id and read_policy_task:
+        if policy_task_id != run_task_id:
+            policy_task = read(policy_task_id)
+        elif run_error is not None:
+            raise run_error
+        else:
+            policy_task = run_task
+    if not run_task_id and not policy_task_id:
         return None
-    task = scheduled_task_store.get(task_id) if scheduled_task_store is not None else None
-    if via == "origin" and not (
-        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in root.labels
-        or kept_by == task_id
-        or (task is not None and task.continues_session and task.session_id == root.id)
-    ):
-        return None
-    return LaunchTree(root=root, task_id=task_id, task=task, via=via)
+    return LaunchTree(
+        root=root,
+        run_task_id=run_task_id or None,
+        run_task=run_task,
+        via=via,
+        policy_task_id=policy_task_id,
+        policy_task=policy_task,
+    )
 
 
 def launch_policies(tree: LaunchTree, policy_store: Any | None) -> tuple[ScheduledTaskPolicy, ...]:
     """The policies a session launched from *tree* must be given.
 
-    The automation's own while its row exists, deleted or not. Once the row is
-    gone they are the ones it left on the tree's root session, so a run that
-    outlives its automation still hands its policies on. That root is read only
-    when its label says the automation set policies on it, so a tree whose
-    automation never had any costs no policy read. Blocking; a store that fails
-    raises.
+    Those of the automation that keeps policies on the tree's root: its own while
+    its row exists, deleted or not, and once the row is gone the ones it left on
+    the root, so a session that outlives its automation still hands them on. A
+    root no automation keeps policies on costs no read. Blocking; a store that
+    fails raises.
     """
-    if tree.task is not None:
-        return tree.task.policies
-    if tree.root.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) != tree.task_id:
+    if tree.policy_task_id is None:
         return ()
+    if tree.policy_task is not None:
+        return tree.policy_task.policies
     if policy_store is None:
         raise TaskPoliciesNotSet
-    root_id = tree.root.id
+    root_id, task_id = tree.root.id, tree.policy_task_id
     return tuple(
         ScheduledTaskPolicy(
             name=policy.name, handler=policy.handler, factory_params=policy.factory_params
         )
         for policy in policy_store.list_managed(
             root_id,
-            manages=lambda policy_id, name: (
-                policy_id == task_policy_id(tree.task_id, root_id, name)
-            ),
+            manages=lambda policy_id, name: policy_id == task_policy_id(task_id, root_id, name),
         )
     )
 
@@ -195,34 +246,51 @@ async def set_launched_session_policies(
     tree: LaunchTree | Exception | None,
     session_id: str,
     *,
+    enabled: bool,
     conversation_store: Any,
     policy_store: Any | None,
 ) -> None:
-    """Give a session launched from an automation run's tree that automation's policies.
+    """Give a session launched from a session an automation keeps policies on those policies.
 
-    Such a session is its own root, so it inherits nothing from the run's
-    session; its own children inherit from it. It is labelled with the
-    automation first, whether or not the launch is shared with the automation's
-    grantees, so a session it launches in turn is given the policies too.
+    A launched session is its own root, so it inherits nothing from its
+    launcher; its own children inherit from it. It is labelled with the
+    automation first, so a session it launches in turn is given the policies too.
 
     :param tree: What :func:`resolve_launch_tree` found for the launching
         session, or the error it raised.
-    :raises OmnigentError: The policies could not be found out or set, so the
-        launch must not go on.
+    :param enabled: Whether the automation policies feature is on. Off, a launch
+        from a session an automation keeps policies on is refused without
+        reading or writing any policy, and a failed lookup is let through, as
+        it was before automations had policies.
+    :raises OmnigentError: The policies could not be found out or set, or the
+        feature is off, so the launch must not go on.
     """
     if tree is None:
         return
     try:
         if isinstance(tree, Exception):
+            if not enabled:
+                return
             raise tree
+        if tree.policy_task_id is None:
+            return
+        if not enabled:
+            raise AutomationPoliciesDisabled
         policies = await asyncio.to_thread(launch_policies, tree, policy_store)
         if policies:
             await asyncio.to_thread(
                 conversation_store.set_labels,
                 session_id,
-                {SCHEDULED_TASK_POLICIES_LABEL_KEY: tree.task_id},
+                {SCHEDULED_TASK_POLICIES_LABEL_KEY: tree.policy_task_id},
             )
-            await sync_task_policies(policy_store, tree.task_id, policies, session_id)
+            await sync_task_policies(policy_store, tree.policy_task_id, policies, session_id)
+    except AutomationPoliciesDisabled as exc:
+        raise OmnigentError(
+            "This session has an automation's policies, and automation policies are "
+            "turned off on this server, so it cannot start another session until they "
+            "are back on",
+            code=ErrorCode.CONFLICT,
+        ) from exc
     except Exception as exc:
         raise OmnigentError(
             "Could not give the new session the policies of the automation it was "

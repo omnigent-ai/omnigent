@@ -275,6 +275,11 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Session",
     reason: "Couldn't give the session the automation's policies, so it didn't run.",
   },
+  automation_policies_disabled: {
+    stage: "Session",
+    reason:
+      "This automation has policies, and automation policies are turned off on this server. Remove its policies, or ask an administrator to turn them back on.",
+  },
   continued_session_policy_conflict: {
     stage: "Session",
     reason:

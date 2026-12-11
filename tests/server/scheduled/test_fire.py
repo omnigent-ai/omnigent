@@ -47,7 +47,7 @@ from omnigent.entities import (
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes._host_worktree import (
     WORKTREE_ROOT_LABEL_KEY,
     worktree_root_fingerprint,
@@ -2890,6 +2890,10 @@ async def test_run_now_skips_when_already_in_flight() -> None:
 # ── Cost budget policy attachment ─────────────────────────────────────────
 
 
+# A server with the automation policies feature on.
+_POLICIES_ON = SimpleNamespace(
+    feature_flags=FeatureFlags(frozenset({Feature.AUTOMATION_POLICIES}))
+)
 _TASK_POLICIES = (
     ScheduledTaskPolicy("ask", "omnigent.policies.builtins.safety.ask_on_os_tools"),
     ScheduledTaskPolicy(
@@ -2913,7 +2917,9 @@ async def test_a_new_session_has_the_tasks_policies_before_it_is_launched() -> N
         seen_at_launch.append([policy.name for policy in policy_store.list_for_session(conv.id)])
 
     on_fire = build_on_fire(
-        _deps(store, conversation_store=conv_store, policy_store=policy_store),
+        _deps(
+            store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+        ),
         launch_dispatch=_launch,
     )
     await on_fire(0, "task_1")
@@ -2936,7 +2942,9 @@ async def test_a_new_session_that_cannot_get_the_tasks_policies_never_runs(
     store = FakeScheduledTaskStore(rows={"task_1": _task(policies=_TASK_POLICIES)})
 
     launched = await _fire_once(
-        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+        _deps(
+            store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+        )
     )
 
     assert launched == []
@@ -2951,7 +2959,9 @@ async def test_a_continued_session_gets_the_tasks_policies_on_each_run() -> None
     conv_store = _ExistingConversationStore(_continued_session())
     policy_store = FakePolicyStore()
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(policies=_TASK_POLICIES)})
-    deps = _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    deps = _deps(
+        store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+    )
 
     assert len(await _fire_once(deps)) == 1
     assert len(await _fire_once(deps)) == 1
@@ -2977,7 +2987,9 @@ async def test_a_continued_session_with_its_own_policy_of_that_name_fails_the_ru
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(policies=_TASK_POLICIES)})
 
     launched = await _fire_once(
-        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+        _deps(
+            store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+        )
     )
 
     assert launched == []
@@ -3007,7 +3019,9 @@ async def test_a_task_without_policies_takes_its_earlier_ones_off_its_session() 
     # The update that dropped them could not reach the session; the first run cannot either.
     policy_store.sync_failures = 1
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
-    deps = _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    deps = _deps(
+        store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+    )
 
     # A policy too many only restricts, so the run goes on, and stays marked.
     assert len(await _fire_once(deps)) == 1
@@ -3025,10 +3039,52 @@ async def test_a_continued_session_no_task_set_policies_on_is_not_read() -> None
     policy_store = FakePolicyStore()
     store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
 
-    await _fire_once(_deps(store, conversation_store=conv_store, policy_store=policy_store))
+    await _fire_once(
+        _deps(
+            store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+        )
+    )
 
     assert policy_store.sync_changes == []
     assert policy_store.session_reads == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continued", [False, True], ids=["new_session", "continued_session"])
+async def test_an_automation_with_policies_does_not_run_while_the_feature_is_off(
+    continued: bool,
+) -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    policy_store = FakePolicyStore()
+    task = (_continuing_task if continued else _task)(policies=_TASK_POLICIES)
+    store = FakeScheduledTaskStore(rows={"task_1": task})
+
+    launched = await _fire_once(
+        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    )
+
+    # Refused before a session exists or a policy is read, not started without them.
+    assert launched == []
+    assert conv_store.created == []
+    assert (policy_store.sync_changes, policy_store.session_reads) == ([], 0)
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "automation_policies_disabled")
+
+
+@pytest.mark.asyncio
+async def test_an_automation_that_dropped_its_policies_runs_while_the_feature_is_off() -> None:
+    marked = _continued_session(labels={SCHEDULED_TASK_POLICIES_LABEL_KEY: "task_1"})
+    conv_store = _ExistingConversationStore(marked)
+    policy_store = FakePolicyStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+
+    launched = await _fire_once(
+        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    )
+
+    # Its earlier policies stay on the session, unread, until the feature is back on.
+    assert [conv.id for conv in launched] == ["conv_prev"]
+    assert (policy_store.sync_changes, conv_store.policy_marks) == ([], [])
 
 
 @pytest.mark.asyncio

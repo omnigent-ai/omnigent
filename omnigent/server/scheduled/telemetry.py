@@ -149,6 +149,7 @@ def startup_failure_stage(error_code: str | None) -> str | None:
         "continued_session_budget_conflict": "budget_validation",
         "continued_session_policy_conflict": "session_policies",
         "session_policies_failed": "session_policies",
+        "automation_policies_disabled": "session_policies",
         "reauthorization_required": "owner_identity",
         "owner_identity_unavailable": "owner_identity",
         "owner_deleted": "owner_identity",

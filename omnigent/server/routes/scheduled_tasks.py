@@ -157,6 +157,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
@@ -1183,6 +1184,49 @@ def create_scheduled_tasks_router(
         # Rejects a list too large for the column before anything is written.
         encode_task_policies(validated)
         return validated
+
+    async def _update_continued_session_policies(
+        existing: ScheduledTask, updated: ScheduledTask, policies_changed: bool
+    ) -> None:
+        """Bring the sessions an update affects up to date with the task's policies.
+
+        The session the task continues gets a changed list now, not at its next run,
+        and a session it no longer continues stops holding its policies. Best effort:
+        a run of the task brings its session up to date in any case.
+        """
+        if existing.session_id is not None and existing.session_id != updated.session_id:
+            if existing.policies:
+                await _set_session_task_policies(updated.id, existing.session_id, ())
+        elif policies_changed and updated.session_id is not None:
+            await _set_session_task_policies(updated.id, updated.session_id, updated.policies)
+
+    async def _set_session_task_policies(
+        task_id: str, session_id: str, policies: tuple[ScheduledTaskPolicy, ...]
+    ) -> None:
+        assert policy_store is not None
+        try:
+            # Named on the session before any policy goes on, and cleared only once all
+            # are off, so a failure part way is retried by the task's next run.
+            if policies:
+                await asyncio.to_thread(
+                    conversation_store.set_labels,
+                    session_id,
+                    {SCHEDULED_TASK_POLICIES_LABEL_KEY: task_id},
+                )
+            await sync_task_policies(policy_store, task_id, policies, session_id)
+            if not policies:
+                await asyncio.to_thread(
+                    conversation_store.set_labels,
+                    session_id,
+                    {SCHEDULED_TASK_POLICIES_LABEL_KEY: SCHEDULED_TASK_POLICIES_CLEARED},
+                )
+        except Exception:
+            _logger.warning(
+                "scheduled task %s: could not update its policies on session %s",
+                task_id,
+                session_id,
+                exc_info=True,
+            )
 
     async def _validated_mcp_services(
         request: Request,
@@ -3023,33 +3067,8 @@ def create_scheduled_tasks_router(
                 request.app.state, "scheduled_task_dispatch_enabled", False
             ):
                 scheduler.update(updated)
-            if (
-                "policies" in fields
-                and policy_store is not None
-                and updated.session_id is not None
-                and updated.session_id == existing.session_id
-            ):
-                # The session the task continues gets the change now, not at its next
-                # run. Best effort: that run brings it up to date in any case, since
-                # the session is marked as holding the task's policies first.
-                try:
-                    if updated.policies:
-                        await asyncio.to_thread(
-                            conversation_store.set_labels,
-                            updated.session_id,
-                            {SCHEDULED_TASK_POLICIES_LABEL_KEY: updated.id},
-                        )
-                    await sync_task_policies(
-                        policy_store, updated.id, updated.policies, updated.session_id
-                    )
-                except Exception:
-                    _logger.warning(
-                        "scheduled task %s: could not update its policies on session %s; "
-                        "its next run retries",
-                        updated.id,
-                        updated.session_id,
-                        exc_info=True,
-                    )
+            if policy_store is not None:
+                await _update_continued_session_policies(existing, updated, "policies" in fields)
             if cancellation is not None:
                 raise cancellation
             latest_status = await asyncio.to_thread(

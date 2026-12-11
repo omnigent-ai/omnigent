@@ -169,6 +169,7 @@ from omnigent.server.scheduled.source_session import (
 )
 from omnigent.server.scheduled.task_policies import (
     COST_BUDGET_POLICY_NAME,
+    AutomationPoliciesDisabled,
     TaskPoliciesNotSet,
     TaskPolicyConflict,
     sync_task_policies,
@@ -1148,6 +1149,11 @@ async def _run_fire_for_task(
             dispatch = fire_dispatch.reuse or _make_reuse_dispatch(deps)
             hand_off = False
 
+    if task.policies and not _automation_policies_enabled(deps):
+        await recorder.finish(
+            "failed", error=_POLICIES_DISABLED_ERROR, error_code="automation_policies_disabled"
+        )
+        return
     await recorder.check()
     try:
         start_fire_stage("session_create")
@@ -1576,6 +1582,14 @@ async def _continue_session(
         return
     try:
         await _sync_continued_session_policies(deps, task, conv)
+    except AutomationPoliciesDisabled:
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error=_POLICIES_DISABLED_ERROR,
+            error_code="automation_policies_disabled",
+        )
+        return
     except TaskPolicyConflict as exc:
         _logger.warning(
             "scheduled fire: task %s session %s already has a policy named %r it did not set",
@@ -1656,23 +1670,37 @@ async def _continue_session(
     _logger.info("scheduled fire: task %s continued session %s", task.id, session_id)
 
 
+_POLICIES_DISABLED_ERROR = (
+    "this automation has policies, and automation policies are turned off on this server; "
+    "it runs again once they are back on, or once its policies are removed"
+)
+
+
+def _automation_policies_enabled(deps: FireDeps) -> bool:
+    """Whether runs may read and write automation policies, read live from the flags."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_POLICIES)
+
+
 async def _sync_continued_session_policies(
     deps: FireDeps, task: ScheduledTask, conv: Conversation
 ) -> None:
     """Bring the session's task policies up to date before this run's prompt.
 
-    Only a task with policies, or a session the task set some on before, does any
-    work. The session is labelled with the task before its first policies are set,
-    so a session launched from it is given them too, and a later run
-    still removes them once the task has none, even if an update's own removal
-    failed. A removal that fails leaves a policy too many, which the next run
-    retries; it does not fail this run.
+    Setting them fails closed. Removing them is retried by the next run, since a
+    policy too many only restricts. Does nothing for a session no task keeps
+    policies on, or while the feature is off.
 
+    :raises AutomationPoliciesDisabled: The task has policies and the feature is off.
     :raises TaskPolicyConflict: See :func:`sync_task_policies`.
     :raises TaskPoliciesNotSet: The task's policies could not be set.
     """
     marked = conv.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) == task.id
     if not task.policies and not marked:
+        return
+    if not _automation_policies_enabled(deps):
+        if task.policies:
+            raise AutomationPoliciesDisabled
         return
     start_fire_stage("session_policies", session_id=conv.id)
     try:

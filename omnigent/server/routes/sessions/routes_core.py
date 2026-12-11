@@ -2085,6 +2085,11 @@ def register_core_routes(
                     source,
                     conversation_store=conversation_store,
                     scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
+                    # Off, a launch from a session with an automation's policies is
+                    # refused below, so the automation is not read for them.
+                    read_policy_task=request.app.state.feature_flags.enabled(
+                        Feature.AUTOMATION_POLICIES
+                    ),
                 )
             except Exception as exc:
                 _logger.exception(
@@ -2330,6 +2335,9 @@ def register_core_routes(
                     await set_launched_session_policies(
                         launch_tree,
                         resp.id,
+                        enabled=request.app.state.feature_flags.enabled(
+                            Feature.AUTOMATION_POLICIES
+                        ),
                         conversation_store=conversation_store,
                         policy_store=getattr(request.app.state, "policy_store", None),
                     )

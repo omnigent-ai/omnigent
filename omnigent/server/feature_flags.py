@@ -281,8 +281,10 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "Save policies on automations, which every session a run starts is given "
             "before its prompt is sent. Enable it only once every scheduler sharing the "
             "database runs a release with automation policies; an older one starts a "
-            "run's session without them. Turning it off stops new settings, not saved "
-            "ones, which runs keep applying"
+            "run's session without them. Turning it off stops new settings and all "
+            "policy reads and writes at run start: an automation that has policies "
+            "then fails its runs, and its sessions cannot launch others, until it is "
+            "back on or the policies are removed"
         ),
         owner="server",
         review_by_release="0.33.0",
