@@ -330,6 +330,10 @@ _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
 # Active dispatch budget; each call excludes its own bounded approval waits.
 _TOOL_CALL_TIMEOUT_S = 300.0
+# A tool's own longer timeout raises its budget, plus time for the result to
+# return, up to the runner's 7200 s execution ceiling.
+_TOOL_CALL_TIMEOUT_MARGIN_S = 15.0
+_TOOL_CALL_MAX_TIMEOUT_S = 7200.0 + _TOOL_CALL_TIMEOUT_MARGIN_S
 _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
@@ -9772,6 +9776,22 @@ def _tool_relay_handler_factory(
     return _ToolRelayHandler
 
 
+def _shell_timeout_s(name: str, arguments: _JsonObject) -> float | None:
+    """
+    Return the timeout a ``sys_os_shell`` call sets for its own command.
+
+    :param name: Relayed tool name, e.g. ``"sys_os_shell"``.
+    :param arguments: Decoded tool arguments, e.g. ``{"command": "make", "timeout": 900}``.
+    :returns: The ``timeout`` argument in seconds, clamped to ``0`` through
+        ``_TOOL_CALL_MAX_TIMEOUT_S``, or ``None`` when the call sets none.
+    """
+    timeout = arguments.get("timeout") if name == "sys_os_shell" else None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return None
+    # Clamp before converting: a JSON integer can be too large for a float.
+    return float(min(max(timeout, 0), _TOOL_CALL_MAX_TIMEOUT_S))
+
+
 def _run_relay_tool(
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
@@ -9791,7 +9811,11 @@ def _run_relay_tool(
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
     :returns: MCP tool-call response.
     """
-    deadline = ToolCallDeadline(_TOOL_CALL_TIMEOUT_S)
+    deadline = ToolCallDeadline(
+        _TOOL_CALL_TIMEOUT_S, margin=_TOOL_CALL_TIMEOUT_MARGIN_S, limit=_TOOL_CALL_MAX_TIMEOUT_S
+    )
+    if (shell_timeout := _shell_timeout_s(name, arguments)) is not None:
+        deadline.cover(shell_timeout)
 
     async def execute() -> object:
         with bind_tool_call_deadline(deadline):
@@ -9803,7 +9827,7 @@ def _run_relay_tool(
             remaining = deadline.remaining()
             if remaining <= 0:
                 return _mcp_error(
-                    f"Omnigent tool dispatch timed out after {_TOOL_CALL_TIMEOUT_S:g}s "
+                    f"Omnigent tool dispatch timed out after {deadline.seconds:g}s "
                     "of active work (approval waiting excluded). Cancellation requested; "
                     "completion is unknown. Check the affected state before retrying."
                 )
