@@ -15,11 +15,6 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from omnigent.db.compression import encode as compress_text
-from omnigent.db.db_models import (
-    SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
-    SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
-)
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
@@ -63,6 +58,13 @@ def encode_task_policies(policies: tuple[ScheduledTaskPolicy, ...]) -> str | Non
     """
     if not policies:
         return None
+    # Imported here: runners and hosts import this package and must not load the database.
+    from omnigent.db.compression import encode as compress_text
+    from omnigent.db.db_models import (
+        SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
+        SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
+    )
+
     encoded = json.dumps(
         [
             {"name": policy.name, "handler": policy.handler}
