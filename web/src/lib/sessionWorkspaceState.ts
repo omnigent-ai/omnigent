@@ -60,6 +60,8 @@ export interface SessionWorkspaceState {
   restoringShownChromeBrowserTab?: string | null;
   /** The host's blank tabs standing in for those pages, closed once one has reopened. */
   replacingChromeBrowserTabs?: string[];
+  /** New tabs taken off the rail before the host answered, by request: their tabs close. */
+  cancelledChromeBrowserRequests?: string[];
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
   browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
@@ -82,6 +84,13 @@ export type SavedChromeBrowserTab = ChromeBrowserTab;
 /** A page being reopened, with the request asking the host for it, which a reload asks again. */
 export interface RestoringChromeBrowserTab extends SavedChromeBrowserTab {
   requestId?: string;
+}
+
+// Bounds the new tabs taken off the rail that a reload still remembers.
+const MAX_CANCELLED_CHROME_REQUESTS = 20;
+
+function cancelledRequestIds(value: unknown[]): string[] {
+  return [...new Set(value.filter(isChromeTabRequestId))].slice(-MAX_CANCELLED_CHROME_REQUESTS);
 }
 
 /** What a host accepts as a new-tab request id. */
@@ -309,6 +318,11 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (Array.isArray(record.replacingChromeBrowserTabs)) {
     state.replacingChromeBrowserTabs = uniqueIds(record.replacingChromeBrowserTabs);
   }
+  if (Array.isArray(record.cancelledChromeBrowserRequests)) {
+    state.cancelledChromeBrowserRequests = cancelledRequestIds(
+      record.cancelledChromeBrowserRequests,
+    );
+  }
   const restoring = sanitizeSavedChromeBrowserTabs(record.restoringChromeBrowserTabs);
   if (restoring) state.restoringChromeBrowserTabs = restoring;
   if (
@@ -413,6 +427,9 @@ export function saveSessionWorkspaceState(
     next.restoringChromeBrowserTabs = sanitizeSavedChromeBrowserTabs(
       patch.restoringChromeBrowserTabs,
     );
+  }
+  if (patch.cancelledChromeBrowserRequests) {
+    next.cancelledChromeBrowserRequests = cancelledRequestIds(patch.cancelledChromeBrowserRequests);
   }
   if (patch.closingChromeBrowserTabs) {
     next.closingChromeBrowserTabs = uniqueIds(patch.closingChromeBrowserTabs).slice(

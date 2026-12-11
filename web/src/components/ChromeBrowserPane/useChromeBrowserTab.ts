@@ -105,7 +105,10 @@ function readRailState(conversationId: string): RailState {
     pick: null,
     pickInFlight: null,
     closing: saved.closingChromeBrowserTabs ?? [],
-    opening: pendingBySession.get(conversationId)?.opening ?? [],
+    // A reload keeps only the new tabs taken off the rail, by request, so their tabs still close.
+    opening:
+      pendingBySession.get(conversationId)?.opening ??
+      (saved.cancelledChromeBrowserRequests ?? []).map(cancelledOpening),
     restoring: saved.restoringChromeBrowserTabs ?? [],
     restoringShown: saved.restoringShownChromeBrowserTab ?? null,
     replacing:
@@ -148,6 +151,20 @@ function isBlankTab(tab: ChromeBrowserTab): boolean {
   return tab.url === "about:blank" || tab.url === "";
 }
 
+/** A new tab taken off the rail before a reload, known only by its request. */
+function cancelledOpening(requestId: string): OpeningChromeTab {
+  return {
+    key: `opening-${++lastOpeningKey}`,
+    requestId,
+    title: "",
+    show: false,
+    cancelled: true,
+    blank: false,
+    sent: true,
+    failed: false,
+  };
+}
+
 function sameRail(a: RailState, b: RailState): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -187,6 +204,9 @@ export function useChromeBrowserTab(conversationId: string) {
         restoringChromeBrowserTabs: next.restoring,
         restoringShownChromeBrowserTab: next.restoringShown,
         replacingChromeBrowserTabs: next.replacing,
+        cancelledChromeBrowserRequests: next.opening
+          .filter((tab) => tab.cancelled)
+          .map((tab) => tab.requestId),
       });
       pendingBySession.set(conversationId, {
         opening: next.opening,

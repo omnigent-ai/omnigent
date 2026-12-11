@@ -2655,7 +2655,11 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       expect(rail?.selectedTabId).toBe("t3");
     });
 
-    it.each(["the stream dropped", "the pane gave up dialing and was opened again"])(
+    it.each([
+      "the stream dropped",
+      "the pane gave up dialing and was opened again",
+      "the page reloaded",
+    ])(
       "closes the tab a new tab taken off the rail opened after %s, and nothing else",
       async (how) => {
         vi.useFakeTimers();
@@ -2669,6 +2673,11 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
           act(() => {
             vi.advanceTimersByTime(120_000);
           });
+        } else if (how === "the page reloaded") {
+          // Only what the session's workspace state kept survives.
+          view.unmount();
+          resetChromeBrowserTabsForTests();
+          render(<Rail />);
         } else {
           // For good this time: the pane drops what it can't send, and is shown again later.
           act(() => socket(0).closed(4404));

@@ -84,6 +84,23 @@ describe("sessionWorkspaceState", () => {
     });
   });
 
+  it("keeps a bounded list of well-formed cancelled Chrome tab requests", () => {
+    writeSessionWorkspaceState("conv_chrome_cancelled", {
+      cancelledChromeBrowserRequests: [
+        "r1",
+        "not an id!",
+        "r1",
+        ...Array.from({ length: 30 }, (_, index) => `x${index}`),
+      ],
+    });
+
+    const kept = readSessionWorkspaceState("conv_chrome_cancelled").cancelledChromeBrowserRequests;
+    // The most recent ones, without repeats or ids no host takes.
+    expect(kept).toHaveLength(20);
+    expect(kept?.at(-1)).toBe("x29");
+    expect(kept).not.toContain("not an id!");
+  });
+
   it("keeps the request of a Chrome page being reopened, and only a well-formed one", () => {
     writeSessionWorkspaceState("conv_chrome_requests", {
       chromeBrowserTabs: [
