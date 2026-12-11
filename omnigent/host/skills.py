@@ -92,7 +92,12 @@ class HostSkillDiscovery:
                 )
                 skills = resolve_harness_skills(ctx, frame.harness)
             else:
-                response = self._fetch_bundle(frame)
+                # The read can wait out a rate limit; other discoveries don't wait on it.
+                self._lock.release()
+                try:
+                    response = self._fetch_bundle(frame)
+                finally:
+                    self._lock.acquire()
                 response.raise_for_status()
                 if (
                     response.headers.get("X-Agent-Id") != frame.agent_id

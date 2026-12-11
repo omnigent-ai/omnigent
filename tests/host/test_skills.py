@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import tarfile
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -72,6 +74,33 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CODEX_HOME", raising=False)
+
+
+def test_a_slow_bundle_read_does_not_hold_up_other_discoveries(tmp_path: Path) -> None:
+    """A session's bundle read, which can wait out a rate limit, runs outside the scan lock."""
+    reading = threading.Event()
+    release = threading.Event()
+
+    def fetch(_frame: HostSkillsFrame) -> httpx.Response:
+        reading.set()
+        release.wait(10)
+        return _response(_bundle({"skills/bundled/SKILL.md": _skill("bundled")}))
+
+    discovery = HostSkillDiscovery(fetch)
+    session = HostSkillsFrame("a", "session", str(tmp_path), "session", "agent", "1")
+    slow = threading.Thread(target=discovery.discover, args=(session, tmp_path))
+    slow.start()
+    try:
+        assert reading.wait(5)
+        directory = HostSkillsFrame("b", "claude-native", str(tmp_path))
+        started = time.monotonic()
+        assert discovery.discover(directory, tmp_path) == []
+        assert time.monotonic() - started < 2
+        # The session's read was still in progress the whole time.
+        assert slow.is_alive()
+    finally:
+        release.set()
+        slow.join(10)
 
 
 @pytest.mark.parametrize(
