@@ -99,8 +99,9 @@ class _CachedProfileToken:
                 return self._token
             self._token = None
             token = self._mint()
+            # Minting takes time; a token that expired meanwhile must not be sent.
             expires_at = _authoritative_expiry(
-                token, now=now, max_cache_age_s=_MANAGED_TOKEN_MAX_AGE_SECONDS
+                token, now=self._clock(), max_cache_age_s=_MANAGED_TOKEN_MAX_AGE_SECONDS
             )
             self._token = token
             self._refresh_at = expires_at - _MANAGED_TOKEN_REFRESH_SKEW_SECONDS

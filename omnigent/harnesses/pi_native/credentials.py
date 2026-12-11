@@ -40,6 +40,7 @@ from omnigent.databricks_ai_gateway import (
     is_databricks_ai_gateway_url,
     with_gateway_attribution,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.pi_native.auth_command import (
     AUTH_DIR_ENV,
     AUTH_DIR_NAME,
@@ -94,6 +95,11 @@ if TYPE_CHECKING:
     from omnigent.spec.types import ExecutorAuth
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _ManagedGatewayAuthUnsupported(OmnigentError):
+    """Structured gateway auth cannot drive Pi; it must not fall back silently."""
+
 
 # Env var the ``pi`` CLI reads to relocate its config dir (default
 # ``~/.pi/agent``). Setting it per session gives Pi a managed, isolated
@@ -1599,6 +1605,12 @@ def _inline_family_pi_provider(
         family = entry.family(family_name)
         if family is None or not family.base_url:
             continue
+        if family.auth is not None:
+            # Another family or Pi's own login would replace the configured identity.
+            raise _ManagedGatewayAuthUnsupported(
+                "Structured Databricks gateway auth is supported only by brokered Codex.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # Determine the API type based on family and wire_api setting.
         if family_name == "anthropic":
             api = "anthropic-messages"
@@ -1916,6 +1928,8 @@ def resolve_pi_native_provider(
         if resolved is not None and unmanaged_prefix_notice is not None:
             resolved = replace(resolved, model_notice=unmanaged_prefix_notice)
         return resolved
+    except _ManagedGatewayAuthUnsupported:
+        raise
     except Exception:  # any resolution failure must not break launch
         # Any failure (malformed config, duplicate per-family default, or an
         # unresolved ``api_key: $VAR``) falls back to Pi's own login rather than

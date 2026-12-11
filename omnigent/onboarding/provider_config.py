@@ -49,7 +49,6 @@ import logging
 import os
 from dataclasses import dataclass, field, replace
 from typing import Literal
-from urllib.parse import urlparse
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
@@ -763,37 +762,26 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
             raise OmnigentError(
                 f"{prefix}.auth.type must be 'databricks'.", code=ErrorCode.INVALID_INPUT
             )
+        # The token helper enforces this authority later; reject it here first.
+        from omnigent.inner.model_auth import _validated_authority
+
         try:
-            parsed_workspace = urlparse(workspace_host_text) if workspace_host_text else None
-            valid_workspace = (
-                parsed_workspace is not None
-                and parsed_workspace.scheme.lower() == "https"
-                and bool(parsed_workspace.hostname)
-                and "@" not in parsed_workspace.netloc
-                and parsed_workspace.port in (None, 443)
-                and parsed_workspace.path in ("", "/")
-                and not parsed_workspace.query
-                and not parsed_workspace.fragment
+            host, profile_name = _validated_authority(
+                workspace_host_text, profile if isinstance(profile, str) else ""
             )
-        except ValueError:
-            valid_workspace = False
-        if not valid_workspace:
+        except ValueError as error:
+            # Host checks run first; URL parsing errors also mean a bad host.
+            if "profile" in str(error):
+                raise OmnigentError(
+                    f"{prefix}.auth.profile must be a Databricks profile name of letters, "
+                    "digits, '.', '_', or '-'.",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from None
             raise OmnigentError(
                 f"{prefix}.auth.workspace_host must be an HTTPS workspace origin.",
                 code=ErrorCode.INVALID_INPUT,
-            )
-        if (
-            not isinstance(profile, str)
-            or not profile.strip()
-            or any(ord(character) < 32 or ord(character) == 127 for character in profile)
-        ):
-            raise OmnigentError(
-                f"{prefix}.auth.profile must be a non-empty string without control characters.",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        auth = DatabricksGatewayAuth(
-            workspace_host=workspace_host_text.rstrip("/"), profile=profile.strip()
-        )
+            ) from None
+        auth = DatabricksGatewayAuth(workspace_host=host, profile=profile_name)
 
     wire_api_raw = raw.get("wire_api")
     wire_api: str | None = None

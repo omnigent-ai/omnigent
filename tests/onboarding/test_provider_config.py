@@ -593,7 +593,7 @@ def test_gateway_databricks_auth_is_structured_and_exclusive() -> None:
 
 _TYPE_ERROR = "auth.type must be 'databricks'"
 _WORKSPACE_ERROR = "auth.workspace_host must be an HTTPS workspace origin"
-_PROFILE_ERROR = "auth.profile must be a non-empty string"
+_PROFILE_ERROR = "auth.profile must be a Databricks profile name"
 
 
 @pytest.mark.parametrize(
@@ -660,6 +660,15 @@ _PROFILE_ERROR = "auth.profile must be a non-empty string"
                 "type": "databricks",
                 "workspace_host": "https://workspace.example.com",
                 "profile": "profile\nforged-log-line",
+            },
+            _PROFILE_ERROR,
+        ),
+        # Rejected here rather than when the token helper first runs.
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com",
+                "profile": "my profile",
             },
             _PROFILE_ERROR,
         ),
