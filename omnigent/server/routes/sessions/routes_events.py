@@ -492,9 +492,10 @@ async def _parent_has_no_runner_to_notify(
 
     The child's runner answers ``missing_parent_inbox`` when it holds no inbox
     for the parent. If the parent currently has no runner binding, no runner
-    holds that inbox; the parent reads the stored status when it next starts.
-    A parent bound to a runner may still get its inbox (on another runner, or
-    after re-initialization), so that case stays an error.
+    holds that inbox. The status is stored, and the child's runner keeps the
+    result to hand over if the parent's inbox is later created there. A parent
+    bound to a runner may still get its inbox (on another runner, or after
+    re-initialization), so that case stays an error.
 
     :param child: The sub-agent conversation whose status was forwarded.
     :param runner_result: The child's runner's answer, or ``None`` if unreached.
@@ -3524,7 +3525,7 @@ def register_events_routes(
                     if recovered is not None:
                         runner_result = recovered
                 if await _parent_has_no_runner_to_notify(conv, runner_result, conversation_store):
-                    # The status is stored above; the parent reads it when it starts.
+                    # The status is stored above; the child's runner keeps the result.
                     _logger.info(
                         "Sub-agent %s finished; its parent %s has no runner to notify",
                         session_id,
