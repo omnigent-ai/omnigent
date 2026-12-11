@@ -3222,6 +3222,73 @@ async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
 
 
 @pytest.mark.asyncio
+async def test_on_runner_connect_resyncs_idle_status_for_deferred_sessions(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deferred idle session gets one idle edge, so a tab waiting on a lost send settles.
+
+    The tab sent a message that the dropped runner accepted but never started.
+    The replacement runner has no turn for it, and deferring initialization
+    means nothing else would publish a status edge.
+    """
+    from omnigent.entities import Conversation
+    from omnigent.runner.routing import RoutedRunner
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_routes
+
+    app, captured = _build_minimal_app(db_uri, tmp_path, monkeypatch)
+    runner_id = "runner_deferred_resync_test"
+    idle_id, archived_id, active_id = _bind_sessions(db_uri, runner_id, count=3)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_session_live_status(idle_id, "idle")
+    store.set_session_live_status(archived_id, "running")
+    store.update_conversation(archived_id, archived=True)
+    store.set_session_live_status(active_id, "running")
+    connection = _attach_live_connection(app, monkeypatch, runner_id)
+    monkeypatch.setattr(
+        app.state.tunnel_registry, "get", lambda rid: connection if rid == runner_id else None
+    )
+    routed = RoutedRunner(runner_id=runner_id, client=object())  # type: ignore[arg-type]
+    app.state.runner_router.client_for_session_resources = lambda *_a, **_k: routed  # type: ignore[assignment]
+    initialized: list[str] = []
+
+    async def _initialize(conv: Conversation, *_a: object, **_k: object) -> httpx.Response:
+        initialized.append(conv.id)
+        return httpx.Response(
+            201,
+            json={"session_init_protocol_version": 2, "terminal_ready": True},
+            request=httpx.Request("POST", "http://runner/v1/sessions"),
+        )
+
+    async def _noop_async(*_a: object, **_k: object) -> None:
+        return None
+
+    published: list[tuple[str, dict[str, Any]]] = []
+
+    def _capture(conversation_id: str, event: dict[str, Any]) -> int:
+        published.append((conversation_id, event))
+        return 1
+
+    monkeypatch.setattr(app.state.runner_session_initializer, "initialize", _initialize)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_relay_ready", _noop_async)
+    monkeypatch.setattr(session_stream, "publish", _capture)
+
+    await captured["callback"](runner_id, connection)  # type: ignore[operator]
+
+    assert initialized == [active_id]
+    statuses = [
+        (conversation_id, event)
+        for conversation_id, event in published
+        if event.get("type") == "session.status"
+    ]
+    assert statuses == [
+        (idle_id, {"type": "session.status", "conversation_id": idle_id, "status": "idle"})
+    ]
+
+
+@pytest.mark.asyncio
 async def test_on_runner_connect_rewrites_pending_count_written_by_another_replica(
     db_uri: str,
     tmp_path: Path,

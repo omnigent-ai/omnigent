@@ -10635,6 +10635,24 @@ def _note_runner_idle_shutdown(runner_id: str, convs: Sequence[Conversation] = (
     return marked
 
 
+def _resync_settled_idle_status(session_id: str) -> None:
+    """Tell an idle session's open tabs that it is idle after a runner reconnect.
+
+    A tab that sent a message just before its runner dropped keeps that send
+    open until a status edge arrives. When the reconnect finds the session
+    idle and defers its runtime, no turn starts and nothing else publishes an
+    edge, so the tab would stay "Working…" and queue every new message until
+    its stranded-send timeout. Only the live stream is written: the status
+    caches, the stored status and any scheduled run already read idle.
+
+    :param session_id: Idle session the reconnect attached without
+        initializing it, e.g. ``"conv_abc123"``.
+    :returns: None.
+    """
+    event = SessionStatusEvent(type="session.status", conversation_id=session_id, status="idle")
+    session_stream.publish(session_id, event.model_dump(exclude_none=True))
+
+
 async def _runner_disconnect_requires_failure(
     session_id: str,
     conversation_store: ConversationStore,
