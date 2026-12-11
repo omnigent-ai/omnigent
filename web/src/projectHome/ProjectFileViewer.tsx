@@ -46,6 +46,7 @@ import {
   type ProjectFileAction,
 } from "./ProjectFiles";
 import { ProjectLinkForm } from "./ProjectLinks";
+import { useFactoryFeature } from "./useFactoryProject";
 
 import { allowedVideoType } from "@/lib/videoFetch";
 import { FACTORY_MEDIA_MAX_BYTES } from "./factoryTicketMediaFormat";
@@ -827,6 +828,7 @@ export function ProjectFileViewerHost({
 }) {
   const client = useQueryClient();
   const owner = useWorkspaceDraftOwner();
+  const factoryAvailable = useFactoryFeature();
   const hostAccessLost = !projectId || level === null;
   const [readRefusal, setReadRefusal] = useState<{
     projectId: string;
@@ -986,7 +988,7 @@ export function ProjectFileViewerHost({
       window.removeEventListener(OPEN_PROJECT_FILE, onRequest);
     };
   }, [projectId, level, open]);
-  if (!retainedProjectId || !displayedId) return null;
+  if (!factoryAvailable || !retainedProjectId || !displayedId) return null;
   return (
     <ProjectFileDialog
       key={`${owner}:${retainedProjectId}:${displayedId}`}

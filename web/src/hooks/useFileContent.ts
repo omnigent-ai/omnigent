@@ -35,6 +35,8 @@ import { useChatStore } from "@/store/chatStore";
 const DEFAULT_ENVIRONMENT_ID = "default";
 
 export interface FileContentResponse {
+  /** Original data-file bytes as base64, separate from Source's UTF-8 coordinates. */
+  tableContent?: string;
   /** Project previews retain fetched bytes without expanding media into base64. */
   blob?: Blob;
   object: "session.environment.filesystem.file_content";
@@ -469,12 +471,21 @@ export function useFileContent(
             if (text && blob.size > 2 * 1024 * 1024)
               throw new Error("File is too large to preview. Download to open it.");
             const content = text ? await decodeProjectText(blob) : null;
+            let tableContent: string | undefined;
+            if (["text/csv", "text/tab-separated-values"].includes(mime)) {
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              let binary = "";
+              for (let offset = 0; offset < bytes.length; offset += 32768)
+                binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+              tableContent = btoa(binary);
+            }
             return {
               object: "session.environment.filesystem.file_content",
               path: path!,
               content_type: project.file.content_type,
               encoding: content === null ? "base64" : "utf-8",
               content: content ?? "",
+              tableContent,
               blob: content === null ? blob : undefined,
               bytes: blob.size,
             };

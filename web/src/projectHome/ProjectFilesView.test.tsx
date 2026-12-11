@@ -2,7 +2,10 @@
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { useLocation } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { onlineManager } from "@tanstack/react-query";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FileViewer } from "@/shell/FileViewer";
@@ -33,6 +36,8 @@ const fill = (label: string, value: string) =>
 function URLState() {
   return <output data-testid="url">{useLocation().search}</output>;
 }
+
+afterEach(() => onlineManager.setOnline(true));
 
 describe("Factory files", () => {
   // Persisted Edit preferences must never enable document writes or suppress comment permissions.
@@ -77,7 +82,7 @@ describe("Factory files", () => {
     },
   );
 
-  it.each(["files", "folders", "attachments", "text", "video", "move", "delete"])(
+  it.each(["files", "folders", "attachments", "text", "video", "move", "delete", "factory-off"])(
     "enforces the hosted permission boundary: %s",
     async (source) => {
       const state = await serve();
@@ -89,20 +94,26 @@ describe("Factory files", () => {
           content_type: source === "video" ? "video/mp4" : "text/plain",
         });
       let downgrade!: () => void;
+      let turnOff!: () => void;
       function Surface() {
+        const [available, setAvailable] = useState(true);
+        turnOff = () => setAvailable(false);
         const [level, setLevel] = useState(origin ? 1 : 2);
         downgrade = () => setLevel(1);
         const scope = { projectId: "project", level, canEdit: false };
         return (
-          <>
-            <ProjectFileViewerHost projectId="project" level={level} />
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: available }}>
+            <ProjectFileViewerHost
+              projectId={available ? "project" : null}
+              level={available ? level : null}
+            />
             {origin &&
               (source === "attachments" ? (
                 <FactoryTicketAttachments {...scope} ticketId="ticket" />
               ) : (
                 <ProjectFilesView {...scope} projectName="Example" />
               ))}
-          </>
+          </CapabilitiesProvider>
         );
       }
       const client = mount(<Surface />, undefined, origin ? ["/"] : ["/?artifact=file"]);
@@ -111,6 +122,29 @@ describe("Factory files", () => {
       if (source === "video")
         await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
       else await screen.findByText(state.content as string);
+      if (source === "factory-off") {
+        fill("File comment", "Draft before Factory turns off");
+        await waitFor(() => expect(client.isFetching()).toBe(0));
+        act(() => {
+          onlineManager.setOnline(false);
+          turnOff();
+        });
+        const before = state.requests.filter((r) =>
+          r.url.pathname.startsWith("/v1/projects/"),
+        ).length;
+        await act(async () => {
+          onlineManager.setOnline(true);
+          await new Promise((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+        await waitFor(() => expect(client.isFetching()).toBe(0));
+        expect(
+          state.requests.filter((r) => r.url.pathname.startsWith("/v1/projects/")),
+        ).toHaveLength(before);
+        expect(screen.queryByRole("dialog")).toBeNull();
+        return;
+      }
       if (management) {
         await manage();
         fill("Move to folder", "archive");
@@ -229,9 +263,16 @@ describe("Factory files", () => {
     },
   );
 
-  it.each(["notes.txt", "notes.csv", "notes.tsv"])(
-    "previews legacy text with replacement characters without allowing edits: %s",
-    async (filename) => {
+  // Source keeps saved UTF-8 coordinates while table Preview decodes the original bytes.
+  it.each([
+    ["notes.txt", false],
+    ["notes.csv", false],
+    ["notes.csv", true],
+    ["notes.tsv", false],
+    ["notes.tsv", true],
+  ] as const)(
+    "keeps Source decoding and original data-file Preview bytes: %s utf16=%s",
+    async (filename, utf16) => {
       const state = await serve();
       state.file.filename = filename;
       state.file.content_type = filename.endsWith("csv")
@@ -239,10 +280,24 @@ describe("Factory files", () => {
         : filename.endsWith("tsv")
           ? "text/tab-separated-values"
           : "text/plain";
-      state.content = new Uint8Array([99, 97, 102, 233]);
-      mount();
+      state.content = utf16
+        ? new Uint8Array([
+            255,
+            254,
+            ...Array.from("name\ncafé\n", (c) => [c.charCodeAt(0), 0]).flat(),
+          ])
+        : new Uint8Array([110, 97, 109, 101, 10, 99, 97, 102, 233, 10]);
+      const client = mount();
+      if (filename !== "notes.txt") {
+        await mode("Preview");
+        expect(await screen.findByRole("cell", { name: "café" })).toBeVisible();
+      }
       await mode("Source");
-      expect(await screen.findByText("caf�")).toBeVisible();
+      await waitFor(() =>
+        expect(
+          client.getQueryData<{ content: string }>([...key, "content", "viewer"])?.content,
+        ).toBe(new TextDecoder().decode(state.content as Uint8Array)),
+      );
       fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), { button: 0 });
       expect(await screen.findByRole("menuitem", { name: "Source" })).toBeVisible();
       expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();

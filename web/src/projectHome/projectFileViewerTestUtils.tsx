@@ -6,6 +6,8 @@ import { afterEach, beforeEach, vi } from "vitest";
 import type { Editor } from "@tiptap/core";
 import type { ReactNode } from "react";
 import { resolveIdentity } from "@/lib/identity";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { type ProjectFile, factoryKeys } from "@/lib/factoryApi";
@@ -177,7 +179,9 @@ export function mount(
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={entries}>
-        <SidebarDataProvider identityReady={false}>{ui ?? view()}</SidebarDataProvider>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+          <SidebarDataProvider identityReady={false}>{ui ?? view()}</SidebarDataProvider>
+        </CapabilitiesProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );

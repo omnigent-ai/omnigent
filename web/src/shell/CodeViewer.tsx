@@ -1196,10 +1196,10 @@ function CodeViewerBody({
     return (
       <PreviewWithSearch
         key={`${conversationId}:${path}`}
-        content={content}
+        content={fileQuery.data.tableContent ?? content}
         path={path}
         kind="table"
-        encoding={fileQuery.data.encoding}
+        encoding={fileQuery.data.tableContent === undefined ? fileQuery.data.encoding : "base64"}
         truncated={truncated}
         searchOpen={searchOpen}
         onSearchHandled={handleSearchHandled}
