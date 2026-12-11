@@ -14,16 +14,18 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import math
 import os
 import socket
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -32,7 +34,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
-from omnigent.entities import Conversation, Project
+from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     find_agent,
@@ -40,6 +42,9 @@ from omnigent.factory.agent_rules import (
     resolved_agent_id,
 )
 from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    ROUTER_SETTING,
+    ProjectIdentity,
     SqlAlchemyProjectIdentityStore,
     api_identity_id,
     identity_key,
@@ -55,7 +60,11 @@ from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
-from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
+from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
+from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
+from omnigent.planes.http_client import _record_kept_role_session
+from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
@@ -63,6 +72,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    DeletedConversation,
 )
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectStore
 from omnigent.stores.project_store.access import (
@@ -76,20 +86,28 @@ from omnigent.stores.project_store.access import (
     ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.dedicated_executor import DedicatedExecutor
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
+    from sqlalchemy.orm import Session
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
-    from omnigent.factory.identity_store import ProjectIdentity
+    from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
     from omnigent.stores.artifact_store import ArtifactStore
+    from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.file_store import FileStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
+
+_ROLE_FINISH_TTL = 600.0
+_ROLE_FINISH_LIMIT = 1024
 _ROLE_LINEAGE_MAX = 32
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
@@ -113,6 +131,19 @@ BETA_GATE_CACHE_MAX = 10_000
 _EventT = TypeVar("_EventT")
 
 
+@dataclass(frozen=True, eq=False)
+class _SessionCallback(Generic[_EventT]):
+    callback: Callable[[_EventT], None]
+    eligible: Callable[[], bool] | None
+
+    def is_eligible(self) -> bool:
+        try:
+            return self.eligible is None or contextvars.Context().run(self.eligible)
+        except Exception:
+            _logger.exception("Couldn't check Factory session hook eligibility")
+            return False
+
+
 class IdentitySessionLive(OmnigentError):
     """The identity already has a live session; session create doesn't replace it.
 
@@ -126,6 +157,16 @@ class IdentitySessionLive(OmnigentError):
             code=ErrorCode.CONFLICT,
         )
         self.session_id = session_id
+
+
+@dataclass(frozen=True)
+class TicketActivityChange:
+    """A committed ticket write; only a hint to recheck authorized state."""
+
+    workspace_id: int
+    project_id: str
+    ticket_id: str
+    position: int
 
 
 @dataclass(frozen=True)
@@ -150,6 +191,8 @@ class SessionCostDelta:
     conversation: Conversation
     owner_id: str | None
     delta_usd: float
+    day: int | None = None
+    micro_usd: int | None = None
 
 
 @dataclass(frozen=True)
@@ -217,16 +260,28 @@ class FactoryRuntime:
     :param access_provider: The server's project access provider.
     :param conversation_store: Reads a session for its turn-end hooks.
     :param session_owner: The user a session's gates are checked for.
+    :param authenticated: Whether an intake request must resolve a signed-in person.
     :param project_store: Reads the projects a caller's access depends on; without
         one, nothing is shared.
     :param agent_store: Reads the agents identities run and keeps project agents;
         without one, identity sessions can't start.
     :param agent_cache: Reads those agents' specs.
-    :param artifact_store: Holds the bundles that forking copies.
+    :param artifact_store: Holds agent bundles and project file bytes.
+    :param file_store: Keeps project file rows under each project's files scope.
+    :param comment_store: Keeps review comments on project files, keyed by the files scope.
     :param monotonic: The clock the beta gate's cache ages by.
     :param session_ids: Deployment session-id codec, resolved when each store opens.
     :param beta_ready: Whether beta storage is ready on this server, asked by every beta
         path on top of the flag and the project's opt-in; ``None`` is always ready.
+    :param background_enabled: Query-free deployment-wide gate for usage callbacks.
+        Without one, callbacks use ``may_be_enabled``.
+    :param factory_tables_ready: Whether project deletion may use Factory tables.
+        The server shares the project store's readiness snapshot. None means True.
+    :param sql_grants_ready: Whether deletion may clean up SQL grants and member markers.
+        None follows factory_tables_ready.
+    :param ticket_numbers_ready: Whether stable ticket-number storage is ready.
+        None follows factory_tables_ready.
+    :param register_session_delete_hook: Register where this process owns session deletes.
     """
 
     def __init__(
@@ -238,31 +293,72 @@ class FactoryRuntime:
         may_be_enabled: Callable[[], bool] | None = None,
         conversation_store: ConversationStore | None = None,
         session_owner: Callable[[Conversation], str | None] | None = None,
+        authenticated: bool = True,
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
         artifact_store: ArtifactStore | None = None,
+        file_store: FileStore | None = None,
+        comment_store: CommentStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         beta_ready: Callable[[], bool] | None = None,
+        background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
+        factory_tables_ready: Callable[[], bool] | None = None,
+        sql_grants_ready: Callable[[], bool] | None = None,
+        ticket_numbers_ready: Callable[[], bool] | None = None,
+        owner_handoffs_enabled: Callable[[], bool] | None = None,
+        register_session_delete_hook: bool = True,
     ) -> None:
         self._storage_location = storage_location
+        self._tables_ready = factory_tables_ready or (lambda: True)
+        self._sql_grants_ready = sql_grants_ready or self.tables_ready
+        self._ticket_numbers_ready = ticket_numbers_ready or self.tables_ready
+        self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
+        self.slack_manager_tasks: Callable[[], Any] = lambda: None
+        self.slack_manager_permissions: Any = None
+        self.slack_manager_executor = DedicatedExecutor(
+            max_workers=4, thread_name_prefix="factory-slack-manager"
+        )
+        self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
+        self.slack_manager_check_host: (
+            Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
+        ) = None
+        self.slack_manager_create_session: (
+            Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
+        ) = None
+        self.slack_manager_session_problem: (
+            Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
+        ) = None
+        self.slack_manager_mutation_problem: (
+            Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
+        ) = None
+        self.slack_manager_preflight: (
+            Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
+        ) = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
+        self.file_store = file_store
+        self.comment_store = comment_store
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
+        self._background_enabled = background_enabled
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
+        self.authenticated = authenticated
         self._project_store = project_store
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
         self._tool_providers: list[FactoryToolProvider] = []
-        self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
-        self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
-        self._ticket_listeners: list[Callable[[], None]] = []
+        self._working_state_provider: Callable[[Project, ProjectIdentity], str | None] | None = (
+            None
+        )
+        self._cost_callbacks: list[_SessionCallback[SessionCostDelta]] = []
+        self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
+        self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -271,11 +367,125 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
+        # Set while the server shuts down, so a late cost callback can't start a new buffer.
+        self._cost_buffer_closed = False
+        self._session_event_sender: SessionEventSender | None = None
+        self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
+        self._role_finishers_closed = False
+        self._unregister_delete = (
+            conversation_store.on_delete(self._sessions_deleted)
+            if register_session_delete_hook
+            and conversation_store is not None
+            and self.may_be_enabled()
+            else None
+        )
+
+    def finish_role_start(
+        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+    ) -> bool:
+        """Own one late adoption per scoped start key for at most the join window."""
+        with self._lock:
+            if key in self._role_finishers:
+                return False
+            if not self._role_finishers_closed and len(self._role_finishers) < _ROLE_FINISH_LIMIT:
+                self._role_finishers[key] = asyncio.create_task(
+                    self._finish_role_start(key, finish)
+                )
+                return True
+        _record_kept_role_session()
+        _logger.warning("Role-start finisher unavailable for %s", key[-1])
+        return False
+
+    async def _finish_role_start(
+        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+    ) -> None:
+        try:
+            async with asyncio.timeout(_ROLE_FINISH_TTL):
+                await finish()
+        except TimeoutError:
+            _record_kept_role_session()
+            _logger.warning("Role-start finisher expired for %s", key[-1])
+        except Exception:
+            _logger.warning("Late role start failed for %s", key[-1], exc_info=True)
+        finally:
+            with self._lock:
+                self._role_finishers.pop(key, None)
+
+    async def stop_role_starts(self) -> None:
+        """Cancel and join late adoptions before closing the session receiver."""
+        with self._lock:
+            self._role_finishers_closed = True
+            tasks = list(self._role_finishers.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _sessions_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
+        """Release role bindings held by deleted sessions."""
+        if not self.may_be_enabled() or not self.tables_ready():
+            return
+        codec = self._session_ids()
+        active_projects: dict[str, bool] = {}
+        for deleted in conversations:
+            identity_id = deleted.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            project_id = deleted.project_id
+            if identity_id is None or project_id is None:
+                continue
+            if project_id not in active_projects:
+                project = self.project(project_id, refresh_gate=False)
+                active_projects[project_id] = project is not None and self.project_active(project)
+            if active_projects[project_id]:
+                if self._sessions is None or self._sessions.has_stored_conversation(deleted.id):
+                    continue
+                # Core emits database ids; the bounded compare-and-set accepts public ids.
+                self.identities.release_active_session(
+                    project_id, identity_id, codec.to_public(deleted.id)
+                )
 
     @property
     def conversation_store(self) -> ConversationStore | None:
         """The session store used by gated beta callbacks."""
         return self._sessions
+
+    def register_working_state_guidance(
+        self, provider: Callable[[Project, ProjectIdentity], str | None]
+    ) -> Callable[[], None]:
+        """Register beta's role-memory reader without importing it at the call site."""
+        with self._lock:
+            self._working_state_provider = provider
+
+        def stop() -> None:
+            with self._lock:
+                if self._working_state_provider is provider:
+                    self._working_state_provider = None
+
+        return stop
+
+    def working_state_guidance(self, project: Project, identity: ProjectIdentity) -> str | None:
+        """Read a verified role's state after its caller checked the project gate."""
+        with self._lock:
+            provider = self._working_state_provider
+        if (
+            provider is None
+            or not self.may_be_enabled()
+            or not self.enabled_for(project.user_id)
+            or not self.beta_ready()
+        ):
+            return None
+        try:
+            return provider(project, identity)
+        except Exception as error:  # noqa: BLE001 - Optional state must not suppress startup text.
+            _logger.warning(
+                "Couldn't read Factory working state for role %s in project %s (%s)",
+                identity.id,
+                project.id,
+                type(error).__name__,
+            )
+            return None
+
+    def owner_of_session(self, conversation: Conversation) -> str | None:
+        """Resolve ownership with the server's existing session-owner policy."""
+        return self._session_owner(conversation) if self._session_owner is not None else None
 
     @property
     def access_provider(self) -> ProjectAccessProvider:
@@ -286,9 +496,102 @@ class FactoryRuntime:
         """Whether the ``factory`` flag is on for *owner_id*. Runs no query."""
         return self._enabled_for(owner_id)
 
+    def tables_ready(self) -> bool:
+        """Whether project deletion may use Factory tables."""
+        return self._tables_ready()
+
+    def record_usage(
+        self,
+        name: str,
+        *,
+        project_id: str,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        subject_id: str | None = None,
+        props: dict[str, Any] | None = None,
+        event_id: str | None = None,
+        created_at: int | None = None,
+    ) -> None:
+        """Record optional usage without failing the caller; runs no query while off."""
+        try:
+            if not self.may_be_enabled() or not self.beta_ready():
+                return
+            from omnigent.factory.beta.usage import record
+
+            record(
+                self,
+                name,
+                project_id=project_id,
+                user_id=user_id,
+                session_id=session_id,
+                subject_id=subject_id,
+                props=props,
+                event_id=event_id,
+                created_at=created_at,
+            )
+        except Exception:
+            _logger.warning("Couldn't record Factory usage", exc_info=True)
+
+    def queue_usage(
+        self,
+        name: str,
+        *,
+        project_id: str,
+        user_id: str | None = None,
+        session_id: str | None = None,
+        subject_id: str | None = None,
+    ) -> None:
+        """Queue optional usage without waiting for beta storage on the request path."""
+        try:
+            if not self.may_be_enabled() or not self.beta_ready():
+                return
+            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery, count_dropped
+
+            if name not in EVENT_PROPERTIES:
+                return
+            created_at = int(time.time())
+            if not self._lock.acquire(blocking=False):
+                count_dropped("busy_lock")
+                return
+            try:
+                if self._cost_buffer_closed:
+                    return
+                delivery = self._stores.get("usage_delivery")
+                if delivery is None:
+                    delivery = UsageDelivery()
+                    self._stores["usage_delivery"] = delivery
+                delivery.submit(
+                    lambda: self.record_usage(
+                        name,
+                        project_id=project_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                        subject_id=subject_id,
+                        created_at=created_at,
+                    )
+                )
+            finally:
+                self._lock.release()
+        except Exception:
+            _logger.warning("Couldn't queue Factory usage", exc_info=True)
+
+    def configure_slack_managers(self, app_state: Any) -> None:
+        """Install lazy session adapters without opening Factory stores."""
+        from omnigent.factory.slack_manager_sessions import configure_slack_managers
+
+        configure_slack_managers(self, app_state)
+
     def may_be_enabled(self) -> bool:
         """Whether an unknown project owner could have Factory enabled. Runs no query."""
         return self._may_be_enabled is None or self._may_be_enabled()
+
+    def background_enabled(self) -> bool:
+        """Whether deployment-wide Factory usage callbacks may run. Runs no query."""
+        return (
+            self.may_be_enabled()
+            if self._background_enabled is None
+            else self._background_enabled()
+        )
 
     def project_active(self, project: Project) -> bool:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""
@@ -299,18 +602,26 @@ class FactoryRuntime:
         )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
-        """Whether *conversation* is a Factory session: Factory is on for its owner
-        *owner_id* (``None`` on a single-user server), and its project is a Factory project.
+        """Whether the session's project has Factory enabled for its project owner.
 
-        Runs no query unless the session is in a project and the flag is on for its
-        owner; then it reads the project by primary key.
+        The session owner's personal flag controls creation, not use of a shared
+        project. A globally disabled deployment still runs no query.
         """
-        if conversation.project_id is None or not self._enabled_for(owner_id):
+        del owner_id  # The project owner controls availability for every shared session.
+        return self.session_events_open(conversation.project_id)
+
+    def session_events_open(self, project_id: str | None) -> bool:
+        """Use the existing project gate at enqueue time and again before sending."""
+        if project_id is None or not self.may_be_enabled():
             return False
-        project = self.project(conversation.project_id)
+        project = self.project(project_id)
         return project is not None and self.project_active(project)
 
     # ── Beta gate ───────────────────────────────────────────────────────────
+
+    def owner_handoffs_enabled(self) -> bool:
+        """Whether deployment has opted in after upgrading every owner-preserving writer."""
+        return self._owner_handoffs_enabled()
 
     def beta_ready(self) -> bool:
         """Whether beta storage is ready on this server, as the deployment reports it."""
@@ -390,48 +701,167 @@ class FactoryRuntime:
                 return await provider.call(conversation, name, arguments, actor, request=request)
         return {"result": {"output": f"Unknown Factory tool {name!r}"}, "isError": True}
 
+    async def preflight_tool_request(
+        self,
+        request: Request,
+        conversation: Conversation | None = None,
+        actor: dict[str, str] | None = None,
+        *,
+        gate_only: bool = False,
+    ) -> str | None:
+        """Check foreign board gates and target access before tool policies run."""
+        from omnigent.factory.access import project_access
+        from omnigent.factory.board_reads import (
+            core_project,
+            preflight,
+            require_open,
+            require_reader,
+        )
+
+        try:
+            body = await request.json()
+        except ValueError:
+            return None  # The gateway owns JSON-RPC validation.
+        if not isinstance(body, dict) or body.get("method") != "tools/call":
+            return None
+        params = body.get("params")
+        if not isinstance(params, dict) or params.get("name") not in (
+            "project_board_read",
+            "project_ticket_file",
+        ):
+            return None
+        require_open(self)
+        if gate_only:
+            return None  # Target checks wait until the caller's runner binding is verified.
+        arguments = params.get("arguments")
+        target = arguments.get("project_id") if isinstance(arguments, dict) else None
+        if conversation is None:
+            if isinstance(target, str):
+                try:
+                    await asyncio.to_thread(core_project, self, target)
+                except OmnigentError as exc:
+                    if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):
+                        return "Project not found"
+                    raise
+            return None
+        await asyncio.to_thread(core_project, self, conversation.project_id)
+        try:
+            own, project = await asyncio.to_thread(
+                preflight, self, conversation, target if isinstance(target, str) else ""
+            )
+            reading = params["name"] == "project_board_read"
+            if reading:
+                require_reader(own, project)
+            if not reading:
+                from omnigent.factory.intake import authorize_person
+
+                try:
+                    await asyncio.to_thread(
+                        authorize_person,
+                        self,
+                        conversation,
+                        own,
+                        project,
+                        actor,
+                    )
+                except OmnigentError as exc:
+                    if exc.code == ErrorCode.FORBIDDEN:
+                        return exc.message
+                    raise
+            else:
+                await asyncio.to_thread(
+                    project_access,
+                    self,
+                    project.id,
+                    (actor or {}).get("run_as") or None,
+                )
+        except OmnigentError as exc:
+            if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):
+                return "Project not found"
+            raise
+        return None
+
     # ── Session hooks ───────────────────────────────────────────────────────
 
+    def start_session_events(self, receiver: SessionEvents) -> None:
+        """Use a remote receiver instead of local callbacks in the session plane.
+
+        All mode never calls this method, so its direct hooks keep their timing.
+        The existing project gate still runs before anything enters the queue.
+        """
+        if not self.may_be_enabled() or self._session_event_sender is not None:
+            return
+        from omnigent.planes.inprocess import InProcessSessionEvents
+
+        sender = SessionEventSender(
+            receiver, enabled=self.session_events_open, fallback=InProcessSessionEvents(self)
+        )
+        sender.start()
+        self._session_event_sender = sender
+        with self._lock:
+            if self._unregister_hooks is None:
+                self._unregister_hooks = register_session_hooks(self)
+
+    async def stop_session_events(self) -> None:
+        """Stop the remote sender before closing the runtime."""
+        sender = self._session_event_sender
+        if sender is not None:
+            await sender.stop()
+
     def on_cost_delta(
-        self, callback: Callable[[SessionCostDelta], None], *, enabled: Callable[[], bool]
+        self,
+        callback: Callable[[SessionCostDelta], None],
+        *,
+        enabled: Callable[[], bool],
+        eligible: Callable[[], bool] | None = None,
     ) -> Callable[[], None]:
         """Call *callback*, off the request path, for each priced turn in a Factory session.
 
         Registers nothing unless *enabled*, the server's background gate, is open; it's
-        read without a user scope. Events can be dropped, and turn ends can repeat, so
-        callbacks must be idempotent.
+        read without a user scope. Optional *eligible* is a read-free predicate checked
+        without a user scope before event reads and delivery. Events can be dropped,
+        so callbacks must be idempotent.
         """
-        return self._add_hook(self._cost_callbacks, callback, enabled)
+        return self._add_hook(self._cost_callbacks, callback, enabled, eligible)
 
     def on_turn_end(
-        self, callback: Callable[[SessionTurnEnd], None], *, enabled: Callable[[], bool]
+        self,
+        callback: Callable[[SessionTurnEnd], None],
+        *,
+        enabled: Callable[[], bool],
+        eligible: Callable[[], bool] | None = None,
     ) -> Callable[[], None]:
         """Call *callback*, off the request path, when a turn in a Factory session ends.
 
-        Registers nothing unless the server's background gate is open. Each event
-        rechecks the gate before loading its session and owner. Turn ends can repeat,
+        The registration predicate is read once without a user scope. Callbacks that
+        must follow gate changes register unconditionally and recheck their gate on
+        each call. Optional *eligible* is a read-free predicate checked without a user
+        scope before event reads and delivery; omitting it keeps a callback eligible.
+        Every event passes the project gate before callbacks run. Turn ends can repeat,
         so callbacks must be idempotent.
         """
-        return self._add_hook(self._turn_callbacks, callback, enabled)
+        return self._add_hook(self._turn_callbacks, callback, enabled, eligible)
 
     def _add_hook(
         self,
-        callbacks: list[Callable[[_EventT], None]],
+        callbacks: list[_SessionCallback[_EventT]],
         callback: Callable[[_EventT], None],
         enabled: Callable[[], bool],
+        eligible: Callable[[], bool] | None,
     ) -> Callable[[], None]:
         if not contextvars.Context().run(enabled):
             return lambda: None
+        registration = _SessionCallback(callback, eligible)
         # The first callback joins the server's session hooks; until then they stay idle.
         with self._lock:
-            callbacks.append(callback)
+            callbacks.append(registration)
             if self._unregister_hooks is None:
                 self._unregister_hooks = register_session_hooks(self)
 
         def remove() -> None:
             with self._lock:
-                if callback in callbacks:
-                    callbacks.remove(callback)
+                if registration in callbacks:
+                    callbacks.remove(registration)
 
         return remove
 
@@ -439,10 +869,33 @@ class FactoryRuntime:
         self, conversation: Conversation, owner_id: str | None, delta_usd: float
     ) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
-        if self._cost_callbacks and self.session_active(conversation, owner_id):
-            self._run_hooks(
-                self._cost_callbacks, SessionCostDelta(conversation, owner_id, delta_usd)
-            )
+        sender = self._session_event_sender
+        if (
+            sender is not None or self._has_eligible_hooks(self._cost_callbacks)
+        ) and self.session_active(conversation, owner_id):
+            if sender is not None and sender.remote_ready(conversation.project_id):
+                if not math.isfinite(delta_usd):
+                    return
+                try:
+                    micros = round(delta_usd * 1_000_000)
+                except OverflowError:
+                    return
+                assert conversation.project_id is not None
+                sender.enqueue(
+                    conversation.project_id,
+                    CostEvent(
+                        session_id=conversation.id,
+                        root_session_id=conversation.root_conversation_id,
+                        owner_id=owner_id,
+                        owner_generation=account_generation(owner_id) if owner_id else None,
+                        day=datetime.now(UTC).date(),
+                        micro_usd=micros,
+                    ),
+                )
+            else:
+                self._run_hooks(
+                    self._cost_callbacks, SessionCostDelta(conversation, owner_id, delta_usd)
+                )
 
     def capture_turn_end(
         self,
@@ -455,11 +908,12 @@ class FactoryRuntime:
         capture_current: bool = False,
     ) -> Conversation | None:
         """Retain an observed boundary, or capture it while handling the terminal event."""
-        if not self._turn_callbacks or not self.may_be_enabled():
+        if (
+            self._session_event_sender is None
+            and not self._has_eligible_hooks(self._turn_callbacks)
+        ) or not self.may_be_enabled():
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
-            if not self._enabled_for(owner_id):
-                return None
             if last_item_id is not None:
                 before_position = store.transcript_boundary_after_item(session_id, last_item_id)
             if before_position is None and not capture_current:
@@ -478,7 +932,10 @@ class FactoryRuntime:
     ) -> None:
         """Resolve the current owner while retaining the captured transcript boundary."""
         if (
-            not self._turn_callbacks
+            (
+                self._session_event_sender is None
+                and not self._has_eligible_hooks(self._turn_callbacks)
+            )
             or not self.may_be_enabled()
             or conversation.project_id is None
         ):
@@ -494,52 +951,116 @@ class FactoryRuntime:
             self.turn_end(conversation, owner.user_id if owner else None, status)
 
     def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
-        """Check the event owner's flag before any read on the hook worker."""
+        """Check the project gate under the event owner's authority on the hook worker."""
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if (
-                self._turn_callbacks
+                (
+                    self._session_event_sender is not None
+                    or self._has_eligible_hooks(self._turn_callbacks)
+                )
                 and self.may_be_enabled()
                 and self.session_active(conversation, owner_id)
             ):
-                self._run_hooks(
-                    self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status)
-                )
+                sender = self._session_event_sender
+                if sender is not None and sender.remote_ready(conversation.project_id):
+                    assert conversation.project_id is not None
+                    sender.enqueue(
+                        conversation.project_id,
+                        TurnEndedEvent(
+                            session_id=conversation.id,
+                            owner_id=owner_id,
+                            owner_generation=account_generation(owner_id) if owner_id else None,
+                            status=status,
+                            at=int(time.time()),
+                            boundary=conversation.next_position,
+                            session_created_at=conversation.created_at,
+                        ),
+                    )
+                else:
+                    self._run_hooks(
+                        self._turn_callbacks, SessionTurnEnd(conversation, owner_id, status)
+                    )
 
-    def on_ticket_events(self, listener: Callable[[], None]) -> Callable[[], None]:
+    def on_ticket_events(
+        self, listener: Callable[[TicketActivityChange], None]
+    ) -> Callable[[], None]:
         """Call *listener* after each ticket write that records activity; returns a
         function that stops it. It runs on the writer's thread, so it must be quick."""
-        self._ticket_listeners.append(listener)
+        with self._lock:
+            self._ticket_listeners.append(listener)
 
         def remove() -> None:
-            if listener in self._ticket_listeners:
-                self._ticket_listeners.remove(listener)
+            with self._lock:
+                if listener in self._ticket_listeners:
+                    self._ticket_listeners.remove(listener)
 
         return remove
 
-    def ticket_events_written(self) -> None:
+    def ticket_events_written(self, ticket: Ticket | TicketEvent) -> None:
         """Tell the listeners a ticket write recorded activity. Runs no query."""
-        for listener in tuple(self._ticket_listeners):
+        change = TicketActivityChange(
+            current_workspace_id(),
+            ticket.project_id,
+            ticket.ticket_id if isinstance(ticket, TicketEvent) else ticket.id,
+            ticket.position if isinstance(ticket, TicketEvent) else ticket.next_event_position - 1,
+        )
+        with self._lock:
+            listeners = tuple(self._ticket_listeners)
+        for listener in listeners:
             try:
-                listener()
+                listener(change)
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
 
     @staticmethod
-    def _run_hooks(callbacks: list[Callable[[_EventT], None]], event: _EventT) -> None:
-        for callback in tuple(callbacks):
+    def _has_eligible_hooks(callbacks: list[_SessionCallback[_EventT]]) -> bool:
+        return any(registration.is_eligible() for registration in tuple(callbacks))
+
+    @staticmethod
+    def _run_hooks(callbacks: list[_SessionCallback[_EventT]], event: _EventT) -> None:
+        for registration in tuple(callbacks):
             try:
-                callback(event)
+                if registration.is_eligible():
+                    registration.callback(event)
             except Exception:
                 _logger.exception("A Factory session hook failed")
 
+    def live_router_session(self, project: Project) -> Conversation | None:
+        """Resolve manager placement through keyed identity/session reads, without writes."""
+        lead = self.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+        if lead is None:
+            return None
+        settings = factory_settings(project.config)
+        retired = retired_identities(settings)
+        selected = settings.get(ROUTER_SETTING)
+        router = lead
+        if isinstance(selected, str) and selected != lead.id and selected not in retired:
+            found = self.identities.get_identity(project.id, selected)
+            if found is not None:
+                router = found
+        if router.id in retired:
+            return None
+        return self.live_identity_session(project, router, read_only=True)
+
     def live_identity_session(
-        self, project: Project, identity: ProjectIdentity
+        self, project: Project, identity: ProjectIdentity, *, read_only: bool = False
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
-        deleted, archived or closed, and still in the project under its label."""
+        deleted, archived or closed, and still in the project under its label.
+
+        Only the labels these checks need are read, so the returned session carries no
+        others. A caller that needs other labels must read them separately.
+        """
         if identity.active_session_id is None or self._sessions is None:
             return None
-        session = self._sessions.get_conversation(identity.active_session_id)
+        session = self._sessions.get_conversation(
+            identity.active_session_id,
+            label_keys=(
+                PROJECT_IDENTITY_LABEL_KEY,
+                PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                CLOSED_LABEL_KEY,
+            ),
+        )
         if session is None:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
@@ -549,8 +1070,12 @@ class FactoryRuntime:
             or session.project_id != project.id
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
-            if pending == "1" and not self._sessions.replace_label_if(
-                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
+            if (
+                not read_only
+                and pending == "1"
+                and not self._sessions.replace_label_if(
+                    session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
+                )
             ):
                 raise OmnigentError(
                     "The identity start changed; retry using its current session",
@@ -560,6 +1085,8 @@ class FactoryRuntime:
         if pending == "abandoned" or (
             pending == "1" and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
         ):
+            if read_only:
+                return None
             if pending == "abandoned" or self._sessions.replace_label_if(
                 session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
@@ -567,13 +1094,24 @@ class FactoryRuntime:
                 return None
         return session
 
-    def project_session(self, project: Project, session_id: str | None) -> Conversation | None:
+    def project_session(
+        self,
+        project: Project,
+        session_id: str | None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
         """*session_id* when it may receive *project*'s ticket deliveries: an open session
         filed in the project and owned by the project's owner. Otherwise ``None``, and a
         session outside the project or its owner's sessions is logged."""
         if session_id is None or self._sessions is None:
             return None
-        session = self._sessions.get_conversation(session_id)
+        if label_keys is None:
+            session = self._sessions.get_conversation(session_id)
+        else:
+            session = self._sessions.get_conversation(
+                session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
+            )
         if session is None or session.archived or is_session_closed(session.labels, session.title):
             return None
         owner = self._session_owner(session) if self._session_owner is not None else None
@@ -588,6 +1126,17 @@ class FactoryRuntime:
             )
             return None
         return session
+
+    def notification_input_saved(self, project: Project, session_id: str, input_id: str) -> bool:
+        """Whether an expiring reservation already has an input in its owner's project."""
+        if self._sessions is None:
+            return False
+        session = self._sessions.get_conversation(session_id)
+        if session is None or parse_id(session.project_id) != parse_id(project.id):
+            return False
+        if self._session_owner is not None and self._session_owner(session) != project.user_id:
+            return False
+        return self._sessions.get_item(session_id, input_id) is not None
 
     def finish_identity_session_start(self, session_id: str) -> None:
         """Commit readiness only while this creator still owns its reservation."""
@@ -604,7 +1153,11 @@ class FactoryRuntime:
         deadline = asyncio.get_running_loop().time() + 10
         while self._sessions is not None:
             session = await asyncio.to_thread(self._sessions.get_conversation, session_id)
-            if session is None or session.archived:
+            if (
+                session is None
+                or session.archived
+                or is_session_closed(session.labels, session.title)
+            ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
                 return session
@@ -743,8 +1296,42 @@ class FactoryRuntime:
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
+        identity: ProjectIdentity | None = None,
+        check_live: bool = True,
     ) -> IdentityStart:
-        """The identity to start a session as in *project*, and the create fields it sets.
+        """Resolve role settings and check the selected agent's approval policy."""
+        if not self.project_active(project):
+            raise OmnigentError(
+                "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
+            )
+        identity = identity or self.identities.get_identity(project.id, identity_id)
+        start, agent = self.identity_session_settings(
+            project,
+            identity_id,
+            explicit=explicit,
+            source_session_id=source_session_id,
+            from_agent=from_agent,
+            managed=managed,
+            identity=identity,
+            check_live=check_live,
+        )
+        if agent is not None:
+            require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
+        return start
+
+    def identity_session_settings(
+        self,
+        project: Project,
+        identity_id: str,
+        *,
+        explicit: Collection[str],
+        source_session_id: str | None = None,
+        from_agent: bool = False,
+        managed: bool = False,
+        identity: ProjectIdentity | None = None,
+        check_live: bool = True,
+    ) -> tuple[IdentityStart, Agent | None]:
+        """Return the identity's create fields and agent without loading the agent artifact.
 
         The caller has already loaded *project* as its owner. An ``agent_id`` the
         project's identities may not run is ignored, so the project's agent applies.
@@ -759,9 +1346,12 @@ class FactoryRuntime:
         :param from_agent: Whether a runner sent the request, verified or not.
         :param managed: Whether the session gets a new managed host rather than a
             connected one, so it takes none of the project's placement.
+        :param identity: A snapshot already read under the role's row lock.
+        :param check_live: Whether to reject a live binding here. The role claim
+            checks it while holding its own lock.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
-            on, the identity is retired, the overrides can't apply, or the agent opts
-            into skipping approval or can't be read; ``FORBIDDEN`` for a start the
+            on, the identity is retired, or the overrides can't apply;
+            ``FORBIDDEN`` for a start the
             caller may not make; :class:`IdentitySessionLive` (``CONFLICT``) when the
             identity is already working; ``NOT_FOUND`` without the identity.
         """
@@ -769,14 +1359,14 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This project hasn't turned Factory on", code=ErrorCode.INVALID_INPUT
             )
-        identity = self.identities.get_identity(project.id, identity_id)
+        identity = identity or self.identities.get_identity(project.id, identity_id)
         if identity is None:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
         self.check_identity_start(
             project, identity, source_session_id=source_session_id, from_agent=from_agent
         )
         # Whoever asks, the owner in person too: session create never replaces a live one.
-        if (live := self.live_identity_session(project, identity)) is not None:
+        if check_live and (live := self.live_identity_session(project, identity)) is not None:
             raise IdentitySessionLive(identity.name, live.id)
         if self.agent_store is None:
             raise OmnigentError(
@@ -794,9 +1384,7 @@ class FactoryRuntime:
         if agent_id is None and "agent_id" not in explicit:
             agent_id = project.config.get("agent_id")
         agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
-        if agent is not None:
-            require_agent_keeps_approval(self, agent, identity.name)
-        return IdentityStart(identity.id, fields, identity.active_session_id)
+        return IdentityStart(identity.id, fields, identity.active_session_id), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""
@@ -860,11 +1448,18 @@ class FactoryRuntime:
             return False
         if project.user_id != user_id:
             return True
+        return self.project_has_other_editors(project)
+
+    def project_has_other_editors(self, project: Project) -> bool:
+        """Whether anyone but the owner of *project* holds Edit or Manage on it.
+
+        Reads at most ``SHARES_INPUT_MAX_PAGES`` grant pages, ``MAX_LEVELS_BATCH`` each.
+        """
         after: str | None = None
         for _ in range(SHARES_INPUT_MAX_PAGES):
             page = self._access_provider.grants(project, after=after, limit=MAX_LEVELS_BATCH)
             if any(
-                grant.user_id != user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
+                grant.user_id != project.user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
                 for grant in page.items
             ):
                 return True
@@ -891,17 +1486,35 @@ class FactoryRuntime:
         """Revoke access through the deployment's sharing policy."""
         self._access_provider.revoke(project, user_id, actor=actor)
 
-    def project_level(self, project: Project, user_id: str | None) -> int | None:
+    def project_level(
+        self, project: Project, user_id: str | None, *, session: Session | None = None
+    ) -> int | None:
         """*user_id*'s level on *project*: MANAGE for its owner, else what its shares give.
 
         The provider is asked only for a user sharing applies to (see
-        :meth:`shared_projects`); everyone else gets ``None``.
+        :meth:`shared_projects`); everyone else gets ``None``. With *session*,
+        providers supporting transactional reads reuse the locked write connection.
         """
         if project.user_id == user_id:
             return LEVEL_MANAGE
         if not self._sharing_on_for(user_id):
             return None
-        level = self._access_provider.level(project, user_id)
+        reader = getattr(self._access_provider, "level_in_transaction", None)
+        level = (
+            reader(project, user_id, session=session)
+            if session is not None and reader is not None
+            else self._access_provider.level(project, user_id)
+        )
+        return level if level in GRANTABLE_LEVELS else None
+
+    def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Stored access for cleanup, independent of Factory flags and encrypted roles."""
+        if project.user_id == user_id:
+            return LEVEL_MANAGE
+        if user_id is None or FACTORY_CONFIG_KEY not in project.config:
+            return None
+        reader = getattr(self._access_provider, "cleanup_level", self._access_provider.level)
+        level = reader(project, user_id)
         return level if level in GRANTABLE_LEVELS else None
 
     def project_members(self, project: Project, *, limit: int) -> dict[str, int]:
@@ -910,6 +1523,12 @@ class FactoryRuntime:
         Each maps to their level, regardless of their personal rollout flag.
         Reads at most ``ceil(limit / SHARED_PROJECT_PAGE)`` pages of grants.
         """
+        return self.project_members_with_completeness(project, limit=limit)[0]
+
+    def project_members_with_completeness(
+        self, project: Project, *, limit: int
+    ) -> tuple[dict[str, int], bool]:
+        """Bounded project members and whether the final grant page was reached."""
         members: dict[str, int] = {}
         if project.user_id is not None:
             members[project.user_id] = LEVEL_MANAGE
@@ -927,7 +1546,7 @@ class FactoryRuntime:
             )
             if (after := page.next_cursor) is None:
                 break
-        return members
+        return members, after is None
 
     def visible_projects(
         self, user_id: str | None, project_ids: Sequence[str]
@@ -963,10 +1582,18 @@ class FactoryRuntime:
             )
         return visible
 
-    def session_identity(self, session_id: str, project_id: str) -> str | None:
+    def session_identity(
+        self,
+        session_id: str,
+        project_id: str,
+        *,
+        session: Session | None = None,
+        lock: bool = False,
+    ) -> str | None:
         """The identity *session_id* works as in project *project_id*, or ``None``.
 
-        Reads the session by primary key, with its labels.
+        Reads the session by primary key, with its labels. With *session*, the identity
+        binding is read on the caller's transaction and may be locked through commit.
         """
         if self._sessions is None:
             return None
@@ -980,7 +1607,9 @@ class FactoryRuntime:
             or is_session_closed(conversation.labels, conversation.title)
         ):
             return None
-        identity = self.identities.get_identity(project_id, identity_id)
+        identity = self.identities.get_identity(
+            project_id, identity_id, session=session, lock=lock
+        )
         return (
             identity_id
             if identity is not None and identity.active_session_id == session_id
@@ -1059,15 +1688,17 @@ class FactoryRuntime:
                     store = self._stores[name] = build()
         return store
 
-    def project(self, project_id: str) -> Project | None:
+    def project(self, project_id: str, *, refresh_gate: bool = True) -> Project | None:
         """The project with *project_id* in the current workspace, whoever owns it.
 
         For server-side hooks that start from a session rather than an owner. Runs one
-        primary-key query.
+        primary-key query. Cleanup passes ``refresh_gate=False`` to avoid decoding
+        the Lead while its key service may be unavailable.
         """
         reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
         project = reader.get(project_id)
-        self._remember(project_id, project)
+        if refresh_gate:
+            self._remember(project_id, project)
         return project
 
     @property
@@ -1080,11 +1711,21 @@ class FactoryRuntime:
         )
 
     @property
+    def file_lifecycle(self) -> FactoryFileLifecycle:
+        from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+
+        return self._store(
+            "file_lifecycle", lambda: FactoryFileLifecycle(self.file_store, self._storage_location)
+        )
+
+    @property
     def tickets(self) -> SqlAlchemyProjectTicketStore:
         return self._store(
             "tickets",
             lambda: SqlAlchemyProjectTicketStore(
-                self._storage_location, session_ids=self._session_ids()
+                self._storage_location,
+                session_ids=self._session_ids(),
+                ticket_numbers_ready=self._ticket_numbers_ready,
             ),
         )
 
@@ -1104,14 +1745,32 @@ class FactoryRuntime:
 
     @property
     def beta(self) -> SqlAlchemyBetaFactoryStore:
-        """The beta store, on its own small pool, opened on first use, behind :meth:`beta_open`."""
+        """The beta store, opened on first use, behind :meth:`beta_open`."""
 
         def build() -> SqlAlchemyBetaFactoryStore:
             from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
-            return SqlAlchemyBetaFactoryStore(self._storage_location, gate=self.beta_open)
+            return SqlAlchemyBetaFactoryStore(
+                self._storage_location,
+                gate=self.beta_open,
+            )
 
         return self._store("beta", build)
+
+    def validate_ticket_labels(self, project: Project, labels: Sequence[dict[str, str]]) -> None:
+        """Validate optional thread links at the shared ticket-write boundary."""
+        if (
+            not any(label["key"] == "slack-thread" for label in labels)
+            or not self.may_be_enabled()
+            or not self.enabled_for(project.user_id)
+            or not self.beta_ready()
+        ):
+            return
+        from omnigent.factory.beta.slack_threads import THREAD_LABEL, resolve_thread
+
+        for label in labels:
+            if label["key"] == THREAD_LABEL:
+                resolve_thread(self, project, label["value"])
 
     def mount_beta(self, app: FastAPI, *, auth_provider: AuthProvider | None) -> None:
         """Mount the beta features' routes and serve their tools. Runs no query.
@@ -1126,44 +1785,170 @@ class FactoryRuntime:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
     def start_beta_hooks(self) -> None:
-        """Join the beta features' session callbacks, whatever the flags say now: each
-        event passes :meth:`beta_open` before they run, so a server that starts with
-        Factory off still reacts once it's on. Starting again before :meth:`close` adds
-        nothing; call it from the server's startup, not concurrently."""
+        """Join the beta features' session callbacks once, even while Factory is off.
+
+        Usage checks the deployment-wide background gate on each call. Every event
+        still passes :meth:`beta_open` before its callbacks run.
+        Starting again before :meth:`close` adds nothing. Call this from the server's
+        startup, not concurrently.
+        """
         from omnigent.factory.beta import hooks
 
         if self._stop_beta_hooks is None:
+            with self._lock:
+                self._cost_buffer_closed = False
             self._stop_beta_hooks = hooks.register(self)
 
-    def delete_project_data(self, project: Project) -> bool:
-        """Remove *project*'s Factory data before the project row is deleted.
+    def prepare_project_deletion(self, project: Project) -> bool:
+        """Drain files, folders and file comments while the project still exists so
+        incomplete cleanup can retry."""
+        if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
+            return True
+        if self.tickets.count_project_tickets(project.id, limit=1):
+            return False
+        if not self._delete_project_files(project.id):
+            return False
+        return self._delete_project_file_review(project.id)
+
+    def delete_project_data(
+        self, project: Project, *, user_ids: Sequence[str] | None = None
+    ) -> bool:
+        """Remove *project*'s non-ticket Factory data only after all tickets are gone.
 
         It runs for any project with a Factory namespace, even after the feature
         or project opt-in is turned off, so deletion leaves no core rows behind.
         Beta documents and events are removed by retention outside this request.
         Queue storage needs deleted-project cleanup before a production consumer is enabled.
+        External providers still receive their post-commit notification when
+        Factory tables are unavailable; the SQL provider's callback is skipped.
 
-        :returns: ``False`` when tickets remain after this call's batches, so the
+        :returns: ``False`` without mutations when tickets remain, so the
             caller must keep the project row and try again; otherwise ``True``.
         """
         if FACTORY_CONFIG_KEY not in project.config:
             return True
-        for _ in range(PROJECT_DELETE_MAX_BATCHES):
-            if not self.tickets.delete_project_tickets(project.id).has_more:
-                break
-        else:
-            if self.tickets.list_tickets(project.id, limit=1).items:
-                return False
-        self.identities.delete_project_identities(project.id)
-        self.seen.delete_project(project.id, self._grantees(project))
-        self._access_provider.on_project_deleted(project)
-        self._remember(project.id, None)
+        tables_ready = self.tables_ready()
+        if tables_ready and self.tickets.count_project_tickets(project.id, limit=1):
+            return False
+        try:
+            if tables_ready:
+                self.identities.delete_project_identities(project.id)
+                if self._sql_grants_ready():
+                    self.seen.delete_project(
+                        project.id,
+                        self.project_cleanup_users(project) if user_ids is None else user_ids,
+                    )
+        finally:
+            self._remember(project.id, None)
+            self._notify_project_deleted(
+                project, tables_ready=tables_ready and self._sql_grants_ready()
+            )
         return True
 
-    def _grantees(self, project: Project) -> list[str]:
+    def _notify_project_deleted(self, project: Project, *, tables_ready: bool) -> None:
+        """Notify external providers even when SQL cleanup is unavailable."""
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+        from omnigent.factory.sharing_policy import SharingPolicyProvider
+
+        provider = self._access_provider
+        while isinstance(provider, SharingPolicyProvider):
+            provider = provider.inner
+        if tables_ready or not isinstance(provider, SqlProjectShareProvider):
+            self._access_provider.on_project_deleted(project)
+
+    def _delete_project_files(self, project_id: str) -> bool:
+        """Delete the project's files in bounded batches; ``False`` while some remain."""
+        # Imported here because the files module builds on this one.
+        from omnigent.factory.file_lifecycle import FactoryFileLifecycle, scope, supported
+        from omnigent.factory.files import delete_project_files
+
+        if self.artifact_store is None or not supported(self.file_store, self._storage_location):
+            from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+            # A changed storage configuration must not strand older file rows.
+            original = SqlAlchemyFileStore(self._storage_location)
+            # Cached lifecycles or other servers may still write the original database.
+            FactoryFileLifecycle(original, self._storage_location).mark_project_deleting(
+                project_id
+            )
+            stores: list[FileStore] = [original]
+            if self.file_store is not None:
+                stores.append(self.file_store)
+            try:
+                return not any(
+                    store.list(session_id=scope(project_id, state), limit=1).data
+                    for store in stores
+                    for state in ("active", "pending", "deleting")
+                )
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning(
+                    "Project file storage verification deferred: %s", type(exc).__name__
+                )
+                return False
+        return delete_project_files(
+            self,
+            project_id,
+            max_batches=PROJECT_DELETE_MAX_BATCHES,
+        )
+
+    def _delete_project_file_review(self, project_id: str) -> bool:
+        """Drain the project database, then configured stores, in bounded batches;
+        ``False`` while folders or comments remain or cleanup fails."""
+        from omnigent.factory.file_comments import delete_project_comments
+        from omnigent.factory.file_folders import delete_project_folders
+        from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+        from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+        try:
+            # Storage may have changed since these scopes were written. Drain the
+            # project database first, then any independently configured store.
+            original_files = SqlAlchemyFileStore(self._storage_location)
+            file_stores: list[FileStore] = [original_files]
+            if self.file_store is not None and (
+                not isinstance(self.file_store, SqlAlchemyFileStore)
+                or self.file_store._engine is not original_files._engine
+            ):
+                file_stores.append(self.file_store)
+            for file_store in file_stores:
+                if not delete_project_folders(
+                    file_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
+                ):
+                    return False
+
+            original_comments = SqlAlchemyCommentStore(self._storage_location)
+            comment_stores: list[CommentStore] = [original_comments]
+            if self.comment_store is not None and (
+                not isinstance(self.comment_store, SqlAlchemyCommentStore)
+                or self.comment_store._engine is not original_comments._engine
+            ):
+                comment_stores.append(self.comment_store)
+            for comment_store in comment_stores:
+                if not delete_project_comments(
+                    comment_store, project_id, max_batches=PROJECT_DELETE_MAX_BATCHES
+                ):
+                    return False
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("Project file review cleanup deferred: %s", type(exc).__name__)
+            return False
+
+    def delete_ticket(self, project_id: str, ticket_id: str) -> bool:
+        """Delete a ticket and its files; return whether it existed.
+
+        Internal only: concurrent attachments are unsafe. Before wiring a route/tool,
+        delete file rows and output events in the same locked ticket transaction.
+        """
+        from omnigent.factory.files import delete_ticket_files
+
+        delete_ticket_files(self, project_id, ticket_id)
+        return self.tickets.delete_ticket(project_id, ticket_id)
+
+    def project_cleanup_users(self, project: Project) -> list[str]:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
         pages of grants, whose read state goes with it."""
         users = [project.user_id or RESERVED_USER_LOCAL]
+        if not self.tables_ready() or not self._sql_grants_ready():
+            return users
         after: str | None = None
         for _ in range(PROJECT_DELETE_MAX_BATCHES):
             page = self._access_provider.grants(project, after=after, limit=SHARED_PROJECT_PAGE)
@@ -1172,13 +1957,19 @@ class FactoryRuntime:
                 break
         return users
 
-    def start_beta_retention(self, *, enabled: Callable[[], bool]) -> asyncio.Task[None] | None:
-        """Start beta retention when *enabled*, the server's background gate, is open,
-        else return ``None``. It takes no arguments and needs no user or workspace scope.
+    def start_beta_retention(
+        self,
+        *,
+        enabled: Callable[[], bool],
+        interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
+    ) -> asyncio.Task[None]:
+        """Start the idle retention loop even if the background gate is closed.
+
+        Each tick checks the gate before doing work; no user or workspace scope is needed.
         """
-        if not enabled():
-            return None
-        return asyncio.create_task(self.run_beta_retention(enabled=enabled))
+        return asyncio.create_task(
+            self.run_beta_retention(enabled=enabled, interval_seconds=interval_seconds)
+        )
 
     async def run_beta_retention(
         self,
@@ -1188,8 +1979,8 @@ class FactoryRuntime:
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
-        Start it only while *enabled*, the server's background gate, is open; it's asked
-        again before each run, so closing the gate stops the work at the next run.
+        The loop always runs, but each tick does nothing while *enabled*, the server's
+        background gate, is closed. The default interval is ten minutes.
         Every process may run it: the workers' leases let one run at a time. When
         cancelled mid-run, it lets that bounded run finish and release its lease.
         """
@@ -1210,19 +2001,40 @@ class FactoryRuntime:
 
         try:
             run_purge(self.beta, holder=holder)
-            run_sweep(self.beta, holder=holder)
+            from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+
+            run_sweep(
+                self.beta,
+                holder=holder,
+                before_delete=lambda project: stop_deleted_project_managers(self, project),
+            )
         except Exception:
             _logger.exception("Factory beta retention run failed")
 
     def close(self) -> None:
-        """Leave the server's session hooks and release the beta store's pool, if opened."""
+        """Stop the background hooks and usage delivery and write buffered cost totals."""
+        if self._session_event_sender is not None:
+            self._session_event_sender.close()
+            self._session_event_sender = None
+        unregister_delete, self._unregister_delete = self._unregister_delete, None
+        if unregister_delete is not None:
+            unregister_delete()
         stop_beta, self._stop_beta_hooks = self._stop_beta_hooks, None
         if stop_beta is not None:
             stop_beta()
         with self._lock:
+            self._cost_buffer_closed = True
             unregister, self._unregister_hooks = self._unregister_hooks, None
+            cost_buffer = self._stores.pop("cost_buffer", None)
+            usage_delivery = self._stores.pop("usage_delivery", None)
         if unregister is not None:
             unregister()
+        if usage_delivery is not None:
+            usage_delivery.close()
+        # Flush buffered costs after the hook workers have stopped.
+        if cost_buffer is not None:
+            cost_buffer.close()
+        self.slack_manager_executor.close()
         beta = self._stores.get("beta")
         if beta is not None:
             beta.close()

@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -694,7 +695,9 @@ def test_auto_harness_launch_names_the_routed_spawn_tool_and_preapproves_it(
     """
     args = _augmented(bridge_dir, auto_harness=True)
 
-    note = args[args.index("--append-system-prompt") + 1]
+    assert args.count("--append-system-prompt-file") == 1
+    assert "--append-system-prompt" not in args
+    note = Path(args[args.index("--append-system-prompt-file") + 1]).read_text(encoding="utf-8")
     assert "mcp__omnigent__sys_session_create" in note
     assert "mcp__omnigent__sys_agent_list" in note
     # Bare spellings would send the model looking for a tool Claude does not
@@ -724,6 +727,7 @@ def test_pinned_harness_launch_argv_is_unchanged(bridge_dir: Path) -> None:
 
     assert _augmented(bridge_dir, auto_harness=False) == baseline
     assert "--append-system-prompt" not in baseline
+    assert "--append-system-prompt-file" not in baseline
     assert "--allowedTools" not in baseline
 
 
@@ -1341,7 +1345,7 @@ def test_claude_terminal_launch_cwd_rejects_an_unsearchable_env_chdir_target(
         ["-S", "CLAUDE_CONFIG_DIR=wrap\\_claude claude"],
         ["-S", "CLAUDE_CONFIG_DIR=wrap/claude claude #comment"],
         ["-S", "CLAUDE_CONFIG_DIR=wrap/claude\vclaude"],
-        ["A=1", "env", "CLAUDE_CONFIG_DIR=wrap/claude", "claude"],
+        ["A=1", "env", "-v", "CLAUDE_CONFIG_DIR=wrap/claude", "claude"],
     ],
     ids=[
         "unmodeled-option",
@@ -1350,7 +1354,7 @@ def test_claude_terminal_launch_cwd_rejects_an_unsearchable_env_chdir_target(
         "escape",
         "comment",
         "version-dependent-separator",
-        "nested-env",
+        "unsupported-nested-env",
     ],
 )
 def test_claude_terminal_launch_env_keeps_pre_wrapper_env_for_unparsed_env_forms(
@@ -1482,6 +1486,113 @@ async def _auto_create_claude_terminal_for_test(
         auth_token_factory=lambda: None,
         resolve_launch_config=AsyncMock(return_value=None),
     )
+
+
+@pytest.mark.parametrize(
+    ("command", "stdin_enabled"),
+    [
+        pytest.param("claude", True, id="claude"),
+        pytest.param("claude", False, id="default-off"),
+        pytest.param("/opt/tools/claude-pinned", True, id="/opt/tools/claude-pinned"),
+    ],
+)
+async def test_auto_launch_prepares_configured_caller_settings(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    stdin_enabled: bool,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from omnigent.harnesses.claude_native import settings_validation
+    from omnigent.inner.terminal import TerminalInstance
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    # A distinct caller shell catches baseline selection overriding composed settings.
+    caller_env = {"CALLER_VALUE": "configured"}
+    real_shell = shutil.which("bash") if os.name == "posix" else None
+    caller_shell = bridge_dir / "caller" / "bash"
+    if real_shell is not None:
+        caller_shell.parent.mkdir()
+        caller_shell.write_text(f'#!/bin/sh\nexec {shlex.quote(real_shell)} "$@"\n')
+        caller_shell.chmod(0o700)
+        caller_env["CLAUDE_CODE_SHELL"] = str(caller_shell)
+        monkeypatch.setenv("SHELL", real_shell)
+    registry = Mock(spec=SessionResourceRegistry)
+    validator = AsyncMock()
+    monkeypatch.setattr(settings_validation, "validate_caller_settings", validator)
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, args, cfg=None: [
+            "--settings",
+            json.dumps({"env": caller_env}),
+            *args,
+        ],
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: command
+    )
+    observed = []
+
+    async def launch(*, spec, prepare_terminal, **kwargs):
+        assert "OMNIGENT_CLAUDE_REAL_SHELL" not in spec.env
+        assert "CLAUDE_CODE_SHELL" not in spec.env
+        private = bridge_dir / f"terminal-private-{len(observed)}"
+        private.mkdir(mode=0o700)
+        instance = TerminalInstance(
+            name="claude",
+            session_key="main",
+            command=spec.command,
+            args=list(spec.args),
+            private_dir=private,
+            socket_path=private / "tmux.sock",
+            os_env=Mock(cwd=bridge_dir),
+            inherit_env=False,
+            env=spec.env,
+        )
+        try:
+            await prepare_terminal(instance)
+            settings = json.loads((private / "claude-caller-settings.json").read_text())
+            observed.append(settings)
+            if not stdin_enabled:
+                assert settings["env"] == caller_env
+            if real_shell is not None:
+                if command == "claude" and stdin_enabled:
+                    assert settings["env"]["OMNIGENT_CLAUDE_REAL_SHELL"] == str(caller_shell)
+                    completed = subprocess.run(
+                        [settings["env"]["CLAUDE_CODE_SHELL"], "-c", 'printf "%s" "$SHELL"'],
+                        env={**os.environ, **settings["env"]},
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=True,
+                    )
+                    assert completed.stdout == str(caller_shell)
+                else:
+                    assert "OMNIGENT_CLAUDE_REAL_SHELL" not in settings["env"]
+                    assert settings["env"]["CLAUDE_CODE_SHELL"] == str(caller_shell)
+        finally:
+            await instance.close()
+        raise RuntimeError("stop after composition")
+
+    registry.launch_required_terminal.side_effect = launch
+    # Reusing the registry across off/on/off launches catches stale startup snapshots.
+    states = (True,) if stdin_enabled else (False, True, False)
+    for stdin_enabled in states:
+        if stdin_enabled:
+            monkeypatch.setenv("OMNIGENT_FEATURES", "claude_empty_stdin_shell")
+        else:
+            monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+        with pytest.raises(RuntimeError, match="stop after composition"):
+            await _auto_create_claude_terminal_for_test(
+                monkeypatch,
+                session_id="conv_caller_settings",
+                workspace=bridge_dir,
+                registry=registry,
+            )
+    assert observed[0]["env"]["CALLER_VALUE"] == "configured"
+    assert "UserPromptSubmit" in observed[0]["hooks"]
+    assert validator.await_args.kwargs["selected_command"] == command
 
 
 @pytest.mark.parametrize("portable_skill", [True, False], ids=["portable-skill", "no-skills"])
@@ -1902,6 +2013,74 @@ async def test_auto_create_claude_terminal_refuses_unresolved_strict_mcp_wrapper
         )
 
     registry.launch_required_terminal.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "form", ["default", "env", "env-v", "sh", "env-other"], ids=lambda form: form
+)
+async def test_auto_create_claude_terminal_preaccepts_bypass_only_for_resolved_wrapper(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    """
+    Settings-derived bypass consent needs a positively resolved launch environment.
+
+    Only Claude itself, or a modeled ``env`` wrapper of it, is resolved. Opaque or
+    unmodeled wrappers may change the config dir, so consent is left to the dialog.
+    The runner and wrapper config dirs differ, and only the one Claude reads asks
+    for bypass.
+
+    :param form: The launch form: the default command, a modeled ``env``, an
+        unmodeled ``env -v``, an opaque shell wrapper, or ``env`` of another program.
+    """
+    from unittest.mock import Mock
+
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from tests._helpers.mcp_disabled_servers import isolate_claude_settings
+
+    resolved = form in {"default", "env"}
+    workspace = isolate_claude_settings(monkeypatch, tmp_path / "workspace")
+    runner_config = tmp_path / "runner-config"
+    wrapper_config = tmp_path / "wrapper-config"
+    bypass = json.dumps({"permissions": {"defaultMode": "bypassPermissions"}})
+    # Only the dir a resolved launch reads asks for bypass; unresolved forms must
+    # not fall back to the runner's dir, which does.
+    reads_wrapper = form == "env"
+    runner_config.mkdir()
+    wrapper_config.mkdir()
+    (runner_config / "settings.json").write_text("{}" if reads_wrapper else bypass)
+    (wrapper_config / "settings.json").write_text(bypass if reads_wrapper else "{}")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runner_config))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    monkeypatch.delenv("CLAUDE_CODE_CUSTOM_OAUTH_URL", raising=False)
+    command = {"default": "claude", "sh": "sh"}.get(form, "env")
+    assignment = f"CLAUDE_CONFIG_DIR={wrapper_config}"
+
+    def launch_args(_harness, cli_args, cfg=None):
+        return {
+            "default": list(cli_args),
+            "env": [assignment, "claude", *cli_args],
+            "env-v": ["-v", assignment, "claude", *cli_args],
+            "sh": ["-c", f'{assignment} exec claude "$@"', "sh", *cli_args],
+            "env-other": [assignment, "other-tool", *cli_args],
+        }[form]
+
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: command
+    )
+    monkeypatch.setattr("omnigent.harness_startup_config.resolve_harness_args", launch_args)
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
+    registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
+
+    with pytest.raises(RuntimeError, match="stop after seeding"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch, session_id="conv_bypass_consent", workspace=workspace, registry=registry
+        )
+
+    launch_args = registry.launch_required_terminal.call_args.kwargs["spec"].args
+    settings = json.loads(Path(launch_args[launch_args.index("--settings") + 1]).read_text())
+    assert (settings.get("skipDangerousModePermissionPrompt") is True) is resolved
 
 
 @pytest.mark.parametrize(

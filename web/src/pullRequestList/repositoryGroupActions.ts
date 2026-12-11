@@ -1,4 +1,4 @@
-// A repository group header's Open Repository on GitHub, Copy Repository Name and Copy
+// A repository group header's Open repository on GitHub, Copy repository name and Copy
 // Repository Link. One group can list a repository of the same name on more than one host, so
 // each link names its host there, and only GitHub repositories get links: another provider's
 // address isn't guessed.
@@ -64,7 +64,7 @@ export function repositoryGroupActions({
   const actions: GroupAction[] = linked.map((target) => ({
     id: `open-repository:${target.host}`,
     label:
-      linked.length > 1 ? `Open ${target.repository}${where(target)}` : "Open Repository on GitHub",
+      linked.length > 1 ? `Open ${target.repository}${where(target)}` : "Open repository on GitHub",
     paletteLabel: `Open ${target.repository} on ${linked.length > 1 ? target.host : "GitHub"}`,
     icon: ExternalLinkIcon,
     keywords: ["open", "repository", "repo", "github", "browser", target.host],
@@ -72,8 +72,8 @@ export function repositoryGroupActions({
   }));
   actions.push({
     id: "copy-repository-name",
-    label: "Copy Repository Name",
-    paletteLabel: `Copy Repository Name of ${title}`,
+    label: "Copy repository name",
+    paletteLabel: `Copy repository name of ${title}`,
     icon: CopyIcon,
     keywords: ["copy", "repository", "repo", "name", "clipboard"],
     run: () =>
@@ -88,9 +88,9 @@ export function repositoryGroupActions({
       id: `copy-repository-link:${target.host}`,
       label:
         linked.length > 1
-          ? `Copy Link to ${target.repository}${where(target)}`
-          : "Copy Repository Link",
-      paletteLabel: `Copy Link to ${target.repository}${linked.length > 1 ? where(target) : " on GitHub"}`,
+          ? `Copy link to ${target.repository}${where(target)}`
+          : "Copy repository link",
+      paletteLabel: `Copy link to ${target.repository}${linked.length > 1 ? where(target) : " on GitHub"}`,
       icon: LinkIcon,
       keywords: ["copy", "repository", "repo", "link", "url", "clipboard", target.host],
       run: () =>

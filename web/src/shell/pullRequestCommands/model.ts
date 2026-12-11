@@ -128,7 +128,7 @@ export function pullRequestCommands(
     {
       id: "refresh",
       section: "refresh",
-      menuLabel: "Refresh Pull Request",
+      menuLabel: "Refresh pull request",
       paletteLabel: `Refresh ${named}`,
       keywords: [...keywords, "reload", "update", "sync", "refresh"],
       availability: facts.refresh ?? HIDDEN,
@@ -164,7 +164,7 @@ export function pullRequestCommands(
       section: "open",
       menuLabel: "Open in workspace sidebar",
       nestedLabel: "In workspace sidebar",
-      buttonLabel: "Open in Sidebar",
+      buttonLabel: "Open in sidebar",
       paletteLabel: `Open ${named} in the workspace sidebar`,
       keywords: [...keywords, "workspace", "sidebar", "tab", "show"],
       availability: facts.workspaceTab ? AVAILABLE : HIDDEN,
@@ -317,7 +317,7 @@ export function removeFinishedPullRequestsCommand({
 }): RemoveFinishedPullRequestsCommand {
   return {
     id: "remove-finished",
-    menuLabel: "Remove Closed Pull Requests",
+    menuLabel: "Remove closed pull requests",
     paletteLabel: `Remove merged and closed pull requests (${finished})`,
     keywords: ["remove", "unlink", "clean up", "closed", "merged", "pull requests", "pr"],
     availability:

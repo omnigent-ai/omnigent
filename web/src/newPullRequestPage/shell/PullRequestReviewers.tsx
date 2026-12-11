@@ -350,7 +350,7 @@ export function PullRequestReviewers({
   }, [changes, reviewers]);
   const editPrUrl = editable ? prUrl : null;
   const picker = useSectionPicker(!!editPrUrl && !waiting);
-  // A row's Request Review… aimed at this view opens the picker once it can edit.
+  // A row's Request review… aimed at this view opens the picker once it can edit.
   useTakenControlRequest(
     prUrl ?? "",
     "reviewers",

@@ -568,6 +568,7 @@ def create_builtin_agents_router(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
         if spec.name is None:  # validate_agent_bundle rejects this; narrows the type
             raise OmnigentError("agent spec has no name", code=ErrorCode.INVALID_INPUT)

@@ -3,7 +3,7 @@
  * Automations page. New opens the New space dialog; a row opens its space full screen.
  */
 import { toast } from "sonner";
-import { type FormEvent, useId, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Loader2Icon,
   MoreHorizontalIcon,
@@ -11,11 +11,15 @@ import {
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  PlayIcon,
   PlusIcon,
   Trash2Icon,
 } from "lucide-react";
 
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+
 import { PageScroll } from "@/components/PageScroll";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -35,14 +39,17 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { spaceSharingAvailable } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import type { SharedSpace, Space } from "@/spaces/api/spaceApi";
-import { spaceBoardPath } from "@/spaces/host/spacePages";
+import { type SharedSpace, type Space, getSpace } from "@/spaces/api/spaceApi";
+import { composeSpaceBuildPrompt } from "@/spaces/host/spaceBuild";
+import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
+import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
-import { SpaceStartDialog } from "./SpaceStart";
+import { SPACE_INTRO, SpaceStartDialog } from "./SpaceStart";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
-import { IN_APP_SPACE_OPEN, spaceErrorMessage } from "./spaceNavigation";
+import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
+  invalidateSpaces,
   usePinSpace,
   useRenameSpace,
   useSharedSpaces,
@@ -59,11 +66,59 @@ function sharedSubtitle(space: SharedSpace): string {
 
 /** The viewer's own space's second line, so every card has one. */
 function ownSubtitle(space: Space, pinned: boolean): string {
-  const state = space.published_revision ? "Published" : "Not published yet";
+  const state = space.draft
+    ? "Draft · not built yet"
+    : space.published_revision
+      ? "Published"
+      : "Not published yet";
   return pinned ? `${state} · Pinned to sidebar` : state;
 }
 
-/** One space as a card like an automation's row; it opens the space full screen. */
+// The Resume request in flight, if any: a newer Resume, or leaving the list, cancels it so its
+// answer can't open a build the user has moved on from.
+let pendingResume: AbortController | null = null;
+
+function cancelPendingResume(): void {
+  pendingResume?.abort();
+  pendingResume = null;
+}
+
+/**
+ * Opens a draft's build again in New session, with the description it was made for. The
+ * server is asked first: a session may have taken the draft since the list was loaded.
+ */
+async function resumeDraft(
+  listed: Space,
+  navigate: ReturnType<typeof useNavigate>,
+  queryClient: QueryClient,
+): Promise<void> {
+  cancelPendingResume();
+  const request = new AbortController();
+  pendingResume = request;
+  let current: Space;
+  try {
+    current = await getSpace(listed.id, request.signal);
+  } catch {
+    if (request.signal.aborted) return;
+    if (pendingResume === request) pendingResume = null;
+    invalidateSpaces(queryClient);
+    toast.error(`Couldn’t open “${listed.name}”.`);
+    return;
+  }
+  if (request.signal.aborted) return;
+  pendingResume = null;
+  if (!current.draft) {
+    invalidateSpaces(queryClient);
+    toast(`“${current.name}” was started in a session, so there is no draft to resume.`);
+    return;
+  }
+  markSpaceSessionPending(current.id);
+  const prompt = composeSpaceBuildPrompt(current, current.draft.description);
+  navigate(appPathFromUrl(spaceBoardNewSessionUrl(current.id, prompt)));
+}
+
+/** One space as a card like an automation's row; it opens the space full screen. A draft
+ * resumes its build instead, and its ⋯ menu discards it rather than deleting it. */
 function SpaceRow({
   space,
   subtitle,
@@ -81,8 +136,10 @@ function SpaceRow({
   onRename?: () => void;
 }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const pin = usePinSpace();
   const hasMenu = onDelete !== undefined || onRename !== undefined || pinned !== undefined;
+  const draft = space.draft !== undefined && space.draft !== null;
   return (
     <div
       data-testid="space-row"
@@ -98,12 +155,19 @@ function SpaceRow({
       <button
         type="button"
         data-row-open
-        aria-label={`Open ${space.name}`}
-        onClick={() => navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN })}
+        aria-label={draft ? `Resume building ${space.name}` : `Open ${space.name}`}
+        onClick={() =>
+          draft
+            ? void resumeDraft(space, navigate, queryClient)
+            : navigate(spaceBoardPath(space.id), { state: IN_APP_SPACE_OPEN })
+        }
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >
-        <span className="truncate text-[15px] font-semibold">{space.name}</span>
-        <span className="truncate text-ui text-muted-foreground/80">{subtitle}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-[15px] font-semibold">{space.name}</span>
+          {space.share_mode === "template" && <Badge variant="secondary">Template</Badge>}
+        </span>
+        <span className="truncate text-ui text-muted-foreground">{subtitle}</span>
       </button>
       {hasMenu && (
         // Hidden until the row is hovered or focused on desktop, as on automation rows.
@@ -124,6 +188,12 @@ function SpaceRow({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-40">
+            {draft && (
+              <DropdownMenuItem onSelect={() => void resumeDraft(space, navigate, queryClient)}>
+                <PlayIcon className="size-4" />
+                Resume build
+              </DropdownMenuItem>
+            )}
             {onRename && (
               <DropdownMenuItem onSelect={onRename}>
                 <PencilIcon className="size-4" />
@@ -149,7 +219,7 @@ function SpaceRow({
             {onDelete && (
               <DropdownMenuItem variant="destructive" onSelect={onDelete}>
                 <Trash2Icon className="size-4" />
-                Delete space
+                {draft ? "Discard draft" : "Delete space"}
               </DropdownMenuItem>
             )}
           </DropdownMenuContent>
@@ -290,8 +360,7 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
       <PanelsTopLeftIcon className="size-8 text-muted-foreground/50" />
       <p className="text-ui font-medium">No spaces yet</p>
       <p className="max-w-sm text-sm text-muted-foreground">
-        A space is a small app an agent builds for you: a board, a tracker, a report. Describe one
-        and a session builds it, or start from a template.
+        {SPACE_INTRO} Describe one and a session builds it, or start from a template.
       </p>
       <Button className="mt-2" componentId="spaces.empty.create" onClick={onCreate}>
         Create space
@@ -302,6 +371,8 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
 
 export function SpaceListPage() {
   const spaces = useSpaces();
+  // Leaving the list cancels a Resume still waiting on the server.
+  useEffect(() => cancelPendingResume, []);
   const info = useServerInfo();
   // Shared with you needs something that can share with the viewer, not the grants this
   // server keeps: a deployment's own access rules can share without them.
@@ -394,6 +465,7 @@ export function SpaceListPage() {
       {deleteTarget && (
         <DeleteSpaceDialog
           space={deleteTarget}
+          draft={deleteTarget.draft != null}
           onClose={() => setDeleteTarget(null)}
           onCloseAutoFocus={(event) => focusRow(event, deleteTarget.id)}
         />

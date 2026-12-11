@@ -1,4 +1,4 @@
-"""Tests for the host store (persistent host registration)."""
+"""Host registration and session cleanup preserve bindings across retries and replacement races."""
 
 from __future__ import annotations
 
@@ -26,6 +26,101 @@ from omnigent.stores.host_store import (
     HostStore,
     host_is_live,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", ["ordinary", "subtree", "legacy-store", "cancel-notify", "cancel-delete"]
+)
+async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_uri, scenario):
+    # Real deletion pins SQL parity and cancellation after commits across database dialects.
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests._helpers.statements import recorded_statements
+
+    class LegacyStore(SqlAlchemyConversationStore):
+        def __init__(self):
+            template = SqlAlchemyConversationStore(db_uri)
+            self.__dict__.update(
+                {key: value for key, value in vars(template).items() if key != "_delete_hooks"}
+            )
+
+    store = LegacyStore() if scenario == "legacy-store" else SqlAlchemyConversationStore(db_uri)
+    if scenario == "cancel-notify":
+        started, resume = threading.Event(), threading.Event()
+        notified = []
+
+        def hook(deleted):
+            started.set()
+            assert resume.wait(15)
+            notified.extend(deleted)
+
+        store.on_delete(hook)
+        root = store.create_conversation(labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32})
+        task = asyncio.create_task(store.delete_conversation(root.id))
+        try:
+            assert await asyncio.to_thread(started.wait, 15)
+            assert store.get_conversation(root.id) is None
+            task.cancel()
+            resume.set()
+            assert await task is True
+            assert [item.id for item in notified] == [root.id]
+        finally:
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+        return
+    if scenario == "cancel-delete":
+        # Cancelled while the worker is still deleting: the delete completes and
+        # its hooks run, and the caller gets the delete's result.
+        started, resume = threading.Event(), threading.Event()
+        notified = []
+        store.on_delete(notified.extend)
+        root = store.create_conversation(labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32})
+        delete_journals = store._delete_session_journals
+
+        def blocked_journal_delete(conversation_ids):
+            started.set()
+            assert resume.wait(15)
+            delete_journals(conversation_ids)
+
+        store._delete_session_journals = blocked_journal_delete
+        task = asyncio.create_task(store.delete_conversation(root.id))
+        try:
+            assert await asyncio.to_thread(started.wait, 15)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert notified == []
+            resume.set()
+            assert await task is True
+            assert store.get_conversation(root.id) is None
+            assert [item.id for item in notified] == [root.id]
+        finally:
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+        return
+    statements = []
+    notified = []
+    for hooked in (False, True):
+        root = store.create_conversation()
+        if scenario == "subtree":
+            store.create_conversation(parent_conversation_id=root.id)
+        unregister = store.on_delete(notified.extend) if hooked else lambda: None
+        try:
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as sql:
+                assert await store.delete_conversation(root.id)
+        finally:
+            unregister()
+        statements.append(sql)
+        await asyncio.sleep(0)
+    assert not notified
+
+    def normalized(sql):
+        plain = sql.replace('"', "").replace("`", "")
+        if plain.lstrip().upper().startswith("SELECT") and "conversation_labels.key" in plain:
+            return "existing origin/role label capture"
+        return sql
+
+    assert list(map(normalized, statements[0])) == list(map(normalized, statements[1]))
 
 
 @pytest.fixture()
@@ -56,10 +151,10 @@ def _set_updated_at(db_uri: str, host_id: str, value: int) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("archived", [False, True, "batches"])
 @pytest.mark.parametrize("split_database", [False, True])
 async def test_session_delete_keeps_shared_sandbox_until_last_binding(
-    host_store: HostStore, db_uri: str, archived: bool, split_database, tmp_path, monkeypatch
+    host_store: HostStore, db_uri: str, archived: bool | str, split_database, tmp_path, monkeypatch
 ) -> None:
     host_id = uuid.uuid4().hex
     host_store.register_managed_host(
@@ -71,17 +166,87 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
         sandbox_id="shared-sandbox",
         token_expires_at=now_epoch() + 1000,
     )
-    conversations = SqlAlchemyConversationStore(
-        db_uri, f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None
+    ap_uri = f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None
+    conversations = SqlAlchemyConversationStore(db_uri, ap_uri)
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    captured = []
+    conversations.on_delete(captured.extend)
+    first = conversations.create_conversation(
+        host_id=host_id,
+        workspace="/work",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32, **{f"unrelated-{i}": "x" for i in range(7)}},
     )
-    first = conversations.create_conversation(host_id=host_id, workspace="/work")
     other = conversations.create_conversation(host_id=host_id, workspace="/work")
+    if archived == "batches":
+        # Metadata deletion commits each bounded batch separately.
+        from omnigent.stores.conversation_store import sqlalchemy_store
+
+        monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 2)
+        monkeypatch.setattr(sqlalchemy_store, "_DELETE_LABEL_BATCH_SIZE", 2)
+        for _ in range(4):
+            conversations.create_conversation(
+                parent_conversation_id=first.id, host_id=host_id, workspace="/work"
+            )
+        committed, pending = [], {}
+        capture_sizes = []
+
+        def record_capture(_connection, _cursor, statement, _parameters, context, _many):
+            plain = statement.replace('"', "").replace("`", "")
+            if statement.startswith("SELECT") and "conversation_labels.key" in plain:
+                capture_sizes.append(
+                    sum(
+                        name.startswith("conversation_id_")
+                        for name in context.compiled_parameters[0]
+                    )
+                )
+
+        def record_delete(connection, cursor, statement, *_args):
+            if statement.startswith("DELETE FROM omnigent_conversation_metadata"):
+                pending[connection] = pending.get(connection, 0) + cursor.rowcount
+
+        def record_commit(connection):
+            removed = pending.pop(connection, 0)
+            if removed:
+                committed.append(removed)
+
+        event.listen(conversations._engine, "after_cursor_execute", record_delete)
+        event.listen(conversations._engine, "commit", record_commit)
+        event.listen(conversations._conv_engine, "before_cursor_execute", record_capture)
+        try:
+            assert await conversations.delete_conversation(first.id)
+        finally:
+            event.remove(conversations._engine, "after_cursor_execute", record_delete)
+            event.remove(conversations._engine, "commit", record_commit)
+            event.remove(conversations._conv_engine, "before_cursor_execute", record_capture)
+        assert committed == [2, 2, 1]
+        assert capture_sizes == [2, 2, 1]
+        assert len(captured) == 5
+        assert conversations.get_conversation(other.id) is not None
+        return
     if archived:
         conversations.update_conversation(other.id, archived=True)
     snapshot = host_store.get_host(host_id)
     assert snapshot is not None
     assert host_store.delete_host(host_id, keep_if_bound=True, expected_host=snapshot) is None
-    assert await conversations.delete_conversation(first.id)
+    from tests._helpers.statements import recorded_statements
+
+    with recorded_statements(engines=[conversations._conv_engine]) as statements:
+        assert await conversations.delete_conversation(first.id)
+    # Full conversation/key predicates bound capture despite unlimited unrelated labels.
+    captures = [
+        sql
+        for sql in statements
+        if "SELECT" in sql and "conversation_labels.key" in sql.replace("`", "").replace('"', "")
+    ]
+    assert captures and all(
+        any(
+            predicate in sql.replace("`", "").replace('"', "")
+            for predicate in ("conversation_labels.key IN (", "conversation_labels.key =")
+        )
+        for sql in captures
+    )
+    assert len(captured) == 1 and captured[0].labels == {PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
     assert host_store.get_host(host_id) is not None
     assert conversations.get_conversation(other.id).host_id == host_id
     assert await conversations.delete_conversation(other.id, preserve_host_binding=host_id)
@@ -967,6 +1132,31 @@ def test_managed_heartbeat_rejects_invalid_renewal(
         host_store.heartbeat(
             uuid.uuid4().hex, managed_token=managed_token, token_ttl_s=token_ttl_s
         )
+
+
+@pytest.mark.parametrize(
+    "count,deleted_online,expected",
+    [(20, False, False), (21, False, True), (20, True, False), (21, True, True)],
+)
+def test_owner_host_probe_counts_deleted_rows_in_its_bounded_window(
+    host_store: HostStore, db_uri: str, count: int, deleted_online: bool, expected: bool
+) -> None:
+    """Pending deletion must neither extend the indexed scan nor count as a live host."""
+    host_ids = [uuid.uuid4().hex for _ in range(count)]
+    for index, host_id in enumerate(host_ids):
+        host_store.upsert_on_connect(host_id, f"host-{index:02}", "alice@example.com")
+        if index != 0 or not deleted_online:
+            host_store.set_offline(host_id)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(
+                SqlHost.workspace_id == current_workspace_id(),
+                SqlHost.host_id.in_(host_ids[:2]),
+            )
+            .values(deleted_at=now_epoch())
+        )
+    assert host_store.owner_may_have_online_host("alice@example.com") is expected
 
 
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:

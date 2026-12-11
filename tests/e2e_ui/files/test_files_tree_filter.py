@@ -103,7 +103,7 @@ def test_the_tree_filters_by_name_narrows_by_globs_and_clears(
     # ⌘K opens the filter with focus in it; Escape empties the name, then closes the filter.
     sidebar.get_by_role("button", name="Close filter").click()
     expect(name).to_have_count(0)
-    run_palette(page, "Filter Files Tree by Name")
+    run_palette(page, "Filter Files tree by name")
     expect(name).to_be_focused(timeout=10_000)
     name.fill("readme")
     expect(
@@ -125,7 +125,7 @@ def test_closing_the_filter_in_the_narrow_popover_keeps_focus_in_it(
     _open_app(page, sidebar, "Files")
     sidebar.get_by_role("treeitem", name="README.md", exact=True).click(timeout=30_000)
     # With a file open, the narrow page's tree is a popover.
-    sidebar.get_by_role("button", name="Show Files Tree").click()
+    sidebar.get_by_role("button", name="Show Files tree").click()
     popover = page.get_by_role("dialog", name="Workspace files")
     expect(popover).to_be_visible()
 

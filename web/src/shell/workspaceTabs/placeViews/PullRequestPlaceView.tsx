@@ -33,7 +33,6 @@ import {
 import {
   pullRequestListChosen,
   pullRequestListShownNow,
-  pullRequestOpening,
   usePullRequestListShown,
 } from "./pullRequestListBeside";
 import {
@@ -43,6 +42,8 @@ import {
 
 export interface PullRequestPlaceViewProps {
   conversationId: string;
+  /** The tab showing this place, which keeps its own choice of showing the list beside it. */
+  tabId: string;
   place: PullRequestPlace;
   /** The tab is selected and the sidebar is open. */
   active: boolean;
@@ -67,6 +68,7 @@ function useRunAction(
 
 export function PullRequestPlaceView({
   conversationId,
+  tabId,
   place,
   active,
   onNavigate,
@@ -86,7 +88,7 @@ export function PullRequestPlaceView({
   const containerWidth = useElementWidth(containerRef);
   const listFits = containerWidth >= PULL_REQUEST_LIST_BESIDE_MIN_WIDTH;
   const listWidth = usePullRequestListWidth(containerRef, containerWidth);
-  const listHidden = !usePullRequestListShown(conversationId);
+  const listHidden = !usePullRequestListShown(conversationId, tabId);
   const listShown = listed && listFits && !listHidden;
   const requestFocus = useListFocusHandoff(listSlotRef, detailsSlotRef, place, listShown);
   // The tabs panel passes a new opener each render; reading it late keeps the mode stable.
@@ -98,9 +100,10 @@ export function PullRequestPlaceView({
   latestPlace.current = place;
   const latestListFits = useRef(false);
   latestListFits.current = listFits;
-  // A plain click shows the pull request here, beside the list; ⌘-click opens a tab behind.
+  // A plain click shows the pull request here, full width unless this tab shows the list beside
+  // it; ⌘-click opens a tab behind.
   const openFromList = useCallback(
-    (url: string, options?: { background?: boolean; foreground?: true; linkedCount?: number }) => {
+    (url: string, options?: { background?: boolean; foreground?: true }) => {
       if (!showPullRequests) return;
       // ⌘-click opens its tab behind the list, ⇧⌘-click opens or selects it in front.
       if (options?.background || options?.foreground) {
@@ -112,28 +115,26 @@ export function PullRequestPlaceView({
         return;
       }
       const step = listedPullRequestChosen(latestPlace.current, url);
-      // How many PRs the list shows as linked decides whether opening one folds it.
-      if (step.type !== "none") pullRequestOpening(conversationId, options?.linkedCount);
-      // Where focus lands once the open settled whether the list stays, such as folded for the only PR.
-      const listStays = latestListFits.current && pullRequestListShownNow(conversationId);
+      // Focus stays in the list only where this tab shows it beside the pull request.
+      const listStays = latestListFits.current && pullRequestListShownNow(conversationId, tabId);
       // Choosing the one on screen is no step, so no render would place focus after it.
       requestFocus(listStays ? "list" : "details", { now: step.type === "none" });
       latestRun.current(step);
     },
-    [showPullRequests, requestFocus, conversationId],
+    [showPullRequests, requestFocus, conversationId, tabId],
   );
   const toggleList = useCallback(() => {
     // A tab opened on one pull request, from a link or ⌘-click, gains the list when shown.
     if (!listed) {
-      pullRequestListChosen(conversationId, true);
+      pullRequestListChosen(conversationId, tabId, true);
       latestRun.current(pullRequestListAdded(latestPlace.current));
       return;
     }
     // Hiding the list from ⌘K takes the row that had focus with it.
     if (!listHidden) requestFocus("details");
-    pullRequestListChosen(conversationId, listHidden);
-  }, [listed, listHidden, requestFocus, conversationId]);
-  // Each pull request has its own tab, and all of them one more, unless the list shows them here.
+    pullRequestListChosen(conversationId, tabId, listHidden);
+  }, [listed, listHidden, requestFocus, conversationId, tabId]);
+  // All pull requests is a step in this tab, whether or not it showed the list, so Back returns.
   const tabsMode = useMemo<PullRequestTabsMode | undefined>(() => {
     if (!showPullRequests) return undefined;
     if (place.kind === "pulls") {
@@ -144,12 +145,10 @@ export function PullRequestPlaceView({
     }
     return {
       kind: "pull",
-      onShowAllPullRequests: listed
-        ? () => {
-            requestFocus("list");
-            latestRun.current(pullRequestListShown());
-          }
-        : () => showPullRequests({ kind: "overview" }, { classic: "stay" }),
+      onShowAllPullRequests: () => {
+        requestFocus("list");
+        latestRun.current(pullRequestListShown());
+      },
       listToggle:
         place.kind === "pull" && listFits ? { shown: listShown, onToggle: toggleList } : undefined,
       onOpenInNewTab: (target, { background }) => {
@@ -170,7 +169,6 @@ export function PullRequestPlaceView({
     pullUrl,
     showPullRequests,
     requestFocus,
-    listed,
     listFits,
     listShown,
     openFromList,

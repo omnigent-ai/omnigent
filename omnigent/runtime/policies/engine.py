@@ -21,6 +21,7 @@ from omnigent.policies.base import Policy
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
 from omnigent.policies.types import INITIAL_USAGE, EvaluationContext, PolicyResult
+from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
@@ -517,7 +518,8 @@ class PolicyEngine:
         - The key has a declared ``LabelDef.values`` list and
           the new value is not in it.
 
-        Keys with no ``LabelDef`` are set freely (omnigent
+        The server-owned session cap is always refused. Other
+        keys with no ``LabelDef`` are set freely (omnigent
         parity — "unschema'd labels set freely"). The engine
         applies the filtered dict in a single UPSERT through
         the store so either every surviving write lands or
@@ -528,6 +530,7 @@ class PolicyEngine:
             cache on this engine and the persistent row in
             ``conversation_labels`` in one UPSERT transaction.
         """
+        reject_level_cap_labels(set_labels)
         if not set_labels:
             return
         filtered = self._filter_schema_valid(set_labels)

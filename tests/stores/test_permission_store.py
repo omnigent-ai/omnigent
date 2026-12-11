@@ -1572,7 +1572,20 @@ def test_scheduled_task_grant_upserts_and_revoke_removes(
     _ensure_user(store, "alice@example.com")
 
     assert store.supports_scheduled_task_grants is True
-    granted = store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_READ)
+    from tests._helpers.statements import recorded_statements
+
+    # Ordinary grant admission keeps the same bounded statements when privacy checks change.
+    with recorded_statements(db_uri) as statements:
+        granted = store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_READ)
+    assert [
+        next(
+            table
+            for table in ("scheduled_task_shares", "scheduled_tasks", "users")
+            if table in sql
+        )
+        for sql in statements
+        if sql.startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ] == ["users", "scheduled_tasks", "scheduled_task_shares", "scheduled_task_shares"]
     assert granted == ScheduledTaskPermission("alice@example.com", task_id, LEVEL_READ)
     store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_EDIT)
     assert store.list_for_scheduled_task(task_id)[0][0].level == LEVEL_EDIT

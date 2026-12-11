@@ -162,24 +162,28 @@ class WorkspaceFiles:
         self._untracked: tuple[float, list[str], bool] | None = None
 
     async def list_files(
-        self, deadline: Deadline, *, retry_untracked: bool = False
+        self, deadline: Deadline, *, retry_untracked: bool = False, untracked: bool = True
     ) -> FileListing | None:
         """List the workspace's files, or ``None`` outside a Git repository.
 
         :param deadline: The RPC's deadline, shared by every command.
         :param retry_untracked: List untracked files again even if a recent list exists.
+        :param untracked: List untracked files too. Without it ``untracked`` is ``None``:
+            finding them walks the whole checkout, which takes minutes in a large one.
         :raises GitError: When the repository or its tracked files can't be read.
         """
         repository = await GitRepository.discover(self._root, deadline)
         if repository is None:
             return None
         tracked, tracked_incomplete = await self._list_tracked(repository, deadline)
-        untracked, untracked_incomplete = await self._list_untracked(
+        if not untracked:
+            return FileListing(tracked=tracked, untracked=None, incomplete=tracked_incomplete)
+        untracked_paths, untracked_incomplete = await self._list_untracked(
             repository, deadline, retry=retry_untracked
         )
         return FileListing(
             tracked=tracked,
-            untracked=untracked,
+            untracked=untracked_paths,
             incomplete=tracked_incomplete or untracked_incomplete,
         )
 

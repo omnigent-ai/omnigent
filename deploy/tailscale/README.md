@@ -114,6 +114,9 @@ sandbox:
   server_url: https://<machine>.ts.net
 ```
 
+Daytona Tier 1/2 organizations can only reach allowlisted domains, which
+don't include `ts.net`; see [`daytona/README.md`](../daytona/README.md#prerequisites).
+
 > [!IMPORTANT]
 > Funnel makes the server reachable from the public internet, so enable
 > auth before turning it on:

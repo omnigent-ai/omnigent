@@ -14,7 +14,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { clearSessionMuteState, MUTED_LABEL_KEY, setMutedProjects } from "@/lib/sessionMute";
 import { PinCapacityContext } from "@/lib/sidebarConfig";
-import { isCommandListed } from "@/store/paletteCommands";
+import { AVAILABLE, HIDDEN, isCommandListed } from "@/store/paletteCommands";
 
 import { ConversationMenuItems } from "../Sidebar";
 import {
@@ -46,6 +46,7 @@ const FACTS: SessionCommandFacts = {
   archived: false,
   pinned: false,
   indentedSibling: false,
+  factoryRole: false,
   atPinCapacity: false,
   pinSaving: false,
   unread: false,
@@ -79,6 +80,7 @@ describe("sessionCommands", () => {
       "Add nested agent",
       "Pin",
       "Share",
+      "Copy link",
       "Fork",
       "Rename",
       "Mute",
@@ -96,6 +98,7 @@ describe("sessionCommands", () => {
     expect(listed(shared)).toEqual([
       "Pin",
       "Share",
+      "Copy link",
       "Fork",
       "Rename",
       "Mute",
@@ -115,6 +118,7 @@ describe("sessionCommands", () => {
     expect(listed(unknown)).toEqual([
       "Pin",
       "Share",
+      "Copy link",
       "Fork",
       "Rename",
       "Mute",
@@ -167,6 +171,10 @@ describe("sessionCommands", () => {
     expect(sessionCommand({ ...FACTS, currentProject: "Payments" }, "move-to-project").label).toBe(
       "Move session",
     );
+    const role = { ...FACTS, factoryRole: true, nestable: true };
+    expect(sessionCommand(role, "move-to-project").availability).toEqual(HIDDEN);
+    expect(sessionCommand(role, "move-to-nest").availability).toEqual(HIDDEN);
+    expect(sessionCommand(role, "pin").availability).toEqual(AVAILABLE);
   });
 
   it("puts sharing turned off ahead of the viewer's own reason", () => {
@@ -221,6 +229,7 @@ function rowMenu(facts: SessionCommandFacts) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   onTestFinished(() => queryClient.clear());
   const labels: Record<string, string> = facts.muted ? { [MUTED_LABEL_KEY]: "1" } : {};
+  if (facts.factoryRole) labels["omnigent.project_identity_id"] = "reviewer-role";
   const row: Conversation = { ...conversation, labels };
   if (facts.mutedByProject) {
     setMutedProjects([{ id: "proj_muted", name: "Muted project", muted: true }], null);
@@ -235,6 +244,7 @@ function rowMenu(facts: SessionCommandFacts) {
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
+          factory_available: true,
           session_mute: facts.server.sessionMute,
           sibling_sessions: facts.server.siblingSessions,
         }}
@@ -327,6 +337,7 @@ describe("sessionCommands against the sidebar row's menu", () => {
 
   it.each([
     ["the owner's session", FACTS],
+    ["a Factory role session", { ...FACTS, factoryRole: true }],
     ["a session shared with the viewer", { ...FACTS, owner: false, canCreateAutomation: false }],
     ["an archived session", { ...FACTS, archived: true }],
     ["a session that can't be forked", { ...FACTS, forkDisabledReason: "Fork is off." }],

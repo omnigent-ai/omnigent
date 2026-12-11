@@ -17,6 +17,7 @@ import httpx
 import yaml
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
+from starlette.requests import Request
 
 from omnigent.host.frames import HostFrame, decode_host_frame
 from omnigent.onboarding.sandboxes import (
@@ -32,6 +33,38 @@ from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
+
+
+def session_create_request(app: FastAPI) -> Request:
+    """A POST request for calling the app's session creation handler directly."""
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [],
+            "app": app,
+        }
+    )
+
+
+def all_session_ids(db_uri: str) -> set[str]:
+    """Every stored session, side chats and children included."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+
+    with get_or_create_engine(db_uri).connect() as connection:
+        return set(
+            connection.execute(
+                select(SqlConversation.id).where(
+                    SqlConversation.workspace_id == current_workspace_id()
+                )
+            ).scalars()
+        )
+
 
 # Sentinel ready event so a stream collector's registration is a
 # deterministic sync point (first delivered item) rather than a
@@ -253,10 +286,13 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.network: str | None = None
         self.host_ports: list[int] | None = None
         # Daytona ctor wiring (captured by install_fake_daytona_launcher).
+        self.snapshot: str | None = None
         self.cpu: int | None = None
         self.memory: int | None = None
         self.disk: int | None = None
+        self.auto_stop_minutes: int | None = None
         self.auto_delete_interval: int | None = None
+        self.daytona_secrets: dict[str, str] | None = None
         # Kubernetes ctor wiring (captured by install_fake_kubernetes_launcher).
         self.namespace: str | None = None
         self.secret_name: str | None = None
@@ -442,19 +478,25 @@ def install_fake_daytona_launcher(
     def _ctor(
         *,
         image: str | None = None,
+        snapshot: str | None = None,
         env: list[str] | None = None,
         cpu: int | None = None,
         memory: int | None = None,
         disk: int | None = None,
+        auto_stop_minutes: int | None = None,
         auto_delete_interval: int | None = None,
+        secrets: dict[str, str] | None = None,
     ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
         fake.env = env
         fake.cpu = cpu
+        fake.snapshot = snapshot
         fake.memory = memory
         fake.disk = disk
+        fake.auto_stop_minutes = auto_stop_minutes
         fake.auto_delete_interval = auto_delete_interval
+        fake.daytona_secrets = secrets
         return fake
 
     monkeypatch.setattr(daytona_mod, "DaytonaSandboxLauncher", _ctor)

@@ -1,4 +1,4 @@
-// What a draft or auto-merge change came to, with its Check Again, Open on GitHub and Dismiss:
+// What a draft or auto-merge change came to, with its Check again, Open on GitHub and Dismiss:
 // the PR page's notice, and the merge bar's own outside a page, render it alike.
 
 import { RefreshCwIcon } from "lucide-react";

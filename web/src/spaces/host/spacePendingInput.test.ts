@@ -3,7 +3,12 @@ import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { collectInboxItems, type InboxSource } from "@/lib/inbox";
 
-import { spacePendingInputItems } from "./spacePendingInput";
+import {
+  pendingInputSessionTitle,
+  pendingInputTargets,
+  retainedItemsBySession,
+  spacePendingInputItems,
+} from "./spacePendingInput";
 
 const row = (id: string, count: number, updatedAt: number, extra: Partial<Conversation> = {}) =>
   ({ id, pending_elicitations_count: count, updated_at: updatedAt, ...extra }) as Conversation;
@@ -71,5 +76,76 @@ describe("spacePendingInputItems", () => {
       { sessionId: "s_url", kind: "other", count: 1, since: 10 },
       { sessionId: "s_loading", kind: "other", count: 1, since: 5 },
     ]);
+  });
+
+  it("lists a child session whose prompts only its parent's row mirrors, and keeps a child's own row", () => {
+    const parent = row("parent", 3, 40);
+    const ownRow = row("own_child", 1, 10);
+    const prompt = (id: string, target?: string) => ({
+      elicitation_id: id,
+      params: {
+        message: "Run it?",
+        mode: "form",
+        ...(target ? { target_session_id: target } : {}),
+      },
+    });
+    const items = bySession([
+      {
+        row: parent,
+        pendingElicitations: [prompt("e1"), prompt("e2", "child"), prompt("e3", "child")],
+      },
+      { row: ownRow, pendingElicitations: [prompt("e4")] },
+    ]);
+    const targets = pendingInputTargets([parent, ownRow], items);
+    expect(targets.get("child")?.rowId).toBe("parent");
+    expect(targets.get("child")?.items.map((item) => item.elicitation.elicitationId)).toEqual([
+      "e2",
+      "e3",
+    ]);
+    expect(targets.get("own_child")?.rowId).toBe("own_child");
+    expect(spacePendingInputItems([parent, ownRow], items)).toEqual([
+      { sessionId: "parent", kind: "permission", count: 3, since: 40 },
+      { sessionId: "child", kind: "permission", count: 2, since: 40 },
+      { sessionId: "own_child", kind: "permission", count: 1, since: 10 },
+    ]);
+  });
+
+  it("keeps a waiting row's last prompts while its snapshot reloads, and drops rows that stop waiting", () => {
+    const items = bySession([
+      {
+        row: row("a", 1, 1),
+        pendingElicitations: [{ elicitation_id: "e1", params: { mode: "form" } }],
+      },
+      {
+        row: row("b", 1, 1),
+        pendingElicitations: [{ elicitation_id: "e2", params: { mode: "form" } }],
+      },
+    ]);
+    const kept = retainedItemsBySession(
+      [row("a", 1, 2), row("b", 0, 2), row("c", 1, 2)],
+      {},
+      items,
+    );
+    expect(Object.keys(kept)).toEqual(["a"]);
+    expect(kept.a).toBe(items.a);
+    const replaced = retainedItemsBySession([row("a", 1, 3)], { a: [] }, kept);
+    expect(replaced).toEqual({ a: [] });
+    expect(retainedItemsBySession([row("a", 1, 3, { archived: true })], {}, kept)).toEqual({});
+  });
+});
+
+describe("pendingInputSessionTitle", () => {
+  it("names a titled session by its title", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1, { title: "Deploy check" }))).toBe(
+      "Deploy check",
+    );
+  });
+
+  it("keeps a session whose own title is 'New session'", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1, { title: "New session" }))).toBe("New session");
+  });
+
+  it("calls an untitled session 'Untitled session', not 'New session'", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1))).toBe("Untitled session");
   });
 });
