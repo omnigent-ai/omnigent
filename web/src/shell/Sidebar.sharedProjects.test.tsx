@@ -15,6 +15,9 @@ import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { resetLandingDraft } from "./NewChatDialog";
 import { useFactoryProject } from "@/projectHome/useFactoryProject";
 import { Sidebar } from "./Sidebar";
+import { SIDEBAR_ACTIVE_HIGHLIGHT } from "./sidebarStyles";
+
+const activeHighlight = SIDEBAR_ACTIVE_HIGHLIGHT.split(" ");
 
 function OpenProject() {
   const location = useLocation();
@@ -129,7 +132,7 @@ it("lists the server's shared projects only in the selected owner scope and remo
         info={{
           ...FALLBACK_SERVER_INFO,
           factory_available: true,
-          features: { sidebar_grouping_ui: true },
+          features: { sidebar_grouping_ui: true, project_kanban: true },
         }}
       >
         <SidebarDataProvider config={{ ...sidebarConfig, sharedAvailable: true }}>
@@ -137,6 +140,7 @@ it("lists the server's shared projects only in the selected owner scope and remo
             <MemoryRouter>
               <Sidebar open onClose={() => {}} />
               <OpenProject />
+              <Link to="/projects/Shared%20launch%20plan">Name-only project link</Link>
               <Routes>
                 <Route path="/projects/:projectName" element={<ProjectHomePage />} />
               </Routes>
@@ -189,6 +193,7 @@ it("lists the server's shared projects only in the selected owner scope and remo
     expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`),
   );
   expect(sharedLink).toHaveAttribute("aria-current", "page");
+  expect(sharedLink).toHaveClass(...activeHighlight);
   expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
   expect(screen.queryByTestId("project-floating-composer")).toBeNull();
   openOwners();
@@ -198,15 +203,37 @@ it("lists the server's shared projects only in the selected owner scope and remo
   const ownedNamesake = await screen.findByRole("button", { name: namesake.name });
   expect(ownedNamesake).not.toHaveAttribute("aria-current", "page");
   expect(sharedLink).toHaveAttribute("aria-current", "page");
+  // By name alone the board opens the viewer's own namesake, so only that row is active.
+  fireEvent.click(screen.getByRole("link", { name: "Name-only project link" }));
+  await waitFor(() => expect(ownedNamesake).toHaveAttribute("aria-current", "page"));
+  await waitFor(() =>
+    expect(screen.getByTestId("opened-project")).toHaveTextContent("null:true:true"),
+  );
+  expect(sharedLink).not.toHaveAttribute("aria-current");
+  expect(sharedLink).not.toHaveClass(activeHighlight[0]);
   fireEvent.doubleClick(ownedNamesake);
   const rename = screen.getByTestId("rename-project-inline-input");
   fireEvent.change(rename, { target: { value: "My renamed plan" } });
   fireEvent.keyDown(rename, { key: "Enter" });
   await screen.findByRole("button", { name: "My renamed plan" });
+  // With no owned namesake left, the name alone opens the shared project.
+  fireEvent.click(screen.getByRole("link", { name: "Name-only project link" }));
+  await waitFor(() => expect(sharedLink).toHaveAttribute("aria-current", "page"));
+  expect(sharedLink).toHaveClass(...activeHighlight);
+  await waitFor(() =>
+    expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`),
+  );
+  expect(screen.getByRole("button", { name: "My renamed plan" })).not.toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  fireEvent.click(sharedLink);
   expect(screen.getByTestId("opened-location")).toHaveTextContent(
     `/projects/Shared%20launch%20plan?projectId=${other.id}`,
   );
-  expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`);
+  await waitFor(() =>
+    expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`),
+  );
   shared = false;
   await act(async () => {
     await client.invalidateQueries();
