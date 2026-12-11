@@ -1654,6 +1654,49 @@ def codex_rejects_request_method(exc: CodexAppServerResponseError, method: str) 
     )
 
 
+# Newer turns may follow the turn a caller looks up.
+_RECENT_TURN_LOOKUP_LIMIT = 4
+
+
+async def read_turn_user_message_client_ids(
+    client: CodexAppServerClient, *, thread_id: str, turn_id: str
+) -> set[str] | None:
+    """
+    Read the client ids of the user messages Codex recorded in one recent turn.
+
+    :param client: Connected app-server client.
+    :param thread_id: Thread holding the turn, e.g. ``"thread_abc123"``.
+    :param turn_id: Turn to inspect, e.g. ``"turn_abc123"``.
+    :returns: Its ``userMessage.clientId`` values, or ``None`` when the turn or
+        its items are not among the thread's latest turns.
+    """
+    response = await client.request(
+        "thread/turns/list",
+        {
+            "threadId": thread_id,
+            "limit": _RECENT_TURN_LOOKUP_LIMIT,
+            "sortDirection": "desc",
+            "itemsView": "full",
+        },
+    )
+    result = response.get("result")
+    turns = result.get("data") if isinstance(result, dict) else None
+    for turn in turns if isinstance(turns, list) else []:
+        if not isinstance(turn, dict) or turn.get("id") != turn_id:
+            continue
+        items = turn.get("items")
+        if not isinstance(items, list):
+            return None
+        return {
+            item["clientId"]
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type") == "userMessage"
+            and isinstance(item.get("clientId"), str)
+        }
+    return None
+
+
 async def list_codex_model_options(
     client: CodexAppServerClient, *, include_hidden: bool = False
 ) -> list[_JsonObject]:

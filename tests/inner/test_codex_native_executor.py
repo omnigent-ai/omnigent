@@ -19,17 +19,21 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosedError, InvalidMessage
 
 import omnigent.inner.codex_native_executor as codex_native_executor
+from omnigent.harnesses.codex_native import forwarder as fwd
 from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_APP_SERVER_STOPPED,
     CODEX_STARTUP_PENDING_CODE,
     CodexNativeBridgeState,
+    CodexSteeredInput,
+    acknowledge_steered_input,
     clear_active_turn_id_if_matches,
     clear_bridge_startup_error,
     end_startup_pending,
     read_bridge_state,
     read_codex_config_effort,
     read_codex_config_model,
+    take_steered_inputs,
     update_active_turn_id,
     write_bridge_startup_error,
     write_bridge_startup_timeout,
@@ -48,6 +52,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.native.input_diagnostics import input_delivery_scope
+from tests.harnesses.codex_native.forwarder._support import _deliver_to_parent, _RecordingClient
 
 # A 1x1 transparent PNG, base64-encoded — a real decodable image small
 # enough to embed, used to prove image blocks are materialized to disk
@@ -1369,7 +1374,57 @@ def test_codex_delivery_records_input_and_accepted_native_turn(
         assert attrs["outcome"] == "rpc_accepted_missing_turn_id"
         assert state.active_turn_id == active_turn_id
         assert events[0].native_acceptance is None
+        if active_turn_id is not None:
+            # An unacknowledged steer leaves no record to deliver again.
+            take_steered_inputs(tmp_path, active_turn_id, interrupted=True)
+            assert not acknowledge_steered_input(tmp_path, "c" * 32, active_turn_id)
     assert "private prompt" not in json.dumps(attrs)
+
+
+@pytest.mark.parametrize("active_turn_id", [None, "turn_existing"])
+def test_accepted_codex_steer_is_kept_until_its_turn_ends(
+    active_turn_id: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An interrupt drops unread steers, so each accepted steer keeps a ``turn/start`` copy."""
+    _FakeCodexNativeClient.requests = []
+    _FakeCodexNativeClient.created = []
+    _FakeCodexNativeClient.next_turn = 1
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _FakeCodexNativeClient
+    )
+    _seed_bridge(tmp_path, active_turn_id=active_turn_id)
+    identity = {
+        "input_stable_id": "a" * 32,
+        "pending_id": "pending_" + "b" * 32,
+        "delivery_attempt_id": "c" * 32,
+        "input_enqueued_at_ms": 12345,
+    }
+    with input_delivery_scope(identity, response_id="resp_delivery"):
+        _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "change of plan")
+
+    [(method, params)] = [
+        request
+        for request in _FakeCodexNativeClient.requests
+        if request[0] in {"turn/start", "turn/steer"}
+    ]
+    assert params["clientUserMessageId"] == "c" * 32
+    if active_turn_id is None:
+        assert method == "turn/start"
+        assert take_steered_inputs(tmp_path, "turn_1", interrupted=True) == []
+        return
+    assert method == "turn/steer"
+    assert take_steered_inputs(tmp_path, "turn_steered", interrupted=True) == [
+        CodexSteeredInput(
+            turn_id="turn_steered",
+            client_message_id="c" * 32,
+            turn_start_params={
+                "threadId": "thread_123",
+                "input": params["input"],
+                "environments": [{"environmentId": "local", "cwd": str(Path.cwd())}],
+                "clientUserMessageId": "c" * 32,
+            },
+        )
+    ]
 
 
 def test_web_started_codex_turn_returns_without_waiting_for_terminal_event(
@@ -3409,6 +3464,84 @@ def test_steer_ack_does_not_restore_a_turn_completed_meanwhile(
     state = read_bridge_state(tmp_path)
     assert state is not None
     assert state.active_turn_id is None
+
+
+@pytest.mark.parametrize("receipt", ["dropped", "read", "unlisted"])
+def test_steer_interrupted_before_its_acknowledgement_is_delivered_once(
+    receipt: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The forwarder can handle Esc's interrupt before the steer's ack is recorded."""
+    client_message_id = "c" * 32
+    listed_turn = {
+        "id": "turn_0" if receipt == "unlisted" else "turn_a",
+        "items": [{"type": "userMessage", "clientId": client_message_id, "content": []}]
+        if receipt == "read"
+        else [],
+    }
+
+    class _InterruptBeforeAckClient(_FakeCodexNativeClient):
+        """Let the forwarder end the steered turn before acknowledging the steer."""
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "thread/turns/list":
+                type(self).requests.append((method, params))
+                return {"result": {"data": [listed_turn]}}
+            if method != "turn/steer":
+                return await super().request(method, params)
+            type(self).requests.append((method, params))
+            await _deliver_to_parent(
+                _RecordingClient(),
+                tmp_path,
+                fwd._CodexForwarderState(),
+                {
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread_123",
+                        "turn": {"id": "turn_a", "status": "interrupted"},
+                    },
+                },
+                codex_client=self,
+            )
+            return {"result": {"turnId": "turn_a"}}
+
+    _InterruptBeforeAckClient.requests = []
+    _InterruptBeforeAckClient.created = []
+    _InterruptBeforeAckClient.next_turn = 1
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _InterruptBeforeAckClient,
+    )
+    _seed_bridge(tmp_path, active_turn_id="turn_a")
+    with input_delivery_scope({"delivery_attempt_id": client_message_id}):
+        events = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "change of plan")
+
+    deliveries = [
+        (method, params)
+        for method, params in _InterruptBeforeAckClient.requests
+        if method in {"turn/start", "turn/steer"}
+    ]
+    [event] = events
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    if receipt == "unlisted":
+        assert isinstance(event, ExecutorError) and event.code == "codex_delivery_unconfirmed"
+        assert [method for method, _params in deliveries] == ["turn/steer"]
+    elif receipt == "read":
+        assert isinstance(event, TurnComplete) and event.native_acceptance is not None
+        assert [method for method, _params in deliveries] == ["turn/steer"]
+        assert event.native_acceptance.response_id == "codex_turn_a"
+        assert state.active_turn_id is None
+    else:
+        assert isinstance(event, TurnComplete) and event.native_acceptance is not None
+        (_, steer), (start_method, start) = deliveries
+        assert start_method == "turn/start"
+        assert start["input"] == steer["input"]
+        assert start["clientUserMessageId"] == client_message_id
+        assert event.native_acceptance.response_id == "codex_turn_1"
+        assert state.active_turn_id == "turn_1"
+    assert take_steered_inputs(tmp_path, "turn_a", interrupted=True) == []
 
 
 async def test_concurrent_steering_during_turn_start_is_not_dropped(

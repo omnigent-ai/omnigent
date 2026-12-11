@@ -33,6 +33,7 @@ from omnigent.harnesses.codex_native.app_server import (
     is_project_hooks_config_refusal,
     is_server_draining_error,
     is_stale_active_turn_error,
+    read_turn_user_message_client_ids,
     resolve_codex_effort_for_model,
 )
 from omnigent.harnesses.codex_native.bridge import (
@@ -43,9 +44,12 @@ from omnigent.harnesses.codex_native.bridge import (
     CODEX_STARTUP_PENDING_CODE,
     CodexNativeBridgeState,
     CodexStartupFailure,
+    CodexSteeredInput,
+    acknowledge_steered_input,
     cancel_pending_mcp_startup,
     clear_active_turn_id_if_matches,
     clear_pending_shell_command,
+    discard_steered_input,
     mark_shell_command_pending,
     mcp_startup_waiting_detail,
     mirror_applied_codex_settings,
@@ -60,6 +64,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_unmirrored_codex_settings,
     reconcile_shell_command_state,
     record_acknowledged_turn_id,
+    record_steered_input,
 )
 from omnigent.harnesses.codex_native.shell_input import (
     native_shell_command_is_authorized,
@@ -132,6 +137,12 @@ _CODEX_COMPACTING_FAILURE = CodexStartupFailure(
     title="Codex is compacting",
     remediation="Wait for compaction to finish, then send your message again.",
 )
+_CODEX_STEER_INTERRUPTED_FAILURE = CodexStartupFailure(
+    message="Codex stopped the turn before reading this message, so it was not delivered.",
+    code="codex_steer_interrupted",
+    title="Codex stopped the turn",
+    remediation="Send your message again.",
+)
 _CODEX_PROVIDER_CHANGED_FAILURE = CodexStartupFailure(
     message="Codex rejected this message because the conversation's model provider "
     "differs from, or is missing in, its current configuration.",
@@ -193,6 +204,10 @@ class _CodexNativeInputUndelivered(RuntimeError):
         self.failure = failure
         self.preserve_session = preserve_session
         super().__init__(failure.message)
+
+
+class _CodexSteerInterrupted(_CodexNativeInputUndelivered):
+    """Codex interrupted the steered turn before reading the input."""
 
 
 class _CodexNativeSettingsUpdateFailed(RuntimeError):
@@ -499,6 +514,12 @@ async def _read_native_delivery_receipt(
     return None
 
 
+def _turn_input_client_message_id() -> str | None:
+    """:returns: The id Codex echoes as ``userMessage.clientId`` for this input, if any."""
+    value = current_input_attributes().get("delivery_attempt_id")
+    return value if isinstance(value, str) and value else None
+
+
 async def _native_delivery_request_once(
     client: CodexAppServerClient,
     method: _NativeDeliveryMethod,
@@ -517,11 +538,9 @@ async def _native_delivery_request_once(
     # Only turn input carries an idempotency key; a shell command's receipt has
     # no userMessage item, so a lost shell ack stays ambiguous without a probe.
     client_message_id = (
-        current_input_attributes().get("delivery_attempt_id")
-        if method in ("turn/start", "turn/steer")
-        else None
+        _turn_input_client_message_id() if method in ("turn/start", "turn/steer") else None
     )
-    if isinstance(client_message_id, str) and client_message_id and thread_id == state.thread_id:
+    if client_message_id is not None and thread_id == state.thread_id:
         params = {**params, "clientUserMessageId": client_message_id}
     else:
         client_message_id = None
@@ -692,6 +711,22 @@ async def _start_codex_turn(
     )
 
 
+def _turn_start_params(
+    state: CodexNativeBridgeState, input_items: list[dict[str, object]]
+) -> dict[str, object]:
+    """Build ``turn/start`` params that run *input_items* in the session's local environment."""
+    return {
+        "threadId": state.thread_id,
+        "input": input_items,
+        "environments": [
+            {
+                "environmentId": "local",
+                "cwd": state.cwd or str(Path.cwd()),
+            }
+        ],
+    }
+
+
 async def _request_codex_turn_start(
     client: CodexAppServerClient,
     bridge_dir: Path,
@@ -710,16 +745,7 @@ async def _request_codex_turn_start(
     response = await _native_delivery_request(
         client,
         "turn/start",
-        {
-            "threadId": state.thread_id,
-            "input": input_items,
-            "environments": [
-                {
-                    "environmentId": "local",
-                    "cwd": state.cwd or str(Path.cwd()),
-                }
-            ],
-        },
+        _turn_start_params(state, input_items),
         state,
         bridge_dir=bridge_dir,
     )
@@ -745,36 +771,95 @@ async def _steer_codex_turn(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
 ) -> NativeTurnAcceptance | None:
-    """Steer one bridge-recorded active Codex turn."""
+    """
+    Steer one bridge-recorded active Codex turn.
+
+    :raises _CodexSteerInterrupted: When the turn was interrupted before
+        Codex read the input and before its acknowledgement was recorded.
+    """
     assert state.active_turn_id is not None
-    response = await _native_delivery_request(
-        client,
-        "turn/steer",
-        {
-            "threadId": state.thread_id,
-            "expectedTurnId": state.active_turn_id,
-            "input": input_items,
-        },
-        state,
-        bridge_dir=bridge_dir,
-    )
+    client_message_id = _turn_input_client_message_id()
+    if client_message_id is not None:
+        # Recorded before sending, so an interrupt that beats the acknowledgement is noticed.
+        record_steered_input(
+            bridge_dir,
+            CodexSteeredInput(
+                turn_id=state.active_turn_id,
+                client_message_id=client_message_id,
+                turn_start_params={
+                    **_turn_start_params(state, input_items),
+                    "clientUserMessageId": client_message_id,
+                },
+                status="sent",
+            ),
+        )
+    try:
+        response = await _native_delivery_request(
+            client,
+            "turn/steer",
+            {
+                "threadId": state.thread_id,
+                "expectedTurnId": state.active_turn_id,
+                "input": input_items,
+            },
+            state,
+            bridge_dir=bridge_dir,
+        )
+    except BaseException:
+        if client_message_id is not None:
+            discard_steered_input(bridge_dir, client_message_id)
+        raise
     result = _json_object(response.get("result")) if response is not None else None
     turn_id = result.get("turnId") if result is not None else None
-    if isinstance(turn_id, str) and turn_id:
-        if record_acknowledged_turn_id(bridge_dir, state, turn_id):
-            _logger.info("Codex native steered active turn: turn_id=%s", turn_id)
-        else:
-            _logger.info(
-                "Codex native steer acknowledged after the active turn changed: turn_id=%s",
-                turn_id,
-            )
-
-        return NativeTurnAcceptance(
-            session_id=state.session_id,
-            thread_id=state.thread_id,
-            response_id=f"codex_{turn_id}",
+    if not isinstance(turn_id, str) or not turn_id:
+        if client_message_id is not None:
+            discard_steered_input(bridge_dir, client_message_id)
+        return None
+    if record_acknowledged_turn_id(bridge_dir, state, turn_id):
+        _logger.info("Codex native steered active turn: turn_id=%s", turn_id)
+    else:
+        _logger.info(
+            "Codex native steer acknowledged after the active turn changed: turn_id=%s",
+            turn_id,
         )
-    return None
+    if client_message_id is not None and acknowledge_steered_input(
+        bridge_dir, client_message_id, turn_id
+    ):
+        await _raise_if_interrupted_steer_unread(
+            client, state=state, turn_id=turn_id, client_message_id=client_message_id
+        )
+    return NativeTurnAcceptance(
+        session_id=state.session_id,
+        thread_id=state.thread_id,
+        response_id=f"codex_{turn_id}",
+    )
+
+
+async def _raise_if_interrupted_steer_unread(
+    client: CodexAppServerClient,
+    *,
+    state: CodexNativeBridgeState,
+    turn_id: str,
+    client_message_id: str,
+) -> None:
+    """
+    Report a steer its interrupted turn dropped before Codex read it.
+
+    :raises _CodexSteerInterrupted: When the turn's items lack the input.
+    :raises InjectionDeliveryAmbiguous: When the turn's items are unavailable,
+        so a re-delivery could duplicate a message Codex read.
+    """
+    try:
+        async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
+            read_client_ids = await read_turn_user_message_client_ids(
+                client, thread_id=state.thread_id, turn_id=turn_id
+            )
+    except (TimeoutError, OSError, RuntimeError, WebSocketException) as exc:
+        raise InjectionDeliveryAmbiguous(f"interrupted turn {turn_id} unreadable") from exc
+    if read_client_ids is None:
+        raise InjectionDeliveryAmbiguous(f"interrupted turn {turn_id} items unavailable")
+    if client_message_id not in read_client_ids:
+        raise _CodexSteerInterrupted(_CODEX_STEER_INTERRUPTED_FAILURE, preserve_session=True)
 
 
 # Bound reconciliation after shell submission before releasing the injection lock.
@@ -1037,6 +1122,11 @@ async def _inject_codex_turn_once(
     except CodexAppServerResponseError as error:
         if not is_stale_active_turn_error(error):
             raise
+    except _CodexSteerInterrupted:
+        _logger.info(
+            "Codex native steer was dropped by interrupted turn %s; delivering it again",
+            expected_turn_id,
+        )
 
     # Codex authoritatively says A is no longer the active turn (it ended, or a
     # newer turn B replaced it). Clear A only if it is still the bridge's value;
