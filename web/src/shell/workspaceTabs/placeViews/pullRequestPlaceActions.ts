@@ -79,11 +79,14 @@ export function pullRequestViewChanged(
   return { type: "navigate", place: next, replace };
 }
 
-/** `place`, keeping the list beside it when `current` shows one. */
+/** `place`, keeping the list beside it when `current` shows one, and the app's tab as the app. */
 function withListOf(current: PullRequestPlace, place: PullRequestPlace): PullRequestPlace {
-  return current.kind === "pull" && current.list && place.kind === "pull"
-    ? { ...place, list: true }
-    : place;
+  if (current.kind !== "pull" || place.kind !== "pull") return place;
+  return {
+    ...place,
+    ...(current.list ? { list: true as const } : {}),
+    ...(current.app ? { app: true as const } : {}),
+  };
 }
 
 /**
@@ -104,7 +107,8 @@ export function listedPullRequestChosen(current: PullRequestPlace, url: string):
     viewForChosenPullRequest(url, chosenPullRequestSection(current)),
   );
   if (chosen.kind !== "pull") return NONE;
-  return { type: "navigate", place: { ...chosen, list: true }, replace: false };
+  const app = current.kind === "pull" && current.app ? { app: true as const } : {};
+  return { type: "navigate", place: { ...chosen, list: true, ...app }, replace: false };
 }
 
 /** A pull request's tab opened on its own gains the list beside it, in place. */
@@ -162,6 +166,7 @@ export function shownPullRequestPlace(place: PullRequestPlace): PullRequestPlace
   if (place.kind !== "pull") return place;
   const shown: PullRequestPlace = { kind: "pull", url: place.url, view: place.view };
   if (place.list) shown.list = true;
+  if (place.app) shown.app = true;
   if (place.commit !== undefined && place.view === "commits") shown.commit = place.commit;
   if (showsFileCursor(place)) shown.path = place.path;
   return shown;

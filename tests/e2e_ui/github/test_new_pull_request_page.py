@@ -994,6 +994,13 @@ def test_the_pull_requests_app_opens_the_sessions_only_pull_request(
         page.screenshot(path=str(tmp_path / "only-pull-request-dark.png"))
         page.emulate_media(color_scheme="light")
         expect(header_link.filter(visible=True)).to_have_count(1)
+        # Still the app: opening it again selects this tab rather than adding one.
+        strip_tabs = sidebar.get_by_role("tablist", name="Workspace tabs").get_by_role("tab")
+        tab_count = strip_tabs.count()
+        assert tab_count > 0
+        _open_pull_requests_app(page)
+        expect(strip_tabs).to_have_count(tab_count)
+        expect(header_link.filter(visible=True)).to_have_count(1)
         # Asked for, the list stays the list, and still after a reload.
         sidebar.get_by_role("button", name="Pull requests", exact=True).click()
         expect(rows).to_have_count(1, timeout=30_000)

@@ -245,8 +245,12 @@ function useOnlyPullRequestOpens(
   if (!listing) decided.current = undefined;
   else if (decided.current === undefined) {
     if (!reads || query.isError) decided.current = null;
-    else if (query.data)
-      decided.current = onlyLinkedPullRequest(query.data.prs.map((pr) => pr.url));
+    // A list the server hasn't imported in full may hold more: it stays the list.
+    else if (query.data) {
+      decided.current = query.data.synced
+        ? onlyLinkedPullRequest(query.data.prs.map((pr) => pr.url))
+        : null;
+    }
   }
   const only = listing ? decided.current : undefined;
   const latestNavigate = useRef(onNavigate);
@@ -254,7 +258,7 @@ function useOnlyPullRequestOpens(
   useEffect(() => {
     if (!only) return;
     latestNavigate.current(
-      { kind: "pull", url: only, view: "summary", list: true },
+      { kind: "pull", url: only, view: "summary", list: true, app: true },
       { replace: true },
     );
   }, [only]);

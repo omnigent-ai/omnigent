@@ -79,6 +79,7 @@ vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequest
 // The session's PRs as the server lists them: each read answers `urls`, or waits while unset.
 const sessionPrs = vi.hoisted(() => ({
   urls: undefined as string[] | undefined,
+  synced: true,
   reads: 0,
   answer: null as ((urls: string[]) => void) | null,
 }));
@@ -87,7 +88,10 @@ vi.mock("@/hooks/useSessionPullRequests", async (importOriginal) => ({
   storesSessionPullRequests: () => true,
   fetchSessionPullRequests: () => {
     sessionPrs.reads += 1;
-    const toList = (urls: string[]) => ({ prs: urls.map((url) => ({ url })), synced: true });
+    const toList = (urls: string[]) => ({
+      prs: urls.map((url) => ({ url })),
+      synced: sessionPrs.synced,
+    });
     if (sessionPrs.urls) return Promise.resolve(toList(sessionPrs.urls));
     return new Promise((resolve) => {
       sessionPrs.answer = (urls) => resolve(toList(urls));
@@ -229,6 +233,7 @@ beforeEach(() => {
   pullRequestsV2.on = false;
   sessionPrs.urls = undefined;
   sessionPrs.reads = 0;
+  sessionPrs.synced = true;
   sessionPrs.answer = null;
   newPage.props = null;
   window.localStorage.clear();
@@ -624,7 +629,8 @@ describe("which pull request page a tab shows", () => {
 
 describe("the Pull Requests app with the session's only pull request", () => {
   const ONLY = "https://github.com/acme/app/pull/7";
-  const opened = { kind: "pull", url: ONLY, view: "summary", list: true };
+  // Still the app, so opening the app again finds this tab.
+  const opened = { kind: "pull", url: ONLY, view: "summary", list: true, app: true };
 
   beforeEach(() => {
     pullRequestsV2.on = true;
@@ -662,6 +668,14 @@ describe("the Pull Requests app with the session's only pull request", () => {
     await waitFor(() => expect(sessionPrs.reads).toBe(2));
     expect(onNavigate).not.toHaveBeenCalled();
     expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+  });
+
+  it("keeps the list while the server's list isn't imported in full", async () => {
+    sessionPrs.urls = [ONLY];
+    sessionPrs.synced = false;
+    const { onNavigate } = renderView({ kind: "pulls" });
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
   });
 
   it("keeps a list the person asked for, without reading the session's PRs", () => {

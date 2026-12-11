@@ -166,7 +166,12 @@ export function pullRequestSectionChosen(
   if (section === current.view) return NONE;
   return {
     type: "navigate",
-    place: { kind: "pull", url: current.url, view: section },
+    place: {
+      kind: "pull",
+      url: current.url,
+      view: section,
+      ...(current.app ? { app: true as const } : {}),
+    },
     replace: false,
   };
 }

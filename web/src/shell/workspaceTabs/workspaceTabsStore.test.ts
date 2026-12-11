@@ -1943,3 +1943,77 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expectInvariant(store);
   });
 });
+
+describe("the Pull Requests app on the session's only pull request", () => {
+  const ONLY = "https://github.com/o/r/pull/7";
+  const appOnOnly: WorkspacePlace = {
+    kind: "pull",
+    url: ONLY,
+    view: "summary",
+    list: true,
+    app: true,
+  };
+  const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
+  /** The place `id` reloads with, from the last save. */
+  const savedPlace = (save: ReturnType<typeof makeStore>["save"], id: string) => {
+    const saved = parseSessionState(JSON.parse(JSON.stringify(save.mock.lastCall![0])));
+    const tab = saved?.tabs.find((each) => each.id === id);
+    return tab && "place" in tab ? tab.place : undefined;
+  };
+
+  it("is still the app: opening the app again, by ⌘K or a New tab, finds its tab", async () => {
+    const { store, save } = makeStore({ initial: initial([files, pulls, blank], "P") });
+    await store.navigate("P", appOnOnly, { replace: true });
+    for (let time = 0; time < 2; time += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- each open follows the one before
+      const opened = await store.open(
+        { place: { kind: "pulls" } },
+        { opener: "user", disposition: "focus" },
+      );
+      expect(opened).toMatchObject({ ok: true, tabId: "P", created: false });
+    }
+    expect(store.fillNewTab("N", { kind: "pulls" })).toBe("P");
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "P"]);
+    // It reloads as the app.
+    expect(savedPlace(save, "P")).toEqual(appOnOnly);
+  });
+
+  it("keeps a pull request opened on its own apart from the app", async () => {
+    const { store } = makeStore({ initial: initial([files, pulls], "P") });
+    await store.navigate("P", appOnOnly, { replace: true });
+    const opened = await store.open(
+      { place: { kind: "pull", url: ONLY, view: "summary" } },
+      { opener: "user", disposition: "focus" },
+    );
+    expect(opened).toMatchObject({ ok: true, created: true });
+  });
+
+  it.each([
+    ["an unchosen list in another tab", initial([files, pulls], "F"), false],
+    ["the unchosen list on screen", initial([files, pulls], "P"), false],
+    ["the app's tab on its only pull request", initial([files, pulls], "F"), true],
+  ])(
+    "shows the list asked for from %s, marked so in its visit and its save",
+    async (_case, state, onOnly) => {
+      const { store, save } = makeStore({ initial: state });
+      if (onOnly) {
+        await store.navigate("P", appOnOnly, { replace: true });
+        store.select("F");
+      }
+      const visits = store.history.serialize().visits.length;
+      await store.open(
+        { place: { kind: "pulls", chosen: true } },
+        { opener: "user", disposition: "focus" },
+      );
+      const chosen = { kind: "pulls", chosen: true };
+      expect(store.selectedTabId()).toBe("P");
+      expect(store.findTab("P")?.place).toEqual(chosen);
+      expect(currentVisit(store.history.state)?.place).toEqual(chosen);
+      // The list on screen is marked in place, with no step of its own.
+      if (state.selectedTabId === "P")
+        expect(store.history.serialize().visits).toHaveLength(visits);
+      expect(savedPlace(save, "P")).toEqual(chosen);
+      expectInvariant(store);
+    },
+  );
+});
