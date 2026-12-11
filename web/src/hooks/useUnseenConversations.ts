@@ -183,13 +183,13 @@ async function putReadState(
         signal,
       },
     );
+    if (!response.ok) {
+      if (failedAction && !signal.aborted) showActionFailed(failedAction, response);
+      return;
+    }
   } catch (error) {
     // Superseded: the newer write reports for itself. Network/auth errors keep local state.
     if (failedAction && !signal.aborted) showActionFailed(failedAction, error);
-    return;
-  }
-  if (!response.ok) {
-    if (failedAction && !signal.aborted) showActionFailed(failedAction, response);
     return;
   }
   try {
