@@ -16,6 +16,7 @@ from typing import Any
 import zstandard
 from sqlalchemy import (
     LargeBinary,
+    Select,
     asc,
     delete,
     select,
@@ -369,6 +370,31 @@ def _without_factory(config: dict[str, Any] | None) -> dict[str, Any] | None:
     return {key: value for key, value in config.items() if key != FACTORY_CONFIG_KEY}
 
 
+def owner_page_statement(
+    dialect_name: str,
+    *,
+    user_id: str | None,
+    limit: int | None,
+    after: tuple[int, str] | None,
+) -> Select[tuple[SqlProject]]:
+    """Select the owner's projects after ``(created_at, id)``, up to ``limit`` if given.
+
+    Seeks ``ix_projects_user_id`` on ``(workspace_id, user_id)`` and walks it in
+    ``created_at, id`` order, so a limited page examines ``O(limit)`` rows.
+    """
+    stmt = (
+        select(SqlProject)
+        .where(SqlProject.workspace_id == current_workspace_id())
+        .where(SqlProject.user_id == user_id)
+    )
+    if after is not None:
+        stmt = stmt.where(
+            keyset_after(dialect_name, (SqlProject.created_at, SqlProject.id), after)
+        )
+    stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id))
+    return stmt if limit is None else stmt.limit(limit)
+
+
 def project_entity(row: SqlProject) -> Project:
     """
     Convert a :class:`SqlProject` ORM row to a :class:`Project`.
@@ -712,25 +738,10 @@ class SqlAlchemyProjectStore(ProjectStore):
         limit: int | None,
         after: tuple[int, str] | None,
     ) -> builtins.list[SqlProject]:
-        """Read the owner's rows after ``(created_at, id)``, up to ``limit`` if given.
-
-        Seeks ``ix_projects_user_id`` on ``(workspace_id, user_id)`` and walks
-        it in ``created_at, id`` order, so a page examines ``O(limit)`` rows.
-        """
-        stmt = (
-            select(SqlProject)
-            .where(SqlProject.workspace_id == current_workspace_id())
-            .where(SqlProject.user_id == user_id)
+        """Read the owner's rows after ``(created_at, id)``, up to ``limit`` if given."""
+        stmt = owner_page_statement(
+            self._engine.dialect.name, user_id=user_id, limit=limit, after=after
         )
-        if after is not None:
-            stmt = stmt.where(
-                keyset_after(
-                    self._engine.dialect.name, (SqlProject.created_at, SqlProject.id), after
-                )
-            )
-        stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id))
-        if limit is not None:
-            stmt = stmt.limit(limit)
         return list(session.execute(stmt).scalars())
 
     def list(self, *, user_id: str | None) -> builtins.list[Project]:

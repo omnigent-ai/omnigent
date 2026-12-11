@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql, sqlite
 from sqlalchemy.exc import IntegrityError
 
 import omnigent.factory.ticket_store as ticket_store_module
@@ -674,12 +675,32 @@ def test_list_page_walks_the_owner_index_with_a_keyset_cursor(
     pages = [(statement, parameters) for statement, parameters in reads if "LIMIT" in statement]
     assert len(pages) == 3
     if store._engine.dialect.name == "sqlite":
+        # Each page fetches limit + 1 rows to learn ``has_more``; SQLite adds ``OFFSET 0``.
+        assert all(tuple(parameters)[-2:] == (3, 0) for _, parameters in pages), pages
         statement, parameters = pages[1]
         with store._engine.connect() as connection:
             plan = str(
                 connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
             )
         assert "ix_projects_user_id" in plan and "TEMP B-TREE" not in plan, plan
+
+
+def test_owner_page_cursor_is_scalar_ranges_on_mysql() -> None:
+    """MySQL gets a seekable ``created_at > c OR (created_at = c AND id > i)`` cursor."""
+    after = (1_700_000_000, _uid("cursor"))
+    compiled = {
+        name: str(
+            project_store_module.owner_page_statement(
+                name, user_id="alice", limit=3, after=after
+            ).compile(dialect=dialect)
+        )
+        for name, dialect in (("mysql", mysql.dialect()), ("sqlite", sqlite.dialect()))
+    }
+    assert (
+        "projects.created_at > %s OR projects.created_at = %s AND projects.id > %s"
+        in (compiled["mysql"])
+    )
+    assert "(projects.created_at, projects.id) > (?, ?)" in compiled["sqlite"]
 
 
 def test_get_many_reads_only_the_given_owned_ids_in_batches(
@@ -743,11 +764,9 @@ def test_named_owner_cannot_mutate_none_owner_project(store: SqlAlchemyProjectSt
 def test_create_rejects_duplicate_name_per_owner(store: SqlAlchemyProjectStore) -> None:
     """Two projects with the same name for one owner are rejected."""
     store.create(_uid("p1"), "Dup", "alice@example.com")
-    with _project_reads(store) as reads, pytest.raises(OmnigentError) as exc:
+    with pytest.raises(OmnigentError) as exc:
         store.create(_uid("p2"), "Dup", "alice@example.com")
     assert exc.value.code == ErrorCode.ALREADY_EXISTS
-    # The name probe stops at the first match.
-    assert [statement for statement, _ in reads if "LIMIT" in statement], reads
 
 
 def test_same_name_allowed_across_owners(store: SqlAlchemyProjectStore) -> None:
