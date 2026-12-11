@@ -21,6 +21,7 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import project_config_view
@@ -73,8 +74,23 @@ def _to_response(
 
 
 def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str, Any]]:
-    """Convert several projects; run in a thread, since opening a seal may call a key service."""
-    return [_to_response(project, open_settings=open_settings) for project in projects]
+    """Convert several projects; run in a thread, since opening a seal may call a key service.
+
+    A project whose sealed Factory settings cannot be opened is listed without them, so one
+    key failure does not fail the whole list.
+    """
+    responses: list[dict[str, Any]] = []
+    for project in projects:
+        try:
+            responses.append(_to_response(project, open_settings=open_settings))
+        except (EnvelopeCipherUnavailableError, EnvelopeDecodeError) as exc:
+            _logger.warning(
+                "Listed project %s without its Factory settings: %s",
+                project.id,
+                type(exc).__name__,
+            )
+            responses.append(_to_response(project, open_settings=False))
+    return responses
 
 
 def _opens_settings(request: Request, user_id: str | None) -> bool:

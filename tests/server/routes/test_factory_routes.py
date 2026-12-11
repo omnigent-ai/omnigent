@@ -1244,6 +1244,36 @@ async def test_an_owner_with_factory_off_lists_without_opening_sealed_settings(
 
 
 @pytest.mark.asyncio
+async def test_a_list_survives_one_sealed_projects_key_failure(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A key failure on one sealed project lists that project without its Factory settings;
+    a plain project and a healthy Factory project still list in full."""
+    client, _provider, _app = await server("factory")
+    plain = await client.post("/v1/projects", json={"name": "Plain list"}, headers=AS_ALICE)
+    assert plain.status_code == 200, plain.text
+    broken_id = await _project(client, db_uri)
+    await _set_mandate(client, broken_id, "Broken.")
+    healthy_id = await _project(client, db_uri)
+    await _set_mandate(client, healthy_id, "Healthy.")
+    clear_opened_settings_cache()
+    # Warm only the healthy project, so the broken one misses when the key service fails.
+    await _view(client, healthy_id)
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        listed = await client.get("/v1/projects", headers=AS_ALICE)
+    finally:
+        key_service.fail_decrypt = False
+    assert listed.status_code == 200, listed.text
+    entries = {entry["id"]: entry for entry in listed.json()["data"]}
+    assert "factory" not in entries[plain.json()["id"]]["config"]
+    assert entries[broken_id]["config"]["factory"] == {"enabled": True}
+    assert entries[healthy_id]["config"]["factory"]["mandate"] == "Healthy."
+    assert key_service.decrypts == 1
+
+
+@pytest.mark.asyncio
 async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_key_call(
     server: Any, db_uri: str, key_service: _CountingKeyService
 ) -> None:
