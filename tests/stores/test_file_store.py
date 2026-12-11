@@ -62,28 +62,27 @@ def test_create_with_caller_chosen_id(file_store: SqlAlchemyFileStore) -> None:
     assert fetched.filename == "copy.png"
 
 
-def test_shared_image_uploads_share_bytes_and_the_first_takes_their_key(
+def test_a_free_preferred_id_is_taken_and_every_file_keeps_its_own_bytes(
     file_store: SqlAlchemyFileStore,
 ) -> None:
-    blob_key = "5b2f8f0f36cd08e10b2f3a89ab6a41d7"
+    preferred = "5b2f8f0f36cd08e10b2f3a89ab6a41d7"
 
-    def upload() -> StoredFile:
-        return file_store.create_shared_image(
+    def create() -> StoredFile:
+        return file_store.create_with_preferred_id(
             filename="image.png",
             bytes=32,
             content_type="image/png",
             session_id=_SID,
-            blob_key=blob_key,
+            file_id=preferred,
         )
 
-    first, second = upload(), upload()
-
-    assert first.id == blob_key
-    assert second.id != blob_key
-    assert first.blob_key == second.blob_key == blob_key
+    first, second = create(), create()
     assert file_store.delete(first.id, session_id=_SID)
-    assert not file_store.is_blob_key_orphaned(blob_key)
-    assert upload().id == blob_key
+    third = create()
+
+    assert [first.id, third.id] == [preferred, preferred]
+    assert second.id != preferred
+    assert len({first.blob_key, second.blob_key, third.blob_key}) == 3
 
 
 def test_source_metadata_round_trips(file_store: SqlAlchemyFileStore) -> None:

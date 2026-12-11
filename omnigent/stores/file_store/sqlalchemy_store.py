@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import builtins
+import functools
 import json
 from typing import Any
 
 from sqlalchemy import Engine, asc, desc, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
@@ -195,34 +197,29 @@ class SqlAlchemyFileStore(FileStore):
 
         return run_write_transaction(self._session_immediate, "insert_file", write)
 
-    def create_shared_image(
+    def create_with_preferred_id(
         self,
         filename: str,
         bytes: int,
         content_type: str,
         session_id: str,
-        blob_key: str,
+        file_id: str,
         source_metadata: dict[str, Any] | None = None,
     ) -> StoredFile:
-        created_at = now_epoch()
-        encoded_metadata = json.dumps(source_metadata) if source_metadata is not None else None
-
-        def write(session: Session) -> StoredFile:
-            first = session.get(SqlFile, (current_workspace_id(), blob_key)) is None
-            row = SqlFile(
-                id=blob_key if first else generate_file_id(),
-                created_at=created_at,
-                filename=filename,
-                bytes=bytes,
-                content_type=content_type,
-                session_id=session_id,
-                blob_key=blob_key,
-                source_metadata=encoded_metadata,
-            )
-            session.add(row)
-            return _to_entity(row)
-
-        return run_write_transaction(self._session_immediate, "insert_shared_image", write)
+        create = functools.partial(
+            self.create,
+            filename,
+            bytes,
+            content_type,
+            session_id,
+            blob_key=generate_file_id(),
+            source_metadata=source_metadata,
+        )
+        try:
+            return create(file_id=file_id)
+        except IntegrityError:
+            # The id is taken, possibly by a concurrent insert.
+            return create()
 
     def is_blob_key_orphaned(self, blob_key: str) -> bool:
         """

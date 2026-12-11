@@ -2439,7 +2439,7 @@ def register_resources_routes(
         # all spend the same remaining allowance.
         attachment_lock = (
             _attachment_upload_lock(session_id)
-            if filesystem_required or native_image
+            if filesystem_required
             else contextlib.nullcontext()
         )
         async with attachment_lock:
@@ -2515,13 +2515,13 @@ def register_resources_routes(
             def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
                 if native_image:
                     # Claude Code's transcript returns these bytes; the host finds them by hash.
-                    stored = files.create_shared_image(
+                    stored = files.create_with_preferred_id(
                         session_id=session_id,
                         filename=filename,
                         bytes=len(content),
                         content_type=content_type,
                         source_metadata=source_metadata,
-                        blob_key=image_file_id(session_id, content),
+                        file_id=image_file_id(session_id, content),
                     )
                 else:
                     stored = files.create(
@@ -2533,8 +2533,6 @@ def register_resources_routes(
                     )
                 blob_key = stored.blob_key or stored.id
                 try:
-                    # Written even when shared bytes exist: deleting their last other copy
-                    # can remove them before this row is saved.
                     blobs.put(blob_key, content)
                 except Exception as exc:
                     # Release quota before another upload can acquire the session lock.
@@ -2548,8 +2546,7 @@ def register_resources_routes(
                             exc_info=True,
                         )
                     try:
-                        if not native_image or files.is_blob_key_orphaned(blob_key):
-                            blobs.delete(blob_key)
+                        blobs.delete(blob_key)
                     except Exception:
                         _logger.warning(
                             "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",

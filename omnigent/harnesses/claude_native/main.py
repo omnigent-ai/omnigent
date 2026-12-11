@@ -7156,8 +7156,12 @@ def _claude_user_content_from_api_blocks(
     """
     Convert Omnigent user message blocks into Claude message content.
 
-    Images retain native image blocks. Files use cached filesystem references.
-    Missing attachments remain visible as could-not-load markers.
+    Images recorded for native delivery ride the transcript as image blocks.
+    Other attachment blocks (``input_image`` / ``input_file``) cannot ride the
+    transcript as bytes; resolved ones are re-materialized in the
+    session attachment cache and referenced by an ``[Attached: <path>]`` line, and
+    unresolved ones surface as a visible could-not-load marker — never a
+    silent drop.
 
     Historical resize notices are not replayed; live submissions supply hook context.
 
@@ -7182,7 +7186,19 @@ def _claude_attachment_blocks_from_api_content(
     content: object,
     bridge_dir: Path,
 ) -> list[_JsonObject]:
-    """Restore native images and filesystem references; keep missing attachments visible."""
+    """
+    Re-materialize attachment blocks for the transcript.
+
+    Images recorded for native delivery become image blocks. Other attachments
+    use the same session attachment cache as live turns and become text
+    references. Missing bytes yield a visible could-not-load placeholder
+    instead of disappearing from history.
+
+    :param content: Omnigent content array, e.g.
+        ``[{"type": "input_image", "image_url": "data:image/png;..."}]``.
+    :param bridge_dir: Session bridge path identifying the attachment cache.
+    :returns: Claude ``image`` and ``{"type": "text", "text": ...}`` blocks.
+    """
     from omnigent.inner.native_attachments import attachment_reference_line, claude_image_data
 
     if not isinstance(content, list):

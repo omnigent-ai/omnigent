@@ -116,10 +116,11 @@ def decode_data_uri(uri: str) -> tuple[bytes, str] | None:
 
 
 def claude_image_data(block: Mapping[str, object]) -> DataUri | None:
-    """Return the data URI of an image Claude Code attaches natively, or ``None``."""
+    """Return the data URI of an image recorded for native delivery, or ``None``."""
     image_url = block.get("image_url")
     if (
         block.get("type") != "input_image"
+        or block.get(DELIVERY_KEY) != NATIVE_IMAGE_DELIVERY
         or not isinstance(image_url, str)
         or not image_url.startswith("data:")
     ):

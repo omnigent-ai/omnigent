@@ -2608,7 +2608,7 @@ def _attach_claude_images(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("flag", "claude"), [(True, True), (False, True), (True, False)])
-async def test_claude_session_images_share_bytes_while_the_flag_is_on(
+async def test_claude_session_images_are_native_while_the_flag_is_on(
     file_app: FastAPI,
     file_conv_store: _ConversationStore,
     file_client: httpx.AsyncClient,
@@ -2627,10 +2627,8 @@ async def test_claude_session_images_share_bytes_while_the_flag_is_on(
 
     assert first.status_code == second.status_code == 201
     first_file = file_store.get(first.json()["id"])
-    second_file = file_store.get(second.json()["id"])
     native = flag and claude
     assert (first_file.id == image_file_id(_IMAGE_SESSION, b"image-bytes")) is native
-    assert (first_file.blob_key == second_file.blob_key) is native
     assert first_file.source_metadata == ({"delivery": "native_image"} if native else None)
     listed = await file_client.get(path)
     assert len(listed.json()["data"]) == 2
@@ -2639,7 +2637,7 @@ async def test_claude_session_images_share_bytes_while_the_flag_is_on(
 
 
 @pytest.mark.asyncio
-async def test_shared_images_stay_in_their_session(
+async def test_native_image_ids_stay_in_their_session(
     file_app: FastAPI, file_conv_store: _ConversationStore, file_client: httpx.AsyncClient
 ) -> None:
     sessions = (_IMAGE_SESSION, _OTHER_IMAGE_SESSION)
@@ -2663,24 +2661,7 @@ async def test_shared_images_stay_in_their_session(
 
 
 @pytest.mark.asyncio
-async def test_shared_image_bytes_outlive_a_deleted_copy(
-    file_app: FastAPI, file_conv_store: _ConversationStore, file_client: httpx.AsyncClient
-) -> None:
-    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
-    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
-    files = {"file": ("image.png", b"image-bytes", "image/png")}
-    first = await file_client.post(path, files=files)
-    second = await file_client.post(path, files=files)
-
-    deleted = await file_client.delete(f"{path}/{first.json()['id']}")
-
-    assert deleted.status_code == 200
-    content = await file_client.get(f"{path}/{second.json()['id']}/content")
-    assert content.content == b"image-bytes"
-
-
-@pytest.mark.asyncio
-async def test_a_shared_upload_keeps_its_bytes_when_their_last_copy_is_deleted_meanwhile(
+async def test_a_reupload_keeps_its_bytes_when_a_delete_of_the_same_image_finishes_late(
     file_app: FastAPI,
     file_conv_store: _ConversationStore,
     file_client: httpx.AsyncClient,
@@ -2691,25 +2672,51 @@ async def test_a_shared_upload_keeps_its_bytes_when_their_last_copy_is_deleted_m
     path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
     files = {"file": ("image.png", b"image-bytes", "image/png")}
     first = await file_client.post(path, files=files)
-    entered, release = threading.Event(), threading.Event()
-    create = file_store.create_shared_image
+    checked, release = threading.Event(), threading.Event()
+    is_blob_key_orphaned = file_store.is_blob_key_orphaned
 
-    def create_after_the_delete(*args: Any, **kwargs: Any) -> Any:
-        entered.set()
+    def pause_after_the_check(blob_key: str) -> bool:
+        orphaned = is_blob_key_orphaned(blob_key)
+        checked.set()
         release.wait(5)
-        return create(*args, **kwargs)
+        return orphaned
 
-    monkeypatch.setattr(file_store, "create_shared_image", create_after_the_delete)
-    second = asyncio.create_task(file_client.post(path, files=files))
-    assert await asyncio.to_thread(entered.wait, 5)
-    # Deleting the only saved copy removes the bytes before the second upload saves its row.
-    deleted = await file_client.delete(f"{path}/{first.json()['id']}")
+    monkeypatch.setattr(file_store, "is_blob_key_orphaned", pause_after_the_check)
+    deleting = asyncio.create_task(file_client.delete(f"{path}/{first.json()['id']}"))
+    assert await asyncio.to_thread(checked.wait, 5)
+    # The delete found its bytes unused and has not removed them yet.
+    reuploaded = await file_client.post(path, files=files)
     release.set()
-    uploaded = await second
+    deleted = await deleting
 
     assert deleted.status_code == 200
-    assert uploaded.status_code == 201
-    content = await file_client.get(f"{path}/{uploaded.json()['id']}/content")
+    assert reuploaded.json()["id"] == first.json()["id"]
+    content = await file_client.get(f"{path}/{reuploaded.json()['id']}/content")
+    assert content.content == b"image-bytes"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_image_upload_keeps_an_earlier_upload_of_the_image(
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_client: httpx.AsyncClient,
+    artifact_store: _InMemoryArtifactStore,
+) -> None:
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    files = {"file": ("image.png", b"image-bytes", "image/png")}
+    first = await file_client.post(path, files=files)
+
+    def put_fails(key: str, data: bytes) -> None:
+        raise RuntimeError("blob backend down")
+
+    artifact_store.put = put_fails  # type: ignore[assignment]
+    failed = await file_client.post(path, files=files)
+
+    assert failed.status_code == 500
+    listed = await file_client.get(path)
+    assert [file["id"] for file in listed.json()["data"]] == [first.json()["id"]]
+    content = await file_client.get(f"{path}/{first.json()['id']}/content")
     assert content.content == b"image-bytes"
 
 
