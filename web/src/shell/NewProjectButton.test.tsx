@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as CapabilitiesModule from "@/lib/CapabilitiesContext";
 import type * as FactoryApiModule from "@/lib/factoryApi";
@@ -109,6 +109,10 @@ function renderButton(hosts: Host[] = [], inPalette = false) {
     rerenderHost: (hostId: string | null) => view.rerender(projectButton(hostId, hosts, inPalette)),
   };
 }
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 beforeEach(() => {
   mocks.createProject.mockReset();
@@ -925,6 +929,61 @@ describe("Factory during project creation", () => {
     expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
     expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
   });
+
+  it.each([
+    { outcome: "starts", startStatus: 200 },
+    { outcome: "cannot start without a host", startStatus: 400 },
+  ])(
+    "starts the Lead once after Factory turns on, and keeps Factory on when the Lead $outcome",
+    async ({ startStatus }) => {
+      const requests: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(String(input), "http://localhost");
+          const method = init?.method ?? "GET";
+          requests.push(`${method} ${pathname}`);
+          if (method === "GET" && pathname === "/v1/projects/new-project/identities") {
+            const page = { object: "list", data: [{ id: "lead_1", is_lead: true }] };
+            return new Response(
+              JSON.stringify({ ...page, has_more: false, router_identity_id: null }),
+            );
+          }
+          if (
+            method === "POST" &&
+            pathname === "/v1/projects/new-project/identities/lead_1/session"
+          ) {
+            const reply =
+              startStatus === 200
+                ? { identity_id: "lead_1", session_id: "conv_lead", created: true }
+                : {
+                    error: {
+                      code: "factory_role_agent_required",
+                      message: "Connect a host to start the Lead",
+                    },
+                  };
+            return new Response(JSON.stringify(reply), { status: startStatus });
+          }
+          return new Response(
+            JSON.stringify({ error: { code: "not_found", message: "Not found." } }),
+            {
+              status: 404,
+            },
+          );
+        }),
+      );
+      offerFactory();
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
+      expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
+      await waitFor(() =>
+        expect(requests).toContain("POST /v1/projects/new-project/identities/lead_1/session"),
+      );
+      expect(requests.filter((request) => request.startsWith("POST"))).toHaveLength(1);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
+    },
+  );
 
   it("keeps the legacy create body when the server lacks create-time validation", async () => {
     mocks.serverInfo = { features: { factory: true } };

@@ -7,6 +7,7 @@ import {
   factoryKeys,
   getFactoryOptInSettings,
   setFactoryEnabled,
+  startLeadSession,
   writeErrorMessage,
 } from "@/lib/factoryApi";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -111,7 +112,9 @@ function OwnerFactorySwitch({
   });
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => setFactoryEnabled(projectId, enabled),
-    onSuccess: async (confirmed) => {
+    onSuccess: async (confirmed, enabled) => {
+      // Best effort: Factory stays on even when the Lead can't start yet, such as with no host.
+      if (enabled) void startLeadSession(projectId).catch(() => undefined);
       queryClient.setQueryData(factoryKeys.optIn(projectId), confirmed);
       await queryClient.invalidateQueries({ queryKey: ["factory", projectId] });
     },

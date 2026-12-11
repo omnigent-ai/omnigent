@@ -42,7 +42,7 @@ import {
   sandboxHostChoiceProvider,
 } from "@/lib/hostPreferences";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { setFactoryEnabled } from "@/lib/factoryApi";
+import { setFactoryEnabled, startLeadSession } from "@/lib/factoryApi";
 import {
   factoryRuntimeConfigErrorMessage,
   factoryRuntimeConfigIssue,
@@ -346,6 +346,8 @@ export const NewProjectButton = memo(function NewProjectButton({
     try {
       const confirmed = await setFactoryEnabled(project.id, true);
       if (!confirmed.enabled) throw new Error("Factory is still off.");
+      // Best effort: Factory stays on even when the Lead can't start yet, such as with no host.
+      void startLeadSession(project.id).catch(() => undefined);
       if (submission !== submissionGeneration.current) return;
       queryClient.setQueryData(["factory", project.id, "opt-in"], confirmed);
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
