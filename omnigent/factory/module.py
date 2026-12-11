@@ -50,6 +50,9 @@ from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
+CONNECTION_TASK_PAGE = 100
+CONNECTION_TASK_SCAN_MAX = 200
+CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "PagerDuty"}
 SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
@@ -186,6 +189,71 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             beta_available=factory.beta_ready(),
             owner_handoffs_available=factory.owner_handoffs_enabled(),
         )
+
+    @router.get("/projects/{project_id}/factory/connections")
+    async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:
+        """Sanitized connection metadata for anyone who can read the project."""
+        from omnigent.factory.beta.slack_link import list_links
+        from omnigent.server.scheduled.schedule import trigger_service_name
+
+        factory = factory_for(request, caller.project.user_id)
+        tasks = getattr(request.app.state, "scheduled_task_store", None)
+        counts: dict[str, int] = {}
+        states: dict[str, set[str]] = {}
+        cursor = None
+        examined = 0
+        if tasks is not None:
+            while examined < CONNECTION_TASK_SCAN_MAX:
+                page, cursor = await asyncio.to_thread(
+                    tasks.list_owner_page,
+                    caller.project.user_id,
+                    after=cursor,
+                    limit=min(CONNECTION_TASK_PAGE, CONNECTION_TASK_SCAN_MAX - examined),
+                    kinds=("automation",),
+                )
+                examined += len(page)
+                for task in page:
+                    service = trigger_service_name(task.prompt)
+                    if (
+                        task.project_id != caller.project.id
+                        or task.session_mode != "continue"
+                        or service is None
+                        or service not in CONNECTION_SOURCES
+                    ):
+                        continue
+                    counts[service] = counts.get(service, 0) + 1
+                    states.setdefault(service, set()).add(task.state)
+                if cursor is None:
+                    break
+
+        slack_count = 0
+        slack_more = False
+        if factory.beta_ready():
+            slack_page = await asyncio.to_thread(
+                list_links, factory.beta, caller.project.id, limit=CONNECTION_TASK_PAGE
+            )
+            slack_count = len(slack_page.items)
+            slack_more = slack_page.next_cursor is not None
+        sources = [
+            {
+                "provider": service.lower(),
+                "automation_count": counts[service],
+                "states": sorted(states[service]),
+            }
+            for service in ("Jira", "Linear", "GitHub", "PagerDuty")
+            if service in counts
+        ]
+        count = sum(counts.values()) + slack_count
+        more = cursor is not None or slack_more
+        return {
+            "object": "project.connections",
+            "configured_count": count,
+            "configured_count_more": more,
+            "source_scan_complete": cursor is None,
+            "sources": sources,
+            "slack_count": slack_count,
+            "slack_count_more": slack_more,
+        }
 
     @router.put("/projects/{project_id}/factory")
     async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:

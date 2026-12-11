@@ -22,7 +22,7 @@ from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
@@ -227,7 +227,7 @@ async def _manager(make: Any, **kwargs: Any) -> tuple[Any, Any, str, dict[str, A
 
 
 @pytest.mark.asyncio
-async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
+async def test_only_the_owner_changes_links_and_a_manager_is_refused(
     make: Any, db_uri: str
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
@@ -235,8 +235,12 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
     assert entity is not None
     SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_MANAGE, actor=ALICE)
     links = _links(project)
+    assert (await client.get(links, headers=BOB_HEADERS)).json() == {
+        "object": "list",
+        "data": [],
+        "next_cursor": None,
+    }
     for method, path in (
-        ("GET", links),
         ("POST", links),
         ("POST", f"{links}/{uuid.uuid4().hex}/repair"),
         ("POST", f"{links}/{uuid.uuid4().hex}/pause"),
@@ -300,6 +304,76 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
     assert (await _link(client, project, "C0NOAGENT")).status_code == 400
     assert _claim(app, "C0NOAGENT") is None
     assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
+async def test_project_members_read_only_sanitized_connection_details(
+    make: Any, db_uri: str, level: int
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    linked = (await _link(client, project)).json()
+    store = app.state.scheduled_task_store
+    private_prompt = (
+        "This automation watches Jira and starts one Omnigent session per matching issue.\n"
+        "Private project rules"
+    )
+    store.create(
+        uuid.uuid4().hex,
+        "Private intake name",
+        private_prompt,
+        "FREQ=MINUTELY",
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        project_id=project,
+    )
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, level, actor=ALICE)
+
+    listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()
+    assert listed == {
+        "object": "list",
+        "data": [
+            {
+                "object": "project.slack_link",
+                "id": linked["id"],
+                "channel_id": CHANNEL,
+                "team_id": None,
+                "channel_name": None,
+                "linked_at": linked["linked_at"],
+                "desired_state": "active",
+                "manager_state": "active",
+            }
+        ],
+        "next_cursor": None,
+    }
+    summary = (
+        await client.get(f"/v1/projects/{project}/factory/connections", headers=BOB_HEADERS)
+    ).json()
+    assert summary == {
+        "object": "project.connections",
+        "configured_count": 2,
+        "configured_count_more": False,
+        "source_scan_complete": True,
+        "sources": [{"provider": "jira", "automation_count": 1, "states": ["active"]}],
+        "slack_count": 1,
+        "slack_count_more": False,
+    }
+    assert "Private" not in str(summary) and "manager_task_id" not in str(listed)
+    refused = await client.post(
+        _links(project), json={"channel_id": "C0OTHER"}, headers=BOB_HEADERS
+    )
+    assert refused.status_code == 404
+
+    stranger = {"X-Forwarded-Email": "stranger@example.com"}
+    assert (await client.get(_links(project), headers=stranger)).status_code == 404
+    assert (
+        await client.get(f"/v1/projects/{project}/factory/connections", headers=stranger)
+    ).status_code == 404
 
 
 @pytest.mark.asyncio

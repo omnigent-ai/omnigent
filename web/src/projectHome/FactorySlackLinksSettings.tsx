@@ -10,7 +10,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { useProjects } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
@@ -52,15 +51,27 @@ function slackChannelInput(value: string, teamInferred: boolean) {
   };
 }
 
-/** Mount Slack-link requests only for an owner whose Factory rollout and project are on. */
-export function FactorySlackLinksSettings({ projectId }: { projectId: string }) {
+/** Mount Slack-link requests only while Factory is available to this project reader. */
+export function FactorySlackLinksSettings({
+  projectId,
+  canManage,
+}: {
+  projectId: string;
+  canManage: boolean;
+}) {
   const featureOn = isFeatureEnabled(useServerInfo(), "factory");
-  const projects = useProjects({ enabled: featureOn });
-  const own = projects.data?.some((project) => project.id === projectId) === true;
-  return featureOn && own ? <OwnerSlackLinksSettings projectId={projectId} /> : null;
+  return featureOn ? (
+    <ProjectSlackLinksSettings projectId={projectId} canManage={canManage} />
+  ) : null;
 }
 
-function OwnerSlackLinksSettings({ projectId }: { projectId: string }) {
+function ProjectSlackLinksSettings({
+  projectId,
+  canManage,
+}: {
+  projectId: string;
+  canManage: boolean;
+}) {
   const settings = useQuery({
     queryKey: factoryKeys.optIn(projectId),
     queryFn: () => getFactoryOptInSettings(projectId),
@@ -84,12 +95,22 @@ function OwnerSlackLinksSettings({ projectId }: { projectId: string }) {
     );
   }
   if (settings.data?.enabled !== true || settings.data.beta_available !== true) {
-    return <p role="status">Slack channel management is unavailable for this project.</p>;
+    return (
+      <p role="status">
+        Slack {canManage ? "channel management is" : "channels are"} unavailable for this project.
+      </p>
+    );
   }
-  return <EnabledSlackLinksSettings projectId={projectId} />;
+  return <EnabledSlackLinksSettings projectId={projectId} canManage={canManage} />;
 }
 
-function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
+function EnabledSlackLinksSettings({
+  projectId,
+  canManage,
+}: {
+  projectId: string;
+  canManage: boolean;
+}) {
   const queryClient = useQueryClient();
   const linksKey = factoryKeys.slackLinks(projectId);
   const titleId = useId();
@@ -193,16 +214,18 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
           Slack channels <Badge variant="outline">Beta</Badge>
         </h3>
         <p className="text-muted-foreground text-sm">
-          Link channels that should belong to this project. A channel can belong to only one
-          project. Linking sets up a private Slack watcher; unlinking stops it. Changes save
-          immediately.
+          {canManage
+            ? "Link channels that should belong to this project. A channel can belong to only one project. Linking sets up a private Slack watcher; unlinking stops it. Changes save immediately."
+            : "Channels linked to this project are answered by its Lead. Your project role has read-only access to these connection details."}
         </p>
       </div>
 
-      <p className="text-muted-foreground text-sm">
-        Manage the watcher here. Open watcher shows its status and history. Start the Lead to
-        receive requests.
-      </p>
+      {canManage && (
+        <p className="text-muted-foreground text-sm">
+          Manage the watcher here. Open watcher shows its status and history. Start the Lead to
+          receive requests.
+        </p>
+      )}
       {links.isPending ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
           <Spinner className="size-4" /> Loading linked channels…
@@ -235,10 +258,10 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     {current.channel_name && current.team_id ? ` · ${current.team_id}` : ""}
                   </p>
                 )}
-                {current.manager_reason && (
+                {canManage && current.manager_reason && (
                   <p className="text-muted-foreground text-xs">{current.manager_reason}</p>
                 )}
-                {current.manager_state === "needs_repair" && (
+                {canManage && current.manager_state === "needs_repair" && (
                   <p className="text-xs text-muted-foreground">
                     Connect a host, then use Repair. Repair preserves the link's paused or active
                     state.
@@ -249,7 +272,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                 {current.manager_state && (
                   <Badge variant="outline">{stateLabels[current.manager_state]}</Badge>
                 )}
-                {current.manager_state === "needs_repair" && (
+                {canManage && current.manager_state === "needs_repair" && (
                   <Button
                     type="button"
                     size="sm"
@@ -261,7 +284,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     Repair
                   </Button>
                 )}
-                {current.manager_task_id && (
+                {canManage && current.manager_task_id && (
                   <Link
                     to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
                     className="text-sm underline"
@@ -269,7 +292,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     Open watcher
                   </Link>
                 )}
-                {current.desired_state && (
+                {canManage && current.desired_state && (
                   <Button
                     type="button"
                     size="sm"
@@ -286,16 +309,18 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     {current.desired_state === "paused" ? "Resume" : "Pause"}
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={unlink.isPending || repair.isPending || desiredState.isPending}
-                  onClick={() => unlink.mutate(current.id)}
-                  aria-label={`Unlink ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
-                >
-                  Unlink
-                </Button>
+                {canManage && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={unlink.isPending || repair.isPending || desiredState.isPending}
+                    onClick={() => unlink.mutate(current.id)}
+                    aria-label={`Unlink ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                  >
+                    Unlink
+                  </Button>
+                )}
               </div>
             </li>
           ))}
@@ -322,86 +347,90 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
           </Button>
         </div>
       )}
-      {desiredState.isError && (
+      {canManage && desiredState.isError && (
         <p role="alert" className="text-destructive text-sm">
           {writeErrorMessage(desiredState.error)}
         </p>
       )}
-      {repair.isError && (
+      {canManage && repair.isError && (
         <p role="alert" className="text-destructive text-sm">
           {writeErrorMessage(repair.error)}
         </p>
       )}
-      {unlink.isError && (
+      {canManage && unlink.isError && (
         <p role="alert" className="text-destructive text-sm">
           {writeErrorMessage(unlink.error)}
         </p>
       )}
 
-      <div className="grid gap-2 sm:grid-cols-2">
-        <label className="flex flex-col gap-1 text-sm">
-          <span>Channel link or ID</span>
-          <Input
-            value={draft.channel_id}
-            onChange={(event) =>
-              setDraft((current) => ({
-                ...current,
-                ...slackChannelInput(event.target.value, current.teamInferred),
-              }))
-            }
-            placeholder="https://example.slack.com/archives/C0123ABCD"
-            maxLength={512}
-            onKeyDown={linkOnEnter}
-            aria-describedby={link.isError ? linkErrorId : undefined}
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-sm">
-          <span>Workspace ID (optional)</span>
-          <Input
-            value={draft.team_id}
-            onChange={(event) =>
-              setDraft((current) => ({
-                ...current,
-                team_id: event.target.value,
-                teamInferred: false,
-              }))
-            }
-            placeholder="T0123ABCD"
-            maxLength={32}
-            onKeyDown={linkOnEnter}
-            aria-describedby={link.isError ? linkErrorId : undefined}
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-sm sm:col-span-2">
-          <span>Channel name (optional)</span>
-          <Input
-            value={draft.channel_name}
-            onChange={(event) =>
-              setDraft((current) => ({ ...current, channel_name: event.target.value }))
-            }
-            placeholder="project-updates"
-            maxLength={80}
-            onKeyDown={linkOnEnter}
-            aria-describedby={link.isError ? linkErrorId : undefined}
-          />
-        </label>
-      </div>
-      {link.isError && (
+      {canManage && (
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label className="flex flex-col gap-1 text-sm">
+            <span>Channel link or ID</span>
+            <Input
+              value={draft.channel_id}
+              onChange={(event) =>
+                setDraft((current) => ({
+                  ...current,
+                  ...slackChannelInput(event.target.value, current.teamInferred),
+                }))
+              }
+              placeholder="https://example.slack.com/archives/C0123ABCD"
+              maxLength={512}
+              onKeyDown={linkOnEnter}
+              aria-describedby={link.isError ? linkErrorId : undefined}
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-sm">
+            <span>Workspace ID (optional)</span>
+            <Input
+              value={draft.team_id}
+              onChange={(event) =>
+                setDraft((current) => ({
+                  ...current,
+                  team_id: event.target.value,
+                  teamInferred: false,
+                }))
+              }
+              placeholder="T0123ABCD"
+              maxLength={32}
+              onKeyDown={linkOnEnter}
+              aria-describedby={link.isError ? linkErrorId : undefined}
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-sm sm:col-span-2">
+            <span>Channel name (optional)</span>
+            <Input
+              value={draft.channel_name}
+              onChange={(event) =>
+                setDraft((current) => ({ ...current, channel_name: event.target.value }))
+              }
+              placeholder="project-updates"
+              maxLength={80}
+              onKeyDown={linkOnEnter}
+              aria-describedby={link.isError ? linkErrorId : undefined}
+            />
+          </label>
+        </div>
+      )}
+      {canManage && link.isError && (
         <p id={linkErrorId} role="alert" className="text-destructive text-sm">
           {writeErrorMessage(link.error)}
         </p>
       )}
-      <div>
-        <Button
-          type="button"
-          size="sm"
-          disabled={!channelId}
-          loading={link.isPending}
-          onClick={submit}
-        >
-          Link channel
-        </Button>
-      </div>
+      {canManage && (
+        <div>
+          <Button
+            type="button"
+            size="sm"
+            disabled={!channelId}
+            loading={link.isPending}
+            onClick={submit}
+          >
+            Link channel
+          </Button>
+        </div>
+      )}
     </section>
   );
 }

@@ -381,7 +381,8 @@ def _audit_json(event: Event) -> dict[str, Any]:
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
-    """The owner's link routes, under ``/v1/projects/{project_id}/slack``."""
+    """Slack link routes; writes under this path remain owner-only."""
+    reader = Depends(gate.project())
     owner = Depends(gate.project(owner_only=True))
     base = "/v1/projects/{project_id}/slack"
 
@@ -500,7 +501,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     @router.get(base + "/links")
     async def get_slack_links(
         request: Request,
-        caller: BetaCaller = owner,
+        caller: BetaCaller = reader,
         after: str | None = Query(None, max_length=64),
         limit: int = Query(50, ge=1, le=PAGE_MAX),
     ) -> dict[str, Any]:
@@ -511,8 +512,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         from omnigent.factory.beta.slack_manager import manager_state
 
         reason = None
-        lead_started = False
-        if page.items:
+        lead_started: bool | None = None
+        if page.items and caller.is_owner:
             try:
                 placement = await check_manager_host(request, caller, None)
                 lead_started = placement is not None
@@ -535,7 +536,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     or reason
                     or "Use Repair to restore this Slack manager"
                 )
-        return {"object": "list", "data": page.items, "next_cursor": page.next_cursor}
+        data = page.items
+        if not caller.is_owner:
+            data = [
+                {
+                    "object": "project.slack_link",
+                    "id": found["id"],
+                    "channel_id": found["channel_id"],
+                    "team_id": found["team_id"],
+                    "channel_name": found["channel_name"],
+                    "linked_at": found["linked_at"],
+                    "desired_state": found["desired_state"],
+                    "manager_state": found["manager_state"],
+                }
+                for found in data
+            ]
+        return {"object": "list", "data": data, "next_cursor": page.next_cursor}
 
     @router.post(base + "/links")
     async def link_slack_channel(

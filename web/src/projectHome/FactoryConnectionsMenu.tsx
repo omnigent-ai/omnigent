@@ -1,4 +1,5 @@
 import { lazy, Suspense, useId, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { PlugIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -21,6 +22,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link, useRebasePath } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
+import { factoryKeys, getProjectConnections, type ProjectConnections } from "@/lib/factoryApi";
 
 const CreateScheduledTaskDialog = lazy(() =>
   import("@/components/scheduled/CreateScheduledTaskDialog").then((module) => ({
@@ -64,8 +66,15 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     info.scheduled_task_session_modes === true &&
     isFeatureEnabled(info, "session_orchestration");
   const factoryOn = isFeatureEnabled(info, "factory");
-  if (slackOpen && (!factoryOn || !props.owner || !props.slackAvailable)) setSlackOpen(false);
-  if (!factoryOn || (!sourcesAvailable && !(props.owner && props.slackAvailable))) return null;
+  const connections = useQuery({
+    queryKey: factoryKeys.connections(props.projectId),
+    queryFn: () => getProjectConnections(props.projectId),
+    enabled: factoryOn && open && !props.owner,
+    retry: false,
+    staleTime: 30_000,
+  });
+  if (slackOpen && (!factoryOn || !props.slackAvailable)) setSlackOpen(false);
+  if (!factoryOn || (!sourcesAvailable && !props.slackAvailable)) return null;
   return (
     <>
       <Popover open={open} onOpenChange={setOpen}>
@@ -78,6 +87,12 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
           >
             <PlugIcon className="size-4" />
             {!props.compact && "Connections"}
+            {!props.owner && connections.data && connections.data.configured_count > 0 && (
+              <span className="rounded bg-muted px-1.5 text-xs">
+                {connections.data.configured_count}
+                {connections.data.configured_count_more ? "+" : ""}
+              </span>
+            )}
           </Button>
         </PopoverTrigger>
         <PopoverContent
@@ -103,14 +118,21 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
                 }}
               />
             ) : (
-              <p className="text-sm text-muted-foreground">
-                Source automations are private to their owner. Only the project owner can set up
-                automations for this project.
-              </p>
+              <ReaderConnections
+                connections={connections.data}
+                pending={connections.isPending}
+                error={connections.isError}
+                retry={() => void connections.refetch()}
+                slackAvailable={props.slackAvailable === true}
+                onOpenSlackSettings={() => {
+                  setOpen(false);
+                  setSlackOpen(true);
+                }}
+              />
             ))}
         </PopoverContent>
       </Popover>
-      {props.owner && props.slackAvailable && slackOpen && (
+      {props.slackAvailable && slackOpen && (
         <Dialog open onOpenChange={setSlackOpen}>
           <DialogContent
             className="max-h-[85vh] overflow-y-auto sm:max-w-xl"
@@ -123,7 +145,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             <DialogHeader>
               <DialogTitle>Connections · Slack channels</DialogTitle>
             </DialogHeader>
-            <FactorySlackLinksSettings projectId={props.projectId} />
+            <FactorySlackLinksSettings projectId={props.projectId} canManage={props.owner} />
           </DialogContent>
         </Dialog>
       )}
@@ -148,6 +170,83 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
         </Suspense>
       )}
     </>
+  );
+}
+
+function ReaderConnections({
+  connections,
+  pending,
+  error,
+  retry,
+  slackAvailable,
+  onOpenSlackSettings,
+}: {
+  connections: ProjectConnections | undefined;
+  pending: boolean;
+  error: boolean;
+  retry: () => void;
+  slackAvailable: boolean;
+  onOpenSlackSettings: () => void;
+}) {
+  if (pending) {
+    return (
+      <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+        <Spinner className="size-4" /> Loading connections…
+      </p>
+    );
+  }
+  if (error || !connections) {
+    return (
+      <div className="space-y-2 text-sm">
+        <p role="alert">Couldn’t load project connections.</p>
+        <Button size="sm" variant="outline" onClick={retry}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-1 pt-2 text-sm">
+      {SOURCES.map((provider) => {
+        const configured = connections.sources.find((source) => source.provider === provider);
+        const state = configured?.states.map((value) => value.replaceAll("_", " ")).join(", ");
+        return (
+          <div key={provider} className="flex items-start justify-between gap-3 border-t py-2">
+            <div>
+              <p className="font-medium">{triggerServiceName(provider)}</p>
+              <p className="text-muted-foreground">
+                {configured
+                  ? `${configured.automation_count} configured${state ? ` · ${state}` : ""}`
+                  : "Not configured"}
+              </p>
+            </div>
+          </div>
+        );
+      })}
+      <div className="flex items-center justify-between gap-3 border-t pt-2">
+        <div>
+          <p className="font-medium">Slack channels</p>
+          <p className="text-muted-foreground">
+            {connections.slack_count}
+            {connections.slack_count_more ? "+" : ""} linked
+          </p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!slackAvailable}
+          onClick={onOpenSlackSettings}
+        >
+          View
+        </Button>
+      </div>
+      {!connections.source_scan_complete && (
+        <p className="text-xs text-muted-foreground">More source connections may exist.</p>
+      )}
+      <p className="border-t pt-2 text-xs text-muted-foreground">
+        Connection settings are read-only for your project role.
+      </p>
+    </div>
   );
 }
 

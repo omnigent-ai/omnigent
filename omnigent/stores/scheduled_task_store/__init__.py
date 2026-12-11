@@ -274,6 +274,18 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
+    @abstractmethod
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+        kinds: Collection[str] | None = None,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None]:
+        """Page one owner's live tasks by creation time through a bounded store query."""
+        ...
+
     def list_inbox_failures(
         self,
         *,

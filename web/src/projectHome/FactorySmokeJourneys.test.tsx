@@ -21,6 +21,7 @@ import {
   factoryKeys,
   type FactoryShare,
   type FactoryStage,
+  type ProjectConnections,
   type ProjectIdentity,
   type SlackLink,
   type Ticket,
@@ -60,6 +61,7 @@ const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
 const TICKET = `${PROJECT}/tickets/${TICKET_ID}`;
 const LINKS = `${PROJECT}/slack/links`;
+const CONNECTIONS = `${PROJECT}/factory/connections`;
 const OWNER = "owner@example.test";
 const PERSON = "reader@example.test";
 const PR = "https://github.com/example/repo/pull/7";
@@ -179,6 +181,15 @@ function serve({
     statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
     links: [...links],
+    connections: {
+      object: "project.connections",
+      configured_count: 0,
+      configured_count_more: false,
+      source_scan_complete: true,
+      sources: [],
+      slack_count: 0,
+      slack_count_more: false,
+    } as ProjectConnections,
     seen: -1,
     refuseEdit: false,
     editGate: null as Promise<void> | null,
@@ -272,6 +283,7 @@ function serve({
         return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       return json(settings());
     }
+    if (path === CONNECTIONS) return json(state.connections);
     if (path === `${PROJECT}/factory/stages` && method === "PUT") {
       state.stages = body.stages;
       return json({ stages: state.stages });
@@ -677,6 +689,30 @@ it.each([
   "no-stages",
 ])("gates Connections requests for %s and leaves a closed menu idle", async (mode) => {
   const server = serve();
+  if (mode.startsWith("shared")) {
+    server.connections = {
+      object: "project.connections",
+      configured_count: 2,
+      configured_count_more: false,
+      source_scan_complete: true,
+      sources: [{ provider: "jira", automation_count: 1, states: ["active"] }],
+      slack_count: 1,
+      slack_count_more: false,
+    };
+    server.links = [
+      {
+        id: "channel-link",
+        channel_id: "C0123ABCD",
+        channel_name: "project-updates",
+        team_id: "T0123ABCD",
+        linked_by: OWNER,
+        linked_at: 1,
+        manager_task_id: "private-watcher-task",
+        desired_state: "active",
+        manager_state: "active",
+      },
+    ];
+  }
   server.refuseTasks = mode === "unavailable";
   if (mode === "no-stages") {
     server.taskRows = [{ ...sourceAutomation(), id: "existing-intake", name: "Existing intake" }];
@@ -704,27 +740,41 @@ it.each([
     info,
   );
   const taskReads = () => server.requests.filter((request) => request.includes("scheduled-tasks"));
+  const connectionReads = () =>
+    server.requests.filter((request) => request === `GET ${CONNECTIONS}`);
   expect(taskReads()).toEqual([]);
-  if (mode === "factory-off" || (mode.startsWith("shared") && mode.endsWith("off"))) {
+  expect(connectionReads()).toEqual([]);
+  if (mode === "factory-off") {
     expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
     expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
     return;
   }
   fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  if (mode.startsWith("shared")) {
+    expect(await screen.findByText("1 configured · active")).toBeVisible();
+    expect(screen.getByText("1 linked")).toBeVisible();
+    expect(screen.getByText(/read-only for your project role/)).toBeVisible();
+    expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
+    expect(taskReads()).toEqual([]);
+    expect(screen.queryByRole("button", { name: "Manage channel links" })).toBeNull();
+    expect(connectionReads()).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "View" }));
+    const details = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
+    expect(await within(details).findByText("#project-updates")).toBeVisible();
+    expect(within(details).getByText(/answered by its Lead/)).toBeVisible();
+    expect(within(details).getByText("Active")).toBeVisible();
+    expect(within(details).queryByRole("button", { name: /Pause|Unlink|Repair/ })).toBeNull();
+    expect(within(details).queryByRole("button", { name: "Link channel" })).toBeNull();
+    expect(within(details).queryByRole("link", { name: "Open watcher" })).toBeNull();
+    expect(screen.queryByText("private-watcher-task")).toBeNull();
+    return;
+  }
   if (mode.endsWith("off")) {
     fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
     await screen.findByRole("region", { name: /Slack channels/ });
     await screen.findByText("No Slack channels linked.");
     expect(taskReads()).toEqual([]);
     expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
-    return;
-  }
-  if (mode === "shared") {
-    expect(screen.getByText(/Source automations are private/)).toBeVisible();
-    expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
-    expect(taskReads()).toEqual([]);
-    expect(screen.queryByRole("button", { name: "Manage channel links" })).toBeNull();
-    expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
     return;
   }
   if (mode === "unavailable") {
