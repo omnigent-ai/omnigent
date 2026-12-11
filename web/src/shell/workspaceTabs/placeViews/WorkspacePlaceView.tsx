@@ -192,11 +192,11 @@ function PlaceView(props: WorkspacePlaceViewProps) {
  */
 function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
   const pullRequestsV2 = usePullRequestsV2();
-  // A tab in the background decides once it shows.
   const holding = useOnlyPullRequestOpens(
     props.conversationId,
     props.place,
-    pullRequestsV2 && props.active,
+    pullRequestsV2,
+    props.active,
     props.onNavigate,
   );
   const pending = (
@@ -219,7 +219,8 @@ function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequ
 /**
  * The list a person didn't ask for moves to the session's only pull request, as the classic
  * panel opens one PR's details: in place, so Back leaves the app as from any first page. It's
- * decided once a visit, on the list's first answer, so a list on screen never moves away.
+ * decided once a visit, on the list's first answer, so a list on screen never moves away. A tab
+ * in the background decides once it shows, and keeps what it decided while it's hidden.
  *
  * @returns Whether the list waits: for that answer, or for the move to its only PR.
  */
@@ -227,12 +228,18 @@ function useOnlyPullRequestOpens(
   conversationId: string,
   place: PullRequestPlace,
   enabled: boolean,
+  active: boolean,
   onNavigate: WorkspacePlaceViewProps["onNavigate"],
 ): boolean {
+  // A visit to a list nobody asked for; leaving it, not hiding it, forgets what it decided.
   const listing = enabled && place.kind === "pulls" && place.chosen !== true;
+  // undefined: not decided yet; null: the list; a URL: its only PR.
+  const decided = useRef<string | null | undefined>(undefined);
+  if (!listing) decided.current = undefined;
+  const deciding = listing && active && decided.current === undefined;
   const sessionId = isTempConvId(conversationId) ? undefined : conversationId;
   const serverStores = storesSessionPullRequests(useServerInfo());
-  const reads = listing && !!sessionId && serverStores;
+  const reads = deciding && !!sessionId && serverStores;
   // The server's list, branch-inferred PRs included, under the key the list itself reads.
   const query = useQuery({
     queryKey: sessionPullRequestsKey(sessionId),
@@ -240,10 +247,7 @@ function useOnlyPullRequestOpens(
     enabled: reads,
     staleTime: 30_000,
   });
-  // undefined: not decided yet; null: the list; a URL: its only PR.
-  const decided = useRef<string | null | undefined>(undefined);
-  if (!listing) decided.current = undefined;
-  else if (decided.current === undefined) {
+  if (deciding) {
     if (!reads || query.isError) decided.current = null;
     // A list the server hasn't imported in full may hold more: it stays the list.
     else if (query.data) {
@@ -262,7 +266,8 @@ function useOnlyPullRequestOpens(
       { replace: true },
     );
   }, [only]);
-  return listing && only !== null;
+  // A hidden tab that hasn't decided shows its list until it shows and decides.
+  return listing && (typeof only === "string" || (active && only === undefined));
 }
 
 function FilesPlaceView({

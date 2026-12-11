@@ -169,6 +169,8 @@ function renderView(
   const onNavigate = vi.fn();
   const onOpen = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // Whether the tab shows, which `rerender` can change.
+  const shown = { active };
   // The settings follow each change, as the sidebar's preferences do.
   function View() {
     const [sort, setSort] = useState<FileSettings["sort"]>(files.sort ?? "recent");
@@ -179,7 +181,7 @@ function renderView(
         tabId="tab_1"
         place={place}
         filesTab={filesTab}
-        active={active}
+        active={shown.active}
         onNavigate={onNavigate}
         onOpen={onOpen}
         onCommentOnFile={onCommentOnFile}
@@ -211,7 +213,11 @@ function renderView(
     </QueryClientProvider>
   );
   const rendered = render(tree());
-  return { onNavigate, onOpen, fileSettings, client, rerender: () => rendered.rerender(tree()) };
+  const rerender = (next: { active?: boolean } = {}) => {
+    if (next.active !== undefined) shown.active = next.active;
+    rendered.rerender(tree());
+  };
+  return { onNavigate, onOpen, fileSettings, client, rerender };
 }
 
 const toggleCommands = () =>
@@ -662,12 +668,33 @@ describe("the Pull Requests app with the session's only pull request", () => {
     sessionPrs.urls = [];
     const { onNavigate, rerender, client } = renderView({ kind: "pulls" });
     expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    const settle = () =>
+      act(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 50);
+          }),
+      );
     sessionPrs.urls = [ONLY];
     await act(() => client.invalidateQueries());
     rerender();
-    await waitFor(() => expect(sessionPrs.reads).toBe(2));
+    await settle();
+    expect(onNavigate).not.toHaveBeenCalled();
+    // Another tab or a folded sidebar, then back: still the same visit, still the list.
+    rerender({ active: false });
+    rerender({ active: true });
+    await settle();
     expect(onNavigate).not.toHaveBeenCalled();
     expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+  });
+
+  it("decides in a background tab only once it shows", async () => {
+    sessionPrs.urls = [ONLY];
+    const { onNavigate, rerender } = renderView({ kind: "pulls" }, { active: false });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(sessionPrs.reads).toBe(0);
+    rerender({ active: true });
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
   });
 
   it("keeps the list while the server's list isn't imported in full", async () => {
