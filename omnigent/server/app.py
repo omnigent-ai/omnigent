@@ -2431,6 +2431,7 @@ def create_app(
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
+    factory_sharing_allowed: Callable[[str | None], bool] | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
@@ -2491,6 +2492,10 @@ def create_app(
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
         ``app.state`` to ``False``, read on each call. Project deletion also uses
         the provider's grant cleanup, even while Factory access is off.
+    :param factory_sharing_allowed: Whether a project's owner may create new project shares
+        and Slack channel links, called with the owner's id on each create. ``None`` allows
+        every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
+        and links are not checked.
     :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
@@ -3488,6 +3493,7 @@ def create_app(
             if project_store is not None
             else DefaultProjectAccessProvider()
         )
+    app.state.factory_sharing_allowed = factory_sharing_allowed
     # The one place the sharing mode caps project access, for every caller.
     app.state.project_access_provider = SharingPolicyProvider(
         project_access_provider,
