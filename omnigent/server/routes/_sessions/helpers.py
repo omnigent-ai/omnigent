@@ -1862,10 +1862,28 @@ async def _apply_liveness_to_items(
         # runner reconnects (see ``_on_runner_connect``'s pending resync).
         if not result.runner_online:
             item.pending_elicitations_count = 0
-            # Background shells end with their runner, which may die without
-            # reporting it; the runner re-reports on reconnect.
-            item.background_work_running = False
-            item.blocked_on = None
+        item.background_work_running, item.blocked_on = _attention_for_runner(
+            not result.runner_online, item.background_work_running, item.blocked_on
+        )
+
+
+def _attention_for_runner(
+    runner_offline: bool, background_work_running: bool, blocked_on: str | None
+) -> tuple[bool, str | None]:
+    """
+    Return a session's background-work flag and terminal block, given its runner.
+
+    Background shells and terminal prompts end with their runner, which may die
+    without reporting it; the runner re-reports both on reconnect.
+
+    :param runner_offline: Whether the session's runner is known to be offline.
+    :param background_work_running: The stored background-work flag.
+    :param blocked_on: The stored terminal-block reason, e.g. ``"permission prompt"``.
+    :returns: ``(False, None)`` for an offline runner, otherwise the stored values.
+    """
+    if runner_offline:
+        return False, None
+    return background_work_running, blocked_on
 
 
 def _targeted_elicitation_event(
@@ -8642,7 +8660,12 @@ async def _forward_session_change_to_runner_impl(
 
     event_type = event.get("type")
     try:
-        if event_type in ("interrupt", "cost_approval_popup", "policy_blocked_notice"):
+        if event_type in (
+            "interrupt",
+            "run_in_background",
+            "cost_approval_popup",
+            "policy_blocked_notice",
+        ):
             runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
         else:
             runner_client = await _get_runner_client(session_id, runner_router)
@@ -9289,7 +9312,10 @@ async def _dispatch_skill_slash_command_to_runner(
         conversation_store,
     )
 
-    from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+    from omnigent.tools.browser_agent_tools import (
+        browser_agent_tools_turn_flag,
+        host_chrome_turn_flag,
+    )
 
     runner_body: dict[str, Any] = {
         "type": "message",
@@ -9303,6 +9329,7 @@ async def _dispatch_skill_slash_command_to_runner(
         # the turn when no renderer is subscribed to the session stream.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
+        **host_chrome_turn_flag(),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
         # Hand the runner that id so a cold-cache reload drops the
@@ -13897,6 +13924,7 @@ __all__ = [
     "_apply_liveness_to_items",
     "_apply_pending_policy_ask_writes",
     "_attachment_disposition",
+    "_attention_for_runner",
     "_authorize_bundled_parent_and_inherit_runner",
     "_await_settled_managed_launch",
     "_background_task_delivery_status",

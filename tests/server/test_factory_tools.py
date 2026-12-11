@@ -815,7 +815,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
     from types import SimpleNamespace
 
     from omnigent.entities import NewConversationItem
-    from omnigent.server.routes._sessions.orchestration import _cancel_runner_relays
+    from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.host_store import HostStore
     from tests.server.helpers import register_test_runner
     from tests.server.integration._session_continuation import _HOST_ID, _RUNNER_ID, bind_to_host
@@ -886,6 +886,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
             c.id for c in store.list_conversations(limit=100, include_archived=True).data
         }
         case.before = case.ids()
+        existing_stops = set(orchestration._detached_stop_tasks)
 
         class Heartbeats(httpx.AsyncByteStream):
             async def __aiter__(self):
@@ -927,7 +928,18 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
             try:
                 yield case
             finally:
-                _cancel_runner_relays(list(case.ids()))
+                relays = {
+                    session_id: handle.task
+                    for session_id, handle in orchestration._runner_relay_tasks.items()
+                    if handle.runner_id == _RUNNER_ID
+                }
+                orchestration._cancel_runner_relays(list(relays))
+                stops = orchestration._detached_stop_tasks - existing_stops
+                for task in stops:
+                    task.cancel()
+                await asyncio.gather(*relays.values(), *stops, return_exceptions=True)
+                for session_id in case.ids():
+                    orchestration._intentional_stop_sessions.pop(session_id, None)
                 app.state.runner_router._clients.pop(_RUNNER_ID, None)
                 app.state.tunnel_registry.deregister(_RUNNER_ID)
 

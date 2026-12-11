@@ -190,6 +190,7 @@ from omnigent.server.routes._sessions.common import (
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
+    _RUN_IN_BACKGROUND_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
@@ -1622,6 +1623,9 @@ def register_events_routes(
           the normal message-dispatch relaunch path.
         - ``"retry_session"`` reconnects or relaunches the existing runner
           and retries a failed saved startup input, if one is present.
+        - ``"run_in_background"`` asks the bound runner to move the
+          session's running tasks to the background (claude-native types
+          Ctrl+B into its pane); other harnesses answer 204 and get a 400.
         - ``"message"`` on an ``omnigent claude`` terminal session
           is forwarded to the bound runner for tmux injection only;
           the accepted prompt is persisted later when Claude records
@@ -1907,6 +1911,7 @@ def register_events_routes(
             _SLASH_COMMAND_TYPE,
             _STOP_SESSION_TYPE,
             _RETRY_SESSION_TYPE,
+            _RUN_IN_BACKGROUND_TYPE,
             _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             _EXTERNAL_CONVERSATION_ITEM_TYPE,
             _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
@@ -2940,6 +2945,35 @@ def register_events_routes(
             raise OmnigentError(
                 "/clear is not available for this session type.",
                 code=ErrorCode.INVALID_INPUT,
+            )
+        if body.type == _RUN_IN_BACKGROUND_TYPE:
+            # The runner types the harness's own background key into its pane.
+            # A sleeping runner has nothing running, so this never wakes one.
+            background_result = await _forward_session_change_to_runner(
+                session_id,
+                runner_router,
+                {"type": _RUN_IN_BACKGROUND_TYPE},
+            )
+            if background_result is None:
+                # Unreachable here may mean live on another replica.
+                await _raise_if_runner_on_another_replica(
+                    conv, request.app.state, conversation_store
+                )
+                raise OmnigentError(
+                    "Couldn't reach this session's runner to move its task to the background.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+            if background_result.status_code == 200:
+                return {"queued": False}
+            if background_result.status_code == 204:
+                raise OmnigentError(
+                    "Running a task in the background is not available for this session.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            raise OmnigentError(
+                "Couldn't move the task to the background: "
+                f"runner returned {background_result.status_code}",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
             )
         if body.type == "compaction":
             import uuid as _uuid

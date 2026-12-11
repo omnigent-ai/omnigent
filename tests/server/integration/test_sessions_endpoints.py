@@ -1484,6 +1484,65 @@ async def test_external_background_work_sets_sidebar_flag_without_status_edge(
     assert (await listed_item())["status"] == status_before
 
 
+_BACKGROUND_WORK = {"type": "external_background_work", "data": {"running": True}}
+_TERMINAL_BLOCK = {
+    "type": "external_session_status",
+    "data": {"status": "running", "blocked_on": "permission prompt"},
+}
+
+
+@pytest.mark.parametrize(
+    ("events", "runner_offline", "expected"),
+    [
+        ([_BACKGROUND_WORK, _TERMINAL_BLOCK], False, (True, "permission prompt")),
+        ([_BACKGROUND_WORK], True, (False, None)),
+        ([_TERMINAL_BLOCK], True, (False, None)),
+    ],
+    ids=["online", "offline-stale-background-work", "offline-stale-terminal-block"],
+)
+async def test_session_read_reports_attention_fields_like_the_list(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    events: list[dict[str, Any]],
+    runner_offline: bool,
+    expected: tuple[bool, str | None],
+) -> None:
+    """A single-session read carries ``blocked_on`` and ``background_work_running``.
+
+    Status readers that open one session, such as the Factory Team panel, need the
+    the attention fields the session list reports. Like the live session updates,
+    it clears them when the session's runner is known to be offline.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    try:
+        for event in events:
+            resp = await client.post(f"/v1/sessions/{session['id']}/events", json=event)
+            assert resp.status_code in (200, 202), resp.text
+        if runner_offline:
+            # A runner with no tunnel that stored its report before it died. Binding it
+            # resets the stored flag, so the stale report is written afterwards.
+            store = SqlAlchemyConversationStore(db_uri)
+            store.set_runner_id(session["id"], "runner-gone")
+            if _BACKGROUND_WORK in events:
+                store.set_background_work_running(session["id"], True)
+        read = (await client.get(f"/v1/sessions/{session['id']}")).json()
+        assert read["runner_online"] is not runner_offline
+        assert (read["background_work_running"], read["blocked_on"]) == expected
+        if not runner_offline:
+            listed = next(
+                s
+                for s in (await client.get("/v1/sessions")).json()["data"]
+                if s["id"] == session["id"]
+            )
+            assert (listed["background_work_running"], listed.get("blocked_on")) == expected
+    finally:
+        sessions_module._session_status_cache.pop(session["id"], None)
+        sessions_module._session_blocked_on_cache.pop(session["id"], None)
+
+
 async def test_external_background_work_from_a_replaced_runner_is_rejected(
     client: httpx.AsyncClient,
     db_uri: str,
@@ -3172,6 +3231,8 @@ async def test_skill_slash_command_persists_visible_item_and_hidden_meta_message
             # The advanced browser tools switch was off at creation.
             "browser_agent_tools": False,
             "browser_trusted_input": False,
+            # The server's live host-Chrome answer, off here.
+            "chrome_browser_agent_tools": False,
             # The forwarded message is the meta item; its store id lets the
             # runner dedup it on a cold-cache history reload.
             "persisted_item_id": meta["id"],
@@ -5468,6 +5529,44 @@ async def test_get_session_labels_returns_labels_only(
         "id": session["id"],
         "labels": {"mode": "debug", "team": "infra", "omnigent.client_surface": "cli"},
     }
+
+
+async def test_get_session_labels_reads_only_the_keys_asked_for(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A keyed labels read loads and returns only those keys, however many others exist."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    agent = await create_test_agent(client)
+    unrelated = {f"note.{index}": "x" for index in range(30)}
+    session = await _create_session(
+        client, agent["id"], labels={**unrelated, "omnigent.browser_agent_tools": "trusted"}
+    )
+    reads: list[tuple[str, ...] | None] = []
+    original = sqlalchemy_store._fetch_labels
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        reads.append(kwargs.get("keys"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "_fetch_labels", recording)
+
+    resp = await client.get(
+        f"/v1/sessions/{session['id']}/labels",
+        params={"key": "omnigent.browser_agent_tools"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "id": session["id"],
+        "labels": {"omnigent.browser_agent_tools": "trusted"},
+    }
+    assert reads and all(keys == ("omnigent.browser_agent_tools",) for keys in reads)
+    too_many = await client.get(
+        f"/v1/sessions/{session['id']}/labels",
+        params={"key": [f"note.{index}" for index in range(17)]},
+    )
+    assert too_many.status_code == 400, too_many.text
 
 
 async def test_post_external_assistant_message_persists_and_streams(

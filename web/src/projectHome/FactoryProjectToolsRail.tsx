@@ -13,11 +13,12 @@ import {
 } from "react";
 import { ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
 import { create } from "zustand";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { useProjects } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -157,9 +158,10 @@ export function FactoryProjectToolsRail({
   const leadAttention = attention.lead;
   const leadLabel = leadAttention ? `Lead chat: ${leadAttention}` : "Lead chat";
   // Reads the Lead session's harness only from the cache, so the badge never adds a request.
+  // It shares useSession's options so an invalidation refetch still runs the real fetch.
   const { data: leadSession } = useQuery<Session>({
-    queryKey: ["session", leadSessionId ?? null],
-    queryFn: skipToken,
+    ...sessionQueryOptions(leadSessionId ?? null),
+    enabled: false,
   });
   const panelId = useId();
   const tools = FACTORY_PROJECT_TOOLS.filter(

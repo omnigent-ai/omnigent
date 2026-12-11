@@ -36,6 +36,10 @@ and each session works in its own tabs, recorded in that file: a session
 claims the tabs no session owns when it attaches, opens a blank tab when it
 has none, and gets the tabs its own tabs open. It lists, opens and closes only
 its own tabs. Without a state file every viewer sees every tab.
+
+The session's agent drives the same tabs (``chrome_browser_agent``): it acts in
+the tab the session's viewer shows, and while it does, the viewer's input to
+that tab is dropped so the two don't interleave.
 """
 
 from __future__ import annotations
@@ -50,7 +54,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -149,6 +153,82 @@ _TAB_ACTIONS: Final[frozenset[str]] = frozenset({"select_tab", "new_tab", "close
 _REQUEST_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # Sessions whose new-tab answers this runner keeps when the host doesn't own Chrome.
 _MAX_REMEMBERED_SESSIONS: Final[int] = 200
+# Viewer input an agent action would interleave with; resize and tab picks still go through.
+_AGENT_EXCLUSIVE_CONTROLS: Final[frozenset[str]] = frozenset(
+    {"mouse", "key", "text", "navigate", "back", "forward", "reload"}
+)
+_AGENT_BUSY_NOTICE: Final[str] = "The agent is using this tab; your input was ignored."
+_AGENT_BUSY_NOTICE_INTERVAL_S: Final[float] = 3.0
+
+# Per session, the tab its viewer shows now, so the agent acts where the user looks.
+_shown_tabs: dict[str, str] = {}
+# Tabs an agent action is driving right now, and how many actions are driving each.
+_agent_busy_tabs: dict[str, int] = {}
+
+
+def shown_tab(session_id: str) -> str | None:
+    """The tab a viewer of *session_id* in this runner shows, if one is attached."""
+    return _shown_tabs.get(session_id)
+
+
+@contextlib.contextmanager
+def agent_driving_tab(target_id: str) -> Iterator[None]:
+    """Mark *target_id* as driven by an agent action, so viewer input there is dropped."""
+    _agent_busy_tabs[target_id] = _agent_busy_tabs.get(target_id, 0) + 1
+    try:
+        yield
+    finally:
+        remaining = _agent_busy_tabs.pop(target_id, 1) - 1
+        if remaining > 0:
+            _agent_busy_tabs[target_id] = remaining
+
+
+# Per tab, the viewers showing it in this runner, so an agent action can take over their input.
+_viewers_by_tab: dict[str, set[ChromeBrowserSession]] = {}
+
+
+# Per session, its viewers in this runner, the one that last picked a tab last.
+_session_viewers: dict[str, list[ChromeBrowserSession]] = {}
+
+
+def _show_tab(session_id: str, viewer: ChromeBrowserSession, target_id: str) -> None:
+    viewers = _session_viewers.setdefault(session_id, [])
+    if viewer in viewers:
+        viewers.remove(viewer)
+    viewers.append(viewer)
+    _shown_tabs[session_id] = target_id
+
+
+def _leave_session(session_id: str, viewer: ChromeBrowserSession) -> None:
+    """A viewer left: the session's shown tab is the remaining viewer's that picked last."""
+    viewers = _session_viewers.get(session_id, [])
+    if viewer in viewers:
+        viewers.remove(viewer)
+    remaining = [v for v in viewers if v.shown_target is not None]
+    if remaining:
+        _shown_tabs[session_id] = str(remaining[-1].shown_target)
+    else:
+        _shown_tabs.pop(session_id, None)
+        _session_viewers.pop(session_id, None)
+
+
+def _leave_tab(target_id: str, viewer: ChromeBrowserSession) -> None:
+    viewers = _viewers_by_tab.get(target_id)
+    if viewers is not None:
+        viewers.discard(viewer)
+        if not viewers:
+            del _viewers_by_tab[target_id]
+
+
+async def release_viewer_input(target_id: str) -> None:
+    """Release keys and buttons the tab's viewers hold, before an agent sends input there."""
+    for viewer in list(_viewers_by_tab.get(target_id, ())):
+        await viewer.release_held_input()
+
+
+def agent_is_driving_tab(target_id: str | None) -> bool:
+    """Whether an agent action is driving *target_id* right now."""
+    return target_id is not None and target_id in _agent_busy_tabs
 
 
 class ChromeBrowserError(Exception):
@@ -887,6 +967,9 @@ class ChromeBrowserSession:
         self._tab_switch_lock = asyncio.Lock()
         # Requests waiting for another connection's open of them to end.
         self._waiting_requests: set[asyncio.Task[None]] = set()
+        self._agent_notice_at = float("-inf")
+        # Keys and buttons the viewer pressed and hasn't released, with each one's release.
+        self._viewer_held: dict[str, tuple[str, dict[str, Any]]] = {}
 
     async def run(self) -> None:
         """Serve the viewer until either side goes away."""
@@ -935,6 +1018,10 @@ class ChromeBrowserSession:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+            if self._target_id is not None:
+                _leave_tab(self._target_id, self)
+            if self._ownership is not None:
+                _leave_session(self._ownership.session_id, self)
 
     async def _tabs_generation(self) -> str | None:
         """The session's tabs' generation, which a viewer tells a Stop or restart by; None when
@@ -944,6 +1031,11 @@ class ChromeBrowserSession:
         except Exception as exc:  # noqa: BLE001 - the stream still works without it
             _logger.warning("Couldn't read the Chrome browser tabs' generation: %s", exc)
             return None
+
+    @property
+    def shown_target(self) -> str | None:
+        """The tab this viewer shows."""
+        return self._target_id
 
     def _note_tab(self, target: Mapping[str, Any]) -> None:
         target_id = str(target.get("targetId", ""))
@@ -999,36 +1091,17 @@ class ChromeBrowserSession:
             )
 
     async def _create_own_tab(self) -> str:
-        """Open a blank tab, in its own window when sessions share Chrome, and record it.
-
-        Another session's viewer may claim a new tab before it is recorded here;
-        that tab stays theirs and this session opens another.
-        """
-        params: dict[str, Any] = {"url": "about:blank"}
-        if self._ownership is not None:
-            # Chrome paints only the front tab of a window, so sessions sharing one freeze.
-            params["newWindow"] = True
-        for _attempt in range(_CREATE_TAB_ATTEMPTS):
-            created = await self._cdp.command("Target.createTarget", params)
-            created_id = str(created["targetId"])
-            # Listed now, so the state sent on attach has it before Chrome announces it.
-            if created_id not in self._tabs:
-                self._note_tab({"targetId": created_id, "type": "page", "url": "about:blank"})
-            if self._ownership is None:
-                return created_id
-            try:
-                added = await self._ownership.add(created_id)
-            except BaseException:
-                # Unrecorded, no session would ever close it; the next attach would claim it.
-                await self._close_quietly(created_id)
-                raise
-            if added:
-                self._owned.add(created_id)
-                return created_id
-        raise ChromeBrowserError(
-            "Chrome browser tabs kept going to other sessions",
-            close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+        created_id = await create_session_tab(
+            self._cdp, self._ownership, on_created=self._list_created_tab
         )
+        if self._ownership is not None:
+            self._owned.add(created_id)
+        return created_id
+
+    def _list_created_tab(self, created_id: str) -> None:
+        # Listed now, so the state sent on attach has it before Chrome announces it.
+        if created_id not in self._tabs:
+            self._note_tab({"targetId": created_id, "type": "page", "url": "about:blank"})
 
     async def _adopt_opened_tab(self, target: Mapping[str, Any]) -> None:
         """Take a tab one of this session's tabs opened, such as a pop-up."""
@@ -1058,16 +1131,10 @@ class ChromeBrowserSession:
         :returns: ``False`` when policy blocks attaching; the current tab stays shown.
         :raises CdpCommandError: When the attach fails for another reason.
         """
-        try:
-            attached = await self._cdp.command(
-                "Target.attachToTarget", {"targetId": target_id, "flatten": True}
-            )
-        except CdpCommandError as exc:
-            if str(exc) != _ATTACH_NOT_ALLOWED:
-                raise
+        session_id = await attach_to_tab(self._cdp, target_id)
+        if session_id is None:
             self._refuse(target_id)
             return False
-        session_id = str(attached["sessionId"])
         async with self._reconcile_lock:
             # Set the new tab up fully before switching, so a failure leaves the current one shown.
             self._incoming_session_id = session_id
@@ -1088,6 +1155,7 @@ class ChromeBrowserSession:
             finally:
                 self._incoming_session_id = None
             previous_session_id = self._session_id
+            previous_target = self._target_id
             self._target_id = target_id
             self._session_id = session_id
             self._main_frame_id = main_frame_id
@@ -1097,6 +1165,11 @@ class ChromeBrowserSession:
         if previous_session_id is not None:
             with contextlib.suppress(Exception):
                 await self._detach(previous_session_id)
+        if self._ownership is not None:
+            _show_tab(self._ownership.session_id, self, target_id)
+        if previous_target is not None:
+            _leave_tab(previous_target, self)
+        _viewers_by_tab.setdefault(target_id, set()).add(self)
         await self._send_state()
         return True
 
@@ -1490,6 +1563,9 @@ class ChromeBrowserSession:
         # A read-only viewer may still size its own frames, but not the page.
         if self._read_only and kind != "resize":
             return
+        if kind in _AGENT_EXCLUSIVE_CONTROLS and agent_is_driving_tab(self._target_id):
+            await self._note_agent_busy(kind, payload)
+            return
         failed = _FailedTabAction.of(kind, payload)
         try:
             if failed is None:
@@ -1504,14 +1580,56 @@ class ChromeBrowserSession:
             # A slow page answers a navigation late; the stream keeps going meanwhile.
             await self._send_notice("The browser is taking a while to respond.", failed)
 
+    async def _note_agent_busy(self, kind: object, payload: Mapping[str, Any]) -> None:
+        """Tell the viewer, now and then, that its input lost to the agent's action."""
+        if kind == "mouse" and payload.get("event") != "down":
+            # Pointer moves are constant; only a press is worth a notice.
+            return
+        now = time.monotonic()
+        if now - self._agent_notice_at < _AGENT_BUSY_NOTICE_INTERVAL_S:
+            return
+        self._agent_notice_at = now
+        await self._send_json({"type": "notice", "message": _AGENT_BUSY_NOTICE})
+
+    def _track_held(self, method: str, params: Mapping[str, Any]) -> None:
+        """Remember the viewer's pressed keys and buttons, with the input releasing each."""
+        event_type = params.get("type")
+        if method == "Input.dispatchMouseEvent" and params.get("button") not in {None, "none"}:
+            held = f"mouse:{params['button']}"
+            if event_type == "mousePressed":
+                release = {**params, "type": "mouseReleased", "buttons": 0, "clickCount": 1}
+                self._viewer_held[held] = (method, release)
+            elif event_type == "mouseReleased":
+                self._viewer_held.pop(held, None)
+        elif method == "Input.dispatchKeyEvent":
+            held = f"key:{params.get('code') or params.get('key')}"
+            if event_type in {"keyDown", "rawKeyDown"}:
+                release = {
+                    key: params[key]
+                    for key in ("key", "code", "windowsVirtualKeyCode")
+                    if key in params
+                }
+                self._viewer_held[held] = (method, {"type": "keyUp", **release, "modifiers": 0})
+            elif event_type == "keyUp":
+                self._viewer_held.pop(held, None)
+
+    async def release_held_input(self) -> None:
+        """Release what the viewer holds down, so an agent action starts with nothing held."""
+        held, self._viewer_held = self._viewer_held, {}
+        for method, params in held.values():
+            with contextlib.suppress(CdpCommandError, ConnectionError, TimeoutError):
+                await self._page(method, params)
+
     async def _handle_control(self, kind: object, payload: Mapping[str, Any]) -> None:
         if kind == "mouse":
             params = mouse_event_params(payload)
             if params is not None:
+                self._track_held("Input.dispatchMouseEvent", params)
                 await self._page_notify("Input.dispatchMouseEvent", params)
         elif kind == "key":
             params = key_event_params(payload)
             if params is not None:
+                self._track_held("Input.dispatchKeyEvent", params)
                 await self._page_notify("Input.dispatchKeyEvent", params)
         elif kind == "text":
             text = payload.get("text")
@@ -1841,6 +1959,65 @@ class ChromeBrowserSession:
         index = history.get("currentIndex", 0) + offset
         if 0 <= index < len(entries):
             await self._page("Page.navigateToHistoryEntry", {"entryId": entries[index]["id"]})
+
+
+async def attach_to_tab(cdp: CdpConnection, target_id: str) -> str | None:
+    """
+    Attach a DevTools session to *target_id*.
+
+    :returns: The session id, or ``None`` when policy blocks debugging the page.
+    :raises CdpCommandError: When the attach fails for another reason.
+    """
+    try:
+        attached = await cdp.command(
+            "Target.attachToTarget", {"targetId": target_id, "flatten": True}
+        )
+    except CdpCommandError as exc:
+        if str(exc) != _ATTACH_NOT_ALLOWED:
+            raise
+        return None
+    return str(attached["sessionId"])
+
+
+async def create_session_tab(
+    cdp: CdpConnection,
+    ownership: TabOwnership | None,
+    *,
+    on_created: Callable[[str], None] | None = None,
+) -> str:
+    """
+    Open a blank tab, in its own window when sessions share Chrome, and record it.
+
+    Another session may claim a new tab before it is recorded for this one;
+    that tab stays theirs and another is opened.
+
+    :param on_created: Called with each tab Chrome opens, before it is claimed.
+    :returns: The new tab's target id.
+    """
+    params: dict[str, Any] = {"url": "about:blank"}
+    if ownership is not None:
+        # Chrome paints only the front tab of a window, so sessions sharing one freeze.
+        params["newWindow"] = True
+    for _attempt in range(_CREATE_TAB_ATTEMPTS):
+        created = await cdp.command("Target.createTarget", params)
+        created_id = str(created["targetId"])
+        if on_created is not None:
+            on_created(created_id)
+        if ownership is None:
+            return created_id
+        try:
+            added = await ownership.add(created_id)
+        except BaseException:
+            # Unrecorded, no session would ever close it; the next attach would claim it.
+            with contextlib.suppress(CdpCommandError, TimeoutError):
+                await cdp.command("Target.closeTarget", {"targetId": created_id})
+            raise
+        if added:
+            return created_id
+    raise ChromeBrowserError(
+        "Chrome browser tabs kept going to other sessions",
+        close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+    )
 
 
 async def connect_cdp(websocket_url: str) -> CdpConnection:
