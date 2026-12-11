@@ -1846,7 +1846,9 @@ def register_resources_routes(
                 and host_registry is not None
                 and native_coding_agent_for_agent_name(spec.name) is not None
             ):
-                reported = host_interactive_shells_for_request(
+                # A host on another replica is detected from the host store, a DB read.
+                reported = await asyncio.to_thread(
+                    host_interactive_shells_for_request,
                     conv.host_id,
                     host_registry=host_registry,
                     runner_router=runner_router or get_server_runner_router(),
