@@ -9,7 +9,11 @@ import { useSpendBuild } from "./useSpendBuild";
 const DAYS = 30;
 const denied = (error: unknown) =>
   error instanceof ApiError && [401, 403, 404].includes(error.status);
-const notBuilt = (error: unknown) => error instanceof ApiError && error.status === 409;
+// The server's no-snapshot 409 text; any other 409, such as a snapshot replaced mid-read,
+// shows its own error and Retry, never the Calculate offer.
+const NOT_CALCULATED = "This hasn't been calculated yet";
+const notBuilt = (error: unknown) =>
+  error instanceof ApiError && error.status === 409 && error.message.startsWith(NOT_CALCULATED);
 
 /** Reads the saved snapshot; only an Editor's explicit Calculate click runs a build step. */
 export function FactoryTicketSpend({
@@ -112,7 +116,7 @@ export function FactoryTicketSpend({
                   )}
                 </>
               )}
-              {canBuild ? (
+              {canBuild && (missing || !spend.isError) ? (
                 <>
                   {status?.building && (
                     <p role="status">

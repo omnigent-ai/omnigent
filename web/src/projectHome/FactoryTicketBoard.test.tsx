@@ -1690,6 +1690,39 @@ describe("Factory ticket cost", () => {
     },
   );
 
+  it("shows a snapshot replaced mid-read as an error with Retry, not as not calculated", async () => {
+    let reads = 0;
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (_method, target) => {
+        if (target !== costPath) return undefined;
+        reads += 1;
+        return reads === 1
+          ? [
+              409,
+              {
+                error: {
+                  code: "conflict",
+                  message: "The attribution snapshot changed; restart from page 1",
+                },
+              },
+            ]
+          : [200, snapshot(1234567, false)];
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Cost unavailable" }));
+    const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
+    expect(details).toHaveTextContent("The attribution snapshot changed");
+    expect(within(details).queryByRole("button", { name: "Calculate" })).toBeNull();
+    fireEvent.click(within(details).getByRole("button", { name: "Retry cost read" }));
+    expect(await within(panel).findByRole("button", { name: "≈ $1.23" })).toBeInTheDocument();
+    expect(recorded.some((r) => r.path.startsWith(refreshPath))).toBe(false);
+  });
+
   it("shows a failed re-read as unavailable instead of the cached cost", async () => {
     let fail = false;
     serve({
