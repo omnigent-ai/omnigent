@@ -232,7 +232,13 @@ async function ticketUpdateJourney(
   }
   const missingTime = { ...userBubble("live-updates", raw), createdAtS: undefined };
   const view = render(
-    renderMessages(raw, 110, true, undefined, mode === "history" ? missingTime : undefined),
+    renderMessages(
+      raw,
+      110,
+      true,
+      undefined,
+      mode === "history" ? { ...missingTime, pending: true } : undefined,
+    ),
   );
   if (mode === "loading") {
     // A delayed read must not expose the raw protocol while deciding whether to render cards.
@@ -244,13 +250,12 @@ async function ticketUpdateJourney(
   }
   expect(await screen.findByText("4 background updates · 3 tickets")).toBeInTheDocument();
   if (mode === "history") {
+    const receiptQueryKey = ["session", "conv_retry", "ticket-update-time", "live-updates"];
+    expect(client.getQueryState(receiptQueryKey)?.fetchStatus).toBe("idle");
+    expect(historyPages).toBe(0);
+    view.rerender(renderMessages(raw, 110, true, undefined, missingTime));
     // Old messages must not scan an unbounded transcript just to decide whether an ask is current.
-    await waitFor(() =>
-      expect(
-        client.getQueryState(["session", "conv_retry", "ticket-update-time", "live-updates"])
-          ?.status,
-      ).toBe("success"),
-    );
+    await waitFor(() => expect(client.getQueryState(receiptQueryKey)?.status).toBe("success"));
     expect(historyPages).toBe(5);
     expect(screen.queryByText(/Needs your answer/)).toBeNull();
     view.unmount();
@@ -2247,7 +2252,15 @@ it.each([
         stage_id: "review",
         ask: null,
       });
-    const withProviders = (text: string) => (
+    const withProviders = (
+      text: string,
+      delivery: {
+        pending?: boolean;
+        awaitingAgent?: boolean;
+        accepted?: boolean;
+        undelivered?: boolean;
+      } = {},
+    ) => (
       <QueryClientProvider client={client}>
         <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
           <MemoryRouter>
@@ -2257,6 +2270,7 @@ it.each([
                 itemId: "comment",
                 content: [{ type: "input_text", text }],
                 createdAtS: 110,
+                ...delivery,
               }}
               isLastAssistant={false}
             />
@@ -2264,7 +2278,12 @@ it.each([
         </CapabilitiesProvider>
       </QueryClientProvider>
     );
-    const view = render(withProviders(raw));
+    const view = render(
+      withProviders(
+        raw,
+        readable ? { pending: true, awaitingAgent: true, accepted: true } : undefined,
+      ),
+    );
     const card = await screen.findByRole("region", { name: "Ticket comment" });
     expect(card).toHaveTextContent(`${author} commented`);
     // The card names the ticket as the message did, even after a rename.
@@ -2295,6 +2314,21 @@ it.each([
       client.clear();
       return;
     }
+    // The ticket card is the stable surface while its delivery state settles.
+    expect(screen.queryByTestId("message-bubble")).toBeNull();
+    expect(screen.getByTestId("message-awaiting-agent")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+    view.rerender(withProviders(raw));
+    expect(await screen.findByRole("region", { name: "Ticket comment" })).toBe(card);
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.queryAllByRole("region", { name: "Ticket comment" })).toHaveLength(1);
+
+    view.rerender(withProviders(raw, { pending: true, undelivered: true }));
+    expect(await screen.findByRole("region", { name: "Ticket comment" })).toBe(card);
+    expect(screen.getByTestId("message-undelivered")).toHaveTextContent("Not delivered");
+    expect(screen.getByRole("button", { name: "Copy message to new session" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+
     // A long comment folds as it does in the ticket panel's activity.
     const findings = Array.from({ length: 20 }, (_, index) => `Finding ${index + 1}.`);
     view.rerender(
