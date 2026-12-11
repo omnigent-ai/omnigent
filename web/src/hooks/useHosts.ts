@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
   type QueryClient,
+  type UseQueryResult,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { authenticatedFetch, waitUnlessAborted } from "@/lib/identity";
@@ -283,7 +284,7 @@ async function fetchHostModelOptions(
     } catch {
       // Non-JSON error body — keep the status-line detail.
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status, null);
   }
   const body = (await res.json()) as {
     models?: NativeModelOption[];
@@ -312,6 +313,17 @@ function hostModelOptionsKey(hostId: string | null, harness: string, server: str
 
 // Lookups whose next requests ask the host to run its check again, until it settles.
 const forcedModelChecks = new WeakMap<QueryClient, Set<string>>();
+// Each lookup's latest failure, kept while a catalog-less query refetches.
+const lastModelCatalogErrors = new WeakMap<QueryClient, Map<string, Error>>();
+
+function lastModelCatalogErrorsFor(queryClient: QueryClient): Map<string, Error> {
+  let errors = lastModelCatalogErrors.get(queryClient);
+  if (!errors) {
+    errors = new Map();
+    lastModelCatalogErrors.set(queryClient, errors);
+  }
+  return errors;
+}
 
 function forcedModelChecksFor(queryClient: QueryClient): Set<string> {
   let forced = forcedModelChecks.get(queryClient);
@@ -385,8 +397,11 @@ export function useHostModelOptions(
       const refresh = forced.has(forcedKey);
       let settled = true;
       try {
-        return await fetchHostModelOptions(hostId as string, harness, { refresh });
+        const models = await fetchHostModelOptions(hostId as string, harness, { refresh });
+        lastModelCatalogErrorsFor(queryClient).delete(forcedKey);
+        return models;
       } catch (error) {
+        if (error instanceof Error) lastModelCatalogErrorsFor(queryClient).set(forcedKey, error);
         // A retried check keeps asking with refresh until the host settles it.
         settled = !(error instanceof HostModelCatalogUnavailable && error.status === "pending");
         throw error;
@@ -409,9 +424,11 @@ export function useHostModelOptions(
       : { refetchOnWindowFocus: false, refetchOnReconnect: false }),
     // Retry boot-probe races while any picker uses this catalog. Persistent
     // failures surface after bounded backoff (~22 s). A host that answered
-    // without a catalog is re-asked on its own schedule instead.
+    // without a catalog is re-asked on its own schedule, and a host that did
+    // not answer in time (504) on the next poll, instead.
     retry: (failureCount, error) =>
       !(error instanceof HostModelCatalogUnavailable) &&
+      !(error instanceof ApiError && error.status === 504) &&
       (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 &&
       failureCount < 6,
     retryDelay: (attempt) => Math.min(5_000, 1_000 * 2 ** attempt),
@@ -424,7 +441,21 @@ export function useHostModelOptions(
     // Retry failed prefetches on selection without restarting exhausted retries.
     if (becameSelected && isError && !isFetching) void refetch();
   }, [canRefresh, isError, isFetching, refetch]);
-  return query;
+  // React Query drops a catalog-less query's error while it refetches; keep the
+  // last one so an open menu keeps its reason instead of flashing "Loading".
+  const retained =
+    query.isPending && query.isFetching && query.errorUpdateCount > 0
+      ? lastModelCatalogErrorsFor(queryClient).get(forcedKey)
+      : undefined;
+  if (retained === undefined) return query;
+  return {
+    ...query,
+    error: retained,
+    isError: true,
+    isPending: false,
+    isLoading: false,
+    status: "error",
+  } as UseQueryResult<NativeModelOption[], Error>;
 }
 
 export interface InstallHarnessResult {

@@ -1302,6 +1302,42 @@ describe("host model check answers", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("keeps the host's reason on screen while the next poll is in flight", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const slowPoll = deferred<Response>();
+    fetchMock.mockResolvedValueOnce(checking(5)).mockReturnValueOnce(slowPoll.promise);
+    const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(HostModelCatalogUnavailable));
+    await act(async () => vi.advanceTimersByTimeAsync(6_000));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(result.current.isFetching).toBe(true);
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.error?.message).toBe(
+      "Still checking which Claude models this host can use.",
+    );
+    await act(async () => slowPoll.resolve(ready()));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.error).toBeNull();
+  });
+
+  it("leaves a gateway timeout to the next poll instead of retrying it at once", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockResolvedValue(
+      mockResponse({ detail: "host 'host_1' did not resolve model options within 15s" }, 504),
+    );
+    const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    await act(async () => vi.advanceTimersByTimeAsync(14_000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  });
+
   it("stops asking once the host says the harness lists no models before launch", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     fetchMock.mockResolvedValue(
