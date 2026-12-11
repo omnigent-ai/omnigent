@@ -81,8 +81,10 @@ CONTROLS_PER_BATCH = 40
 IDLE_WINDOW_S = 2.0
 
 # Median across batches of server instructions per page over instructions per
-# ``GET /v1/info``, both measured in the same interleaved batches.
-INSTRUCTION_RATIO_BUDGET = 128.0
+# ``GET /v1/info``, both measured in the same interleaved batches. Set at the
+# geometric midpoint of calibration runs on main with gc.freeze (ratio 136.2-136.7)
+# and on this change (104.6-108.1): sqrt(136.21 * 108.05) = 121.3 -> 121.
+INSTRUCTION_RATIO_BUDGET = 121.0
 
 _WORDS = [
     "alpha",
