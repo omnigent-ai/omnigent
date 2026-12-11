@@ -3505,6 +3505,7 @@ def create_app(
                 bind=not allow_unbound and transfer_from_host_id is None,
                 sandbox_provider=host.sandbox_provider if host is not None else None,
                 user_id=host.user_id if host is not None else None,
+                host=host,
             )
 
         host_registry.launch_authorizer = admit_profiled_launch
