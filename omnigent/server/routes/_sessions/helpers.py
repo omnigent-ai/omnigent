@@ -12815,11 +12815,12 @@ async def _notify_runner_of_bundled_child(
             )
     try:
         send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
-        if initializer is None or conversation is None or not enveloped:
-            # An id-only fallback isn't a full setup, so it isn't recorded.
-            await send
-        else:
-            await initializer.record(conversation, runner_client, send)
+        # An id-only fallback isn't a full setup, so it isn't recorded.
+        if initializer is not None and conversation is not None and enveloped:
+            send = initializer.record(conversation, runner_client, send)
+        # A tunnel-backed runner client ignores httpx timeouts, so the deadline is
+        # enforced here, as on the JSON path. A slow init goes on in the runner.
+        await asyncio.wait_for(send, 10.0)
     except Exception:  # noqa: BLE001 — the notify is best effort, as on the JSON path.
         _logger.warning(
             "Failed to notify runner about bundled session %s",
