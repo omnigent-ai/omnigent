@@ -123,14 +123,6 @@ async def test_workflow_tool_advertisement_follows_the_server_not_the_host(
     assert "sys_session_list" in names
 
 
-@pytest.mark.parametrize(
-    ("info", "enabled"),
-    [
-        ({}, False),
-        ({"features": {"session_triggers": False}}, False),
-        ({"features": {"session_triggers": True}}, True),
-    ],
-)
 async def test_the_session_triggers_answer_follows_a_live_flag_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -149,14 +141,27 @@ async def test_the_session_triggers_answer_follows_a_live_flag_change(
         assert await server_session_triggers_enabled(client) is False
         # Within a minute the answer is reused, on or off.
         clock[0] += 30
+        journal_tools.record_server_features(client, {"chrome_browser": True})
         assert await server_session_triggers_enabled(client) is False
+        # Unrelated stamps on messages don't postpone the next read.
         clock[0] += 31
+        journal_tools.record_server_features(client, {"chrome_browser": True})
         assert await server_session_triggers_enabled(client) is True
-        clock[0] += 61
+        for _ in range(3):
+            clock[0] += 30
+            journal_tools.record_server_features(client, {"chrome_browser": True})
         assert await server_session_triggers_enabled(client) is False
     assert len(reads) == 3
 
 
+@pytest.mark.parametrize(
+    ("info", "enabled"),
+    [
+        ({}, False),
+        ({"features": {"session_triggers": False}}, False),
+        ({"features": {"session_triggers": True}}, True),
+    ],
+)
 async def test_the_orchestrator_skill_follows_the_servers_session_triggers(
     info: dict, enabled: bool
 ) -> None:

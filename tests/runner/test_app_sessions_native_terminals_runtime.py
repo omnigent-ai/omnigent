@@ -6004,3 +6004,46 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
             await forwarder
         native._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         native._AUTO_FORWARDER_TASKS.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("triggers_on", [True, False])
+async def test_a_fresh_codex_launch_links_the_framework_skills_the_server_enables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, triggers_on: bool
+) -> None:
+    """A re-ensure reuses its bundle; the launch itself links what the server turns on now."""
+
+    class _Stop(Exception):
+        pass
+
+    bundle = tmp_path / "bundle"
+    linked: list[bool] = []
+
+    def populate(_codex_home: Path, bundle_dir: Path, *_args: Any, **_kwargs: Any) -> None:
+        linked.append((bundle_dir / "skills" / "orchestrator").is_symlink())
+        raise _Stop
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.process_registry.reap_codex_native_processes_for_state_dir",
+        lambda _bridge_dir: None,
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.codex_executor.populate_codex_skills_from_bundle", populate
+    )
+    info = {"features": {"session_triggers": triggers_on}}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=info))
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap.example") as client:
+        with pytest.raises(_Stop):
+            await _auto_create_codex_terminal(
+                uuid.uuid4().hex,
+                cast(SessionResourceRegistry, object()),
+                lambda _session_id, _event: None,
+                server_client=client,
+                agent_spec=AgentSpec(spec_version=1),
+                bundle_dir=bundle,
+            )
+    assert linked == [triggers_on]

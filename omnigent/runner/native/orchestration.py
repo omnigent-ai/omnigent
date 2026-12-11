@@ -6038,6 +6038,32 @@ async def _auto_create_codex_terminal(
         populate_codex_skills_from_bundle,
     )
 
+    if bundle_dir is not None:
+        from omnigent.runner.journal_tools import (
+            server_session_triggers_enabled,
+            server_workflows_enabled,
+        )
+
+        spec = _unwrap_resolved_spec(agent_spec)
+        try:
+            # Every fresh launch, a re-ensure after its pane exited included, links the
+            # framework skills the server enables now and removes the ones it turned off.
+            _ensure_orchestrator_skills_in_bundle(
+                bundle_dir,
+                agent_spec,
+                workflows_enabled=(
+                    isinstance(spec, AgentSpec)
+                    and spec.tool_groups.journal
+                    and await server_workflows_enabled(server_client)
+                ),
+                session_triggers_enabled=(
+                    isinstance(spec, AgentSpec)
+                    and spec.tool_groups.scheduled_tasks
+                    and await server_session_triggers_enabled(server_client)
+                ),
+            )
+        except OSError:
+            _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
     try:
         # Native Codex honors $CODEX_HOME; seed skills from that resolved home
         # (not a hardcoded ~/.codex) so the terminal and the web menu list the
@@ -10456,30 +10482,32 @@ async def _auto_create_claude_terminal(
         launch_metadata.auto_harness,
         router_started=subagent_router_dir is not None,
     )
-    if bundle_dir is None:
-        from omnigent.runner.journal_tools import (
-            server_session_triggers_enabled,
-            server_workflows_enabled,
-        )
+    from omnigent.runner.journal_tools import (
+        server_session_triggers_enabled,
+        server_workflows_enabled,
+    )
 
+    if bundle_dir is None:
         # Reuse the bridge's owned directory across retries and terminal transfers.
         # Its dead-owner cleanup also reclaims these generated skill links.
         bundle_dir = bridge_dir / "skill-bundle"
-        spec = _unwrap_resolved_spec(agent_spec)
-        _ensure_orchestrator_skills_in_bundle(
-            bundle_dir,
-            agent_spec,
-            workflows_enabled=(
-                isinstance(spec, AgentSpec)
-                and spec.tool_groups.journal
-                and await server_workflows_enabled(server_client)
-            ),
-            session_triggers_enabled=(
-                isinstance(spec, AgentSpec)
-                and spec.tool_groups.scheduled_tasks
-                and await server_session_triggers_enabled(server_client)
-            ),
-        )
+    spec = _unwrap_resolved_spec(agent_spec)
+    # Every fresh launch, a re-ensure after its pane exited included, links the
+    # framework skills the server enables now and removes the ones it turned off.
+    _ensure_orchestrator_skills_in_bundle(
+        bundle_dir,
+        agent_spec,
+        workflows_enabled=(
+            isinstance(spec, AgentSpec)
+            and spec.tool_groups.journal
+            and await server_workflows_enabled(server_client)
+        ),
+        session_triggers_enabled=(
+            isinstance(spec, AgentSpec)
+            and spec.tool_groups.scheduled_tasks
+            and await server_session_triggers_enabled(server_client)
+        ),
+    )
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)
 
     # Apply the per-harness startup command/args override from config
