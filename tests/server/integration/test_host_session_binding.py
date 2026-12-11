@@ -5167,12 +5167,12 @@ async def test_shutdown_fails_a_launch_whose_host_is_still_starting(
     assert conv.labels.get(STARTUP_LABEL) == "failed"
 
 
-async def test_shutdown_during_bind_failure_rollback_does_not_hand_off_the_host(
+async def test_shutdown_during_a_failed_launch_rollback_does_not_hand_off_the_host(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A launch that shutdown cancels while it rolls back a failed bind still fails.
+    A launch that shutdown cancels while it rolls back a failure still fails.
 
     The rollback terminates the host, and the binding store accepts a host id
     once its row is gone, so binding the session to it would leave its startup
@@ -5185,13 +5185,23 @@ async def test_shutdown_during_bind_failure_rollback_does_not_hand_off_the_host(
 
     env = managed_session_env
     monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    # The host launches the runner, which never connects, so the launch rolls back.
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2
+    )
+    loop = asyncio.get_running_loop()
+    host_futures: list[asyncio.Future[ApplicationCommunicator]] = []
 
-    def online(invocation: HostStartInvocation) -> None:
-        env.host_store.upsert_on_connect(
-            invocation.host_id, invocation.host_name, RESERVED_USER_LOCAL
+    def start_host(invocation: HostStartInvocation) -> None:
+        future = asyncio.run_coroutine_threadsafe(
+            _fake_sandbox_host(
+                env.app, invocation.host_id, invocation.host_name, invocation.token
+            ),
+            loop,
         )
+        host_futures.append(asyncio.wrap_future(future, loop=loop))
 
-    fake = FakeSandboxLauncher(on_host_start=online)
+    fake = FakeSandboxLauncher(on_host_start=start_host)
     terminating = threading.Event()
     release = threading.Event()
 
@@ -5201,17 +5211,6 @@ async def test_shutdown_during_bind_failure_rollback_does_not_hand_off_the_host(
 
     monkeypatch.setattr(fake, "terminate", terminate)
     install_fake_modal_launcher(monkeypatch, fake)
-    # Fails only the launch's own bind; a later bind would succeed.
-    set_host_id = env.conv_store.set_host_id
-    bind_errors = [RuntimeError("store unavailable")]
-
-    def set_host_id_failing_once(*args: Any, **kwargs: Any) -> Any:
-        if bind_errors:
-            raise bind_errors.pop()
-        return set_host_id(*args, **kwargs)
-
-    monkeypatch.setattr(env.conv_store, "set_host_id", set_host_id_failing_once)
-
     agent = await create_test_agent(env.client, name="managed-shutdown-rollback-agent")
     resp = await env.client.post(
         "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
@@ -5232,6 +5231,8 @@ async def test_shutdown_during_bind_failure_rollback_does_not_hand_off_the_host(
     conv = env.conv_store.get_conversation(session_id)
     assert conv is not None and conv.host_id is None
     assert conv.labels.get(STARTUP_LABEL) == "failed"
+    for future in host_futures:
+        future.cancel()
 
 
 async def test_managed_session_deleted_during_provision_terminates_sandbox(

@@ -26,14 +26,20 @@ from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.orchestration import _run_managed_launch
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError
 from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 from omnigent.server.scheduled.fire import (
     _STAGED_LAUNCH_ERRORS,
+    ClaimedRunExecutor,
     FireDeps,
     _continued_host_binding,
     _make_managed_sandbox_start,
     _session_labels,
 )
-from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+from omnigent.server.scheduled.schedule import (
+    continued_sandbox_host_id,
+    occurrence_host_id,
+    scheduled_trigger_key,
+)
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
@@ -533,6 +539,71 @@ async def test_shutdown_hands_a_profiled_launch_to_the_host_it_started(
     snapshot = env.catalog.get_session_snapshot(session_id)
     assert snapshot is not None and snapshot["id"] == "build"
     assert env.catalog.get_host_snapshot(host_id) == snapshot
+
+
+async def test_registration_timeout_retries_a_run_whose_host_started(env, monkeypatch, db_uri):
+    """
+    A scheduled run whose started host misses its registration window is retried.
+
+    Only server shutdown hands a launch to the host it started. The run's own timeout
+    cancels the launch too, and a session bound to that host would look like its prompt
+    may have been delivered, so the run would not be retried.
+    """
+    # The host starts but doesn't register within the run's window.
+    monkeypatch.setattr(_Launcher, "_register", lambda self, invocation: None)
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    _with_default_profile(env, "build")
+    schedules = SqlAlchemyScheduledTaskStore(db_uri)
+    schedules.configure_dispatch(True)
+    created = schedules.create(
+        scheduled_task_id=str(uuid.uuid4()),
+        name="Profile automation",
+        prompt="Check the repository",
+        rrule="FREQ=HOURLY",
+        timezone="UTC",
+        user_id=_OWNER,
+        agent_id=env.agent_id,
+        execution_target="managed_sandbox",
+        max_retries=1,
+    )
+    task = schedules.get(created.id)
+    assert task is not None and task.next_run_at is not None
+    due = task.next_run_at
+    run = schedules.claim_scheduled_run(
+        task,
+        now=due,
+        next_run_at=due + 3600,
+        host_id=occurrence_host_id(task, scheduled_trigger_key(due)),
+        lease_seconds=60,
+    )
+    assert run is not None
+    deps = FireDeps(
+        scheduled_task_store=schedules,
+        agent_store=env.app.state.agent_store,
+        conversation_store=env.conversations,
+        permission_store=None,
+        host_store=env.hosts,
+        host_registry=None,
+        sandbox_config=env.app.state.sandbox_config,
+        managed_launches=env.app.state.managed_launches,
+        startup_inputs=env.app.state.startup_inputs,
+        app_state=env.app.state,
+    )
+
+    await asyncio.wait_for(
+        ClaimedRunExecutor(deps, registration_timeout_s=0.5).fire(
+            task, StartupLease(schedules, run, now=lambda: due, lease_seconds=60)
+        ),
+        timeout=10,
+    )
+
+    runs = {each.id: each for each in schedules.list_runs(task.id)[0]}
+    failed = runs.pop(run.id)
+    assert (failed.status, failed.error_code) == ("failed", "sandbox_registration_timeout")
+    assert [retry.status for retry in runs.values()] == ["scheduled"]
+    assert failed.conversation_id is not None
+    session = env.conversations.get_conversation(failed.conversation_id)
+    assert session is not None and session.host_id is None
 
 
 @pytest.mark.parametrize("mode", ["profile", "ordinary", "flag-off", "legacy-managed"])

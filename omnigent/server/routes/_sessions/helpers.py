@@ -286,6 +286,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_status_cache,
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
+    _shutdown_cancelled_managed_launch_tasks,
     _unbound_managed_launch_tasks,
     build_policy_engine,
     deny_sentinel,
@@ -7669,6 +7670,8 @@ def _start_managed_launch_task(
         failed has torn its host down. A move keeps its own settlement: its claim
         and its earlier binding are the move's to settle.
         """
+        if launch_task not in _shutdown_cancelled_managed_launch_tasks:
+            return False
         if entry is None or entry.handoff_host is None or entry.error is not None:
             return False
         if held_runner_id is not None or conv.archived:
@@ -7761,6 +7764,7 @@ def _start_managed_launch_task(
     _unbound_managed_launch_tasks.add(launch_task)
     launch_task.add_done_callback(_managed_launch_tasks.discard)
     launch_task.add_done_callback(_unbound_managed_launch_tasks.discard)
+    launch_task.add_done_callback(_shutdown_cancelled_managed_launch_tasks.discard)
     return launch_task
 
 
@@ -7804,6 +7808,7 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
         )
     tasks = list(_managed_launch_tasks)
     for task in tasks:
+        _shutdown_cancelled_managed_launch_tasks.add(task)
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
