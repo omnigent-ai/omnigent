@@ -104,6 +104,24 @@ async def sync_task_policies(
         invalidate_session_policy_specs_cache(session_id)
 
 
+def release_policies_label(conversation_store: Any, session_id: str, task_id: str) -> bool:
+    """Record that *task_id* keeps no policies on the session any more. Blocking.
+
+    One conditional write: an automation that took the label over since keeps it,
+    so its policies still pass to the sessions launched from this one.
+
+    :returns: Whether the label still named *task_id* and was cleared.
+    """
+    return bool(
+        conversation_store.replace_label_if(
+            session_id,
+            SCHEDULED_TASK_POLICIES_LABEL_KEY,
+            expected=task_id,
+            value=SCHEDULED_TASK_POLICIES_CLEARED,
+        )
+    )
+
+
 class AutomationPoliciesDisabled(Exception):
     """The automation policies feature is off, so guarded work must not start."""
 

@@ -407,6 +407,15 @@ class FakeConversationStore:
         if SCHEDULED_TASK_POLICIES_LABEL_KEY in labels:
             self.policy_marks.append(labels[SCHEDULED_TASK_POLICIES_LABEL_KEY])
 
+    def replace_label_if(
+        self, conversation_id: str, key: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        current = getattr(self, "existing", {}).get(conversation_id)
+        if current is None or current.labels.get(key) != expected:
+            return False
+        self.set_labels(conversation_id, {} if value is None else {key: value})
+        return True
+
     def swap_label(self, conversation_id: str, key: str, value: str) -> str | None:
         self.set_labels(conversation_id, {key: value})
         return None

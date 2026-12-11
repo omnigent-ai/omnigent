@@ -50,7 +50,11 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
-from omnigent.server.scheduled.task_policies import sync_task_policies
+from omnigent.server.scheduled.task_policies import (
+    launch_policies,
+    resolve_launch_tree,
+    sync_task_policies,
+)
 from omnigent.server.scheduled.workflow_automations import (
     CONTINUED_SESSION_MESSAGE,
     TASK_SESSION_MESSAGE,
@@ -9264,8 +9268,9 @@ async def test_policies_are_checked_like_a_sessions(
 
 
 @pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
+@pytest.mark.parametrize("handed_over", [False, True], ids=["sole_owner", "handed_over"])
 async def test_an_update_takes_dropped_policies_off_the_session_the_task_continues(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_client: httpx.AsyncClient, db_uri: str, handed_over: bool
 ) -> None:
     created = (
         await auth_client.post(
@@ -9308,17 +9313,47 @@ async def test_an_update_takes_dropped_policies_off_the_session_the_task_continu
         == created["id"]
     )
 
+    other_id = uuid.uuid4().hex
+    other_policy = ScheduledTaskPolicy("other_guard", _ASK_POLICY["handler"])
+    if handed_over:
+        # Another automation now continues the session with its own policies, which
+        # its run sets after taking the label over.
+        tasks.create(
+            scheduled_task_id=other_id,
+            name="other",
+            prompt="p",
+            rrule="FREQ=DAILY",
+            user_id="alice@example.com",
+            agent_id=task.agent_id,
+            timezone="UTC",
+            session_mode="continue",
+            session_id=session_id,
+            policies=(other_policy,),
+        )
+        conversations.set_labels(session_id, {SCHEDULED_TASK_POLICIES_LABEL_KEY: other_id})
+        await sync_task_policies(policies, other_id, (other_policy,), session_id)
+
     # A session the automation stops continuing no longer holds its policies.
     repointed = await auth_client.patch(
         f"/v1/scheduled-tasks/{created['id']}", json={"session_id": None}, headers=_headers()
     )
 
     assert repointed.status_code == 200, repointed.text
-    assert {policy.name for policy in policies.list_for_session(session_id)} == {"mine"}
-    assert (
-        conversations.get_conversation(session_id).labels[SCHEDULED_TASK_POLICIES_LABEL_KEY]
-        == SCHEDULED_TASK_POLICIES_CLEARED
+    session = conversations.get_conversation(session_id)
+    kept = {policy.name for policy in policies.list_for_session(session_id)}
+    tree = resolve_launch_tree(
+        session, conversation_store=conversations, scheduled_task_store=tasks
     )
+    if not handed_over:
+        assert kept == {"mine"}
+        assert session.labels[SCHEDULED_TASK_POLICIES_LABEL_KEY] == SCHEDULED_TASK_POLICIES_CLEARED
+        assert tree is None
+        return
+    # The other automation keeps the label, its policies, and what launches are given.
+    assert kept == {"mine", "other_guard"}
+    assert session.labels[SCHEDULED_TASK_POLICIES_LABEL_KEY] == other_id
+    assert tree is not None
+    assert launch_policies(tree, policies) == (other_policy,)
 
 
 @pytest.mark.parametrize("auth_app", [True, "policy_store_without_feature"], indirect=True)

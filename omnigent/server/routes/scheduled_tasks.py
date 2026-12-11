@@ -128,6 +128,7 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.server.scheduled.task_policies import (
     COST_BUDGET_POLICY_NAME,
+    release_policies_label,
     sync_task_policies,
 )
 from omnigent.server.scheduled.telemetry import log_task_created
@@ -157,7 +158,6 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
-    SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
@@ -1205,8 +1205,9 @@ def create_scheduled_tasks_router(
     ) -> None:
         assert policy_store is not None
         try:
-            # Named on the session before any policy goes on, and cleared only once all
-            # are off, so a failure part way is retried by the task's next run.
+            # Named on the session before any policy goes on, and released only once all
+            # are off, so a failure part way is retried by the task's next run. Released
+            # only while the label is still this task's: another automation may hold it.
             if policies:
                 await asyncio.to_thread(
                     conversation_store.set_labels,
@@ -1216,9 +1217,7 @@ def create_scheduled_tasks_router(
             await sync_task_policies(policy_store, task_id, policies, session_id)
             if not policies:
                 await asyncio.to_thread(
-                    conversation_store.set_labels,
-                    session_id,
-                    {SCHEDULED_TASK_POLICIES_LABEL_KEY: SCHEDULED_TASK_POLICIES_CLEARED},
+                    release_policies_label, conversation_store, session_id, task_id
                 )
         except Exception:
             _logger.warning(

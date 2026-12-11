@@ -172,6 +172,7 @@ from omnigent.server.scheduled.task_policies import (
     AutomationPoliciesDisabled,
     TaskPoliciesNotSet,
     TaskPolicyConflict,
+    release_policies_label,
     sync_task_policies,
 )
 from omnigent.server.scheduled.telemetry import (
@@ -205,7 +206,6 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-    SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
@@ -1713,9 +1713,7 @@ async def _sync_continued_session_policies(
         await sync_task_policies(deps.policy_store, task.id, task.policies, conv.id)
         if not task.policies:
             await asyncio.to_thread(
-                deps.conversation_store.set_labels,
-                conv.id,
-                {SCHEDULED_TASK_POLICIES_LABEL_KEY: SCHEDULED_TASK_POLICIES_CLEARED},
+                release_policies_label, deps.conversation_store, conv.id, task.id
             )
     except TaskPolicyConflict:
         raise
