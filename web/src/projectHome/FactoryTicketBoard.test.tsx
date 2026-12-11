@@ -343,12 +343,16 @@ function LocationProbe({ sideChat = false }: { sideChat?: boolean }) {
       <output data-testid="location">{`${location.pathname}${location.search}`}</output>
       <Link to="/elsewhere">Leave project</Link>
       <Link to="/projects/Payments">Back to project</Link>
+      <Link to="/projects/Ledger">Open Ledger</Link>
       {sideChat && ticketId && (
         <Link to={projectTicketChatSearch(ticketId, "lead-1", search)}>Open ticket side chat</Link>
       )}
       <span data-testid="history-controls">
         <button type="button" onClick={() => navigate(-1)}>
           Back once
+        </button>
+        <button type="button" onClick={() => navigate(1)}>
+          Forward once
         </button>
       </span>
     </>
@@ -5424,6 +5428,200 @@ describe("Factory team session panel", () => {
   });
 });
 
+describe("Factory ticket filters across navigation", () => {
+  const LEDGER_ID = "1".repeat(32);
+  const VIEWER = "owner@example.com";
+  const SAM = "sam@example.test";
+  const ask = { reason: "question", question: "Which layout?", responders: [VIEWER] };
+  const row = (title: string, ownerId: string, openAsk: object | null, id: string) => ({
+    ...ticket({ id, title, ask: openAsk }),
+    owner_id: ownerId,
+  });
+  const PAYMENTS_ROWS = [
+    row("Payments mine waiting", VIEWER, ask, "b".repeat(32)),
+    row("Payments mine quiet", VIEWER, null, "c".repeat(32)),
+    row("Payments Sam waiting", SAM, ask, "d".repeat(32)),
+    row("Payments Sam quiet", SAM, null, "e".repeat(32)),
+  ];
+  const LEDGER_ROWS = [row("Ledger mine waiting", VIEWER, ask, "f".repeat(32))];
+  const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+
+  /** Shows the owners and ticket actions the board filters by, as the server reports them. */
+  function shownRows(rows: { owner_id: string; ask: object | null }[], url: URL) {
+    const owners = url.searchParams.getAll("owner");
+    const needs = url.searchParams.get("needs");
+    return rows.filter(
+      (candidate) =>
+        (owners.length === 0 || owners.includes(candidate.owner_id)) &&
+        (needs !== "you" || candidate.ask !== null),
+    );
+  }
+
+  /** Serves Payments (with its Lead) and Ledger, each with its own tickets and settings. */
+  function serveProjects() {
+    identity.owner = VIEWER;
+    const projects = [
+      { id: PROJECT_ID, name: "Payments", rows: PAYMENTS_ROWS },
+      { id: LEDGER_ID, name: "Ledger", rows: LEDGER_ROWS },
+    ];
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path, _body, url) => {
+        if (path === "/v1/sessions/projects")
+          return [200, projects.map(({ id, name }) => ({ id, name }))];
+        const match = /^\/v1\/projects\/([0-9a-f]+)(\/.*)?$/.exec(path);
+        const project = projects.find((candidate) => candidate.id === match?.[1]);
+        if (!project || !match) return undefined;
+        const rest = match[2] ?? "";
+        if (rest === "")
+          return [
+            200,
+            { id: project.id, name: project.name, config: { factory: { enabled: true } } },
+          ];
+        if (rest === "/factory")
+          return [
+            200,
+            {
+              project_id: project.id,
+              enabled: true,
+              mandate: "",
+              stages: {
+                stages: [
+                  { id: "open", name: "Open", is_complete: false },
+                  { id: "done", name: "Done", is_complete: true },
+                ],
+                initial_stage_id: "open",
+              },
+              permission_level: LEVEL_EDIT,
+              max_concurrent_helpers: 10,
+              ticket_filters: true,
+              ticket_filter_groups: ["owner"],
+              ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+            },
+          ];
+        if (rest === "/identities")
+          return roster(method, path) ?? [200, { ...list([]), router_identity_id: null }];
+        if (rest === "/files" || rest === "/files/folders" || rest === "/read-state")
+          return [200, list([])];
+        if (rest === "/tickets/summary")
+          return [
+            200,
+            {
+              stages: [
+                {
+                  id: "open",
+                  name: "Open",
+                  count: shownRows(project.rows, url).length,
+                  more: false,
+                },
+              ],
+            },
+          ];
+        if (rest === "/tickets" && method === "GET")
+          return [
+            200,
+            list(url.searchParams.get("stage_id") === "open" ? shownRows(project.rows, url) : []),
+          ];
+        return undefined;
+      },
+    });
+  }
+
+  const controls = () => within(screen.getByRole("region", { name: "Board controls" }));
+  const menu = () => within(screen.getAllByRole("menu").at(-1)!);
+  /** Checks one option in a filter category, then closes the menu. */
+  async function toggleFilter(category: RegExp, option: string) {
+    fireEvent.keyDown(
+      within(await screen.findByRole("region", { name: "Board controls" })).getByRole("button", {
+        name: /^Filter tickets/,
+      }),
+      { key: "ArrowDown" },
+    );
+    fireEvent.click(await menu().findByRole("menuitem", { name: category }));
+    fireEvent.click(await menu().findByRole("menuitemcheckbox", { name: option }));
+    fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  }
+  const paymentsBoard = () => within(screen.getByRole("region", { name: "Payments ticket board" }));
+  /** Yours and Needs you are applied: the two-filter count shows, and only the matching ticket. */
+  async function expectYoursAndNeedsYou() {
+    await waitFor(() =>
+      expect(controls().getByRole("button", { name: "Filter tickets, 2 applied" })).toBeVisible(),
+    );
+    await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
+    expect(paymentsBoard().queryByRole("link", { name: /Payments mine quiet/ })).toBeNull();
+  }
+
+  it("keeps Yours and Needs you through the Lead session, Back, Forward and a return by link", async () => {
+    serveProjects();
+    renderHome(true);
+    await screen.findByRole("region", { name: "Board controls" });
+    await toggleFilter(/^Owner/, "Yours");
+    await toggleFilter(/^Ticket action/, "Needs you");
+    await expectYoursAndNeedsYou();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    const panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    fireEvent.click(within(panel).getByRole("link", { name: "Open full session" }));
+    expect(screen.getByText("Full session page")).toBeInTheDocument();
+
+    const history = within(screen.getByTestId("history-controls"));
+    fireEvent.click(history.getByRole("button", { name: "Back once" }));
+    await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(screen.getByTestId("location")).toHaveTextContent("needs=you");
+    await expectYoursAndNeedsYou();
+
+    fireEvent.click(history.getByRole("button", { name: "Forward once" }));
+    expect(await screen.findByText("Full session page")).toBeInTheDocument();
+    fireEvent.click(history.getByRole("button", { name: "Back once" }));
+    await expectYoursAndNeedsYou();
+
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await expectYoursAndNeedsYou();
+    expect(screen.getByTestId("location")).toHaveTextContent("needs=you");
+
+    fireEvent.keyDown(await controls().findByRole("button", { name: /^Filter tickets/ }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Clear filters" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("needs=");
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+  });
+
+  it("starts another project clean and keeps the first project's filters for its return", async () => {
+    serveProjects();
+    renderHome(true);
+    await screen.findByRole("region", { name: "Board controls" });
+    await toggleFilter(/^Owner/, "Yours");
+    await waitFor(() =>
+      expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Open Ledger" }));
+    const ledgerBoard = within(await screen.findByRole("region", { name: "Ledger ticket board" }));
+    await ledgerBoard.findByRole("link", { name: /Ledger mine waiting/ });
+    expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("owner=");
+
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
+    expect(paymentsBoard().queryByRole("link", { name: /Payments Sam quiet/ })).toBeNull();
+    expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
+  });
+});
+
 describe("Factory project tools", () => {
   it("shows the project tools as a rail only on Factory boards", async () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
@@ -6644,14 +6842,14 @@ describe("Factory board groups", () => {
     viewer = "second@example.com";
     rendered.rerender(subject());
     await screen.findByRole("link", { name: /second@example.com first/ });
-    expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
     expect(recorded.slice(beforeViewer).some(({ path }) => /[?&]owner=/.test(path))).toBe(false);
     await toggleFilter("Owner", "Yours");
     const beforeProject = recorded.length;
     projectId = "11111111111111111111111111111111";
     rendered.rerender(subject());
     await screen.findByRole("link", { name: /second@example.com first/ });
-    expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
     expect(recorded.slice(beforeProject).some(({ path }) => /[?&]owner=/.test(path))).toBe(false);
   });
 

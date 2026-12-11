@@ -39,7 +39,14 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
-import { Link, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import {
+  Link,
+  useLocation,
+  useNavigate,
+  useNavigationType,
+  useReplaceSearchParams,
+  useSearchParams,
+} from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
   LEAD_IDENTITY_ID,
@@ -67,6 +74,16 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { TicketFilterMenu } from "./FactoryTicketFilterMenu";
+import {
+  hasTicketFilterParams,
+  hasTicketFilters,
+  readSavedTicketFilters,
+  ticketFilterStorageKey,
+  ticketFiltersFromSearch,
+  withTicketFilters,
+  writeSavedTicketFilters,
+  type TicketFilters,
+} from "./factoryTicketFilters";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
@@ -1072,39 +1089,137 @@ export function FactoryTicketBoard({
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const onSearchChange = useProjectTicketSearchNavigation();
-  const [chosenActions, setChosenActions] = useState<TicketActions>({});
-  const [chosenOwner, setChosenOwner] = useState<{
-    projectId: string;
-    viewerId: string | null | undefined;
-    ids: string[];
-    limited?: boolean;
-  } | null>(null);
-  const ownerSelection = useRef(chosenOwner);
-  ownerSelection.current = chosenOwner;
-  const ownerSupported = groupings.includes("owner");
-  const ownerScopeMatches =
-    chosenOwner?.projectId === projectId && chosenOwner?.viewerId === viewerId;
-  const ownerAllowed =
-    chosenOwner?.ids.every((id) => id === viewerId || id === "") || ownerCandidatesAvailable;
-  if (
-    chosenOwner &&
-    (!ownerScopeMatches || !ownerAllowed || (!ownerSupported && groupingsReported))
-  ) {
-    setChosenOwner(null);
+  // The URL carries the filters so Back and Forward restore them. A URL that names none uses
+  // this viewer's saved choice on this project, which a return by link brings back.
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  const filterKey = viewerId === null ? null : ticketFilterStorageKey(projectId, viewerId);
+  const [saved, setSaved] = useState(() => ({
+    key: filterKey,
+    filters: readSavedTicketFilters(filterKey),
+  }));
+  if (saved.key !== filterKey) {
+    setSaved({ key: filterKey, filters: readSavedTicketFilters(filterKey) });
   }
+  const [ownerLimitedKey, setOwnerLimitedKey] = useState<string | null>(null);
+  // The URL's filters belong to the project and viewer the board opened for; a switch drops them.
+  const [opened, setOpened] = useState({ projectId, viewerId });
+  const openedProjectId = opened.projectId;
+  const openedViewerId = opened.viewerId;
+  const urlBelongsHere =
+    openedProjectId === projectId && (openedViewerId === null || openedViewerId === viewerId);
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const hasUrlFilters = hasTicketFilterParams(searchParams);
+  // A link return takes the saved choice; Back and Forward show the entry's own filters.
+  const restoresSaved = !hasUrlFilters && navigationType !== "POP";
+  // Until the saved state catches up with a new key, the saved choice for that key is read directly.
+  const savedChoice = saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey);
+  const requested: TicketFilters =
+    hasUrlFilters && urlBelongsHere
+      ? ticketFiltersFromSearch(searchParams)
+      : hasUrlFilters || restoresSaved
+        ? savedChoice
+        : { owners: [] };
+  const ownerSupported = groupings.includes("owner");
+  const ownerAllowed =
+    requested.owners.every((id) => id === viewerId || id === "") || ownerCandidatesAvailable;
   const actionsAvailable = actionFiltersSupported && viewerId !== null;
+  // An owner the viewer can no longer filter by, or owners this server can't filter by, are dropped.
+  const ownerLost =
+    actionsAvailable &&
+    requested.owners.length > 0 &&
+    ((groupingsReported && !ownerSupported) || !ownerAllowed);
+  const applied: TicketFilters = actionsAvailable
+    ? {
+        needs: requested.needs,
+        owners: ownerSupported && ownerAllowed ? requested.owners : [],
+      }
+    : { owners: [] };
+  const appliedRef = useRef(applied);
+  appliedRef.current = applied;
+  // A late owner-limit reply reads the URL as it is now, not as the render that asked had it.
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
+  const ownerLimited = filterKey !== null && ownerLimitedKey === filterKey;
+  const applyFilters = useCallback(
+    (next: TicketFilters) => {
+      appliedRef.current = next;
+      setOwnerLimitedKey(null);
+      replaceSearchParams(withTicketFilters(searchParamsRef.current, next));
+      writeSavedTicketFilters(filterKey, next);
+      setSaved({ key: filterKey, filters: next });
+    },
+    [replaceSearchParams, filterKey],
+  );
+  const requestedNeeds = requested.needs;
+  const savedFilters = savedChoice;
+  const handledEntry = useRef<string | null>(null);
+  useEffect(() => {
+    if (openedViewerId === null && viewerId !== null) {
+      // The board opened before identity resolved; the viewer it resolves to is its own.
+      setOpened({ projectId: openedProjectId, viewerId });
+    } else if (ownerLost) {
+      // Owners this board can't filter by leave the URL and the saved choice, once.
+      const kept: TicketFilters = { needs: requestedNeeds, owners: [] };
+      // Saving only a change keeps this effect from re-running until the URL catches up.
+      if (JSON.stringify(savedFilters) !== JSON.stringify(kept)) {
+        writeSavedTicketFilters(filterKey, kept);
+        setSaved({ key: filterKey, filters: kept });
+      }
+      replaceSearchParams(withTicketFilters(searchParams, kept));
+    } else if (hasUrlFilters && !urlBelongsHere) {
+      // Another project's or viewer's URL filters are replaced by this board's applied choice,
+      // and only once the URL shows that choice does this board own its filters.
+      const wanted = withTicketFilters(searchParams, appliedRef.current);
+      if (wanted.toString() !== searchParams.toString()) {
+        replaceSearchParams(wanted);
+      } else if (openedProjectId !== projectId || openedViewerId !== viewerId) {
+        setOpened({ projectId, viewerId });
+      }
+    } else if (
+      navigationType === "POP" &&
+      actionsAvailable &&
+      handledEntry.current !== location.key
+    ) {
+      // Each Back or Forward entry is saved once, so a URL change still pending can't undo a new choice.
+      handledEntry.current = location.key;
+      if (JSON.stringify(appliedRef.current) !== JSON.stringify(savedFilters)) {
+        writeSavedTicketFilters(filterKey, appliedRef.current);
+        setSaved({ key: filterKey, filters: appliedRef.current });
+      }
+    } else if (restoresSaved && hasTicketFilters(appliedRef.current)) {
+      // A return that names no filters takes the saved choice into the URL, so Back keeps it.
+      replaceSearchParams(withTicketFilters(searchParams, appliedRef.current));
+    }
+  }, [
+    searchParams,
+    replaceSearchParams,
+    filterKey,
+    projectId,
+    viewerId,
+    openedProjectId,
+    openedViewerId,
+    hasUrlFilters,
+    urlBelongsHere,
+    actionsAvailable,
+    savedFilters,
+    restoresSaved,
+    navigationType,
+    location.key,
+    ownerLost,
+    requestedNeeds,
+  ]);
   const actions: TicketActions = actionsAvailable
     ? {
-        ...chosenActions,
-        owner:
-          ownerSupported && ownerScopeMatches && ownerAllowed
-            ? chosenOwner?.ids.slice().sort()
-            : undefined,
+        needs: applied.needs,
+        owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
         onUnsupportedOwnerFilter: () => {
-          if (!chosenOwner || ownerSelection.current !== chosenOwner) return;
-          const next = { ...chosenOwner, ids: chosenOwner.ids.slice(0, 1), limited: true };
-          ownerSelection.current = next;
-          setChosenOwner(next);
+          const current = appliedRef.current;
+          // A reply for a choice the viewer has since changed is out of date.
+          if (current.owners.length < 2 || current.owners.join() !== applied.owners.join()) return;
+          applyFilters({ needs: current.needs, owners: current.owners.slice(0, 1) });
+          setOwnerLimitedKey(filterKey);
         },
       }
     : {};
@@ -1231,17 +1346,16 @@ export function FactoryTicketBoard({
       {!tabOpen && (
         <div className="order-last ml-auto flex items-center gap-2">
           {/* The filters apply to search results too, so they stay while Group hides. */}
+          {/* The menu's clear makes two changes in one event, so each reads the latest choice. */}
           {actionFiltersSupported && viewerId !== null && (
             <TicketFilterMenu
               key={`${projectId}:${viewerId}`}
               projectId={projectId}
               viewerId={viewerId}
               needs={actions.needs}
-              onNeedsChange={(needs) => setChosenActions((current) => ({ ...current, needs }))}
-              ownerIds={actions.owner ? (chosenOwner?.ids ?? []) : []}
-              onOwnerChange={(ids) =>
-                setChosenOwner(ids.length ? { projectId, viewerId, ids } : null)
-              }
+              onNeedsChange={(needs) => applyFilters({ ...appliedRef.current, needs })}
+              ownerIds={applied.owners}
+              onOwnerChange={(owners) => applyFilters({ ...appliedRef.current, owners })}
               ownerAvailable={ownerSupported}
               ownerCandidatesAvailable={ownerCandidatesAvailable}
             />
@@ -1253,7 +1367,7 @@ export function FactoryTicketBoard({
         </div>
       )}
       {betaViews}
-      {ownerScopeMatches && chosenOwner?.limited && (
+      {ownerLimited && (
         <p role="status" className="text-sm text-muted-foreground">
           This server can filter by one owner at a time. Kept the first selected owner.
         </p>
