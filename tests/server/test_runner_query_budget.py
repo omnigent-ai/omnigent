@@ -10,7 +10,7 @@ import os
 import re
 import time
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -66,6 +66,9 @@ _STARTUP_FIXED_READS = 0
 # Stamp runner liveness with two bulk metadata UPDATEs per connect.
 _STARTUP_WRITES_PER_RUNNER = 2
 _STEADY_READ_BUDGET = 0
+# Measured for ten runners of fifty sessions with two saved inputs: the connect-attached
+# reads plus both pages of each runner. The idle window adds none.
+_BASELINE_STARTUP_RECOVERY_READS = 190
 _STEADY_WRITE_BUDGET = 0
 
 
@@ -99,19 +102,32 @@ def _counts(statements: list[str]) -> dict[str, int]:
     return {"reads": len(statements) - writes - controls, "writes": writes, "controls": controls}
 
 
+# Names only the recovery pass issues on connect; get_conversations also serves child recovery.
+_RECOVERY_PASS_QUERY_NAMES = frozenset(
+    {"list_runner_session_statuses", "sessions_with_pending_inputs"}
+)
+
+
 @contextmanager
-def _recovery_queries(store: SqlAlchemyConversationStore) -> Iterator[list[tuple[float, str]]]:
+def _recovery_queries(
+    store: SqlAlchemyConversationStore,
+    query_names: frozenset[str] = frozenset(
+        {
+            "list_conversations_by_runner_id",
+            "list_runner_session_statuses",
+            "get_conversations",
+            "sessions_with_pending_inputs",
+        }
+    ),
+) -> Iterator[list[tuple[float, str]]]:
     """Observe named recovery reads separately from a saved session's own drain."""
     queries: list[tuple[float, str]] = []
 
     def record(_connection, _cursor, statement, _parameters, _context, _many):
         name = current_query_name() or ""
-        if statement.lstrip().upper().startswith("SELECT") and name.rsplit(".", 1)[-1] in {
-            "list_conversations_by_runner_id",
-            "list_runner_session_statuses",
-            "get_conversations",
-            "sessions_with_pending_inputs",
-        }:
+        if statement.lstrip().upper().startswith("SELECT") and name.rsplit(".", 1)[-1] in (
+            query_names
+        ):
             queries.append((time.monotonic(), statement))
 
     engines = list(dict.fromkeys([store._engine, store._conv_engine]))
@@ -122,6 +138,31 @@ def _recovery_queries(store: SqlAlchemyConversationStore) -> Iterator[list[tuple
     finally:
         for engine in engines:
             sa.event.remove(engine, "before_cursor_execute", record)
+
+
+@contextmanager
+def _failing_pending_batch_reads(
+    store: SqlAlchemyConversationStore, *, fail_attempt: Callable[[int], bool]
+) -> Iterator[list[float]]:
+    """Fail the recovery pass's pending-batch reads that *fail_attempt* selects, in SQL."""
+    attempts: list[float] = []
+
+    def fail(_connection, _cursor, statement, parameters, *_args):
+        if (current_query_name() or "").rsplit(".", 1)[-1] != "sessions_with_pending_inputs":
+            return
+        if not statement.lstrip().upper().startswith("SELECT"):
+            return
+        attempts.append(time.monotonic())
+        if fail_attempt(len(attempts)):
+            raise sa.exc.OperationalError(
+                statement, parameters, RuntimeError("Injected pending-read failure")
+            )
+
+    sa.event.listen(store._conv_engine, "before_cursor_execute", fail)
+    try:
+        yield attempts
+    finally:
+        sa.event.remove(store._conv_engine, "before_cursor_execute", fail)
 
 
 def _statement_shape(statement: str) -> str:
@@ -225,7 +266,10 @@ async def test_idle_runner_query_budget(
             )
             runner_clients.append(client)
             app.state.runner_router._clients[runner_id] = client
-        with recorded_statements(db_uri) as observed:
+        with (
+            recorded_statements(db_uri) as observed,
+            _recovery_queries(store, _RECOVERY_PASS_QUERY_NAMES) as recovery_queries,
+        ):
             for runner_id in runner_ids:
                 communicator = await _connect_route(app, f"/v1/runners/{runner_id}/tunnel")
                 communicators.append(communicator)
@@ -302,6 +346,8 @@ async def test_idle_runner_query_budget(
         # This grid catches aggregate query growth that a review of one change can miss.
         assert result["steady"]["writes"] <= _STEADY_WRITE_BUDGET, result
         assert bool(rescan_shapes) == delivery_enabled, result
+        # With the gate off, the recovery pass's named statements do not run.
+        assert bool(recovery_queries) == delivery_enabled, recovery_queries
         if delivery_enabled and not cancelled_drain:
             # The dedicated pass and long-idle rows bound recovery reads.
             return
@@ -420,6 +466,7 @@ async def test_saved_delivery_enabled_load_baseline(
                 "idle": _counts(steady),
                 "llm_requests": len(requests),
                 "receipt_timeout_seconds": startup_inputs._RECEIPT_TIMEOUT_S,
+                "startup_recovery_reads": recovery_started,
                 "idle_recovery_reads": len(idle_recovery),
             }
             print("SAVED_LOAD_BASELINE " + json.dumps(result), flush=True)
@@ -428,7 +475,8 @@ async def test_saved_delivery_enabled_load_baseline(
                 with Path(output).open("a") as stream:
                     stream.write(json.dumps(result) + "\n")
             assert len(requests) == 2, result
-            assert result["startup"]["reads"] > 0, result
+            assert result["startup_recovery_reads"] == _BASELINE_STARTUP_RECOVERY_READS, result
+            # The recovery pass does not repeat while idle, however long the window lasts.
             assert result["idle_recovery_reads"] == 0, result
         finally:
             for runner in runners:
@@ -493,10 +541,16 @@ async def test_runner_recovery_retries_transient_pending_read(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features", [""], ids=["200-sessions-one-pass"])
+@pytest.mark.parametrize(
+    "features,session_count,expected_statements",
+    [("", 200, 35), ("", 32, 6)],
+    ids=["200-sessions-seven-pages", "32-sessions-full-page-then-empty"],
+)
 async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_page(
     budget_app: FastAPI,
     caplog: pytest.LogCaptureFixture,
+    session_count: int,
+    expected_statements: int,
 ) -> None:
     # Observing a complete real pass catches both per-session reads and a repeating scan.
     from omnigent.server.feature_flags import FeatureFlags
@@ -518,7 +572,7 @@ async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_pag
         store = app.state.runner_router._conversation_store
         expected = {
             store.create_conversation(runner_id=runner_id, agent_id=generate_agent_id()).id
-            for _ in range(200)
+            for _ in range(session_count)
         }
         visited: set[str] = set()
 
@@ -540,11 +594,11 @@ async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_pag
                 await asyncio.wait_for(asyncio.shield(worker), timeout=10)
                 assert visited == expected
                 completed = len(queries)
-                assert completed == 35
+                assert completed == expected_statements
                 await asyncio.sleep(1)  # custom-lint: disable=sleep-then-assert -- No repeats.
                 assert len(queries) == completed
             print(
-                f"RECOVERY_PAGE_BOUND statements={completed} sessions={len(visited)} pages=7",
+                f"RECOVERY_PAGE_BOUND statements={completed} sessions={len(visited)}",
                 flush=True,
             )
         finally:
@@ -565,27 +619,42 @@ async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_pag
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(600)
-@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["50x200-at-15-per-second"])
+@pytest.mark.parametrize("features", ["saved_message_delivery"])
+@pytest.mark.parametrize(
+    "runner_count,sessions_per_runner",
+    [
+        pytest.param(10, 40, id="10x40-storm"),
+        pytest.param(
+            50,
+            200,
+            id="50x200-benchmark",
+            marks=pytest.mark.skipif(
+                not os.environ.get("OMNIGENT_RECOVERY_STORM_BENCHMARK"),
+                reason="full-size storm is an opt-in benchmark",
+            ),
+        ),
+    ],
+)
 async def test_runner_recovery_connection_storm(
     budget_app: FastAPI,
     db_uri: str,
     caplog: pytest.LogCaptureFixture,
     record_property,
+    runner_count: int,
+    sessions_per_runner: int,
 ) -> None:
     # A burst of real tunnel connections exposes aggregate load that one pass cannot show.
-    # Fifty runners with 200 sessions each is a sizing assumption, not a production count.
+    # The default size keeps the same assertions cheap; the 50x200 benchmark is opt-in.
     app = budget_app
     store = app.state.runner_router._conversation_store
     setup_started = time.monotonic()
     runner_ids = []
-    for index in range(50):
+    for index in range(runner_count):
         runner_id = f"storm-runner-{index}"
-        for _ in range(200):
+        for _ in range(sessions_per_runner):
             conv = store.create_conversation(runner_id=runner_id)
             store.set_session_live_status(conv.id, "idle")
         runner_ids.append(runner_id)
-        if len(runner_ids) == 20 and (time.monotonic() - setup_started) * 2.5 > 180:
-            break  # Use 20 tunnels if projected setup for 10,000 sessions exceeds three minutes.
     setup_seconds = time.monotonic() - setup_started
     caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
     communicators = []
@@ -640,7 +709,7 @@ async def test_runner_recovery_connection_storm(
             buckets = Counter(int(at - started) for at, _sql in all_sql if at <= finished)
             result = {
                 "runners": len(runner_ids),
-                "sessions_per_runner": 200,
+                "sessions_per_runner": sessions_per_runner,
                 "target_connects_per_second": 15,
                 "setup_seconds": round(setup_seconds, 3),
                 "last_pass_seconds": round(finished - started, 3),
@@ -934,3 +1003,112 @@ async def test_runner_recovery_keeps_going_past_an_unreadable_session(
             f"Unable to recover saved inputs for session {unreadable.id} on runner {env.runner_id}"
         )
         assert failed == [message, message]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("features", ["saved_message_delivery"])
+async def test_runner_recovery_gives_up_after_three_failed_reads(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Three failed reads wait five then ten seconds, log the give-up, and end the pass.
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    caplog.set_level(logging.WARNING, logger="omnigent.server.startup_inputs")
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        conv = env.session()
+        await env.save(conv, "Stranded while every read fails.")
+        with _failing_pending_batch_reads(env.store, fail_attempt=lambda _: True) as attempts:
+            await env.connect()
+            await poll_until_async(
+                lambda: len(attempts) >= 3 and not env.app.state.session_inputs._runner_workers,
+                timeout_s=30,
+            )
+        assert len(attempts) == 3, attempts
+        assert 5 <= attempts[1] - attempts[0] < 7, attempts
+        assert 10 <= attempts[2] - attempts[1] < 12, attempts
+        assert await env.requests() == []
+        gave_up = [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage().startswith("Giving up saved-input recovery")
+        ]
+        assert gave_up == [
+            f"Giving up saved-input recovery for runner {env.runner_id} after cursor None"
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("features", ["saved_message_delivery"])
+@pytest.mark.parametrize("stop", ["flag_off", "disconnect"])
+async def test_runner_recovery_ends_a_retry_wait_when_its_runner_or_flag_goes(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+) -> None:
+    # A stop during the five-second wait ends the pass without another read.
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        conv = env.session()
+        await env.save(conv, "Held while the first read fails.")
+        with _failing_pending_batch_reads(
+            env.store, fail_attempt=lambda attempt: attempt == 1
+        ) as (attempts):
+            await env.connect()
+            await poll_until_async(lambda: bool(attempts), timeout_s=10)
+            if stop == "flag_off":
+                env.app.state.feature_flags = FeatureFlags(frozenset())
+            else:
+                await env.disconnect()
+            await poll_until_async(
+                lambda: not env.app.state.session_inputs._runner_workers, timeout_s=15
+            )
+        assert len(attempts) == 1, attempts
+        assert await env.requests() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("features", ["saved_message_delivery"])
+async def test_runner_recovery_resumes_a_failed_later_page_from_its_cursor(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A failed second page retries that page alone; the first page is not read again.
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        convs = sorted([env.session() for _ in range(40)], key=lambda conv: conv.id)
+        text = "Saved on the second page of sessions."
+        await env.save(convs[-1], text)
+        with _failing_pending_batch_reads(env.store, fail_attempt=lambda n: n == 2) as attempts:
+            await env.connect()
+            async with asyncio.timeout(30):
+                while not any(text in json.dumps(row) for row in await env.requests()):
+                    await asyncio.sleep(0.05)
+            await poll_until_async(
+                lambda: not env.app.state.session_inputs._runner_workers, timeout_s=10
+            )
+        # Page one, the failed second page, then the same second page again.
+        assert len(attempts) == 3, attempts
+        assert attempts[2] - attempts[1] >= 5, attempts
+        assert sum(text in json.dumps(row) for row in await env.requests()) == 1
