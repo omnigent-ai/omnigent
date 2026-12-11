@@ -322,17 +322,35 @@ def register_items_routes(
         """
         New items for up to 33 sessions bound to the calling runner, by binding token.
 
-        Sessions unknown or bound elsewhere are skipped, and sessions without new items
-        are absent. Raises 403 when the binding token is missing.
+        Each served session gets an entry, with empty data when nothing is new. Sessions
+        unknown, bound elsewhere, or not owned by the runner's authority are listed in
+        ``skipped``. Raises 403 when the binding token is missing, and 401 when the runner
+        no longer has a delegated owner.
         """
         runner_id = _catch_up_runner_id(request, body.runner_id)
         if runner_id is None:
             raise OmnigentError(_CATCH_UP_NO_BINDING, code=ErrorCode.FORBIDDEN)
+        resolve_owner = getattr(request.app.state, "resolve_runner_owner", None)
+        authority_owner: str | None = None
+        if resolve_owner is not None:
+            # The tunnel's admission rule: the runner must still have a live delegated owner.
+            authority_owner = await asyncio.to_thread(resolve_owner, runner_id)
+            if authority_owner is None:
+                raise OmnigentError("unauthenticated", code=ErrorCode.UNAUTHORIZED)
         session_ids = [cursor.session_id for cursor in body.sessions]
         runner_ids = await asyncio.to_thread(conversation_store.get_runner_ids, session_ids)
         served = [
             cursor for cursor in body.sessions if runner_ids.get(cursor.session_id) == runner_id
         ]
+        if resolve_owner is not None:
+            # A session counts only if the authority's owner owns it, as the item read requires.
+            owners = {
+                cursor.session_id: await asyncio.to_thread(
+                    conversation_store.get_session_owner, cursor.session_id, owner_only=True
+                )
+                for cursor in served
+            }
+            served = [cursor for cursor in served if owners[cursor.session_id] == authority_owner]
         pages = await asyncio.to_thread(
             conversation_store.list_items_after_cursors,
             [(cursor.session_id, cursor.after) for cursor in served],
