@@ -927,15 +927,13 @@ scheduled_task_scheduler:
 ### Archiving idle automation sessions
 
 `automation_idle_archive_seconds` is unset or `0` by default, which keeps every
-session. A positive value starts a retention sweep next to the scheduler's
-background loops — and the `automation_idle_archive` feature flag (default
-off, set in `OMNIGENT_FEATURES`) must also be on before any sweep reads
-anything, so an enabled deployment can stop the sweeps without a restart.
-Every server replica runs the loop, at an interval of half the idle window
-(never faster than a scheduler poll or slower than thirty minutes), with jitter
-so replicas do not sweep together. The disabled default starts no loop and
-reads nothing; a set window with the flag off runs the loop but each sweep
-reads nothing.
+session. The sweep also needs the `automation_idle_archive` feature flag
+(default off, set in `OMNIGENT_FEATURES`): the loop starts only when the
+window is set and the flag is on at startup, and each sweep re-checks the
+flag before every page, so a closed gate stops a running sweep at its next
+bounded batch. Every server replica runs the loop, at an interval of half the
+idle window (never faster than a scheduler poll or slower than thirty
+minutes), with jitter so replicas do not sweep together.
 
 A sweep archives a session when it, or a session its `created_by` provenance
 chain roots in, was created by an automation, and every unarchived member of
@@ -952,11 +950,15 @@ member of its chain is kept for any of those reasons. The archive write
 re-checks busy state, activity and pins under the session's row locks, so a
 resume or pin that lands after the sweep's snapshot keeps the session.
 
-Each sweep pages the idle sessions and the continuation targets in bounded
-keyset batches: every query examines only the rows it returns. Known
-limitation: a task retargeted to a session during a sweep can be archived in
-that sweep's narrow race window, since the continuation snapshot is read once
-per sweep; unarchiving restores it.
+Each sweep walks the sessions in fixed-size primary-key batches — every query
+examines only the rows it returns — and reads only the three provenance label
+keys per session; pins are checked by bounded label-key probes inside the
+conditional archive write. Deployments should choose a window of at least
+hours: the sweep walks every conversation row each pass, so a very short
+window repeats that walk frequently on every replica. Known limitation: a task
+retargeted to a session during a sweep can be archived in that sweep's narrow
+race window, since the continuation snapshot is read once per sweep;
+unarchiving restores it.
 
 ## Turning automations off for some callers
 

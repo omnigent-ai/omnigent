@@ -888,6 +888,15 @@ async def test_lifespan_starts_idle_automation_retention_only_when_configured(
     config_path = tmp_path / "server.yaml"
     config_path.write_text("scheduled_task_scheduler:\n  automation_idle_archive_seconds: 3600\n")
     monkeypatch.setenv("OMNIGENT_CONFIG", str(config_path))
+    # A set window with the flag still off attaches no archiver: the flag-off
+    # deployment gets no timer at all.
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "automation_idle_archiver", None) is None
+        assert not any(
+            task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks()
+        )
+
     monkeypatch.setenv("OMNIGENT_FEATURES", "automation_idle_archive")
     app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
     async with app.router.lifespan_context(app):

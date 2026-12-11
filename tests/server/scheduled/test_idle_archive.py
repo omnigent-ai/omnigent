@@ -305,6 +305,31 @@ async def test_keeps_a_session_pinned_after_the_scan(
     assert pin_key in conversations.get_conversation(automation.id).labels
 
 
+async def test_keeps_a_child_whose_creator_resumed_after_the_scan(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """A creator that resumes after the scan keeps its descendants.
+
+    Both pass the decision on the stale page; the creator's own write refuses,
+    and the child's write must refuse too because it re-checks the creator
+    under the same locks instead of only its own row.
+    """
+    automation = _automation_session(conversations, "task-1")
+    child = _child_of(conversations, automation)
+    grandchild = _child_of(conversations, child)
+    page = conversations.scan_sessions_page(limit=100)
+    conversations.set_session_live_status(automation.id, "running")
+
+    archived = await _archiver(conversations, tasks).sweep_page(
+        page, idle_before=_SWEEP_AT - _WINDOW, target_cache={}
+    )
+
+    assert archived == 0
+    assert not _is_archived(conversations, automation)
+    assert not _is_archived(conversations, child)
+    assert not _is_archived(conversations, grandchild)
+
+
 async def test_keeps_a_descendant_whose_ancestor_is_recently_active(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
@@ -382,6 +407,35 @@ async def test_a_flag_off_sweep_reads_nothing(
         assert await archiver.sweep_once() == 0
 
     assert statements == []
+
+
+async def test_a_gate_that_closes_mid_sweep_stops_after_the_current_page(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """Only one bounded page of work outruns a gate that closes mid-sweep."""
+    created = [
+        _automation_session(conversations, "task-1"),
+        _automation_session(conversations, "task-2"),
+    ]
+    # The walk is in primary-key order, so the first page holds the lower id.
+    first, second = sorted(created, key=lambda c: c.id)
+    checks = iter([True, False, False, False])
+
+    archiver = AutomationIdleArchiver(
+        conversations=conversations,
+        scheduled_tasks=tasks,
+        idle_seconds=_WINDOW,
+        sweep_interval_s=30,
+        enabled=lambda: next(checks, False),
+        clock=lambda: _SWEEP_AT,
+        session_page_size=1,
+    )
+
+    archived = await archiver.sweep_once()
+
+    assert archived == 1
+    assert _is_archived(conversations, first)
+    assert not _is_archived(conversations, second)
 
 
 def test_sweep_interval_tracks_the_window():

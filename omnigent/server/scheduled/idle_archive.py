@@ -13,8 +13,6 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
-    FAMILY_PIN_LABEL_PREFIX,
-    PINNED_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     ConversationStore,
@@ -30,24 +28,18 @@ _TASK_PAGE_SIZE = 500
 _MAX_CREATOR_LOOKUPS = 32
 _SWEEP_INTERVAL_JITTER = 0.1
 _MAX_SWEEP_INTERVAL_S = 1800.0
+# The only label keys the sweep reads; label sets have no growth-independent
+# cap, so every label read is restricted to these exact keys.
+_PROVENANCE_LABEL_KEYS = (
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+)
 
 
 def sweep_interval_seconds(idle_seconds: int, poll_seconds: float) -> float:
     """Half the idle window, never faster than a scheduler poll or slower than 30 minutes."""
     return max(poll_seconds, min(idle_seconds / 2, _MAX_SWEEP_INTERVAL_S))
-
-
-def session_is_pinned(session: Conversation) -> bool:
-    """Whether any user pinned the session to their sidebar or one of its families.
-
-    Pins are per-user keys, so a pin by anyone the session is shared with must
-    protect it — the sweep cannot know which user's view matters.
-    """
-    return any(
-        key == PINNED_LABEL_KEY
-        or key.startswith((f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX))
-        for key in session.labels
-    )
 
 
 def session_is_busy(session: Conversation) -> bool:
@@ -138,15 +130,20 @@ class AutomationIdleArchiver:
             await task
 
     async def sweep_once(self, *, now: int | None = None) -> int:
-        """Run one complete cross-workspace sweep and return the archive count."""
-        if not self._enabled():
-            return 0
+        """Run one complete cross-workspace sweep and return the archive count.
+
+        The gate is checked before every page, so a sweep that starts while
+        the flag is on stops at the next page when it closes — one bounded
+        batch of work, not a whole-table walk, is all that can outrun it.
+        """
         reference = self._clock() if now is None else now
         idle_before = reference - self._idle_seconds
         target_cache: dict[int, frozenset[str] | None] = {}
         archived = 0
         cursor: tuple[int, str] | None = None
         while True:
+            if not self._enabled():
+                return archived
             try:
                 page = await asyncio.to_thread(
                     self._conversations.scan_sessions_page,
@@ -214,8 +211,10 @@ class AutomationIdleArchiver:
                 allowed = self._select_archivable(
                     candidates, idle_before=idle_before, targets=targets, fetched=fetched
                 )
-                for session in allowed:
-                    archived += await self._archive_session(session, idle_before=idle_before)
+                for session, chain in allowed:
+                    archived += await self._archive_session(
+                        session, chain, idle_before=idle_before
+                    )
         return archived
 
     def _continuation_targets(
@@ -268,7 +267,11 @@ class AutomationIdleArchiver:
             } - fetched.keys()
             if not creator_ids:
                 break
-            found = self._conversations.get_conversations(list(creator_ids))
+            # Only the provenance keys are needed; an all-label fetch would
+            # examine an unbounded number of rows per session.
+            found = self._conversations.get_conversations(
+                list(creator_ids), label_keys=_PROVENANCE_LABEL_KEYS
+            )
             for creator_id in creator_ids:
                 fetched[creator_id] = found.get(creator_id)
             frontier = [session for session in found.values() if session is not None]
@@ -283,25 +286,33 @@ class AutomationIdleArchiver:
         idle_before: int,
         targets: frozenset[str],
         fetched: dict[str, Conversation | None],
-    ) -> list[Conversation]:
-        """Pick the candidates whose whole creator chain may be archived now."""
-        return [
-            session
-            for session in candidates
-            if self._chain_allows_archive(
+    ) -> list[tuple[Conversation, list[Conversation]]]:
+        """Pick the candidates whose whole creator chain may be archived now.
+
+        Each pick carries its unarchived creator chain, root first, so the
+        conditional write can re-check those creators under their locks.
+        """
+        picked: list[tuple[Conversation, list[Conversation]]] = []
+        for session in candidates:
+            chain = self._archivable_chain(
                 session, idle_before=idle_before, targets=targets, fetched=fetched
             )
-        ]
+            if chain is not None:
+                picked.append((session, chain))
+        return picked
 
-    def _chain_allows_archive(
+    def _archivable_chain(
         self,
         session: Conversation,
         *,
         idle_before: int,
         targets: frozenset[str],
         fetched: dict[str, Conversation | None],
-    ) -> bool:
-        """Whether *session* and every member of its creator chain may be archived.
+    ) -> list[Conversation] | None:
+        """The session's creator chain if it and every member may be archived.
+
+        Returns the unarchived creators root first, or ``None`` when the
+        session or any member is kept.
 
         Follows the ``created_by`` label up to the chain's root. The root must
         be an automation firing's session; interactive roots leave their
@@ -318,37 +329,39 @@ class AutomationIdleArchiver:
             if not creator_id:
                 break
             if creator_id in seen:
-                return False  # A cyclic chain cannot be verified.
+                return None  # A cyclic chain cannot be verified.
             seen.add(creator_id)
             ancestor = fetched.get(creator_id)
             if ancestor is None:
-                return False  # A missing ancestor proves nothing; keep the session.
+                return None  # A missing ancestor proves nothing; keep the session.
             chain.append(ancestor)
             current = ancestor
         else:
-            return False  # Deeper than the provenance walk can verify.
+            return None  # Deeper than the provenance walk can verify.
         if not _created_by_automation(current):
-            return False
-        for member in chain:
-            if member.archived:
-                continue
+            return None
+        unarchived = [member for member in chain if not member.archived]
+        for member in [*unarchived, session]:
             if self._member_is_protected(member, idle_before=idle_before, targets=targets):
-                return False
-        return not self._member_is_protected(session, idle_before=idle_before, targets=targets)
+                return None
+        return unarchived
 
     def _member_is_protected(
         self, session: Conversation, *, idle_before: int, targets: frozenset[str]
     ) -> bool:
-        """Why a session must not be archived: busy, pinned, continued, or recent."""
+        """Why a session must not be archived: busy, continued, or recent.
+
+        Pins are not decided here — the scan reads only the bounded provenance
+        keys — but by the conditional write's locked label probes.
+        """
         return (
-            session_is_busy(session)
-            or session_is_pinned(session)
-            or session.id in targets
-            or session.updated_at > idle_before
+            session_is_busy(session) or session.id in targets or session.updated_at > idle_before
         )
 
-    async def _archive_session(self, session: Conversation, *, idle_before: int) -> int:
-        """Conditionally archive; the store refuses a session that changed since the scan."""
+    async def _archive_session(
+        self, session: Conversation, chain: list[Conversation], *, idle_before: int
+    ) -> int:
+        """Conditionally archive; the store refuses a session or creator that changed."""
         if not self._conditional_archive_supported:
             return 0
         try:
@@ -356,6 +369,7 @@ class AutomationIdleArchiver:
                 self._conversations.archive_conversation_if_idle,
                 session.id,
                 idle_before=idle_before,
+                chain_ids=tuple(member.id for member in chain),
             )
         except NotImplementedError:
             self._conditional_archive_supported = False

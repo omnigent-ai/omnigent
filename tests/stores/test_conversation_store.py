@@ -3200,26 +3200,54 @@ def test_scan_sessions_pages_keyset_batches_across_workspaces(
     row reports its workspace, and an empty page reads no labels.
     """
     from omnigent.db.db_models import workspace_scope
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    )
 
-    idle = conversation_store.create_conversation(labels={"omnigent.pinned.x": "1"})
+    idle = conversation_store.create_conversation(
+        labels={"omnigent.pinned.x": "1", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-1"}
+    )
     recent = conversation_store.create_conversation()
     child = conversation_store.create_conversation(parent_conversation_id=recent.id)
     archived = conversation_store.create_conversation()
     conversation_store.update_conversation(archived.id, archived=True)
+    # The same caller-supplied id in two workspaces: the label maps must stay
+    # per-workspace, or one workspace's provenance decides the other's archive.
+    shared_id = "aabbccddeeff00112233445566778899"
+    shared_local = conversation_store.create_conversation(
+        conversation_id=shared_id, labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-2"}
+    )
     with workspace_scope(7):
         other_workspace = conversation_store.create_conversation(
-            labels={"omnigent.created_by_session_id": idle.id}
+            labels={CREATED_BY_SESSION_LABEL_KEY: idle.id}
+        )
+        shared_tenant = conversation_store.create_conversation(
+            conversation_id=shared_id, labels={CREATED_BY_SESSION_LABEL_KEY: shared_id}
         )
 
     full = conversation_store.scan_sessions_page(limit=100)
-    expected = [(0, row.id) for row in sorted((idle, recent, child, archived), key=lambda c: c.id)]
-    expected.append((7, other_workspace.id))
+    expected = [
+        (0, row.id)
+        for row in sorted((idle, recent, child, archived, shared_local), key=lambda c: c.id)
+    ]
+    expected.extend(
+        (7, row.id) for row in sorted((other_workspace, shared_tenant), key=lambda c: c.id)
+    )
     assert [(workspace, session.id) for workspace, session in full] == expected
-    by_id = {session.id: session for _, session in full}
-    assert by_id[idle.id].labels == {"omnigent.pinned.x": "1"}
-    assert by_id[other_workspace.id].labels == {"omnigent.created_by_session_id": idle.id}
-    assert by_id[child.id].parent_conversation_id == recent.id
-    assert by_id[archived.id].archived is True
+    by_workspace_and_id = {(workspace, session.id): session for workspace, session in full}
+    # Only the bounded provenance keys are hydrated — a pin is not — and each
+    # workspace's row carries its own labels alone.
+    assert by_workspace_and_id[(0, idle.id)].labels == {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-1"}
+    assert by_workspace_and_id[(0, shared_id)].labels == {
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-2"
+    }
+    assert by_workspace_and_id[(7, other_workspace.id)].labels == {
+        CREATED_BY_SESSION_LABEL_KEY: idle.id
+    }
+    assert by_workspace_and_id[(7, shared_id)].labels == {CREATED_BY_SESSION_LABEL_KEY: shared_id}
+    assert by_workspace_and_id[(0, child.id)].parent_conversation_id == recent.id
+    assert by_workspace_and_id[(0, archived.id)].archived is True
 
     walked: list[tuple[int, str]] = []
     cursor = None
@@ -3247,18 +3275,21 @@ def test_scan_sessions_pages_keyset_batches_across_workspaces(
 def test_scan_sessions_pages_seek_the_primary_key_without_a_sort(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Each scan page walks the covering primary-key index and never sorts.
+    """Each scan page and its label read walk indexes and never sort or scan.
 
     A sort or a table scan would examine unbounded rows per page, which the
     database contract forbids: every query must examine only the rows it
-    returns, cursor or not.
+    returns — the conversation page from the primary-key index, and the label
+    read as an exact-key seek on the label table's primary key.
     """
     from sqlalchemy import event
 
     engine = conversation_store._conv_engine
     if engine.dialect.name != "sqlite":
         pytest.skip("asserts the SQLite query plan")
-    root = conversation_store.create_conversation()
+    root = conversation_store.create_conversation(
+        labels={"omnigent.scheduled_task_origin": "task-1"}
+    )
     # A run of sub-agent children between the root and later rows must not
     # force the page past them.
     for _ in range(20):
@@ -3268,7 +3299,9 @@ def test_scan_sessions_pages_seek_the_primary_key_without_a_sort(
     executed: list[tuple[str, Any]] = []
 
     def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
-        if statement.lstrip().upper().startswith("SELECT") and "FROM conversations" in statement:
+        if statement.lstrip().upper().startswith("SELECT") and (
+            "FROM conversations" in statement or "FROM conversation_labels" in statement
+        ):
             executed.append((statement, parameters))
 
     event.listen(engine, "before_cursor_execute", _record)
@@ -3279,25 +3312,38 @@ def test_scan_sessions_pages_seek_the_primary_key_without_a_sort(
     finally:
         event.remove(engine, "before_cursor_execute", _record)
 
-    assert len(executed) == 2
-    plans = []
-    for statement, parameters in executed:
+    conversation_statements = [entry for entry in executed if "FROM conversations" in entry[0]]
+    label_statements = [entry for entry in executed if "FROM conversation_labels" in entry[0]]
+    assert len(conversation_statements) == 2
+    assert len(label_statements) == 2
+
+    def _plan(statement: str, parameters: Any) -> list[str]:
         with engine.connect() as connection:
-            plans.append(
-                [
-                    row[-1]
-                    for row in connection.exec_driver_sql(
-                        f"EXPLAIN QUERY PLAN {statement}", parameters
-                    )
-                ]
-            )
-    for plan in plans:
-        # Both pages walk the primary-key index in order; no sort, and no
+            return [
+                row[-1]
+                for row in connection.exec_driver_sql(
+                    f"EXPLAIN QUERY PLAN {statement}", parameters
+                )
+            ]
+
+    conversation_plans = [_plan(*entry) for entry in conversation_statements]
+    label_plans = [_plan(*entry) for entry in label_statements]
+    for plan in [*conversation_plans, *label_plans]:
+        assert not any("TEMP B-TREE" in step for step in plan), plan
+    for plan in conversation_plans:
+        # Both conversation pages walk the primary-key index in order; no
         # table scan that would examine rows past the page.
         assert any("sqlite_autoindex_conversations_1" in step for step in plan), plan
-        assert not any("TEMP B-TREE" in step for step in plan), plan
     # The cursor page seeks to the cursor rather than scanning from the start.
-    assert any("SEARCH conversations USING INDEX" in step for step in plans[1]), plans[1]
+    assert any("SEARCH conversations USING INDEX" in step for step in conversation_plans[1]), (
+        conversation_plans[1]
+    )
+    # Each label read seeks the label table's primary key by conversation and
+    # the bounded exact provenance keys — never a table scan, which could
+    # examine every label row.
+    for plan in label_plans:
+        assert any("sqlite_autoindex_conversation_labels_1" in step for step in plan), plan
+        assert not any("SCAN conversation_labels" in step for step in plan), plan
 
 
 # ── list_items type filter ────────────────────────────

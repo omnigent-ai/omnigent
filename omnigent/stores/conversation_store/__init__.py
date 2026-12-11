@@ -1523,20 +1523,27 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def archive_conversation_if_idle(
-        self, conversation_id: str, *, idle_before: int
+        self,
+        conversation_id: str,
+        *,
+        idle_before: int,
+        chain_ids: tuple[str, ...] = (),
     ) -> Conversation | None:
-        """Archive only while the session stayed idle and unpinned, in one transaction.
+        """Archive only while the session and its creator chain stayed archivable.
 
-        Rechecks the protection rules under the session's row locks — busy
-        live state under the metadata lock, then activity, archive state and
-        any user's pin under the conversation lock — and archives only when
-        all pass, so a resume or pin that lands while the caller's snapshot
-        was stale keeps the session. Stores without this operation must fail
-        closed: the caller keeps the session.
+        Rechecks the protection rules under the session's and any *chain_ids*
+        creators' row locks — busy live state under the metadata locks, then
+        activity, archive state and any user's pin under the conversation
+        locks — and archives only when all pass, so a resume, pin or new
+        activity that lands while the caller's snapshot was stale keeps the
+        session and its descendants. An already archived creator passes. Stores
+        without this operation must fail closed: the caller keeps the session.
 
         :param conversation_id: Session to archive, e.g. ``"conv_abc123"``.
         :param idle_before: Epoch seconds; a newer ``updated_at`` counts as
             activity and refuses the archive.
+        :param chain_ids: The session's unarchived-at-snapshot creators, root
+            first; a protected creator refuses the descendant's archive.
         :returns: The archived :class:`Conversation`, or ``None`` when the
             session is missing, protected or already archived.
         """
