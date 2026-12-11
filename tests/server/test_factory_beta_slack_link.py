@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import uuid
 from contextlib import contextmanager
@@ -194,6 +195,16 @@ def _factory_tables(statements: list[str]) -> set[str]:
         for table in tables
         if table.startswith(("beta_factory_", "project_")) or table == "projects"
     }
+
+
+def test_watchers_saved_before_sender_facts_keep_their_exact_text() -> None:
+    """A saved watcher still matches its link, so its previous prompt must not drift."""
+    from omnigent.factory.beta.slack_manager import previous_manager_prompt
+
+    prompt = previous_manager_prompt("1" * 32, "2" * 32, "C0FORWARD")
+    assert hashlib.sha256(prompt.encode()).hexdigest() == (
+        "b6ae09f4ff23272691a369381b8a35c3666483b3c8ba95780ff2a27c1530c10c"
+    )
 
 
 def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:

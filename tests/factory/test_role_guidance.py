@@ -372,6 +372,24 @@ def test_only_the_lead_gets_home_space_guidance(identity: SimpleNamespace | None
     assert HOME_SPACE_HEADING not in text
 
 
+ACCOUNT_TYPES = (
+    "full workspace member",
+    "guest, single-channel",
+    "guest, multi-channel",
+    "other organization (Slack Connect)",
+)
+
+
+def test_the_lead_and_the_slack_manager_use_the_same_account_types() -> None:
+    """The Lead reads the account type the manager writes, so both must use one set of labels."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    manager_prompt = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    for label in ACCOUNT_TYPES:
+        assert label in manager_prompt, label
+        assert label in ROUTING_SECTION, label
+
+
 def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
     text = for_session(router, router_id="router-id", spaces_on=True, project_shared=False)
