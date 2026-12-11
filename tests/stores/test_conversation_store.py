@@ -10582,6 +10582,191 @@ def test_get_conversation_keeps_distinct_query_names(
     ], names
 
 
+def _seed_session_read_variants(store: SqlAlchemyConversationStore) -> list[str]:
+    """Seed a fully populated session, its sub-agent and a session without metadata."""
+    from sqlalchemy import delete, insert, update
+
+    from omnigent.db.db_models import (
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+
+    parent = store.create_conversation(
+        title="populated",
+        agent_id="0a" * 16,
+        runner_id="runner_populated",
+        workspace="/tmp/ws",
+        git_branch="feature/read",
+        terminal_launch_args=["--flag", "value"],
+        inference_snapshot={"model": "example-model", "provider": "example"},
+        labels={"tag": "value", "other": "kept"},
+        reasoning_effort="high",
+        model_override="example-model",
+    )
+    store.set_session_state(parent.id, {"phase": "running"})
+    store.set_session_usage(parent.id, {"total_cost_usd": 1.25})
+    store.set_session_live_status(parent.id, "waiting")
+    store.set_pending_elicitation_count(parent.id, 2)
+    store.set_background_work_running(parent.id, True)
+    store.set_task_summary(parent.id, "summarize the read")
+    child = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, sub_agent_name="helper"
+    )
+    orphan = store.create_conversation(title="no metadata", labels={"tag": "orphan"})
+    with store._session("seed_session_read_variants") as session:
+        session.execute(
+            delete(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == orphan.id,
+            )
+        )
+        # Whole-row reads must keep skipping the stored pull-request list.
+        session.execute(
+            update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == parent.id,
+            )
+            .values(pull_requests="[]")
+        )
+    with store._conv_session("seed_session_read_variants") as session:
+        session.execute(
+            insert(SqlConversationLabel).values(
+                workspace_id=current_workspace_id(),
+                conversation_id=parent.id,
+                key=RECOVERY_LABEL_PREFIX + "phase",
+                value='"stopped"',
+                updated_at=1,
+            )
+        )
+    return [parent.id, child.id, orphan.id]
+
+
+def _orm_loaded_conversation(
+    store: SqlAlchemyConversationStore,
+    conversation_id: str,
+    label_keys: tuple[str, ...] | None,
+) -> Conversation | None:
+    """Build the entity from ORM loads of its rows, as an independent reference."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store.sqlalchemy_store import _to_conversation
+
+    key = (current_workspace_id(), conversation_id)
+    with Session(store._conv_engine) as ap_session, Session(store._engine) as meta_session:
+        row = ap_session.get(SqlConversation, key)
+        if row is None:
+            return None
+        labels = {
+            label.key: label.value
+            for label in ap_session.scalars(
+                select(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == key[0],
+                    SqlConversationLabel.conversation_id == conversation_id,
+                )
+            )
+            if label_keys != ()
+            and (label_keys is None or label.key in label_keys)
+            and not label.key.startswith(RECOVERY_LABEL_PREFIX)
+        }
+        return _to_conversation(row, meta_session.get(SqlConversationMetadata, key), labels)
+
+
+@pytest.mark.parametrize("label_keys", [None, (), ("tag",), ("tag", "absent")])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_session_reads_return_what_orm_row_loads_return(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    label_keys: tuple[str, ...] | None,
+) -> None:
+    """Single and bulk session reads build the same entities as ORM loads of the rows.
+
+    Covers every field kind (JSON blobs, booleans, counts, overrides), a sub-agent, a
+    session without metadata, label-key selection, filtered recovery labels, missing and
+    duplicate ids, workspace isolation, and single- and split-database stores.
+    """
+    from omnigent.db.db_models import workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    ids = _seed_session_read_variants(store)
+    missing = uuid.uuid4().hex
+    expected = {cid: _orm_loaded_conversation(store, cid, label_keys) for cid in ids}
+    assert all(conv is not None for conv in expected.values()), expected
+    assert expected[ids[0]].labels == (  # type: ignore[union-attr]
+        {}
+        if label_keys == ()
+        else {"tag": "value"}
+        if label_keys
+        else {"tag": "value", "other": "kept"}
+    )
+    assert expected[ids[2]].runner_id is None  # type: ignore[union-attr]
+
+    for cid in ids:
+        assert store.get_conversation(cid, label_keys=label_keys) == expected[cid]
+    assert store.get_conversation(missing, label_keys=label_keys) is None
+    assert store.get_conversations([*ids, ids[0], missing], label_keys=label_keys) == expected
+
+    with workspace_scope(101):
+        assert store.get_conversation(ids[0], label_keys=label_keys) is None
+        assert store.get_conversations(ids, label_keys=label_keys) == {}
+
+
+@pytest.mark.parametrize(
+    ("read", "statements", "checkouts"),
+    [
+        ("get_conversation", 3, 1),
+        ("get_conversation_without_labels", 2, 1),
+        ("get_conversation_missing", 1, 1),
+        ("get_conversations", 3, 2),
+        ("get_conversations_missing", 1, 1),
+        ("get_conversations_empty", 0, 0),
+    ],
+)
+def test_session_reads_statement_and_checkout_counts(
+    conversation_store: SqlAlchemyConversationStore,
+    read: str,
+    statements: int,
+    checkouts: int,
+) -> None:
+    """Pin each session read's statements and pool checkouts on a single database.
+
+    SQLite adds its two per-checkout PRAGMAs on top (5 and 7 statements for one and
+    two checkouts). No read selects the deferred pull-request list.
+    """
+    store = conversation_store
+    first, _child, second = _seed_session_read_variants(store)
+    missing = uuid.uuid4().hex
+    calls: dict[str, Callable[[], object]] = {
+        "get_conversation": lambda: store.get_conversation(first),
+        "get_conversation_without_labels": lambda: store.get_conversation(first, label_keys=()),
+        "get_conversation_missing": lambda: store.get_conversation(missing),
+        "get_conversations": lambda: store.get_conversations([first, second]),
+        "get_conversations_missing": lambda: store.get_conversations([missing]),
+        "get_conversations_empty": lambda: store.get_conversations([]),
+    }
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    count, detach = _count_checkouts(*engines)
+    try:
+        with recorded_statements(engines=engines) as recorded:
+            calls[read]()
+    finally:
+        detach()
+
+    reads = [sql for sql in recorded if not sql.lstrip().upper().startswith("PRAGMA")]
+    assert len(reads) == statements, reads
+    assert count[0] == checkouts
+    assert not any("pull_requests" in sql for sql in reads), reads
+
+
 @pytest.mark.parametrize("operation", ["clear", "replace"])
 @pytest.mark.parametrize("changed", [None, "runner", "host"])
 def test_runner_write_checks_expected_binding(
