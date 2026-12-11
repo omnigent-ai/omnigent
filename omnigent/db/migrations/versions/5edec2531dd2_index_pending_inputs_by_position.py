@@ -9,9 +9,10 @@ the pending input page, which filters on the pending response id and orders by
 ends with the full primary key. PostgreSQL builds concurrently; interrupted
 builds and unstamped DDL are retryable.
 
-Existing running servers keep working without the index, so it can be deployed
-before or after any application change. The downgrade removes only this index
-and keeps every conversation item.
+Running servers ignore the index, and no application change depends on it.
+Older releases reject this newer database revision, so to restart one, stop
+newer servers and downgrade with this build first. The downgrade removes only
+this index and keeps every conversation item.
 """
 
 from __future__ import annotations
