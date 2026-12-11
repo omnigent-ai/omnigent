@@ -22,7 +22,9 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
+
+import cachetools
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -47,9 +49,17 @@ from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange
-    from omnigent.factory.ticket_store import Ticket
 
 _logger = logging.getLogger(__name__)
+
+
+class _TicketFields(Protocol):
+    """The fields of a Factory ticket the trigger matches on."""
+
+    project_id: str
+    title: str
+    labels: list[dict[str, Any]]
+
 
 SESSION_TRIGGER_PROVIDER = "omnigent"
 # The rule an event-triggered task keeps for servers that cannot read its trigger;
@@ -296,7 +306,7 @@ class SessionTriggerConfig(BaseModel):
                 return False
         return True
 
-    def matches_ticket(self, event_type: str, ticket: Ticket) -> bool:
+    def matches_ticket(self, event_type: str, ticket: _TicketFields) -> bool:
         """Whether a project/Factory ticket event passes this trigger's filters."""
         if event_type not in self.events:
             return False
@@ -367,7 +377,10 @@ _TASK_LIST_KEY = "session_triggered_tasks"
 # Tracks (ancestor_session_id, elicitation_id) pairs that were mirrored from a child
 # so their resolved events are not emitted a second time on the ancestor.
 _mirrored_lock = threading.Lock()
-_mirrored_elicitations: dict[tuple[str, str], float] = {}
+# Requests a session's ancestors mirrored from it, so their resolutions are not reported.
+_mirrored_elicitations: WorkspaceScopedCache[tuple[str, str], float] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=_MAX_MIRRORED_ELICITATIONS)
+)
 
 
 def configure(
@@ -477,11 +490,6 @@ def observe_elicitation(conversation_id: str, event: dict[str, Any]) -> None:
         target = params.get("target_session_id") if isinstance(params, dict) else None
         if target not in (None, conversation_id):
             with _mirrored_lock:
-                if len(_mirrored_elicitations) >= _MAX_MIRRORED_ELICITATIONS:
-                    # Drop oldest half so the mirror set stays bounded.
-                    oldest = sorted(_mirrored_elicitations.items(), key=lambda item: item[1])
-                    for key, _ in oldest[: _MAX_MIRRORED_ELICITATIONS // 2]:
-                        _mirrored_elicitations.pop(key, None)
                 _mirrored_elicitations[(conversation_id, elicitation_id)] = time.monotonic()
             return
         notify("input.requested", conversation_id, occurrence=elicitation_id)
