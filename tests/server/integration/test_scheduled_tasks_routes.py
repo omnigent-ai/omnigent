@@ -177,13 +177,12 @@ def _build_app(
 def auth_app(
     runtime_init: None, db_uri: str, tmp_path: Path, request: pytest.FixtureRequest
 ) -> FastAPI:
-    # ``True`` turns on the database scheduler, with timers; ``"one_time"`` also
-    # enables one-time automations on it; ``"one_time_without_dispatch"`` enables
-    # only that release feature, which needs the database scheduler to take effect.
-    # ``"retries"`` and ``"retries_without_dispatch"`` do the same for retries, and
-    # ``"overlap"`` and ``"overlap_without_dispatch"`` for overlap modes. ``"queue"``
-    # adds queuing to them, and ``"queue_without_overlap"`` enables only its feature.
-    # ``"idle_archive"`` enables idle archiving on the database scheduler.
+    """An app whose ``request.param`` picks the scheduler features to turn on.
+
+    ``True`` turns on the database scheduler with timers. A feature name such as
+    ``"retries"`` also enables it on that scheduler, and ``"queue"`` adds overlap.
+    A ``*_without_dispatch`` value enables only the release feature.
+    """
     param = getattr(request, "param", False)
     app = _build_app(
         db_uri,

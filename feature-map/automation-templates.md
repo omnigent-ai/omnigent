@@ -278,6 +278,8 @@ to customize.
   workers, that have been idle that long; busy and pinned sessions and the run
   sessions themselves stay. They move to the sidebar's Archived list and can be
   restored. The detail page's Configuration lists the setting when it is on.
+  Agents set the same `idle_archive_minutes` through `sys_scheduled_task_create`
+  and `sys_scheduled_task_update`.
 - **Run history chart:** with the `automation_run_history_chart` release
   feature, the detail page of an automation that has run shows a chart above
   its Runs list: one column per day stacked by outcome (Succeeded, Failed,

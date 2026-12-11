@@ -1487,6 +1487,7 @@ class ConversationStore(ABC):
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
         idle_before: int | None = None,
+        keep_if_labelled: tuple[str, ...] = (),
     ) -> Conversation | None:
         """Archive only while the observed runner/host binding still matches.
 
@@ -1494,7 +1495,8 @@ class ConversationStore(ABC):
         None on a changed or missing session; callers must not schedule teardown
         then. A matching already archived session is an idempotent success,
         unless *idle_before* is given: then only a session not yet archived whose
-        ``updated_at`` is at or before that epoch second is archived.
+        ``updated_at`` is at or before that epoch second is archived. A session
+        carrying any *keep_if_labelled* key when the archive commits is kept.
         Stores supporting conditional role Stop must implement this operation,
         including the ordinary archive labels.
         """

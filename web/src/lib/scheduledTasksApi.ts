@@ -21,9 +21,6 @@ export const RANDOM_WORKTREE_BASE_REF = "HEAD";
 /** The most retries an automation can have, and how many a new one starts with, as on the server. */
 export const MAX_SCHEDULED_TASK_RETRIES = 5;
 export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
-/** The shortest and longest idle time an automation can archive its sessions after, as on the server. */
-export const MIN_IDLE_ARCHIVE_MINUTES = 5;
-export const MAX_IDLE_ARCHIVE_MINUTES = 30 * 24 * 60;
 
 /** What a due run does while the previous run is still going. */
 export type ScheduledTaskOverlapMode = "allow" | "skip" | "queue";

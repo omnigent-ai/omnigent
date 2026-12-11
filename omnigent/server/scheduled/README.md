@@ -352,9 +352,12 @@ metadata and the selected labels. It picks unpinned members labelled
 member uses. It archives at most 25 per run through the routes' owner archive
 (`app.state.session_archive`), which checks owner access and the runner replica,
 archives only if the session is still on the same runner and has had no activity
-since the cutoff, and stops it like a hand archive. A session whose runner is
+since the cutoff and still has no pin, and stops it like a hand archive. Unlike a
+hand archive, it keeps a pin written after the selection. A session whose runner is
 attached to another replica is refused there and left for a later run, which may
-land on that replica. Every failure is logged and the run goes ahead. Older servers ignore the column, so
+land on that replica; refused sessions keep their place among the 25 oldest, so
+while 25 or more are refused, later candidates wait. Every failure is logged and
+the run goes ahead. Older servers ignore the column, so
 no rollback step is needed.
 
 ## Startup leases

@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from omnigent.stores.conversation_store import family_pinned_label_key, pinned_label_key
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -157,23 +158,43 @@ def test_list_conversations_kind_filter_crosses_dbs(store: SqlAlchemyConversatio
 
 @pytest.mark.parametrize(
     ("case", "archives"),
-    [("idle", True), ("active_since", False), ("already_archived", False)],
+    [
+        ("idle", True),
+        ("active_since", False),
+        ("already_archived", False),
+        ("pinned_since", False),
+        ("family_pinned_since", False),
+    ],
 )
-def test_an_idle_archive_skips_a_session_active_since_or_already_archived(
-    store: SqlAlchemyConversationStore, case: str, archives: bool
+@pytest.mark.parametrize("split", [True, False], ids=["split", "same_database"])
+def test_an_idle_archive_skips_a_session_active_pinned_or_archived_since(
+    omnigent_db: Path, conv_db: Path, split: bool, case: str, archives: bool
 ) -> None:
+    database_uris = [f"sqlite:///{omnigent_db}"] + ([f"sqlite:///{conv_db}"] if split else [])
+    store = SqlAlchemyConversationStore(*database_uris)
+    owner = "alice@example.com"
+    root = store.create_conversation(title="run")
     conv = store.create_conversation(title="worker")
-    if case == "already_archived":
-        store.update_conversation(conv.id, archived=True)
+    store.add_new_sibling(root.id, conv.id, user_id=owner)
     seen = store.get_conversation(conv.id)
     idle_before = seen.updated_at - 1 if case == "active_since" else seen.updated_at
+    # Each change lands after the caller took its snapshot of the session.
+    if case == "already_archived":
+        store.update_conversation(conv.id, archived=True)
+    elif case == "pinned_since":
+        store.set_labels(conv.id, {pinned_label_key(owner): "1"})
+    elif case == "family_pinned_since":
+        store.set_family_pin(root.id, "1", user_id=owner)
+    pins = (pinned_label_key(owner), family_pinned_label_key(owner))
 
     archived = store.archive_conversation_if_runner(
-        conv.id, expected_runner=seen, idle_before=idle_before
+        conv.id, expected_runner=seen, idle_before=idle_before, keep_if_labelled=pins
     )
 
     assert (archived is not None) is archives
-    assert store.get_conversation(conv.id).archived is (case != "active_since")
+    after = store.get_conversation(conv.id)
+    assert after.archived is (case in {"idle", "already_archived"})
+    assert any(after.labels.get(key) for key in pins) is case.endswith("pinned_since")
 
 
 @pytest.mark.parametrize("conditional", [False, True])

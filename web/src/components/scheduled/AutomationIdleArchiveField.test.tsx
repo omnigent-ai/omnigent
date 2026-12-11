@@ -1,3 +1,4 @@
+// Tests for how the idle archive setting reads: its summary and idle time labels.
 import { describe, expect, it } from "vitest";
 
 import { idleArchiveSummary, idleTimeLabel } from "./AutomationIdleArchiveField";
