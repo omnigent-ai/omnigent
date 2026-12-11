@@ -2000,6 +2000,11 @@ def prepare_bridge_dir(
             payload["model_env"] = model_env
         if picker_values is not None:
             payload["model_picker_values"] = list(picker_values)
+        if sandboxed_transcript_root is not None and _transcript_root_record(
+            bridge_dir
+        ).resolve().is_relative_to(workspace.resolve()):
+            # The sandbox can write its workspace, so the record must live elsewhere.
+            raise RuntimeError("the bridge folder is inside the sandboxed workspace")
         set_sandboxed_transcript_root(bridge_dir, sandboxed_transcript_root)
         _write_json_file(bridge_dir / _CONFIG_FILE, payload)
         if previous_session_id != conversation_id:
@@ -3808,7 +3813,10 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
         cached = _TRANSCRIPT_ROOT_RECORDS.get(key)
     if cached is not None and cached[0] == identity:
         return cached[1]
-    data = _read_json_file(record)
+    try:
+        data = _read_json_file(record)
+    except (OSError, ValueError):
+        return _REFUSED_TRANSCRIPT_ROOT
     raw = data.get("root") if isinstance(data, dict) else None
     if not isinstance(raw, str) or not os.path.isabs(raw):
         return _REFUSED_TRANSCRIPT_ROOT

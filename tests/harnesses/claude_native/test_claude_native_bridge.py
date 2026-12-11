@@ -19647,3 +19647,13 @@ def test_bwrap_policy_grants_no_path_to_the_transcript_root_records(tmp_path: Pa
 
     assert "--tmpfs" in argv and argv[argv.index("--tmpfs") + 1] == "/tmp"
     assert not binds & guarded
+
+
+def test_sandboxed_bridge_refuses_a_bridge_folder_inside_its_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "projects" / "-workspace"
+    root.mkdir(parents=True)
+
+    with pytest.raises(RuntimeError, match="inside the sandboxed workspace"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_inside", workspace=tmp_path, sandboxed_transcript_root=root
+        )
