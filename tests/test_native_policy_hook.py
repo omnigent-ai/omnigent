@@ -553,7 +553,7 @@ def test_fail_ask_unknown_event_fails_open() -> None:
     assert fail_ask_hook_output("SomeNewEvent") is None
 
 
-# The reported host had 20 MB left on a 1.6 TB disk when credential refresh began failing.
+# A nearly full large disk (20 MB free of ~1.6 TB) is critical; 500 GB free is not.
 @pytest.mark.parametrize(
     "build,hook_event,base_reason",
     [

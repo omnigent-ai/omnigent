@@ -7564,11 +7564,14 @@ async def _run_managed_wake(
         _publish_sandbox_status(session_id, "failed", "internal error during managed host wake")
 
 
-def _host_disk_full_message(host_registry: HostRegistry | None, host_id: str | None) -> str | None:
-    """The disk-full note for *host_id*'s latest disk report, if it has one."""
+def _with_host_disk_note(
+    message: str, host_registry: HostRegistry | None, host_id: str | None
+) -> str:
+    """*message*, plus the disk-full note when *host_id*'s latest disk report has one."""
     host_conn = host_registry.get(host_id) if host_registry is not None and host_id else None
     report = host_conn.fresh_disk_status() if host_conn is not None else None
-    return disk_full_message(report.volumes) if report is not None else None
+    disk_note = disk_full_message(report.volumes) if report is not None else None
+    return f"{message.rstrip('.')}. {disk_note}" if disk_note else message
 
 
 async def _ensure_runner_session_initialized(
@@ -7677,7 +7680,11 @@ async def _ensure_runner_session_initialized(
             return False
         if not runner_inference_verified(conv, resp):
             raise OmnigentError(
-                "The runner did not accept this session's saved inference configuration",
+                _with_host_disk_note(
+                    "The runner did not accept this session's saved inference configuration",
+                    host_registry,
+                    conv.host_id,
+                ),
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
         # httpx only raises on transport errors; a 4xx/5xx means create_session
@@ -7694,10 +7701,14 @@ async def _ensure_runner_session_initialized(
             extra={"session_id": session_id},
         )
         if require_success or conv.inference_snapshot is not None:
-            message = "The recovered runner did not finish session initialization."
-            if disk_note := _host_disk_full_message(host_registry, conv.host_id):
-                message = f"{message} {disk_note}"
-            raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
+            raise OmnigentError(
+                _with_host_disk_note(
+                    "The recovered runner did not finish session initialization.",
+                    host_registry,
+                    conv.host_id,
+                ),
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            ) from exc
         return False
 
     await _publish_runner_recovered_status(session_id, conversation_store)

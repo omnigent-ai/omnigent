@@ -952,11 +952,44 @@ async def test_init_rejection_level_by_status(status: int, level: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("free_bytes", "reported_ago_s", "disk_full"),
-    [(20 * 1024**2, 0, True), (20 * 1024**2, 3600, False), (500 * 1024**3, 0, False)],
+    ("free_bytes", "reported_ago_s", "inference_snapshot", "message", "disk_full"),
+    [
+        (
+            20 * 1024**2,
+            0,
+            None,
+            "The recovered runner did not finish session initialization.",
+            True,
+        ),
+        (
+            20 * 1024**2,
+            0,
+            {"runtime_config": {}},
+            "The runner did not accept this session's saved inference configuration.",
+            True,
+        ),
+        (
+            20 * 1024**2,
+            3600,
+            None,
+            "The recovered runner did not finish session initialization.",
+            False,
+        ),
+        (
+            500 * 1024**3,
+            0,
+            None,
+            "The recovered runner did not finish session initialization.",
+            False,
+        ),
+    ],
 )
 async def test_failed_recovered_runner_init_names_an_almost_full_host_disk(
-    free_bytes: int, reported_ago_s: float, disk_full: bool
+    free_bytes: int,
+    reported_ago_s: float,
+    inference_snapshot: dict[str, Any] | None,
+    message: str,
+    disk_full: bool,
 ) -> None:
     """A reconnect that fails on a host whose fresh report shows a full disk says to free space."""
     import time
@@ -976,7 +1009,9 @@ async def test_failed_recovered_runner_init_names_an_almost_full_host_disk(
         [HostDiskVolume(path="/home", free_bytes=free_bytes, total_bytes=1650 * 1024**3)]
     )
     host.disk_checked_at = time.time() - reported_ago_s
-    conversation = replace(_conversation(), host_id="host_disk")
+    conversation = replace(
+        _conversation(), host_id="host_disk", inference_snapshot=inference_snapshot
+    )
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
         base_url="http://runner",
@@ -991,7 +1026,6 @@ async def test_failed_recovered_runner_init_names_an_almost_full_host_disk(
                 host_registry=hosts,
             )
     assert raised.value.code == ErrorCode.RUNNER_UNAVAILABLE
-    message = "The recovered runner did not finish session initialization."
     if disk_full:
         message += (
             " The host's disk is almost full (20 MB free on /home), which can stop Omnigent "
