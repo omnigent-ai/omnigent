@@ -507,20 +507,41 @@ def test_delete_all_for_session_deletes_in_bounded_batches(
 ) -> None:
     """A large session is deleted in bounded transactions with the same orphan result."""
     fork_session = "aef8aa8b6e9cf6eda406cb88cf33708c"
+    clock = {"now": 1_000}
+    monkeypatch.setattr(
+        "omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: clock["now"]
+    )
     files = [file_store.create(f"f{i}.txt", 1, session_id=_SID) for i in range(250)]
+    first_deleted = min(files, key=lambda f: f.id)
     legacy = file_store.create("legacy.txt", 1, session_id=_SID)
     _clear_blob_key(file_store, legacy.id)
-    # A later row of the same session sharing the first row's blob.
-    same_session_copy = file_store.create("copy.txt", 1, session_id=_SID, blob_key=files[0].id)
-    shared = files[1]
+    # Newer than every other row, so it is deleted in the last batch, after the
+    # first batch already removed the oldest row whose blob it shares.
+    clock["now"] = 2_000
+    same_session_copy = file_store.create(
+        "copy.txt", 1, session_id=_SID, blob_key=first_deleted.id
+    )
+    shared = next(f for f in files if f is not first_deleted)
     file_store.create("fork.txt", 1, session_id=fork_session, blob_key=shared.blob_key)
     unscoped = file_store.create("global.txt", 1)
 
     batch_sizes = _record_delete_batches(monkeypatch)
+    batch_orphans: list[list[str]] = []
+    original_delete = sqlalchemy_store_module._delete_rows_returning_orphans
+
+    def recording_delete(session: Any, rows: list[SqlFile]) -> list[str]:
+        batch_orphans.append(original_delete(session, rows))
+        return batch_orphans[-1]
+
+    monkeypatch.setattr(
+        sqlalchemy_store_module, "_delete_rows_returning_orphans", recording_delete
+    )
     orphaned = file_store.delete_all_for_session(_SID)
 
     assert batch_sizes == [100, 100, 52]
-    assert sorted(orphaned) == sorted([files[0].id, *(f.id for f in files[2:]), legacy.id])
+    assert sorted(orphaned) == sorted([*(f.id for f in files if f is not shared), legacy.id])
+    # The shared blob is returned only with the copy's batch, not the first one.
+    assert first_deleted.id not in batch_orphans[0] and first_deleted.id in batch_orphans[-1]
     assert file_store.get(same_session_copy.id) is None
     assert file_store.list(_SID).data == []
     assert len(file_store.list(fork_session).data) == 1
