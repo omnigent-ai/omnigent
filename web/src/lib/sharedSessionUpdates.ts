@@ -403,9 +403,12 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
 
   /**
    * Update the session ids this tab is displaying. A no-op when the set is
-   * unchanged (order-insensitive).
+   * unchanged (order-insensitive). Only the first SERVER_MAX_WATCHED are kept,
+   * as the server keeps them: sending the rest only grows the watch frame, past a
+   * deployment's message-size cap on a long sidebar.
    */
-  setWatched(ids: string[]): void {
+  setWatched(all: string[]): void {
+    const ids = all.slice(0, SERVER_MAX_WATCHED);
     const key = watchKey(ids);
     if (key === this.watchedKey) return;
     const previous = this.watchedSet;
