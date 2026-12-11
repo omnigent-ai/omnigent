@@ -97,10 +97,7 @@ let preferredWidth: number | null = null;
 let storedWidth: number | null = null;
 const listeners = new Set<() => void>();
 
-/**
- * The width a session's panel was last given. A shared width applies to every
- * session; until one is chosen, each keeps the width it had on its own.
- */
+/** A session's saved width: the shared one if set and sharing, else the session's own. */
 function readSavedWidth(sessionId: string | null, shared: boolean): number | null {
   if (sessionId === null) return null;
   const own = readSessionWorkspaceState(sessionId).widthPx ?? null;
@@ -183,10 +180,8 @@ function getServerSnapshot(): number | null {
  * handle element. Intended for desktop-only use — callers should not render
  * the handle on mobile.
  *
- * `sessionId` scopes the persisted width when sessions don't share one (see
- * Settings → Appearance). AppShell passes the root session so one agent tree
- * shares a rail width. Pass `null` when there is no active conversation (the
- * panel then uses the default width and resizes are not persisted).
+ * `sessionId` scopes the width when sessions don't share one; AppShell passes the
+ * root session. `null` (no conversation) uses the default and doesn't persist.
  *
  * `reservedPx` is layout width the panel may not claim — the open sidebar. It
  * tightens the ceiling without touching the persisted preference, so opening
@@ -205,12 +200,8 @@ export function useResizableInlinePanel(
 ) {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const shared = useShareWorkspacePanelWidth();
-  // On a session switch (or a change to the sharing setting) the module store
-  // still holds the previous width until the effect below re-seeds it after
-  // commit. Derive this render's width straight from the incoming saved value so
-  // the panel doesn't flash the old width for a frame. Once the effect runs the
-  // store catches up and we fall back to the live store value (which the drag
-  // and keyboard handlers mutate in place).
+  // Until the effect below re-seeds the store for a new session or sharing mode,
+  // read the saved width directly so the panel doesn't flash the old width.
   let effectiveRaw = raw;
   if (!isLoaded(sessionId, shared)) effectiveRaw = readSavedWidth(sessionId, shared);
   // Clamped at render time only — the store keeps the user's preferred width, so
