@@ -427,24 +427,28 @@ def _managed_databricks_gateway_config() -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize(
+    "locked,sandboxed,diagnostic",
+    [(False, True, "broker_gateway: true"), (True, False, "active Codex sandbox")],
+    ids=["unlocked", "no-sandbox"],
+)
+def test_codex_gateway_databricks_binding_requires_locked_sandboxed_codex(
+    config_home: Path, locked: bool, sandboxed: bool, diagnostic: str
+) -> None:
+    _write_config(config_home, _managed_databricks_gateway_config())
+    os_env = OSEnvSpec(sandbox=OSEnvSandboxSpec(type="darwin_seatbelt")) if sandboxed else None
+    spec = _make_spec(harness="codex", os_env=os_env)
+    spec.executor.config.update(web_search=False, disable_native_tools=True)
+    if locked:
+        spec.executor.config["broker_gateway"] = True
+
+    with pytest.raises(HarnessConfigurationError, match=diagnostic):
+        _build_codex_spawn_env(spec)
+
+
 def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> None:
     provider_config = _managed_databricks_gateway_config()
     _write_config(config_home, provider_config)
-    unlocked = _make_spec(
-        harness="codex",
-        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="darwin_seatbelt")),
-    )
-    unlocked.executor.config.update(web_search=False, disable_native_tools=True)
-    with pytest.raises(HarnessConfigurationError, match="broker_gateway: true"):
-        _build_codex_spawn_env(unlocked)
-
-    no_sandbox = _make_spec(harness="codex")
-    no_sandbox.executor.config.update(
-        web_search=False, disable_native_tools=True, broker_gateway=True
-    )
-    with pytest.raises(HarnessConfigurationError, match="active Codex sandbox"):
-        _build_codex_spawn_env(no_sandbox)
-
     sandbox = OSEnvSandboxSpec(
         type="darwin_seatbelt",
         egress_rules=["POST gateway.example.com/cyber/v1/responses"],
@@ -462,16 +466,19 @@ def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> N
 
     assert env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] == BROKERED_CODEX_AUTH_COMMAND
     serialized_policy = json.loads(env["HARNESS_CODEX_OS_ENV"])
-    serialized_source = serialized_policy["sandbox"]["credential_proxy"]["entries"][0]["source"]
-    assert serialized_source["kind"] == "databricks_profile"
-    assert serialized_source["databricks_profile"] == "security-profile"
-    assert "token" not in serialized_source
-    assert sandbox.credential_proxy is None
     binding = serialized_policy["sandbox"]["credential_proxy"]["entries"][0]
     assert binding["host"] == "gateway.example.com"
-    assert binding["source"]["kind"] == "databricks_profile"
-    assert binding["source"]["databricks_profile"] == "security-profile"
-    assert binding["source"]["workspace_host"] == "https://workspace.example.com"
+    # The worker-only binding names the source but never carries a token.
+    assert (
+        binding["source"].items()
+        >= {
+            "kind": "databricks_profile",
+            "databricks_profile": "security-profile",
+            "workspace_host": "https://workspace.example.com",
+        }.items()
+    )
+    assert "token" not in binding["source"]
+    assert sandbox.credential_proxy is None
 
     auth = provider_config["providers"]["cyber"]["openai"]["auth"]
     auth["workspace_host"] = "https://other-workspace.example.com"
