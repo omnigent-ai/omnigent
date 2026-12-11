@@ -48,11 +48,14 @@ _DEFAULT_PROJECT_PAGE = 50
 _MAX_PROJECT_PAGE = 200
 
 
-def _to_response(project: Project, config: dict[str, Any] | None = None) -> dict[str, Any]:
+def _to_response(
+    project: Project, config: dict[str, Any] | None = None, *, open_settings: bool = True
+) -> dict[str, Any]:
     """Convert a :class:`Project` entity to a ``ProjectObject`` response dict.
 
     :param project: The entity to convert.
-    :param config: The config to return, or ``None`` for the project's own, opened.
+    :param config: The config to return, or ``None`` for the project's own.
+    :param open_settings: Whether a sealed Factory part is opened, see ``project_config_view``.
     :returns: Dict matching the :class:`ProjectObject` shape.
     """
     return {
@@ -61,13 +64,23 @@ def _to_response(project: Project, config: dict[str, Any] | None = None) -> dict
         "name": project.name,
         "created_at": project.created_at,
         "updated_at": project.updated_at,
-        "config": project_config_view(project.config) if config is None else config,
+        "config": (
+            project_config_view(project.config, open_settings=open_settings)
+            if config is None
+            else config
+        ),
     }
 
 
-def _to_responses(projects: list[Project]) -> list[dict[str, Any]]:
+def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str, Any]]:
     """Convert several projects; run in a thread, since opening a seal may call a key service."""
-    return [_to_response(project) for project in projects]
+    return [_to_response(project, open_settings=open_settings) for project in projects]
+
+
+def _opens_settings(request: Request, user_id: str | None) -> bool:
+    """Whether the owner's Factory is on, so their sealed settings may be opened."""
+    enabled_for = getattr(request.app.state, "factory_enabled_for", None)
+    return bool(callable(enabled_for) and enabled_for(user_id))
 
 
 def shared_project_response(project: Project, level: int) -> dict[str, Any]:
@@ -163,7 +176,8 @@ def create_projects_router(
         # Push the change to the owner's other connected clients so their
         # sidebars pick up the new folder without a reload.
         announce_projects_changed(user_id)
-        return await asyncio.to_thread(_to_response, project)
+        open_settings = _opens_settings(request, user_id)
+        return await asyncio.to_thread(_to_response, project, open_settings=open_settings)
 
     @router.get("/projects", response_model=None, responses={200: {"model": ProjectList}})
     async def list_projects(
@@ -201,7 +215,9 @@ def create_projects_router(
                 raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
             return {
                 "object": "list",
-                "data": await asyncio.to_thread(_to_responses, page),
+                "data": await asyncio.to_thread(
+                    _to_responses, page, _opens_settings(request, user_id)
+                ),
                 "first_id": page[0].id if page else None,
                 "last_id": page[-1].id if page else None,
                 "has_more": has_more,
@@ -219,7 +235,9 @@ def create_projects_router(
         shared, shared_cursor = await _shared_page(request, user_id)
         listing: dict[str, Any] = {
             "object": "list",
-            "data": await asyncio.to_thread(_to_responses, projects),
+            "data": await asyncio.to_thread(
+                _to_responses, projects, _opens_settings(request, user_id)
+            ),
         }
         if shared is not None:
             listing["shared_projects"] = sorted(
@@ -264,7 +282,8 @@ def create_projects_router(
         user_id = require_user(request, auth_provider)
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         if project is not None:
-            return await asyncio.to_thread(_to_response, project)
+            open_settings = _opens_settings(request, user_id)
+            return await asyncio.to_thread(_to_response, project, open_settings=open_settings)
         shared = await _shared_projects(request, user_id, [project_id])
         if shared:
             return shared[0]
@@ -320,7 +339,8 @@ def create_projects_router(
         # (another tab, the mobile app) if it is pushed; nothing else refreshes
         # their projects cache until a full reload.
         announce_projects_changed(user_id)
-        return await asyncio.to_thread(_to_response, project)
+        open_settings = _opens_settings(request, user_id)
+        return await asyncio.to_thread(_to_response, project, open_settings=open_settings)
 
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:

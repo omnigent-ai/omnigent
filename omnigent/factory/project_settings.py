@@ -97,9 +97,12 @@ from omnigent.factory.work_rules import (
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
-from omnigent.stores.project_store.factory_seal import open_factory_settings
+from omnigent.stores.project_store.factory_seal import (
+    PLAIN_SETTINGS_KEYS,
+    SEALED_SETTINGS_KEY,
+    open_factory_settings,
+)
 from omnigent.stores.project_store.sqlalchemy_store import (
-    check_plain_config_size,
     decode_config,
     encode_config,
     project_entity,
@@ -176,11 +179,20 @@ def factory_enabled(config: Mapping[str, Any]) -> bool:
     return isinstance(settings, dict) and settings.get("enabled") is True
 
 
-def project_config_view(config: Mapping[str, Any]) -> dict[str, Any]:
-    """*config* with its Factory settings opened, for a response to a caller."""
-    if not isinstance(config.get(FACTORY_CONFIG_KEY), dict):
+def project_config_view(
+    config: Mapping[str, Any], *, open_settings: bool = True
+) -> dict[str, Any]:
+    """*config* for a response. With *open_settings* false, a sealed Factory part shows
+    only its plain flags, so no key call is made for an owner whose Factory is off."""
+    settings = config.get(FACTORY_CONFIG_KEY)
+    if not isinstance(settings, dict):
         return dict(config)
-    return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
+    if open_settings or SEALED_SETTINGS_KEY not in settings:
+        return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
+    return {
+        **config,
+        FACTORY_CONFIG_KEY: {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings},
+    }
 
 
 def _changed(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
@@ -510,8 +522,7 @@ class SqlAlchemyFactorySettingsStore:
                     config.pop(key, None)
                 else:
                     config[key] = value
-            check_plain_config_size(config)
-            encoded = encode_config(config)
+            encoded = encode_config(config, seal=False)
             if row.config != encoded:
                 row.config = encoded
                 row.updated_at = now_epoch()
@@ -653,7 +664,7 @@ class SqlAlchemyFactorySettingsStore:
             # Flip the plain flag on the stored form, so cleanup needs no key call.
             if factory_enabled(config):
                 config[FACTORY_CONFIG_KEY] = {**config[FACTORY_CONFIG_KEY], "enabled": False}
-                row.config = encode_config(config)
+                row.config = encode_config(config, seal=False)
                 row.updated_at = now_epoch()
             return project_entity(row)
 

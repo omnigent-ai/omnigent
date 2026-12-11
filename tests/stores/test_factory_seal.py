@@ -5,12 +5,18 @@ from __future__ import annotations
 import json
 import random
 import string
+from typing import Any
 
 import pytest
 
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.stores.project_store.factory_seal import _OpenedSettingsCache
+from omnigent.stores.project_store.factory_seal import (
+    _OpenedSettingsCache,
+    open_factory_settings,
+    plain_config_length,
+    stored_factory_settings,
+)
 from omnigent.stores.project_store.sqlalchemy_store import (
     _CONFIG_MAX_SERIALIZED_LEN,
     encode_config,
@@ -71,5 +77,43 @@ def test_the_size_limit_applies_to_the_sealed_form_too(
             with pytest.raises(OmnigentError, match="project config too large") as caught:
                 encode_config(config)
             assert caught.value.code == ErrorCode.INVALID_INPUT
+    finally:
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"enabled": True, "mandate": 'Ünïcode 🚀 `*_` and "quotes"'},
+        {"enabled": False},
+        {"files_deleting": True, "mandate": "x"},
+        {"enabled": True},
+        {},
+    ],
+)
+def test_plain_length_matches_the_opened_json_without_opening_the_seal(
+    settings: dict[str, Any],
+) -> None:
+    """The size check measures the opened config exactly, including flag-only and empty parts."""
+    set_envelope_cipher(_XorCipher(), domain=FACTORY_ENVELOPE_DOMAIN)
+    try:
+        config = {"host_type": "managed", "factory": settings}
+        stored = {**config, "factory": stored_factory_settings(settings)}
+        opened = {**config, "factory": open_factory_settings(stored["factory"])}
+        assert plain_config_length(stored) == len(json.dumps(opened, separators=(",", ":")))
+    finally:
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+
+
+def test_plain_length_of_a_row_without_a_stored_length_opens_it_once() -> None:
+    """A seal written before its length was stored is measured by opening it."""
+    set_envelope_cipher(_XorCipher(), domain=FACTORY_ENVELOPE_DOMAIN)
+    try:
+        settings = {"enabled": True, "mandate": "Written before the length was stored."}
+        stored_factory = stored_factory_settings(settings)
+        del stored_factory["sealed_length"]
+        config = {"host_type": "managed", "factory": stored_factory}
+        opened = {**config, "factory": open_factory_settings(stored_factory)}
+        assert plain_config_length(config) == len(json.dumps(opened, separators=(",", ":")))
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)

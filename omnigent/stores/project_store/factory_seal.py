@@ -30,6 +30,9 @@ from omnigent.db.envelope import (
 
 #: Key under ``config["factory"]`` that holds the base64 envelope of the other settings.
 SEALED_SETTINGS_KEY = "sealed_settings"
+#: Plain integer: the JSON length of the sealed settings, so size checks need no key call.
+SEALED_LENGTH_KEY = "sealed_length"
+FACTORY_KEY = "factory"
 #: Settings that stay in plain text, so gates and deletion never need a key call.
 #: ``files_deleting`` is set while a project's files are removed.
 PLAIN_SETTINGS_KEYS = frozenset({"enabled", "files_deleting"})
@@ -117,13 +120,44 @@ def stored_factory_settings(settings: Mapping[str, Any]) -> Mapping[str, Any]:
         return settings
     plain = {key: value for key, value in settings.items() if key not in PLAIN_SETTINGS_KEYS}
     sealed = seal(plain, domain=FACTORY_ENVELOPE_DOMAIN)
-    _opened_settings.put(
-        hashlib.sha256(sealed).hexdigest(),
-        json.dumps(plain, separators=(",", ":"), ensure_ascii=False),
-    )
+    plain_text = json.dumps(plain, separators=(",", ":"), ensure_ascii=False)
+    _opened_settings.put(hashlib.sha256(sealed).hexdigest(), plain_text)
     stored: dict[str, Any] = {key: settings[key] for key in PLAIN_SETTINGS_KEYS if key in settings}
     stored[SEALED_SETTINGS_KEY] = base64.b64encode(sealed).decode("ascii")
+    stored[SEALED_LENGTH_KEY] = len(json.dumps(plain, separators=(",", ":")))
     return stored
+
+
+def plain_factory_length(stored: Mapping[str, Any]) -> int:
+    """The exact JSON length of the opened settings, without opening the seal.
+
+    Opened settings are the sealed part plus the plain flags, so the length is the
+    sealed part's length plus each flag's entry. Matches ``json.dumps`` in ``encode_config``.
+    """
+    if SEALED_SETTINGS_KEY not in stored:
+        return len(json.dumps(stored, separators=(",", ":")))
+    if SEALED_LENGTH_KEY not in stored:
+        # Written before the length was stored, so it can only be measured by opening.
+        opened = open_factory_settings(stored)
+        return len(json.dumps(opened, separators=(",", ":")))
+    base = int(stored[SEALED_LENGTH_KEY])
+    entries = [
+        json.dumps(key) + ":" + json.dumps(stored[key], separators=(",", ":"))
+        for key in sorted(PLAIN_SETTINGS_KEYS)
+        if key in stored
+    ]
+    if base == len("{}"):
+        return base + sum(len(entry) for entry in entries) + max(0, len(entries) - 1)
+    return base + sum(1 + len(entry) for entry in entries)
+
+
+def plain_config_length(config: Mapping[str, Any]) -> int:
+    """The exact JSON length of *config* as plain text, opening no seal."""
+    factory = config.get(FACTORY_KEY)
+    if not isinstance(factory, dict) or SEALED_SETTINGS_KEY not in factory:
+        return len(json.dumps(config, separators=(",", ":")))
+    rest = {**config, FACTORY_KEY: {}}
+    return len(json.dumps(rest, separators=(",", ":"))) - len("{}") + plain_factory_length(factory)
 
 
 def open_factory_settings(stored: Mapping[str, Any]) -> dict[str, Any]:
@@ -139,6 +173,9 @@ def open_factory_settings(stored: Mapping[str, Any]) -> dict[str, Any]:
         return dict(stored)
     if not isinstance(sealed_text, str):
         raise EnvelopeDecodeError("sealed Factory settings are not text")
+    if set(stored) - {*PLAIN_SETTINGS_KEYS, SEALED_SETTINGS_KEY, SEALED_LENGTH_KEY}:
+        # An older server wrote plain settings beside the seal. Refuse, rather than drop them.
+        raise EnvelopeDecodeError("Factory settings hold both sealed and plain edits")
     try:
         sealed = base64.b64decode(sealed_text, validate=True)
     except binascii.Error as exc:

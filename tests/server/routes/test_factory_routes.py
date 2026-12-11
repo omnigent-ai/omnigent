@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlProject
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -40,6 +42,7 @@ from omnigent.stores.project_store.factory_seal import (
     clear_opened_settings_cache,
 )
 from omnigent.stores.project_store.sqlalchemy_store import (
+    _CONFIG_MAX_SERIALIZED_LEN,
     SqlAlchemyProjectStore,
     decode_config,
 )
@@ -967,6 +970,7 @@ class _CountingKeyService:
 
     def __init__(self) -> None:
         self.fail_decrypt = False
+        self.threads: list[int] = []
         self.reset()
 
     def reset(self) -> None:
@@ -980,6 +984,7 @@ class _CountingKeyService:
 
     def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
         self.decrypts += 1
+        self.threads.append(threading.get_ident())
         if self.fail_decrypt:
             raise RuntimeError("key service offline")
         return _xor(ciphertext, bytes.fromhex(metadata["nonce"]))
@@ -1037,7 +1042,7 @@ async def test_saved_factory_settings_are_sealed_with_enabled_in_plain_text(
     await _set_mandate(client, project_id, "The launch plan stays private.")
     stored = _stored_config(db_uri, project_id)["factory"]
     assert stored["enabled"] is True
-    assert set(stored) == {"enabled", SEALED_SETTINGS_KEY}
+    assert set(stored) == {"enabled", SEALED_SETTINGS_KEY, "sealed_length"}
     assert "launch plan" not in json.dumps(stored)
     assert (await _view(client, project_id))["mandate"] == "The launch plan stays private."
 
@@ -1108,7 +1113,7 @@ async def test_plain_settings_written_before_encryption_read_back_and_seal_on_th
     assert SEALED_SETTINGS_KEY not in _stored_config(db_uri, project_id)["factory"]
     await _set_mandate(client, project_id, "Sealed on the next write.")
     stored = _stored_config(db_uri, project_id)["factory"]
-    assert set(stored) == {"enabled", SEALED_SETTINGS_KEY}
+    assert set(stored) == {"enabled", SEALED_SETTINGS_KEY, "sealed_length"}
     assert (await _view(client, project_id))["mandate"] == "Sealed on the next write."
 
 
@@ -1207,3 +1212,124 @@ async def test_turn_end_gate_and_usage_record_need_no_key_call(
     finally:
         key_service.fail_decrypt = False
     assert key_service.decrypts == 0
+
+
+def _write_stored_config(db_uri: str, project_id: str, config: dict[str, Any]) -> None:
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        row.config = json.dumps(config, separators=(",", ":"))
+        session.commit()
+
+
+@pytest.mark.asyncio
+async def test_an_owner_with_factory_off_lists_without_opening_sealed_settings(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """With Factory off for the owner, the list makes no key call and still answers."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Retained while off.")
+    app.state.factory_enabled_for = lambda _user_id: False
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        listed = await client.get("/v1/projects", headers=AS_ALICE)
+    finally:
+        key_service.fail_decrypt = False
+    assert listed.status_code == 200, listed.text
+    item = next(entry for entry in listed.json()["data"] if entry["id"] == project_id)
+    assert "mandate" not in item["config"]["factory"]
+    assert key_service.decrypts == 0
+
+
+@pytest.mark.asyncio
+async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """With Factory off, a defaults write keeps the sealed settings and calls no cipher."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Kept while off.")
+    before = _stored_text(db_uri, project_id)
+    app.state.factory_enabled_for = lambda _user_id: False
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        updated = await client.patch(
+            f"/v1/projects/{project_id}",
+            json={"config": {"host_type": "managed", "model": "example-model"}},
+            headers=AS_ALICE,
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert updated.status_code == 200, updated.text
+    assert key_service.encrypts == 0 and key_service.decrypts == 0
+    stored = _stored_config(db_uri, project_id)
+    assert stored["model"] == "example-model"
+    assert stored["factory"] == json.loads(before)["factory"]
+
+
+@pytest.mark.asyncio
+async def test_a_cold_factory_settings_read_opens_the_seal_off_the_event_loop(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A cold settings read decrypts in a worker thread, not on the request's event loop."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Cold read.")
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.threads.clear()
+    loop_thread = threading.get_ident()
+    response = await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
+    assert response.status_code == 200, response.text
+    assert key_service.threads and loop_thread not in key_service.threads
+
+
+@pytest.mark.asyncio
+async def test_a_plain_edit_beside_a_seal_is_refused_not_dropped(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """An older server's plain edit beside a seal fails the read, rather than being dropped."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Sealed mandate.")
+    stored = _stored_config(db_uri, project_id)
+    stored["factory"]["mandate"] = "Older server edit."
+    _write_stored_config(db_uri, project_id, stored)
+    clear_opened_settings_cache()
+    response = await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
+    assert response.status_code != 200
+    assert "Older server edit." not in response.text
+    assert "Sealed mandate." not in response.text
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_write_at_the_plain_cap_is_refused(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A flag flip that takes a config past the plain limit is refused."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}"
+    await _set_mandate(client, project_id, "a" * 30_000)
+
+    async def opened_length() -> int:
+        config = (await client.get(url, headers=AS_ALICE)).json()["config"]
+        return len(json.dumps(config, separators=(",", ":")))
+
+    await client.patch(
+        url, json={"config": {"host_type": "managed", "model": "m"}}, headers=AS_ALICE
+    )
+    base = await opened_length()
+    model = "m" * (_CONFIG_MAX_SERIALIZED_LEN - base + 1)
+    filled = await client.patch(
+        url, json={"config": {"host_type": "managed", "model": model}}, headers=AS_ALICE
+    )
+    assert filled.status_code == 200, filled.text
+    assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN
+    with pytest.raises(OmnigentError, match="project config too large"):
+        app.state.factory.settings.disable_for_cleanup(project_id, actor_user_id=ALICE)

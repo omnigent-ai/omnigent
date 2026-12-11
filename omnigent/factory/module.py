@@ -178,14 +178,18 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def get_factory_settings(request: Request, caller: reader) -> dict[str, Any]:
         """The project's Factory settings."""
         factory = factory_for(request, caller.project.user_id)
-        return await asyncio.to_thread(
-            settings_view,
-            factory.settings.snapshot(caller.project),
-            caller,
-            factory.tickets.filter_groups,
-            beta_available=factory.beta_ready(),
-            owner_handoffs_available=factory.owner_handoffs_enabled(),
-        )
+
+        def view() -> dict[str, Any]:
+            # Opening the seal may call the key service, so it runs off the event loop.
+            return settings_view(
+                factory.settings.snapshot(caller.project),
+                caller,
+                factory.tickets.filter_groups,
+                beta_available=factory.beta_ready(),
+                owner_handoffs_available=factory.owner_handoffs_enabled(),
+            )
+
+        return await asyncio.to_thread(view)
 
     @router.put("/projects/{project_id}/factory")
     async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:

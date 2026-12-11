@@ -53,8 +53,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 from omnigent.stores.project_store.factory_seal import (
-    SEALED_SETTINGS_KEY,
-    open_factory_settings,
+    plain_config_length,
     stored_factory_settings,
 )
 
@@ -326,52 +325,41 @@ def _ticket_counter_storage_exists(bind: SchemaBind, *, raise_on_sql_error: bool
         return False
 
 
-def encode_config(config: dict[str, Any] | None) -> str | None:
+def encode_config(config: dict[str, Any] | None, *, seal: bool = True) -> str | None:
     """Pack a project's config dict into a compact JSON blob for storage.
 
     An empty or ``None`` config stores SQL ``NULL`` rather than ``"{}"``, so
     "no defaults" is one canonical representation.
 
-    The limit applies to the plain config and to the stored form. A Factory cipher
-    seals the ``factory`` namespace, see :mod:`~omnigent.stores.project_store.factory_seal`.
+    The limit applies to the plain config and to the stored form. A sealed Factory
+    part is measured without opening it. With *seal* false, a plain Factory part is
+    stored as it is, so lifecycle and generic writes never reach the cipher.
 
     :param config: The config object, or ``None``.
+    :param seal: Whether a plain Factory part is sealed, if a cipher is registered.
     :returns: Compact JSON object string, or ``None`` when empty.
-    :raises OmnigentError: ``INVALID_INPUT`` if the serialized config exceeds
+    :raises OmnigentError: ``INVALID_INPUT`` if the plain or stored form exceeds
         :data:`_CONFIG_MAX_SERIALIZED_LEN`.
     """
     if not config:
         return None
-    blob = json.dumps(config, separators=(",", ":"))
-    _check_config_size(blob)
+    _check_config_size(plain_config_length(config))
     factory = config.get(FACTORY_CONFIG_KEY)
-    if isinstance(factory, dict):
+    if seal and isinstance(factory, dict):
         stored = stored_factory_settings(factory)
         if stored is not factory:
-            blob = json.dumps({**config, FACTORY_CONFIG_KEY: stored}, separators=(",", ":"))
-            # Sealing can grow the stored form past the limit that the plain form met.
-            _check_config_size(blob)
+            config = {**config, FACTORY_CONFIG_KEY: stored}
+    blob = json.dumps(config, separators=(",", ":"))
+    _check_config_size(len(blob))
     return blob
 
 
-def _check_config_size(blob: str) -> None:
-    if len(blob) > _CONFIG_MAX_SERIALIZED_LEN:
+def _check_config_size(length: int) -> None:
+    if length > _CONFIG_MAX_SERIALIZED_LEN:
         raise OmnigentError(
-            f"project config too large ({len(blob)} bytes; max {_CONFIG_MAX_SERIALIZED_LEN})",
+            f"project config too large ({length} bytes; max {_CONFIG_MAX_SERIALIZED_LEN})",
             code=ErrorCode.INVALID_INPUT,
         )
-
-
-def check_plain_config_size(config: dict[str, Any]) -> None:
-    """Apply the limit to *config* as plain text, opening a sealed Factory part to measure it.
-
-    Use before writing a config whose Factory part is kept sealed, since the sealed
-    form alone would understate the plain size.
-    """
-    factory = config.get(FACTORY_CONFIG_KEY)
-    if isinstance(factory, dict) and SEALED_SETTINGS_KEY in factory:
-        config = {**config, FACTORY_CONFIG_KEY: open_factory_settings(factory)}
-    _check_config_size(json.dumps(config, separators=(",", ":")))
 
 
 def decode_config(raw: str | None) -> dict[str, Any]:
@@ -823,8 +811,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                     if stored_factory is None
                     else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
                 )
-                check_plain_config_size(full_config)
-                encoded_config = encode_config(full_config)
+                encoded_config = encode_config(full_config, seal=False)
                 if row.config != encoded_config:
                     row.config = encoded_config
                     changed = True
