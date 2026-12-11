@@ -8908,18 +8908,23 @@ def _pins_queued_turns(
 ) -> bool:
     """Whether a queued turn's sender is pinned by its runner rather than at forward time.
 
-    Only when Factory may be enabled and the session's bound runner advertised the pin
-    capability on its hello. Both checks are in-memory, with no query.
+    Only when the session's bound runner advertised the pin capability, and Factory is
+    on for the project's owner. The capability is checked first, so a runner without it
+    does no owner lookup. Factory's flag can differ per owner, so the owner is the one
+    whose flag counts.
     """
     from omnigent.runner.transports.ws_tunnel.frames import TURN_INPUT_PIN_CAPABILITY
 
-    return (
-        factory is not None
-        and factory.may_be_enabled()
-        and runner_router is not None
-        and conv.runner_id is not None
-        and runner_router.runner_has_capability(conv.runner_id, TURN_INPUT_PIN_CAPABILITY)
-    )
+    if (
+        factory is None
+        or runner_router is None
+        or conv.runner_id is None
+        or conv.project_id is None
+        or not runner_router.runner_has_capability(conv.runner_id, TURN_INPUT_PIN_CAPABILITY)
+    ):
+        return False
+    owner = factory.project_owner(conv.project_id)
+    return owner is not None and factory.enabled_for(owner)
 
 
 async def _forward_event_to_runner(

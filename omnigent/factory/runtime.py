@@ -661,6 +661,26 @@ class FactoryRuntime:
             active = turned_on and self._enabled_for(owner_id)
         return active and self.beta_ready()
 
+    def project_owner(self, project_id: str) -> str | None:
+        """The owner of *project_id*, from the beta gate's memo while it is fresh.
+
+        A fresh memo entry answers with no query. A miss or a stale entry reads the
+        project once through :meth:`project`, which refreshes the memo for the beta gate
+        as well. ``None`` when the project does not exist.
+        """
+        parsed = parse_id(project_id)
+        entry = None
+        if parsed is not None:
+            key = (current_workspace_id(), parsed)
+            with self._lock:
+                entry = self._gate_cache.get(key)
+                if entry is not None:
+                    self._gate_cache.move_to_end(key)
+        if entry is not None and self._monotonic() - entry[2] < BETA_GATE_TTL_SECONDS:
+            return entry[0]
+        project = self.project(project_id)
+        return project.user_id if project is not None else None
+
     def _remember(self, project_id: str, project: Project | None) -> None:
         """Note for the beta gate what a read found; ``None`` closes it until the next read."""
         parsed = parse_id(project_id)

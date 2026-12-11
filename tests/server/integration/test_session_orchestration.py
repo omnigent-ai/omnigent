@@ -721,6 +721,114 @@ async def test_an_idle_sender_less_forward_clears_the_turn_actor(
     assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
 
 
+class _FactoryForAllowlist(FeatureFlags):
+    """Per-owner flags: Factory is on only for the listed owners, as a per-user provider is."""
+
+    def __init__(self, allowed: frozenset[str]) -> None:
+        super().__init__()
+        object.__setattr__(self, "_allowed", allowed)
+
+    def enabled(self, feature: Feature) -> bool:
+        return False if feature is Feature.FACTORY else super().enabled(feature)
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY:
+            return user_id in self._allowed
+        return super().enabled_for(feature, user_id)
+
+
+async def test_a_queued_sender_is_credited_when_the_owner_has_factory(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Owner on, sender off: the owner's flag decides, so the runner still pins the sender."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    app.state.feature_flags = _FactoryForAllowlist(frozenset({"alice@example.com"}))
+    owner = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Owner"),
+    )
+    assert owner.status_code == 202, owner.text
+    store.set_session_live_status(lead_id, "running")
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("Queued"),
+    )
+    assert "turn_input_id" in captured["body"]
+    runner_headers = {k: v for k, v in lead_headers.items() if k != ORCHESTRATION_SOURCE_HEADER}
+    started = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={"labels": {_TURN_ACTOR_LABEL: captured["body"]["turn_input_id"]}},
+    )
+    assert started.status_code == 200, started.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+
+
+async def test_a_sender_with_factory_does_not_pin_when_the_owner_is_off(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Owner off, sender on: no pin for the owner's session, so main's write and nothing else.
+
+    The events route hides a session whose owner has Factory off, so this drives the
+    forwarder directly with the sender named.
+    """
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.schemas import SessionEventInput
+    from tests._helpers.statements import recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    app.state.feature_flags = _FactoryForAllowlist(frozenset({"bob@example.com"}))
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    store.set_session_live_status(lead_id, "running")
+    runner = await sessions_mod._get_runner_client(lead_id, None)
+    with recorded_statements(db_uri) as statements:
+        await sessions_mod._dispatch_session_event_to_runner(
+            lead_id,
+            store.get_conversation(lead_id),
+            SessionEventInput(**_message("Queued")),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by="bob@example.com",
+            native_terminal_ready=True,
+            factory=app.state.factory,
+            runner_router=app.state.runner_router,
+        )
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+    assert "turn_input_id" not in captured["body"]
+    assert "turn_input_unattributed_id" not in captured["body"]
+    assert not any(
+        "INSERT INTO conversation_labels" in str(x) and "conversation_items" in str(x)
+        for x in statements
+    )
+    assert sum("INSERT INTO conversation_labels" in str(x) for x in statements) == 1
+
+
 @pytest.mark.parametrize(
     "creator",
     ["capped-lead", "forwarded-lead", "capped-lead-factory-off", "uncapped-lead", "person"],
