@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from sqlalchemy import asc, select
@@ -30,7 +31,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import Policy
-from omnigent.stores.policy_store import PolicyStore
+from omnigent.stores.policy_store import ManagedSessionPolicy, PolicyStore
 
 
 def _to_entity(row: SqlPolicy) -> Policy:
@@ -241,6 +242,80 @@ class SqlAlchemyPolicyStore(PolicyStore):
             return _to_entity(row)
 
         return run_write_transaction(self._session_immediate, "update_policy", write)
+
+    def sync_managed(
+        self,
+        session_id: str,
+        policies: Sequence[ManagedSessionPolicy],
+        *,
+        manages: Callable[[str, str], bool],
+    ) -> int:
+        """Bring the session's managed policies to *policies* in one transaction."""
+        now = now_epoch()
+        wanted = {normalize_uuid(policy.policy_id): policy for policy in policies}
+
+        def write(session: Session) -> int:
+            rows = (
+                session.execute(
+                    select(SqlPolicy)
+                    .where(SqlPolicy.workspace_id == current_workspace_id())
+                    .where(SqlPolicy.scope == encode_policy_scope("session"))
+                    .where(SqlPolicy.session_id == session_id)
+                )
+                .scalars()
+                .all()
+            )
+            by_id = {row.id: row for row in rows}
+            holders = {row.name: row.id for row in rows}
+            for policy_id, policy in wanted.items():
+                if holders.get(policy.name, policy_id) != policy_id:
+                    raise IntegrityError(
+                        "Duplicate session policy name",
+                        params={"name": policy.name},
+                        orig=Exception(f"UNIQUE constraint: name={policy.name!r}"),
+                    )
+            changed = 0
+            for row in rows:
+                if row.id not in wanted and manages(row.id, row.name):
+                    session.delete(row)
+                    changed += 1
+            for policy_id, policy in wanted.items():
+                encoded = json.dumps(policy.factory_params) if policy.factory_params else None
+                row = by_id.get(policy_id)
+                if row is None:
+                    session.add(
+                        SqlPolicy(
+                            id=policy_id,
+                            name=policy.name,
+                            session_id=session_id,
+                            scope=encode_policy_scope("session"),
+                            created_at=now,
+                            updated_at=None,
+                            type=encode_policy_type("python"),
+                            handler=policy.handler,
+                            factory_params=encoded,
+                            enabled=True,
+                        )
+                    )
+                    changed += 1
+                    continue
+                current = (row.name, row.handler, row.factory_params, bool(row.enabled))
+                if current == (policy.name, policy.handler, encoded, True) and (
+                    row.type == encode_policy_type("python")
+                ):
+                    continue
+                if row.name != policy.name:
+                    row.name = policy.name
+                    row.name_cksum = policy_name_cksum(policy.name)
+                row.type = encode_policy_type("python")
+                row.handler = policy.handler
+                row.factory_params = encoded
+                row.enabled = True
+                row.updated_at = now
+                changed += 1
+            return changed
+
+        return run_write_transaction(self._session_immediate, "sync_managed_policies", write)
 
     def delete(self, policy_id: str, session_id: str) -> bool:
         """Delete a policy. Idempotent: returns ``False`` if not found."""

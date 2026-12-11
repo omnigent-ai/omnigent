@@ -2302,15 +2302,22 @@ def register_core_routes(
                         app_state=request.app.state,
                         host_registry=getattr(request.app.state, "host_registry", None),
                     )
-                if launching_task is not None and launching_task.policies:
+                if source is not None:
                     from omnigent.server.scheduled.task_policies import (
                         set_launched_session_policies,
                     )
 
-                    # Before the first input is saved, so the session never runs
-                    # without them. A failure here undoes the create.
+                    # Before the first input is saved, so a session launched from an
+                    # automation's run never runs without that automation's policies.
+                    # A failure here undoes the create.
                     await set_launched_session_policies(
-                        getattr(request.app.state, "policy_store", None), launching_task, resp.id
+                        source,
+                        resp.id,
+                        conversation_store=conversation_store,
+                        scheduled_task_store=getattr(
+                            request.app.state, "scheduled_task_store", None
+                        ),
+                        policy_store=getattr(request.app.state, "policy_store", None),
                     )
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)
                 if (

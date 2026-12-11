@@ -604,6 +604,13 @@ function ScheduledTaskDialogContent({
   const [maxRetries, setMaxRetries] = useState(DEFAULT_SCHEDULED_TASK_RETRIES);
   const [overlapMode, setOverlapMode] = useState<ScheduledTaskOverlapMode>("allow");
   const [policies, setPolicies] = useState<ScheduledTaskPolicy[]>([]);
+  // Whether the Policies row changed them. Untouched, a save leaves the task's own
+  // alone, and the row follows the task if it is refreshed while the dialog is open.
+  const [policiesTouched, setPoliciesTouched] = useState(false);
+  const savedPolicies = editingTask?.policies;
+  useEffect(() => {
+    if (open && !policiesTouched) setPolicies(savedPolicies ?? []);
+  }, [open, policiesTouched, savedPolicies]);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -738,6 +745,7 @@ function ScheduledTaskDialogContent({
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
       setPolicies(editingTask?.policies ?? []);
+      setPoliciesTouched(false);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1894,11 +1902,9 @@ function ScheduledTaskDialogContent({
         ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
           ? { overlapMode }
           : {}),
-        // Sent only when the row changed them, so a server without them takes the save.
-        ...(policiesSupported &&
-        JSON.stringify(policies) !== JSON.stringify(editingTask?.policies ?? [])
-          ? { policies }
-          : {}),
+        // Sent only when the row changed them: a server without them takes the save,
+        // and a list the dialog never showed edited is never written back.
+        ...(policiesSupported && policiesTouched ? { policies } : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2795,7 +2801,10 @@ function ScheduledTaskDialogContent({
                           {policiesSupported && (
                             <AutomationPoliciesField
                               policies={policies}
-                              onPoliciesChange={setPolicies}
+                              onPoliciesChange={(next) => {
+                                setPolicies(next);
+                                setPoliciesTouched(true);
+                              }}
                             />
                           )}
 

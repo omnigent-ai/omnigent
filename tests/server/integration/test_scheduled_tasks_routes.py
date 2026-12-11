@@ -50,7 +50,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
-from omnigent.server.scheduled.task_policies import set_task_policies
+from omnigent.server.scheduled.task_policies import sync_task_policies
 from omnigent.server.scheduled.workflow_automations import (
     CONTINUED_SESSION_MESSAGE,
     TASK_SESSION_MESSAGE,
@@ -9272,7 +9272,7 @@ async def test_an_update_takes_dropped_policies_off_the_session_the_task_continu
     assert task is not None
     policies = SqlAlchemyPolicyStore(db_uri)
     # What a run leaves on the session, plus a policy its owner added there.
-    await set_task_policies(policies, task, session_id, continued=False)
+    await sync_task_policies(policies, task.id, task.policies, session_id)
     policies.create(
         policy_id=uuid.uuid4().hex,
         session_id=session_id,

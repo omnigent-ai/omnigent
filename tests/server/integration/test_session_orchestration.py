@@ -1761,6 +1761,52 @@ async def test_launches_from_a_run_tree_get_the_automations_policies(
         launcher = worker_id
 
 
+async def test_a_launch_from_a_deleted_automations_run_still_gets_its_policies(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    source, _target, _captured = peers
+    task = _shared_automation(
+        auth_app, db_uri, monkeypatch, source["agent_id"], [], policies=(_ASK_POLICY,)
+    )
+    _as_run_session(db_uri, source["id"], task, [])
+    policies = SqlAlchemyPolicyStore(db_uri)
+    monkeypatch.setattr(auth_app.state, "policy_store", policies)
+    # The automation is deleted while its run's session is still working.
+    auth_app.state.scheduled_task_store.update(task.id, state="deleted")
+
+    result = await _launch_worker(auth_client, source["agent_id"], source["id"])
+
+    assert result.get("conversation_id"), result
+    assert [policy.name for policy in policies.list_for_session(result["conversation_id"])] == [
+        _ASK_POLICY.name
+    ]
+
+
+async def test_a_launch_that_cannot_look_up_its_automation_starts_no_session(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    source, _target, _captured = peers
+    task = _shared_automation(
+        auth_app, db_uri, monkeypatch, source["agent_id"], [], policies=(_ASK_POLICY,)
+    )
+    _as_run_session(db_uri, source["id"], task, [])
+    monkeypatch.setattr(auth_app.state, "policy_store", SqlAlchemyPolicyStore(db_uri))
+    schedules = auth_app.state.scheduled_task_store
+
+    def unreachable(task_id: str) -> None:
+        raise RuntimeError("store unreachable")
+
+    monkeypatch.setattr(schedules, "get", unreachable)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    before = {session.id for session in conversations.list_conversations().data}
+
+    result = await _launch_worker(auth_client, source["agent_id"], source["id"])
+
+    # Refused, not taken for a launch whose automation has no policies.
+    assert not result.get("conversation_id"), result
+    assert {session.id for session in conversations.list_conversations().data} == before
+
+
 async def test_a_launch_that_cannot_get_the_automations_policies_starts_no_session(
     auth_client, auth_app, peers, db_uri, monkeypatch
 ):

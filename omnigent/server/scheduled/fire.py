@@ -171,7 +171,7 @@ from omnigent.server.scheduled.task_policies import (
     COST_BUDGET_POLICY_NAME,
     TaskPoliciesNotSet,
     TaskPolicyConflict,
-    set_task_policies,
+    sync_task_policies,
 )
 from omnigent.server.scheduled.telemetry import (
     current_fire_stage,
@@ -204,6 +204,7 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
@@ -1160,6 +1161,7 @@ async def _run_fire_for_task(
                 **_session_labels(task, mcp_selection, recorder.managed_host_id),
                 SCHEDULED_TASK_RUN_LABEL_KEY: recorder.run_id,
                 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: recorder.run_id,
+                **({SCHEDULED_TASK_POLICIES_LABEL_KEY: "1"} if task.policies else {}),
             },
             workflow=workflow,
         )
@@ -1193,8 +1195,9 @@ async def _run_fire_for_task(
         )
         return
     try:
-        start_fire_stage("session_policies", session_id=conv.id)
-        await set_task_policies(deps.policy_store, task, conv.id, continued=False)
+        if task.policies:
+            start_fire_stage("session_policies", session_id=conv.id)
+            await sync_task_policies(deps.policy_store, task.id, task.policies, conv.id)
     except (TaskPoliciesNotSet, TaskPolicyConflict):
         _logger.exception(
             "scheduled fire: could not set task %s's policies on session %s", task.id, conv.id
@@ -1570,9 +1573,8 @@ async def _continue_session(
             error_code="continued_session_budget_conflict",
         )
         return
-    start_fire_stage("session_policies", session_id=session_id)
     try:
-        await set_task_policies(deps.policy_store, task, session_id, continued=True)
+        await _sync_continued_session_policies(deps, task, conv)
     except TaskPolicyConflict as exc:
         _logger.warning(
             "scheduled fire: task %s session %s already has a policy named %r it did not set",
@@ -1651,6 +1653,52 @@ async def _continue_session(
         _PROMPT_SEND_PROGRESS.reset(progress_token)
     await recorder.finish("succeeded", conversation_id=session_id)
     _logger.info("scheduled fire: task %s continued session %s", task.id, session_id)
+
+
+async def _sync_continued_session_policies(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation
+) -> None:
+    """Bring the session's task policies up to date before this run's prompt.
+
+    Only a task with policies, or a session the task set some on before, does any
+    work. The session is marked before its first policies are set, so a later run
+    still removes them once the task has none, even if an update's own removal
+    failed. A removal that fails leaves a policy too many, which the next run
+    retries; it does not fail this run.
+
+    :raises TaskPolicyConflict: See :func:`sync_task_policies`.
+    :raises TaskPoliciesNotSet: The task's policies could not be set.
+    """
+    marked = conv.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) == "1"
+    if not task.policies and not marked:
+        return
+    start_fire_stage("session_policies", session_id=conv.id)
+    try:
+        if task.policies and not marked:
+            await asyncio.to_thread(
+                deps.conversation_store.set_labels,
+                conv.id,
+                {SCHEDULED_TASK_POLICIES_LABEL_KEY: "1"},
+            )
+        await sync_task_policies(deps.policy_store, task.id, task.policies, conv.id)
+        if not task.policies:
+            await asyncio.to_thread(
+                deps.conversation_store.set_labels,
+                conv.id,
+                {SCHEDULED_TASK_POLICIES_LABEL_KEY: "0"},
+            )
+    except TaskPolicyConflict:
+        raise
+    except Exception as exc:
+        if task.policies:
+            raise TaskPoliciesNotSet from exc
+        _logger.warning(
+            "scheduled fire: could not remove task %s's dropped policies from session %s; "
+            "the next run retries",
+            task.id,
+            conv.id,
+            exc_info=True,
+        )
 
 
 async def _settle_run_label(

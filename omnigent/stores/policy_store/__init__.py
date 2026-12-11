@@ -5,9 +5,27 @@ server-wide default policies (``session_id IS NULL``).
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from omnigent.entities import Policy
+
+
+@dataclass(frozen=True)
+class ManagedSessionPolicy:
+    """A session policy that something other than the session's owner keeps in place.
+
+    :param policy_id: The row's ID, which the manager derives so it can find it again.
+    :param name: The policy's name in the session.
+    :param handler: Dotted path of a registered Python handler.
+    :param factory_params: Arguments for a factory handler; ``None`` or empty for none.
+    """
+
+    policy_id: str
+    name: str
+    handler: str
+    factory_params: dict[str, Any] | None = None
 
 
 class PolicyStore(ABC):
@@ -134,6 +152,31 @@ class PolicyStore(ABC):
             or wrong session.
         """
         ...
+
+    def sync_managed(
+        self,
+        session_id: str,
+        policies: Sequence[ManagedSessionPolicy],
+        *,
+        manages: Callable[[str, str], bool],
+    ) -> int:
+        """
+        Make the session's managed policies exactly *policies*, in one transaction.
+
+        Each given policy is inserted, or written over the row with its ID
+        and enabled again. A row that ``manages(policy_id, name)`` accepts and
+        that is not among them is deleted. Rows it rejects are the owner's and
+        are left alone. Either every change lands or none does, so a failure
+        keeps the policies the session had.
+
+        :param session_id: The session to bring up to date.
+        :param policies: The managed policies it should end with.
+        :param manages: Whether the row with this ID and name is the manager's.
+        :returns: How many rows were inserted, rewritten or deleted.
+        :raises IntegrityError: A name is held by a row with another ID; its
+            ``params["name"]`` is that name. Nothing is written.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot sync managed policies")
 
     # ── Default (server-wide) policy methods ─────────────────────
 

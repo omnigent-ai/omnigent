@@ -128,7 +128,7 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.server.scheduled.task_policies import (
     COST_BUDGET_POLICY_NAME,
-    remove_task_policies,
+    sync_task_policies,
 )
 from omnigent.server.scheduled.telemetry import log_task_created
 from omnigent.server.scheduled.workflow_automations import (
@@ -157,6 +157,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
 )
@@ -3028,22 +3029,26 @@ def create_scheduled_tasks_router(
                 and updated.session_id is not None
                 and updated.session_id == existing.session_id
             ):
-                # The session the task continues holds what earlier runs set, so
-                # the policies this update dropped come off it now.
-                kept = {policy.name for policy in updated.policies}
+                # The session the task continues gets the change now, not at its next
+                # run. Best effort: that run brings it up to date in any case, since
+                # the session is marked as holding the task's policies first.
                 try:
-                    await remove_task_policies(
-                        policy_store,
-                        updated.id,
-                        updated.session_id,
-                        [policy.name for policy in existing.policies if policy.name not in kept],
+                    if updated.policies:
+                        await asyncio.to_thread(
+                            conversation_store.set_labels,
+                            updated.session_id,
+                            {SCHEDULED_TASK_POLICIES_LABEL_KEY: "1"},
+                        )
+                    await sync_task_policies(
+                        policy_store, updated.id, updated.policies, updated.session_id
                     )
                 except Exception:
-                    # The saved task is right; the session only keeps a policy too many.
-                    _logger.exception(
-                        "scheduled task %s: could not remove dropped policies from session %s",
+                    _logger.warning(
+                        "scheduled task %s: could not update its policies on session %s; "
+                        "its next run retries",
                         updated.id,
                         updated.session_id,
+                        exc_info=True,
                     )
             if cancellation is not None:
                 raise cancellation

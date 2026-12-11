@@ -74,14 +74,11 @@ vi.mock("@/hooks/useHostWorktrees", () => ({
   },
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
-// The Policies row's picker lists this registry; nothing here adds to a session.
+// The Policies row's picker lists this registry.
 vi.mock("@/hooks/usePolicies", () => ({
-  usePolicies: () => ({ data: [] }),
   usePolicyRegistry: () => ({
     data: [{ handler: "h.ask", kind: "callable", name: "Ask Guard", description: "asks first" }],
   }),
-  useAddPolicy: () => ({ mutate: vi.fn(), isPending: false, isError: false, error: null }),
-  useDeletePolicy: () => ({ mutate: vi.fn() }),
 }));
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
@@ -8814,6 +8811,34 @@ describe("CreateScheduledTaskDialog policies", () => {
     expect(input).not.toHaveProperty("policies");
   });
 
+  it("follows policies saved elsewhere while it is open, and does not write them back", async () => {
+    // Opened from a cached task whose refreshed copy has one policy more.
+    const view = render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: [savedPolicies[0]] })}
+      />,
+      { info: { scheduled_task_policies: true } },
+    );
+    view.rerender(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: savedPolicies })}
+      />,
+    );
+    expect(within(screen.getByTestId("task-policies-list")).getAllByRole("listitem")).toHaveLength(
+      2,
+    );
+
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("policies");
+  });
+
   it("saves the policies left after one is removed", async () => {
     render(
       <CreateScheduledTaskDialog
@@ -8851,20 +8876,6 @@ describe("CreateScheduledTaskDialog policies", () => {
       { name: "ask_guard", handler: "h.ask" },
     ]);
   });
-
-  it("leaves policies out of a create that adds none", async () => {
-    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
-      info: { scheduled_task_policies: true },
-    });
-    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
-    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
-      target: { value: "Review new issues" },
-    });
-    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
-
-    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("policies");
-  });
 });
 
 describe("CreateScheduledTaskDialog retries", () => {
@@ -8894,7 +8905,7 @@ describe("CreateScheduledTaskDialog retries", () => {
     ["the count picked", 4, 4],
   ] as const)("creates an automation with %s", async (_, picked, sent) => {
     render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
-      info: { scheduled_task_retries: true },
+      info: { scheduled_task_retries: true, scheduled_task_policies: true },
     });
     closeTopLevelPopovers();
     const trigger = screen.getByTestId("task-retries-trigger");
@@ -8911,6 +8922,8 @@ describe("CreateScheduledTaskDialog retries", () => {
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     // Stated even when it is 0 or untouched, so the server doesn't pick its own default.
     expect(mutateAsync.mock.calls[0][0].maxRetries).toBe(sent);
+    // A create that adds no policies names none, which an older server would refuse.
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("policies");
   });
 
   it("leaves retries out of a create on a server without them, which would refuse the field", async () => {
