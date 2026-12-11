@@ -454,11 +454,11 @@ def test_private_manager_launch_send_read_and_sharing(
                                 )
                             ]
                         },
-                        {"text": "MANAGER_SENT"},
+                        {"text": "MANAGER_EDITOR_SENT"},
                     ],
                 )
                 send(manager, "MANAGER_SEND_READ_CREATE_MANAGED_BLOCK")
-                wait_text(manager, "MANAGER_SENT")
+                wait_text(manager, "MANAGER_EDITOR_SENT")
                 # The editor's send is accepted: its own result is queued or has an item.
                 delivered_results = tool_results("delivered")
                 assert delivered_results
