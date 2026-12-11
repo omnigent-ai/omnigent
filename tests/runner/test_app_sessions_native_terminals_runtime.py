@@ -3720,7 +3720,9 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
     # Keep a developer's real ~/.gemini MCP servers out of the relay config.
     real_home = tmp_path / "real-home"
-    real_home.mkdir()
+    real_settings = real_home / ".gemini/antigravity-cli/settings.json"
+    real_settings.parent.mkdir(parents=True)
+    real_settings.write_text(json.dumps({"trustedWorkspaces": ["/already-trusted"]}))
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: real_home))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
@@ -3833,13 +3835,14 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert "HOME" not in captured_spec["env"]
     assert captured_spec["env"]["AGY_ENV"] == "1"
 
-    # 4) The session workspace is pre-trusted, the Omnigent MCP relay is allowed,
-    #    and the feedback survey is disabled in the SAME isolated settings.json.
+    # 4) Existing trust is preserved without trusting this workspace. The relay
+    #    is allowed and the survey disabled in the same isolated settings.
     settings = iso_gemini / "antigravity-cli" / "settings.json"
     assert settings.is_file()
     settings_data = json.loads(settings.read_text(encoding="utf-8"))
     workspace_key = str((tmp_path / "workspace").resolve())
-    assert workspace_key in settings_data.get("trustedWorkspaces", [])
+    assert settings_data["trustedWorkspaces"] == ["/already-trusted"]
+    assert workspace_key not in settings_data["trustedWorkspaces"]
     assert "mcp(omnigent/*)" in settings_data.get("permissions", {}).get("allow", [])
     assert settings_data.get("showFeedbackSurvey") is False
 

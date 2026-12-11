@@ -258,9 +258,9 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_runner_session_initialized,
     _get_session_snapshot,
     _host_row_offline,
-    _is_native_terminal_session,
     _labels_for_viewer,
     _mark_session_moving,
+    _NativeTerminalCheck,
     _persist_external_conversation_item,
     _persist_model_change_note,
     _publish_runner_recovered_status,
@@ -377,6 +377,17 @@ ClearSessionIntoFreshSession = Callable[
 # level_cap=None, role_session=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
 PersonSessionArchive = Callable[..., Awaitable[bool]]
+RoleSessionReplace = Callable[
+    [
+        Request,
+        Conversation,
+        str,
+        Callable[[], Awaitable[bool]],
+        Callable[[], Awaitable[Conversation]],
+        Callable[[], Awaitable[None]],
+    ],
+    Awaitable[tuple[str, bool]],
+]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -852,6 +863,7 @@ def register_core_routes(
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     register_session_create: Callable[[PersonSessionCreate], None] | None = None,
     register_session_archive: Callable[[PersonSessionArchive], None] | None = None,
+    register_role_session_replace: Callable[[RoleSessionReplace], None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
@@ -859,6 +871,8 @@ def register_core_routes(
         start a session for the person making their request.
     :param register_session_archive: Receives the owner archive operation used by
         internal session-plane callers.
+    :param register_role_session_replace: Receives the in-process role replacement
+        operation. Split planes deliberately leave it unavailable.
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
 
@@ -4496,10 +4510,11 @@ def register_core_routes(
         live_change: _LiveSettingsChange | None = None,
         *,
         suppress_recovery_turn: bool = False,
+        acting_user_id: str | None = None,
     ) -> SessionResponse:
         """Apply the PATCH that :func:`update_session` documents."""
         began = live_change.position() if live_change is not None else 0
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         if body.delete_worktree and body.archived is not True:
             raise OmnigentError(
                 "delete_worktree is only valid with archived=true",
@@ -5252,11 +5267,12 @@ def register_core_routes(
             and not defer_side_settings
             and (model_override is not None or clear_model)
         )
+        native_terminal = _NativeTerminalCheck()
         wake_for_model_change = (
             live_model_change
             and conv is not None
             and conv.host_id is not None
-            and _is_native_terminal_session(conv)
+            and await native_terminal(conv)
         )
         if wake_for_model_change:
             assert conv is not None
@@ -5474,7 +5490,7 @@ def register_core_routes(
             # polly/debby also carry) — see _persist_model_change_note for the
             # full rationale. live_forward (== not silent) already excludes
             # bind-time auto-applies, so only an explicit /model lands a note.
-            if _is_native_terminal_session(updated):
+            if await native_terminal(updated):
                 # Neither a lost request nor a refusal confirms a model switch, but an
                 # unconfirmed Codex update may still apply; the next turn re-applies it.
                 unconfirmed = _model_forward is not None and _codex_update_unconfirmed(
@@ -5805,6 +5821,7 @@ def register_core_routes(
         validate_only: bool = False,
         copied_files: dict[str, str] | None = None,
         kept_title: str | None = None,
+        acting_user_id: str | None = None,
     ) -> SessionResponse | None:
         """Fork *source_id* as :func:`fork_session` documents.
 
@@ -5831,7 +5848,7 @@ def register_core_routes(
             place of ``body.title``, which a caller writes and is size-limited;
             ``""`` leaves the fork untitled.
         """
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, source_id, LEVEL_READ, permission_store, conversation_store
         )
@@ -6620,6 +6637,8 @@ def register_core_routes(
                 host_id=new_conv.host_id,
             )
 
+        # The response names the fork's harness, which reads the agent store.
+        fork_harness = await asyncio.to_thread(_resolve_harness, new_conv)
         # Bound the response like the GET-session snapshot: newest item page,
         # chronological. Clients navigate by the fork's id and hydrate the
         # transcript via the paged items endpoint, so returning the whole
@@ -6627,7 +6646,9 @@ def register_core_routes(
         # source size.
         if continue_source:
             # The continuation reads only the new session's metadata.
-            return _build_session_response(new_conv, [], "idle", agent_name=base_agent.name)
+            return _build_session_response(
+                new_conv, [], "idle", agent_name=base_agent.name, harness=fork_harness
+            )
         fork_items = await asyncio.to_thread(
             conversation_store.list_items,
             new_conv.id,
@@ -6642,6 +6663,7 @@ def register_core_routes(
             permission_level=level,
             last_task_error=None,
             agent_name=base_agent.name,
+            harness=fork_harness,
         )
         response.side_chat_allowed = await side_chat_allowed(user_id, new_conv.id, new_conv)
         return response
@@ -6939,6 +6961,8 @@ def register_core_routes(
         prepare: Callable[[], Awaitable[None]] | None = None,
         copy_history: bool = True,
         copied_files: dict[str, str] | None = None,
+        acting_user_id: str | None = None,
+        prepare_stops_source: bool = False,
     ) -> str:
         """
         Continue *source* in a fork on the same placement, superseding it.
@@ -6965,12 +6989,14 @@ def register_core_routes(
             source's items or files; *before_item_id* must then be ``None``.
         :param copied_files: Filled with each source file id and the id of
             the fork's copy.
+        :param prepare_stops_source: Allow an active source only when *prepare*
+            confirms its runner accepted a Stop before the fork is created.
         :returns: The fork's session id.
         :raises OmnigentError: When the caller does not own *source*, it is a
             sub-agent, a side chat or running a turn, or no runner or host can take the fork;
             ``WRONG_REPLICA`` when its runner is live on another replica.
         """
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         await _require_access_and_level(
             user_id, source.id, LEVEL_OWNER, permission_store, conversation_store
         )
@@ -6996,6 +7022,10 @@ def register_core_routes(
                 )
             if identity is None:
                 identity_id = None
+        if reason == "role_restart" and identity_id is None:
+            raise OmnigentError(
+                "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+            )
         if source.kind == "sub_agent":
             raise OmnigentError(
                 f"{command} is only available in a top-level session.",
@@ -7016,7 +7046,9 @@ def register_core_routes(
         # An input still reaching its runner counts as a running turn, whatever
         # status the session shows (a failed one can be recovering).
         status = _session_status_from_cache(source.id, source.live_status)
-        if status == "running" or _session_is_starting(source.id):
+        if _session_is_starting(source.id) or (
+            status == "running" and not (prepare is not None and prepare_stops_source)
+        ):
             raise OmnigentError(
                 f"Stop the current turn before running {command}.",
                 code=ErrorCode.INVALID_INPUT,
@@ -7069,6 +7101,7 @@ def register_core_routes(
                     "copy_history": copy_history,
                     "continue_source": True,
                     "continuation_identity_id": identity_id,
+                    "acting_user_id": acting_user_id,
                 }
                 if prepare is not None:
                     # Refuse before the source's live client is freed, so a clear
@@ -7105,6 +7138,13 @@ def register_core_routes(
                         **fork_options,
                     )
                     assert fork is not None
+                    if reason == "role_restart" and (
+                        fork.project_id != source.project_id
+                        or fork.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
+                    ):
+                        raise OmnigentError(
+                            "Role continuation lost its identity", code=ErrorCode.CONFLICT
+                        )
                     if identity_id is not None:
                         assert factory is not None
                         bound = await asyncio.to_thread(
@@ -7162,6 +7202,7 @@ def register_core_routes(
                                 # Copied history is context, even when its last item
                                 # looks like an interrupted turn to crash recovery.
                                 suppress_recovery_turn=True,
+                                acting_user_id=acting_user_id,
                             )
                         except Exception:
                             if runner_router.runner_is_online(source.runner_id):
@@ -7197,6 +7238,7 @@ def register_core_routes(
                                 source.id,
                                 UpdateSessionRequest(runner_id=""),
                                 include_usage=False,
+                                acting_user_id=acting_user_id,
                             )
                         except OmnigentError as exc:
                             # A source deleted meanwhile has nothing left to detach.
@@ -7205,6 +7247,37 @@ def register_core_routes(
                     if identity_id is not None:
                         assert factory is not None
                         await asyncio.to_thread(factory.finish_identity_session_start, fork.id)
+                        if reason == "role_restart":
+                            current_identity = await asyncio.to_thread(
+                                factory.identities.get_identity, source.project_id, identity_id
+                            )
+                            current_project = await asyncio.to_thread(
+                                factory.project, source.project_id, refresh_gate=False
+                            )
+                            successor = (
+                                await asyncio.to_thread(
+                                    factory.live_identity_session,
+                                    current_project,
+                                    current_identity,
+                                    read_only=True,
+                                )
+                                if current_project is not None and current_identity is not None
+                                else None
+                            )
+                            if (
+                                successor is None
+                                or successor.id != fork.id
+                                or (
+                                    host_bound
+                                    and (successor.host_id, successor.workspace)
+                                    != (source.host_id, source.workspace)
+                                )
+                                or (runner_bound and successor.runner_id != source.runner_id)
+                            ):
+                                raise OmnigentError(
+                                    "Role continuation is no longer active",
+                                    code=ErrorCode.CONFLICT,
+                                )
                 except Exception:
                     if identity_id is not None:
                         assert factory is not None
@@ -7286,6 +7359,70 @@ def register_core_routes(
         # so a cancellation never strands a half-made successor; meanwhile the
         # move guard refuses a retry.
         return await _finish_despite_cancellation(move(), name=f"continue-{source.id}")
+
+    async def replace_role_session(
+        request: Request,
+        source: Conversation,
+        user_id: str,
+        claim: Callable[[], Awaitable[bool]],
+        revalidate: Callable[[], Awaitable[Conversation]],
+        release: Callable[[], Awaitable[None]],
+    ) -> tuple[str, bool]:
+        """Stop a role session, continue it in a fork, then archive the source."""
+
+        async def stop_source() -> None:
+            stop = getattr(request.app.state, "role_session_stop", None)
+            if stop is None:
+                raise OmnigentError(
+                    "Restart isn't available without the in-process session lifecycle",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+            await stop(request, source.id, user_id)
+
+        async def replace() -> tuple[str, bool]:
+            claimed = False
+            try:
+                if not await claim():
+                    raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+                claimed = True
+                source = await revalidate()
+
+                async def stop_and_revalidate() -> None:
+                    await revalidate()
+                    await stop_source()
+                    await revalidate()
+
+                fork_id = await _continue_session_in_fork(
+                    request,
+                    source,
+                    before_item_id=None,
+                    command="restart",
+                    title=source.title or "",
+                    notice=supersession_notice_text,
+                    reason="role_restart",
+                    prepare=stop_and_revalidate,
+                    copy_history=True,
+                    acting_user_id=user_id,
+                    prepare_stops_source=True,
+                )
+                try:
+                    archived = await archive_session_for_person(request, user_id, source.id)
+                except Exception:
+                    archived = False
+                    _logger.warning(
+                        "Replacement role session is ready but its source was not archived",
+                        exc_info=True,
+                        extra={"session_id": source.id, "replacement_session_id": fork_id},
+                    )
+                return fork_id, archived
+            finally:
+                if claimed:
+                    await release()
+
+        return await _finish_despite_cancellation(replace(), name=f"replace-role-{source.id}")
+
+    if register_role_session_replace is not None:
+        register_role_session_replace(replace_role_session)
 
     async def clear_session_into_fresh_session(
         request: Request,

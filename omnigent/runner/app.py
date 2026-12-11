@@ -3368,6 +3368,13 @@ def create_runner_app(
         # landing anywhere in init — including that probe — must fence the
         # memoizing writes at the end of init.
         spec_cache_generation = _session_cache_generation(session_id)
+        # Only a session's first spec load adopts init's revision; caches a turn
+        # already built must still be rebuilt when a turn's revision differs.
+        adopts_init_revision = not (
+            session_id in _session_spec_cache
+            or session_id in _session_root_spec_cache
+            or session_id in _session_agent_revisions
+        )
 
         try:
             init_context = await _load_session_init_context(
@@ -3560,6 +3567,15 @@ def create_runner_app(
             if _session_cache_generation_is_current(session_id, spec_cache_generation):
                 _session_spec_cache[session_id] = spec_entry
                 _session_spec_start_harness[session_id] = (spec_entry, harness_name)
+                # The server read this revision before the runner fetched the spec,
+                # so the cached spec is at least as new as the revision recorded.
+                init_revision = (
+                    init_context.envelope.agent_revision
+                    if init_context.envelope is not None
+                    else None
+                )
+                if adopts_init_revision and init_revision:
+                    _session_agent_revisions.setdefault(session_id, init_revision)
         else:
             if spec_resolver is not None:
                 # spec_resolver was configured but returned no spec for this

@@ -42,11 +42,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
-from omnigent.stores.automatic_updates import (
-    EXPIRED_AUTOMATIC_LABEL,
-    parse_automatic_expiry,
-    record_expired_automatic,
-)
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
@@ -1511,27 +1507,18 @@ class ManagedStartupInputs:
         """Count an allowlisted input only after winning its pre-submission drop."""
         if automatic_kind(item, session_id) not in EXPIRABLE_AUTOMATIC_KINDS:
             return False
+        counting = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
+        # A failed count rolls the drop back and raises, so the input stays pending.
         dropped = await asyncio.to_thread(
             self.conversations.transition_pending_input,
             session_id,
             item.id,
             expected="in_progress",
             status=None,
+            expired_since=item.created_at if counting else None,
         )
         if dropped:
             pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
-            if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
-                return dropped
-            try:
-                await asyncio.to_thread(
-                    record_expired_automatic,
-                    self.conversations,
-                    session_id,
-                    trigger=item.id,
-                    since=item.created_at,
-                )
-            except Exception:
-                _logger.exception("Unable to count a dropped input for session %s", session_id)
         return dropped
 
     async def _catch_up(self, app: Any, session_id: str) -> None:

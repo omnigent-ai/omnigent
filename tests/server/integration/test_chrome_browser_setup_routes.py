@@ -47,6 +47,7 @@ from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.integration.test_hosts_api import _HOST_ID, _connect_host, _StubAuthProvider
 
@@ -495,7 +496,7 @@ _HOST_CHROME_PATH = f"/v1/hosts/{_HOST_ID}/chrome_browser/host_chrome"
 
 
 async def test_the_hosts_owner_turns_its_chrome_on_and_off(db_uri: str) -> None:
-    app, registry, _session_id = _app(db_uri)
+    app, registry, session_id = _app(db_uri)
     host = await _connect_host(
         app, registry, capabilities=[*_CONFIG_HOST, CAP_CHROME_BROWSER_CONFIG]
     )
@@ -587,12 +588,20 @@ async def test_the_hosts_owner_turns_its_chrome_on_and_off(db_uri: str) -> None:
             assert (answer.status_code, answer.json()["status"]) == (http_status, status)
             assert answer.json()["error"] == "Chrome didn't change."
 
-        # Turned off live on this same app: no host lookup, no frame to the host.
+        # Turned off live on this same app: every Chrome browser route answers before
+        # any database work or frame to the host.
         app.state.feature_flags = FeatureFlags()
-        for gated in (
-            await client.get(_HOST_CHROME_PATH, headers=_OWNER),
-            await client.put(_HOST_CHROME_PATH, json={"enabled": True}, headers=_OWNER),
-        ):
+        setup_path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
+        with recorded_statements(db_uri) as statements:
+            gated_responses = [
+                await client.get(_HOST_CHROME_PATH, headers=_OWNER),
+                await client.put(_HOST_CHROME_PATH, json={"enabled": True}, headers=_OWNER),
+                await client.get(_PROFILE_SETUP_PATH, headers=_OWNER),
+                await client.get(setup_path, headers=_OWNER),
+                await client.post(f"{setup_path}/cancel", headers=_OWNER),
+            ]
+        assert statements == []
+        for gated in gated_responses:
             assert gated.status_code == 404
         assert not conn.pending_chrome_browser_configs
         with pytest.raises(asyncio.TimeoutError):

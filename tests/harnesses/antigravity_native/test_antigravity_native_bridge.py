@@ -1911,10 +1911,10 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     assert (iso_gemini / "config" / ".migrated").is_file()
 
 
-def test_seed_isolated_agy_home_trusts_workspace_in_isolated_settings(
+def test_seed_isolated_agy_home_preserves_existing_isolated_trust(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Workspace trust is seeded under isolated --gemini_dir, not real ~/.gemini."""
+    """Existing isolated trust remains unchanged."""
     fake_home = tmp_path / "real-home"
     real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
     real_settings.parent.mkdir(parents=True)
@@ -1936,11 +1936,12 @@ def test_seed_isolated_agy_home_trusts_workspace_in_isolated_settings(
         encoding="utf-8",
     )
 
-    seed_isolated_agy_home(bridge_dir, trusted_workspace=workspace)
+    seed_isolated_agy_home(bridge_dir)
 
     isolated = json.loads(isolated_settings.read_text(encoding="utf-8"))
     assert isolated["colorScheme"] == "solarized dark"
-    assert isolated["trustedWorkspaces"] == ["/existing", str(workspace.resolve())]
+    assert isolated["trustedWorkspaces"] == ["/existing"]
+    assert str(workspace.resolve()) not in isolated["trustedWorkspaces"]
     # The user's real agy settings are never modified by this bridge-scoped seed.
     assert json.loads(real_settings.read_text(encoding="utf-8")) == {
         "colorScheme": "dark",
@@ -1977,14 +1978,15 @@ def test_seed_isolated_agy_home_copies_real_settings_as_base(
     bridge_dir.mkdir()
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    seed_isolated_agy_home(bridge_dir, trusted_workspace=workspace)
+    seed_isolated_agy_home(bridge_dir)
 
     iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
-    # Backend config survives the copy; the trust seeder merged on top of it.
+    # Backend config and explicit trust survive the copy.
     assert isolated["gcp"] == {"project": "acme-prod", "location": "global"}
     assert isolated["theme"] == "dark"
-    assert isolated["trustedWorkspaces"] == ["/real/repo", str(workspace.resolve())]
+    assert isolated["trustedWorkspaces"] == ["/real/repo"]
+    assert str(workspace.resolve()) not in isolated["trustedWorkspaces"]
     # The real settings file is never modified.
     assert json.loads(real_settings.read_text(encoding="utf-8"))["trustedWorkspaces"] == [
         "/real/repo"
