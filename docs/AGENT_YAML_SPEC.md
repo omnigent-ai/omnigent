@@ -917,19 +917,17 @@ providers:
 ```
 
 Structured Databricks authentication is mutually exclusive with `api_key`,
-`api_key_ref`, and `auth_command`. The named profile must resolve to the exact
-`workspace_host`, including on every refresh; ambient Databricks, Azure,
-Google, model-serving, and OIDC credential selectors prevent launch unless
-`DATABRICKS_CONFIG_PROFILE` exactly matches the explicit profile. The profile
-must use `pat`, `oauth-m2m`, or `databricks-cli` authentication; CLI tokens are
-always requested with `--profile`, so a CLI without that support fails. The
-`databricks` CLI the host runs must be the native executable (not a script
-wrapper), owned by root or the current user, and outside sandbox-writable paths. Sandbox
-grants and the workspace must not overlap `~/.databrickscfg`, `~/.databricks`,
-or `~/.config/databricks-sdk-py`. The trusted parent mints and refreshes the token and
-sends it only to the configured gateway's exact `POST .../responses` route.
-The host synthesizes this managed binding for each launch; it is not persisted
-in the agent spec.
+`api_key_ref`, and `auth_command`. The trusted parent mints the token with the
+same profile authentication helper as Databricks profile auth for Claude, for
+exactly the configured `workspace_host` and profile and with a scrubbed
+environment, so ambient Databricks settings cannot change the identity. The
+helper must be on `PATH`, outside the workspace and sandbox-writable paths, and
+sandbox grants and the workspace must not overlap `~/.databrickscfg`,
+`~/.databricks`, or `~/.config/databricks-sdk-py`. Tokens are reused until
+shortly before they expire and are sent only to the configured gateway's exact
+`POST .../responses` route. The host synthesizes this managed binding for each
+launch; it is not persisted in the agent spec. Only brokered Codex supports it:
+other harnesses, including `omnigent codex`, reject it instead of falling back.
 
 Non-Databricks gateways can instead use a renewable protected file or Unix
 socket source. This binding must come from trusted agent configuration; the

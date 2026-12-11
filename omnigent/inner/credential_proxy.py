@@ -27,23 +27,18 @@ This module owns two pieces:
 
 from __future__ import annotations
 
+import asyncio
 import http.client
-import json
 import os
 import secrets
-import shlex
-import shutil
 import socket
 import stat
 import subprocess
 import threading
 import time
-from collections.abc import Buffer, Callable, Mapping
+from collections.abc import Buffer, Callable
 from dataclasses import dataclass, field, replace
-from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
 from urllib.parse import urlsplit
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -65,61 +60,6 @@ CODEX_GATEWAY_TOKEN_ENV = "OMNIGENT_CODEX_GATEWAY_TOKEN"
 _COMMAND_SOURCE_TIMEOUT_SECONDS = 30
 _BROKER_SOURCE_TIMEOUT_SECONDS = 5
 _MAX_BROKER_TOKEN_BYTES = 65536
-# SDK auth fields plus selectors read by the CLIs and libraries the SDK delegates to.
-_DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
-    {
-        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-        "ACTIONS_ID_TOKEN_REQUEST_URL",
-        "ARM_CLIENT_ID",
-        "ARM_CLIENT_SECRET",
-        "ARM_ENVIRONMENT",
-        "ARM_TENANT_ID",
-        "ARM_USE_MSI",
-        "AZURE_CONFIG_DIR",
-        "CLOUDSDK_CONFIG",
-        "DATABRICKS_ACCOUNT_ID",
-        "DATABRICKS_AUTH_TYPE",
-        "DATABRICKS_AZURE_RESOURCE_ID",
-        "DATABRICKS_CLI_PATH",
-        "DATABRICKS_CLIENT_ID",
-        "DATABRICKS_CLIENT_SECRET",
-        "DATABRICKS_CLOUD",
-        "DATABRICKS_CONFIG_FILE",
-        "DATABRICKS_CONFIG_PROFILE",
-        "DATABRICKS_DISCOVERY_URL",
-        "DATABRICKS_DEBUG_HEADERS",
-        "DATABRICKS_GOOGLE_SERVICE_ACCOUNT",
-        "DATABRICKS_GROUP_ID",
-        "DATABRICKS_HOST",
-        "DATABRICKS_METADATA_SERVICE_URL",
-        "DATABRICKS_MODEL_SERVING_HOST_URL",
-        "DB_MODEL_SERVING_HOST_URL",
-        "DATABRICKS_OIDC_TOKEN",
-        "DATABRICKS_OIDC_TOKEN_ENV",
-        "DATABRICKS_OIDC_TOKEN_FILE",
-        "DATABRICKS_OIDC_TOKEN_FILEPATH",
-        "DATABRICKS_PASSWORD",
-        "DATABRICKS_TOKEN",
-        "DATABRICKS_TOKEN_AUDIENCE",
-        "DATABRICKS_USERNAME",
-        "DATABRICKS_WORKSPACE_ID",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_CREDENTIALS",
-        "IS_IN_DATABRICKS_MODEL_SERVING_ENV",
-        "IS_IN_DB_MODEL_SERVING_ENV",
-        "SERVING_CREDENTIALS_DIR",
-        "SYSTEM_ACCESSTOKEN",
-    }
-)
-
-
-def _databricks_ambient_overrides(profile: str) -> list[str]:
-    return sorted(
-        name
-        for name in _DATABRICKS_AMBIENT_AUTH_ENV
-        if os.environ.get(name)
-        and not (name == "DATABRICKS_CONFIG_PROFILE" and os.environ[name] == profile)
-    )
 
 
 class CredentialSourceUnavailable(ValueError):
@@ -130,360 +70,98 @@ class CredentialSourceUnavailable(ValueError):
         self.operator_hint = operator_hint
 
 
-def _https_origin_key(value: str) -> tuple[str, str, int]:
-    """Return a canonical HTTPS origin key, rejecting non-origin URLs."""
-    parsed = urlsplit(value)
-    try:
-        # An explicit ``:0`` must not collapse into the default HTTPS port.
-        port = 443 if parsed.port is None else parsed.port
-    except ValueError as error:
-        raise ValueError("Databricks workspace host has an invalid port") from error
-    if (
-        parsed.scheme.lower() != "https"
-        or not parsed.hostname
-        or port != 443
-        or parsed.username is not None
-        or parsed.path not in ("", "/")
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("Databricks workspace host must be an HTTPS origin")
-    return ("https", parsed.hostname.lower(), 443)
+# Upper bound on reusing a minted token whose expiry is unreadable, and the
+# margin before a readable expiry at which a replacement is minted.
+_MANAGED_TOKEN_MAX_AGE_SECONDS = 5 * 60.0
+_MANAGED_TOKEN_REFRESH_SKEW_SECONDS = 30.0
 
 
-# ELF, Mach-O (thin and universal), and PE headers. Scripts are rejected because
-# their interpreter is resolved at exec time and can sit outside these checks.
-_NATIVE_EXECUTABLE_MAGIC = (
-    b"\x7fELF",
-    b"\xfe\xed\xfa\xce",
-    b"\xfe\xed\xfa\xcf",
-    b"\xce\xfa\xed\xfe",
-    b"\xcf\xfa\xed\xfe",
-    b"\xca\xfe\xba\xbe",
-    b"MZ",
-)
+class _CachedProfileToken:
+    """Reuse one minted profile token until shortly before its bounded expiry.
 
-# Methods whose credentials live only in the profile file or the Databricks CLI
-# cache, both of which the managed sandbox keeps unreachable.
-_MANAGED_DATABRICKS_AUTH_TYPES = frozenset({"pat", "oauth-m2m", "databricks-cli"})
-
-
-def _trusted_databricks_cli(
-    configured: str | None, sandbox: SandboxPolicy | None
-) -> tuple[Path, tuple[int, ...]]:
-    """Resolve the Databricks CLI the parent will run and reject replaceable paths.
-
-    The CLI runs outside containment with the real credentials, so neither the
-    executable nor any path leading to it may be writable through the sandbox.
+    Failed mints are never cached, so a refresh failure cannot replay an older
+    token. Thread-safe: the egress proxy resolves from executor threads.
     """
-    from .model_auth import _validate_auth_executable_path
-    from .sandbox import (
-        _launcher_path_variants,
-        _validate_launcher_write_grants,
-        _validate_trusted_hardlink_aliases,
-    )
 
-    untrusted = (
-        "The Databricks CLI must be a trusted executable outside sandbox-writable paths; "
-        "install it outside the workspace and sandbox grants."
-    )
-    if sandbox is None or not sandbox.active:
-        raise OmnigentError(
-            "Databricks CLI profiles require an active sandbox policy.",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    name = configured or "databricks"
-    candidate = name if "/" in name else shutil.which(name)
-    if candidate is None or not Path(candidate).expanduser().is_absolute():
-        raise OmnigentError(untrusted, code=ErrorCode.INVALID_INPUT)
-    try:
-        executable = _validate_auth_executable_path(Path(candidate).expanduser())
-        entries = _launcher_path_variants(executable.path) | _launcher_path_variants(
-            Path(candidate).expanduser()
-        )
-        _validate_launcher_write_grants(sandbox, entries, set())
-        _validate_trusted_hardlink_aliases(sandbox, entries, set())
-        with executable.path.open("rb") as binary:
-            header = binary.read(4)
-    except OSError:
-        raise OmnigentError(untrusted, code=ErrorCode.INVALID_INPUT) from None
-    if not header.startswith(_NATIVE_EXECUTABLE_MAGIC):
-        raise OmnigentError(
-            "The Databricks CLI must be the native `databricks` executable, not a script "
-            "or wrapper.",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return executable.path, _file_signature(executable.path)
+    def __init__(self, mint: Callable[[], str], *, clock: Callable[[], float] = time.time) -> None:
+        self._mint = mint
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._refresh_at = 0.0
 
+    def __call__(self) -> str:
+        from .model_credential import _authoritative_expiry
 
-def _file_signature(path: Path) -> tuple[int, ...]:
-    # Inode numbers are reused after deletion, so timestamps and size also count.
-    info = path.stat()
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
-def _run_bounded_cli_token_command(cmd: list[str]) -> bytes:
-    """Run a CLI token command with a deadline, killing and reaping it on timeout.
-
-    CLI errors are summarized because the SDK's message embeds the command output.
-    """
-    from databricks.sdk import credentials_provider
-
-    try:
-        completed = credentials_provider._run_subprocess(
-            cmd, capture_output=True, check=True, timeout=_COMMAND_SOURCE_TIMEOUT_SECONDS
-        )
-    except subprocess.TimeoutExpired:
-        raise OSError("Databricks CLI token command timed out") from None
-    except subprocess.CalledProcessError:
-        raise OSError("Databricks CLI token command failed") from None
-    return completed.stdout
-
-
-def _bounded_databricks_cli_token_source(pinned_config: Any) -> Any:
-    """Build the SDK CLI token source with a deadline on its token subprocess.
-
-    The SDK runs ``databricks auth token`` with no timeout, so a hung CLI would
-    otherwise hold the provider lock and every waiting request indefinitely.
-    """
-    from databricks.sdk import oauth
-    from databricks.sdk.credentials_provider import DatabricksCliTokenSource
-
-    class BoundedCliTokenSource(DatabricksCliTokenSource):
-        def _exec_cli_command(self, cmd: list[str]) -> oauth.Token:
-            try:
-                result = json.loads(_run_bounded_cli_token_command(cmd).decode())
-                return oauth.Token(
-                    access_token=result[self._access_token_field],
-                    token_type=result[self._token_type_field],
-                    expiry=self._parse_expiry(result[self._expiry_field]),
-                )
-            except (KeyError, TypeError, ValueError):
-                raise ValueError("cannot unmarshal Databricks CLI token result") from None
-
-    return BoundedCliTokenSource(pinned_config)
-
-
-def _profile_pinned_authenticate(
-    profile: str, cli: tuple[Path, tuple[int, ...]] | None = None
-) -> Callable[[object], str]:
-    """Mint SDK tokens, keeping Databricks CLI acquisition pinned to *profile*.
-
-    :param cli: Validated CLI path and file signature, required for ``databricks-cli``.
-    """
-    cli_source: Any = None
-
-    def authenticate(config: object) -> str:
-        nonlocal cli_source
-        if getattr(config, "auth_type", None) != "databricks-cli":
-            return _databricks_authenticate(config)
-        if cli is None:
-            raise OmnigentError(
-                "Databricks CLI authentication requires a validated CLI.",
-                code=ErrorCode.INVALID_INPUT,
+        with self._lock:
+            now = self._clock()
+            if self._token is not None and now < self._refresh_at:
+                return self._token
+            self._token = None
+            token = self._mint()
+            expires_at = _authoritative_expiry(
+                token, now=now, max_cache_age_s=_MANAGED_TOKEN_MAX_AGE_SECONDS
             )
-        cli_path, signature = cli
-        if _file_signature(cli_path) != signature:
-            raise PermissionError("trusted Databricks CLI changed after validation")
-        if cli_source is None:
-            # Omit host so CLIs without profile support cannot select another same-host profile.
-            pinned_config: Any = SimpleNamespace(
-                databricks_cli_path=str(cli_path),
-                profile=profile,
-                host=None,
-                scopes=getattr(config, "scopes", None),
-                get_scopes=getattr(config, "get_scopes", lambda: None),
-                disable_async_token_refresh=True,
-            )
-            cli_source = _bounded_databricks_cli_token_source(pinned_config)
-        token = cli_source.token()
-        # The CLI can return a stale cached token; never forward an expired one.
-        if str(token.token_type).lower() != "bearer" or not token.valid:
-            raise OmnigentError(
-                "Databricks CLI returned an expired or non-Bearer token.",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        return str(token.access_token)
-
-    return authenticate
-
-
-def _managed_profile_auth_type(section: Mapping[str, str]) -> str:
-    """Return the one SDK strategy a profile selects, mirroring SDK precedence."""
-    if section.get("auth_type"):
-        return section["auth_type"]
-    if section.get("token"):
-        return "pat"
-    if section.get("client_id") and section.get("client_secret"):
-        return "oauth-m2m"
-    return "databricks-cli"
-
-
-def _read_managed_profile(profile: str) -> Mapping[str, str]:
-    """Read *profile* without SDK authentication; parser errors can echo secrets."""
-    import configparser
-
-    from omnigent.inner.databricks_executor import _databrickscfg_path
-
-    # Like the SDK, treat [DEFAULT] as an ordinary profile that named profiles
-    # do not inherit from.
-    parser = configparser.ConfigParser(
-        interpolation=None, default_section="\x00omnigent-no-default-section"
-    )
-    try:
-        parser.read(_databrickscfg_path())
-    except (configparser.Error, OSError, UnicodeError):
-        parser = None
-    if parser is None or not parser.has_section(profile):
-        raise OmnigentError(
-            f"Cannot load Databricks profile {profile!r}. Check that the profile file is "
-            f"valid, or run `databricks auth login --profile {shlex.quote(profile)}` and retry.",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return dict(parser[profile])
+            self._token = token
+            self._refresh_at = expires_at - _MANAGED_TOKEN_REFRESH_SKEW_SECONDS
+            return token
 
 
 def _managed_databricks_profile_secret(
-    profile: str, workspace_host: str, *, sandbox: SandboxPolicy | None = None
+    profile: str, workspace_host: str, *, sandbox: SandboxPolicy | None
 ) -> Callable[[], str]:
     """
-    Bind the managed Codex gateway token to one profile and workspace.
+    Mint the managed Codex gateway token through the trusted profile auth helper.
 
-    The SDK reads process-global environment variables, so ambient selectors are
-    rejected at startup and before every refresh. Failures never echo SDK text,
-    which can include credential-file lines.
+    The helper gets a fixed argv pinned to *profile* and *workspace_host* and a
+    scrubbed environment, so ambient Databricks settings cannot redirect it.
 
     :param profile: Host-selected ``~/.databrickscfg`` profile.
-    :param workspace_host: HTTPS origin the profile must resolve to.
-    :param sandbox: Worker sandbox policy; a CLI it can write to is rejected.
-    :returns: A resolver raising :class:`CredentialSourceUnavailable` on failure.
-    :raises OmnigentError: If the profile cannot be bound to the workspace.
+    :param workspace_host: HTTPS workspace origin the token is minted for.
+    :param sandbox: Worker sandbox policy; a helper it can replace is rejected.
+    :returns: A cached resolver raising :class:`CredentialSourceUnavailable`.
+    :raises OmnigentError: If the authority or the helper cannot be trusted.
     """
-    login_hint = f"run `databricks auth login --profile {shlex.quote(profile)}` and retry."
+    from .model_auth import (
+        ProviderAuthRequired,
+        _pin_auth_python_runtime,
+        _resolve_auth_executable,
+        _validate_auth_runtime,
+        _validated_authority,
+        mint_profile_token,
+    )
 
-    def ambient_override_message() -> str | None:
-        overrides = _databricks_ambient_overrides(profile)
-        if not overrides:
-            return None
-        return (
-            "Databricks profile authentication rejects ambient credential overrides: "
-            + ", ".join(overrides)
-        )
-
-    configured_workspace = workspace_host.rstrip("/")
     try:
-        expected_origin = _https_origin_key(configured_workspace)
+        host, profile = _validated_authority(workspace_host, profile)
     except ValueError as error:
-        raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
-
-    def verify_workspace() -> None:
-        # CLI-backed refresh selects by profile name, so a profile edited to
-        # target another workspace would otherwise mint that workspace's token.
-        try:
-            current = _read_managed_profile(profile).get("host", "")
-            matches = _https_origin_key(current) == expected_origin
-        except (OmnigentError, ValueError):
-            matches = False
-        if not matches:
-            raise CredentialSourceUnavailable(
-                "Credential source unavailable",
-                operator_hint=(
-                    f"Databricks profile {profile!r} no longer targets configured workspace "
-                    f"{configured_workspace!r}; restore the profile or update the provider "
-                    "and retry."
-                ),
-            )
-
-    if (message := ambient_override_message()) is not None:
-        raise OmnigentError(message, code=ErrorCode.INVALID_INPUT)
-    # SDK config construction authenticates immediately, so the workspace and
-    # strategy are validated from the profile file before any SDK call.
-    section = _read_managed_profile(profile)
-    try:
-        profile_matches = _https_origin_key(section.get("host", "")) == expected_origin
-    except ValueError:
-        profile_matches = False
-    if not profile_matches:
+        raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from None
+    if sandbox is None or not sandbox.active:
         raise OmnigentError(
-            f"Databricks profile {profile!r} does not target configured workspace "
-            f"{configured_workspace!r}.",
+            "Databricks gateway auth requires an active sandbox policy.",
             code=ErrorCode.INVALID_INPUT,
         )
-    auth_type = _managed_profile_auth_type(section)
-    if auth_type not in _MANAGED_DATABRICKS_AUTH_TYPES:
-        raise OmnigentError(
-            f"Databricks profile {profile!r} uses {auth_type!r} authentication; managed "
-            "gateway auth supports only "
-            + ", ".join(sorted(_MANAGED_DATABRICKS_AUTH_TYPES))
-            + " profiles.",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    cli = None
-    if auth_type == "databricks-cli":
-        # Validate before the SDK runs any CLI subprocess, including its version probe.
-        cli = _trusted_databricks_cli(section.get("databricks_cli_path"), sandbox)
-        # The SDK's own CLI strategy can fall back to host-only selection, so
-        # CLI profiles skip SDK config and mint only through the pinned path.
-        cli_config = SimpleNamespace(
-            host=section["host"], workspace_id=section.get("workspace_id"), auth_type=auth_type
-        )
-        config_factory: Callable[[str], object] = lambda _profile: cli_config  # noqa: E731
-    else:
-        config_factory = partial(_databricks_config, auth_type=auth_type)
     try:
-        provider = DatabricksProfileTokenProvider(
-            profile,
-            # The SDK token sources track expiry; an outer cache could replay an
-            # expired bearer, so they decide validity on every request.
-            refresh_interval=0.0,
-            config_factory=config_factory,
-            authenticate=_profile_pinned_authenticate(profile, cli),
-            verify_refresh=verify_workspace,
-        )
-    except OmnigentError:
+        executable = _pin_auth_python_runtime(_resolve_auth_executable())
+        # The helper runs outside containment, so no grant may replace it or its runtime.
+        _validate_auth_runtime(executable, sandbox)
+    except (OSError, ValueError):
         raise OmnigentError(
-            f"Cannot load Databricks profile {profile!r}. Check that the Databricks SDK is "
-            f"installed and the profile file is valid, or {login_hint}",
+            "Databricks gateway auth requires the trusted profile authentication helper on "
+            "PATH, installed outside the workspace and sandbox-writable paths.",
             code=ErrorCode.INVALID_INPUT,
         ) from None
-    try:
-        workspace_matches = _https_origin_key(provider.workspace_url) == expected_origin
-    except ValueError as error:
-        raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
-    if not workspace_matches:
-        raise OmnigentError(
-            f"Databricks profile {profile!r} resolves to {provider.workspace_url!r}, "
-            f"not configured workspace {configured_workspace!r}.",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    if provider.auth_type not in _MANAGED_DATABRICKS_AUTH_TYPES:
-        raise OmnigentError(
-            f"Databricks profile {profile!r} uses {provider.auth_type or 'unknown'!r} "
-            "authentication; managed gateway auth supports only "
-            + ", ".join(sorted(_MANAGED_DATABRICKS_AUTH_TYPES))
-            + " profiles.",
-            code=ErrorCode.INVALID_INPUT,
-        )
 
-    def resolve() -> str:
-        if (message := ambient_override_message()) is not None:
-            raise CredentialSourceUnavailable(
-                "Credential source unavailable", operator_hint=f"{message}; unset them and retry."
-            )
+    def mint() -> str:
         try:
-            return provider.resolve()
-        except CredentialSourceUnavailable:
-            raise
-        except Exception as error:
+            return asyncio.run(
+                mint_profile_token(host=host, profile=profile, _executable=executable)
+            )
+        except ProviderAuthRequired as error:
             raise CredentialSourceUnavailable(
-                "Credential source unavailable",
-                operator_hint=(
-                    f"Databricks profile {profile!r} could not refresh authentication; "
-                    + login_hint
-                ),
-            ) from error
+                "Credential source unavailable", operator_hint=str(error)
+            ) from None
 
-    return resolve
+    return _CachedProfileToken(mint)
 
 
 class _BrokerSocket(socket.socket):
@@ -902,7 +580,6 @@ class DatabricksProfileTokenProvider:
         config_factory: Callable[[str], object] | None = None,
         authenticate: Callable[[object], str] | None = None,
         clock: Callable[[], float] = time.monotonic,
-        verify_refresh: Callable[[], None] | None = None,
     ) -> None:
         """
         Build a provider for *profile*, resolving its workspace host now.
@@ -914,14 +591,11 @@ class DatabricksProfileTokenProvider:
         :param authenticate: Test seam minting a bearer from the config
             object (defaults to ``Config.authenticate()`` unpacking).
         :param clock: Monotonic clock, injectable for tests.
-        :param verify_refresh: Called after each mint and before caching; raising
-            discards the new token.
         :raises OmnigentError: If the SDK is unavailable or the profile has
             no ``host``.
         """
         self.profile = profile
         self._refresh_interval = refresh_interval
-        self._verify_refresh = verify_refresh
         self._authenticate = authenticate or _databricks_authenticate
         self._clock = clock
         self._lock = threading.Lock()
@@ -949,7 +623,6 @@ class DatabricksProfileTokenProvider:
         # Unified hosts front many workspaces under one hostname; the profile's
         # recorded workspace id is the selector their APIs route by.
         self.workspace_id = str(getattr(self._config, "workspace_id", "") or "").strip() or None
-        self.auth_type = str(getattr(self._config, "auth_type", "") or "") or None
 
     def resolve(self) -> str:
         """
@@ -968,19 +641,16 @@ class DatabricksProfileTokenProvider:
                     f"Databricks profile {self.profile!r} produced an empty token.",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            if self._verify_refresh is not None:
-                self._verify_refresh()
             self._token = token
             self._next_refresh = now + self._refresh_interval
             return token
 
 
-def _databricks_config(profile: str, *, auth_type: str | None = None) -> object:
+def _databricks_config(profile: str) -> object:
     """
     Build a ``databricks.sdk.config.Config`` for *profile* (SDK required).
 
     :param profile: The ``~/.databrickscfg`` profile name.
-    :param auth_type: Restrict SDK initialization to this one strategy.
     :returns: A configured SDK ``Config`` instance.
     :raises OmnigentError: If the ``databricks`` extra is not installed or
         the profile cannot be loaded.
@@ -995,7 +665,7 @@ def _databricks_config(profile: str, *, auth_type: str | None = None) -> object:
             code=ErrorCode.INVALID_INPUT,
         ) from exc
     try:
-        return Config(profile=profile, auth_type=auth_type)
+        return Config(profile=profile)
     except Exception as exc:
         raise OmnigentError(
             f"Failed to load Databricks profile {profile!r}: {exc}",

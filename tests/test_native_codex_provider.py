@@ -397,6 +397,43 @@ def test_resolve_native_codex_launch_databricks_provider_uses_profile(_isolated:
     assert launch.profile == "oss"
 
 
+@pytest.mark.parametrize("selected", [True, False], ids=["selected", "fallback"])
+def test_resolve_native_codex_launch_never_ignores_managed_gateway_auth(
+    _isolated: Path, selected: bool
+) -> None:
+    """Managed Databricks gateway auth needs brokered Codex, never Codex's own login.
+
+    A selected managed gateway fails loudly; as a dead-subscription fallback it is
+    skipped, so the launch drops to the Codex login instead of an unbound route.
+    """
+    managed = {
+        "kind": "gateway",
+        "default": selected,
+        "openai": {
+            "base_url": "https://gateway.example.com/v1",
+            "auth": {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com",
+                "profile": "security-profile",
+            },
+            "models": {"default": "gpt-security"},
+        },
+    }
+    providers: dict[str, object] = {"managed": managed}
+    if not selected:
+        providers["codex-subscription"] = {"kind": "subscription", "cli": "codex", "default": True}
+        _write_codex_login(_isolated, logged_in=False)
+    _seed(_isolated, providers)
+
+    if selected:
+        with pytest.raises(OmnigentError, match="supported only by brokered Codex"):
+            resolve_native_codex_launch(model=None)
+    else:
+        assert resolve_native_codex_launch(model=None).config_overrides == [
+            'model_provider="openai"'
+        ]
+
+
 def test_resolve_native_codex_launch_global_auth_when_no_provider(_isolated: Path) -> None:
     """No provider configured + a global Databricks ``auth:`` block → ucode.
 

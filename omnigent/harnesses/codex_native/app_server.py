@@ -4750,6 +4750,13 @@ def _codex_provider_launch(entry: ProviderEntry, model: str | None) -> NativeCod
         return None
     if family is None:
         return None
+    if family.auth is not None:
+        # Managed Databricks auth needs the brokered credential proxy; silently
+        # falling back to Codex's own login would ignore the configured identity.
+        raise OmnigentError(
+            "Structured Databricks gateway auth is supported only by brokered Codex.",
+            code=ErrorCode.INVALID_INPUT,
+        )
     if family.auth_command:
         auth_command = family.auth_command
     elif family.api_key:
@@ -4814,6 +4821,10 @@ def _first_routable_codex_provider(
         if name == exclude:
             continue
         if OPENAI_FAMILY not in provider_families(candidate):
+            continue
+        family = candidate.families.get(OPENAI_FAMILY)
+        if family is not None and family.auth is not None:
+            # Managed auth is never a silent fallback for a dead subscription.
             continue
         launch = _codex_provider_launch(candidate, model)
         if launch is not None:
