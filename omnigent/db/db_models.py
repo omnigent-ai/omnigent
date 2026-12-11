@@ -1610,8 +1610,8 @@ class SqlConversationItem(ConversationBase):
             "conversation_id",
             "position",
         ),
-        # Fork-truncation looks up by workspace_id + conversation_id +
-        # response_id; id trails to complete the PK.
+        # Superseded by ix_conversation_items_response_position. Migration
+        # a713e4324637 hides it on MySQL and CockroachDB databases it upgrades.
         Index(
             "ix_conversation_items_response_id",
             "workspace_id",

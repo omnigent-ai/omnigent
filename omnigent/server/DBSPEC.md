@@ -90,7 +90,7 @@ Single table with a `type` discriminator and a JSON `data` blob for type-specifi
 | search_text | Text NOT NULL | Extracted plain text for full-text search (see below) |
 | created_by | String(128) | Nullable — identity of the human actor who authored the item; `None` for agent/tool/system items |
 
-**Indexes:** `ix_conversation_items_conversation_id_position` (composite), `ix_conversation_items_response_id`, `ix_conversation_items_response_position`
+**Indexes:** `ix_conversation_items_conversation_id_position` (composite), `ix_conversation_items_response_id` (superseded; hidden on MySQL and CockroachDB databases upgraded through migration `a713e4324637`), `ix_conversation_items_response_position`
 
 ### data column by type
 
