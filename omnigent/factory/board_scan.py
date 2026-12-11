@@ -7,26 +7,40 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
 
+import httpx
+from cachetools import LRUCache
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
-from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Conversation, Project
-from omnigent.factory.assignees import assigned_identity, assigned_person, project_roles
+from omnigent.factory.assignees import Roles, assigned_identity, assigned_person, project_roles
 from omnigent.factory.background import background_scope
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.stages import project_stages
+from omnigent.factory.stages import project_stages, review_stage
+from omnigent.factory.ticket_outputs import linked_pull_requests
 from omnigent.factory.ticket_store import EventActor, PendingNotification, ScanEvent, Ticket
+from omnigent.server import github_pr_status
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 SCAN_SECONDS = 60
 SCAN_LEASE = "factory-board-stall-scan"
 SYSTEM_ACTOR = uuid.uuid5(uuid.NAMESPACE_URL, "omnigent:board-stall-scanner").hex
+#: The most linked pull requests whose state one tick reads per project.
+MERGE_CHECKS_PER_TICK = 10
+#: How long before the scan reads the same pull request's state again.
+MERGE_REREAD_SECONDS = 300.0
+#: How long one tick waits for GitHub before moving on.
+MERGE_READ_DEADLINE_S = 10.0
+#: Only merges this recent wake a role, so old merges don't wake every review ticket.
+MERGED_RECENT_SECONDS = 24 * 3600
 SYSTEM_MESSAGE_PREFIX = (
     "Automatic board check: the board stall scanner wrote this message. "
     "The project owner did not write this message.\n"
@@ -39,6 +53,10 @@ def reminder_id(
     return uuid.uuid5(
         uuid.NAMESPACE_URL, f"board-{kind}-v1:{workspace}:{project}:{ticket}:{generation}"
     ).hex
+
+
+async def _public_credential(_user_id: str | None) -> tuple[str, str | None]:
+    return github_pr_status.PUBLIC_SCOPE, None
 
 
 def system_event(event: PendingNotification) -> bool:
@@ -108,6 +126,8 @@ class BoardScan:
         enabled: Callable[[], bool] = lambda: True,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
+        github_transport: httpx.AsyncBaseTransport | None = None,
+        github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
     ) -> None:
         self._runtime = runtime
         self._owner_scope = owner_scope
@@ -121,6 +141,13 @@ class BoardScan:
         self._project_after: tuple[int, str] | None = None
         self._cycles: dict[tuple[int, str], tuple[str | None, str]] = {}
         self._finished_after: dict[tuple[int, str], str | None] = {}
+        self._github_transport = github_transport
+        self._github_credential = github_credential or _public_credential
+        # Merged links this process already reminded about; the event id is the durable dedupe.
+        self._merge_reminded: LRUCache[tuple[int, str, str, str], bool] = LRUCache(4096)
+        self._merge_read_at: LRUCache[tuple[str, str], float] = LRUCache(4096)
+        # Each project's own rotation through its review tickets.
+        self._merge_cursor: dict[tuple[int, str], str | None] = {}
 
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
@@ -188,7 +215,9 @@ class BoardScan:
                 or not stall_minutes > 0
             ):
                 stall_minutes = 30
-            board = project_stages(factory_settings(project.config)).stages
+            configured = factory_settings(project.config)
+            stage_list = project_stages(configured)
+            board = stage_list.stages
             stages = {
                 stage.id: stage.name
                 for stage in board
@@ -212,6 +241,13 @@ class BoardScan:
             active_attempted = router_loaded = False
             router_session = None
             resume_after = after
+            # Merge reminders go only to tickets in the project's review stage.
+            review_at = review_stage(configured, stage_list)
+            review = (
+                {review_at.id: review_at.name}
+                if review_at is not None and not review_at.is_complete
+                else {}
+            )
             for page_index in range(6):
                 finished = page_index == 0
                 if not finished and (not scan_stages or attempts >= 10):
@@ -417,6 +453,11 @@ class BoardScan:
             if attempts >= 10 and active_attempted:
                 after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling)
+            if attempts < 10 and review:
+                # Merge reminders share the tick's ten-write budget with stall reminders.
+                attempts += await self._merge_wakes(
+                    workspace, project, review, roles, 10 - attempts, deadline
+                )
             if (
                 after is not None
                 or deferred
@@ -438,6 +479,195 @@ class BoardScan:
                     unreadable_tickets,
                     invalid_waits,
                 )
+
+    async def _merge_wakes(
+        self,
+        workspace: int,
+        project: Project,
+        review: dict[str, str],
+        roles: Roles,
+        writes: int,
+        deadline: float,
+    ) -> int:
+        """Remind review tickets' roles once about a newly merged linked PR.
+
+        Each tick reads one page of review tickets after its own cursor, at most
+        :data:`MERGE_CHECKS_PER_TICK` of their link lists and as many PR states, in one
+        batch as the project owner's GitHub account, and writes at most *writes*
+        reminders. It returns how many it wrote, and never moves or completes a ticket.
+        """
+        if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
+            return 0
+        credential, token = await self._github_credential(project.user_id)
+        if credential == github_pr_status.PUBLIC_SCOPE:
+            # Unauthenticated reads would spend the ticket page's shared hourly allowance.
+            return 0
+        scope = (workspace, project.id)
+        page = await asyncio.to_thread(
+            self._runtime.tickets.scan_ticket_page,
+            project.id,
+            list(review),
+            after=self._merge_cursor.get(scope),
+        )
+        self._merge_cursor[scope] = page.next_cursor
+        link_ids = [ticket.id for ticket in page.items if self._needs_link(ticket, review)]
+        linked = (
+            await asyncio.to_thread(
+                self._runtime.tickets.scan_linked_tickets, project.id, link_ids
+            )
+            if link_ids
+            else set()
+        )
+        wanted = [
+            ticket
+            for ticket in page.items
+            if self._role(ticket) not in roles.retired
+            and (self._eligible(ticket, review, roles.names) or ticket.id in linked)
+        ]
+        if not wanted:
+            return 0
+        with_links = await asyncio.to_thread(
+            self._runtime.tickets.scan_output_tickets, project.id, [ticket.id for ticket in wanted]
+        )
+        ordered = [ticket for ticket in wanted if ticket.id in with_links]
+        if not ordered:
+            return 0
+        now = self._monotonic()
+        pending: dict[str, list[Ticket]] = {}
+        for index, ticket in enumerate(ordered):
+            if index >= MERGE_CHECKS_PER_TICK or len(pending) >= MERGE_CHECKS_PER_TICK:
+                # Resume after the last ticket whose links this tick read.
+                last = ordered[index - 1]
+                self._merge_cursor[scope] = f"{last.created_at}:{last.id}"
+                break
+            try:
+                outputs = await asyncio.to_thread(
+                    self._runtime.tickets.recent_events,
+                    project.id,
+                    ticket.id,
+                    "output",
+                    before=ticket.next_event_position,
+                )
+            except EnvelopeDecodeError:
+                _logger.warning("Board scan skipped unreadable links on T-%s", ticket.number)
+                continue
+            due = [
+                url
+                for url, _ in linked_pull_requests(
+                    ((event.position, event.payload) for event in outputs), 20
+                )
+                if github_pr_status.is_github_pull_request(url)
+                and (*scope, ticket.id, url) not in self._merge_reminded
+                and now - self._merge_read_at.get((credential, url), -MERGE_REREAD_SECONDS)
+                >= MERGE_REREAD_SECONDS
+            ]
+            # Least recently read first, so a ticket with many links reads each in turn.
+            due.sort(key=lambda url: self._merge_read_at.get((credential, url), float("-inf")))
+            full = False
+            for url in due:
+                if url not in pending and len(pending) >= MERGE_CHECKS_PER_TICK:
+                    full = True
+                    break
+                pending.setdefault(url, []).append(ticket)
+            if full:
+                # Read this ticket's other links next tick, unless it alone fills a batch.
+                last = ordered[index - 1] if index > 0 else ticket
+                self._merge_cursor[scope] = f"{last.created_at}:{last.id}"
+                break
+        if not pending or self._monotonic() >= deadline or not await asyncio.to_thread(self._open):
+            return 0
+        for url in pending:
+            self._merge_read_at[(credential, url)] = now
+        try:
+            statuses = await github_pr_status.pull_request_statuses(
+                list(pending),
+                scope=credential,
+                token=token,
+                transport=self._github_transport,
+                deadline_s=MERGE_READ_DEADLINE_S,
+                checks=False,
+                public_fallback=False,
+            )
+        except Exception:
+            _logger.warning("Board scan could not read pull request state", exc_info=True)
+            return 0
+        written = 0
+        router: Conversation | None = None
+        router_loaded = False
+        fresh: dict[str, Ticket] = {}
+        links = Counter(ticket.id for listed in pending.values() for ticket in listed)
+        for status in statuses:
+            if status.get("state") != "MERGED" or not self._recent(status.get("merged_at")):
+                continue
+            url = status["url"]
+            for listed in pending.get(url, []):
+                # A reminder written this pass moves the ticket's snapshot on.
+                ticket = fresh.get(listed.id, listed)
+                if written >= writes:
+                    return written
+                if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
+                    return written
+                target = await asyncio.to_thread(self._assignee_session, project, ticket, roles)
+                if target is None:
+                    if not router_loaded:
+                        router = await asyncio.to_thread(self._router, project)
+                        router_loaded = True
+                    target = router
+                if target is None:
+                    continue
+                event_id = reminder_id(workspace, project.id, ticket.id, url, kind="merged")
+                saved = await asyncio.to_thread(
+                    self._runtime.tickets.append_scan_reminder,
+                    ticket,
+                    event_id=event_id,
+                    actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
+                    text=SYSTEM_MESSAGE_PREFIX
+                    + f'T-{ticket.number} "{ticket.title[:80]}": PR {url} merged. '
+                    "Before closing, confirm its merged head matches this ticket's approved "
+                    "SHA and that nothing else on the ticket is still open.",
+                    recipient=target.id,
+                )
+                written += saved
+                if (
+                    saved
+                    and links[ticket.id] > 1
+                    and (
+                        reread := await asyncio.to_thread(
+                            self._runtime.tickets.get_ticket, project.id, ticket.id
+                        )
+                    )
+                ):
+                    fresh[ticket.id] = reread
+                if saved or await asyncio.to_thread(
+                    self._runtime.tickets.has_event, project.id, ticket.id, event_id
+                ):
+                    self._merge_reminded[(*scope, ticket.id, url)] = True
+        return written
+
+    def _recent(self, merged_at: object) -> bool:
+        """A merge from the last day, so old merges don't wake every review ticket at once."""
+        if not isinstance(merged_at, str):
+            return False
+        try:
+            when = datetime.fromisoformat(merged_at.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return False
+        return self._clock() - when <= MERGED_RECENT_SECONDS
+
+    def _assignee_session(
+        self, project: Project, ticket: Ticket, roles: Roles
+    ) -> Conversation | None:
+        """The assigned role's live session, while it still works as that role here."""
+        role_id = self._role(ticket)
+        if not role_id or role_id in roles.retired:
+            return None
+        identity = self._runtime.identities.get_identity(project.id, role_id)
+        if identity is None:
+            return None
+        session = self._runtime.project_session(project, identity.active_session_id)
+        if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role_id:
+            return None
+        return session
 
     @staticmethod
     def _triage_candidate(ticket: Ticket, initial: str | None) -> bool:

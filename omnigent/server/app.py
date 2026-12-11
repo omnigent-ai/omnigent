@@ -105,6 +105,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server import (
+    github_pr_status,
     managed_host_keepalive,
     session_journal,
     session_live_state,
@@ -2922,6 +2923,10 @@ def create_app(
                 batch_writes_enabled=lambda: deployment_gate_enabled(
                     lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                     "factory_digest_writes",
+                ),
+                # Merge checks read GitHub as the project owner's connected account.
+                github_credential=lambda user_id: github_pr_status.viewer_credential(
+                    app.state, user_id
                 ),
             )
             if app.state.factory is not None
