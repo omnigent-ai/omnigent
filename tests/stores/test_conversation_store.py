@@ -11103,6 +11103,96 @@ def test_spawn_tree_usage_reads_hierarchy_and_usage_without_labels(
                 assert "TEMP B-TREE" not in plan, plan
 
 
+def test_spawn_tree_usage_for_roots_matches_each_tree_listing(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each tree comes back with the members, usage and order of its own listing."""
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    # Same-second creates make the listing's tiebreaker decide the order.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: 1_700_000_000
+    )
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id
+    )
+    archived = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    conversation_store.update_conversation(archived.id, archived=True)
+    lone = conversation_store.create_conversation()
+    unrequested = conversation_store.create_conversation()
+    for index, conversation in enumerate((root, child, grandchild, archived, lone, unrequested)):
+        conversation_store.set_session_usage(conversation.id, {"total_cost_usd": index / 8})
+    with workspace_scope(current_workspace_id() + 1):
+        elsewhere = conversation_store.create_conversation()
+
+    trees = conversation_store.list_spawn_tree_usage_for_roots(
+        [root.id, lone.id, root.id, elsewhere.id]
+    )
+
+    assert trees is not None and set(trees) == {root.id, lone.id, elsewhere.id}
+    # Another workspace's tree is invisible here, so it has no members.
+    assert trees[elsewhere.id] == []
+    for tree_root in (root.id, lone.id):
+        listed = conversation_store.list_conversations(
+            limit=100, kind=None, root_conversation_id=tree_root, include_archived=True
+        ).data
+        assert [(m.id, m.parent_conversation_id, m.session_usage) for m in trees[tree_root]] == [
+            (c.id, c.parent_conversation_id, c.session_usage) for c in listed
+        ]
+    assert conversation_store.list_spawn_tree_usage_for_roots([]) == {}
+
+
+def test_spawn_tree_usage_for_roots_follows_subclass_listing(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """A subclass that lists differently keeps its own listing unless it overrides the read."""
+
+    class PublicIdStore(SqlAlchemyConversationStore):
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return conversation_id.removeprefix("public-")
+
+        def _public_conversation_id(self, stored: str) -> str:
+            return f"public-{stored}"
+
+    class OwnListingStore(SqlAlchemyConversationStore):
+        def list_conversations(self, *args: Any, **kwargs: Any) -> Any:
+            return super().list_conversations(*args, **kwargs)
+
+    class OwnListingAndReadStore(OwnListingStore):
+        def list_spawn_tree_usage_for_roots(self, root_conversation_ids: Any) -> Any:
+            return super().list_spawn_tree_usage_for_roots(root_conversation_ids)
+
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    conversation_store.set_session_usage(child.id, {"total_cost_usd": 0.5})
+    identity = conversation_store.list_spawn_tree_usage_for_roots([root.id])
+    assert identity is not None
+
+    mapped = PublicIdStore(db_uri).list_spawn_tree_usage_for_roots([f"public-{root.id}"])
+
+    assert mapped is not None
+    assert [
+        (m.id, m.parent_conversation_id, m.session_usage) for m in mapped[f"public-{root.id}"]
+    ] == [
+        (
+            f"public-{m.id}",
+            f"public-{m.parent_conversation_id}" if m.parent_conversation_id else None,
+            m.session_usage,
+        )
+        for m in identity[root.id]
+    ]
+    assert OwnListingStore(db_uri).list_spawn_tree_usage_for_roots([root.id]) is None
+    assert OwnListingAndReadStore(db_uri).list_spawn_tree_usage_for_roots([root.id]) == identity
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("split_database", [False, True])
 @pytest.mark.parametrize("user_id", ["alice", "a" * 112])

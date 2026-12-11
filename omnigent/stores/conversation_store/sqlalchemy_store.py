@@ -204,6 +204,8 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Ids per IN list when the usage report reads many spawn trees at once.
+_TREE_USAGE_BATCH_IDS = 1000
 # Runners show agents only the first 200 characters of an error body; this fits.
 FAMILY_FULL_MESSAGE = (
     f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
@@ -5694,6 +5696,86 @@ class SqlAlchemyConversationStore(ConversationStore):
             last_id=rows[-1].id if rows else None,
             has_more=has_more,
         )
+
+    def list_spawn_tree_usage_for_roots(
+        self, root_conversation_ids: Sequence[str]
+    ) -> dict[str, list[SpawnTreeUsage]] | None:
+        """Read the trees' members by the root index, then their usage by those ids.
+
+        Members come in :meth:`list_conversations`' tree order (newest first, ties
+        by this store's tiebreaker). A store whose listing isn't this one (a
+        subclass that translates ids or gates rows, say) gets ``None`` unless it
+        overrides this method too.
+        """
+        if (
+            getattr(self.list_conversations, "__func__", None)
+            is not SqlAlchemyConversationStore.list_conversations
+            and getattr(self.list_spawn_tree_usage_for_roots, "__func__", None)
+            is SqlAlchemyConversationStore.list_spawn_tree_usage_for_roots
+        ):
+            return None
+        stored_roots = list(
+            dict.fromkeys(self._conversation_storage_id(root) for root in root_conversation_ids)
+        )
+        members: list[Any] = []
+        with self._conv_session("list_spawn_tree_usage_for_roots") as session:
+            for start in range(0, len(stored_roots), _TREE_USAGE_BATCH_IDS):
+                members.extend(
+                    session.execute(
+                        select(
+                            SqlConversation.root_conversation_id,
+                            SqlConversation.id,
+                            SqlConversation.parent_conversation_id,
+                        )
+                        .where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.root_conversation_id.in_(
+                                stored_roots[start : start + _TREE_USAGE_BATCH_IDS]
+                            ),
+                        )
+                        .order_by(
+                            SqlConversation.root_conversation_id,
+                            desc(SqlConversation.created_at),
+                            desc(self._tiebreaker_col),
+                        )
+                    ).all()
+                )
+        usage_by_id: dict[str, str | None] = {}
+        member_ids = [row.id for row in members]
+        if member_ids:
+            with self._session("list_spawn_tree_usage_for_roots") as session:
+                for start in range(0, len(member_ids), _TREE_USAGE_BATCH_IDS):
+                    usage_by_id.update(
+                        (str(row.id), row.session_usage)
+                        for row in session.execute(
+                            select(
+                                SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                            ).where(
+                                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                                SqlConversationMetadata.id.in_(
+                                    member_ids[start : start + _TREE_USAGE_BATCH_IDS]
+                                ),
+                            )
+                        ).all()
+                    )
+        trees: dict[str, list[SpawnTreeUsage]] = {
+            self._public_conversation_id(root): [] for root in stored_roots
+        }
+        for row in members:
+            trees[self._public_conversation_id(str(row.root_conversation_id))].append(
+                SpawnTreeUsage(
+                    id=self._public_conversation_id(str(row.id)),
+                    parent_conversation_id=(
+                        self._public_conversation_id(str(row.parent_conversation_id))
+                        if row.parent_conversation_id is not None
+                        else None
+                    ),
+                    session_usage=(
+                        json.loads(usage) if (usage := usage_by_id.get(str(row.id))) else {}
+                    ),
+                )
+            )
+        return trees
 
     @staticmethod
     def _resolve_sort_column(sort_by: str) -> QueryableAttribute[Any]:

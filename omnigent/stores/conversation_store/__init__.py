@@ -2608,6 +2608,29 @@ class ConversationStore(ABC):
         """
         return None
 
+    def list_spawn_tree_usage_for_roots(
+        self,
+        root_conversation_ids: Sequence[str],  # noqa: ARG002 — default hook; backends override it
+    ) -> dict[str, list[SpawnTreeUsage]] | None:
+        """
+        Read several spawn trees' hierarchy and usage at once, for the usage report.
+
+        The usage report sums every listed session's tree. Reading them one by one
+        costs a full tree listing per session, so a store that can read many trees
+        in one pass overrides this. For each root it serves, it returns every member
+        :meth:`list_conversations` lists under ``root_conversation_id`` with
+        ``kind=None`` and ``include_archived=True``, with the same visibility and in
+        the same order, so a sum over them matches one over that listing exactly.
+        Callers have already authorized each root's session, as for
+        :meth:`list_spawn_tree_usage_page`.
+
+        :param root_conversation_ids: Roots of the trees to read.
+        :returns: Members by root id. A root left out, a too-large tree say, is read
+            by the caller on its own; ``None`` means every tree is. The default
+            returns ``None``.
+        """
+        return None
+
     @abstractmethod
     def list_conversations_by_runner_id(
         self,

@@ -1467,6 +1467,44 @@ def load_session_usage_and_tree_usage(
     return _sum_subtree_usage(tree, conversation_id), tree
 
 
+def load_spawn_tree_usages(
+    root_conversation_ids: Sequence[str],
+    conversation_store: ConversationStore,
+) -> dict[str, list[SpawnTreeUsage]]:
+    """
+    Read several spawn trees' hierarchy and usage in one batched store read.
+
+    For callers that sum many sessions at once, such as the usage report. Trees
+    come from :meth:`ConversationStore.list_spawn_tree_usage_for_roots`; a root
+    the store leaves out, or every root when it has no such read, is absent, and
+    the caller reads that tree with :func:`load_session_usage_and_tree` instead.
+
+    :param root_conversation_ids: Roots of the trees to read.
+    :param conversation_store: Store to read from. Test doubles that predate the
+        read are treated as declining it.
+    :returns: Members by root id, in the tree listing's order.
+    """
+    roots = list(dict.fromkeys(root_conversation_ids))
+    read = getattr(conversation_store, "list_spawn_tree_usage_for_roots", None)
+    if read is None or not roots:
+        return {}
+    return read(roots) or {}
+
+
+def sum_spawn_tree_usage(
+    tree: Sequence[Conversation | SpawnTreeUsage],
+    conversation_id: str,
+) -> dict[str, Any]:
+    """
+    Sum the usage of *conversation_id*'s subtree within an already-read tree.
+
+    :param tree: Every member of the spawn tree, as full rows or usage rows.
+    :param conversation_id: The subtree root to sum from.
+    :returns: The usage dict :func:`load_session_usage` returns.
+    """
+    return _sum_subtree_usage(tree, conversation_id)
+
+
 def load_session_tree(
     conversation_id: str,
     conversation_store: ConversationStore,

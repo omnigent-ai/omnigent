@@ -54,6 +54,7 @@ CONVERSATION_READS = frozenset(
         "list_spawn_tree",
         "list_spawn_tree_usage",
         "list_spawn_tree_usage_page",
+        "list_spawn_tree_usage_for_roots",
         "list_conversations_by_runner_id",
         "list_session_roots_for_agent",
         "count_sessions_for_agent",

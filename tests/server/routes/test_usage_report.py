@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -14,6 +16,7 @@ from omnigent.server.routes.usage import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.statements import recorded_statements
 
 _DAY = 86_400
 # Agent ids are stored as 16-byte uuids, so tests use a valid 32-char hex id.
@@ -260,3 +263,90 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
     assert store.sum_daily_cost("alice", "0000-00-00") == 7.0  # all-time
     assert store.sum_daily_cost("alice", "2026-08-01") == 0.0  # nothing in range
     assert store.sum_daily_cost("nobody", "0000-00-00") == 0.0
+
+
+class _OneTreeAtATimeStore(SqlAlchemyConversationStore):
+    """A store without the batched tree read, so the report reads each tree on its own."""
+
+    def list_spawn_tree_usage_for_roots(self, root_conversation_ids: Any) -> None:
+        return None
+
+
+def _seed_spawn_trees(store: SqlAlchemyConversationStore, sessions: int) -> None:
+    for index in range(sessions):
+        root = store.create_conversation(title=f"session {index}", agent_id=_AGENT_ID)
+        store.set_session_usage(
+            root.id,
+            {"total_cost_usd": index / 4, "by_model": {"model-a": {"total_cost_usd": index / 4}}},
+        )
+        if index % 2:
+            child = store.create_conversation(
+                kind="sub_agent",
+                parent_conversation_id=root.id,
+                agent_id=_AGENT_ID,
+                labels={"harness": "codex-native"},
+            )
+            store.set_session_usage(
+                child.id,
+                {"total_cost_usd": 0.5, "by_model": {"model-b": {"total_cost_usd": 0.5}}},
+            )
+            grandchild = store.create_conversation(
+                kind="sub_agent", parent_conversation_id=child.id, agent_id=_AGENT_ID
+            )
+            store.set_session_usage(grandchild.id, {"total_cost_usd": 0.25})
+            # Archived sub-agents still hold spend, so the report counts them.
+            store.update_conversation(grandchild.id, archived=True)
+        if index == 2:
+            # An archived session is left out of the report, its tree included.
+            store.update_conversation(root.id, archived=True)
+
+
+@pytest.mark.parametrize("include_page_details", [False, True])
+def test_build_usage_report_batched_trees_match_one_tree_at_a_time(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, include_page_details: bool
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    _seed_spawn_trees(store, 5)
+    monkeypatch.setattr(
+        "omnigent.server.routes.usage._resolve_session_harness",
+        lambda conv: conv.labels.get("harness", "claude-native"),
+    )
+    monkeypatch.setattr("omnigent.server.routes.usage._resolve_llm_model", lambda _conv: "m")
+
+    batched = _build_usage_report(store, None, include_page_details=include_page_details)
+    one_by_one = _build_usage_report(
+        _OneTreeAtATimeStore(db_uri), None, include_page_details=include_page_details
+    )
+
+    assert batched == one_by_one
+    assert len(batched.sessions) == 4
+    with_tree = next(s for s in batched.sessions if s.title == "session 3")
+    assert with_tree.cost_usd == 0.75 + 0.5 + 0.25
+    assert with_tree.models == {"model-a": 0.75, "model-b": 0.5}
+    if include_page_details:
+        assert with_tree.other_harnesses == ["codex-native"]
+
+
+def test_build_usage_report_reads_trees_in_a_fixed_number_of_statements(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    _seed_spawn_trees(store, 2)
+    with recorded_statements(db_uri) as few:
+        _build_usage_report(store, None)
+    _seed_spawn_trees(store, 6)
+    with recorded_statements(db_uri) as many:
+        report = _build_usage_report(store, None)
+
+    assert len(report.sessions) == 7
+    # One listing page and one batched tree read, however many sessions it holds.
+    assert len(many) == len(few)
+
+
+def test_build_usage_report_reads_through_the_project_planes_guarded_store(db_uri: str) -> None:
+    """The project plane mounts the usage route on its read-only conversation store."""
+    from omnigent.planes.guards import CONVERSATION_READS, guard_store
+
+    store = SqlAlchemyConversationStore(db_uri)
+    _seed_spawn_trees(store, 4)
+    guarded = guard_store(store, name="conversation", plane="project", reads=CONVERSATION_READS)
+
+    assert _build_usage_report(guarded, None) == _build_usage_report(store, None)
