@@ -1501,6 +1501,9 @@ class SessionEventInput(BaseModel):
         tools are fixed at start time.
     :param created_by: Optional internal attribution actor for runner-
         originated events that are triggered by a prior human turn.
+    :param from_session_id: Runner-posted parent that messages this child session.
+        The server names it only when the child's stored parent is this session and
+        the posting runner is bound to it.
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
     """
@@ -1513,6 +1516,7 @@ class SessionEventInput(BaseModel):
     model_override: str | None = None
     tools: list[dict[str, Any]] | None = None
     created_by: str | None = None
+    from_session_id: str | None = Field(default=None, max_length=64)
     workflow_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
     @field_validator("data")

@@ -26,7 +26,7 @@ from omnigent.runtime.prompt import (
     sender_notice,
 )
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.message_sender import runner_message_content
+from omnigent.server.message_sender import RUNNER_SENDER, runner_message_content
 from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner_impl,
     _forward_event_to_runner,
@@ -1014,3 +1014,66 @@ async def test_each_sender_reaches_the_agent_input_in_one_shared_session(
         [sender_notice(ALICE)],
         [sender_notice("system")],
     ]
+
+
+# A parent session's message to its child names the parent's id, role and principal, read from
+# the parent's record. A claimed parent that is not the child's stored parent stays "system".
+@pytest.mark.parametrize("claim", ["parent", "unrelated"])
+async def test_parent_message_to_child_names_the_parent_session(
+    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, claim: str
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    app, store, _conv, runner, sent = sender_session
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+
+    async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    async def relay_ready(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", runner_client)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    parent = store.create_conversation(title="Parent")
+    child = store.create_conversation(title="Child", parent_conversation_id=parent.id)
+    unrelated = store.create_conversation(title="Unrelated")
+    store.set_labels(parent.id, {PROJECT_IDENTITY_LABEL_KEY: "identity-7", _TURN_ACTOR_LABEL: BOB})
+    store.update_conversation(child.id, harness_override="openai-agents")
+    for session in (parent, child):
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    permissions.grant(BOB, child.id, LEVEL_EDIT)
+    assert store.set_runner_id(parent.id, token_bound_runner_id("runner-token"))
+    assert store.set_runner_id(child.id, token_bound_runner_id("runner-token"))
+    claimed = parent.id if claim == "parent" else unrelated.id
+    body = {
+        "type": "message",
+        "created_by": BOB,
+        "from_session_id": claimed,
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "status?"}]},
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+        headers={"X-Forwarded-Email": ALICE},
+    ) as alice:
+        response = await alice.post(
+            f"/v1/sessions/{child.id}/events",
+            json=body,
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"},
+        )
+    assert response.is_success, response.text
+
+    expected = (
+        sender_notice(f"session {parent.id}; role identity-7; acts for {BOB}")
+        if claim == "parent"
+        else sender_notice(RUNNER_SENDER)
+    )
+    assert framework_notices(sent[-1]["content"]) == [expected]

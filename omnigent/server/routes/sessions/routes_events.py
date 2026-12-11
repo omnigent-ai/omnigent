@@ -131,7 +131,11 @@ from omnigent.server.failed_status_diagnostics import (
 )
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
-from omnigent.server.message_sender import RUNNER_SENDER, session_sender_context
+from omnigent.server.message_sender import (
+    RUNNER_SENDER,
+    parent_session_sender,
+    session_sender_context,
+)
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -1180,6 +1184,32 @@ def register_events_routes(
             return request.runner_id
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         return token_bound_runner_id(token) if token else None
+
+    async def _runner_notice_sender(
+        request: Request | _RunnerEventContext | StartupInputContext,
+        conv: Any,
+        body: Any,
+        peer_message: bool,
+        conversation_store: ConversationStore,
+    ) -> str | None:
+        """Name the sender of a runner post: the verified parent, else the system.
+
+        Timers, sub-agent wakes and async results name the system. A parent's message
+        to its child names the parent, once the child's stored parent is that session
+        and the posting runner is bound to it. Other posts keep their recorded author.
+        """
+        if not _has_runner_created_by_authority(request, conv) or peer_message:
+            return None
+        claimed = body.from_session_id
+        if claimed:
+            parent = await asyncio.to_thread(conversation_store.get_conversation, claimed)
+            if (
+                parent is not None
+                and conv.parent_conversation_id == parent.id
+                and _has_bound_runner_authority(request, parent)
+            ):
+                return parent_session_sender(parent)
+        return RUNNER_SENDER
 
     def _has_runner_created_by_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
@@ -4668,6 +4698,9 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        notice_sender = await _runner_notice_sender(
+            request, conv, body, peer_message, conversation_store
+        )
         # The agent is already loaded above, so only a message needs its harness read.
         notice_harness = (
             await asyncio.to_thread(_resolve_harness, conv, agent=_agent, agent_cache=agent_cache)
@@ -4702,11 +4735,7 @@ def register_events_routes(
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
             sender_context=True,
-            # Runner posts (timers, sub-agent wakes, async results) name no person; a
-            # session message is named for its principal even when a runner forwards it.
-            notice_sender=RUNNER_SENDER
-            if _has_runner_created_by_authority(request, conv) and not peer_message
-            else None,
+            notice_sender=notice_sender,
             notice_harness=notice_harness,
         )
         if pending_background_title is not None:

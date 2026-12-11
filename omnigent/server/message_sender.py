@@ -22,6 +22,20 @@ def _notice_harness(harness: str | None) -> str | None:
     return canonical.replace("_", "-") if canonical else None
 
 
+def parent_session_sender(parent: Any) -> str:
+    """Name the parent session that messages its child: its id, role and principal.
+
+    All three come from the parent's own record: the identity label is its role, and
+    the turn-actor label is the person it acts for.
+    """
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    role = parent.labels.get(PROJECT_IDENTITY_LABEL_KEY) or "none"
+    principal = parent.labels.get(_TURN_ACTOR_LABEL) or "none recorded"
+    return f"session {parent.id}; role {role}; acts for {principal}"
+
+
 def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> bool:
     """Whether the harness runs this message itself, so it must arrive exactly as typed.
 
