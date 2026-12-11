@@ -312,10 +312,21 @@ def _open_pull_requests_app(page: Page) -> Locator:
 
 
 def _open_pull_request_list(page: Page, session: PullRequestSession) -> Locator:
-    """Open the session, then its Pull Requests app; return the sidebar."""
+    """Open the session, then its Pull Requests app's list; return the sidebar.
+
+    The app opens a session's only PR; its way back asks for the list, as a reader would.
+    """
     page.set_viewport_size({"width": 1440, "height": 900})
     page.goto(f"{session.base_url}/c/{session.session_id}")
-    return _open_pull_requests_app(page)
+    sidebar = _open_pull_requests_app(page)
+    back = sidebar.get_by_role("button", name="Pull requests", exact=True).filter(visible=True)
+    rows = sidebar.locator("[data-pull-request-row]").filter(visible=True)
+    link = sidebar.get_by_role("button", name="Link a PR", exact=True).filter(visible=True)
+    expect(back.or_(rows).or_(link).first).to_be_visible(timeout=60_000)
+    if back.count():
+        back.click()
+        expect(back).to_have_count(0)
+    return sidebar
 
 
 def _open_chat_pull_request_link(page: Page, session: PullRequestSession) -> Locator:
@@ -967,6 +978,42 @@ def test_a_long_pull_request_titles_tab_menu_keeps_a_menus_width(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_the_pull_requests_app_opens_the_sessions_only_pull_request(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """The app opens the session's one PR, here its branch's, until the list is asked for."""
+    with _pull_request_stack(tmp_path, linked=False) as session:
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(f"{session.base_url}/c/{session.session_id}")
+        sidebar = _open_pull_requests_app(page)
+        header_link = sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")
+        rows = sidebar.locator("[data-pull-request-row]").filter(visible=True)
+        expect(header_link.filter(visible=True).or_(rows).first).to_be_visible(timeout=60_000)
+        page.screenshot(path=str(tmp_path / "only-pull-request-light.png"))
+        page.emulate_media(color_scheme="dark")
+        page.screenshot(path=str(tmp_path / "only-pull-request-dark.png"))
+        page.emulate_media(color_scheme="light")
+        expect(header_link.filter(visible=True)).to_have_count(1)
+        # Still the app: opening it again selects this tab rather than adding one.
+        strip_tabs = sidebar.get_by_role("tablist", name="Workspace tabs").get_by_role("tab")
+        tab_count = strip_tabs.count()
+        assert tab_count > 0
+        _open_pull_requests_app(page)
+        expect(strip_tabs).to_have_count(tab_count)
+        expect(header_link.filter(visible=True)).to_have_count(1)
+        # Asked for, the list stays the list, and still after a reload.
+        sidebar.get_by_role("button", name="Pull requests", exact=True).click()
+        expect(rows).to_have_count(1, timeout=30_000)
+        page.wait_for_timeout(3_000)
+        expect(header_link.filter(visible=True)).to_have_count(0)
+        page.reload()
+        open_right_rail(page)
+        expect(rows).to_have_count(1, timeout=60_000)
+        page.wait_for_timeout(3_000)
+        expect(header_link.filter(visible=True)).to_have_count(0)
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_link_a_pr_and_the_command_palette_open_the_link_picker(
     page: Page, unlinked_pull_request_session: PullRequestSession
 ) -> None:
@@ -996,10 +1043,15 @@ def test_link_a_pr_and_the_command_palette_open_the_link_picker(
 
 
 def test_a_row_rested_on_opens_its_changes_without_reading_them_again(
-    page: Page, pull_request_session: PullRequestSession
+    page: Page, built_spa: None, tmp_path: Path
 ) -> None:
     """Resting on a list row reads its Changes ahead, so opening it shows them at once."""
-    session = pull_request_session
+    # A second PR keeps the app on its list, so nothing reads this PR's changes before the rest.
+    with _pull_request_stack(tmp_path, others={12: "Split words on any whitespace"}) as session:
+        _rest_on_a_row_then_open_it(page, session)
+
+
+def _rest_on_a_row_then_open_it(page: Page, session: PullRequestSession) -> None:
     sidebar = _open_pull_request_list(page, session)
     row = _row_in_group(sidebar, "Open")
     expect(row).to_be_visible(timeout=60_000)
@@ -1208,8 +1260,10 @@ def test_a_description_image_loads_through_the_host(
         github_attachments(tmp_path / "attachments") as attachments,
         _pull_request_stack(tmp_path, body=body, host_env=attachments.env) as session,
     ):
-        sidebar = _open_pull_request_list(page, session)
-        _open_listed_pull_request(sidebar, _NUMBER)
+        # The app opens the session's only PR, so its description loads once.
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(f"{session.base_url}/c/{session.session_id}")
+        sidebar = _open_pull_requests_app(page)
         image = sidebar.get_by_role("img", name="The new layout").filter(visible=True)
         expect(image).to_have_attribute("src", re.compile(r"^blob:"), timeout=60_000)
         expect(sidebar.get_by_text("Couldn't load this image.")).to_have_count(0)
@@ -1743,11 +1797,11 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
             timeout=60_000
         )
 
+        # The new page opens the session's only pull request, as the classic panel does.
         _override_ui_flag(page, "Pull Requests v2", "On")
         sidebar = _open_pull_requests_app(page)
-        expect(sidebar.get_by_role("row", name=name, exact=True).first).to_be_visible(
-            timeout=60_000
-        )
+        header_link = sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")
+        expect(header_link.filter(visible=True)).to_have_count(1, timeout=60_000)
 
         # Automatic follows the server again, with both off.
         _override_ui_flag(page, "Pull Requests v2", "Automatic")

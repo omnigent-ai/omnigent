@@ -681,6 +681,24 @@ describe("TasksPanel", () => {
     }
   });
 
+  it("leaves a marker's request for the panel that replaces one unmounted before it showed", async () => {
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      showJournal([journalPlan(0, ["a"], ["b"], ["c"])]);
+      renderPanel();
+      act(() => openTasksTab("conv", "c"));
+      // The rail remounts its tab before the next frame, as opening it can.
+      cleanup();
+      renderPanel();
+      const row = screen.getAllByTestId("tasks-row")[2];
+      await waitFor(() => expect(row.dataset.flash).toBe("true"));
+      expect(useSessionTasksActions.getState().taskToShow).toBeNull();
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+
   it("offers Save as workflow in the plan's menu once the composer can save", async () => {
     const named = journalPlan(0, ["baseline"]);
     named.content.name = "Cut GET /orders p95 by 20%";

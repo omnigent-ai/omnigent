@@ -32,6 +32,12 @@ from omnigent.host.frames import (
     encode_host_frame,
 )
 from omnigent.onboarding.sandboxes.base import render_host_config_write_command
+from omnigent.runner.transports.ws_tunnel.frames import (
+    RequestFrame,
+    ResponseEndFrame,
+    ResponseHeadFrame,
+    decode_frame,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -65,6 +71,7 @@ from tests.server.helpers import (
     build_agent_bundle,
     create_test_agent,
     install_fake_modal_launcher,
+    register_test_runner,
 )
 from tests.server.helpers import websocket_scope as _websocket_scope
 
@@ -481,7 +488,12 @@ class ManagedSessionEnv:
 
 
 async def _fake_sandbox_host(
-    app: FastAPI, host_id: str, host_name: str, token: str
+    app: FastAPI,
+    host_id: str,
+    host_name: str,
+    token: str,
+    *,
+    connect_runner: bool = False,
 ) -> ApplicationCommunicator:
     """Act as the host process inside the (fake) sandbox.
 
@@ -496,6 +508,7 @@ async def _fake_sandbox_host(
     :param host_id: Server-chosen host identity from the launch env.
     :param host_name: Server-chosen host name from the launch env.
     :param token: Raw launch token from the launch env.
+    :param connect_runner: Register the launched runner's fake tunnel before acknowledging it.
     :returns: The live tunnel communicator. The CALLER must keep it
         referenced for as long as the host should stay online —
         dropping it garbage-collects the ASGI task, which tears the
@@ -523,6 +536,9 @@ async def _fake_sandbox_host(
             # Runner-encoded ping frames share the socket; skip them.
             continue
         if isinstance(frame, HostLaunchRunnerFrame):
+            runner_id = token_bound_runner_id(frame.binding_token)
+            if connect_runner:
+                register_test_runner(app, runner_id)
             await comm.send_input(
                 {
                     "type": "websocket.receive",
@@ -530,7 +546,7 @@ async def _fake_sandbox_host(
                         HostLaunchRunnerResultFrame(
                             request_id=frame.request_id,
                             status="launched",
-                            runner_id=token_bound_runner_id(frame.binding_token),
+                            runner_id=runner_id,
                         )
                     ),
                 }
@@ -3520,7 +3536,11 @@ async def test_subagent_session_reuses_managed_sandbox_runner(
         """Spawn the fake sandbox host when the launcher 'starts' it."""
         future = asyncio.run_coroutine_threadsafe(
             _fake_sandbox_host(
-                env.app, invocation.host_id, invocation.host_name, invocation.token
+                env.app,
+                invocation.host_id,
+                invocation.host_name,
+                invocation.token,
+                connect_runner=True,
             ),
             loop,
         )
@@ -3540,13 +3560,38 @@ async def test_subagent_session_reuses_managed_sandbox_runner(
     tunnels = [await future for future in host_futures]
     assert len(tunnels) == 1
     assert parent.runner_id is not None
+    await poll_until_async(lambda: env.app.state.managed_launches.get(parent_id) is None)
 
-    # The shape the in-runner spawn tools POST: same-server create
-    # with parent_session_id (default external host_type, no host_id).
-    child_resp = await env.client.post(
-        "/v1/sessions",
-        json={"agent_id": agent["id"], "parent_session_id": parent_id},
-    )
+    registry = env.app.state.tunnel_registry
+    runner = registry.get(parent.runner_id)
+    assert runner is not None
+
+    async def _answer_runner_requests() -> None:
+        """Answer snapshots as a runner with no started sessions."""
+        while True:
+            outbound = await runner.outbound_queue.get()
+            assert outbound is not None
+            frame = decode_frame(outbound.data)
+            if isinstance(frame, RequestFrame):
+                registry.route_response_frame(
+                    parent.runner_id, ResponseHeadFrame(id=frame.id, status=404), session=runner
+                )
+                registry.route_response_frame(
+                    parent.runner_id, ResponseEndFrame(id=frame.id), session=runner
+                )
+
+    runner_task = asyncio.create_task(_answer_runner_requests())
+    try:
+        # The shape the in-runner spawn tools POST: same-server create
+        # with parent_session_id (default external host_type, no host_id).
+        child_resp = await env.client.post(
+            "/v1/sessions",
+            json={"agent_id": agent["id"], "parent_session_id": parent_id},
+        )
+    finally:
+        runner_task.cancel()
+        await asyncio.gather(runner_task, return_exceptions=True)
+        registry.deregister(parent.runner_id)
     assert child_resp.status_code == 201, child_resp.text
     child_id = child_resp.json()["id"]
     child = env.conv_store.get_conversation(child_id)
