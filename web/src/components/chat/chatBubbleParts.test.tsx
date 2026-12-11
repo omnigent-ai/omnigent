@@ -2321,6 +2321,7 @@ it.each([
     view.rerender(withProviders(raw));
     expect(await screen.findByRole("region", { name: "Ticket comment" })).toBe(card);
     expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
     expect(screen.queryAllByRole("region", { name: "Ticket comment" })).toHaveLength(1);
 
     view.rerender(withProviders(raw, { pending: true, undelivered: true }));

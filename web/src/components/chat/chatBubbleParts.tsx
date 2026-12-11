@@ -1502,7 +1502,7 @@ function UserBubble({
         createdAtS={bubble.createdAtS}
         pending={bubble.pending === true}
         deliveryState={bubble.pending ? messageState : undefined}
-        onClick={toggleActions}
+        onClick={bubble.pending ? toggleActions : undefined}
         fallback={<UserBubble bubble={bubble} skipTicketUpdates />}
       />
     );
