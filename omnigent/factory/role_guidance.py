@@ -124,6 +124,8 @@ ROUTING_SECTION = """\
 Incoming work reaches the project's router: requests from people, from Slack and from
 other agents. Decide whether each one is conversation or a ticket, file and assign the
 tickets, and give each one its kind.
+A message can name its sender in a "Message sender" note. A missing sender note means the
+sender is unknown, not the session owner.
 
 ### Talk or ticket
 Questions, discussion, scoping, status requests and quick one-off tasks are
