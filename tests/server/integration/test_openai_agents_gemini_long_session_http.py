@@ -9,6 +9,8 @@ against the mock LLM server instead.
 from __future__ import annotations
 
 import asyncio
+import sys
+import types
 from typing import Any
 
 import httpx
@@ -16,7 +18,6 @@ import openai
 import pytest
 
 from omnigent.inner.openai_agents_sdk_executor import OpenAIAgentsSDKExecutor
-from omnigent.llms import context_window
 from omnigent.runtime.compaction import _TOOL_RESULT_CLEARED
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from tests.server.integration.test_mock_tool_routing_http import mock_http_url  # noqa: F401
@@ -28,6 +29,10 @@ _GEMINI_OVERFLOW = (
     "The input token count exceeds the maximum number of tokens allowed (1048576); "
     "input token count: 1051200."
 )
+
+
+def _unmapped(model: str) -> dict[str, object]:
+    raise ValueError(f"model {model} is not mapped")
 
 
 def _tool_call(call_id: str, input_tokens: int) -> dict[str, Any]:
@@ -88,10 +93,10 @@ def test_long_session_clears_stale_tool_output_then_classifies_the_overflow(
     mock_http_url: str,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Catalog and litellm miss, so the window comes from the owned static table.
+    # No catalog and litellm maps no model, so the window comes from the owned static table.
+    monkeypatch.setenv("OMNIGENT_DISABLE_CATALOG_LOOKUP", "1")
     monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
-    monkeypatch.setattr(context_window, "find_catalog_models", lambda _model: [])
-    monkeypatch.setattr(context_window, "_litellm_context_window", lambda _model: None)
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(get_model_info=_unmapped))
 
     error, requests = asyncio.run(_run_session(mock_http_url))
 

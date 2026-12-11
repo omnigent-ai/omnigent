@@ -905,11 +905,9 @@ class _AgentsSessionState:
     history_cursor: int = 0
     run_item_count_before: int | None = None
     rollback_to_item_count: int | None = None
-    # Context window for ``context_window_model``; ``None`` when no source knows it.
     context_window: int | None = None
     context_window_model: str | None = None
-    # Set once a prompt crosses the compaction threshold; stays set so the
-    # history never regrows to full size on the next call.
+    # Never reset, so the model input never regrows to full size.
     stale_tool_results_latched: bool = False
 
 
@@ -930,11 +928,6 @@ def _resolve_session_context_window(model: str) -> int | None:
         return None
 
 
-# Skips the slow window lookup for small prompts: 32K is 80% of a 40K window,
-# so no window of 40K tokens or more can need clearing yet.
-_WINDOW_LOOKUP_MIN_PROMPT_TOKENS = 32_000
-
-
 async def _record_prompt_tokens(
     state: _AgentsSessionState, model: str, prompt_tokens: int
 ) -> None:
@@ -945,8 +938,10 @@ async def _record_prompt_tokens(
     :param model: The model that served the call, e.g. ``"databricks-gpt-5-5"``.
     :param prompt_tokens: Provider-billed input tokens of that call, e.g. ``850000``.
     """
-    if state.stale_tool_results_latched or prompt_tokens < _WINDOW_LOOKUP_MIN_PROMPT_TOKENS:
+    if state.stale_tool_results_latched:
         return
+    # Resolved after the first response, not before it, to keep the lookup off
+    # the first token's latency; cached per model.
     if state.context_window_model != model:
         state.context_window = await run_sync_on_thread(_resolve_session_context_window, model)
         state.context_window_model = model

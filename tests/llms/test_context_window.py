@@ -8,6 +8,8 @@ cache-write rates from a catalog entry.
 
 from __future__ import annotations
 
+import sys
+import types
 from typing import Any
 
 import pytest
@@ -440,7 +442,11 @@ def test_get_model_context_window_uses_static_window_for_uncatalogued_family(
     monkeypatch: pytest.MonkeyPatch, model: str, expected: int
 ) -> None:
     """A family no catalog lists resolves from the owned static table, not the 128K default."""
+
+    def _unmapped(unmapped_model: str) -> dict[str, object]:
+        raise ValueError(f"model {unmapped_model} is not mapped")
+
+    monkeypatch.setenv("OMNIGENT_DISABLE_CATALOG_LOOKUP", "1")
     monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
-    monkeypatch.setattr(context_window, "find_catalog_models", lambda _model: [])
-    monkeypatch.setattr(context_window, "_litellm_context_window", lambda _model: None)
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(get_model_info=_unmapped))
     assert get_model_context_window(model) == expected

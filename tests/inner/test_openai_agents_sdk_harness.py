@@ -83,6 +83,7 @@ def test_executor_factory_reads_databricks_profile_env(
     )
     monkeypatch.setenv("HARNESS_OPENAI_AGENTS_GATEWAY_AUTH_COMMAND", "printf token")
     monkeypatch.delenv("HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY", raising=False)
+    monkeypatch.delenv("HARNESS_OPENAI_AGENTS_THINKING_LEVEL", raising=False)
 
     captured: dict[str, Any] = {}
 

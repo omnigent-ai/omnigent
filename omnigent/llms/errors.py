@@ -7,12 +7,8 @@ from dataclasses import dataclass
 
 from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase, OmnigentError
 
-# Provider ``exc.code`` / ``exc.body.error.code`` values that signal
-# a context-window overflow.  Currently OpenAI-origin codes; add
-# Anthropic / Gemini / other codes here as their SDKs start stamping
-# structured codes on exceptions. Providers that only embed the signal
-# in the error *message* are parsed by message detectors instead (e.g.
-# :func:`detect_gemini_token_overflow`).
+# Structured provider codes (``exc.code`` / ``exc.body.error.code``) for context
+# overflow; message-only providers use detectors like detect_gemini_token_overflow.
 CONTEXT_EXCEEDED_CODES: frozenset[str] = frozenset(
     {
         # OpenAI / Databricks gateway

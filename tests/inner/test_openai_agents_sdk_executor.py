@@ -42,7 +42,6 @@ from omnigent.inner.openai_agents_sdk_executor import (
     _skip_history_transform,
     _wrap_client_for_reasoning_models,
 )
-from omnigent.llms import context_window
 from omnigent.llms.errors import is_context_length_exceeded as _is_context_length_exceeded
 from omnigent.runtime.compaction import _TOOL_RESULT_CLEARED
 from omnigent.runtime.harnesses._executor_adapter import classify_inner_exception
@@ -4419,6 +4418,17 @@ def _run_turn_with_billed_prompt_sizes(
     return filtered_inputs
 
 
+def _offline_model_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave only owned windows: no catalog, and litellm maps no model."""
+
+    def _unmapped(model: str) -> dict[str, object]:
+        raise ValueError(f"model {model} is not mapped")
+
+    monkeypatch.setenv("OMNIGENT_DISABLE_CATALOG_LOOKUP", "1")
+    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(get_model_info=_unmapped))
+
+
 def _cleared_outputs(items: list[dict[str, Any]]) -> list[str]:
     return [
         item["call_id"]
@@ -4434,9 +4444,7 @@ def test_prompt_near_resolved_window_clears_stale_tool_results(
 
     Catalog and litellm miss, so the window comes from the owned static table.
     """
-    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
-    monkeypatch.setattr(context_window, "find_catalog_models", lambda _model: [])
-    monkeypatch.setattr(context_window, "_litellm_context_window", lambda _model: None)
+    _offline_model_metadata(monkeypatch)
 
     # 80% of the window is 838,860.8 tokens: 838K stays under it, 845K crosses it.
     # The last call bills less, and clearing must still apply.
@@ -4450,22 +4458,21 @@ def test_prompt_near_resolved_window_clears_stale_tool_results(
     assert [_cleared_outputs(items) for items in inputs] == [[], [], [], stale, stale]
 
 
-def _window_lookup_fails(_model: str) -> int | None:
-    raise RuntimeError("catalog unreachable")
-
-
 @pytest.mark.parametrize(
-    "resolve_window",
+    "window_override",
     [
-        pytest.param(lambda _model: None, id="unknown-window"),
-        pytest.param(_window_lookup_fails, id="lookup-fails"),
+        pytest.param(None, id="unknown-window"),
+        # An unparseable override makes the real lookup raise.
+        pytest.param("not-a-number", id="lookup-fails"),
     ],
 )
 def test_no_window_never_clears_tool_results(
-    monkeypatch: pytest.MonkeyPatch, resolve_window: Any
+    monkeypatch: pytest.MonkeyPatch, window_override: str | None
 ) -> None:
     """Without a known window no prompt size triggers lossy clearing, and the turn still ends."""
-    monkeypatch.setattr(context_window, "find_model_context_window", resolve_window)
+    _offline_model_metadata(monkeypatch)
+    if window_override is not None:
+        monkeypatch.setenv("AP_CONTEXT_WINDOW_OVERRIDE", window_override)
 
     inputs = _run_turn_with_billed_prompt_sizes("uncatalogued-model", [900_000, 2_000_000, 10])
 
