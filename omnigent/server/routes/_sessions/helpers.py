@@ -244,6 +244,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _MAX_TERMINAL_LAUNCH_ARG_LEN,
     _MAX_TERMINAL_LAUNCH_ARGS,
     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
+    _MODEL_OPTIONS_FAILURE_HOLD_MAX_S,
+    _MODEL_OPTIONS_FAILURE_HOLD_S,
     _MODEL_TOKEN_KEYS,
     _NATIVE_POLICY_NOT_ENFORCED_CODE,
     _NATIVE_TERMINAL_ENSURE_FAILED_CODE,
@@ -267,6 +269,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
+    _model_options_failure_hold,
     _model_options_inflight,
     _model_options_stale,
     _native_ask_gate_locks,
@@ -13651,6 +13654,39 @@ def _model_options_from_wire(raw_models: Any) -> list[dict[str, Any]]:
     return options
 
 
+# The failure hold's clock; tests replace it to step time.
+_model_options_hold_clock = time.monotonic
+
+
+def _hold_model_options_after_failure(session_id: str) -> None:
+    """
+    Hold off the snapshot path's next catalog fetch for a session whose fetch failed.
+
+    The hold starts at ``_MODEL_OPTIONS_FAILURE_HOLD_S`` and doubles with each
+    consecutive failure, up to ``_MODEL_OPTIONS_FAILURE_HOLD_MAX_S``.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    """
+    previous = _model_options_failure_hold.get(session_id)
+    hold_s = (
+        _MODEL_OPTIONS_FAILURE_HOLD_S
+        if previous is None
+        else min(previous[0] * 2, _MODEL_OPTIONS_FAILURE_HOLD_MAX_S)
+    )
+    _model_options_failure_hold[session_id] = (hold_s, _model_options_hold_clock() + hold_s)
+
+
+def _model_options_held(session_id: str) -> bool:
+    """
+    Whether a recent failed catalog fetch still holds off the next one.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    :returns: ``True`` while the session's failure hold lasts.
+    """
+    hold = _model_options_failure_hold.get(session_id)
+    return hold is not None and _model_options_hold_clock() < hold[1]
+
+
 async def _load_model_options(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -13659,6 +13695,9 @@ async def _load_model_options(
 ) -> None:
     """
     Background single-flight fetch of a session's native model catalog.
+
+    A fetch that ends without a catalog holds off the snapshot path's next one
+    (:func:`_hold_model_options_after_failure`); one that succeeds clears the hold.
 
     :param runner_client: HTTP client pointed at the bound runner.
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
@@ -13683,7 +13722,7 @@ async def _load_model_options(
                 session_id,
                 extra={"session_id": session_id},
             )
-            return
+            break
         if resp.status_code != 200:
             # An older runner has no unified route; drop to the harness-named
             # one without consuming a retry.
@@ -13696,7 +13735,7 @@ async def _load_model_options(
             if resp.status_code == 503 and attempt < len(delays):
                 await asyncio.sleep(delays[attempt])
                 continue
-            return
+            break
         try:
             options = _model_options_from_wire(resp.json().get("models", []))
         except (ValueError, KeyError, TypeError, ValidationError):
@@ -13705,7 +13744,7 @@ async def _load_model_options(
                 session_id,
                 extra={"session_id": session_id},
             )
-            return
+            break
         if not options:
             # Older runners returned 200 + [] for the same not-ready window.
             # Do not cache that empty catalog; retry, then leave the cache
@@ -13713,11 +13752,13 @@ async def _load_model_options(
             if attempt < len(delays):
                 await asyncio.sleep(delays[attempt])
                 continue
-            return
+            break
         _model_options_cache[session_id] = options
         _model_options_stale.discard(session_id)
+        _model_options_failure_hold.pop(session_id, None)
         _publish_model_options(session_id)
         return
+    _hold_model_options_after_failure(session_id)
 
 
 #: How many sessions may warm their catalogs at once. A tunnel flap reconnects
@@ -14009,6 +14050,7 @@ __all__ = [
     "_handle_advise_models_mcp",
     "_handle_external_session_todos",
     "_handle_mcp_tools_list",
+    "_hold_model_options_after_failure",
     "_host_model_options_via_registry",
     "_if_none_match_matches",
     "_inherited_parent_permission_launch_args",
@@ -14034,6 +14076,7 @@ __all__ = [
     "_merge_pending_file_blocks",
     "_message_text",
     "_model_options_from_wire",
+    "_model_options_held",
     "_model_usage_bucket",
     "_multipart_missing_detail",
     "_native_ask_gate_lock",

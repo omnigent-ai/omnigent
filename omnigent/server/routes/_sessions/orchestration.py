@@ -248,6 +248,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _managed_launch_tasks,
     _MirroredToolCall,
     _model_options_cache,
+    _model_options_failure_hold,
     _model_options_inflight,
     _model_options_stale,
     _native_mirror_locks,
@@ -341,6 +342,7 @@ from omnigent.server.routes._sessions.helpers import (
     _mcp_ok_response,
     _merge_pending_file_blocks,
     _message_text,
+    _model_options_held,
     _model_usage_bucket,
     _native_coding_agent_for_session,
     _native_subagent_wrapper_labels_from_spec,
@@ -12097,6 +12099,8 @@ async def _relay_runner_stream_once(
         _invalidate_runner_backed_snapshot_state(
             session_id, cancel_inflight=True, drop_model_options=False
         )
+        # The next runner is asked at once, not after a dead one's failure hold.
+        _model_options_failure_hold.pop(session_id, None)
 
 
 def _ensure_runner_relay(
@@ -15885,7 +15889,8 @@ async def _fetch_model_options(
       and returns ``[]``; subsequent snapshots serve the cache. The cache
       outlives the runner: with no runner bound (asleep session) it keeps
       serving, and a stale-marked entry serves while a live re-fetch replaces
-      it.
+      it. After a fetch fails, snapshots start no other for a while
+      (``_MODEL_OPTIONS_FAILURE_HOLD_S``, doubling with each failure).
     * **claude-native** — the provider-neutral aliases from the exact launch
       config, refreshed from Databricks before each new terminal starts.
       With no runner bound and a cold cache (server restart while the
@@ -15986,7 +15991,9 @@ async def _fetch_model_options(
         return []
     if cached is not None and session_id not in _model_options_stale:
         return cached
-    if session_id not in _model_options_inflight:
+    # A fetch that just failed holds off the next one, so a dead backend isn't
+    # asked again on every snapshot.
+    if session_id not in _model_options_inflight and not _model_options_held(session_id):
         # Unified route first; the harness-named route is the fallback for
         # an older runner (deprecated aliases, removed in 0.11.0).
         task = asyncio.create_task(

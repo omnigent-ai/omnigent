@@ -806,6 +806,18 @@ _model_options_stale: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 _MODEL_OPTIONS_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 2.0)
 
 
+# After a runner-backed catalog fetch ends without a catalog, snapshots don't start
+# another one for a while, so a dead native backend (a reaped pane's Codex app-server)
+# isn't asked again on every snapshot. The hold doubles with each consecutive failure,
+# up to the cap; a fetch that succeeds, or a runner rebind, clears it. Maps session id
+# to (hold in seconds, monotonic time it ends).
+_model_options_failure_hold: WorkspaceScopedCache[str, tuple[float, float]] = (
+    WorkspaceScopedCache()
+)
+_MODEL_OPTIONS_FAILURE_HOLD_S = 15.0
+_MODEL_OPTIONS_FAILURE_HOLD_MAX_S = 120.0
+
+
 # Strong references to fire-and-forget catalog prefetches, so a task cannot be
 # garbage-collected mid-flight. Entries remove themselves when they finish.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
@@ -1283,6 +1295,8 @@ __all__ = [
     "_MAX_TERMINAL_LAUNCH_ARG_LEN",
     "_MCP_ELICITATION_TYPE",
     "_MODEL_OPTIONS_ENDPOINT_BY_WRAPPER",
+    "_MODEL_OPTIONS_FAILURE_HOLD_MAX_S",
+    "_MODEL_OPTIONS_FAILURE_HOLD_S",
     "_MODEL_OPTIONS_RETRY_DELAYS_S",
     "_MODEL_TOKEN_KEYS",
     "_NATIVE_PERMISSION_HOOK_TIMEOUT_S",
@@ -1338,6 +1352,7 @@ __all__ = [
     "_logger",
     "_managed_launch_tasks",
     "_model_options_cache",
+    "_model_options_failure_hold",
     "_model_options_inflight",
     "_model_options_stale",
     "_native_ask_gate_locks",

@@ -3058,6 +3058,131 @@ async def test_session_snapshot_retries_503_model_options(
 
 
 @pytest.mark.asyncio
+async def test_session_snapshot_holds_off_a_failed_model_options_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A failed Codex catalog fetch holds off the next one, longer each time, until one succeeds.
+
+    A reaped pane leaves its app-server dead. Without the hold, every snapshot the web
+    UI reads would ask the runner again.
+    """
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    session_id = "c41a6b0f7f2e4d1e9a3b5c7d9e1f2a3b"
+    _mod._session_status_cache.clear()
+    _mod._model_options_cache.clear()
+    _mod._model_options_inflight.clear()
+    _mod._model_options_failure_hold.clear()
+    # One runner request per fetch, and a clock the test steps.
+    monkeypatch.setattr(_mod, "_MODEL_OPTIONS_RETRY_DELAYS_S", ())
+    now = [1000.0]
+    monkeypatch.setattr(_helpers, "_model_options_hold_clock", lambda: now[0])
+
+    class _FakeResponse:
+        def __init__(self, payload: dict[str, object], *, status_code: int = 200) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    class _FakeRunnerClient:
+        def __init__(self) -> None:
+            self.model_option_calls = 0
+            self.healthy = False
+
+        async def get(self, url: str, timeout: float = 5.0) -> _FakeResponse:
+            if not url.endswith("/model-options"):
+                return _FakeResponse({"status": "idle"})
+            self.model_option_calls += 1
+            if not self.healthy:
+                return _FakeResponse(
+                    {"error": "codex_native_model_options_failed", "detail": "refused"},
+                    status_code=503,
+                )
+            return _FakeResponse(
+                {
+                    "models": [
+                        {
+                            "id": "gpt-5.4",
+                            "model": "databricks-gpt-5-4",
+                            "displayName": "GPT-5.4",
+                            "defaultReasoningEffort": "medium",
+                            "supportedReasoningEfforts": [
+                                {"reasoningEffort": "medium", "description": "Medium"},
+                            ],
+                            "isDefault": False,
+                        }
+                    ]
+                }
+            )
+
+    fake_client = _FakeRunnerClient()
+    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: fake_client)
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: None)
+    conv = Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+        labels={
+            _mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CODEX_NATIVE_WRAPPER_LABEL_VALUE,
+        },
+    )
+    conv_store = _ConversationStore(
+        [_message_item("item_1", "hi")],
+        conversations={session_id: conv},
+    )
+
+    async def snapshot() -> list[str]:
+        snap = await _get_session_snapshot(conv_store, session_id)  # type: ignore[arg-type]
+        if (task := _mod._model_options_inflight.get(session_id)) is not None:
+            await task
+            await asyncio.sleep(0)  # let the fetch's done callback clear it
+        return [option.id for option in snap.model_options]
+
+    await snapshot()
+    assert fake_client.model_option_calls == 1
+    # Inside the first 15 s hold the runner isn't asked.
+    await snapshot()
+    assert fake_client.model_option_calls == 1
+    # The hold ran out: asked again, failed again, now held for 30 s.
+    now[0] += 15.0
+    await snapshot()
+    assert fake_client.model_option_calls == 2
+    now[0] += 15.0
+    await snapshot()
+    assert fake_client.model_option_calls == 2
+    # Asked again once the 30 s are up; this fetch succeeds and clears the hold.
+    now[0] += 15.0
+    fake_client.healthy = True
+    await snapshot()
+    assert fake_client.model_option_calls == 3
+    assert await snapshot() == ["gpt-5.4"]
+    assert fake_client.model_option_calls == 3
+    assert session_id not in _mod._model_options_failure_hold
+
+
+def test_model_options_failure_hold_doubles_up_to_its_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    _helpers._model_options_failure_hold.clear()
+    monkeypatch.setattr(_helpers, "_model_options_hold_clock", lambda: 0.0)
+    holds = []
+    for _ in range(6):
+        _helpers._hold_model_options_after_failure("conv_cap")
+        holds.append(_helpers._model_options_failure_hold["conv_cap"][0])
+    _helpers._model_options_failure_hold.clear()
+
+    assert holds == [15.0, 30.0, 60.0, 120.0, 120.0, 120.0]
+
+
+@pytest.mark.asyncio
 async def test_session_snapshot_prefers_router_over_singleton(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
