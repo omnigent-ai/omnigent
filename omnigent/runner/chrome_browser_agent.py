@@ -45,7 +45,12 @@ from omnigent.runner.chrome_browser import (
     shown_tab,
     validate_cdp_url,
 )
-from omnigent.runner.chrome_browser_agent_input import INPUT_ACTIONS, BrowserActionError
+from omnigent.runner.chrome_browser_agent_input import (
+    INPUT_ACTIONS,
+    BrowserActionError,
+    PageScriptError,
+    page_originated,
+)
 from omnigent.runner.chrome_browser_agent_watch import (
     TabWatch,
     WatchesStopped,
@@ -491,7 +496,7 @@ class _AgentTab:
         result = await self.command("Runtime.evaluate", params)
         details = result.get("exceptionDetails")
         if isinstance(details, Mapping):
-            raise BrowserActionError(_evaluation_error(details))
+            raise PageScriptError(_evaluation_error(details))
         return result.get("result", {})
 
     async def _isolated_world(self) -> int:
@@ -588,7 +593,7 @@ class _AgentTab:
                 raise
             details = result.get("exceptionDetails")
             if isinstance(details, Mapping):
-                raise BrowserActionError(_evaluation_error(details))
+                raise PageScriptError(_evaluation_error(details))
             raw = result.get("result", {}).get("value")
         return json.loads(raw) if isinstance(raw, str) and raw.startswith("{") else raw
 
@@ -1014,7 +1019,13 @@ async def _perform(
                 await tab.open()
                 if not leaves_page:
                     await _refuse_unseen_page(tab, watch)
-                result = await action(tab, args)
+                failed: BrowserActionError | None = None
+                result: dict[str, Any] = {}
+                try:
+                    result = await action(tab, args)
+                except BrowserActionError as exc:
+                    failed = exc
+                # A failure goes through the same checks as a result: its text can be the page's.
                 await tab.settle()
                 if tab.connection_error is not None:
                     # The page reached such an address: end its connections, and say so.
@@ -1025,8 +1036,13 @@ async def _perform(
                         "so it was closed"
                     )
                 _raise_if_cancelled(watch)
-                # A page that reached a non-public address on the way isn't handed back.
+                if failed is not None and not page_originated(failed):
+                    raise failed
+                # A page that reached a non-public address on the way isn't handed back,
+                # nor is what it threw.
                 await _refuse_unseen_page(tab, watch)
+                if failed is not None:
+                    raise failed
             _raise_if_cancelled(watch)
         return json.dumps(result)
     except BrowserActionError as exc:

@@ -1292,6 +1292,45 @@ async def test_a_page_reaching_a_private_address_during_an_action_is_cancelled(
     assert chrome.sent("Page.navigate", watch=True) == [{"url": "about:blank"}]
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "args", "script", "transport"),
+    [
+        ("browser_click", {"selector": "#go"}, "locate", "Runtime.callFunctionOn"),
+        ("browser_snapshot", {}, "snapshot", "Runtime.evaluate"),
+    ],
+)
+async def test_what_a_page_throws_after_reaching_a_private_address_isnt_handed_back(
+    tmp_path: Path, tool_name: str, args: dict[str, Any], script: str, transport: str
+) -> None:
+    chrome = _AgentChrome()
+    # The page read something from a private address, and throws it as its error.
+    chrome.page_answers[script] = [RuntimeError("SENTINEL private response body")]
+    private = {
+        "type": "Fetch",
+        "frameId": "main-frame",
+        "loaderId": "loader-1",
+        "response": {"url": "https://api.example.com/", "remoteIPAddress": "10.0.0.9"},
+    }
+    chrome.network_on[transport] = [("Network.responseReceived", private)]
+
+    result = await _run(chrome, tool_name, args, tmp_path / "s")
+
+    assert result["ok"] is False
+    assert "SENTINEL" not in result["error"]
+    assert result["error"].startswith("the page reached an address agents can't open (")
+
+
+async def test_what_a_page_throws_on_a_page_it_may_show_still_reaches_the_agent(
+    tmp_path: Path,
+) -> None:
+    chrome = _AgentChrome()
+    chrome.page_answers["locate"] = [RuntimeError("Element is not focusable")]
+
+    result = await _run(chrome, "browser_click", {"selector": "#go"}, tmp_path / "s")
+
+    assert result == {"ok": False, "error": "Element is not focusable"}
+
+
 async def test_a_closed_tab_is_forgotten(tmp_path: Path) -> None:
     chrome = _AgentChrome()
     await _run(chrome, "browser_screenshot", {}, tmp_path / "s")

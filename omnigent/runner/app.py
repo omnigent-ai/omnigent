@@ -3021,9 +3021,6 @@ def create_runner_app(
         global _server_accepts_input_only_failures
         _server_version = envelope.server_version
         set_remote_routing_available(envelope.smart_routing_available)
-        from omnigent.runner.chrome_browser_agent_routing import record_host_chrome_answer
-
-        record_host_chrome_answer(server_client, envelope.chrome_browser_agent_tools)
         _server_accepts_inferred_status = envelope.accepts_inferred_status
         _server_accepts_input_only_failures = envelope.accepts_input_only_failures
         if _server_accepts_input_only_failures:
@@ -3095,11 +3092,16 @@ def create_runner_app(
             body_sub_agent if isinstance(body_sub_agent, str) else None
         ):
             raise ValueError("session initialization envelope sub-agent mismatch")
-        return _load_envelope_session_init_context(
+        context = _load_envelope_session_init_context(
             envelope,
             session_id=session_id,
             agent_id=agent_id,
         )
+        from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
+
+        # Validated: an off answer stops the watches and any action still setting up.
+        await apply_host_chrome_answer(server_client, envelope.chrome_browser_agent_tools)
+        return context
 
     async def _resolve_session_fs_registry(
         session_id: str,

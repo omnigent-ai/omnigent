@@ -102,6 +102,20 @@ class BrowserActionError(Exception):
     """An action the page or its arguments refused, with what the agent should do."""
 
 
+class PageScriptError(BrowserActionError):
+    """A page script threw: its text is the page's, so it is checked before it's shown."""
+
+
+def page_originated(error: BaseException) -> bool:
+    """Whether *error*, or one it was raised from, carries text the page wrote."""
+    seen: BaseException | None = error
+    while seen is not None:
+        if isinstance(seen, PageScriptError):
+            return True
+        seen = seen.__cause__
+    return False
+
+
 @dataclass(frozen=True)
 class KeyCombo:
     """A parsed ``browser_press_key`` key, e.g. ``Shift+Tab``."""

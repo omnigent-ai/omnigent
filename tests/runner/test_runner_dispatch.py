@@ -16282,6 +16282,71 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
 
 
 @pytest.mark.asyncio
+async def test_a_session_start_saying_host_chrome_is_off_stops_its_watches_then(monkeypatch):
+    """The envelope's off answer stops idle watches and an action setting up, at once."""
+    from omnigent.entities import Conversation
+    from omnigent.runner import chrome_browser_agent_watch
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    closed: list[str] = []
+
+    class _IdleWatch:
+        ended = False
+        in_use = False
+
+        def retire(self) -> None:
+            self.ended = True
+
+        async def close(self) -> None:
+            closed.append("page-1")
+
+    monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {"page-1": _IdleWatch()})
+    # Another session's first action was admitted and is still setting up.
+    admitted = chrome_browser_agent_watch.watch_generation()
+    sid = "conv_host_chrome_off"
+
+    async def resolver(agent_id, session_id=None):
+        return AgentSpec(spec_version=1, name="host-chrome-off")
+
+    app = create_runner_app(
+        process_manager=cast(
+            HarnessProcessManager, _FakeProcessManager(_RecordingHarnessClient([]))
+        ),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_host_chrome_off",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+    payload = build_runner_session_init_payload(
+        conv, server_version="t", chrome_browser_agent_tools=False
+    )
+    async with _runner_test_client(app) as http:
+        response = await http.post("/v1/sessions", json=payload)
+        assert response.status_code in (200, 201), response.text
+
+    assert closed == ["page-1"]
+    assert not chrome_browser_agent_watch.has_tab_watches()
+
+    async def never_connect(url: str) -> Any:
+        raise AssertionError("the admitted action opened a watch")
+
+    with pytest.raises(chrome_browser_agent_watch.WatchesStopped):
+        await chrome_browser_agent_watch.ensure_tab_watch(
+            "page-2",
+            "ws://127.0.0.1:9/devtools/browser",
+            connect=never_connect,
+            on_end=lambda _target: None,
+            admitted=admitted,
+        )
+
+
+@pytest.mark.asyncio
 async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monkeypatch):
     """A routing change reaches the advertised tools and keeps the MCP tools.
 
