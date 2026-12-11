@@ -21,6 +21,18 @@ from tests.e2e.conftest import configure_mock_llm, get_mock_requests, set_fallba
 _REPO = Path(__file__).resolve().parents[2]
 
 
+def _tool_output_payload(output, harness):
+    """Parse the JSON payload a tool returned, from the harness's function_call_output format."""
+    if harness == "codex-native":
+        # Codex wraps MCP content in timing text, and the payload stays JSON-escaped inside it.
+        if isinstance(output, list):
+            output = "\n".join(part.get("text", "") for part in output)
+        content = json.loads(output.split("\nOutput:\n", 1)[-1])
+        return json.loads(content[0]["text"]) if isinstance(content, list) else content
+    # The openai-agents harness sends each tool result as JSON text.
+    return json.loads(output)
+
+
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("harness", ["openai-agents", "codex-native"])
 @pytest.mark.parametrize("orchestration_enabled", [True, False], ids=["default", "kill-switch"])
@@ -380,19 +392,7 @@ def test_private_manager_launch_send_read_and_sharing(
                     results = tool_results(call_id)
                     assert results
                     output = results[-1].get("output", results[-1].get("content"))
-                    if harness == "codex-native":
-                        # Codex wraps MCP content in timing text.
-                        if isinstance(output, list):
-                            output = "\n".join(part.get("text", "") for part in output)
-                        content = json.loads(output.split("\nOutput:\n", 1)[-1])
-                        payload = (
-                            json.loads(content[0]["text"])
-                            if isinstance(content, list)
-                            else content
-                        )
-                    else:
-                        # The openai-agents harness sends each tool result as JSON text.
-                        payload = json.loads(output)
+                    payload = _tool_output_payload(output, harness)
                     discovered_worker = (
                         next(
                             row
@@ -459,14 +459,14 @@ def test_private_manager_launch_send_read_and_sharing(
                 )
                 send(manager, "MANAGER_SEND_READ_CREATE_MANAGED_BLOCK")
                 wait_text(manager, "MANAGER_SENT")
-                # The editor's send is accepted: the tool returns an item, queued or delivered.
-                assert any(
-                    '"queued": true' in str(entry.get("output"))
-                    or '"item_id"' in str(entry.get("output"))
-                    for request in get_mock_requests(mock)
-                    for entry in request.get("input", [])
-                    if isinstance(entry, dict) and entry.get("type") == "function_call_output"
+                # The editor's send is accepted: its own result is queued or has an item.
+                delivered_results = tool_results("delivered")
+                assert delivered_results
+                delivered = _tool_output_payload(
+                    delivered_results[-1].get("output", delivered_results[-1].get("content")),
+                    harness,
                 )
+                assert delivered.get("queued") is True or "item_id" in delivered
                 assert "shared with edit access cannot" not in json.dumps(get_mock_requests(mock))
 
                 configure(
@@ -577,4 +577,7 @@ def test_private_manager_launch_send_read_and_sharing(
                 wait_text(side_chat, "SIDE_CHAT_SENT")
                 # Native tool results reach the model without entering the UI transcript.
                 side_chat_results = tool_results("side-chat-message")
-                assert any('"queued": true' in entry["output"] for entry in side_chat_results)
+                assert any(
+                    _tool_output_payload(entry["output"], harness).get("queued") is True
+                    for entry in side_chat_results
+                )
