@@ -105,6 +105,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server import (
+    github_pr_status,
     managed_host_keepalive,
     session_journal,
     session_live_state,
@@ -138,6 +139,7 @@ from omnigent.server.feature_flags import (
     factory_enabled,
     harness_install_enabled,
     resolve_feature_flags,
+    serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
@@ -2923,6 +2925,10 @@ def create_app(
                     lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                     "factory_digest_writes",
                 ),
+                # Merge checks read GitHub as the project owner's connected account.
+                github_credential=lambda user_id: github_pr_status.viewer_credential(
+                    app.state, user_id
+                ),
             )
             if app.state.factory is not None
             else None
@@ -3176,6 +3182,7 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
+    serve_feature_flags(lambda: app.state.feature_flags)
     if project_access_provider is None:
         # Only consulted under the Factory gate, which also needs a project store.
         project_access_provider = (
@@ -5031,6 +5038,21 @@ def create_app(
             register_session_archive=lambda handler: setattr(
                 app.state, "session_archive", handler
             ),
+            register_role_session_replace=(
+                lambda handler: setattr(app.state, "role_session_replace", handler)
+            )
+            if plane == "all"
+            else None,
+            register_role_session_stop=(
+                lambda handler: setattr(app.state, "role_session_stop", handler)
+            )
+            if plane == "all"
+            else None,
+            register_session_interrupt=(
+                lambda handler: setattr(app.state, "session_interrupt", handler)
+            )
+            if plane == "all"
+            else None,
         ),
         prefix="/v1",
         tags=["sessions"],

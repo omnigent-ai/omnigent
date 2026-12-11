@@ -1235,8 +1235,7 @@ async def test_create_app_mounts_the_chrome_browser_routes_and_says_when_theyre_
     message = (response.json().get("error") or {}).get("message")
     if features:
         # On: the route runs, and answers for the unknown host itself.
-        assert message != CHROME_BROWSER_TURNED_OFF
-        assert response.json() != {"detail": "Not Found"}
+        assert (response.status_code, response.json()) == (404, {"detail": "host not found"})
     else:
         assert (response.status_code, message) == (404, CHROME_BROWSER_TURNED_OFF)
 

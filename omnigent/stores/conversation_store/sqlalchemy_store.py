@@ -134,6 +134,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -316,6 +317,8 @@ _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
 )
+# Labels an agent-output append reads under the row lock it already takes.
+_AGENT_OUTPUT_LABEL_KEYS = (*_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS, RUN_INTERRUPTED_AT_LABEL_KEY)
 
 
 def _is_agent_output(item: NewConversationItem) -> bool:
@@ -1924,7 +1927,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).scalars()
             )
         matches = sorted(
-            (c for c in (self.get_conversation(cid) for cid in ids) if c is not None),
+            self.get_conversations(ids).values(),
             key=lambda c: (c.created_at, c.id),
         )
         return matches[0] if matches else None
@@ -3723,7 +3726,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected: str,
         status: str | None,
+        expired_since: int | None = None,
+        created_at: int | None = None,
     ) -> bool:
+        from omnigent.stores.automatic_updates import (
+            EXPIRED_AUTOMATIC_LABEL,
+            advance_expired_automatic,
+        )
+
+        if expired_since is not None and status is not None:
+            raise ValueError("Only a discard can count an expired input")
         match = (
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
@@ -3731,6 +3743,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
             SqlConversationItem.status == encode_item_status(expected),
         )
+        if created_at is not None:
+            # The full primary key lets a created_at-partitioned table touch one partition.
+            match = (*match, SqlConversationItem.created_at == created_at)
         statement = (
             delete(SqlConversationItem).where(*match)
             if status is None
@@ -3744,11 +3759,54 @@ class SqlAlchemyConversationStore(ConversationStore):
             # transition must not slip between its read and its deletes.
             self._lock_conversation(session, conversation_id)
             result = cast("CursorResult[Any]", session.execute(statement))
-            return result.rowcount > 0
+            dropped = result.rowcount > 0
+            if dropped and expired_since is not None:
+                # The count shares this transaction, so a failed ledger write rolls
+                # back the discard instead of deleting an input that is never counted.
+                label = session.get(
+                    SqlConversationLabel,
+                    (current_workspace_id(), conversation_id, EXPIRED_AUTOMATIC_LABEL),
+                )
+                value = advance_expired_automatic(
+                    label.value if label is not None else None,
+                    trigger=item_id,
+                    since=expired_since,
+                )
+                self._write_automatic_expiry(session, conversation_id, label, value)
+            return dropped
 
         return run_write_transaction(
             self._conv_session_immediate, "transition_pending_input", write
         )
+
+    def _write_automatic_expiry(
+        self,
+        session: Session,
+        conversation_id: str,
+        label: SqlConversationLabel | None,
+        value: str | None,
+    ) -> None:
+        """Set, create or clear the expiry ledger; *label* is the row read under the lock."""
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
+            raise ValueError("Automatic update count exceeds label storage limit")
+        if value is None:
+            if label is not None:
+                session.delete(label)
+        elif label is None:
+            session.add(
+                SqlConversationLabel(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=conversation_id,
+                    key=EXPIRED_AUTOMATIC_LABEL,
+                    value=value,
+                    updated_at=now_epoch(),
+                )
+            )
+        else:
+            label.value = value
+            label.updated_at = now_epoch()
 
     def replace_automatic_expiry(
         self, conversation_id: str, *, expected: str | None, value: str | None
@@ -3763,24 +3821,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if (label.value if label is not None else None) != expected:
                 return False
-            if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
-                raise ValueError("Automatic update count exceeds label storage limit")
-            if value is None:
-                if label is not None:
-                    session.delete(label)
-            elif label is None:
-                session.add(
-                    SqlConversationLabel(
-                        workspace_id=current_workspace_id(),
-                        conversation_id=conversation_id,
-                        key=EXPIRED_AUTOMATIC_LABEL,
-                        value=value,
-                        updated_at=now_epoch(),
-                    )
-                )
-            else:
-                label.value = value
-                label.updated_at = now_epoch()
+            self._write_automatic_expiry(session, conversation_id, label, value)
             return True
 
         return run_write_transaction(
@@ -4175,13 +4216,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
-        # Only agent output can latch scheduled-run activity, so other appends
-        # skip loading those labels. Output racing a run's start predates its
-        # prompt, so the snapshot read need not see that run's label.
+        # Only agent output latches scheduled-run activity or ends a run interruption,
+        # so other appends skip these labels; output racing a run's start predates
+        # its prompt, so the snapshot read need not see that run's label.
         activity_label_keys = (
-            _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS
-            if any(_is_agent_output(item) for item in items)
-            else ()
+            _AGENT_OUTPUT_LABEL_KEYS if any(_is_agent_output(item) for item in items) else ()
         )
 
         def write(session: Session) -> list[ConversationItem]:
@@ -4446,6 +4485,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._record_scheduled_run_activity(
                 session, conversation_id, fresh_items, scheduled_run_labels, now
             )
+            self._clear_run_interruption(
+                session, conversation_id, fresh_items, scheduled_run_labels, now
+            )
 
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
@@ -4485,6 +4527,36 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stamp,
                 known_changed=True,
             )
+
+    @staticmethod
+    def _clear_run_interruption(
+        session: Session,
+        conversation_id: str,
+        fresh_items: list[tuple[int, NewConversationItem]],
+        labels: Mapping[str, str],
+        stamp: int,
+    ) -> None:
+        """New agent output means an interrupted run continued, so its marker ends.
+
+        ``labels`` holds the conversation's agent-output labels, read under its lock.
+        """
+        interrupted_at = labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+        if not interrupted_at:
+            return
+        if not any(_is_agent_output(item) for _, item in fresh_items):
+            return
+        # Clear only the marker read above; the read doesn't lock the label row,
+        # so a newer interruption committed since then must survive.
+        session.execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key == RUN_INTERRUPTED_AT_LABEL_KEY,
+                SqlConversationLabel.value == interrupted_at,
+            )
+            .values(value="", updated_at=stamp)
+        )
 
     def _fold_latest_activity_error(
         self,

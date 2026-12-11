@@ -27,6 +27,7 @@ import {
   SPACE_MUTATING_METHODS,
   SPACE_METHOD_CAPABILITY,
   SPACE_NAVIGATION_DISPLAYS,
+  SPACE_PROJECT_ID_PATTERN,
   SPACE_PROTOCOL_VERSION,
   SPACE_SESSION_METHODS,
   isJsonDocumentValue,
@@ -114,9 +115,9 @@ export interface StartSpaceBridgeOptions {
     nextCursor: string | null;
   } | null>;
   /**
-   * Reads the bound Factory project's tickets for `tickets.v1.*`, already in the SDK's shape. Throw
-   * a `BridgeError` or a `SpaceApiError` to refuse. Without it, ticket calls are refused as
-   * unavailable: the space is not shown as a project's Home.
+   * Reads a Factory project's tickets for `tickets.v1.*`, already in the SDK's shape. The request
+   * names the project, or none for the space's Home project. Throw a `BridgeError` or a
+   * `SpaceApiError` to refuse. Without it, ticket calls are refused.
    */
   tickets?: {
     read: (request: SpaceTicketRequest, signal: AbortSignal) => Promise<unknown>;
@@ -254,20 +255,26 @@ export function toSessionListRequest(params: Record<string, unknown>): SpaceSess
     : { limit, after: requireString(params, "after", 128) };
 }
 
-/** A validated `tickets.v1.*` call. `summary` has no parameters; `list` pages the stage's tickets. */
-export type SpaceTicketRequest =
-  { kind: "summary" } | { kind: "list"; limit: number; stageId?: string; cursor?: string };
+/**
+ * A validated `tickets.v1.*` call. `summary` has no parameters; `list` pages the stage's tickets.
+ * `projectId` names the project; without it the host reads the project whose Home shows the space.
+ */
+export type SpaceTicketRequest = (
+  { kind: "summary" } | { kind: "list"; limit: number; stageId?: string; cursor?: string }
+) & { projectId?: string };
 
-/** Validates a `tickets.v1.*` call. Ticket reads never name a project: the host binds it. */
+/** Validates a `tickets.v1.*` call; a `projectId` only names the project, the host decides access. */
 export function toSpaceTicketRequest(
   method: SpaceTicketMethod,
   params: Record<string, unknown>,
 ): SpaceTicketRequest {
+  const projectId = params.projectId === undefined ? undefined : requireProjectId(params.projectId);
+  const project = projectId === undefined ? {} : { projectId };
   if (method === "tickets.v1.summary") {
-    requireKeys(params, []);
-    return { kind: "summary" };
+    requireKeys(params, [], ["projectId"]);
+    return { kind: "summary", ...project };
   }
-  requireKeys(params, [], ["stageId", "limit", "cursor"]);
+  requireKeys(params, [], ["stageId", "limit", "cursor", "projectId"]);
   const limit = params.limit ?? SPACE_LIMITS.defaultTicketListLimit;
   if (
     typeof limit !== "number" ||
@@ -290,7 +297,15 @@ export function toSpaceTicketRequest(
     limit,
     ...(stageId === undefined ? {} : { stageId }),
     ...(cursor === undefined ? {} : { cursor }),
+    ...project,
   };
+}
+
+function requireProjectId(value: unknown): string {
+  if (typeof value !== "string" || !SPACE_PROJECT_ID_PATTERN.test(value)) {
+    throw new BridgeError("INVALID_ARGUMENT", '"projectId" must be a project ID');
+  }
+  return value;
 }
 
 /** What a frame was last told about pending input, compared to decide whether to tell it again. */
@@ -1096,12 +1111,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         return;
       }
       if (isSpaceTicketMethod(message.method)) {
-        // Only the host can say which project the space is the Home of; without one, refuse.
+        // Only the host can say which project a call may read; without a handler, refuse.
         if (!tickets) {
-          throw new BridgeError(
-            "UNSUPPORTED",
-            "Tickets are available only in the Home space of a Factory project.",
-          );
+          throw new BridgeError("UNSUPPORTED", "Tickets are not available in this space.");
         }
         const request = toSpaceTicketRequest(message.method, message.params);
         const result = await tickets.read(request, controller.signal);

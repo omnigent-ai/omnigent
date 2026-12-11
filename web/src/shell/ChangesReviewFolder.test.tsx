@@ -29,7 +29,9 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("./FileViewerContext", () => ({ useWorkspacePaths: () => ({ root: mocks.workspace }) }));
 vi.mock("./fileCommands/target", () => ({ useSessionHostId: () => mocks.hostId }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({
     session: {
       permissionLevel: mocks.permissionLevel,
