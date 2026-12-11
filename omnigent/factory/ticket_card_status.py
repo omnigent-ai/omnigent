@@ -1,7 +1,8 @@
 """Bounded, viewer-specific wait and session facts for a page of ticket cards.
 
 Agent hydration is best effort; unreadable recorded asks retain sanitized route errors.
-Unavailable link totals are null, distinct from a known count of zero.
+Unavailable link totals are null, distinct from a known count of zero. A card that would
+look stalled checks a few more of its links for a readable session that's still working.
 """
 
 from __future__ import annotations
@@ -25,6 +26,11 @@ from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ER
 
 _logger = logging.getLogger(__name__)
 CARD_CANDIDATES_MAX = 200
+# A running session this long without an update draws the board's "possibly stalled" mark
+# (`STALL_MS` in web/src/projectHome/FactoryTicketCardStatus.tsx).
+CARD_STALL_S = 30 * 60
+# Links past the newest ones that a stalled-looking card checks for a working session.
+CARD_LOOKAHEAD_MAX = 20
 
 
 def _readable(
@@ -167,12 +173,10 @@ def _agent(
 
 def _candidates(links: dict[str, list[str]]) -> list[str]:
     """Share the page cap across cards before allocating each card's next agent."""
+    depth = max((len(ids) for ids in links.values()), default=0)
     return list(
         dict.fromkeys(
-            ids[index]
-            for index in range(CARD_SESSIONS_MAX)
-            for ids in links.values()
-            if index < len(ids)
+            ids[index] for index in range(depth) for ids in links.values() if index < len(ids)
         )
     )[:CARD_CANDIDATES_MAX]
 
@@ -183,6 +187,86 @@ class _NamedSessions:
     readable: set[str] = field(default_factory=set)
     names: dict[str, str] = field(default_factory=dict)
     roles: dict[str, str] = field(default_factory=dict)
+
+    def merged(self, other: _NamedSessions) -> _NamedSessions:
+        return _NamedSessions(
+            {**self.sessions, **other.sessions},
+            self.readable | other.readable,
+            {**self.names, **other.names},
+            {**self.roles, **other.roles},
+        )
+
+
+def _running(session_id: str, named: _NamedSessions, now: int) -> Conversation | None:
+    """The session when the caller can read it and its card row would say it's running."""
+    if session_id not in named.readable:
+        return None
+    session = named.sessions[session_id]
+    return session if _agent_state(session, now) == "running" else None
+
+
+def _quiet(session: Conversation, now: int) -> bool:
+    return session.updated_at is not None and now - session.updated_at >= CARD_STALL_S
+
+
+def _quiet_running(session_id: str, named: _NamedSessions, now: int) -> bool:
+    session = _running(session_id, named, now)
+    return session is not None and _quiet(session, now)
+
+
+def _looks_stalled(session_ids: list[str], named: _NamedSessions, now: int) -> bool:
+    running = [
+        session
+        for session_id in session_ids
+        if (session := _running(session_id, named, now)) is not None
+    ]
+    return bool(running) and all(_quiet(session, now) for session in running)
+
+
+def _promote_working(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    access: FactoryAccess,
+    links: dict[str, list[str]],
+    totals: dict[str, int],
+    named: _NamedSessions,
+    now: int,
+) -> tuple[dict[str, list[str]], _NamedSessions]:
+    """Send a stalled-looking card's newest-active unsent session for its oldest quiet one."""
+    stalled = [
+        ticket_id
+        for ticket_id, session_ids in links.items()
+        if totals.get(ticket_id, 0) > len(session_ids) and _looks_stalled(session_ids, named, now)
+    ]
+    if not stalled:
+        return links, named
+    more = factory.tickets.card_session_ids(
+        caller.project.id, stalled, skip=CARD_SESSIONS_MAX, limit=CARD_LOOKAHEAD_MAX
+    )
+    # Load only the sessions the first pass didn't, within the page's cap; a session another
+    # card already sent can be promoted without another read.
+    room = max(0, CARD_CANDIDATES_MAX - len(_candidates(links)))
+    extra = [session_id for session_id in _candidates(more) if session_id not in named.sessions]
+    if extra[:room]:
+        named = named.merged(_named_sessions(factory, caller, access, extra[:room]))
+    promoted = dict(links)
+    for ticket_id in stalled:
+        active = [
+            (session.updated_at or 0, session_id)
+            for session_id in more.get(ticket_id, [])
+            if (session := _running(session_id, named, now)) is not None
+            and not _quiet(session, now)
+        ]
+        if active:
+            sent = links[ticket_id]
+            # Waiting, failed and hidden rows stay; the card has at least one quiet running row.
+            drop = max(
+                index
+                for index, session_id in enumerate(sent)
+                if _quiet_running(session_id, named, now)
+            )
+            promoted[ticket_id] = [*sent[:drop], *sent[drop + 1 :], max(active)[1]]
+    return promoted, named
 
 
 def _named_sessions(
@@ -279,6 +363,7 @@ def enrich_ticket_page(
         totals = factory.tickets.card_session_totals(caller.project.id, ticket_ids)
         links = factory.tickets.card_session_ids(caller.project.id, ticket_ids)
         named = _named_sessions(factory, caller, access, _candidates(links))
+        links, named = _promote_working(factory, caller, access, links, totals, named, now)
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
     for row in rows:

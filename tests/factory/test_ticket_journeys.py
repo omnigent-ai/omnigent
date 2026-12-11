@@ -1406,6 +1406,96 @@ async def test_list_card_status_preserves_session_privacy(
             assert capped["agents"] == answered
 
 
+async def test_list_card_status_sends_a_working_session_past_the_newest_links(
+    board: Any, db_uri: str
+) -> None:
+    """A card whose sent sessions look stalled sends a readable unsent one that still works."""
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationMetadata,
+        SqlProjectTicketSession,
+    )
+    from omnigent.db.utils import get_or_create_engine, now_epoch
+    from omnigent.factory.ticket_card_status import CARD_STALL_S
+    from omnigent.server.auth import SharingMode
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.server.test_project_access_provider import _seed_session
+
+    sessions = SqlAlchemyConversationStore(db_uri)
+    now = now_epoch()
+    ticket = await board.request("POST", title="Five agents on one ticket")
+    # Oldest first: Bob's session, which Alice can't read, then four of Alice's.
+    linked = []
+    for index, owner in enumerate((BOB, ALICE, ALICE, ALICE, ALICE)):
+        session_id = _seed_session(db_uri, owner)
+        linked.append(session_id)
+        sessions.set_conversation_project(session_id, board.project)
+        sessions.set_runner_id(session_id, "card-runner")
+        sessions.set_session_live_status(session_id, "running")
+        await board.request("PUT", f"/{ticket['id']}/sessions/{session_id}")
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketSession)
+                .where(
+                    SqlProjectTicketSession.workspace_id == 0,
+                    SqlProjectTicketSession.project_id == board.project,
+                    SqlProjectTicketSession.ticket_id == ticket["id"],
+                    SqlProjectTicketSession.session_id == session_id,
+                )
+                .values(created_at=now + index)
+            )
+    sessions.touch_runner_liveness(["card-runner"], now)
+    board.app.state.factory_sharing_mode = lambda: SharingMode.OFF
+
+    def last_updated(ages: dict[str, int]) -> None:
+        with get_or_create_engine(db_uri).begin() as connection:
+            for session_id, age in ages.items():
+                connection.execute(
+                    sa.update(SqlConversation)
+                    .where(SqlConversation.workspace_id == 0, SqlConversation.id == session_id)
+                    .values(updated_at=now - age)
+                )
+
+    async def sent() -> list[tuple[str, str]]:
+        cards = (await board.request("GET"))["data"]
+        agents = next(card for card in cards if card["id"] == ticket["id"])["card_status"][
+            "agents"
+        ]
+        return [(agent["session_id"], agent["state"]) for agent in agents]
+
+    quiet = CARD_STALL_S + 60
+    # The newest three have gone quiet, but an older session of Alice's still works.
+    last_updated({linked[0]: 60, linked[1]: 60} | dict.fromkeys(linked[2:], quiet))
+    assert await sent() == [(linked[4], "running"), (linked[3], "running"), (linked[1], "running")]
+    # Once that one is quiet too, only Bob's hidden session works, and it isn't promoted.
+    last_updated({linked[1]: quiet})
+    assert await sent() == [(session_id, "running") for session_id in linked[:1:-1]]
+    # A card whose newest session still works sends the newest three, as before.
+    last_updated({linked[4]: 60, linked[1]: 60})
+    assert [session_id for session_id, _ in await sent()] == linked[:1:-1]
+    # The promoted session takes a quiet row's place, so one waiting for approval stays.
+    last_updated({linked[4]: quiet})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == 0,
+                SqlConversationMetadata.id == linked[2],
+            )
+            .values(pending_elicitation_count=1)
+        )
+    assert await sent() == [
+        (linked[4], "running"),
+        (linked[2], "waiting for approval"),
+        (linked[1], "running"),
+    ]
+    # Another card sending both older sessions loads them first; the working one still moves.
+    other = await board.request("POST", title="Shares two agents")
+    for session_id in linked[:2]:
+        await board.request("PUT", f"/{other['id']}/sessions/{session_id}")
+    assert [session_id for session_id, _ in await sent()] == [linked[4], linked[2], linked[1]]
+
+
 @pytest.mark.parametrize(
     ("reason", "waiting", "kind"),
     [

@@ -2726,12 +2726,21 @@ class SqlAlchemyProjectTicketStore:
 
     # ── Linked sessions ─────────────────────────────────────────────────────
 
-    def card_session_ids(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, list[str]]:
-        """The three newest links per card, in one indexed batch with explicit ordering."""
+    def card_session_ids(
+        self,
+        project_id: str,
+        ticket_ids: Sequence[str],
+        *,
+        skip: int = 0,
+        limit: int = CARD_SESSIONS_MAX,
+    ) -> dict[str, list[str]]:
+        """Each card's newest links after *skip*, in one indexed batch with explicit ordering."""
         project_id = _require_id(project_id, "project")
         ids = list(dict.fromkeys(_require_id(value, "ticket") for value in ticket_ids))
         if len(ids) > TICKET_PAGE_MAX:
             raise ValueError("Too many ticket cards")
+        if not 0 <= skip <= CARD_AGENTS_TOTAL_MAX or not 1 <= limit <= CARD_AGENTS_TOTAL_MAX:
+            raise ValueError("Card link range out of bounds")
         if not ids:
             return {}
         link = SqlProjectTicketSession
@@ -2747,7 +2756,8 @@ class SqlAlchemyProjectTicketStore:
                     link.ticket_id == ticket_id,
                 )
                 .order_by(link.created_at.desc(), link.session_id.desc())
-                .limit(CARD_SESSIONS_MAX)
+                .offset(skip)
+                .limit(limit)
                 .subquery()
             )
             for ticket_id in ids
@@ -2757,7 +2767,8 @@ class SqlAlchemyProjectTicketStore:
         statement = select(candidates.c.ticket_id, candidates.c.session_id).order_by(
             candidates.c.ticket_id, candidates.c.created_at.desc(), candidates.c.session_id.desc()
         )
-        with self._session("read_card_session_links") as session:
+        name = "read_card_session_links" if skip == 0 else "read_more_card_session_links"
+        with self._session(name) as session:
             for ticket_id, session_id in session.execute(statement):
                 found[ticket_id].append(self._session_ids.to_public(session_id))
         return found
