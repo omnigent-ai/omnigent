@@ -3734,6 +3734,13 @@ describe("WorkspacePanel desktop menu commands", () => {
           "aria-disabled",
           "true",
         );
+        fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+        // Once Draw closes, the rail picks Chrome tabs again.
+        act(() => closeTool(chromeBrowserDesignTabId("conv_ws")));
+        fireEvent.click(screen.getByRole("tab", { name: "Guide" }));
+        expect(chromePane.props?.pickedTabId).toBe("t2");
+        expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
       });
 
       it("keeps a closed Chrome tab to reopen once Draw closes", () => {
@@ -3749,16 +3756,6 @@ describe("WorkspacePanel desktop menu commands", () => {
         expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
           { url: "https://example.org/guide", requestId: expect.any(String) },
         ]);
-      });
-
-      it("lets the rail switch Chrome tabs again once Draw closes", () => {
-        renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
-        drawOn();
-        act(() => closeTool(chromeBrowserDesignTabId("conv_ws")));
-
-        fireEvent.click(screen.getByRole("tab", { name: "Guide" }));
-
-        expect(chromePane.props?.pickedTabId).toBe("t2");
       });
     });
 

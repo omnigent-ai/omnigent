@@ -141,15 +141,6 @@ def test_turning_host_chrome_off_survives_any_runners_rewrite_of_the_state(
     record_host_chrome_turned_off(path, False)
 
 
-def test_a_request_answer_replaces_its_earlier_one() -> None:
-    requests = ChromeTabRequests().with_answer("r1", None).with_answer("r1", "TAB1")
-
-    assert requests.opened == {"r1": "TAB1"}
-    assert requests.failed == []
-    assert requests.answered("r1")
-    assert not requests.answered("r2")
-
-
 def test_the_oldest_answers_are_dropped_first_across_saves(tmp_path: Path) -> None:
     state_file = state_file_path(tmp_path)
 
@@ -164,7 +155,15 @@ def test_the_oldest_answers_are_dropped_first_across_saves(tmp_path: Path) -> No
     for index in reversed(range(MAX_TAB_REQUESTS + 5)):
         answer(f"r{index:03d}", None if index % 2 else f"TAB{index}")
 
+    # A later answer replaces a request's earlier one, and moves it to the newest.
+    answer("r050", "TAB-again")
+
     session = read_tab_requests(state_file).sessions["session-a"]
+    assert [each.request_id for each in session.answers].count("r050") == 1
+    assert session.answers[-1].request_id == "r050"
+    assert session.opened["r050"] == "TAB-again"
+    assert session.answered("r050")
+    assert not session.answered("r999")
     assert len(session.answers) == MAX_TAB_REQUESTS
     # The five answered first are the ones gone; the newest stays.
     kept = {each.request_id for each in session.answers}

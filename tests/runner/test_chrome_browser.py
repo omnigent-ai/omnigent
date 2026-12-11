@@ -1674,19 +1674,31 @@ async def test_a_request_asked_while_another_connection_writes_its_answer_opens_
     monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
     monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 0.1)
     state_file = tmp_path / "state.json"
+    # Tries to take the request file's lock, each still taking the real one.
+    request_lock = str(tab_requests_path(state_file)) + ".lock"
+    tries: list[float] = []
+
+    class _WatchedLock(FileLock):
+        def acquire(self, *args: Any, **kwargs: Any) -> Any:
+            if self.lock_file == request_lock:
+                tries.append(chrome_browser_state._LOCK_TIMEOUT_S)
+            return super().acquire(*args, **kwargs)
+
+    monkeypatch.setattr(chrome_browser_state, "FileLock", _WatchedLock)
     chrome = _FakeChrome(created_id="page-2")
     first, first_task = await _start_owned(chrome, state_file, "session-flush")
     held = _hold_request_file(state_file)
     try:
         first.say(type="new_tab", request_id="r1")
         await poll_until_async(lambda: chrome.sent("Target.createTarget"), timeout_s=5)
-        await _settle()
-        # Writes now wait for the lock rather than give up: the first connection's clock is
-        # mid-write of the kept answer when another connection asks for it.
-        monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 5.0)
-        await asyncio.sleep(0.1)
+        # Writes now wait for the lock rather than give up: once the first connection's clock
+        # is waiting to write the kept answer, another connection asks for it.
+        monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 3.0)
+        await poll_until_async(lambda: 3.0 in tries, timeout_s=5)
         other = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
-        second, second_task = await _start_owned(other, state_file, "session-flush")
+        second, second_task = await _start(
+            other, ownership=TabOwnership("session-flush", state_file)
+        )
         second.say(type="new_tab", request_id="r1")
         await _settle()
     finally:

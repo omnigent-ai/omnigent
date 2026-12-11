@@ -497,6 +497,19 @@ export function useChromeBrowserTab(conversationId: string) {
         if (report.firstOfConnection) {
           const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
           const lostAll = saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
+          // A new connection shows whichever tab the host attached first, which needn't be the
+          // one the rail showed, as after the pane was hidden: the rail asks for that one back,
+          // unless the user has asked for another since.
+          const showingNew = opening.some((tab) => tab.show && !tab.cancelled);
+          if (
+            pick === null &&
+            !showingNew &&
+            previous.shown !== null &&
+            previous.shown !== report.shownTabId &&
+            listed.has(previous.shown)
+          ) {
+            pick = previous.shown;
+          }
           // Sent on an earlier connection, unanswered: asked again by the same id, which opens
           // no second tab. A refused page is tried again below. One taken off the rail isn't
           // asked again, but is kept until an answer says which tab to close, however late.
@@ -543,7 +556,11 @@ export function useChromeBrowserTab(conversationId: string) {
               failed: false,
               restoreId: tab.id,
             }));
-            opening = [...opening.map((tab) => ({ ...tab, show: false })), ...reopening];
+            // A new tab the user asked for since stays the one shown; else the page shown before.
+            const userShown = opening.some((tab) => tab.show && !tab.cancelled);
+            opening = userShown
+              ? [...opening, ...reopening.map((tab) => ({ ...tab, show: false }))]
+              : [...opening.map((tab) => ({ ...tab, show: false })), ...reopening];
             resend.push(...reopening);
             // The host's blank tab stood in for the lost ones; a blank tab the user asked for
             // stays.

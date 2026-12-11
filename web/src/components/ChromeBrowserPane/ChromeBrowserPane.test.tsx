@@ -2570,6 +2570,38 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
         1,
       );
       expect(socket(1).sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "b9" }]);
+
+      // Every answer in, the new tab the user asked for is the one shown, not a restored page.
+      const n1 = { id: "n1", title: "Home", url: "https://example.com/" };
+      const n2 = { id: "n2", title: "Docs", url: "https://example.org/" };
+      const u1 = { id: "u1", title: "about:blank", url: "about:blank" };
+      answer(0, "u1");
+      answer(3, "n2");
+      await receive(stateOn("n2", [n1, n2, u1]), 1);
+      expect(results).toEqual([{ ok: true }]);
+      expect(rail?.selectedTabId).toBe("u1");
+      expect(socket(1).sentOfType("select_tab").at(-1)).toEqual({ type: "select_tab", id: "u1" });
+    });
+
+    it("shows the tab picked while the pane was hidden, though the host attaches another first", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      const view = render(<Rail />);
+      await connect();
+      act(() => rail?.select("t2"));
+      await receive(stateOn("t2"));
+      expect(rail?.pickedTabId).toBeNull();
+
+      // Off to another rail tab, and back by clicking the Chrome tab that was on screen.
+      view.rerender(<Rail shown={false} />);
+      act(() => rail?.select("t2"));
+      view.rerender(<Rail />);
+      // The new connection attaches the first tab.
+      await connect(FakeWebSocket.instances.length - 1);
+
+      const last = FakeWebSocket.instances.length - 1;
+      expect(socket(last).sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t2" }]);
+      await receive(stateOn("t2"), last);
+      expect(rail?.selectedTabId).toBe("t2");
     });
 
     it("turns down a new tab asked for once the pane has stopped dialing", async () => {
