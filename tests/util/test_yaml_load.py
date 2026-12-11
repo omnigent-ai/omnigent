@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,7 @@ _LOADERS = [yaml.SafeLoader, _ConfigYamlLoader, _OmnigentYamlLoader]
 _LOADER_IDS = ["SafeLoader", "_ConfigYamlLoader", "_OmnigentYamlLoader"]
 
 requires_libyaml = pytest.mark.skipif(
-    not hasattr(yaml, "CSafeLoader"), reason="PyYAML was built without libyaml"
+    yaml_load._LibYamlParser is None, reason="PyYAML was built without libyaml"
 )
 
 
@@ -53,7 +55,9 @@ def test_examples_parse_the_same_as_the_pure_python_loader(
 @pytest.mark.parametrize("loader", [_ConfigYamlLoader, _OmnigentYamlLoader])
 def test_spec_loaders_keep_their_narrowed_booleans(loader: type[yaml.SafeLoader]) -> None:
     twin = yaml_load._libyaml_twin(loader)
-    assert twin is not None and issubclass(twin, yaml.CSafeLoader)
+    libyaml_parser = yaml_load._LibYamlParser
+    assert twin is not None and libyaml_parser is not None
+    assert issubclass(twin, libyaml_parser)
     text = "on: [tool_call]\noff: yes\nenabled: true\nstrict: False\nmode: no\n"
     assert yaml_load.load(text, loader) == {
         "on": ["tool_call"],
@@ -97,8 +101,78 @@ def test_a_file_that_fails_to_parse_is_reread_from_its_start(tmp_path: Path) -> 
     assert str(path) in str(fast.value)
 
 
+# Edge-case documents: each must give the pure-Python loader's value, or its
+# exact error. Tabs and libyaml rejections take the pure-Python loader itself.
+_EDGE_DOCUMENTS = [
+    "a: !\n",
+    "a: ! ''\n",
+    "a: !\nb: [1, !]\n",
+    "a:\t1\n",
+    "a:\n\tb: 1\n",
+    "key: value\twith tab\n",
+    "a: [1, 2\n",
+    "a: {b: 1\n",
+    "a: 1\n b: 2\n",
+    "- a\nb: 1\n",
+    "a: *missing\n",
+    "a: &x 1\nb: *x\n",
+    "? complex\n: key\n",
+    "a: 'unterminated\n",
+    "%YAML 1.1\n---\na: 1\n",
+    "",
+    "# only a comment\n",
+]
+
+
+def _outcome(load: object) -> str:
+    """The ``repr`` of a parse result, or its exception's type and message."""
+    try:
+        return repr(load())  # type: ignore[operator]
+    except yaml.YAMLError as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+@requires_libyaml
+@pytest.mark.parametrize("loader", _LOADERS, ids=_LOADER_IDS)
+@pytest.mark.parametrize("text", _EDGE_DOCUMENTS)
+def test_edge_documents_match_the_pure_python_value_or_error(
+    text: str, loader: type[yaml.SafeLoader]
+) -> None:
+    assert _outcome(lambda: yaml_load.load(text, loader)) == _outcome(
+        lambda: yaml.load(text, Loader=loader)
+    )
+
+
+@requires_libyaml
+def test_a_deeply_nested_document_is_rejected_without_crashing() -> None:
+    # Composing natively, libyaml overflowed its stack on this and killed the process.
+    script = """
+import threading
+from omnigent.spec.parser import _ConfigYamlLoader
+from omnigent.util import yaml_load
+
+outcome = []
+
+def parse():
+    try:
+        yaml_load.load("[" * 60_000 + "]" * 60_000, _ConfigYamlLoader)
+        outcome.append("parsed")
+    except RecursionError:
+        outcome.append("rejected")
+
+worker = threading.Thread(target=parse)
+worker.start()
+worker.join()
+print(outcome[0])
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "rejected"), done.stderr[-2000:]
+
+
 def test_without_libyaml_the_pure_python_loader_parses(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(yaml_load, "_LIBYAML_SAFE_LOADER", None)
+    monkeypatch.setattr(yaml_load, "_LibYamlParser", None)
     yaml_load._libyaml_twin.cache_clear()
     try:
         assert yaml_load._libyaml_twin(_ConfigYamlLoader) is None
