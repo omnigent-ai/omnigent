@@ -19,7 +19,12 @@ from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, curre
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import ticket_store, tickets
-from omnigent.factory.board_scan import MERGE_CHECKS_PER_TICK, SYSTEM_ACTOR, reminder_id
+from omnigent.factory.board_scan import (
+    MERGE_CHECKS_PER_TICK,
+    SYSTEM_ACTOR,
+    SYSTEM_MESSAGE_PREFIX,
+    reminder_id,
+)
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.ticket_store import NOTIFICATION_QUEUED, EventActor
@@ -1161,6 +1166,8 @@ class _GitHub:
             200,
             json={
                 "state": "open" if state == "open" else "closed",
+                "title": "PR title read with the owner's token",
+                "body": "PR body read with the owner's token",
                 "merged_at": merged_at,
                 "draft": False,
                 "head": {"sha": "a" * 40},
@@ -1215,8 +1222,15 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(sc
     await board.worker._board_scan.maybe_scan(leased=False)
     reminders = _reminders(board, project, ticket)
     assert len(reminders) == 1
-    assert _PR.format(7) in reminders[0].payload["text"]
-    assert "approved SHA" in reminders[0].payload["text"]
+    stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
+    assert stored is not None
+    # Only the ticket's own number and title, the URL and that it merged; nothing else
+    # read with the owner's token reaches project members.
+    assert reminders[0].payload["text"] == (
+        f'{SYSTEM_MESSAGE_PREFIX}T-{stored.number} "{stored.title}": PR {_PR.format(7)} merged. '
+        "Before closing, confirm its merged head matches this ticket's approved SHA and "
+        "that nothing else on the ticket is still open."
+    )
     await board.worker.run_pass()
     woken = [turn for turn in board.sent.turns if _PR.format(7) in turn.text]
     assert [turn.session_id for turn in woken] == [role.active_session_id]
@@ -1330,6 +1344,40 @@ async def test_a_ticket_with_many_links_reads_each_in_turn(scan_board, github):
         await board.worker._board_scan.maybe_scan(leased=False)
         clock.now += 61
     assert all(fake.pull_reads[number] == 1 for number in range(1, 12))
+
+
+@pytest.mark.asyncio
+async def test_a_refused_token_pauses_the_accounts_merge_checks(scan_board, github):
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    _in_review(board, project, role, [7])
+    _in_review(board, project, role, [8])
+    fake = _GitHub({7: "limited", 8: "limited"}, clock)
+    board.worker = _scanner(board, clock, fake)
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert sum(fake.pull_reads.values()) == 1  # The refusal stops the rest of the batch.
+    for _ in range(2):
+        clock.now += 400  # Past each PR's five-minute re-read, inside the pause.
+        await board.worker._board_scan.maybe_scan(leased=False)
+    assert sum(fake.pull_reads.values()) == 1
+    clock.now += 400
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert sum(fake.pull_reads.values()) > 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["closed", "merged-long-ago"])
+async def test_a_settled_pull_request_is_read_once(scan_board, github, state):
+    board, clock = scan_board
+    project = board.project()
+    _in_review(board, project, board.role(project, "Engineer"), [7])
+    fake = _GitHub({7: state}, clock)
+    board.worker = _scanner(board, clock, fake)
+    for _ in range(3):
+        await board.worker._board_scan.maybe_scan(leased=False)
+        clock.now += 400
+    assert fake.pull_reads[7] == 1
 
 
 @pytest.mark.asyncio

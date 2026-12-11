@@ -51,6 +51,18 @@ _PAUSE_MAX_S = 3600.0
 _cache: WorkspaceScopedCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
 )
+#: How long an account's merge-check reads stop after GitHub refuses its token.
+ACCOUNT_PAUSE_S = 900.0
+#: Settled PRs remembered so merge checks never read them again; about 100 bytes each.
+SETTLED_MAX = 4096
+# Until when each account's merge-check reads are paused, on the caller's clock.
+_account_paused_until: WorkspaceScopedCache[str, float] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
+# PRs closed unmerged or merged long ago, whose state a merge check no longer needs.
+_settled: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=SETTLED_MAX)
+)
 # Until when GitHub has refused the server's reads without credentials, in epoch seconds.
 # The allowance is the server's own, whichever workspace spent it.
 _public_paused_until = 0.0
@@ -120,12 +132,42 @@ def _pause_public(response: httpx.Response) -> None:
     _public_paused_until = max(_public_paused_until, min(until, now + _PAUSE_MAX_S))
 
 
+def account_paused(scope: str, now: float) -> bool:
+    """Whether merge checks for *scope*'s account are paused at *now*."""
+    return now < _account_paused_until.get(scope, float("-inf"))
+
+
+def _pause_account(scope: str, response: httpx.Response, now: float) -> None:
+    try:
+        retry_after = float(response.headers.get("retry-after", "0"))
+    except ValueError:
+        retry_after = 0.0
+    pause = min(max(ACCOUNT_PAUSE_S, retry_after), _PAUSE_MAX_S)
+    _account_paused_until[scope] = max(_account_paused_until.get(scope, now), now + pause)
+
+
+def is_settled(url: str) -> bool:
+    """Whether *url* last read as closed unmerged or merged long ago."""
+    return _settled.get(url, False)
+
+
+def mark_settled(url: str) -> None:
+    """Remember that a merge check never needs to read *url* again."""
+    _settled[url] = True
+
+
 def _client_fetch(
-    client: httpx.AsyncClient, token: str | None, *, public_fallback: bool = True
+    client: httpx.AsyncClient,
+    token: str | None,
+    *,
+    public_fallback: bool = True,
+    paused_scope: str | None = None,
+    now: Callable[[], float] = time.monotonic,
 ) -> Fetch:
     """Read paths as *token*'s account, then without credentials when it can't see them.
 
-    With *public_fallback* off, it never reads without credentials.
+    With *public_fallback* off, it never reads without credentials. With *paused_scope*,
+    a 403 or 429 on the token pauses that account's reads for :data:`ACCOUNT_PAUSE_S`.
     """
     accept = {"Accept": "application/vnd.github+json"}
     reads = asyncio.Semaphore(_CONCURRENT_READS)
@@ -135,6 +177,8 @@ def _client_fetch(
             # Checked as each read starts, so reads queued behind a refused one don't go out.
             if public and time.time() < _public_paused_until:
                 raise GitHubReadError(path, reason="rate_limited")
+            if not public and paused_scope is not None and account_paused(paused_scope, now()):
+                raise GitHubReadError(path, reason="rate_limited")
             try:
                 response = await client.get(path, headers=headers)
             except httpx.TimeoutException as exc:
@@ -143,6 +187,8 @@ def _client_fetch(
                 return None
         if public and _rate_limited(response):
             _pause_public(response)
+        if not public and paused_scope is not None and response.status_code in (403, 429):
+            _pause_account(paused_scope, response, now())
         return response
 
     async def fetch(path: str) -> Any:
@@ -303,6 +349,7 @@ async def pull_request_statuses(
     deadline_s: float = STATUS_DEADLINE_S,
     checks: bool = True,
     public_fallback: bool = True,
+    pause_account: bool = False,
 ) -> list[dict[str, Any]]:
     """The live status or unavailability of each GitHub PR at *urls*, in order.
 
@@ -323,6 +370,8 @@ async def pull_request_statuses(
     :param transport: The GitHub API's HTTP transport (tests); ``None`` uses the network.
     :param deadline_s: Longest the whole batch reads, in seconds.
     :param public_fallback: Whether the default fetch may retry without credentials.
+    :param pause_account: Whether a 403 or 429 on *token* pauses *scope*'s reads, on
+        the *now* clock; see :func:`account_paused`.
     """
     if not urls:
         return []
@@ -333,7 +382,13 @@ async def pull_request_statuses(
             return await pull_request_statuses(
                 urls,
                 scope=scope,
-                fetch=_client_fetch(client, token, public_fallback=public_fallback),
+                fetch=_client_fetch(
+                    client,
+                    token,
+                    public_fallback=public_fallback,
+                    paused_scope=scope if pause_account else None,
+                    now=now,
+                ),
                 now=now,
                 deadline_s=deadline_s,
                 checks=checks,
@@ -368,4 +423,6 @@ def clear_cache() -> None:
     """Forget cached statuses and any rate-limit pause (tests)."""
     global _public_paused_until
     _cache.clear()
+    _account_paused_until.clear()
+    _settled.clear()
     _public_paused_until = 0.0

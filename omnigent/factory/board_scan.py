@@ -502,6 +502,8 @@ class BoardScan:
         if credential == github_pr_status.PUBLIC_SCOPE:
             # Unauthenticated reads would spend the ticket page's shared hourly allowance.
             return 0
+        if github_pr_status.account_paused(credential, self._monotonic()):
+            return 0
         scope = (workspace, project.id)
         page = await asyncio.to_thread(
             self._runtime.tickets.scan_ticket_page,
@@ -557,6 +559,7 @@ class BoardScan:
                     ((event.position, event.payload) for event in outputs), 20
                 )
                 if github_pr_status.is_github_pull_request(url)
+                and not github_pr_status.is_settled(url)
                 and (*scope, ticket.id, url) not in self._merge_reminded
                 and now - self._merge_read_at.get((credential, url), -MERGE_REREAD_SECONDS)
                 >= MERGE_REREAD_SECONDS
@@ -587,6 +590,8 @@ class BoardScan:
                 deadline_s=MERGE_READ_DEADLINE_S,
                 checks=False,
                 public_fallback=False,
+                pause_account=True,
+                now=self._monotonic,
             )
         except Exception:
             _logger.warning("Board scan could not read pull request state", exc_info=True)
@@ -597,9 +602,13 @@ class BoardScan:
         fresh: dict[str, Ticket] = {}
         links = Counter(ticket.id for listed in pending.values() for ticket in listed)
         for status in statuses:
-            if status.get("state") != "MERGED" or not self._recent(status.get("merged_at")):
-                continue
             url = status["url"]
+            state = status.get("state")
+            recent = state == "MERGED" and self._recent(status.get("merged_at"))
+            if state == "CLOSED" or (state == "MERGED" and not recent):
+                github_pr_status.mark_settled(url)
+            if not recent:
+                continue
             for listed in pending.get(url, []):
                 # A reminder written this pass moves the ticket's snapshot on.
                 ticket = fresh.get(listed.id, listed)
