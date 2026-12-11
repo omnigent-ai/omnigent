@@ -1248,9 +1248,11 @@ function FileViewerBody({
     if (project && (projectReadDenied || readRecoveryPending)) return;
     const commentId = initialCommentIdRef.current;
     if (!commentId || (fileQuery.data === undefined && !(project && projectFallback))) return;
-    const comment = (project ? [...openComments, ...addressedComments] : openComments).find(
+    let comment = (project ? [...openComments, ...addressedComments] : openComments).find(
       (c) => c.id === commentId,
     );
+    if (!comment && project && unanchoredIds.has(commentId))
+      comment = allComments.find((candidate) => candidate.id === commentId);
     if (!comment) {
       if (!project || !open || !projectPaging) return;
       setLinkedCommentStatus("Finding linked comment…");
@@ -1282,6 +1284,8 @@ function FileViewerBody({
     readRecoveryPending,
     openComments,
     addressedComments,
+    allComments,
+    unanchoredIds,
     linkedCommentId,
     project?.commentActivation,
     open,
