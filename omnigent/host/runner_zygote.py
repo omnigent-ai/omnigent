@@ -438,11 +438,16 @@ def prestart_runner_zygote() -> None:
 
     Called as early as a host process knows it will serve, so the zygote's
     import of the runner graph overlaps the host's own imports and startup
-    round trips. A failed start is left for the host to retry at first launch.
-    A zygote nobody claims exits with this process, when its socket closes.
+    round trips. With one usable CPU that import would instead take the CPU
+    from the host and bring it online later, so nothing starts here and the
+    host starts its own zygote once it runs. A failed start is left for the
+    host to retry at first launch. A zygote nobody claims exits with this
+    process, when its socket closes.
     """
     global _prestarted_zygote
     if _prestarted_zygote is not None or not runner_zygote_enabled():
+        return
+    if _proc.usable_cpu_count() < 2:
         return
     zygote = _prestarted_zygote = ZygoteManager()
 
@@ -456,7 +461,8 @@ def prestart_runner_zygote() -> None:
 def claim_prestarted_runner_zygote() -> ZygoteManager | None:
     """Hand over the zygote begun by :func:`prestart_runner_zygote`, starting one now if none.
 
-    :returns: The manager for the host to adopt, or ``None`` when the zygote is disabled.
+    :returns: The manager for the host to adopt, or ``None`` when the zygote is
+        disabled or one usable CPU leaves its start to the host.
     """
     global _prestarted_zygote
     prestart_runner_zygote()

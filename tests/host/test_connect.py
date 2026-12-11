@@ -11148,6 +11148,13 @@ def test_startup_begins_the_zygote_before_the_host_exists(
     # The zygote is POSIX-only; pin the platform so the handoff runs everywhere.
     monkeypatch.setattr(runner_zygote, "IS_POSIX", True)
     monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "1")
+    # One usable CPU: nothing starts early either, and the host is left to build its own.
+    monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 1)
+    runner_zygote.prestart_runner_zygote()
+    assert runner_zygote.claim_prestarted_runner_zygote() is None
+    assert zygotes == []
+
+    monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 2)
     runner_zygote.prestart_runner_zygote()
     _patch_connect(monkeypatch, _ConnectSpy([asyncio.CancelledError()]))
     run_host_process(
