@@ -611,6 +611,11 @@ bool BrowserClient::GetAuthCredentials(CefRefPtr<CefBrowser>, const CefString& o
 void BrowserClient::RequestAuth(std::string origin, bool is_proxy, std::string host, int port,
                                 std::string realm, std::string scheme,
                                 CefRefPtr<CefAuthCallback> callback) {
+  const auto& config = Host::Get().config();
+  if (is_proxy && config.proxy_port != 0 && host == "127.0.0.1" && port == config.proxy_port) {
+    callback->Continue("owl", config.proxy_password);
+    return;
+  }
   if (!ClientHandlesPrompts() || close_requested_) {
     callback->Cancel();
     Blocked("HTTP authentication", host + ":" + std::to_string(port) + " realm " + realm);

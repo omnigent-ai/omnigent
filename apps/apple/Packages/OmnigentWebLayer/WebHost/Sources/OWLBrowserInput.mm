@@ -382,6 +382,12 @@ void BrowserClient::InstallPageBridge() {
 void BrowserClient::OnDevToolsEvent(CefRefPtr<CefBrowser>, const CefString& method,
                                     const void* params, size_t params_size) {
   const std::string name = method.ToString();
+  if (Host::Get().config().proxy_port != 0 &&
+      (name == "Page.fileChooserOpened" || name == "Page.frameNavigated" || name == "Input.dragIntercepted") &&
+      params && params_size <= 4 * 1024 * 1024) {
+    Emit(OWLMessageKindPageDebuggerEvent, Encoder().String(OWLFieldMethod, name).String(
+        OWLFieldJSON, std::string(static_cast<const char*>(params), params_size)));
+  }
   if (name == "Input.dragIntercepted") {
     if (Host::Get().config().client_minor >= OWL_PROTOCOL_MINOR_AGENT_DRAG) {
       // An oversized payload is refused on the client, without putting its contents on the wire.

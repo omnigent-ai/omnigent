@@ -253,6 +253,11 @@ extension Session {
     if fields.string(.token) != token {
       return .handshakeFailed("The host presented the wrong token.")
     }
+    if configuration.loopbackProxy != nil,
+      (fields.u64(.protocolMinor) ?? 0) < UInt64(OWL_PROTOCOL_MINOR_LOOPBACK_PROXY)
+    {
+      return .handshakeFailed("The host does not support the required browser proxy.")
+    }
     if fields.u64(.hostPID) != UInt64(hostPID) {
       return .handshakeFailed("The host reported a different process ID.")
     }
@@ -268,6 +273,9 @@ extension Session {
       .bool(.useMockKeychain, configuration.useMockKeychain)
       .bool(.disableSandbox, configuration.disableSandbox)
       .u64(.renderMode, requestedMode.wireValue.rawValue)
+    if let proxy = configuration.loopbackProxy {
+      ack = ack.u64(.proxyPort, UInt64(proxy.port)).string(.proxyPassword, proxy.password)
+    }
     if let locale = configuration.locale {
       ack = ack.string(.locale, locale)
     }
