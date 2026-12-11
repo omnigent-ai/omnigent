@@ -9,6 +9,7 @@ spec's guardrails and returns the correct verdict.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import patch
@@ -18,6 +19,10 @@ import pytest
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.agent import Agent, LoadedAgent
 from omnigent.entities.conversation import FunctionCallData
+from omnigent.policies.shell_approval import (
+    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+    SHELL_COMMAND_MAX_CHARS,
+)
 from omnigent.policies.types import EvaluationContext, PolicyAction, PolicyResult
 from omnigent.server.routes._sessions.orchestration import (
     _evaluate_policy_with_fresh_engine,
@@ -350,7 +355,9 @@ async def test_pending_verdict_registers_elicitation():
     conv_store = _FakeConversationStore()
     agent_store = _FakeAgentStore(agent=_make_agent())
     conv = conv_store.get_conversation("sess_1")
-    body = _make_function_call_body()
+    body = _make_function_call_body(
+        arguments='{"command": "git push", "description": "Publish the fix"}'
+    )
 
     spec = _make_spec_no_guardrails()
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
@@ -366,7 +373,7 @@ async def test_pending_verdict_registers_elicitation():
     with (
         patch(_CACHE_PATCH) as mock_cache,
         patch(_ENGINE_PATCH) as mock_build,
-        patch(_STREAM_PATCH),
+        patch(_STREAM_PATCH) as mock_stream,
     ):
         mock_cache.return_value.load.return_value = loaded
         mock_engine = mock_build.return_value
@@ -391,9 +398,50 @@ async def test_pending_verdict_registers_elicitation():
     # the runner's park honors it; without it the runner falls back to
     # its hard-coded 120s default regardless of the spec.
     assert result["ask_timeout"] == 30
+    # The shell call's card carries the exact command and the agent's stated purpose.
+    [(_session, event)] = [call.args for call in mock_stream.publish.call_args_list]
+    assert event["params"]["shell_command"] == {
+        "command": "git push",
+        "command_truncated": False,
+        "purpose": "Publish the fix",
+        "cwd": None,
+        "other_arguments": {},
+    }
     # Approval state lives on the runner (in-memory dict), not
     # the task store. The server just publishes the SSE event.
     # No pending_tool_call row is created.
+
+
+@pytest.mark.asyncio
+async def test_ask_on_a_command_too_long_to_show_is_denied():
+    """A shell ASK the card can't show in full is denied, never approved unseen."""
+    conv_store = _FakeConversationStore()
+    agent_store = _FakeAgentStore(agent=_make_agent())
+    conv = conv_store.get_conversation("sess_1")
+    command = "git push && echo " + "x" * SHELL_COMMAND_MAX_CHARS
+    body = _make_function_call_body(arguments=json.dumps({"command": command}))
+    ask_result = PolicyResult(
+        action=PolicyAction.ASK, reason="Requires user approval", deciding_policies=["approve"]
+    )
+
+    async def _eval(_ctx: Any) -> PolicyResult:
+        return ask_result
+
+    with (
+        patch(_CACHE_PATCH) as mock_cache,
+        patch(_ENGINE_PATCH) as mock_build,
+        patch(_STREAM_PATCH) as mock_stream,
+    ):
+        mock_cache.return_value.load.return_value = LoadedAgent(
+            spec=_make_spec_no_guardrails(), workdir="/tmp/fake"
+        )
+        mock_build.return_value.evaluate = _eval
+        result = await _evaluate_tool_call_policy(
+            "sess_1", conv, body, conv_store, agent_store, None
+        )
+
+    assert result == {"verdict": "deny", "reason": SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE}
+    mock_stream.publish.assert_not_called()
 
 
 @pytest.mark.asyncio

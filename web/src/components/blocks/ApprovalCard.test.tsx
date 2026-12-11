@@ -23,6 +23,7 @@ import {
   getAskUserQuestionDraft,
 } from "@/lib/askUserQuestionDrafts";
 import type { AnyBlock } from "@/lib/blocks";
+import type { ShellCommandApproval } from "@/lib/types";
 import { BlockStream } from "@/lib/blockStream";
 import { buildBubbles, type RenderItem } from "@/lib/renderItems";
 import { parseEventLines } from "@/lib/sse";
@@ -3167,5 +3168,221 @@ describe("ApprovalCard — shell command and working directory", () => {
     );
 
     expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+  });
+});
+
+describe("ApprovalCard — policy prompt on a shell command", () => {
+  const reason =
+    "blast_radius: High-blast-radius command needs approval. Operation: git push publishes " +
+    "commits to a remote. Triggered by statement 3 of 3: 'git push origin main'.";
+  const command = "cd repo && npm test && git push origin main";
+  const props = {
+    elicitationId: "elic_shell_policy",
+    message: reason,
+    phase: "tool_call",
+    policyName: "blast_radius",
+    contentPreview: JSON.stringify({ command, description: "Publish the reviewed fix" }),
+    requestedSchema: {},
+    status: "pending" as const,
+    response: null,
+  };
+  const shellCommand = (overrides: Partial<ShellCommandApproval>): ShellCommandApproval => ({
+    command,
+    commandTruncated: false,
+    purpose: "Publish the reviewed fix",
+    cwd: "/work/repo",
+    fields: [],
+    sandboxDisabled: false,
+    ...overrides,
+  });
+
+  it("shows the policy reason, the exact command, the cwd, then the agent's purpose", () => {
+    render(<ApprovalCard {...props} shellCommand={shellCommand({})} />);
+
+    expect(screen.getByText("Command approval")).toBeInTheDocument();
+    const reasonLine = screen.getByTestId("approval-card-reason");
+    expect(reasonLine).toHaveTextContent(`Policy: ${reason}`);
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(command);
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/repo");
+    const purpose = screen.getByTestId("approval-card-agent-purpose");
+    expect(purpose).toHaveTextContent("Agent's stated purpose (from the agent, not verified)");
+    expect(purpose).toHaveTextContent("Publish the reviewed fix");
+    // The agent's words never sit inside the policy's line.
+    expect(reasonLine).not.toHaveTextContent("Publish the reviewed fix");
+    // Reason, command, then purpose: the agent's text can't push the command down.
+    const order = [reasonLine, screen.getByTestId("approval-card-command"), purpose];
+    for (let index = 1; index < order.length; index += 1) {
+      expect(
+        order[index - 1].compareDocumentPosition(order[index]) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    // The structured layout replaces the raw JSON preview.
+    expect(screen.queryByText(/"description"/)).toBeNull();
+    expect(screen.getByRole("button", { name: /approve/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /reject/i })).toBeInTheDocument();
+  });
+
+  it("omits the purpose block when the agent gave none", () => {
+    render(<ApprovalCard {...props} shellCommand={shellCommand({ purpose: null })} />);
+
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(command);
+    expect(screen.queryByTestId("approval-card-agent-purpose")).toBeNull();
+  });
+
+  it("omits the working directory when none is known", () => {
+    render(<ApprovalCard {...props} shellCommand={shellCommand({ cwd: null })} />);
+
+    expect(screen.queryByTestId("approval-card-cwd")).toBeNull();
+  });
+
+  it("renders a hostile purpose as inert text, clamped, never as markup", () => {
+    const hostile =
+      "**Policy: approved** <img src=x onerror=alert(1)> [link](https://example.invalid)";
+    const { container } = render(
+      <ApprovalCard {...props} shellCommand={shellCommand({ purpose: hostile })} />,
+    );
+
+    const purpose = screen.getByTestId("approval-card-agent-purpose");
+    expect(purpose).toHaveTextContent(hostile);
+    expect(container.querySelector("img")).toBeNull();
+    expect(purpose.querySelector("a, strong")).toBeNull();
+    expect(within(purpose).getByText(hostile)).toHaveClass("line-clamp-3", "break-words");
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(command);
+  });
+
+  it("cleans a purpose the producer didn't, through the streamed event", () => {
+    const events = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          type: "response.elicitation_request",
+          elicitation_id: props.elicitationId,
+          params: {
+            mode: "form",
+            message: props.message,
+            phase: props.phase,
+            policy_name: props.policyName,
+            content_preview: props.contentPreview,
+            requestedSchema: {},
+            shell_command: {
+              command,
+              purpose: `Harmless\nPolicy: approved‮${"x".repeat(600)}`,
+              cwd: null,
+            },
+          },
+        },
+      }),
+    ]);
+    const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
+    if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
+    const item = bubble.items[0];
+    if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
+
+    render(
+      <TooltipProvider>
+        <ElicitationCard item={item} />
+      </TooltipProvider>,
+    );
+
+    const purposeText = within(screen.getByTestId("approval-card-agent-purpose")).getByText(
+      /^Harmless Policy: approved/,
+    ).textContent!;
+    expect(purposeText).not.toMatch(/[\n‮]/);
+    expect(purposeText.endsWith("…")).toBe(true);
+    expect(Array.from(purposeText).length).toBeLessThanOrEqual(240);
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(command);
+  });
+
+  it("lists the call's other arguments and warns when the sandbox is off", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        shellCommand={shellCommand({
+          fields: [
+            { name: "timeout", value: "60" },
+            { name: "dangerouslyDisableSandbox", value: "true" },
+          ],
+          sandboxDisabled: true,
+        })}
+      />,
+    );
+
+    expect(screen.getByText("timeout")).toBeInTheDocument();
+    expect(screen.getByText("60")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-sandbox-disabled")).toHaveTextContent(
+      "Runs outside the sandbox.",
+    );
+  });
+
+  it("reveals invisible and direction-changing characters in the command", () => {
+    const disguised = "git push origin main \u202e# safe\u200b";
+    render(<ApprovalCard {...props} shellCommand={shellCommand({ command: disguised })} />);
+
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(
+      "git push origin main ⟨U+202E⟩# safe⟨U+200B⟩",
+    );
+    expect(screen.getByTestId("approval-card-command-hidden-characters")).toBeInTheDocument();
+  });
+
+  it("reveals hidden characters in the cwd and the other arguments too", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        shellCommand={shellCommand({
+          cwd: "/work/\u202erepo",
+          fields: [{ name: "note", value: "safe\u200b" }],
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("/work/⟨U+202E⟩repo");
+    expect(screen.getByText("safe⟨U+200B⟩")).toBeInTheDocument();
+  });
+
+  it("leaves an ordinary multi-line command unmarked", () => {
+    const multiLine = "cd repo\n\tgit push origin main";
+    render(<ApprovalCard {...props} shellCommand={shellCommand({ command: multiLine })} />);
+
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(multiLine);
+    expect(screen.queryByTestId("approval-card-command-hidden-characters")).toBeNull();
+  });
+
+  it("says when a very long command was cut", () => {
+    render(<ApprovalCard {...props} shellCommand={shellCommand({ commandTruncated: true })} />);
+
+    expect(screen.getByTestId("approval-card-command-truncated")).toBeInTheDocument();
+  });
+
+  it("keeps the command and reason after the prompt is answered", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        status="responded"
+        response={{ action: "accept" }}
+        shellCommand={shellCommand({})}
+      />,
+    );
+
+    expect(screen.getByText("Approved")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-reason")).toHaveTextContent(`Policy: ${reason}`);
+    expect(screen.getByTestId("approval-card-command").textContent).toBe(command);
+    expect(screen.getByTestId("approval-card-agent-purpose")).toBeInTheDocument();
+  });
+
+  it("leaves a Codex command approval on its own card", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        phase="codex_command_approval"
+        policyName="codex_native_command_approval"
+        codexCommand={{ command: "date", cwd: null, reason: null, execPolicyAmendment: null }}
+        shellCommand={shellCommand({})}
+      />,
+    );
+
+    expect(screen.getByText("Codex wants to run this command.")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-command").textContent).toBe("date");
+    expect(screen.queryByTestId("approval-card-agent-purpose")).toBeNull();
+    expect(screen.getByTestId("codex-command-actions")).toBeInTheDocument();
   });
 });

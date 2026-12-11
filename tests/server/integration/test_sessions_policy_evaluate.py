@@ -34,7 +34,11 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.runtime import get_caps, session_stream
+from omnigent.policies.shell_approval import (
+    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+    SHELL_COMMAND_MAX_CHARS,
+)
+from omnigent.runtime import get_caps, pending_elicitations, session_stream
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
@@ -841,6 +845,24 @@ async def test_evaluate_falls_back_to_request_user_id_when_no_turn_actor(
 # ── Native ASK gate (URL-based elicitation) ──────────────────
 
 
+async def _drain_elicitation_event(session_id: str, *, timeout_s: float = 5.0) -> dict[str, Any]:
+    """
+    Block on the session SSE stream until a
+    ``response.elicitation_request`` arrives; return the event.
+
+    :param session_id: Session to subscribe to.
+    :param timeout_s: Max seconds to wait before failing the test.
+    :returns: The published event, with a non-empty ``elicitation_id``.
+    """
+    async with asyncio.timeout(timeout_s):
+        async for event in session_stream.subscribe(session_id):
+            if event.get("type") == "response.elicitation_request":
+                eid = event.get("elicitation_id")
+                assert isinstance(eid, str) and eid, f"missing id: {event!r}"
+                return event
+    raise AssertionError("subscribe loop ended without an elicitation event")
+
+
 async def _drain_elicitation_id(session_id: str, *, timeout_s: float = 5.0) -> str:
     """
     Block on the session SSE stream until a
@@ -850,13 +872,8 @@ async def _drain_elicitation_id(session_id: str, *, timeout_s: float = 5.0) -> s
     :param timeout_s: Max seconds to wait before failing the test.
     :returns: The published ``elicitation_id``.
     """
-    async with asyncio.timeout(timeout_s):
-        async for event in session_stream.subscribe(session_id):
-            if event.get("type") == "response.elicitation_request":
-                eid = event.get("elicitation_id")
-                assert isinstance(eid, str) and eid, f"missing id: {event!r}"
-                return eid
-    raise AssertionError("subscribe loop ended without an elicitation event")
+    event = await _drain_elicitation_event(session_id, timeout_s=timeout_s)
+    return event["elicitation_id"]
 
 
 def _patch_default_policies(monkeypatch: pytest.MonkeyPatch, fn_path: str) -> None:
@@ -1014,16 +1031,33 @@ async def test_tool_call_ask_holds_gate_and_returns_allow_on_accept(
 
     # The evaluate POST parks until the verdict arrives — run it
     # concurrently and learn the elicitation id from the stream.
-    drain = asyncio.create_task(_drain_elicitation_id(session_id))
+    drain = asyncio.create_task(_drain_elicitation_event(session_id))
     await asyncio.sleep(0.05)
+    command = "cd repo && git push origin main"
+    request_body = _tool_call_request(
+        "Bash", {"command": command, "description": "Publish\nthe fix\u202e", "timeout": 60}
+    )
+    request_body["event"]["context"] = {"cwd": "/work/repo"}
     evaluate = asyncio.create_task(
-        client.post(
-            f"/v1/sessions/{session_id}/policies/evaluate",
-            json=_tool_call_request("Bash"),
-        )
+        client.post(f"/v1/sessions/{session_id}/policies/evaluate", json=request_body)
     )
 
-    elicitation_id = await drain
+    event = await drain
+    elicitation_id = event["elicitation_id"]
+    # A native shell prompt carries the exact command and the agent's cleaned purpose,
+    # on the live event and on the standalone approval page alike.
+    shell_command = {
+        "command": command,
+        "command_truncated": False,
+        "purpose": "Publish the fix",
+        "cwd": "/work/repo",
+        "other_arguments": {"timeout": 60},
+    }
+    assert event["params"]["message"].endswith("Approve running Bash?")
+    assert event["params"]["shell_command"] == shell_command
+    page = await client.get(f"/v1/sessions/{session_id}/elicitations/{elicitation_id}")
+    assert page.status_code == 200, page.text
+    assert page.json()["shell_command"] == shell_command
     verdict = await client.post(
         f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
         json={"action": "accept"},
@@ -1067,6 +1101,32 @@ async def test_tool_call_ask_returns_deny_on_decline(
     resp = await evaluate
     assert resp.status_code == 200, resp.text
     assert resp.json()["result"] == "POLICY_ACTION_DENY"
+
+
+async def test_tool_call_ask_refuses_a_command_too_long_to_show(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native shell ASK the card can't show in full is denied, never parked unseen."""
+    _patch_default_policies(monkeypatch, f"{__name__}._ask_for_bash")
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    command = "git push origin main && echo " + "x" * SHELL_COMMAND_MAX_CHARS
+
+    resp = await asyncio.wait_for(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_tool_call_request("Bash", {"command": command}),
+        ),
+        timeout=10,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "result": "POLICY_ACTION_DENY",
+        "reason": SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+    }
+    assert pending_elicitations.snapshot_for(session_id) == []
 
 
 async def test_tool_call_ask_forwards_popup_event_to_runner(
@@ -1228,6 +1288,7 @@ async def test_concurrent_cost_asks_serialize_and_collapse_sibling(
         result: Any,
         conversation_store: Any,
         elicitation_id: str | None = None,
+        cwd: str | None = None,
     ) -> bool:
         """
         Stand-in for ``_hold_native_ask_gate`` that simulates accept.
@@ -1246,6 +1307,7 @@ async def test_concurrent_cost_asks_serialize_and_collapse_sibling(
             checkpoint so a sibling's rebuild observes it.
         :param result: The composed ASK result carrying ``state_updates``.
         :param conversation_store: Conversation store (unused by the stub).
+        :param cwd: Hook-reported working directory (unused by the stub).
         :returns: ``True`` (accept) for every entrant.
         """
         nonlocal entries

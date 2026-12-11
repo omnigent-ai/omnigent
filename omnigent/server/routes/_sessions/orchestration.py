@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hashlib
 import json
 import math
@@ -98,6 +99,13 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.planes.api import RoleSessionRequest
+from omnigent.policies.shell_approval import (
+    SHELL_APPROVAL_PARAM,
+    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+    is_shell_tool,
+    shell_approval_details,
+    shell_call_too_long_to_review,
+)
 from omnigent.policies.types import (
     ElicitationRequest,
     EvaluationContext,
@@ -3362,6 +3370,7 @@ async def _hold_native_ask_gate_impl(
     result: PolicyResult,
     conversation_store: ConversationStore,
     elicitation_id: str | None = None,
+    cwd: str | None = None,
 ) -> bool:
     """
     Hold a server-side ASK gate until a human resolves it.
@@ -3411,6 +3420,8 @@ async def _hold_native_ask_gate_impl(
         used by ``POST /policies/evaluate`` retries so a hook retry after
         a transient 5xx / connect-drop does not prompt the human twice.
         ``None`` mints a fresh id (the default for non-retry callers).
+    :param cwd: Working directory the native hook reported for the gated
+        tool, e.g. ``"/work/repo"``; shown on a shell command's card.
     :returns: ``True`` iff a human accepted; ``False`` on cancel /
         timeout / disconnect (fail closed).
     :raises ElicitationDeclinedError: when the human explicitly
@@ -3419,6 +3430,10 @@ async def _hold_native_ask_gate_impl(
     """
     tool_name = data.get("name")
     tool_input = data.get("arguments")
+    # The native gate runs the arguments it was asked about, so the card shows those.
+    shell_details = shell_approval_details(tool_name, tool_input, cwd=cwd)
+    # Stamped only for shell calls so every other card serializes unchanged.
+    shell_extras: dict[str, Any] = {SHELL_APPROVAL_PARAM: shell_details} if shell_details else {}
     params = ElicitationRequestParams(
         mode="form",
         message=result.reason or "Approval required",
@@ -3426,6 +3441,7 @@ async def _hold_native_ask_gate_impl(
         phase=phase.value,
         policy_name=result.deciding_policy or "unknown",
         content_preview=json.dumps(data)[:1024],
+        **shell_extras,
     )
     # Per-policy ``ask_timeout`` override wins over the spec-level default.
     timeout_s = float(resolve_ask_timeout(engine, result))
@@ -12263,11 +12279,46 @@ async def _ensure_runner_relay_ready_impl(
     return handle
 
 
+def _effective_tool_arguments(data: object, arguments: object) -> Any:
+    """
+    Return the arguments an MCP tool call runs with after policy evaluation.
+
+    The approval card, the approval binding and dispatch all use this one
+    reading, so a person approves exactly what runs.
+
+    :param data: The composed ``PolicyResult.data``: ``None`` (no transform) or
+        the replacement arguments, e.g. ``{"command": "git push --dry-run"}``.
+    :param arguments: The arguments the agent sent, e.g. ``{"command": "git push"}``.
+    :returns: *data* when a policy replaced the arguments, else *arguments*.
+    """
+    return arguments if data is None else data
+
+
+def _same_tool_arguments(left: object, right: object) -> bool:
+    """
+    Whether two argument payloads are the same call, by their canonical JSON.
+
+    JSON keeps apart values Python equates, e.g. ``True`` and ``1``.
+
+    :param left: e.g. ``{"command": "ls", "timeout": 1}``.
+    :param right: e.g. ``{"timeout": 1, "command": "ls"}``.
+    :returns: ``True`` for these two; ``False`` for ``{"sandbox": True}``
+        against ``{"sandbox": 1}``.
+    """
+    return json.dumps(left, sort_keys=True, default=repr) == json.dumps(
+        right, sort_keys=True, default=repr
+    )
+
+
 async def _register_policy_elicitation(
     session_id: str,
     result: PolicyResult,
     arguments_preview: str,
     conversation_store: ConversationStore,
+    *,
+    tool_name: str | None = None,
+    tool_arguments: object = None,
+    agent_arguments: object = None,
 ) -> str:
     """
     Publish an elicitation request event on the session stream.
@@ -12286,6 +12337,13 @@ async def _register_policy_elicitation(
         the elicitation UI preview (max ~1024 chars).
     :param conversation_store: Store used to mirror child-session
         prompts into ancestor streams.
+    :param tool_name: Gated tool, e.g. ``"sys_os_shell"``; with
+        *tool_arguments*, a shell call gets a structured ``shell_command``
+        extra so the card shows the command, reason, and stated purpose.
+    :param tool_arguments: Arguments that run once approved, e.g.
+        ``{"command": "git push", "description": "Publish the fix"}``.
+    :param agent_arguments: The arguments the agent sent, when a policy
+        rewrote them into *tool_arguments*; the card reads the purpose here.
     :returns: The generated elicitation id,
         e.g. ``"elicit_a1b2c3..."``.
     """
@@ -12306,6 +12364,11 @@ async def _register_policy_elicitation(
     _elicit_event = build_elicitation_request_event(
         elicitation_id, elicitation, session_id=session_id
     )
+    shell_details = shell_approval_details(
+        tool_name, tool_arguments, agent_arguments=agent_arguments
+    )
+    if shell_details is not None:
+        _elicit_event["params"][SHELL_APPROVAL_PARAM] = shell_details
     session_stream.publish(session_id, _elicit_event)
     await asyncio.to_thread(
         _publish_elicitation_request_to_ancestors,
@@ -12413,6 +12476,10 @@ async def _evaluate_tool_call_policy(
             "reason": result.denial_reason,
         }
 
+    # The runner runs the arguments it sent, so the card must show all of them.
+    if shell_call_too_long_to_review(tool_name, args_payload):
+        return {"verdict": "deny", "reason": SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE}
+
     # ASK — publish elicitation event. Approval state lives
     # on the runner (_pending_approvals dict).
     elicitation_id = await _register_policy_elicitation(
@@ -12420,6 +12487,8 @@ async def _evaluate_tool_call_policy(
         result=result,
         arguments_preview=arguments_str,
         conversation_store=conversation_store,
+        tool_name=tool_name,
+        tool_arguments=args_payload,
     )
     # The deciding policy's writes (e.g. a cost-budget checkpoint via
     # ``state_updates``) must land ONLY on approve. This relay path returns
@@ -15332,6 +15401,17 @@ async def _child_session_summaries_from_conversations(
     ]
 
 
+# Refusal when a gated shell call has no command for the approval card to show.
+MCP_SHELL_CALL_WITHOUT_COMMAND_MESSAGE = (
+    "This shell call needs approval but has no command to show on the approval card, "
+    "so it was not run"
+)
+# Refusal when a retry's policy result would run something other than the approved call.
+MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE = (
+    "Policy changed this call after it was approved; run it again to review the new call"
+)
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -15460,7 +15540,9 @@ async def _handle_mcp_tools_call(
         identity = (session_id, namespaced_name, (actor or {}).get("run_as"), credential_user)
         if not pending.from_mcp or pending.mcp_call_identity != identity:
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
-        if pending.reviewed_arguments is None or arguments != pending.reviewed_arguments:
+        if pending.reviewed_arguments is None or not _same_tool_arguments(
+            arguments, pending.reviewed_arguments
+        ):
             return _mcp_error_response(
                 rpc_id, -32000, "Retry arguments do not match the approved request"
             )
@@ -15499,9 +15581,17 @@ async def _handle_mcp_tools_call(
         if _pending_policy_ask_writes.pop(elicitation_id_from_state, None) is not pending:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
         # Approval never overrides transforms required by the current policy.
-        if retry_result.data is not None:
-            arguments = cast("dict[str, object]", retry_result.data)
+        current_arguments = _effective_tool_arguments(retry_result.data, arguments)
         if retry_result.action == PolicyAction.ASK:
+            # The approval covers only the call its card showed; a policy that
+            # now runs something else needs a fresh approval.
+            reviewed = _effective_tool_arguments(
+                pending.transformed_arguments, pending.reviewed_arguments
+            )
+            if not _same_tool_arguments(current_arguments, reviewed):
+                return _mcp_error_response(
+                    rpc_id, -32000, MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
+                )
             # Apply the deciding policy's deferred writes now that the user
             # approved (POLICIES.md §7.2: only on accept).
             if pending.set_labels:
@@ -15511,6 +15601,7 @@ async def _handle_mcp_tools_call(
                     await asyncio.to_thread(
                         engine.apply_state_updates, pending.state_updates, approved=True
                     )
+        arguments = cast("dict[str, object]", current_arguments)
         # Fall through to execution.
     else:
         # ── First call: evaluate TOOL_CALL policy ────────────────────
@@ -15546,11 +15637,26 @@ async def _handle_mcp_tools_call(
             # Emit elicitation SSE event (for REPL approval UI) and return
             # InputRequiredResult per the MCP MRTR spec so the runner can
             # park on the approval Future and retry when the user decides.
+            # A copy, so a policy that later mutates its result can't change
+            # what the approval covers.
+            transformed_arguments = copy.deepcopy(call_result.data)
+            # The card shows, and the approval covers, the call exactly as it will run.
+            reviewed_call = _effective_tool_arguments(transformed_arguments, arguments)
+            if shell_call_too_long_to_review(namespaced_name, reviewed_call):
+                return _mcp_error_response(rpc_id, -32000, SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE)
+            # A shell call the card can't show as a command would be approved unseen.
+            if is_shell_tool(namespaced_name) and (
+                shell_approval_details(namespaced_name, reviewed_call) is None
+            ):
+                return _mcp_error_response(rpc_id, -32000, MCP_SHELL_CALL_WITHOUT_COMMAND_MESSAGE)
             elicitation_id = await _register_policy_elicitation(
                 session_id,
                 call_result,
-                json.dumps(arguments)[:1024],
+                json.dumps(reviewed_call, default=repr)[:1024],
                 conversation_store,
+                tool_name=namespaced_name,
+                tool_arguments=reviewed_call,
+                agent_arguments=arguments,
             )
             # Keep the reviewed call and deferred writes together until approval.
             _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(
@@ -15558,7 +15664,7 @@ async def _handle_mcp_tools_call(
                 set_labels=call_result.set_labels,
                 from_mcp=True,
                 reviewed_arguments=arguments,
-                transformed_arguments=cast("dict[str, object] | None", call_result.data),
+                transformed_arguments=cast("dict[str, object] | None", transformed_arguments),
                 mcp_call_identity=(
                     session_id,
                     namespaced_name,
@@ -15584,8 +15690,9 @@ async def _handle_mcp_tools_call(
             await asyncio.to_thread(engine.apply_label_writes, call_result.set_labels)
         # If the policy returned transformed arguments (e.g.
         # PII-redacted args), use them instead of the originals.
-        if call_result.data is not None:
-            arguments = cast("dict[str, object]", call_result.data)
+        arguments = cast(
+            "dict[str, object]", _effective_tool_arguments(call_result.data, arguments)
+        )
 
     # ── Server-side sys_advise_models intercept ──────────────────────────
     # After policy evaluation (DENY/ASK handled above); arguments may have

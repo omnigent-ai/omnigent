@@ -27,6 +27,10 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
+from omnigent.policies.shell_approval import (
+    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+    shell_call_too_long_to_review,
+)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     get_agent_cache,
@@ -173,6 +177,19 @@ async def _build_policy_engine_serialized(
     # an unretrieved task exception.
     task.add_done_callback(lambda done: done.cancelled() or done.exception())
     return await asyncio.shield(task)
+
+
+def _hook_reported_cwd(event: dict[str, Any]) -> str | None:
+    """
+    Return the working directory a native hook reported for its tool call.
+
+    :param event: The proto ``EvaluationRequest.event`` dict, e.g.
+        ``{"type": "PHASE_TOOL_CALL", "context": {"cwd": "/work/repo"}}``.
+    :returns: The cwd, e.g. ``"/work/repo"``, or ``None`` when absent.
+    """
+    context = event.get("context")
+    cwd = context.get("cwd") if isinstance(context, dict) else None
+    return cwd if isinstance(cwd, str) and cwd else None
 
 
 def _no_policy_allow_body(
@@ -1126,6 +1143,28 @@ def register_hooks_routes(
                         Phase.LLM_REQUEST,
                         Phase.REQUEST,
                     ):
+                        # The harness runs the input it sent, so the card must show all of it.
+                        if (
+                            phase == Phase.TOOL_CALL
+                            and isinstance(data, dict)
+                            and shell_call_too_long_to_review(
+                                data.get("name"), data.get("arguments")
+                            )
+                        ):
+                            too_long_body = {
+                                "result": "POLICY_ACTION_DENY",
+                                "reason": SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+                            }
+                            add_audit_attrs(
+                                policy_verdict="POLICY_ACTION_DENY",
+                                policy_phase=phase.value,
+                                policy_reason=SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
+                                policy_gate="ask",
+                                policy_workspace_id=result.deciding_policy_workspace_id,
+                            )
+                            return Response(
+                                content=json.dumps(too_long_body), media_type="application/json"
+                            )
                         try:
                             approved = await _hold_native_ask_gate(
                                 request,
@@ -1136,6 +1175,7 @@ def register_hooks_routes(
                                 result=result,
                                 conversation_store=conversation_store,
                                 elicitation_id=hook_elicitation_id,
+                                cwd=_hook_reported_cwd(event),
                             )
                         except ElicitationDeclinedError as exc:
                             # Explicit user decline: interrupt the native

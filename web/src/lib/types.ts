@@ -57,6 +57,23 @@ export interface AgyPermission {
 }
 
 /**
+ * A policy approval prompt for a shell command (the `shell_command` extra).
+ * `command` is exactly what runs; `purpose` is the agent's own unverified
+ * statement of intent, already reduced to one bounded line of plain text.
+ */
+export interface ShellCommandApproval {
+  command: string;
+  /** True when the server cut a very long command, so its end isn't shown. */
+  commandTruncated: boolean;
+  purpose: string | null;
+  cwd: string | null;
+  /** The call's other arguments (e.g. a timeout or workdir), each shown as text. */
+  fields: { name: string; value: string }[];
+  /** True when the call turns the sandbox off for this command. */
+  sandboxDisabled: boolean;
+}
+
+/**
  * An un-consumed web-composer user message replayed from the session
  * snapshot. Native-terminal sessions don't persist a web message at
  * POST time (the transcript forwarder is the single writer), so the

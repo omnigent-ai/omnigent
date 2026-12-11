@@ -75,15 +75,35 @@ def _tool_call(event: _Json, tool_names: Collection[str]) -> _Json | None:
 # (``rm -r -f``, ``rm --recursive --force``), root children (``rm -rf /etc``),
 # and force/delete refspecs (``git push origin +main`` / ``--delete``). They are
 # classified by the flag/refspec-robust helpers below instead.
-_DENY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bgit\b.*\breset\s+--hard\s+\w+/"),  # hard-reset to a remote ref
+#
+# Each rule pairs a pattern with a description of the operation it caught,
+# used only to explain the decision on the approval prompt.
+_PatternRule: TypeAlias = tuple[re.Pattern[str], Callable[[re.Match[str]], str]]
+_DENY_RULES: tuple[_PatternRule, ...] = (
+    (
+        re.compile(r"\bgit\b.*\breset\s+--hard\s+\w+/"),  # hard-reset to a remote ref
+        lambda _match: "git reset --hard to a remote ref discards local commits and changes",
+    ),
 )
 
 # Outward / destructive but recoverable — ASK the human first.
-_ASK_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bgh\s+(pr\s+merge|release|repo\s+delete)\b"),
-    re.compile(r"\b(kubectl|helm|terraform|databricks)\b.*\b(apply|deploy|destroy|delete)\b"),
+_ASK_RULES: tuple[_PatternRule, ...] = (
+    (
+        re.compile(r"\bgh\s+(pr\s+merge|release|repo\s+delete)\b"),
+        lambda match: f"gh {' '.join(match.group(1).split())} changes shared GitHub state",
+    ),
+    (
+        re.compile(r"\b(kubectl|helm|terraform|databricks)\b.*\b(apply|deploy|destroy|delete)\b"),
+        lambda match: f"{match.group(1)} {match.group(2)} can change deployed infrastructure",
+    ),
 )
+_DENY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(pattern for pattern, _ in _DENY_RULES)
+_ASK_PATTERNS: tuple[re.Pattern[str], ...] = tuple(pattern for pattern, _ in _ASK_RULES)
+
+# Statement / pipe separators understood by the best-effort splitter.
+_STATEMENT_SEPARATOR_RE: re.Pattern[str] = re.compile(r"&&|\|\||[;|\n]")
+# Longest command excerpt quoted in a decision reason; the card shows it all.
+_REASON_EXCERPT_MAX_CHARS = 200
 
 # Recursive-force ``rm`` of one of these (the directory itself) is catastrophic.
 _RM_CRITICAL_DIRS: frozenset[str] = frozenset(
@@ -159,18 +179,32 @@ def _quote_blind_statements(command: str) -> list[list[str]]:
     :returns: One token list per piece, e.g.
         ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
     """
-    statements: list[list[str]] = []
-    for piece in re.split(r"&&|\|\||[;|\n]", command):
-        piece = piece.strip()
-        if not piece:
-            continue
-        try:
-            argv = shlex.split(piece)
-        except ValueError:
-            argv = piece.split()
-        if argv:
-            statements.append(argv)
-    return statements
+    statements = (_tokenize_statement(text) for text in _shell_statement_texts(command))
+    return [argv for argv in statements if argv]
+
+
+def _shell_statement_texts(command: str) -> list[str]:
+    """
+    Split a command line into its non-empty statement texts, in order.
+
+    :param command: A shell command string, e.g. ``"cd repo && git push"``.
+    :returns: The stripped statements, e.g. ``["cd repo", "git push"]``.
+    """
+    pieces = (piece.strip() for piece in _STATEMENT_SEPARATOR_RE.split(command))
+    return [piece for piece in pieces if piece]
+
+
+def _tokenize_statement(text: str) -> list[str]:
+    """
+    Tokenize one statement, falling back to a whitespace split.
+
+    :param text: One statement, e.g. ``"git push origin main"``.
+    :returns: Its tokens, e.g. ``["git", "push", "origin", "main"]``.
+    """
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 def _interpreter_command_string(tokens: list[str]) -> tuple[str | None, bool] | None:
@@ -485,6 +519,90 @@ def _push_severity(argv: list[str]) -> str | None:
     return "ASK"
 
 
+def _statement_operation(argv: list[str], text: str, severity: str) -> str | None:
+    """
+    Describe the operation that puts one statement in *severity*'s tier.
+
+    :param argv: The statement's tokens, e.g. ``["git", "push", "-f"]``.
+    :param text: The statement's raw text, e.g. ``"git push -f"``.
+    :param severity: The tier being explained, ``"DENY"`` or ``"ASK"``.
+    :returns: A short description, e.g. ``"git push publishes commits to a
+        remote"``, or ``None`` when this statement is not in that tier.
+    """
+    deny = severity == "DENY"
+    if _rm_severity(argv) == severity:
+        return (
+            "recursive rm of the root, home, or a system directory"
+            if deny
+            else "recursive rm deletes a directory tree"
+        )
+    if _push_severity(argv) == severity:
+        return (
+            "git push that force-updates or deletes remote refs"
+            if deny
+            else "git push publishes commits to a remote"
+        )
+    for pattern, describe in _DENY_RULES if deny else _ASK_RULES:
+        match = pattern.search(text)
+        if match is not None:
+            return describe(match)
+    return None
+
+
+# Characters that can hide a statement separator inside one statement: quoting,
+# subshells, comments and heredocs.
+_QUOTING_CHARS = ("'", '"', "\\", "`", "(", "#", "<")
+
+
+def _excerpt(text: str) -> str:
+    """
+    Quote a command excerpt for a reason, cut to a readable length.
+
+    :param text: Command text, e.g. ``"git push origin main"``.
+    :returns: Its ``repr``, e.g. ``"'git push origin main'"``; text past
+        :data:`_REASON_EXCERPT_MAX_CHARS` is replaced by ``"…"``.
+    """
+    if len(text) > _REASON_EXCERPT_MAX_CHARS:
+        text = text[: _REASON_EXCERPT_MAX_CHARS - 1] + "…"
+    return repr(text)
+
+
+def _explain_blast_radius(command: str, severity: str) -> str:
+    """
+    Explain which operation, and which statement, put *command* in a tier.
+
+    Only explains a decision already made; it never changes it. The first
+    statement in that tier is named; a pattern that only matched across
+    statements is described against the whole command.
+
+    :param command: The full shell command, e.g. ``"cd r && git push"``.
+    :param severity: The tier that decided, ``"DENY"`` or ``"ASK"``.
+    :returns: e.g. ``"Operation: git push publishes commits to a remote.
+        Triggered by statement 2 of 2: 'git push'."``; a DENY explanation
+        says ``"Irreversible operation: ..."`` instead.
+    """
+    label = "Irreversible operation" if severity == "DENY" else "Operation"
+    statements = _shell_statement_texts(command)
+    for position, text in enumerate(statements, start=1):
+        operation = _statement_operation(_tokenize_statement(text), text, severity)
+        if operation is None:
+            continue
+        if len(statements) == 1:
+            return f"{label}: {operation}. Command: {_excerpt(text)}."
+        if any(char in command for char in _QUOTING_CHARS):
+            # Splitting ignores quoting, so a quoted separator would skew the count.
+            return f"{label}: {operation}. Triggered by: {_excerpt(text)}."
+        return (
+            f"{label}: {operation}. Triggered by statement {position} of "
+            f"{len(statements)}: {_excerpt(text)}."
+        )
+    for pattern, describe in _DENY_RULES if severity == "DENY" else _ASK_RULES:
+        match = pattern.search(command)
+        if match is not None:
+            return f"{label}: {describe(match)}. Command: {_excerpt(command)}."
+    return f"Command: {_excerpt(command)}."
+
+
 def blast_radius(
     *,
     gate_pushes: bool = True,
@@ -499,7 +617,9 @@ def blast_radius(
     recoverable commands (``git push``, ``gh pr merge``, ``rm -rf`` of a
     path, infra deploy/destroy) return ``risky_action``. Everything else
     — reads, tests, edits, and local git (commit / merge / worktree) — is
-    ALLOWED.
+    ALLOWED. ASK and DENY reasons name the triggering operation and, for a
+    compound command, the statement that triggered it. Only ``command`` is
+    read: an agent-written ``description`` never affects the decision.
 
     :param gate_pushes: When ``True`` (default), recoverable-but-outward
         commands return ``risky_action``. When ``False`` only the
@@ -544,15 +664,19 @@ def blast_radius(
         severities = {
             sev for stmt in statements for sev in (_rm_severity(stmt), _push_severity(stmt))
         }
+        # The decision reads only ``command``; the explanation is built after
+        # the tier is chosen, so it can never change the verdict.
         if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
-            return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
+            explanation = _explain_blast_radius(command, "DENY")
+            return _decision("DENY", f"{deny_reason} {explanation}")
         if gate_pushes and ("ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS)):
+            explanation = _explain_blast_radius(command, "ASK")
             reason = (
-                "High-blast-radius command needs approval"
+                "High-blast-radius command needs approval."
                 if normalized_risky_action == "ASK"
                 else deny_reason
             )
-            return _decision(normalized_risky_action, f"{reason}: {command!r}")
+            return _decision(normalized_risky_action, f"{reason} {explanation}")
         return _ALLOW
 
     return _evaluate

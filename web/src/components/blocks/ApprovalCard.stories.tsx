@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import type { ShellCommandApproval } from "@/lib/types";
 import { ApprovalCard } from "./ApprovalCard";
 
 const meta = {
@@ -23,6 +24,43 @@ export const PolicyApproval: Story = {
     phase: "tool_call",
     policyName: "approve_shell_commands",
     contentPreview: 'Bash({"command":"rm -rf .cache/generated"})',
+  },
+};
+
+const shellPolicyReason =
+  "blast_radius: High-blast-radius command needs approval. Operation: git push publishes " +
+  "commits to a remote. Triggered by statement 3 of 3: 'git push origin fix/login-redirect'.";
+const shellPolicyCommand = "cd web && pnpm test && git push origin fix/login-redirect";
+const shellPolicyArgs = {
+  message: shellPolicyReason,
+  phase: "tool_call",
+  policyName: "blast_radius",
+  contentPreview: JSON.stringify({ command: shellPolicyCommand }),
+};
+const shellCommand: ShellCommandApproval = {
+  command: shellPolicyCommand,
+  commandTruncated: false,
+  purpose: null,
+  cwd: "/workspace/omnigent",
+  fields: [],
+  sandboxDisabled: false,
+};
+
+export const PolicyShellCommand: Story = {
+  // Out of visual snapshots until it has a committed baseline.
+  tags: ["!visual-snapshot"],
+  args: { ...shellPolicyArgs, shellCommand },
+};
+
+export const PolicyShellCommandWithPurpose: Story = {
+  tags: ["!visual-snapshot"],
+  args: {
+    ...shellPolicyArgs,
+    shellCommand: {
+      ...shellCommand,
+      purpose: "Publish the login redirect fix so the reviewer can see it on the PR.",
+      fields: [{ name: "timeout", value: "120" }],
+    },
   },
 };
 

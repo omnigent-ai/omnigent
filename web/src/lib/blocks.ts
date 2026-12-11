@@ -22,6 +22,7 @@ import type {
   FileEditRequest,
   RememberScope,
   Response,
+  ShellCommandApproval,
 } from "./types";
 
 /**
@@ -766,6 +767,8 @@ export interface ElicitationBlock {
    * the card can render them. Null for every other elicitation.
    */
   agyPermission?: AgyPermission | null;
+  /** Policy prompt on a shell command: the exact command and the agent's stated purpose. */
+  shellCommand?: ShellCommandApproval | null;
 }
 
 /** Union of all block types. */

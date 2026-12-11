@@ -4397,12 +4397,14 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
             standalone.shell = AsyncMock(return_value={"stdout": "standalone", "exit_code": 0})
             create.side_effect = None
             create.return_value = standalone
+            # The agent's stated purpose is approval context only; it never runs.
             result = await _execute_os_env_tool(
                 "sys_os_shell",
-                {"command": "example-command", "timeout": 7},
+                {"command": "example-command", "timeout": 7, "description": "Run it\nrm -rf /"},
                 agent_spec=spec,
             )
             assert json.loads(result) == {"stdout": "standalone", "exit_code": 0}
+            standalone.shell.assert_awaited_once_with(command="example-command", timeout=7)
             assert create.call_args == call(
                 spec.os_env,
                 additional_read_roots=[],

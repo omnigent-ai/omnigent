@@ -868,8 +868,9 @@ class _PendingPolicyAskWrites:
         itself, so the events handler skips write application for
         these entries to avoid double-applying non-idempotent ops
         (e.g. ``INCREMENT`` state updates for cost-budget counters).
-    :param reviewed_arguments: Original MCP arguments shown for approval.
-    :param transformed_arguments: Policy transform stored with that approval.
+    :param reviewed_arguments: Original MCP arguments the agent sent.
+    :param transformed_arguments: Policy transform shown for approval, or
+        ``None``; with *reviewed_arguments* it fixes the call the approval covers.
     :param mcp_call_identity: Session, tool, policy actor and credential user.
     """
 

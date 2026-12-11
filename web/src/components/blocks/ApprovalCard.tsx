@@ -73,14 +73,24 @@ import {
 import { askUserQuestionSignature } from "@/lib/askUserQuestionDrafts";
 import { splitSentSessionMentions } from "@/lib/composerMentions";
 import { isNativePolicyName, nativeCodingAgentForPolicyName } from "@/lib/nativeCodingAgents";
-import { type BashCommandSubject, bashCommandOf } from "@/lib/approvalSubject";
+import {
+  type BashCommandSubject,
+  bashCommandOf,
+  revealHiddenCharacters,
+} from "@/lib/approvalSubject";
 import { formatPreview } from "@/lib/previewFormat";
 import type { RenderItem } from "@/lib/renderItems";
 import { Link, useLocation } from "@/lib/routing";
 import { WORKFLOW_QUESTION_PHASE } from "@/lib/sessionJournal";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import { type FileEditDiff, getFileEditDiff } from "@/lib/toolEditDiff";
-import type { AgyPermission, CodexPersistMode, FileEditRequest, RememberScope } from "@/lib/types";
+import type {
+  AgyPermission,
+  CodexPersistMode,
+  FileEditRequest,
+  RememberScope,
+  ShellCommandApproval,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { childPrimaryLabel } from "@/shell/subagentLabel";
 import { useChatStore } from "@/store/chatStore";
@@ -318,21 +328,7 @@ function ShellCommandView({
           The command was cut off in the request, so its end isn&apos;t shown here.
         </span>
       )}
-      {subject.sandboxDisabled && (
-        <span data-testid="approval-card-sandbox-disabled" className="font-medium text-destructive">
-          Runs outside the sandbox.
-        </span>
-      )}
-      {subject.fields.length > 0 && (
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
-          {subject.fields.map((field) => (
-            <Fragment key={field.name}>
-              <dt className="font-mono text-muted-foreground">{field.name}</dt>
-              <dd className="min-w-0 break-all">{field.value}</dd>
-            </Fragment>
-          ))}
-        </dl>
-      )}
+      <RequestFields fields={subject.fields} sandboxDisabled={subject.sandboxDisabled} />
       {subject.requestTruncated && (
         <>
           <span data-testid="approval-card-request-truncated" className="text-muted-foreground">
@@ -349,6 +345,37 @@ function ShellCommandView({
         </>
       )}
     </div>
+  );
+}
+
+/** A shell request's other arguments, with a warning when it turns the sandbox off. */
+function RequestFields({
+  fields,
+  sandboxDisabled,
+}: {
+  fields: { name: string; value: string }[];
+  sandboxDisabled: boolean;
+}) {
+  return (
+    <>
+      {sandboxDisabled && (
+        <span data-testid="approval-card-sandbox-disabled" className="font-medium text-destructive">
+          Runs outside the sandbox.
+        </span>
+      )}
+      {fields.length > 0 && (
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+          {fields.map((field) => (
+            <Fragment key={field.name}>
+              <dt className="font-mono text-muted-foreground">
+                {revealHiddenCharacters(field.name).text}
+              </dt>
+              <dd className="min-w-0 break-all">{revealHiddenCharacters(field.value).text}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      )}
+    </>
   );
 }
 
@@ -384,6 +411,94 @@ function WorkingDirectory({ cwd }: { cwd: string }) {
       <span className="text-muted-foreground">cwd: </span>
       <code className="rounded bg-muted px-1 py-0.5 font-mono break-all">{cwd}</code>
     </span>
+  );
+}
+
+const NO_REQUEST_FIELDS: { name: string; value: string }[] = [];
+
+/**
+ * The command layout shared by Codex command approvals and policy prompts on a shell command:
+ * the reason, the exact command, the working directory and, for policy prompts, the agent's
+ * stated purpose. The purpose is the agent's own unverified text, so it renders after the
+ * command as plain text in a separate, labelled block: it can't pose as the reason or push the
+ * command out of view.
+ */
+function CommandApprovalDetails({
+  reason,
+  reasonLabel,
+  command,
+  commandTruncated = false,
+  cwd,
+  purpose = null,
+  fields = NO_REQUEST_FIELDS,
+  sandboxDisabled = false,
+}: {
+  reason: string | null;
+  /** Names the reason's source, e.g. "Policy", when it isn't the agent's own words. */
+  reasonLabel?: string;
+  command: string;
+  commandTruncated?: boolean;
+  cwd: string | null;
+  purpose?: string | null;
+  /** The call's other arguments, e.g. a timeout or workdir. */
+  fields?: { name: string; value: string }[];
+  sandboxDisabled?: boolean;
+}) {
+  const shownCommand = useMemo(() => revealHiddenCharacters(command), [command]);
+  return (
+    <>
+      {reason &&
+        (reasonLabel ? (
+          <span className="text-foreground whitespace-pre-line" data-testid="approval-card-reason">
+            <span className="font-medium">{reasonLabel}: </span>
+            {reason}
+          </span>
+        ) : (
+          <span className="text-foreground">{reason}</span>
+        ))}
+      <pre
+        data-testid="approval-card-command"
+        className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap"
+      >
+        {shownCommand.text}
+      </pre>
+      {shownCommand.revealed && (
+        <span
+          data-testid="approval-card-command-hidden-characters"
+          className="text-sm font-medium text-destructive"
+        >
+          The command contains invisible or direction-changing characters, shown as ⟨U+…⟩.
+        </span>
+      )}
+      {commandTruncated && (
+        <span
+          data-testid="approval-card-command-truncated"
+          className="text-sm text-muted-foreground"
+        >
+          The command is too long to show in full, so its end isn&apos;t shown here.
+        </span>
+      )}
+      {cwd && (
+        <span className="text-sm" data-testid="approval-card-cwd">
+          cwd:{" "}
+          <code className="rounded bg-muted px-1 py-0.5 font-mono break-all">
+            {revealHiddenCharacters(cwd).text}
+          </code>
+        </span>
+      )}
+      <RequestFields fields={fields} sandboxDisabled={sandboxDisabled} />
+      {purpose && (
+        <div
+          data-testid="approval-card-agent-purpose"
+          className="flex flex-col gap-0.5 rounded border border-dashed border-muted-foreground/40 px-2 py-1 text-sm"
+        >
+          <span className="text-xs text-muted-foreground">
+            Agent&apos;s stated purpose (from the agent, not verified)
+          </span>
+          <span className="line-clamp-3 break-words italic text-muted-foreground">{purpose}</span>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -479,6 +594,8 @@ interface ApprovalCardProps {
   codexPersistModes?: CodexPersistMode[];
   /** Antigravity prompt details (see {@link AgyPermission}); null outside agy permission requests. */
   agyPermission?: AgyPermission | null;
+  /** Policy prompt on a shell command; the card shows the command layout instead of raw JSON. */
+  shellCommand?: ShellCommandApproval | null;
   /**
    * Verdict submitter override. Defaults to `chatStore.submitApproval`
    * (the in-chat path: optimistic block flip + resolve POST + rollback).
@@ -519,6 +636,7 @@ export function ApprovalCard({
   rememberScope,
   codexPersistModes = EMPTY_CODEX_PERSIST_MODES,
   agyPermission,
+  shellCommand,
   onSubmit,
   requester,
   className,
@@ -642,6 +760,16 @@ export function ApprovalCard({
     askPayload === null && !isMultiChoice ? schemaFields(requestedSchema) : [];
   const isSchemaForm = schemaFormFields.length > 0;
   const isCodexCommandApproval = codexCommand !== null && codexCommand !== undefined;
+  // Codex's own card wins; a form or question prompt never carries a shell command.
+  const shellApproval =
+    !isCodexCommandApproval &&
+    !isAskUserQuestion &&
+    !isExitPlanMode &&
+    !isMultiChoice &&
+    !isSchemaForm
+      ? (shellCommand ?? null)
+      : null;
+  const isCommandApproval = isCodexCommandApproval || shellApproval !== null;
   // External URL: the elicitation points to a third-party page (OAuth,
   // external MCP server, etc.) — show a link. Our own /approve/...
   // paths are handled inline with approve/reject buttons.
@@ -670,13 +798,13 @@ export function ApprovalCard({
   // approvals get a dedicated command render below, so showing the
   // transport JSON would expose unrelated ids and duplicate details.
   // A Bash prompt shows its command as text with real line breaks, not as the JSON preview.
-  const shellCommand = useMemo(() => bashCommandOf(contentPreview), [contentPreview]);
+  const bashCommand = useMemo(() => bashCommandOf(contentPreview), [contentPreview]);
   const formattedPreview =
     isAskUserQuestion ||
     isExitPlanMode ||
     isMultiChoice ||
     isSchemaForm ||
-    isCodexCommandApproval ||
+    isCommandApproval ||
     fileEditDiff !== null
       ? ""
       : formatPreview(contentPreview);
@@ -1062,11 +1190,11 @@ export function ApprovalCard({
     // if the prompt were still outstanding — the answers below and the
     // verdict label already say what happened. The pending card omits it
     // for the same reason: purposeful content instead of the raw ask.
-    const showGatingMessage = !isCodexCommandApproval && !isAskUserQuestion && !isExitPlanMode;
+    const showGatingMessage = !isCommandApproval && !isAskUserQuestion && !isExitPlanMode;
     const hasBody =
       requesterLine !== null ||
       showGatingMessage ||
-      isCodexCommandApproval ||
+      isCommandApproval ||
       submittedAnswers !== null ||
       planRejectionFeedback !== null ||
       promptExpired;
@@ -1108,6 +1236,17 @@ export function ApprovalCard({
                   </span>
                 )}
               </>
+            ) : shellApproval ? (
+              <CommandApprovalDetails
+                reasonLabel="Policy"
+                reason={message || null}
+                command={shellApproval.command}
+                commandTruncated={shellApproval.commandTruncated}
+                cwd={shellApproval.cwd ?? cwd ?? null}
+                purpose={shellApproval.purpose}
+                fields={shellApproval.fields}
+                sandboxDisabled={shellApproval.sandboxDisabled}
+              />
             ) : showGatingMessage ? (
               <>
                 <ElicitationMessage message={message} className="whitespace-pre-line" />
@@ -1158,14 +1297,14 @@ export function ApprovalCard({
       className={cn("flex flex-col gap-2 py-3 px-4", className)}
     >
       <AlertTitle className="flex items-center gap-2 text-ui">
-        {isCodexCommandApproval ? (
+        {isCommandApproval ? (
           <TerminalIcon className="size-4 text-yellow-600 dark:text-yellow-400" />
         ) : isExitPlanMode ? (
           <ClipboardListIcon className="size-4 text-yellow-600 dark:text-yellow-400" />
         ) : (
           <MessageCircleQuestionMark className="size-4 text-yellow-600 dark:text-yellow-400" />
         )}
-        {isCodexCommandApproval
+        {isCommandApproval
           ? "Command approval"
           : isExitPlanMode
             ? "Plan review"
@@ -1221,42 +1360,55 @@ export function ApprovalCard({
         ) : isCodexCommandApproval ? (
           <>
             <span>Codex wants to run this command.</span>
-            {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
-            <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
-              {codexCommand.command}
-            </pre>
-            {codexCommand.cwd && (
-              <span className="text-sm">
-                cwd:{" "}
-                <code className="rounded bg-muted px-1 py-0.5 font-mono">{codexCommand.cwd}</code>
-              </span>
-            )}
+            <CommandApprovalDetails
+              reason={codexCommand.reason}
+              command={codexCommand.command}
+              cwd={codexCommand.cwd}
+            />
             {readOnly ? waitingForEditor : codexCommandButtons}
           </>
         ) : (
           <>
-            <ElicitationMessage message={message} className="whitespace-pre-line" />
-            {agyPermission?.actionDescription && (
-              <span className="text-sm text-muted-foreground" data-testid="agy-action-description">
-                {agyPermission.actionDescription}
-              </span>
-            )}
-            {agyPermission?.alwaysAllowPattern && (
-              <span className="text-sm text-muted-foreground">
-                Always allow saves a rule for this Omnigent session. New sessions have separate
-                rules.
-              </span>
-            )}
-            {shellCommand !== null ? (
-              <ShellCommandView subject={shellCommand} preview={formattedPreview} />
+            {shellApproval ? (
+              <CommandApprovalDetails
+                reasonLabel="Policy"
+                reason={message || null}
+                command={shellApproval.command}
+                commandTruncated={shellApproval.commandTruncated}
+                cwd={shellApproval.cwd ?? cwd ?? null}
+                purpose={shellApproval.purpose}
+                fields={shellApproval.fields}
+                sandboxDisabled={shellApproval.sandboxDisabled}
+              />
             ) : (
-              formattedPreview && (
-                <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
-                  {formattedPreview}
-                </pre>
-              )
+              <>
+                <ElicitationMessage message={message} className="whitespace-pre-line" />
+                {agyPermission?.actionDescription && (
+                  <span
+                    className="text-sm text-muted-foreground"
+                    data-testid="agy-action-description"
+                  >
+                    {agyPermission.actionDescription}
+                  </span>
+                )}
+                {agyPermission?.alwaysAllowPattern && (
+                  <span className="text-sm text-muted-foreground">
+                    Always allow saves a rule for this Omnigent session. New sessions have separate
+                    rules.
+                  </span>
+                )}
+                {bashCommand !== null ? (
+                  <ShellCommandView subject={bashCommand} preview={formattedPreview} />
+                ) : (
+                  formattedPreview && (
+                    <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
+                      {formattedPreview}
+                    </pre>
+                  )
+                )}
+                {cwd && <WorkingDirectory cwd={cwd} />}
+              </>
             )}
-            {cwd && <WorkingDirectory cwd={cwd} />}
             {fileEditDiff && fileEdit && (
               <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
             )}
@@ -1360,6 +1512,7 @@ export function ElicitationCard({
       rememberScope={item.rememberScope}
       codexPersistModes={item.codexPersistModes}
       agyPermission={item.agyPermission}
+      shellCommand={item.shellCommand}
       onSubmit={onSubmit}
       requester={requester}
       sendFailure={item.sendFailure ?? null}

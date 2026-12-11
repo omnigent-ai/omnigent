@@ -30,6 +30,7 @@ import { Button } from "@/components/ui/button";
 import { authenticatedFetch } from "@/lib/identity";
 import { formatPreview } from "@/lib/previewFormat";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
+import { shellCommandApprovalFromWire } from "@/lib/approvalSubject";
 
 interface ElicitationData {
   status: "pending" | "resolved";
@@ -41,6 +42,7 @@ interface ElicitationData {
   native_delivery?: NativePermissionDelivery;
   permission_directories?: string[];
   file_edit?: unknown;
+  shell_command?: unknown;
 }
 
 type PageState =
@@ -171,11 +173,14 @@ export function ApprovePage() {
   );
 
   const fileEdit = state.kind === "pending" ? fileEditRequestFromWire(state.data.file_edit) : null;
+  const shellCommand =
+    state.kind === "pending" ? shellCommandApprovalFromWire(state.data.shell_command) : null;
   const usesApprovalCard =
     state.kind === "pending" &&
     (Boolean(state.data.native_delivery) ||
       Boolean(state.data.permission_directories?.length) ||
-      fileEdit !== null);
+      fileEdit !== null ||
+      shellCommand !== null);
 
   return (
     <div className="mx-auto flex min-h-screen max-w-xl items-center justify-center p-6">
@@ -243,6 +248,7 @@ export function ApprovePage() {
           nativeDelivery={state.data.native_delivery}
           permissionDirectories={state.data.permission_directories}
           fileEdit={fileEdit}
+          shellCommand={shellCommand}
           onSubmit={(_id, action, content, meta) => void submit(action, content, meta)}
         />
       )}
