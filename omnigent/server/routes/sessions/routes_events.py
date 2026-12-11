@@ -488,10 +488,10 @@ async def _parent_has_no_runner_to_notify(
     Whether a sub-agent's terminal status has no parent runner to wake.
 
     The child's runner answers ``missing_parent_inbox`` when it holds no inbox
-    for the parent. If the parent has no runner binding, it never ran anywhere,
-    so no runner can hold that inbox; the parent reads the stored status when
-    it starts. A parent bound to a runner may still get its inbox (on another
-    runner, or after re-initialization), so that case stays an error.
+    for the parent. If the parent currently has no runner binding, no runner
+    holds that inbox; the parent reads the stored status when it next starts.
+    A parent bound to a runner may still get its inbox (on another runner, or
+    after re-initialization), so that case stays an error.
 
     :param child: The sub-agent conversation whose status was forwarded.
     :param runner_result: The child's runner's answer, or ``None`` if unreached.

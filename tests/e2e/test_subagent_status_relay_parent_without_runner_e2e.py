@@ -29,6 +29,7 @@ import pytest
 import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, token_bound_runner_id
+from tests._helpers.compat import resolve_server_version
 from tests._helpers.live_server import isolated_process_env, terminate_process
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, send_user_text
@@ -123,6 +124,14 @@ def relay_rig(
     ):
         stack.start_runner(cwd=_REPO, env=env)
         yield client, stack, env, base_env, token
+
+
+@pytest.fixture
+def server_version(
+    relay_rig: tuple[httpx.Client, ServerRunner, dict[str, str], dict[str, str], str],
+) -> str:
+    """Check compatibility against the same isolated server the journey uses."""
+    return resolve_server_version(relay_rig[1].base_url)
 
 
 def _wait_for(probe: Callable[[], Any], *, description: str, deadline: float) -> Any:

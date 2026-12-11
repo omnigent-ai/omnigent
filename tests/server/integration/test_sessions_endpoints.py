@@ -7405,7 +7405,7 @@ async def test_post_external_session_status_accepts_a_parent_without_a_runner(
     monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
 ) -> None:
-    """A parent that never ran anywhere has no inbox to wake: the stored status is accepted."""
+    """A parent with no runner binding has no inbox to wake: the stored status is accepted."""
     child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
         client, monkeypatch, parent_runner_id=None, db_uri=db_uri
     )
