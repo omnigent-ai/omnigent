@@ -2498,11 +2498,12 @@ class SessionResponse(BaseModel):
         only. The web share dialog reads this to render the toggle, and the
         rail reads it to decide whether to mount the file surfaces for a
         view-only viewer.
-    :param context_window: The model's context window size in tokens
-        as looked up server-side from litellm's registry (or from the
-        ``AP_CONTEXT_WINDOW_OVERRIDE`` env var), e.g. ``200_000``.
-        ``None`` when the model is not in litellm's registry and no
-        override is set.
+    :param context_window: The model's context window size in tokens,
+        e.g. ``200_000``: the window the harness last reported, else the
+        spec's declared window, else
+        :func:`omnigent.llms.context_window.get_model_context_window`
+        (catalog, litellm, then static windows, with a 128K fallback).
+        ``None`` when no model or spec is available to size it.
     :param last_total_tokens: Total token count (input + output) from
         the most recently completed task's ``usage``, e.g. ``45231``.
         ``None`` when no task has completed yet. Lets clients seed

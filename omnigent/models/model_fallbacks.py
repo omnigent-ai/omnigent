@@ -1,4 +1,4 @@
-"""Owned static model tables for routing, background titles and Pi compatibility.
+"""Owned static model tables for routing, background titles, context windows and Pi compatibility.
 
 Pre-launch picker listings carry no static stand-ins anymore — the live
 harness probes (see ``omnigent.host.connect``) are their source of truth.
@@ -205,6 +205,26 @@ SMART_ROUTING_CODEX_NATIVE_EXCLUDED = _SMART_ROUTING_FALLBACKS["codex_native_exc
 CODEX_CATALOG_CLONE_SOURCE_SLUG = _SMART_ROUTING_FALLBACKS["codex_catalog_clone_source"].model_ids[
     0
 ]
+
+# ── Context windows ─────────────────────────────────────────────────────────
+#
+# Windows for model families no catalog describes yet, keyed by size in tokens.
+# Each id also covers its same-version variants (``<id>-<suffix>``).
+_CONTEXT_WINDOW_FALLBACKS: dict[int, StaticModelFallback] = {
+    1_048_576: StaticModelFallback(
+        model_ids=("gemini-4-carbon",),
+        owner="Context window resolution (omnigent.llms.context_window)",
+        provenance="Google's published 1,048,576-token input limit for Gemini 4 Carbon",
+        discovery_gap="neither the model catalog nor litellm lists Gemini 4 Carbon",
+    ),
+}
+
+#: ``(model family id, context window in tokens)`` pairs for uncatalogued models.
+STATIC_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = tuple(
+    (model_id, window)
+    for window, fallback in _CONTEXT_WINDOW_FALLBACKS.items()
+    for model_id in fallback.model_ids
+)
 
 #: Cheapest current arm per CLI family for background session titles. Title
 #: calls are tiny (<=64 output tokens, no tools, low effort), so they always

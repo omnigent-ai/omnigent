@@ -177,9 +177,10 @@ class Session:
         and the agent's ``llm_model`` applies. Set via the REPL's
         ``/model`` command or the web model picker; both write
         the same column so the surfaces stay in sync.
-    :param context_window: Context window size in tokens looked up
-        server-side from litellm, e.g. ``200_000``. ``None`` when
-        the model is not in litellm's registry.
+    :param context_window: Context window size in tokens resolved
+        server-side (harness report, spec declaration, or the model
+        catalog chain), e.g. ``200_000``. ``None`` when the server
+        cannot size it.
     :param last_total_tokens: Provider-reported total tokens (input +
         output) from the most recently completed task, e.g. ``45231``.
         ``None`` when no task has completed yet. Used to seed the
