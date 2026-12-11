@@ -4791,16 +4791,14 @@ def register_core_routes(
                 request, _conv_for_turn_actor
             )
             if turn_actor_writer:
-                from omnigent.util.uuid import parse_uuid
-
-                input_key = parse_uuid(body.labels.pop(_TURN_ACTOR_LABEL))
-                stored_input = (
-                    await asyncio.to_thread(conversation_store.get_item, session_id, input_key)
-                    if input_key is not None
-                    else None
+                # Record the named input's sender, or clear the label, in the same write
+                # the fast path uses. The label is never left to the previous sender.
+                await asyncio.to_thread(
+                    conversation_store.set_label_from_input,
+                    session_id,
+                    _TURN_ACTOR_LABEL,
+                    body.labels.pop(_TURN_ACTOR_LABEL),
                 )
-                if stored_input is not None and stored_input.created_by:
-                    body.labels[_TURN_ACTOR_LABEL] = stored_input.created_by
                 if not body.labels:
                     body.labels = None
         if body.labels:

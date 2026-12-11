@@ -6596,18 +6596,10 @@ def create_runner_app(
                         server_client, conv, _TURN_ACTOR_LABEL, turn_input_id
                     )
                     if turn_actor_failure is not None:
-                        from omnigent.runner.tool_dispatch import _is_pre_pin_server_refusal
-
-                        if not _is_pre_pin_server_refusal(turn_actor_failure):
-                            # Fail closed: a queued turn must not run under the previous sender.
-                            raise RuntimeError(
-                                f"turn actor could not be recorded: {turn_actor_failure}"
-                            )
-                        # A server from before the pin cannot record senders; run as main does.
-                        _logger.warning(
-                            "Server predates the turn-actor pin; running session=%s unpinned",
-                            conv,
-                            extra={"session_id": conv},
+                        # Fail closed: a queued turn must not run under the previous sender,
+                        # whatever the refusal says.
+                        raise RuntimeError(
+                            f"turn actor could not be recorded: {turn_actor_failure}"
                         )
                 await _run_turn_bg_setup_and_stream(msg_body, conv, handed_off)
             except _ContextWindowOverflow:

@@ -276,7 +276,7 @@ async def test_queued_turn_does_not_start_when_its_pin_fails() -> None:
 
 
 class _PreVersionPinServerClient(_RecordingServerClient):
-    """Server fake answering as main does: it rejects the reserved turn-actor label with 400."""
+    """Server fake answering as a server from before the pin: it refuses the label with 400."""
 
     async def patch(self, url: str, **kwargs: object) -> object:
         self.patches.append((url, kwargs.get("json")))  # type: ignore[arg-type]
@@ -292,8 +292,8 @@ class _PreVersionPinServerClient(_RecordingServerClient):
 
 
 @pytest.mark.asyncio
-async def test_queued_turn_runs_unpinned_on_a_server_from_before_the_pin() -> None:
-    """A server that predates the pin refuses the label once; the queued turn still runs."""
+async def test_queued_turn_does_not_run_when_the_server_refuses_its_pin() -> None:
+    """A named queued turn never runs when its pin is refused, whatever the server."""
     gate = asyncio.Event()
     harness = _GatedHarnessClient(
         [
@@ -344,10 +344,12 @@ async def test_queued_turn_runs_unpinned_on_a_server_from_before_the_pin() -> No
         )
         assert queued.status_code == 202
         gate.set()
-        await poll_until_async(lambda: len(harness.posted_bodies) == 2)
-        await asyncio.sleep(0.2)
+        await poll_until_async(lambda: len(server_client.patches) == 1)
+        await asyncio.sleep(2)
 
+    # The refused pin is not retried, and the queued turn never streams.
     assert len(server_client.patches) == 1
+    assert len(harness.posted_bodies) == 1
 
 
 @pytest.mark.asyncio

@@ -638,13 +638,16 @@ async def test_a_queued_input_without_a_sender_clears_the_turn_actor(
     runner_headers = {
         key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
     }
-    started = await client.patch(
-        f"/v1/sessions/{lead_id}",
-        headers=runner_headers,
-        json={"labels": {_TURN_ACTOR_LABEL: unattributed.id}},
+    shapes = (
+        {"labels": {_TURN_ACTOR_LABEL: unattributed.id}},
+        {"labels": {_TURN_ACTOR_LABEL: unattributed.id}, "silent": True},
+        {"labels": {_TURN_ACTOR_LABEL: unattributed.id, "team": "ml"}},
     )
-    assert started.status_code == 200, started.text
-    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
+    for shape in shapes:
+        store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+        started = await client.patch(f"/v1/sessions/{lead_id}", headers=runner_headers, json=shape)
+        assert started.status_code == 200, started.text
+        assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels, shape
 
 
 async def test_an_old_runner_still_credits_the_queued_turn_to_its_sender(

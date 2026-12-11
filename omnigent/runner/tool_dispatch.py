@@ -1814,20 +1814,6 @@ async def _session_turn_actor(
     return actor if isinstance(actor, str) and actor else None
 
 
-def _is_pre_pin_server_refusal(failure: str) -> bool:
-    """Whether a failed label write is the 400 a server from before the pin gives.
-
-    That server rejects the reserved turn-actor label with exactly this message and
-    the invalid-input code (``_reject_server_reserved_label_seed`` on main). Any
-    other refusal, and any write failure, is a real failure.
-
-    :param failure: The failure string from :func:`_patch_session_label`.
-    :returns: ``True`` only for that exact refusal.
-    """
-    message = f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients"
-    return failure.startswith("400 ") and '"invalid_input"' in failure and message in failure
-
-
 async def _patch_session_label(
     server_client: httpx.AsyncClient, session_id: str, key: str, value: str
 ) -> str | None:
