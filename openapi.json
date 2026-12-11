@@ -2918,8 +2918,15 @@
             "title": "Reasoning Effort"
           },
           "rrule": {
-            "title": "Rrule",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rrule"
           },
           "session_id": {
             "anyOf": [
@@ -2966,6 +2973,18 @@
             "default": "UTC",
             "title": "Timezone"
           },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Config"
+          },
           "workflow_details": {
             "anyOf": [
               {
@@ -3004,7 +3023,6 @@
         },
         "required": [
           "name",
-          "rrule",
           "agent_id"
         ],
         "title": "CreateScheduledTaskRequest",
@@ -8968,6 +8986,11 @@
           "scheduled_task_session_modes": {
             "default": true,
             "title": "Scheduled Task Session Modes",
+            "type": "boolean"
+          },
+          "scheduled_task_session_triggers": {
+            "default": false,
+            "title": "Scheduled Task Session Triggers",
             "type": "boolean"
           },
           "scheduled_task_shared_with_me": {
@@ -17179,6 +17202,18 @@
             ],
             "title": "Timezone"
           },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Config"
+          },
           "workflow_details": {
             "anyOf": [
               {
@@ -22779,6 +22814,18 @@
               "title": "Kind",
               "type": "string"
             }
+          },
+          {
+            "description": "Include event-triggered automations, which have no rrule.",
+            "in": "query",
+            "name": "event_triggers",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Include event-triggered automations, which have no rrule.",
+              "title": "Event Triggers",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -22938,6 +22985,18 @@
               ],
               "title": "After"
             }
+          },
+          {
+            "description": "Include event-triggered automations, which have no rrule.",
+            "in": "query",
+            "name": "event_triggers",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Include event-triggered automations, which have no rrule.",
+              "title": "Event Triggers",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -23091,6 +23150,18 @@
             "schema": {
               "title": "Scheduled Task Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Include event-triggered automations, which have no rrule.",
+            "in": "query",
+            "name": "event_triggers",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Include event-triggered automations, which have no rrule.",
+              "title": "Event Triggers",
+              "type": "boolean"
             }
           }
         ],
