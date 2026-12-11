@@ -1227,7 +1227,7 @@ describe("ChatPage warm switch", () => {
     let rejectModel!: (error: Error) => void;
     const setModel = vi.fn(
       () =>
-        new Promise<void>((_resolve, reject) => {
+        new Promise<boolean>((_resolve, reject) => {
           rejectModel = reject;
         }),
     );

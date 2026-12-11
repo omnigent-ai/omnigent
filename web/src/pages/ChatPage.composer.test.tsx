@@ -3273,7 +3273,7 @@ describe("Composer slash-command submit routing", () => {
     // confirmation is the server-appended `[System: model changed…]`
     // transcript note, not inline composer text — so nothing to assert here
     // beyond the routing.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(<Composer {...composerProps({ onSend })} />);
@@ -3303,7 +3303,7 @@ describe("Composer slash-command submit routing", () => {
     { kind: "codex", reset: true, configured: true },
     { kind: "claude", reset: true, configured: true },
   ] as const)("gates model reset consistently for $kind ($reset, $configured)", async (row) => {
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     const onSend = vi.fn();
     useChatStore.setState({ setModel, sessionHarness: "harness" in row ? row.harness : null });
     renderWithTooltips(
@@ -3370,7 +3370,7 @@ describe("Composer slash-command submit routing", () => {
     // must NOT fire setModel — it falls through to a plaintext message.
     // Terminal-first SDK sessions (embedded Omnigent REPL terminal) keep the
     // in-process routing.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(
@@ -3623,7 +3623,7 @@ describe("Composer slash-command submit routing", () => {
   });
 
   it("opens the primary model picker for bare /model on opencode-native", async () => {
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({
       setModel,
       llmModel: "opencode-go/glm-5.2",
@@ -3656,7 +3656,7 @@ describe("Composer slash-command submit routing", () => {
     // Even with an empty picker list, "/model <name>" must persist the override
     // via setModel — the opencode executor reads model_override on the next
     // web-injected turn. It must NOT leak to the agent as plaintext "/model …".
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(
@@ -3686,7 +3686,7 @@ describe("Composer slash-command submit routing", () => {
     // the session just blocks. The command must take the picker's path
     // instead: setModel persists the override and the runner injects
     // "/model <name>" into the pane with auto-confirm.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, sessionHarness: "claude-native" });
     const onSend = vi.fn();
     render(
@@ -3717,7 +3717,7 @@ describe("Composer slash-command submit routing", () => {
     // Codex-native propagates the persisted override via Codex app-server
     // `thread/settings/update`, so it follows the same picker-backed route
     // as claude-native instead of sending plaintext into the terminal.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, sessionHarness: "codex-native" });
     const onSend = vi.fn();
     render(
@@ -10622,9 +10622,11 @@ describe("Composer config gear", () => {
         let settleModel: () => void = () => {};
         const setModel = vi.fn(
           () =>
-            new Promise<void>((resolve, reject) => {
+            new Promise<boolean>((resolve, reject) => {
               settleModel =
-                outcome === "refused" ? () => reject(new Error("Model refused")) : resolve;
+                outcome === "refused"
+                  ? () => reject(new Error("Model refused"))
+                  : () => resolve(true);
             }),
         );
         const setEffort = vi.fn().mockResolvedValue(undefined);
@@ -11029,7 +11031,7 @@ describe("Composer config gear", () => {
       { id: "primary", displayName: "Primary", isDefault: true },
       { id: "alternate", displayName: "Alternate" },
     ];
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, codexModelOptions: options });
     renderWithTooltips(
       <Composer
@@ -11074,7 +11076,7 @@ describe("Composer config gear", () => {
         { id: "primary", displayName: "Primary", isDefault: false },
         { id: "alternate", displayName: "Alternate", isDefault: false },
       ];
-      const setModel = vi.fn().mockResolvedValue(undefined);
+      const setModel = vi.fn().mockResolvedValue(true);
       useChatStore.setState({
         setModel,
         codexModelOptions: options,
@@ -11462,7 +11464,7 @@ describe("Composer config gear", () => {
       },
     ] as never;
     useChatStore.setState({
-      setModel: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(true),
       setEffort: vi.fn().mockResolvedValue(undefined),
       sessionReasoningEffort: "ultra",
       llmModel: "gpt-5.6-sol",
@@ -11512,7 +11514,7 @@ describe("Composer config gear", () => {
     // routing off by re-picking that same model must still PATCH setModel —
     // otherwise the pin is silently dropped and the session falls back to
     // default. Regression for the resolvedModelId short-circuit false-negative.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     const setCostControlMode = vi.fn().mockResolvedValue(undefined);
     const options = [
       { id: "opus", model: "opus", displayName: "Opus" },

@@ -25,6 +25,12 @@ function answers(...responses: (() => Response)[]): void {
 }
 
 const ok = () => new Response("{}", { status: 200 });
+/** A session-settings PATCH's answer, as the server sends it. */
+const sessionAnswer = () =>
+  new Response(JSON.stringify({ id: "s1", agent_id: "a1", status: "idle", items: [] }), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
 
 beforeEach(() => {
   fetchMock.mockReset();
@@ -502,6 +508,8 @@ describe("authenticatedFetch rate-limited writes", () => {
         "POST /v1/sessions/s5/resources/files",
         () => files.uploadFile("s5", new File(["x"], "a.txt")),
       ],
+      // A model, effort or permission-mode switch.
+      ["PATCH /v1/sessions/s6", () => sessions.updateSession("s6", { modelOverride: "gpt-5" })],
     ];
 
     for (const [, write] of swept) {
@@ -518,13 +526,11 @@ describe("authenticatedFetch rate-limited writes", () => {
 
   it("leaves writes that don't opt in to main's behavior: one try, then the 429", async () => {
     answers(refused);
-    const { updateSession } = await import("./sessionsApi");
     const { createProject, updateProjectConfig } = await import("./projectsApi");
     const { setMcpServerEnabled } = await import("./mcpServerEnabledApi");
     const { updateScheduledTask } = await import("./scheduledTasksApi");
 
     const outcomes = await Promise.allSettled([
-      updateSession("s1", { modelOverride: "gpt-5" }),
       updateProjectConfig("p1", { icon: "rocket" }),
       setMcpServerEnabled("host-1", { harness: "claude", server: "alpha", enabled: false }),
       // An automation edit sets many fields with no one key to supersede it by.
@@ -535,9 +541,90 @@ describe("authenticatedFetch rate-limited writes", () => {
     await vi.runAllTimersAsync();
 
     // Each is refused and fails as on main; none of them is sent twice.
-    expect(outcomes[0]).toMatchObject({ status: "rejected", reason: { status: 429 } });
-    expect(outcomes.map((outcome) => outcome.status)).toEqual(Array(5).fill("rejected"));
-    expect(sentAt).toHaveLength(5);
+    expect(outcomes.map((outcome) => outcome.status)).toEqual(Array(4).fill("rejected"));
+    expect(sentAt).toHaveLength(4);
+  });
+
+  it("keeps a waiting session-settings change when a different setting changes meanwhile", async () => {
+    const sent: string[] = [];
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(String(init?.body));
+      return Promise.resolve(sent.length === 1 ? refused() : sessionAnswer());
+    });
+    const { updateSession } = await import("./sessionsApi");
+
+    const model = updateSession("s1", { modelOverride: "model-a" });
+    await vi.advanceTimersByTimeAsync(500);
+    await updateSession("s1", { reasoningEffort: "high" });
+    await vi.runAllTimersAsync();
+
+    // The effort change lands first, and the model change still retries and lands after it.
+    await expect(model).resolves.toMatchObject({ id: "s1" });
+    expect(sent).toEqual([
+      '{"model_override":"model-a"}',
+      '{"reasoning_effort":"high"}',
+      '{"model_override":"model-a"}',
+    ]);
+  });
+
+  it.each([
+    ["the same setting", { modelOverride: "model-b" }, '{"model_override":"model-b"}'],
+    // Turning routing on also clears the model, so it replaces a waiting model pick...
+    [
+      "a change that also sets it",
+      { costControlModeOverride: "on" as const, modelOverride: null },
+      '{"model_override":"default","cost_control_mode_override":"on"}',
+    ],
+  ])(
+    "supersedes a waiting model change with a newer write of %s",
+    async (_case, newer, newerBody) => {
+      const sent: [number, string][] = [];
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push([Date.now(), String(init?.body)]);
+        return Promise.resolve(sent.length === 1 ? refused() : sessionAnswer());
+      });
+      const { updateSession } = await import("./sessionsApi");
+      const { isSupersededWrite } = await import("./supersededWrite");
+
+      const older = updateSession("s1", { modelOverride: "model-a" }).catch(
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(updateSession("s1", newer)).resolves.toMatchObject({ id: "s1" });
+      await vi.runAllTimersAsync();
+
+      expect(isSupersededWrite(await older)).toBe(true);
+      // model-a's retry, due at 1.125 s, never goes out to undo the newer write.
+      expect(sent).toEqual([
+        [0, '{"model_override":"model-a"}'],
+        [500, newerBody],
+      ]);
+    },
+  );
+
+  it("supersedes a waiting change of several settings with a newer change of any of them", async () => {
+    // ...and a model pick replaces a waiting "routing on", so its late retry can't clear the pick.
+    const sent: string[] = [];
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(String(init?.body));
+      return Promise.resolve(sent.length === 1 ? refused() : sessionAnswer());
+    });
+    const { updateSession } = await import("./sessionsApi");
+    const { isSupersededWrite } = await import("./supersededWrite");
+
+    const routing = updateSession("s1", {
+      costControlModeOverride: "on",
+      modelOverride: null,
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(500);
+    await updateSession("s1", { modelOverride: "model-x" });
+    await vi.runAllTimersAsync();
+
+    expect(isSupersededWrite(await routing)).toBe(true);
+    expect(sent).toEqual([
+      '{"model_override":"default","cost_control_mode_override":"on"}',
+      '{"model_override":"model-x"}',
+    ]);
   });
 
   it.each(["GET", "HEAD", undefined])("doesn't retry a read (%s)", async (method) => {
