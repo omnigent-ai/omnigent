@@ -217,6 +217,55 @@ class _RunnerStreamResponse(StreamingResponse):
             await self._upstream.aclose()
 
 
+class _RunnerJSONResponse(Response):
+    """A runner's JSON object, sent on in the bytes the runner rendered.
+
+    The runner renders with the same ``JSONResponse`` the server does, so parsing
+    a body here only to render it again sends the same bytes. For a whole file
+    inline (up to the runner's 10 MiB read cap, or a diff's before and after)
+    that round trip holds the GIL for hundreds of milliseconds, and with it the
+    event loop, in whichever thread it runs.
+    """
+
+    media_type = "application/json"
+
+
+class _RunnerJSONForwarded(Exception):
+    """Hands a runner's JSON object from :func:`_proxy_get_to_runner` to the route, unparsed.
+
+    Raised only for ``forward_json=True``, so the proxy helpers keep returning
+    parsed dicts to every caller that reads fields from them.
+
+    :param body: The runner's response body, a JSON object.
+    """
+
+    def __init__(self, body: bytes) -> None:
+        super().__init__()
+        self.response = _RunnerJSONResponse(body)
+
+
+def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
+    """Return the body of a runner's 200 JSON object, or ``None`` for anything else.
+
+    :param resp: The runner's response, read in full.
+    :returns: The body to forward as it is; ``None`` when it needs the parsing path.
+    """
+    body = resp.content
+    if (
+        resp.status_code == 200
+        and resp.headers.get("content-type") == "application/json"
+        and body.startswith(b"{")
+        and body.endswith(b"}")
+    ):
+        return body
+    return None
+
+
+# A forwarded binary file read. JSON escapes every quote inside a string, so these
+# bytes can only be an ``encoding`` member, and a read is the only object with one.
+_BASE64_ENCODING_MEMBER = b'"encoding":"base64"'
+
+
 # Runner wait for a PR label, reviewer, or merge request, above the runner's 15-second
 # budget for all of its ``gh`` calls, so a slow edit that GitHub applied is not
 # reported as failed.
@@ -645,6 +694,7 @@ def register_resources_routes(
         timeout: float = 10.0,
         unsupported_endpoint_message: str | None = None,
         *,
+        forward_json: bool = False,
         for_control: bool = False,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
@@ -656,6 +706,8 @@ def register_resources_routes(
             e.g. ``{"order": "asc"}``. ``None`` sends no query string.
         :param timeout: Seconds to wait for the runner response.
         :param unsupported_endpoint_message: Upgrade guidance for an unregistered runner route.
+        :param forward_json: Raise :class:`_RunnerJSONForwarded` with a 200 JSON object
+            instead of parsing it, for a route that returns the payload untouched.
         :param for_control: Read registry metadata without admitting execution.
         :returns: Parsed JSON response body.
         :raises OmnigentError: ``runner_unavailable`` (503) for an unsupported endpoint;
@@ -684,6 +736,8 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        if forward_json and (body := _forwardable_runner_json(resp)) is not None:
+            raise _RunnerJSONForwarded(body)
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -732,6 +786,7 @@ def register_resources_routes(
         session_id: str,
         conversation: Conversation,
         *,
+        forward_json: bool = False,
         op: str,
         host_params: dict[str, Any],
         runner_path: str,
@@ -751,6 +806,7 @@ def register_resources_routes(
 
         :param session_id: Session/conversation identifier.
         :param conversation: Conversation loaded during authorization.
+        :param forward_json: See :func:`_proxy_get_to_runner`.
         :param op: Host-side op name — ``"list_or_read"`` / ``"changes"``
             / ``"diff"`` / ``"search"`` / ``"github_info"`` /
             ``"github_changes"`` / ``"github_diff"`` / ``"github_pr_diff"`` /
@@ -780,6 +836,7 @@ def register_resources_routes(
                 session_id,
                 runner_path,
                 conversation,
+                forward_json=forward_json,
                 params=runner_params,
                 timeout=runner_timeout,
             )
@@ -804,6 +861,28 @@ def register_resources_routes(
             # error (503) so the client shows its reconnect affordance.
             raise runner_offline
         return payload
+
+    async def _fs_get_forwarding_json(
+        session_id: str, conversation: Conversation, **kwargs: Any
+    ) -> dict[str, Any] | _RunnerJSONResponse:
+        """Serve a read whose route returns the payload untouched.
+
+        As :func:`_fs_get_with_host_fallback`, except that the runner's JSON
+        object comes back as a :class:`_RunnerJSONResponse` carrying its own
+        bytes, neither parsed nor rendered again here. A host-served read and
+        every runner error take the usual path.
+
+        :param session_id: Session/conversation identifier.
+        :param conversation: Conversation loaded during authorization.
+        :param kwargs: Keyword arguments for :func:`_fs_get_with_host_fallback`.
+        :returns: The runner's response, or the host's parsed result.
+        """
+        try:
+            return await _fs_get_with_host_fallback(
+                session_id, conversation, forward_json=True, **kwargs
+            )
+        except _RunnerJSONForwarded as forwarded:
+            return forwarded.response
 
     async def _session_host(
         conv: Conversation, request: Request
@@ -3380,7 +3459,7 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/changes"
         )
         conv = await _authorize_browse_read(session_id, request)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="changes",
