@@ -1,13 +1,15 @@
 """Decide whether an agent's ``browser_*`` tools drive the host-owned Chrome.
 
 :func:`host_chrome_browser_enabled` is the one decision: the tool schemas and the
-dispatch both ask it. The server's answer comes from one read of ``/v1/info`` per
-connection, then from the answer the server stamps, live, on every message it
-sends the runner; an answer of off also stops the tab watches.
+dispatch both ask it. The server's answer comes from a read of ``/v1/info`` per
+connection and from the answer the server stamps on every message it sends the
+runner; while it's on, it's read again at most every 30 seconds (on an action, or
+on a timer while a tab is watched). An answer of off also stops the tab watches.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import Final
@@ -20,7 +22,11 @@ from omnigent.runner.chrome_browser_agent_watch import close_tab_watches, has_ta
 from omnigent.runner.chrome_browser_state import host_chrome_turned_off
 from omnigent.runner.journal_tools import record_server_features, server_features_all_on
 from omnigent.server.feature_flags import Feature
-from omnigent.tools.browser_agent_tools import BrowserAgentToolsMode, browser_agent_tools_mode
+from omnigent.tools.browser_agent_tools import (
+    BROWSER_AGENT_TOOLS_LABEL,
+    BrowserAgentToolsMode,
+    browser_agent_tools_mode,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -29,6 +35,11 @@ _logger = logging.getLogger(__name__)
 DESKTOP_BROWSER_ONLY_HARNESSES: Final[frozenset[str]] = frozenset({"pi-native"})
 # After a failed read of the server's flags, how long "off" stands before reading again.
 _FAILED_READ_RETRY_S: Final[float] = 30.0
+# While on, how stale the answer may get before an action, or the timer that runs
+# only while a tab is watched, reads it again: a live provider turning it off is
+# heard within this, and nothing reads while it's off or nothing is watched.
+_LIVE_RECHECK_S: Final[float] = 30.0
+_flag_watchdog: asyncio.Task[None] | None = None
 _LABEL_LOOKUP_S: Final[float] = 5.0
 _FLAGS: Final[tuple[str, str]] = (
     Feature.CHROME_BROWSER.value,
@@ -104,7 +115,28 @@ async def _flags_on(server_client: httpx.AsyncClient | None) -> bool:
         _FLAGS,
         keep_last_on_failure=False,
         retry_failed_after_s=_FAILED_READ_RETRY_S,
+        recheck_on_after_s=_LIVE_RECHECK_S,
     )
+
+
+def watch_the_flag(server_client: httpx.AsyncClient | None) -> None:
+    """
+    While any tab is watched, re-check the flags every :data:`_LIVE_RECHECK_S` and
+    stop the watches once they're off. Started after an action; ends with the watches.
+    """
+    global _flag_watchdog
+    if server_client is None or not has_tab_watches():
+        return
+    if _flag_watchdog is not None and not _flag_watchdog.done():
+        return
+    _flag_watchdog = asyncio.create_task(_flag_watchdog_loop(server_client))
+
+
+async def _flag_watchdog_loop(server_client: httpx.AsyncClient) -> None:
+    while has_tab_watches():
+        await asyncio.sleep(_LIVE_RECHECK_S)
+        if has_tab_watches() and not await _flags_on(server_client):
+            await stop_host_chrome_watches()
 
 
 async def session_browser_mode(
@@ -119,8 +151,11 @@ async def session_browser_mode(
     if server_client is None:
         return "trusted"
     try:
+        # Only the one label: a session may carry any number of others.
         response = await server_client.get(
-            f"/v1/sessions/{quote(session_id, safe='')}/labels", timeout=_LABEL_LOOKUP_S
+            f"/v1/sessions/{quote(session_id, safe='')}/labels",
+            params={"key": BROWSER_AGENT_TOOLS_LABEL},
+            timeout=_LABEL_LOOKUP_S,
         )
         labels = response.json().get("labels") if response.status_code == 200 else None
     except (httpx.HTTPError, ValueError, AttributeError):

@@ -114,11 +114,14 @@ around it, nor an agent whose spec the runner couldn't load, nor a `pi-native`
 session (Pi registers its tools once, when it starts, so they couldn't follow
 the feature turning on or off). In those cases,
 and without host-owned Chrome, the tools drive the desktop app's embedded
-Browser tab as before. The runner reads the flags once when it connects to the
-server; after that the server's live answer rides on each message it sends the
-runner and on session start, so turning them on or off is heard from the next
-one, without the runner asking again. Each agent action also reads the
-session's labels and opens its own DevTools connection; each watched tab keeps
+Browser tab as before. The runner reads the flags when it connects to the
+server, and the server's live answer rides on each message it sends the runner
+and on session start, so turning them on or off is heard from the next one.
+While they're on, the runner also reads them again at most every 30 seconds,
+on an agent action or, while a tab is watched, on a timer, so turning one off
+is heard within that even with no message; while they're off, or no tab is
+watched and no agent acts, it doesn't ask. Each agent action also reads the
+session's browser-tools label and opens its own DevTools connection; each watched tab keeps
 one more open, and the policy's DNS answers are cached for 30 seconds per
 origin, each lookup bounded at 5 seconds (a slower one counts as not public).
 
@@ -151,9 +154,11 @@ origin, each lookup bounded at 5 seconds (a slower one counts as not public).
   can't when the runner is killed (a forced stop, out of memory), when the
   watch's own DevTools connection drops, or when the watch fails: then the
   page stays loaded with its requests no longer held, until it navigates or the
-  tab closes, though the agent is still refused it (its next action there
-  doesn't see the page load). So a redirect or a link to a private,
-  link-local or metadata address is refused. This holds for your own browsing in that tab as
+  tab closes. The agent is still refused that page, since its next action
+  there never saw it load.
+
+  While the tab is watched, a redirect or a link to a private, link-local or
+  metadata address is refused. This holds for your own browsing in that tab as
   well: a private or intranet page you open there is refused too. Use a tab the
   agent hasn't used for those. Not held, until the egress proxy: a service or
   shared worker's own requests (it runs outside the tab), and a pop-up's

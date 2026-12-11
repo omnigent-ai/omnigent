@@ -5442,7 +5442,12 @@ async def _execute_browser_tool(
     from omnigent.runner.chrome_browser_agent_routing import (
         host_chrome_browser_enabled,
         session_browser_mode,
+        watch_the_flag,
     )
+    from omnigent.runner.chrome_browser_agent_watch import watch_generation
+
+    # Taken before the awaits below: an off answer arriving during them refuses the call.
+    admitted = watch_generation()
 
     # A host-owned Chrome is preferred: the user watches it from any client, with the
     # host's sign-ins. Tools it doesn't perform keep the desktop fallback.
@@ -5452,8 +5457,9 @@ async def _execute_browser_tool(
         # The desktop app's switch, as the session recorded it, still limits the tools.
         mode = await session_browser_mode(server_client, conversation_id)
         output = await run_host_chrome_browser_action(
-            tool_name, args, session_id=conversation_id, mode=mode
+            tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
         )
+        watch_the_flag(server_client)
         return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the

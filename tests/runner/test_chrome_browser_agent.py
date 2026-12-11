@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -27,6 +28,7 @@ from omnigent.runner import (
     chrome_browser,
     chrome_browser_agent,
     chrome_browser_agent_input,
+    chrome_browser_agent_routing,
     chrome_browser_agent_watch,
 )
 from omnigent.runner.chrome_browser import (
@@ -370,8 +372,14 @@ async def _isolated(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     monkeypatch.setattr(chrome_browser_agent, "_FILE_CHOOSER_SETTLE_S", 0)
     monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {})
     monkeypatch.setattr(chrome_browser_agent_watch, "_RECORD_WAIT_S", 0)
+    monkeypatch.setattr(chrome_browser_agent_routing, "_flag_watchdog", None)
     yield
     await chrome_browser_agent_watch.close_tab_watches()
+    watchdog = chrome_browser_agent_routing._flag_watchdog
+    if watchdog is not None:
+        watchdog.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watchdog
 
 
 def _point(x: float = 40, y: float = 20, **fields: Any) -> dict[str, Any]:
@@ -1710,6 +1718,99 @@ async def test_a_pi_native_session_keeps_its_browser_tools_on_the_desktop(
     assert connections == []
 
 
+async def _dispatch_with(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, chrome: _AgentChrome
+) -> None:
+    _host_owns_chrome(monkeypatch, tmp_path / "state.json")
+    (tmp_path / "chrome.pid").write_text(str(_BROWSER_PID))
+
+    async def fake_connect(_url: str) -> CdpConnection:
+        return chrome.connect()
+
+    monkeypatch.setattr(chrome_browser_agent, "connect_cdp", fake_connect)
+
+
+async def test_a_live_turn_off_reaches_an_idle_watch_through_its_timer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent_routing, "_LIVE_RECHECK_S", 0.05)
+    chrome = _AgentChrome()
+    await _dispatch_with(monkeypatch, tmp_path, chrome)
+    server = _Server()
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(server.respond)
+    ) as client:
+        await _execute_browser_tool(
+            "browser_screenshot",
+            {},
+            server_client=client,
+            conversation_id="session-a",
+            agent_spec=_spec(),
+        )
+        assert chrome_browser_agent_watch.has_tab_watches()
+        watch = next(c for c in chrome.connections if c.is_watch())
+        # The provider turns it off; no message or reconnect tells the runner.
+        server.features["chrome_browser_agent_tools"] = False
+        await poll_until_async(lambda: watch.closed, timeout_s=5)
+
+    assert not chrome_browser_agent_watch.has_tab_watches()
+    blanked = [
+        c["params"] for conn, c in chrome.log if conn is watch and c["method"] == "Page.navigate"
+    ]
+    assert blanked == [{"url": "about:blank"}]
+    # With no watch left, the timer has stopped.
+    await poll_until_async(lambda: chrome_browser_agent_routing._flag_watchdog.done(), timeout_s=5)
+
+
+async def test_a_live_turn_off_reaches_a_running_turn_on_its_next_action(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent_routing, "_LIVE_RECHECK_S", 0)
+    chrome = _AgentChrome()
+    await _dispatch_with(monkeypatch, tmp_path, chrome)
+    server = _Server()
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(server.respond)
+    ) as client:
+
+        async def dispatch() -> str:
+            return await _execute_browser_tool(
+                "browser_screenshot",
+                {},
+                server_client=client,
+                conversation_id="session-a",
+                agent_spec=_spec(),
+            )
+
+        await dispatch()
+        assert server.relayed == []
+        server.features["chrome_browser_agent_tools"] = False
+        # The same turn's next call: the stale answer is read again and found off.
+        assert json.loads(await dispatch()) == {"ok": True, "from": "desktop"}
+
+    assert server.relayed == ["/v1/sessions/session-a/browser/action_request"]
+    assert not chrome_browser_agent_watch.has_tab_watches()
+    assert all(c.closed for c in chrome.connections if c.is_watch())
+
+
+async def test_nothing_reads_the_flags_or_runs_a_timer_while_off_or_unwatched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent_routing, "_LIVE_RECHECK_S", 0)
+    _host_owns_chrome(monkeypatch, tmp_path / "state.json")
+    requests: list[str] = []
+    async with _info_client(
+        {"chrome_browser": True, "chrome_browser_agent_tools": False}, requests
+    ) as client:
+        for _ in range(3):
+            assert await host_chrome_browser_enabled(client, _spec()) is False
+        # Off: one read, never again however stale.
+        assert requests == ["/v1/info"]
+        # On but nothing watched: no timer starts.
+        chrome_browser_agent_routing.watch_the_flag(client)
+        assert chrome_browser_agent_routing._flag_watchdog is None
+
+
 async def test_dispatch_runs_the_real_action_where_the_session_allows_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1864,6 +1965,47 @@ async def test_an_off_answer_stops_a_first_action_still_setting_up(tmp_path: Pat
     assert result == {"ok": False, "error": "host Chrome was turned off for agents; try again"}
     assert not chrome_browser_agent_watch.has_tab_watches()
     assert not any(c.is_watch() for c in chrome.connections)
+
+
+async def test_an_off_answer_during_the_label_lookup_refuses_the_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    chrome = _AgentChrome()
+    await _dispatch_with(monkeypatch, tmp_path, chrome)
+    looking_up = asyncio.Event()
+    answer = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            features = {"chrome_browser": True, "chrome_browser_agent_tools": True}
+            return httpx.Response(200, json={"features": features})
+        looking_up.set()
+        await answer.wait()
+        return httpx.Response(200, json={"labels": {"omnigent.browser_agent_tools": "on"}})
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(respond)
+    ) as client:
+        call = asyncio.create_task(
+            _execute_browser_tool(
+                "browser_click",
+                {"selector": "#go"},
+                server_client=client,
+                conversation_id="session-a",
+                agent_spec=_spec(),
+            )
+        )
+        await asyncio.wait_for(looking_up.wait(), timeout=5)
+        # The server's off answer arrives while the session's labels are read.
+        await apply_host_chrome_answer(client, False)
+        answer.set()
+        result = json.loads(await call)
+
+    assert result == {"ok": False, "error": "host Chrome was turned off for agents; try again"}
+    # Nothing reached Chrome or the host's state.
+    assert chrome.connections == []
+    assert not (tmp_path / "state.json").exists()
+    assert not chrome_browser_agent_watch.has_tab_watches()
 
 
 async def test_watch_creation_and_shutdown_never_interleave(tmp_path: Path) -> None:

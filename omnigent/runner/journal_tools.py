@@ -29,7 +29,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -69,6 +69,7 @@ _logger = logging.getLogger(__name__)
 class _ServerFeatures:
     features: dict[str, bool]
     stale: bool = False
+    fetched_at: float = field(default_factory=time.monotonic)
     # When a read for a caller that spaces out retries last failed.
     failed_at: float | None = None
 
@@ -96,6 +97,7 @@ def record_server_features(
     if cached is None or cached.stale:
         return
     cached.features = {**cached.features, **values}
+    cached.fetched_at = time.monotonic()
     cached.failed_at = None
 
 
@@ -125,12 +127,16 @@ async def server_features_all_on(
     *,
     keep_last_on_failure: bool = True,
     retry_failed_after_s: float | None = None,
+    recheck_on_after_s: float | None = None,
 ) -> bool:
     """
     Whether the server turns all of *features* on; see :func:`server_feature_enabled`.
 
     :param retry_failed_after_s: After a read fails, keep that answer this long
         instead of reading again on every call; ``None`` reads again at once.
+    :param recheck_on_after_s: While they're all on, read again once the answer is
+        this old, so a server that turns one off live is heard; an off answer is
+        never read again until reconnect. ``None`` keeps an on answer too.
     """
     keep = keep_last_on_failure
     if server_client is None:
@@ -142,7 +148,9 @@ async def server_features_all_on(
         if retry_failed_after_s is not None and cached.failed_at is not None:
             if now - cached.failed_at < retry_failed_after_s:
                 return keep and on
-        elif not cached.stale:
+        elif not cached.stale and not (
+            on and recheck_on_after_s is not None and now - cached.fetched_at >= recheck_on_after_s
+        ):
             return on
     try:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.

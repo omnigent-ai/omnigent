@@ -151,6 +151,7 @@ _SWITCH_OFF: Final[str] = "the advanced browser tools for agents are switched of
 # How far, as a share of the page's CSS width, a capture's width may be off before it's retaken.
 _SCREENSHOT_SCALE_SLACK: Final[float] = 0.05
 _TURNED_OFF_ERROR: Final[str] = "the host turned its Chrome browser off in Settings"
+_STOPPED_ERROR: Final[str] = "host Chrome was turned off for agents; try again"
 
 # Per session, the tab the agent acted in last, for when no viewer is attached.
 _agent_tabs: dict[str, str] = {}
@@ -904,6 +905,7 @@ async def run_host_chrome_browser_action(
     state_file: Path | None = None,
     connect: Callable[[str], Awaitable[CdpConnection]] | None = None,
     mode: BrowserAgentToolsMode = "trusted",
+    admitted: int | None = None,
 ) -> str:
     """
     Perform one ``browser_*`` tool call in the session's tab of the host's Chrome.
@@ -916,6 +918,8 @@ async def run_host_chrome_browser_action(
     :param connect: Opens the DevTools connection; defaults to :func:`connect_cdp`.
     :param mode: The session's browser-tools mode, from
         :func:`~omnigent.runner.chrome_browser_agent_routing.session_browser_mode`.
+    :param admitted: :func:`watch_generation` when the call was routed here, so an
+        off answer that arrived since refuses it; defaults to now.
     :returns: The result JSON, in the desktop renderer's shape.
     """
     connect = connect or connect_cdp
@@ -936,7 +940,10 @@ async def run_host_chrome_browser_action(
     )
     # Counted from the call, so time spent queued behind another action counts too.
     deadline = time.monotonic() + _ACTION_DEADLINE_S
-    admitted = watch_generation()
+    if admitted is None:
+        admitted = watch_generation()
+    if admitted != watch_generation():
+        return _error(_STOPPED_ERROR)
     lock = _session_locks.get(session_id)
     if lock is None:
         lock = _session_locks[session_id] = asyncio.Lock()
@@ -985,6 +992,9 @@ async def _perform(
     cdp: CdpConnection | None = None
     tab: _AgentTab | None = None
     try:
+        if admitted != watch_generation():
+            # Turned off while this call waited for the session's previous action.
+            raise WatchesStopped
         if await asyncio.to_thread(host_chrome_turned_off, state_path):
             # A call routed just before the host turned it off.
             return _error(_TURNED_OFF_ERROR)
@@ -1049,7 +1059,7 @@ async def _perform(
         _logger.debug("Host Chrome %s refused: %s", tool_name, exc)
         return _error(str(exc))
     except WatchesStopped:
-        return _error("host Chrome was turned off for agents; try again")
+        return _error(_STOPPED_ERROR)
     except ChromeBrowserError as exc:
         launch_error = await ownership.launch_error()
         _logger.warning("Host Chrome %s failed: %s (%s)", tool_name, exc, launch_error)
