@@ -23,6 +23,7 @@ from sqlalchemy import (
     case,
     delete,
     desc,
+    exists,
     func,
     insert,
     literal,
@@ -153,6 +154,7 @@ from omnigent.stores.conversation_store import (
     DeletedConversation,
     DeliveryClaim,
     LoopSessionSupersededError,
+    PendingInputState,
     ProfileHostBinding,
     SessionActivity,
     SessionConnectivity,
@@ -821,6 +823,35 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
             _label_restamp_condition(),
         ),
     )
+
+
+def _insert_label_if_absent(
+    session: Session, conversation_id: str, key: str, value: str, updated_at: int
+) -> None:
+    """Insert one label unless the conversation already has it, keeping a concurrent value."""
+    row = {
+        "workspace_id": current_workspace_id(),
+        "conversation_id": conversation_id,
+        "key": key,
+        "value": value,
+        "updated_at": updated_at,
+    }
+    dialect = session.bind.dialect.name if session.bind is not None else ""
+    stmt: Any
+    if dialect == "mysql":
+        from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+        stmt = mysql_insert(SqlConversationLabel).values(row)
+        stmt = stmt.on_duplicate_key_update(key=SqlConversationLabel.__table__.c.key)
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        stmt = sqlite_insert(SqlConversationLabel).values(row).on_conflict_do_nothing()
+    else:
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        stmt = pg_insert(SqlConversationLabel).values(row).on_conflict_do_nothing()
+    session.execute(stmt)
 
 
 def _fetch_labels(
@@ -3613,6 +3644,104 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
+    def list_host_startup_conversation_ids(
+        self,
+        host_id: str,
+        *,
+        move_claim_prefix: str,
+        after: str | None = None,
+        limit: int = 32,
+    ) -> tuple[list[str], str | None]:
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        workspace_id = current_workspace_id()
+        # A failed startup has nothing to deliver; a catch-up count is a JSON
+        # object, while a reported one leaves only its note's id.
+        has_startup_work = and_(
+            SqlConversationLabel.workspace_id == workspace_id,
+            or_(
+                and_(
+                    SqlConversationLabel.key == STARTUP_LABEL,
+                    SqlConversationLabel.value != "failed",
+                ),
+                and_(
+                    SqlConversationLabel.key == EXPIRED_AUTOMATIC_LABEL,
+                    SqlConversationLabel.value.startswith("{"),
+                ),
+            ),
+        )
+        moving = SqlConversationMetadata.runner_id.startswith(move_claim_prefix, autoescape=True)
+        # Examine one keyset window of the host's sessions and filter it, so an idle
+        # host's page reads at most ``limit`` rows; the cursor is the last one examined.
+        columns: list[Any] = [SqlConversationMetadata.id, moving]
+        shared = self._conv_engine is self._engine
+        if shared:
+            columns.append(
+                exists()
+                .where(
+                    has_startup_work,
+                    SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
+                )
+                .correlate(SqlConversationMetadata)
+            )
+        query = select(*columns).where(
+            SqlConversationMetadata.workspace_id == workspace_id,
+            SqlConversationMetadata.host_id == host_id,
+        )
+        if after is not None:
+            query = query.where(SqlConversationMetadata.id > after)
+        query = query.order_by(SqlConversationMetadata.id).limit(limit)
+        with self._session("list_host_startup_conversations") as session:
+            rows = session.execute(query).all()
+        window = [row[0] for row in rows]
+        if shared:
+            labelled_ids = {row[0] for row in rows if row[2]}
+        elif window:
+            # Labels live in another database: one bounded read for the window.
+            with self._conv_session("list_host_startup_conversation_labels") as session:
+                labelled_ids = set(
+                    session.scalars(
+                        select(SqlConversationLabel.conversation_id)
+                        .where(has_startup_work, SqlConversationLabel.conversation_id.in_(window))
+                        .distinct()
+                    )
+                )
+        else:
+            labelled_ids = set()
+        selected = [row[0] for row in rows if row[1] or row[0] in labelled_ids]
+        return selected, window[-1] if len(window) == limit else None
+
+    def list_pending_input_states(
+        self, conversation_ids: list[str]
+    ) -> dict[str, list[PendingInputState]]:
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        if not unique_ids:
+            return {}
+        if len(unique_ids) > 200:
+            raise ValueError("at most 200 conversation ids are allowed")
+        # Unordered, so the plan seeks the response-id index to the saved inputs alone;
+        # ordering by position would walk every item of each conversation instead.
+        query = select(
+            SqlConversationItem.conversation_id,
+            SqlConversationItem.position,
+            SqlConversationItem.id,
+            SqlConversationItem.status,
+        ).where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id.in_(unique_ids),
+            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+        )
+        with self._conv_session("list_pending_input_states") as session:
+            rows = sorted(session.execute(query).all())
+        states: dict[str, list[PendingInputState]] = {}
+        for conversation_id, _position, item_id, status in rows:
+            states.setdefault(conversation_id, []).append(
+                PendingInputState(item_id, decode_item_status(status))
+            )
+        return states
+
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         if not session_ids:
             return []
@@ -4353,6 +4482,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     raise OmnigentError(
                         "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                     )
+                # Saved with its input, so the host worker can visit only labelled sessions.
+                _insert_label_if_absent(session, conversation_id, STARTUP_LABEL, "ready", now)
 
             has_new_conversation_activity = any(
                 item.type != "resource_event"

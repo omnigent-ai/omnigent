@@ -37,6 +37,14 @@ class DeliveryClaim:
     completed: str
 
 
+@dataclass(frozen=True)
+class PendingInputState:
+    """A saved input's id and delivery status, read without decoding its payload."""
+
+    id: str
+    status: str
+
+
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
@@ -737,6 +745,43 @@ class ConversationStore(ABC):
     ) -> list[str]:
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
+
+    def list_host_startup_conversation_ids(
+        self,
+        host_id: str,
+        *,
+        move_claim_prefix: str,
+        after: str | None = None,
+        limit: int = 32,
+    ) -> tuple[list[str], str | None]:
+        """
+        Page the host's sessions that may have startup work: a startup label other
+        than ``failed``, an unreported catch-up count, or a move claim as runner.
+
+        A store that can't filter returns every session, which callers must tolerate.
+
+        :param move_claim_prefix: Runner id prefix of a move's claim on a session.
+        :param after: The cursor a previous page returned, or ``None`` to start.
+        :param limit: Most sessions to examine for one page.
+        :returns: The selected ids and the next page's cursor, ``None`` at the end.
+            A page can select none while a later page still does.
+        """
+        del move_claim_prefix
+        ids = self.list_host_conversation_ids(host_id, after=after, limit=limit)
+        return ids, ids[-1] if len(ids) == limit else None
+
+    def list_pending_input_states(
+        self, conversation_ids: list[str]
+    ) -> dict[str, list[PendingInputState]]:
+        """Each listed conversation's saved inputs in submission order; at most 200 ids."""
+        states: dict[str, list[PendingInputState]] = {}
+        for conversation_id in dict.fromkeys(conversation_ids):
+            items = self.list_pending_inputs(conversation_id)
+            if items:
+                states[conversation_id] = [
+                    PendingInputState(item.id, item.status) for item in items
+                ]
+        return states
 
     def __init__(
         self, storage_location: str, conversation_storage_location: str | None = None

@@ -20,7 +20,11 @@ from fastapi import FastAPI
 from starlette.datastructures import Headers
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
+from omnigent.entities.conversation import (
+    ErrorData,
+    MessageData,
+    NewConversationItem,
+)
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
@@ -49,6 +53,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
     RecordingRunner,
@@ -1894,6 +1899,124 @@ async def test_input_saved_while_startup_finishes_is_still_delivered(
     assert delivered == [saved.id]
 
 
+async def test_host_scan_visits_only_labelled_sessions_from_batched_pages(
+    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle host costs one query a scan; a saved input is delivered from a batched
+    page, once, and one whose label was lost is left to the periodic full sweep."""
+    env = startup_env
+    host_id = uuid4().hex
+    connection = _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+
+    async def bound_session() -> str:
+        session_id = await _create(env, initial_input=None)
+        env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
+        env.conv_store.set_runner_id(session_id, uuid4().hex)
+        assert await startup._recover_session(env.app, session_id, connection) is False
+        return session_id
+
+    async def scan(*, sweep: bool) -> tuple[bool, str | None] | None:
+        return await startup._scan_host_page(
+            env.app, connection, None, sweep=sweep, housekeeping_enabled=True
+        )
+
+    def turns() -> list[dict[str, Any]]:
+        return [event for event in forwarded if event.get("type") == "message"]
+
+    try:
+        for _ in range(3):
+            await bound_session()
+        with recorded_statements(db_uri) as statements:
+            assert await scan(sweep=False) == (False, None)
+        # SQLite sets connection pragmas on checkout; the scan itself is one query.
+        queries = [statement for statement in statements if not statement.startswith("PRAGMA")]
+        assert len(queries) == 1, queries
+
+        saved_session, unlabelled_session = await bound_session(), await bound_session()
+        for session_id in (saved_session, unlabelled_session):
+            await startup.enqueue(
+                session_id,
+                SessionEventInput.model_validate(_INPUT),
+                user_id=None,
+                headers=Headers(),
+                first=False,
+            )
+        env.conv_store.delete_label(unlabelled_session, STARTUP_LABEL)
+        assert await scan(sweep=False) == (True, None)
+        await poll_until_async(
+            lambda: len(turns()) == 1 and not env.conv_store.list_pending_inputs(saved_session),
+            timeout_s=10,
+        )
+        assert _TEXT in json.dumps(turns()[0])
+        assert len(env.conv_store.list_pending_inputs(unlabelled_session)) == 1
+
+        # Another filtered scan starts no delivery: the first input is consumed and the
+        # second, unlabelled, isn't visited.
+        assert await scan(sweep=False) == (False, None)
+        assert len(turns()) == 1
+        assert await scan(sweep=True) == (True, None)
+        await poll_until_async(
+            lambda: (
+                len(turns()) == 2 and not env.conv_store.list_pending_inputs(unlabelled_session)
+            ),
+            timeout_s=10,
+        )
+    finally:
+        await runner.aclose()
+
+
+async def test_host_worker_schedules_full_sweeps_and_honours_the_kill_switch(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker sweeps first and then every interval, filtering in between; with the
+    label filter off every scan is a full sweep, and turning it back on applies live."""
+    from omnigent.server import startup_inputs
+
+    env = startup_env
+    host_id = uuid4().hex
+    _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+    now = [1000.0]
+    monkeypatch.setattr(startup_inputs, "_sweep_clock", lambda: now[0])
+    sweeps: list[bool] = []
+    scan_page = startup._scan_host_page
+
+    async def record_scan(*args: Any, sweep: bool, **kwargs: Any) -> Any:
+        sweeps.append(sweep)
+        return await scan_page(*args, sweep=sweep, **kwargs)
+
+    async def next_scans(count: int) -> list[bool]:
+        start = len(sweeps)
+        for _ in range(count):
+            scanned = len(sweeps)
+            wake_startup_worker(host_id)
+            await poll_until_async(lambda scanned=scanned: len(sweeps) > scanned, timeout_s=10)
+        return sweeps[start:]
+
+    monkeypatch.setattr(startup, "_scan_host_page", record_scan)
+    startup.host_changed(env.app, host_id)
+    [(_, worker, _)] = startup._workers.values()
+    try:
+        await poll_until_async(lambda: len(sweeps) == 1, timeout_s=10)
+        assert sweeps == [True]
+        assert await next_scans(2) == [False, False]
+        now[0] += startup_inputs._FULL_SWEEP_INTERVAL_S
+        assert await next_scans(2) == [True, False]
+
+        env.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "-host_saved_input_label_filter"}
+        )
+        assert await next_scans(2) == [True, True]
+        env.app.state.feature_flags = resolve_feature_flags({})
+        assert await next_scans(1) == [False]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def _listed_status(env: _Env, session_id: str) -> str:
     response = await env.client.get("/v1/sessions")
     assert response.status_code == 200, response.text
@@ -2655,7 +2778,7 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     env = startup_env
     startup = env.app.state.startup_inputs
     host_id = uuid4().hex
-    connection = SimpleNamespace(registered_with_managed_token=True)
+    connection = SimpleNamespace(host_id=host_id, registered_with_managed_token=True)
     hosts = Mock()
     hosts.get.return_value = connection
     session_ids = [f"{index:032x}" for index in range(session_count)]
@@ -2666,9 +2789,9 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     between_pages = False
     timeouts: list[float] = []
 
-    def read_page(requested_host: str, *, after: str | None) -> list[str]:
+    def read_page(requested_host: str, *, after: str | None, limit: int) -> list[str]:
         nonlocal completed_scans, between_pages
-        assert requested_host == host_id
+        assert (requested_host, limit) == (host_id, 32)
         if scenario == "failed_reads":
             completed_scans += 1
             raise RuntimeError("temporarily unavailable")
@@ -2698,7 +2821,12 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
             return
         raise TimeoutError
 
-    monkeypatch.setattr(startup_inputs, "_feature_enabled", lambda *_: True)
+    # Every scan is a full sweep, paging through each session as this scenario counts.
+    monkeypatch.setattr(
+        startup_inputs,
+        "_feature_enabled",
+        lambda _app, feature: feature != startup_inputs.Feature.HOST_SAVED_INPUT_LABEL_FILTER,
+    )
     monkeypatch.setattr(startup, "hosts", hosts)
     monkeypatch.setattr(env.conv_store, "list_host_conversation_ids", read_page)
     monkeypatch.setattr(startup, "_recover_session", recover)
