@@ -11,12 +11,12 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
       <svg ref={ref} viewBox="0 0 1024 1024" fill="none" aria-hidden="true" {...props}>
         <defs>
           <clipPath id={headClipId}>
-            <rect x="-400" y="-400" width="666" height="1800" transform="translate(0 45)" />
-            <rect x="638" y="-400" width="662" height="1800" transform="translate(0 45)" />
-            <rect x="266" y="178" width="372" height="1400" transform="translate(0 45)" />
+            <rect x="-400" y="-400" width="666" height="1800" transform="translate(0 20)" />
+            <rect x="638" y="-400" width="662" height="1800" transform="translate(0 20)" />
+            <rect x="266" y="178" width="372" height="1400" transform="translate(0 20)" />
             <path
               d="M282 210 C275 82 323 -79 438 -106 C532 -128 627 -76 656 37 C664 67 677 94 676 116 C653 106 629 111 622 131 C618 153 620 188 622 210 Z"
-              transform="translate(0 45)"
+              transform="translate(0 20)"
             />
           </clipPath>
           <clipPath id={hatClipId}>
@@ -190,7 +190,7 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
               />
             </g>
           </g>
-          <g transform="translate(0 45)">
+          <g transform="translate(0 20)">
             <path
               d="M282 210 C275 82 323 -79 438 -106 C532 -128 627 -76 656 37 C664 67 677 94 676 116 C653 106 629 111 622 131 C618 153 620 188 622 210 Z"
               fill="#E3242B"
@@ -200,8 +200,10 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
               fill="#B8141F"
               clipPath={`url(#${hatClipId})`}
             />
+            <rect x="260" y="172" width="384" height="96" rx="37" fill="#E3B8CA" />
             <rect x="266" y="188" width="372" height="74" rx="31" fill="#EDD5E1" />
             <rect x="266" y="178" width="372" height="74" rx="31" fill="#FFFFFF" />
+            <circle cx="680" cy="118" r="46" fill="#E3B8CA" />
             <circle cx="680" cy="118" r="40" fill="#EDD5E1" />
             <circle cx="676" cy="113" r="34" fill="#FFFFFF" />
           </g>
