@@ -6683,7 +6683,7 @@ def create_app(
 
             # Logout must end a browser session on every replica and across restarts.
             auth_provider.set_session_revocation_store(
-                BrowserSessionRevocationStore(permission_store.storage_location)
+                BrowserSessionRevocationStore(permission_store.storage_location, **schema_kwargs)
             )
 
         if (

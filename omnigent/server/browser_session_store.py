@@ -23,9 +23,11 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlBrowserSessionRevocation, current_workspace_id
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 
 # Matches the ``sid`` column width; the server never mints longer ids.
@@ -84,9 +86,9 @@ class BrowserSessionRevocationStore:
         :func:`get_or_create_engine`.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         self.storage_location = storage_location
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.browser_session_store",

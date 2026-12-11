@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import Engine, select, text
 
 from omnigent.db.db_models import SqlBrowserSessionRevocation, workspace_scope
 from omnigent.server import browser_session_store
 from omnigent.server.browser_session_store import BrowserSessionRevocationStore
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 
 @pytest.fixture
@@ -45,7 +47,7 @@ def test_revocation_is_shared_across_store_instances(db_uri: str) -> None:
         "sid-a", user_id="alice", expires_at=int(time.time()) + 3600
     )
 
-    assert BrowserSessionRevocationStore(db_uri).is_revoked("sid-a")
+    assert BrowserSessionRevocationStore(db_uri, schema_policy="verify").is_revoked("sid-a")
 
 
 def test_revoke_is_idempotent(store: BrowserSessionRevocationStore) -> None:
@@ -187,3 +189,15 @@ def test_revocation_expiring_after_2038_is_recorded(
     store.revoke("sid-a", user_id="alice", expires_at=2**31 + 3600)
 
     assert store.is_revoked("sid-a")
+
+
+def test_verify_policy_refuses_unprepared_database_without_writes(tmp_path: Path) -> None:
+    """A split server plane must never create the revocation schema on startup."""
+    with (
+        recorded_statements(engines=[Engine]) as statements,
+        pytest.raises(RuntimeError, match="This server requires a ready database"),
+    ):
+        BrowserSessionRevocationStore(
+            f"sqlite:///{tmp_path / 'unprepared.db'}", schema_policy="verify"
+        )
+    assert not any(is_write_statement(statement) for statement in statements)

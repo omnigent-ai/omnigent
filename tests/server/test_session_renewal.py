@@ -940,6 +940,7 @@ def _create_app(
     provider: UnifiedAuthProvider,
     *,
     with_permission_store: bool,
+    plane: str = "all",
 ) -> FastAPI:
     """``create_app`` with *provider*, with or without a permission store.
 
@@ -997,15 +998,17 @@ def _create_app(
         host_store=HostStore(db_url),
         auth_provider=provider,
         account_store=SqlAlchemyAccountStore(db_url) if provider._source == "accounts" else None,
+        plane=plane,
     )
 
 
+@pytest.mark.parametrize("plane", ["all", "session"])
 def test_create_app_renews_oidc_session_cookie(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plane: str
 ) -> None:
     """``create_app`` installs renewal in OIDC mode (accounts: see above)."""
     provider = _provider("oidc", _HTTP, durable=False)
-    app = _create_app(tmp_path, monkeypatch, provider, with_permission_store=True)
+    app = _create_app(tmp_path, monkeypatch, provider, with_permission_store=True, plane=plane)
     assert isinstance(provider._session_revocations, BrowserSessionRevocationStore)
     name = _cookie_name(_HTTP)
     with TestClient(app) as client:
