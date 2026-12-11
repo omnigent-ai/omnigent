@@ -1355,7 +1355,8 @@ Several framework-owned tool groups register on every agent without any
 declaration. Each one has a `tool_groups` key so an agent can drop a group it
 cannot use — a headless sub-agent has no embedded browser to drive, and a
 byte-bounded provider counts every advertised tool against its limit. The
-`files` group is the exception: it is off until an agent turns it on.
+`files` and `a2ui` groups are the exceptions: they are off until an agent turns
+them on.
 
 ```yaml
 tool_groups:
@@ -1370,11 +1371,17 @@ tool_groups:
   memory: false           # memory_search / _get / _list / _write / _delete
   files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
   spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
+  a2ui: true              # sys_a2ui_render / sys_a2ui_delete (off by default)
 ```
 
-Every group except `files` defaults to `true`, so omitting the block changes
-nothing; `files` defaults to `false`, so an agent that shares files with the
-user sets `files: true`. Values
+Every group except `files` and `a2ui` defaults to `true`, so omitting the block
+changes nothing; `files` and `a2ui` default to `false`, so an agent that shares
+files with the user sets `files: true`, and one that renders surfaces sets
+`a2ui: true`. `a2ui` defaults to `true` for the native harnesses whose CLI
+calls Omnigent's tools through the MCP relay (`claude-native`, `codex-native`,
+`pi-native`, `opencode-native`, `cursor-native`, `kiro-native`, `devin-native`,
+`antigravity-native`, `qwen-native` and `hermes-native`); such an agent turns it
+off with `a2ui: false`. Values
 must be booleans and group names must match exactly; a typo fails the load
 rather than silently leaving the group registered. The `journal` group also
 requires the server's `workflows` feature flag, which defaults on. To disable
@@ -1383,7 +1390,10 @@ workflows for all agents, append `-workflows` to the server's
 posts to and reads the session owner's Inbox, requires the server's `user_inbox`
 feature flag, which defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
 The `spaces` group requires the server's `spaces` feature flag, which
-defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server.
+defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server. The
+`a2ui` group renders interactive surfaces in the transcript; it requires the
+server's `a2ui` feature flag, which defaults off; enable it with
+`OMNIGENT_FEATURES=a2ui` on the server.
 Disabling `browser` also
 drops the embedded-browser guidance from the composed system prompt, and
 disabling `journal` also drops the `/workflow` and `/save-workflow` skills (see

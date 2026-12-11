@@ -314,6 +314,17 @@ nimble = ["nimble-python>=1.2.0,<2"]
 slack = [
     "omnigent-slack==0.26.0.dev0",
 ]
+# Interactive A2UI surfaces (`sys_a2ui_render`, the `/a2ui` session routes). The
+# code lives in the separate `omnigent-a2ui` package so a default install leaves
+# it out; A2UI is active only with this extra installed and the server's `a2ui`
+# feature on. Core reaches it only through `omnigent/a2ui_integration.py`. Local
+# installs resolve it from `integrations/a2ui` via [tool.uv.sources] below;
+# publishing `omnigent[a2ui]` to an index additionally requires publishing
+# `omnigent-a2ui` there (not yet wired into the release pipeline).
+# `scripts/update_versions.py` keeps this pin in lockstep.
+a2ui = [
+    "omnigent-a2ui==0.26.0.dev0",
+]
 # PostgreSQL storage backend. The server builds a psycopg engine whenever
 # the database URI is Postgres (``OMNIGENT_DATABASE_URI=postgresql+psycopg://…``
 # / ``--database-uri``). That is a general-purpose escape hatch — any
@@ -369,6 +380,9 @@ lint = [
 ]
 test = [
     "pytest>=7.0",
+    # The optional A2UI package, so the test suites and the openapi dump see its
+    # routes; core tests that need it absent hide it through find_spec.
+    "omnigent-a2ui",
     # PEP 517 frontend used by the standalone-package artifact checks.
     "build>=1.2",
     # These clients are optional product capabilities, but their tests import
@@ -482,6 +496,8 @@ omnigent-ui-sdk = { path = "sdks/ui", editable = true }
 # Local resolution for the `slack` extra. Only pulled in when `omnigent[slack]`
 # is requested (the extra is opt-in), so a default install never builds it.
 omnigent-slack = { path = "integrations/slack", editable = true }
+# Local resolution for the `a2ui` extra and the test group.
+omnigent-a2ui = { path = "integrations/a2ui", editable = true }
 
 [tool.setuptools]
 include-package-data = true
@@ -660,7 +676,7 @@ ignore = [
 # omnigent.onboarding.internal_beta) would be reclassified as third-party
 # there, demanding a different import order per checkout. Pinning the
 # package name keeps one canonical order everywhere.
-known-first-party = ["omnigent"]
+known-first-party = ["omnigent", "omnigent_a2ui"]
 
 [tool.ruff.lint.per-file-ignores]
 # Tests legitimately accept parameters they don't use (pytest fixtures,
@@ -680,6 +696,10 @@ known-first-party = ["omnigent"]
 # SIM117 (combined with): already-legible nested ``with`` in test
 # fixtures that would be harder to read if merged.
 "tests/**/*.py" = [
+    "ARG001", "ARG002", "ARG004", "ARG005", "BLE001",
+    "RUF012", "B007", "B008", "SIM117",
+]
+"integrations/a2ui/tests/**/*.py" = [
     "ARG001", "ARG002", "ARG004", "ARG005", "BLE001",
     "RUF012", "B007", "B008", "SIM117",
 ]

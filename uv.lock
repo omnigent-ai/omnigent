@@ -3396,6 +3396,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+a2ui = [
+    { name = "omnigent-a2ui" },
+]
 agents-sdk = [
     { name = "openai-agents" },
     { name = "opentelemetry-instrumentation-openai-agents-v2" },
@@ -3526,6 +3529,7 @@ dev = [
     { name = "hindsight-client" },
     { name = "moto", extra = ["s3"], marker = "extra != 'extra-8-omnigent-antigravity' or extra == 'extra-8-omnigent-cwsandbox' or extra == 'extra-8-omnigent-modal' or extra == 'group-8-omnigent-dev' or extra == 'group-8-omnigent-lint'" },
     { name = "nimble-python" },
+    { name = "omnigent-a2ui" },
     { name = "pre-commit" },
     { name = "protoc-gen-connectrpc" },
     { name = "pyrefly" },
@@ -3557,6 +3561,7 @@ test = [
     { name = "hindsight-client" },
     { name = "moto", extra = ["s3"] },
     { name = "nimble-python" },
+    { name = "omnigent-a2ui" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
@@ -3624,6 +3629,7 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'dictation'", specifier = ">=1.24,<3" },
     { name = "omnigent", extras = ["postgres"], marker = "extra == 'databricks'" },
     { name = "omnigent", extras = ["workspace-api"], marker = "extra == 'databricks'" },
+    { name = "omnigent-a2ui", marker = "extra == 'a2ui'", editable = "integrations/a2ui" },
     { name = "omnigent-client", editable = "sdks/python-client" },
     { name = "omnigent-slack", marker = "extra == 'slack'", editable = "integrations/slack" },
     { name = "omnigent-ui-sdk", editable = "sdks/ui" },
@@ -3674,7 +3680,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=10.4,<15" },
     { name = "zstandard", specifier = ">=0.22,<1" },
 ]
-provides-extras = ["claude-sdk", "openai-agents", "cockroachdb", "all", "bedrock", "kms", "s3", "vertex", "modal", "daytona", "blaxel", "boxlite", "microsandbox", "cwsandbox", "e2b", "islo", "openshell", "workspace-api", "kubernetes", "lambda-microvm", "vault", "tracing", "agents-sdk", "antigravity", "copilot", "dictation", "cursor", "hindsight", "nimble", "slack", "postgres", "databricks", "loadtest"]
+provides-extras = ["claude-sdk", "openai-agents", "cockroachdb", "all", "bedrock", "kms", "s3", "vertex", "modal", "daytona", "blaxel", "boxlite", "microsandbox", "cwsandbox", "e2b", "islo", "openshell", "workspace-api", "kubernetes", "lambda-microvm", "vault", "tracing", "agents-sdk", "antigravity", "copilot", "dictation", "cursor", "hindsight", "nimble", "slack", "a2ui", "postgres", "databricks", "loadtest"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -3686,6 +3692,7 @@ dev = [
     { name = "hindsight-client", specifier = ">=0.4.0" },
     { name = "moto", extras = ["s3"], specifier = ">=5,<6" },
     { name = "nimble-python", specifier = ">=1.2.0,<2" },
+    { name = "omnigent-a2ui", editable = "integrations/a2ui" },
     { name = "pre-commit", specifier = ">=3.5" },
     { name = "protoc-gen-connectrpc", specifier = ">=0.13,<0.14" },
     { name = "pyrefly", specifier = "==1.1.1" },
@@ -3717,6 +3724,7 @@ test = [
     { name = "hindsight-client", specifier = ">=0.4.0" },
     { name = "moto", extras = ["s3"], specifier = ">=5,<6" },
     { name = "nimble-python", specifier = ">=1.2.0,<2" },
+    { name = "omnigent-a2ui", editable = "integrations/a2ui" },
     { name = "pytest", specifier = ">=7.0" },
     { name = "pytest-asyncio", specifier = ">=0.21" },
     { name = "pytest-cov", specifier = ">=5" },
@@ -3729,6 +3737,11 @@ test = [
     { name = "respx", specifier = ">=0.21,<1" },
     { name = "sqlalchemy-cloudflare-d1", specifier = "==0.3.10" },
 ]
+
+[[package]]
+name = "omnigent-a2ui"
+version = "0.26.0.dev0"
+source = { editable = "integrations/a2ui" }
 
 [[package]]
 name = "omnigent-client"

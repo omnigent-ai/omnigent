@@ -994,6 +994,16 @@ def create_sessions_router(
         permission_store=permission_store,
     )
 
+    from omnigent import a2ui_integration
+
+    if (a2ui := a2ui_integration.integration()) is not None:
+        a2ui.register_routes(
+            router,
+            conversation_store=conversation_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        )
+
     register_browser_routes(
         router,
         conversation_store=conversation_store,
