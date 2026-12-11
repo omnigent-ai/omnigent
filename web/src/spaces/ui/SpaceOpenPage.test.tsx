@@ -174,13 +174,16 @@ describe("a space's link", () => {
       headers: { "content-type": "application/json" },
     });
   const CONV_7_IS_ITS_SESSION = { session_id: "conv_7", version: "v" };
-  /** The stand-in server: `lookup` says which session is the space's; a link answers at once. */
-  function serve(lookup: () => Promise<Response>) {
+  /**
+   * The stand-in server: `lookup` says which session is the space's; a link to `linkable` answers
+   * at once.
+   */
+  function serve(lookup: () => Promise<Response>, linkable = "conv_7") {
     transport.fetch.mockImplementation((input, init) => {
       const method = init?.method ?? "GET";
       const url = String(input);
       if (method === "GET" && /\/spaces\/board\/session(\?|$)/.test(url)) return lookup();
-      if (method === "PUT" && url.includes("/spaces/board/sessions/conv_7")) {
+      if (method === "PUT" && url.includes(`/spaces/board/sessions/${linkable}`)) {
         return Promise.resolve(answer({ items: [] }));
       }
       return Promise.reject(new Error(`unexpected ${method} ${url}`));
@@ -239,6 +242,18 @@ describe("a space's link", () => {
     await waitFor(() => expect(lookups()).toHaveLength(2));
     expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board");
     expect(openSpaceFullScreen).toHaveBeenCalledTimes(1);
+    expect(links()).toHaveLength(1);
+  });
+
+  it("moves the viewer on when the session it went to at once is no longer the space's", async () => {
+    await openOnce();
+    serve(() => Promise.resolve(answer({ session_id: "conv_8", version: "v" })), "conv_8");
+
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+
+    // The page went to the session it knew, then to the space's current one, which is linked.
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_8"));
+    expect(sent("PUT", /\/spaces\/board\/sessions\/conv_8/)).toHaveLength(1);
     expect(links()).toHaveLength(1);
   });
 
