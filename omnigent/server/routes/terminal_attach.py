@@ -260,14 +260,9 @@ def create_terminal_attach_router(
                             ),
                         )
             except _RunnerWSClosed as closed:
-                code = (
-                    closed.code
-                    if closed.code and closed.code >= 1000
-                    else _WS_CLOSE_INTERNAL_ERROR
-                )
                 with contextlib.suppress(RuntimeError):
                     await websocket.close(
-                        code=code,
+                        code=_browser_close_code(closed.code),
                         reason=closed.reason or "",
                     )
             except Exception:  # noqa: BLE001
@@ -440,6 +435,19 @@ async def _wait_for_runner_ws(ws_factory: Callable[[str], Any], runner_path: str
             if loop.time() >= deadline:
                 raise
             await asyncio.sleep(_RUNNER_WS_RETRY_S)
+
+
+def _browser_close_code(code: int | None) -> int:
+    """The runner's close code when a close frame may carry it, else the internal-error code.
+
+    A runner tunnel that aborts reports 1006, which no close frame may send; sending it
+    fails, and the browser would be left on a dead attach instead of re-dialling.
+    """
+    from websockets.frames import EXTERNAL_CLOSE_CODES
+
+    if code is not None and (code in EXTERNAL_CLOSE_CODES or 3000 <= code < 5000):
+        return code
+    return _WS_CLOSE_INTERNAL_ERROR
 
 
 class _RunnerWSClosed(Exception):
