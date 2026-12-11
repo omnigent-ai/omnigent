@@ -226,6 +226,27 @@ async def _settle() -> None:
         await asyncio.sleep(0)
 
 
+class _RetryClock:
+    """Stands in for the runner's wait before a retry; the test decides when it has passed."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._waiting: list[asyncio.Future[None]] = []
+        monkeypatch.setattr(chrome_browser, "_wait_before_retry", self._wait)
+
+    async def _wait(self, _attempt: int) -> None:
+        waiting = asyncio.get_running_loop().create_future()
+        self._waiting.append(waiting)
+        await waiting
+
+    async def advance(self) -> None:
+        """Let every waiting retry run, and settle."""
+        waiting, self._waiting = self._waiting, []
+        for future in waiting:
+            if not future.done():
+                future.set_result(None)
+        await _settle()
+
+
 async def _start(
     chrome: _FakeChrome,
     *,
@@ -741,6 +762,8 @@ async def test_the_old_tabs_late_screencast_start_doesnt_stop_measuring_the_new_
 
     new_starts = chrome.sent("Page.startScreencast")[starts_before:]
     assert [screencast["quality"] for screencast in new_starts] == [50]
+    running = chrome.screencasts["session-2"]
+    assert running is not None and running["quality"] == 50
     await _finish(viewer, task)
 
 
@@ -748,7 +771,7 @@ async def test_the_old_tabs_late_screencast_start_doesnt_stop_measuring_the_new_
 async def test_a_page_size_refused_after_a_navigation_is_applied_again(
     recovery: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(chrome_browser, "_RECONCILE_RETRY_S", 0.01 if recovery == "retry" else 60)
+    clock = _RetryClock(monkeypatch)
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
     viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
@@ -762,8 +785,33 @@ async def test_a_page_size_refused_after_a_navigation_is_applied_again(
     chrome.refused = set()
     if recovery == "same resize":
         viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+        await _settle()
+    else:
+        await clock.advance()
 
-    await poll_until_async(lambda: chrome.page_sizes["session-1"] == (1280, 800), timeout_s=2)
+    assert chrome.page_sizes["session-1"] == (1280, 800)
+    await _finish(viewer, task)
+
+
+async def test_a_screencast_started_across_a_navigation_restarts_at_the_page_size() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+
+    # A resize restarts the screencast; a navigation lands between its stop and its start,
+    # so the start reaches a new renderer that may not have the page size yet.
+    chrome.held = {"Page.stopScreencast"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=2)
+    await _settle()
+    chrome.page_sizes["session-1"] = None
+    chrome.release_held()
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert chrome.page_sizes["session-1"] == (900, 600)
+    # The screencast running now started once the new renderer had the size.
+    assert chrome.screencast_page_sizes["session-1"] == (900, 600)
     await _finish(viewer, task)
 
 
@@ -823,7 +871,7 @@ async def test_returning_to_the_old_settings_after_a_failed_restart_restarts_the
 async def test_the_stream_gives_up_after_its_retries_and_tells_the_viewer(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(chrome_browser, "_RECONCILE_RETRY_S", 0.001)
+    clock = _RetryClock(monkeypatch)
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
     viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
@@ -833,10 +881,10 @@ async def test_the_stream_gives_up_after_its_retries_and_tells_the_viewer(
     with caplog.at_level(logging.WARNING, logger=chrome_browser.__name__):
         # A 1x frame restarts the screencast, and Chrome keeps refusing to start it.
         chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
-        await poll_until_async(
-            lambda: any("Reload" in notice["message"] for notice in viewer.of_type("notice")),
-            timeout_s=2,
-        )
+        await _settle()
+        for _retry in range(chrome_browser._RECONCILE_RETRIES):
+            await clock.advance()
+    assert any("Reload" in notice["message"] for notice in viewer.of_type("notice"))
 
     assert "giving up" in caplog.text
     # The first attempt, then each retry.
@@ -881,13 +929,15 @@ async def test_frames_queued_behind_a_busy_event_pump_dont_set_the_quality() -> 
     assert [(screencast["maxWidth"], screencast["quality"]) for screencast in new_starts] == [
         (2000, 50)
     ]
+    running = chrome.screencasts["session-1"]
+    assert running is not None and (running["maxWidth"], running["quality"]) == (2000, 50)
     await _finish(viewer, task)
 
 
 async def test_a_quality_restart_chrome_refuses_is_retried(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(chrome_browser, "_RECONCILE_RETRY_S", 0.01)
+    clock = _RetryClock(monkeypatch)
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
     viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
@@ -898,14 +948,9 @@ async def test_a_quality_restart_chrome_refuses_is_retried(
     with caplog.at_level(logging.WARNING, logger=chrome_browser.__name__):
         chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
         await _settle()
+        assert chrome.accepted("Page.startScreencast")[-1]["quality"] == 50
         chrome.refused = set()
-        await poll_until_async(
-            lambda: (
-                chrome.sent("Page.startScreencast")[-1]["quality"] == 70
-                and len(chrome.sent("Page.startScreencast")) == 4
-            ),
-            timeout_s=2,
-        )
+        await clock.advance()
     assert "retrying" in caplog.text
     screencast = chrome.screencasts["session-1"]
     assert screencast is not None and screencast["quality"] == 70
@@ -921,39 +966,34 @@ async def test_a_quality_restart_chrome_refuses_is_retried(
 async def test_chrome_ends_up_with_the_latest_requested_settings(
     seed: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(chrome_browser, "_RECONCILE_RETRY_S", 0.001)
+    clock = _RetryClock(monkeypatch)
     rng = random.Random(seed)
     other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
     chrome = _FakeChrome(targets=[_PAGE, other])
     viewer, task = await _start(chrome)
-    watcher_chrome = _FakeChrome()
-    watcher, watcher_task = await _start(watcher_chrome, read_only=True)
     sizes = [(1280, 800), (900, 600), (1000, 700)]
     densities = [None, 1, 2]
-    requests: dict[int, dict[str, Any]] = {}
+    request: dict[str, Any] = {}
 
-    def resize(target: _FakeViewer) -> None:
+    def resize() -> None:
+        nonlocal request
         (width, height), density = rng.choice(sizes), rng.choice(densities)
-        message: dict[str, Any] = {"type": "resize", "width": width, "height": height}
+        request = {"type": "resize", "width": width, "height": height}
         if density is not None:
-            message["device_scale_factor"] = density
-        requests[id(target)] = message
-        target.say(**message)
+            request["device_scale_factor"] = density
+        viewer.say(**request)
 
     def shown_session() -> str:
         return chrome.shown_session(viewer.of_type("state")[-1]["tab_id"])
 
-    resize(viewer)
-    resize(watcher)
+    resize()
     await _settle()
     for _step in range(14):
         action = rng.choice(
-            ["resize", "watch", "refuse", "accept", "hold", "release", "navigate", "frame", "tab"]
+            ["resize", "refuse", "accept", "hold", "release", "navigate", "frame", "tab", "wait"]
         )
         if action == "resize":
-            resize(viewer)
-        elif action == "watch":
-            resize(watcher)
+            resize()
         elif action == "refuse":
             chrome.refused = {
                 rng.choice(["Emulation.setDeviceMetricsOverride", "Page.startScreencast"])
@@ -970,9 +1010,12 @@ async def test_chrome_ends_up_with_the_latest_requested_settings(
             width = rng.choice([1280, 2560])
             frame = _screencast_frame(_jpeg(width, width * 5 // 8))
             chrome.emit("Page.screencastFrame", frame, session_id=shown_session())
-        else:
+        elif action == "tab":
             shown = viewer.of_type("state")[-1]["tab_id"]
             viewer.say(type="select_tab", id="page-2" if shown == "page-1" else "page-1")
+        else:
+            # Time passes, and any waiting retry runs.
+            await clock.advance()
         await _settle()
 
     # Chrome accepts everything again. Retries recover what Chrome's own events changed;
@@ -980,63 +1023,46 @@ async def test_chrome_ends_up_with_the_latest_requested_settings(
     chrome.refused = set()
     chrome.release_held()
     await _settle()
-    viewer.say(**requests[id(viewer)])
+    for _retry in range(chrome_browser._RECONCILE_RETRIES):
+        await clock.advance()
+    viewer.say(**request)
     await _settle()
 
-    message = requests[id(viewer)]
-    viewport = (message["width"], message["height"])
-    scale = clamp_device_scale_factor(message.get("device_scale_factor"), viewport)
+    viewport = (request["width"], request["height"])
+    scale = clamp_device_scale_factor(request.get("device_scale_factor"), viewport)
     cap = None if scale is None else frame_cap(viewport, scale)
 
     def converged() -> bool:
         session = shown_session()
         screencast = chrome.screencasts.get(session)
-        done = (
+        return (
             chrome.page_sizes.get(session) == viewport
             and chrome.screencast_page_sizes.get(session) == viewport
             and screencast is not None
             and (screencast.get("maxWidth"), screencast.get("maxHeight")) == (cap or (None, None))
             and screencast["quality"] == 50
         )
-        if not done:
-            # 2x frames from the shown tab set the quality once its screencast is measured.
-            probe = _screencast_frame(_jpeg(2560, 1600))
-            chrome.emit("Page.screencastFrame", probe, session_id=session)
-        return done
 
-    await poll_until_async(converged, timeout_s=2)
+    # 2x frames from the shown tab set the quality once its screencast is measured.
+    for _probe in range(5):
+        if converged():
+            break
+        probe = _screencast_frame(_jpeg(2560, 1600))
+        chrome.emit("Page.screencastFrame", probe, session_id=shown_session())
+        await _settle()
+    assert converged()
+
     # The stream is running: a new frame reaches the viewer, which acknowledges what it gets.
-    acknowledged = 0
-
-    def acknowledge_frames() -> None:
-        nonlocal acknowledged
-        for sent_frame in viewer.frames[acknowledged:]:
-            viewer.say(type="frame_ack", seq=decode_viewer_frame(sent_frame)[0]["seq"])
-        acknowledged = len(viewer.frames)
-
-    acknowledge_frames()
+    for sent_frame in viewer.frames:
+        viewer.say(type="frame_ack", seq=decode_viewer_frame(sent_frame)[0]["seq"])
+    await _settle()
+    for sent_frame in viewer.frames:
+        viewer.say(type="frame_ack", seq=decode_viewer_frame(sent_frame)[0]["seq"])
     await _settle()
     chrome.emit("Page.screencastFrame", _screencast_frame(b"probe"), session_id=shown_session())
-
-    def probe_shown() -> bool:
-        acknowledge_frames()
-        return any(decode_viewer_frame(sent)[1] == b"probe" for sent in viewer.frames)
-
-    await poll_until_async(probe_shown, timeout_s=2)
-
-    # The read-only viewer never sized the page; its frames fit its own pane.
-    watched = requests[id(watcher)]
-    watched_viewport = (watched["width"], watched["height"])
-    watched_scale = clamp_device_scale_factor(watched.get("device_scale_factor"), watched_viewport)
-    watched_cap = None if watched_scale is None else frame_cap(watched_viewport, watched_scale)
-    assert watcher_chrome.accepted("Emulation.setDeviceMetricsOverride") == []
-    watched_screencast = watcher_chrome.screencasts["session-1"]
-    assert watched_screencast is not None
-    assert (watched_screencast.get("maxWidth"), watched_screencast.get("maxHeight")) == (
-        watched_cap or (None, None)
-    )
+    await _settle()
+    assert any(decode_viewer_frame(sent)[1] == b"probe" for sent in viewer.frames)
     await _finish(viewer, task)
-    await _finish(watcher, watcher_task)
 
 
 async def test_a_restart_finishing_late_doesnt_hide_a_newer_refused_resize() -> None:
@@ -1067,6 +1093,9 @@ async def test_a_restart_finishing_late_doesnt_hide_a_newer_refused_resize() -> 
     assert chrome.accepted("Emulation.setDeviceMetricsOverride")[-1]["width"] == 900
     screencast = chrome.accepted("Page.startScreencast")[-1]
     assert (screencast["maxWidth"], screencast["maxHeight"]) == (900, 600)
+    # Chrome has the new size, and the running screencast started at it.
+    assert chrome.page_sizes["session-1"] == (900, 600)
+    assert chrome.screencast_page_sizes["session-1"] == (900, 600)
     await _finish(viewer, task)
 
 

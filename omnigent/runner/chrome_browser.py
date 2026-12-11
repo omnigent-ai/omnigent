@@ -654,6 +654,10 @@ class _ViewerFrames:
         return len(self.in_flight) < _MAX_FRAMES_IN_FLIGHT
 
 
+async def _wait_before_retry(attempt: int) -> None:
+    await asyncio.sleep(_RECONCILE_RETRY_S * attempt)
+
+
 @dataclass(frozen=True)
 class _ScreencastSettings:
     """What a screencast is started with; it keeps the page size it started at."""
@@ -977,7 +981,7 @@ class ChromeBrowserSession:
 
     async def _retry_reconcile(self) -> None:
         for attempt in range(1, _RECONCILE_RETRIES + 1):
-            await asyncio.sleep(_RECONCILE_RETRY_S * attempt)
+            await _wait_before_retry(attempt)
             try:
                 await self._reconcile()
                 return
@@ -985,12 +989,21 @@ class ChromeBrowserSession:
                 _logger.warning("Chrome browser stream retry %d failed: %s", attempt, exc)
         _logger.warning("Chrome browser didn't take the stream's settings; giving up")
         # The viewer's next resize or reload tries again.
-        await self._send_notice("The browser stopped updating this view. Reload to try again.")
+        await self._send_notice(
+            "The browser could not apply the requested view settings. Reload to try again."
+        )
 
     async def _forget_page_size(self) -> None:
-        """A navigation starts a new renderer, which has lost the emulated page size."""
+        """
+        Treat the page size and screencast as unapplied after a main-frame navigation.
+
+        A new renderer may start without the emulated size, and a screencast started on it
+        before the size is applied again keeps the size it started at; restarting costs one
+        stop and start per navigation.
+        """
         async with self._reconcile_lock:
             self._applied_viewport = None
+            self._applied_screencast = None
 
     def _measuring_frames(self, session_id: str) -> bool:
         """Whether a frame shows the shown tab's current screencast, so its density counts."""
