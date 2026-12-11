@@ -435,7 +435,7 @@ def stuck_startup(*_args, **_kwargs):
     print("ready", flush=True)
     time.sleep(60)  # e.g. a slow credential broker
 
-git_credential_github.configure_host_git = stuck_startup
+git_credential_github.begin_host_github_setup = stuck_startup
 connect.run_host_process(
     server_url="https://app.example.databricks.com", config_path=Path(sys.argv[2])
 )

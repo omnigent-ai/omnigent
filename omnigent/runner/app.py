@@ -248,6 +248,7 @@ from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
+_CATCH_UP_ACCEPTED_RERUNS = itertools.count(1)
 _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-bridge-notify")
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
@@ -10257,6 +10258,18 @@ def create_runner_app(
                     and new_items
                     and new_items[-1].get("role") == "user"
                 ):
+                    if (
+                        _message_already_taken(
+                            session_id, {"persisted_item_id": new_items[-1].get("id")}
+                        )
+                        is not None
+                    ):
+                        _logger.info(
+                            "catch-up re-run of an input this runner already accepted: "
+                            "session_id=%s count=%d",
+                            session_id,
+                            next(_CATCH_UP_ACCEPTED_RERUNS),
+                        )
                     _begin_turn_slot(session_id)
                     _publish_turn_status(session_id, "running")
                     agent_id = _session_agent_ids.get(session_id)

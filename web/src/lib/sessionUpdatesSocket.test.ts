@@ -5,7 +5,14 @@ import {
   HIDDEN_RECONNECT_MS,
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
+  RECONNECT_STRETCH_AFTER,
 } from "./reconnectBackoff";
+import { observeServerResponse } from "./serverRestart";
+import {
+  RATE_LIMIT_WAIT_JITTER,
+  noteRateLimited,
+  resetRateLimitWindowForTests,
+} from "./throttleWindow";
 import {
   HEALTHY_CONNECTION_MS,
   HEARTBEAT_WATCHDOG_MS,
@@ -27,7 +34,7 @@ class FakeWebSocket {
   onopen: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
   closeCount = 0;
   readonly url: string;
 
@@ -43,10 +50,10 @@ class FakeWebSocket {
     this.sent.push(JSON.parse(message));
   }
 
-  close(): void {
+  close(code = 1000, reason = ""): void {
     this.closeCount += 1;
     this.readyState = 3; // CLOSED
-    this.onclose?.();
+    this.onclose?.({ code, reason } as CloseEvent);
   }
 
   /** Test helper: complete the handshake (fires the socket's onopen). */
@@ -347,6 +354,7 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
 
   afterEach(() => {
     sessionUpdatesSocket.stop();
+    resetRateLimitWindowForTests();
     Reflect.deleteProperty(document, "visibilityState");
     Reflect.deleteProperty(document, "hidden");
     vi.clearAllTimers();
@@ -475,6 +483,53 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     vi.advanceTimersByTime(RECONNECT_MAX_MS / 2 - 1);
     expect(FakeWebSocket.instances.length).toBe(dials);
     vi.advanceTimersByTime(RECONNECT_MAX_MS / 2 + 1);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("waits the retry_after_s a rate-limit close names before redialing", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    vi.advanceTimersByTime(HEALTHY_CONNECTION_MS);
+    const dials = FakeWebSocket.instances.length;
+
+    // Even a socket that stayed up waits out the server's 8 s, not the base delay.
+    latestWs().close(1013, '{"code":"rate_limited","limit":"ws_messages","retry_after_s":8}');
+    const waitMs = 8_000 * (1 + 0.5 * RATE_LIMIT_WAIT_JITTER);
+    vi.advanceTimersByTime(waitMs - 1);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("waits once for a rate-limit window that opens while a redial is pending, then dials", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    sessionUpdatesSocket.start();
+    latestWs().close();
+    const dials = FakeWebSocket.instances.length;
+
+    // Another request is refused with Retry-After: 10 while the first retry waits.
+    noteRateLimited(10_000);
+    vi.advanceTimersByTime(RECONNECT_BASE_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    // The window keeps growing from other panels' 429s; the deferred retry still dials.
+    vi.advanceTimersByTime(5_000);
+    noteRateLimited(10_000);
+    vi.advanceTimersByTime(5_000 - RECONNECT_BASE_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("waits out the rate-limit window instead of redialing at once when the page shows", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    setPageHidden(true);
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    latestWs().close(1013, '{"code":"rate_limited","limit":"ws_connect","retry_after_s":8}');
+    const dials = FakeWebSocket.instances.length;
+
+    fireVisibilityChange(false);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(8_000);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
   });
 
@@ -772,5 +827,68 @@ describe("sharing the updates socket between tabs", () => {
     // A different routing key is a different replica, so a different group.
     const otherHost = await namesFor("csrf=token-one", "host_b");
     expect(otherHost).not.toEqual(first);
+  });
+});
+
+describe("sessionUpdatesSocket after many opens that never connect", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    setPageHidden(false);
+    vi.spyOn(Math, "random").mockReturnValue(1);
+  });
+
+  afterEach(() => {
+    sessionUpdatesSocket.stop();
+    resetRateLimitWindowForTests();
+    Reflect.deleteProperty(document, "visibilityState");
+    Reflect.deleteProperty(document, "hidden");
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("slows its redials, and only a success after a 429 brings it back sooner", async () => {
+    const answer = (status: number, type = "application/json") =>
+      observeServerResponse(() =>
+        Promise.resolve(new Response("{}", { status, headers: { "content-type": type } })),
+      );
+    await answer(200);
+    sessionUpdatesSocket.start();
+    // A minute of refused upgrades: every reopen fails before it connects.
+    for (let failure = 1; failure <= RECONNECT_STRETCH_AFTER; failure += 1) {
+      latestWs().close();
+      vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    }
+    const dials = FakeWebSocket.instances.length;
+
+    // The next retry waits past the usual cap.
+    latestWs().close();
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A 20 s wait. Successes on routes that never failed say nothing about the socket.
+    latestWs().close();
+    vi.advanceTimersByTime(1_000);
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A gateway error on one route, then a success on another, leaves the wait alone.
+    await answer(502, "text/html");
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A 429, then a request that gets through: the limit may have lifted, so the wait
+    // goes back to the usual cap, after the page's rate-limit window.
+    await answer(429);
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 2);
   });
 });

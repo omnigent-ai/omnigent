@@ -173,7 +173,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
     } - {feature}
 
 
-@pytest.mark.parametrize("feature", ["usage_page", "canvas"])
+@pytest.mark.parametrize("feature", ["usage_page", "canvas", "claude_empty_stdin_shell"])
 def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: f"{feature},-{feature}"})
 
@@ -384,6 +384,24 @@ def test_pull_request_open_in_omnigent_follows_pull_requests_v2_unless_named(
     assert flags.frontend_dict()["pull_request_open_in_omnigent"] is enabled
 
 
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("serving_capacity", True),
+        ("serving_capacity,-automation_deferred_starts", False),
+        ("automation_deferred_starts", True),
+    ],
+)
+def test_automation_deferred_starts_follow_serving_capacity_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.AUTOMATION_DEFERRED_STARTS) is enabled
+    assert "automation_deferred_starts" not in flags.frontend_dict()
+
+
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
     # The followed feature turning on by default carries Automatic along, but not an explicit off.
     ramped = tuple(
@@ -467,7 +485,13 @@ def test_factory_backend_feature_policies(
 
 
 @pytest.mark.parametrize(
-    "feature", [Feature.AUTOMATIONS, Feature.CLAUDE_OSC_STATUS, Feature.PEER_SESSION_MESSAGING]
+    "feature",
+    [
+        Feature.AUTOMATIONS,
+        Feature.CLAUDE_OSC_STATUS,
+        Feature.CLAUDE_EMPTY_STDIN_SHELL,
+        Feature.PEER_SESSION_MESSAGING,
+    ],
 )
 def test_backend_features_are_not_frontend_visible(feature: Feature) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: feature.value})

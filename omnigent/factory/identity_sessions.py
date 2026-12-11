@@ -1,7 +1,8 @@
 """Starting or resuming the session an identity, the Lead included, works in.
 
 An identity's sessions run with the project owner's credentials. The owner starts
-any identity's session in person; Managers may also start the Lead in person. The
+any identity's session in person; Managers may also start the Lead in person and
+get one initial start for a role they create. The
 owner's verified agent sessions and the current router session in the project start
 any but the Lead's. Each start
 goes through the server's own session create
@@ -189,6 +190,8 @@ async def start_identity_session(
     factory: FactoryRuntime,
     caller: FactoryCaller,
     identity_id: str,
+    *,
+    created_identity_id: str | None = None,
 ) -> dict[str, Any]:
     def is_live_router(*, refresh_project: bool = False) -> bool:
         project = (
@@ -218,7 +221,7 @@ async def start_identity_session(
     )
     manager_start = (
         not caller.is_owner
-        and identity_key(identity_id) == LEAD_IDENTITY_UUID
+        and (identity_key(identity_id) == LEAD_IDENTITY_UUID or identity_id == created_identity_id)
         and caller.level >= LEVEL_MANAGE
         and caller.source_session_id is None
         and caller.level_cap is None

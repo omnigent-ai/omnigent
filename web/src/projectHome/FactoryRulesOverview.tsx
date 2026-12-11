@@ -371,7 +371,7 @@ export function FactoryRulesOverview({
             </>
           )}
           <p className="text-muted-foreground">
-            Full role instructions stay in Team. Only the owner can change reviewers.
+            Full role instructions stay in Team. Owners and Managers can change reviewers.
           </p>
           {!manage && (
             <Button variant="outline" size="sm" onClick={onTeam}>
@@ -487,7 +487,6 @@ export function FactoryRulesOverview({
               <h4 className="font-medium">Helpers per role</h4>
               {manage ? (
                 <FactoryHelperLimitField
-                  key={settings.max_concurrent_helpers}
                   projectId={projectId}
                   limit={settings.max_concurrent_helpers}
                 />

@@ -48,13 +48,22 @@ vi.mock("@/spaces/ui/SpaceView", () => ({
   SpaceView: ({
     space,
     renderToolbar,
+    ticketsProject,
+    ticketsViewerId,
   }: {
     space: Space;
     renderToolbar: (commentsButton: React.ReactNode) => React.ReactNode;
+    ticketsProject?: { id: string; name: string };
+    ticketsViewerId?: string | null;
   }) => {
     const [draft, setDraft] = useState("");
     return (
-      <div data-testid="mock-space-view" data-space-id={space.id}>
+      <div
+        data-testid="mock-space-view"
+        data-space-id={space.id}
+        data-tickets-project={JSON.stringify(ticketsProject ?? null)}
+        data-tickets-viewer={JSON.stringify(ticketsViewerId ?? null)}
+      >
         <div role="toolbar">{renderToolbar(<button type="button">Comments</button>)}</div>
         <div>Space content for {space.name}</div>
         <input
@@ -276,6 +285,13 @@ describe("Factory Home Space", () => {
     const view = await screen.findByTestId("mock-space-view");
     expect(view).toHaveAttribute("data-space-id", "overview_1");
     expect(within(view).getByText("Space content for Project Overview")).toBeInTheDocument();
+    // The Home space is bound to this project, so its tickets are readable to the space.
+    expect(view).toHaveAttribute(
+      "data-tickets-project",
+      JSON.stringify({ id: PROJECT_ID, name: "Payments" }),
+    );
+    // Ownership reads compare tickets with the viewer's own Factory id.
+    expect(view).toHaveAttribute("data-tickets-viewer", JSON.stringify("owner@example.com"));
   });
 
   it("hides the Home tab when spaces is disabled or the viewer is not the owner", async () => {
@@ -311,6 +327,8 @@ describe("Factory Home Space", () => {
     const onUnlink = vi.fn();
     renderWithProviders(
       <FactoryProjectHomeSpace
+        projectId={PROJECT_ID}
+        projectName="Payments"
         spaceId="deleted_1"
         active
         onChangeSpace={onChangeSpace}
@@ -329,6 +347,8 @@ describe("Factory Home Space", () => {
     const server = stubServer({ homeSpaceId: "overview_1" });
     renderWithProviders(
       <FactoryProjectHomeSpace
+        projectId={PROJECT_ID}
+        projectName="Payments"
         spaceId="overview_1"
         active
         onChangeSpace={vi.fn()}

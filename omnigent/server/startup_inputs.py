@@ -214,14 +214,49 @@ class StartupInputContext:
     async def is_disconnected(self) -> bool:
         return False
 
-    async def claim(self, store: ConversationStore, session_id: str) -> bool:
+    async def factory_cap_enabled(
+        self,
+        store: ConversationStore,
+        session_id: str,
+        *,
+        conversation: Conversation | None = None,
+    ) -> bool:
+        """Use the session owner's live gates, retaining the requester as author."""
+        from omnigent.server.factory_turn_cap import deployment_enabled, enabled
+        from omnigent.server.permissions import session_owner_id
+
+        if self.factory_level_cap is None or not deployment_enabled(self.app):
+            return False
+        if conversation is None:
+            conversation = await to_thread_joined(
+                store.get_conversation, session_id, label_keys=()
+            )
+        if conversation is None:
+            raise OmnigentError(
+                "The capped session is no longer available", code=ErrorCode.FORBIDDEN
+            )
+        owner = await to_thread_joined(
+            session_owner_id,
+            store,
+            getattr(self.app.state, "permission_store", None),
+            conversation,
+        )
+        return enabled(self.app, owner)
+
+    async def claim(
+        self,
+        store: ConversationStore,
+        session_id: str,
+        *,
+        conversation: Conversation | None = None,
+    ) -> bool:
         # Leave the row queued throughout launch, authorization and policy checks.
         # A submitted native input is never replayed without its transcript receipt.
-        from omnigent.server.factory_turn_cap import enabled, inputs_closed, reserve_input
+        from omnigent.server.factory_turn_cap import inputs_closed, reserve_input
 
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
-        capped = self.factory_level_cap is not None and enabled(self.app, self.user_id)
+        capped = await self.factory_cap_enabled(store, session_id, conversation=conversation)
         won = await to_thread_joined(
             store.transition_pending_input,
             session_id,

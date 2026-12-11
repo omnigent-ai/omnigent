@@ -508,6 +508,8 @@ describe("bug burndown page", () => {
       "every hour",
     );
     expect(document.querySelector("#main")?.textContent).not.toContain("every 3600 seconds");
+    // A running burndown is past its setup, so its steps are not drawn.
+    expect(document.querySelector(".stepper")).toBeNull();
     expect(document.querySelector("#main")?.textContent).not.toMatch(/\bdraining\b|\bin_review\b/);
     expect(document.querySelector("#main")?.textContent).toContain("In review");
     expect(document.querySelector('[aria-label="Issue progress"]')?.textContent).toContain(

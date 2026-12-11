@@ -34,6 +34,7 @@ def test_every_category_is_listed_with_its_details() -> None:
         ("rpc_failed", "other"),
         ("revision_changed", "REVISION_CHANGED"),
         ("consent_declined", "sessions_read"),
+        ("consent_declined", "tickets_read"),
         ("protocol_violations", "protocol_violations"),
     ],
 )
