@@ -173,11 +173,9 @@ def test_retention_and_eviction_plans_use_ordered_indexes(
     statement: tuple[str, Any] | None = None
     if workload == "pending-inputs":
         statement = _pending_page_statement(db_uri, conversation_id)
-    with engine.begin() as connection:
-        if workload == "pending-inputs":
-            items = SqlConversationItem
+        with engine.begin() as connection:
             connection.execute(
-                sa.insert(items),
+                sa.insert(SqlConversationItem),
                 [
                     {
                         "workspace_id": 0,
@@ -197,7 +195,14 @@ def test_retention_and_eviction_plans_use_ordered_indexes(
                     for index in range(1000)
                 ],
             )
-            expected, table = "ix_conversation_items_response_position", items.__tablename__
+        if engine.dialect.name == "cockroachdb":
+            # A full-row page needs fresh row counts; CockroachDB collects them outside
+            # an explicit transaction.
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+                connection.exec_driver_sql("ANALYZE conversation_items")
+    with engine.begin() as connection:
+        if workload == "pending-inputs":
+            expected, table = "ix_conversation_items_response_position", "conversation_items"
         elif workload == "ticket-sessions":
             links = SqlProjectTicketSession
             connection.execute(
