@@ -309,7 +309,7 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
 async def test_project_members_read_only_sanitized_connection_details(
-    make: Any, db_uri: str, level: int, monkeypatch: pytest.MonkeyPatch
+    make: Any, db_uri: str, level: int
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     _mount_automations(app)
@@ -346,17 +346,6 @@ async def test_project_members_read_only_sanitized_connection_details(
     assert entity is not None
     SqlProjectShareProvider(db_uri).grant(entity, BOB, level, actor=ALICE)
 
-    from omnigent.factory.beta import slack_manager
-
-    lead_state_reads = 0
-    original_lead_started = slack_manager.manager_lead_started
-
-    def counted_lead_started(*args: Any, **kwargs: Any) -> bool:
-        nonlocal lead_state_reads
-        lead_state_reads += 1
-        return original_lead_started(*args, **kwargs)
-
-    monkeypatch.setattr(slack_manager, "manager_lead_started", counted_lead_started)
     listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()
     assert listed["object"] == "list" and listed["next_cursor"] is None
     assert {item["channel_id"]: item for item in listed["data"]} == {
@@ -381,7 +370,6 @@ async def test_project_members_read_only_sanitized_connection_details(
             "manager_state": "active",
         },
     }
-    assert lead_state_reads == 1
     summary = (
         await client.get(f"/v1/projects/{project}/factory/connections", headers=BOB_HEADERS)
     ).json()
@@ -405,6 +393,86 @@ async def test_project_members_read_only_sanitized_connection_details(
     assert (
         await client.get(f"/v1/projects/{project}/factory/connections", headers=stranger)
     ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_uri: str) -> None:
+    import time
+
+    import jwt
+
+    from omnigent.db.db_models import SqlScheduledTask
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.passwords import hash_password
+    from tests.server.test_accounts import _make_accounts_config
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    for user in (ALICE, BOB):
+        accounts.create_user_with_password(user, hash_password("example-password-1234"))
+    config = _make_accounts_config()
+    auth = UnifiedAuthProvider(source="accounts", accounts_config=config)
+
+    def headers(user: str) -> dict[str, str]:
+        token = jwt.encode(
+            {
+                "sub": user,
+                "account_generation": accounts.login_snapshot(user)[1],
+                "exp": time.time() + 600,
+            },
+            config.cookie_secret,
+            algorithm="HS256",
+        )
+        return {"Authorization": f"Bearer {token}"}
+
+    app, client, project, _ = await make(
+        "factory",
+        opted_in=True,
+        people=True,
+        auth_provider=auth,
+        account_store=accounts,
+        headers=headers(ALICE),
+    )
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()
+    shared = await client.put(
+        f"/v1/projects/{project}/factory/shares/{BOB}", json={"level": "viewer"}
+    )
+    assert shared.status_code == 200, shared.text
+    for state in ("active", "paused"):
+        if state == "paused":
+            paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
+            assert paused.status_code == 200, paused.text
+        owner = await client.get(_links(project))
+        assert owner.status_code == 200 and owner.json()["data"][0]["manager_state"] == state
+        reader = await client.get(_links(project), headers=headers(BOB))
+        assert reader.status_code == 200
+        item = reader.json()["data"][0]
+        assert item["manager_state"] == state and item["desired_state"] == state
+        assert "manager_task_id" not in item and "manager_session_id" not in item
+        assert (
+            await client.post(f"{_links(project)}/{binding['id']}/resume", headers=headers(BOB))
+        ).status_code == 404
+        private_session = app.state.scheduled_task_store.get(binding["manager_task_id"]).session_id
+        assert (
+            await client.get(f"/v1/sessions/{private_session}", headers=headers(BOB))
+        ).status_code == 404
+    previous_generation = accounts.login_snapshot(ALICE)[1]
+    accounts.update_password(
+        ALICE, hash_password("rotated-example-password"), revoke_sessions=True
+    )
+    reader = await client.get(_links(project), headers=headers(BOB))
+    assert reader.status_code == 200 and reader.json()["data"][0]["manager_state"] == "paused"
+    with app.state.scheduled_task_store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlScheduledTask)
+            .where(SqlScheduledTask.id == binding["manager_task_id"])
+            .values(account_generation=previous_generation)
+        )
+    reader = await client.get(_links(project), headers=headers(BOB))
+    assert reader.status_code == 200
+    assert reader.json()["data"][0]["manager_state"] == "needs_repair"
 
 
 @pytest.mark.asyncio

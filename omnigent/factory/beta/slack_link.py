@@ -8,9 +8,9 @@ does another project can take the channel over, since its holder is gone. Each c
 is then added to the project's ``slack_audit`` stream, which, like every beta event
 stream, can lose an entry.
 
-Only the project's owner can see, add or remove its links, or read their audit,
-because messages in a linked channel reach agents that run with the owner's
-credentials. Once the Lead starts, linking or repairing provisions a private scheduled
+Project readers see sanitized link metadata. Only the owner can change links or read
+their audit, because linked channels reach agents using the owner's credentials.
+Once the Lead starts, linking or repairing provisions a private scheduled
 manager; delivery is validated separately.
 """
 
@@ -21,7 +21,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from typing import Any
 
@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
@@ -511,36 +512,43 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         )
         from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
 
-        reason = None
-        lead_started: bool | None = None
-        if page.items:
-            if caller.is_owner:
-                try:
-                    placement = await check_manager_host(request, caller, None)
-                    lead_started = placement is not None
-                    if placement is None:
-                        reason = "Start the Lead, then use Repair to set up its Slack manager"
-                except OmnigentError as error:
-                    lead_started = True
-                    reason = error.message
-            else:
-                lead_started = await asyncio.to_thread(
-                    manager_lead_started, request.app.state.factory, caller.project
+        scope = (
+            await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
+            if page.items and not caller.is_owner and current_account_user() is not None
+            else nullcontext()
+        )
+        # Shared health checks use the live owner's generation, never the reader's.
+        with scope:
+            reason = None
+            lead_started: bool | None = None
+            if page.items:
+                if caller.is_owner:
+                    try:
+                        placement = await check_manager_host(request, caller, None)
+                        lead_started = placement is not None
+                        if placement is None:
+                            reason = "Start the Lead, then use Repair to set up its Slack manager"
+                    except OmnigentError as error:
+                        lead_started = True
+                        reason = error.message
+                else:
+                    lead_started = await asyncio.to_thread(
+                        manager_lead_started, request.app.state.factory, caller.project
+                    )
+            for found in page.items:
+                found["manager_state"] = await asyncio.to_thread(
+                    manager_state,
+                    request.app.state.factory,
+                    caller.project,
+                    found,
+                    lead_started=lead_started,
                 )
-        for found in page.items:
-            found["manager_state"] = await asyncio.to_thread(
-                manager_state,
-                request.app.state.factory,
-                caller.project,
-                found,
-                lead_started=lead_started,
-            )
-            if found["manager_state"] in ("needs_repair", "lead_not_started"):
-                found["manager_reason"] = (
-                    found.get("manager_reason")
-                    or reason
-                    or "Use Repair to restore this Slack manager"
-                )
+                if found["manager_state"] in ("needs_repair", "lead_not_started"):
+                    found["manager_reason"] = (
+                        found.get("manager_reason")
+                        or reason
+                        or "Use Repair to restore this Slack manager"
+                    )
         data = page.items
         if not caller.is_owner:
             data = [
