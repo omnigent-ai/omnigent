@@ -3,9 +3,8 @@
 A workspace often holds links to folders its sandbox doesn't grant, such as Bazel's
 ``bazel-out``. The runner answers a listing of such a link with a typed 4xx: the owner,
 whose listings may follow outward links, gets ``path_unreachable``, and a collaborator,
-whose listings may not, gets ``invalid_path``. The server's runner proxy used to turn
-every such answer into 502 "Bad Gateway". A collaborator must not learn where the link
-points.
+whose listings may not, gets ``invalid_path``. The server relays the refusal without
+exposing the link target to collaborators.
 
 Real server, real host, the runner the host launches for a host-bound session, a
 confined ``linux_bwrap`` sandbox and real directories, as two identities.
