@@ -4566,7 +4566,14 @@ def register_events_routes(
 
     if register_session_interrupt is not None:
 
-        async def interrupt_session(request: Request, session_id: str) -> Any:
+        async def interrupt_session(
+            request: Request, session_id: str, *, route_only: bool = False
+        ) -> Any:
+            if runner_router is None:
+                raise OmnigentError("Runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+            await asyncio.to_thread(runner_router.client_for_session_control, session_id)
+            if route_only:
+                return {}
             return await post_event(
                 request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
             )

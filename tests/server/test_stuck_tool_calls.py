@@ -633,6 +633,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     assert tool_name not in before + untrusted
                     assert after.count(tool_name) == 1
                     assert "interrupts queued inputs" in after
+                    assert "session's owner" in after and after.count("press Stop") == 1
         if scenario == "stale-cleanup":
             # A replica cleaning an old call must not erase a newer receipt from its successor.
             with workspace_scope(0):

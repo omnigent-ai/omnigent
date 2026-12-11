@@ -1,4 +1,4 @@
-"""Let a Factory project's live router request its sessions' ordinary Stop action."""
+"""Let a Factory project's router request its sessions' ordinary Stop action."""
 
 from __future__ import annotations
 
@@ -20,13 +20,18 @@ from omnigent.util.uuid import normalize_uuid
 
 
 async def interrupt_session(
-    request: Request, factory: FactoryRuntime, caller: FactoryCaller, session_id: str
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    session_id: str,
+    *,
+    route_only: bool = False,
 ) -> dict[str, Any]:
-    """Check the live Lead and project before using the ordinary interrupt handler."""
+    """Check the project's router before using the ordinary interrupt handler."""
 
     def authorize() -> str:
         refusal = OmnigentError(
-            "Only the project's live Lead can interrupt its sessions", code=ErrorCode.FORBIDDEN
+            "Only the project's router can interrupt its sessions", code=ErrorCode.FORBIDDEN
         )
         source_id = normalize_uuid(request.headers.get("X-Omnigent-Session-Id", ""))
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
@@ -76,7 +81,17 @@ async def interrupt_session(
     handler = getattr(request.app.state, "session_interrupt", None)
     if handler is None:
         raise OmnigentError(
-            "Interrupt isn't available on this server", code=ErrorCode.RUNNER_UNAVAILABLE
+            "Interrupt isn't available on this server; ask the session's owner to press Stop",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
         )
-    result = await handler(request, target_id)
-    return {**result, "note": "Interrupt requested, using the same behavior as Stop."}
+    try:
+        result = await handler(request, target_id, route_only=route_only)
+    except OmnigentError as exc:
+        if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
+            raise
+        raise OmnigentError(
+            f"{exc.message}; ask the session's owner to press Stop", code=exc.code
+        ) from exc
+    if not route_only:
+        result["note"] = "Interrupt requested, using the same behavior as Stop."
+    return result

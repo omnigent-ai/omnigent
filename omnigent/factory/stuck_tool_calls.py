@@ -338,6 +338,8 @@ class StuckToolCallCheck:
                 f"{minutes} min with no output:\n\n{details}\n\n"
                 f"If it is stuck, request Stop with {FACTORY_MCP_SERVICE}__session_interrupt. "
                 "It keeps its context and interrupts queued inputs, like a person's Stop."
+                " If the tool is unavailable, ask the session's owner to open its page "
+                "and press Stop."
             )
             accepted = await self._delivery.deliver(
                 router.id,

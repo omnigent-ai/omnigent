@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.entities import NewConversationItem
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -21,11 +22,13 @@ from omnigent.runtime import pending_inputs
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server.routes._sessions.common import _interrupt_fenced_sessions
 from omnigent.server.schemas import SessionEventInput
+from omnigent.session_host import SessionRoutingTransport, set_session_host
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
+from omnigent.stores.host_store import HostStore
 from tests._helpers.statements import recorded_statements
 from tests.runner.test_routing import _FakeWebSocket
 from tests.server.routes.test_factory_identity_sessions import (
@@ -63,7 +66,9 @@ async def _board(make_client: Any, db_uri: str, *, configured_router: bool = Fal
     return client, project, lead
 
 
-@pytest.mark.parametrize("state", ["lead", "configured-router", "inherited", "offline"])
+@pytest.mark.parametrize(
+    "state", ["lead", "configured-router", "inherited", "remote", "remote-inherited"]
+)
 async def test_lead_interrupt_matches_a_persons_stop(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -75,25 +80,56 @@ async def test_lead_interrupt_matches_a_persons_stop(
         client_for, db_uri, configured_router=state == "configured-router"
     )
     app = client._transport.app
+    remote = state.startswith("remote")
+    target_client = client_for("factory") if remote else client
+    target_app = target_client._transport.app
+    if remote:
+        _with_tools(target_client, db_uri)
     store = app.state.factory.conversation_store
+    host_id = "1234567890abcdef1234567890abcdef"
+    if remote:
+        HostStore(db_uri).upsert_on_connect(host_id, "target-host", HEADERS["X-Forwarded-Email"])
     runner_id = "interrupt-test"
     manager = HarnessProcessManager(tmp_parent=tmp_path / "harnesses")
     await manager.start()
-    receiver = create_runner_app(server_client=client, process_manager=manager)
+    receiver = create_runner_app(server_client=target_client, process_manager=manager)
     outcomes = []
     spec = AgentSpec(
         spec_version=1,
         mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
     )
-    sender = httpx.AsyncClient(transport=client._transport, base_url="http://test", headers=lead)
+
+    async def ingress(request: httpx.Request) -> httpx.Response:
+        destination = (
+            target_client if request.headers.get(OMNIGENT_SLICE_KEY_HEADER) == host_id else client
+        )
+        response = await destination._transport.handle_async_request(request)
+        if destination is client and request.method == "POST":
+            body = json.loads(request.content)
+            if body.get("params", {}).get("name") == "session_interrupt":
+                # A routing refusal must leave both queues untouched before the other replica acts.
+                assert store.get_item(target, saved.id) is not None, (
+                    "saved input cancelled before routing"
+                )
+                assert pending_inputs.has_pending(target)
+                assert not turn.done()
+                assert response.status_code == 400
+        return response
+
+    transport = (
+        SessionRoutingTransport(transport=httpx.MockTransport(ingress))
+        if remote
+        else client._transport
+    )
+    sender = httpx.AsyncClient(transport=transport, base_url="http://test", headers=lead)
     proxy = ProxyMcpManager(lead[ORCHESTRATION_SOURCE_HEADER], sender)
     name = f"{FACTORY_MCP_SERVICE}__session_interrupt"
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=receiver), base_url="http://runner"
         ) as runner:
-            app.state.runner_router._clients[runner_id] = runner
-            app.state.tunnel_registry.register(
+            target_app.state.runner_router._clients[runner_id] = runner
+            target_app.state.tunnel_registry.register(
                 runner_id,
                 _FakeWebSocket(),
                 HelloFrame(
@@ -104,12 +140,14 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     capabilities=[],
                 ),
             )
-            if state == "offline":
-                app.state.tunnel_registry.deregister(runner_id)
             for as_tool in (False, True):
                 target, _ = _session_of(_agent_in(db_uri, project))
-                if state == "inherited":
+                if remote:
+                    store.set_host_id(target, host_id, workspace="/work/target")
+                if state in ("inherited", "remote-inherited"):
+                    assert store.replace_runner_id(target, runner_id)
                     target = store.create_conversation(parent_conversation_id=target).id
+                set_session_host(target, None)
                 assert store.replace_runner_id(target, runner_id)
                 original = store.append(
                     target,
@@ -139,15 +177,15 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         )
                         assert "requested" in result.pop("note").lower()
                     else:
-                        response = await client.post(
+                        response = await target_client.post(
                             f"/v1/sessions/{target}/events",
                             headers=HEADERS,
                             json={"type": "interrupt", "data": {}},
                         )
                         assert response.status_code == 202, response.text
                         result = response.json()
-                    assert turn.cancelled() == (state != "offline")
-                    assert (target not in receiver.state.active_turns) == (state != "offline")
+                    assert turn.cancelled()
+                    assert target not in receiver.state.active_turns
                     assert store.get_item(target, original[0].id).data == original[0].data
                     outcomes.append(
                         (
@@ -163,14 +201,15 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         await turn
                     receiver.state.active_turns.pop(target, None)
                     _interrupt_fenced_sessions.discard(target)
+                    set_session_host(target, None)
     finally:
         await sender.aclose()
         await manager.shutdown()
         pending_inputs.reset_for_tests()
-        app.state.tunnel_registry.deregister(runner_id)
-        app.state.runner_router._clients.pop(runner_id, None)
+        target_app.state.tunnel_registry.deregister(runner_id)
+        target_app.state.runner_router._clients.pop(runner_id, None)
     assert outcomes[0] == outcomes[1]
-    assert outcomes[1] == ({"queued": False}, None, state == "offline", True)
+    assert outcomes[1] == ({"queued": False}, None, False, True)
 
 
 @pytest.mark.parametrize(
@@ -183,6 +222,8 @@ async def test_lead_interrupt_matches_a_persons_stop(
         "token-mismatch",
         "side-chat",
         "stale-lead",
+        "offline",
+        "split-plane",
     ],
 )
 async def test_interrupt_refuses_unverified_or_out_of_scope_control(
@@ -192,6 +233,9 @@ async def test_interrupt_refuses_unverified_or_out_of_scope_control(
 ) -> None:
     # This security grid guards identity spoofing and scope leaks without weakening any guard.
     client, project, lead = await _board(client_for, db_uri)
+    if refusal == "split-plane":
+        client = client_for("factory", plane="session")
+        _with_tools(client, db_uri)
     app = client._transport.app
     store = app.state.factory.conversation_store
     target, _ = _session_of(_agent_in(db_uri, project))
@@ -217,6 +261,15 @@ async def test_interrupt_refuses_unverified_or_out_of_scope_control(
             project, LEAD_IDENTITY_UUID, successor, expected=source
         )
     queued = pending_inputs.record(target, [{"type": "input_text", "text": "keep queued"}])
+    saved = None
+    if refusal == "offline":
+        saved = await app.state.session_inputs.enqueue(
+            target,
+            SessionEventInput.model_validate(_message("saved")),
+            user_id=HEADERS["X-Forwarded-Email"],
+            headers=client.headers,
+            first=False,
+        )
     try:
         response = await _rpc(
             client,
@@ -229,9 +282,13 @@ async def test_interrupt_refuses_unverified_or_out_of_scope_control(
         )
         if response.status_code == 200:
             assert response.json()["result"]["isError"], response.text
+            if refusal in ("offline", "split-plane"):
+                assert "press Stop" in response.json()["result"]["content"][0]["text"]
         else:
             assert response.status_code == 403, response.text
         assert pending_inputs.has_pending(target)
+        if saved is not None:
+            assert store.get_item(target, saved.id) == saved
         assert queued in pending_inputs.pending_ids(target)
         assert target not in _interrupt_fenced_sessions
     finally:

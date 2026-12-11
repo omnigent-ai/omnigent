@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.entities import Conversation
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
@@ -712,7 +712,7 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "session_interrupt",
-        "Request Stop for a session in this Factory project. Only this project's live Lead "
+        "Request Stop for a session in this Factory project. Only this project's router "
         "may call. Keeps context and interrupts queued inputs, just like a person's Stop.",
         _SessionInterrupt,
         _interrupt,
@@ -775,6 +775,25 @@ class FactoryTools:
     def tools(self) -> list[dict[str, Any]]:
         return self._schemas
 
+    async def preflight_interrupt(
+        self,
+        conversation: Conversation,
+        arguments: dict[str, Any],
+        actor: dict[str, str] | None,
+        request: Request,
+    ) -> None:
+        """Re-address interrupts before policy approval or policy writes run."""
+        try:
+            parsed = parse_tool_arguments("session_interrupt", arguments)
+            assert isinstance(parsed, _SessionInterrupt)
+            caller = await asyncio.to_thread(self._caller, conversation, actor)
+            await interrupt_session(
+                request, self._factory, caller, parsed.session_id, route_only=True
+            )
+        except OmnigentError as exc:
+            if isinstance(exc, WrongReplicaError):
+                raise
+
     async def call(
         self,
         conversation: Conversation,
@@ -819,6 +838,10 @@ class FactoryTools:
             caller = await asyncio.to_thread(self._caller, conversation, actor)
             assert tool.run is not None
             payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
+        except WrongReplicaError as exc:
+            if isinstance(parsed, _SessionInterrupt):
+                raise
+            return _error(exc.message)
         except OmnigentError as exc:
             return _error(exc.message)
         except Exception:

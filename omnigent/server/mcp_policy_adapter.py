@@ -229,6 +229,12 @@ class McpPolicyAdapter:
                     "isError": True,
                 },
             )
+        if context.service is None and params["name"] == "session_interrupt":
+            from omnigent.factory.tools import FactoryTools
+
+            await FactoryTools(request.app.state.factory).preflight_interrupt(
+                context.conversation, params.get("arguments", {}), context.policy_actor, request
+            )
         name = f"{context.config.name}__{params['name']}"
 
         async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
