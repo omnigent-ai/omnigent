@@ -34,9 +34,9 @@ class SysSessionMessageTool(Tool):
             "them with sys_session_get_history, or if you need an answer back, explicitly "
             "ask the receiver in the message to reply with sys_session_message (omit "
             "reply requests on FYIs, final replies, and one-way forwards to avoid "
-            "ping-pong loops). A receiver's sys_session_message call still goes through "
+            "ping-pong loops). A receiver's sys_session_message call may require "
             "native approval, so an unattended receiver without pre-approval may stop "
-            "on the prompt. `queued` means accepted, not run. Never resend an uncertain "
+            "on a prompt. `queued` means accepted, not run. Never resend an uncertain "
             "delivery automatically. An associated Slack automation manager may use lead "
             "(or orchestrator) to message its project's live router."
         )
