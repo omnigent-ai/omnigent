@@ -270,6 +270,7 @@ def _send_like_a_resending_client(client: httpx.Client, session_id: str) -> list
     return responses
 
 
+@pytest.mark.min_server_version("0.26.0")
 def test_message_to_a_subagent_whose_runner_is_gone_is_recorded_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
