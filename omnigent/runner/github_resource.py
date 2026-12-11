@@ -1198,6 +1198,98 @@ def _refused_pr_fields(stderr: str) -> set[str]:
     }
 
 
+class PrReadOutcome(NamedTuple):
+    """How a ``gh pr view`` read ended: ``read`` is one of the ``PR_READ_*`` values, and
+    ``reason`` one of :data:`PR_READ_NO_ANSWER_REASONS` or :data:`PR_READ_FAILED_REASONS`
+    (``None`` for an answer). Both are fixed strings, so no ``gh`` text reaches the page.
+    """
+
+    read: str
+    reason: str | None = None
+
+
+PR_READ_ANSWERED = "answered"
+PR_READ_NO_ANSWER = "no_answer"
+PR_READ_FAILED = "failed"
+PR_READ_NO_ANSWER_REASONS = frozenset({"timed_out", "rate_limited", "unavailable"})
+PR_READ_FAILED_REASONS = frozenset(
+    {
+        "auth_required",
+        "bad_credentials",
+        "sso_required",
+        "ip_allow_list",
+        "token_scopes",
+        "not_found",
+        "forbidden",
+        "other",
+    }
+)
+_PR_ANSWERED = PrReadOutcome(PR_READ_ANSWERED)
+_PR_UNKNOWN_HOST = PrReadOutcome(PR_READ_FAILED, "other")
+# gh's exit for "not signed in", and the command_timer wrapper's refusal (EX_TEMPFAIL).
+_GH_AUTH_REQUIRED_EXIT = 4
+_GH_TEMPFAIL_EXIT = 75
+# Only gh's own error lines are read: an HTTP or GraphQL error, a failed request
+# (``Post "<url>": dial tcp ...``), or its sign-in prompt. Other stderr text is ignored.
+_GH_ERROR_LINE = re.compile(
+    r'^(?:HTTP \d{3}:|GraphQL:|(?:Post|Get) "[^"]*":|error connecting to'
+    r"|To get started with GitHub CLI)"
+)
+# Checked in this order: a rate limit can be a 403, so it comes before forbidden.
+_PR_READ_PATTERNS: tuple[tuple[PrReadOutcome, re.Pattern[str]], ...] = tuple(
+    (PrReadOutcome(read, reason), re.compile(pattern, re.IGNORECASE))
+    for read, reason, pattern in (
+        (PR_READ_NO_ANSWER, "rate_limited", r"API rate limit exceeded|secondary rate limit"),
+        (
+            PR_READ_NO_ANSWER,
+            "unavailable",
+            r"^HTTP 50[234]:|dial tcp|i/o timeout|connection reset|TLS handshake timeout"
+            r"|^error connecting to",
+        ),
+        (PR_READ_FAILED, "auth_required", r"^To get started with GitHub CLI"),
+        (PR_READ_FAILED, "bad_credentials", r"^HTTP 401:|^GraphQL: Bad credentials"),
+        # An organization's name can't hold these phrases, so they go before the SSO match.
+        (PR_READ_FAILED, "ip_allow_list", r"\bIP allow list\b"),
+        (
+            PR_READ_FAILED,
+            "token_scopes",
+            r"has not been granted the required scopes|has only been granted the:",
+        ),
+        (
+            PR_READ_FAILED,
+            "sso_required",
+            r"organization SAML enforcement|\b(?-i:SSO)\b.*\borganization\b",
+        ),
+        (
+            PR_READ_FAILED,
+            "not_found",
+            r"Could not resolve to a (?:PullRequest|Repository)\b|^HTTP 404:",
+        ),
+        (PR_READ_FAILED, "forbidden", r"^HTTP 403:|Resource not accessible"),
+    )
+)
+
+
+def _pr_read_outcome(rc: int | None, err: str) -> PrReadOutcome:
+    """Classify a ``gh pr view`` that gave no PR by its exit status and gh's error lines.
+
+    It never returns an answer: stderr only chooses among outcomes that carry no data.
+    """
+    if rc is None:
+        return PrReadOutcome(PR_READ_NO_ANSWER, "timed_out")
+    if rc == _GH_TEMPFAIL_EXIT:
+        return PrReadOutcome(PR_READ_NO_ANSWER, "rate_limited")
+    if rc == 0:
+        return PrReadOutcome(PR_READ_NO_ANSWER, "unavailable")
+    if rc == _GH_AUTH_REQUIRED_EXIT:
+        return PrReadOutcome(PR_READ_FAILED, "auth_required")
+    error_lines = [line for raw in err.splitlines() if _GH_ERROR_LINE.match(line := raw.strip())]
+    for outcome, pattern in _PR_READ_PATTERNS:
+        if any(pattern.search(line) for line in error_lines):
+            return outcome
+    return PrReadOutcome(PR_READ_FAILED, "other")
+
+
 def _gh_pr_view(
     args: list[str],
     fields: str,
@@ -1206,10 +1298,23 @@ def _gh_pr_view(
     token: str | None = None,
     expected_host: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return ``gh pr view <args> --json <fields>`` as a dict, or ``None``.
+    """Return ``gh pr view <args> --json <fields>`` as a dict, or ``None``."""
+    return _gh_pr_view_outcome(args, fields, cwd=cwd, token=token, expected_host=expected_host)[0]
+
+
+def _gh_pr_view_outcome(
+    args: list[str],
+    fields: str,
+    *,
+    cwd: str,
+    token: str | None = None,
+    expected_host: str | None = None,
+) -> tuple[dict[str, Any] | None, PrReadOutcome]:
+    """Return ``gh pr view <args> --json <fields>`` as a dict or ``None``, and how it ended.
 
     Retry without optional checks, reviewer, or merge fields only when the error
-    names them. Each retry removes fields, so unrelated failures never retry here.
+    names them. Each retry removes fields, so unrelated failures never retry here;
+    the outcome is the last call's.
 
     :param expected_host: The host the PR and *token* are for. The conversation is read
         only there; ``None`` reads it on any known host, which only an untokened call may.
@@ -1225,18 +1330,18 @@ def _gh_pr_view(
             refused.update(_PR_REVIEW_FIELDS)
         remaining = ",".join(field for field in fields.split(",") if field not in refused)
         if not remaining or remaining == fields:
-            return None
+            return None, _pr_read_outcome(rc, err)
         fields = remaining
         rc, out, err = _gh(["pr", "view", *args, "--json", fields], cwd=cwd, token=token)
     try:
         data = json.loads(out)
     except ValueError:
-        return None
+        return None, _pr_read_outcome(rc, err)
     if not isinstance(data, dict):
-        return None
+        return None, _pr_read_outcome(rc, err)
     if "comments" in fields.split(","):
         _refresh_conversation(data, cwd=cwd, token=token, expected_host=expected_host)
-    return data
+    return data, _PR_ANSWERED
 
 
 # How long gh keeps a conversation read, and the PRs whose conversation changed since.
@@ -1665,9 +1770,16 @@ def _one_pr_account(root: str, reference: PullRequestRef, *, timed_out: str) -> 
 
 
 def _pr_json(root: str, reference: PullRequestRef, fields: str) -> dict[str, Any] | None:
+    return _pr_json_outcome(root, reference, fields)[0]
+
+
+def _pr_json_outcome(
+    root: str, reference: PullRequestRef, fields: str
+) -> tuple[dict[str, Any] | None, PrReadOutcome]:
+    """:func:`_pr_json` and how its read ended; an unknown host is ``other`` with no gh run."""
     if not _known_github_host(reference.host):
-        return None
-    return _gh_pr_view(
+        return None, _PR_UNKNOWN_HOST
+    return _gh_pr_view_outcome(
         [str(reference.number), "-R", _repo_argument(reference)],
         fields,
         cwd=root,
@@ -1705,11 +1817,14 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
         [a for a in accounts if a.get("host") == reference.host],
         _config.github_account_preference(_repo_argument(reference)),
     )
-    data = _pr_json(
+    data, outcome = _pr_json_outcome(
         root,
         reference,
         _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
     )
+    info["pr_read"] = outcome.read
+    if outcome.reason is not None:
+        info["pr_read_reason"] = outcome.reason
     if data is None:
         return info
     author = data.get("author")
