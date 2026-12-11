@@ -2180,6 +2180,33 @@ def test_trigger_config_migration_keeps_tasks_and_refuses_ruleless_downgrade(
         assert sorted(conn.execute(sa.select(old_runs.c.id)).scalars()) == [b"k" * 16, b"r" * 16]
 
 
+@pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
+@pytest.mark.parametrize("missing", ["receipts_table", "receipts_age_index"])
+def test_trigger_config_upgrade_completes_a_partially_applied_schema(
+    dispatch_migration_engine: Engine, missing: str
+) -> None:
+    """A retry after a partial upgrade adds only what is missing and keeps every row."""
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    command.upgrade(config, _TRIGGER_CONFIG_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    values = {"name": "n", "prompt": b"p", "agent_id": b"g" * 16, "timezone": "UTC"}
+    with engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"a" * 16, rrule=None, created_at=1, **values))
+        conn.execute(sa.text("DROP INDEX ix_scheduled_task_event_receipts_age"))
+        if missing == "receipts_table":
+            conn.execute(sa.text("DROP TABLE scheduled_task_event_receipts"))
+    command.stamp(config, _TRIGGER_CONFIG_PREVIOUS)
+    command.upgrade(config, _TRIGGER_CONFIG_REVISION)
+    inspector = sa.inspect(engine)
+    assert "scheduled_task_event_receipts" in inspector.get_table_names()
+    assert "ix_scheduled_task_event_receipts_age" in {
+        index["name"] for index in inspector.get_indexes("scheduled_task_event_receipts")
+    }
+    with engine.connect() as conn:
+        assert conn.execute(sa.select(tasks.c.id, tasks.c.rrule)).all() == [(b"a" * 16, None)]
+
+
 @pytest.mark.parametrize("dispatch_migration_engine", [_WORKFLOW_ID_REVISION], indirect=True)
 def test_notifications_migration_keeps_existing_tasks_notifying_and_round_trips(
     dispatch_migration_engine: Engine,
