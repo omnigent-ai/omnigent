@@ -950,7 +950,15 @@ describe("Factory files", () => {
       state.comments = [
         comment,
         { ...comment, id: "target", body: "Target review", status: "addressed" },
-        { ...comment, id: "linked", body: "Linked review", status: "addressed" },
+        {
+          ...comment,
+          id: "linked",
+          body: "Linked review",
+          status: "addressed",
+          start_index: 1,
+          end_index: 15,
+          anchor_content: "External guide",
+        },
       ];
       let failContinuation = bounded;
       let copiedComment = "";
@@ -1082,6 +1090,7 @@ describe("Factory files", () => {
         fireEvent.click(screen.getByText("Linked review"));
         expect(card("Linked review")).toHaveClass("border-primary");
         expect(screen.getByTestId("url")).toHaveTextContent("comment=target");
+        await mode("Preview");
         reactivate();
         await waitFor(() => expect(card("Target review")).toHaveClass("border-primary"));
       }
