@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
+import { refreshWorkspaceChangedFiles } from "@/lib/workspaceChangedFilesRefresh";
 import { browseLocationBase, browseLocationSegment } from "@/hooks/useWorkspaceChangedFiles";
 import type { FileContentResponse } from "./useFileContent";
 
@@ -80,7 +81,7 @@ export function useWriteFileContent(conversationId: string) {
         (old) => (old ? { ...old, content } : undefined),
       );
       queryClient.invalidateQueries({ queryKey: ["file-content", conversationId, path] });
-      queryClient.invalidateQueries({ queryKey: ["workspace-changed-files", conversationId] });
+      refreshWorkspaceChangedFiles(queryClient, conversationId);
     },
     // The write cancelled any read in flight; re-read so its result isn't lost.
     onError: (_, { path }) => {
