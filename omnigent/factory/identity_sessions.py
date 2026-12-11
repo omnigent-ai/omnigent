@@ -284,6 +284,12 @@ async def start_identity_session(
         and await asyncio.to_thread(is_live_router)
     )
     delegated_start = manager_start or audit_router_start
+    started_by = (
+        caller.user_id
+        if delegated_start
+        or (caller.source_session_id is not None and caller.user_id != caller.project.user_id)
+        else None
+    )
     if not caller.is_owner and not manager_start and not router_start:
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
@@ -316,7 +322,7 @@ async def start_identity_session(
                 if manager_start or router_start
                 else caller,
                 identity_id,
-                started_by=caller.user_id if delegated_start else None,
+                started_by=started_by,
                 starter_authority=starter_authority,
                 router_start=router_start,
                 router_check=(lambda: is_live_router(refresh_project=True))

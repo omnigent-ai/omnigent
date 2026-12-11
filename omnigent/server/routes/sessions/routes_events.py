@@ -1206,7 +1206,9 @@ def register_events_routes(
             factory = getattr(request.app.state, "factory", None)
             project = None
             if factory is not None and factory.may_be_enabled():
-                target = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                target = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id, label_keys=()
+                )
                 if target is not None and target.project_id:
                     project = await asyncio.to_thread(factory.project, target.project_id)
             if factory is not None and project is not None and factory.project_active(project):
@@ -1221,7 +1223,6 @@ def register_events_routes(
                     project,
                     request.factory_source_session_id,
                     user_id,
-                    request.factory_level_cap,
                     require_current_role=True,
                     conversation=source,
                 )
@@ -1231,7 +1232,7 @@ def register_events_routes(
                     raise OmnigentError(
                         "The source session's cap cannot be preserved", code=ErrorCode.FORBIDDEN
                     )
-                if min(caller.level, cap if cap is not None else caller.level) < LEVEL_EDIT:
+                if caller.level < LEVEL_EDIT:
                     raise OmnigentError(
                         "This needs Editor access to the project", code=ErrorCode.FORBIDDEN
                     )

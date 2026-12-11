@@ -420,9 +420,19 @@ async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
     assert not failed, output
 
 
-@pytest.mark.parametrize("author_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
-@pytest.mark.parametrize("wake", [False, True], ids=["start", "wake"])
-@pytest.mark.parametrize("form", ["inprocess", "http", "configured-router", "rest"])
+@pytest.mark.parametrize(
+    ("form", "wake", "author_level"),
+    [
+        pytest.param(form, wake, level, id=f"{form}-{'wake' if wake else 'start'}-{name}")
+        for form in ("inprocess", "http", "configured-router", "rest")
+        for wake in (False, True)
+        for level, name in ((LEVEL_EDIT, "editor"), (LEVEL_MANAGE, "manager"))
+    ]
+    + [
+        pytest.param(form, False, LEVEL_EDIT, id=f"{form}-start-editor")
+        for form in ("ordinary-agent", "ordinary-agent-http")
+    ],
+)
 async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -433,7 +443,14 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     """REST credentials and tool askers keep distinct audit labels across role transports."""
     client = client_for("factory")
     _with_tools(client, db_uri)
-    _use_role_form(client, "http" if form == "rest" else form)
+    _use_role_form(
+        client,
+        "http"
+        if form in {"rest", "ordinary-agent-http"}
+        else "inprocess"
+        if form == "ordinary-agent"
+        else form,
+    )
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     _share(db_uri, project_id, author_level)
     source_identity = "orchestrator"
@@ -460,6 +477,9 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_runner_id(source_id, token_bound_runner_id(token))
     agent = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: source_id, RUNNER_TUNNEL_TOKEN_HEADER: token}
+    if form.startswith("ordinary-agent"):
+        agent = _agent_in(db_uri, project_id)
+        source_id = agent[ORCHESTRATION_SOURCE_HEADER]
     if wake:
         existing = await _start(client, project_id, identity_id)
         assert existing.status_code == 200, existing.text

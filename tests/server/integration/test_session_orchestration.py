@@ -83,6 +83,7 @@ pytestmark = pytest.mark.asyncio
         ("manager", "queued", "lead-to-role", "claude-sdk", "forwarded"),
         ("manager", "queued", "lead-to-role", "codex-native", "forwarded"),
         ("manager", "queued", "lead-to-role", "claude-sdk", "destination-read"),
+        ("owner", "queued", "lead-to-role", "claude-sdk", "created-read"),
         ("manager", "immediate", "lead-to-role", "claude-sdk", "immutable"),
         ("manager", "queued", "lead-to-role", "claude-sdk", "immutable"),
         ("manager", "immediate", "lead-to-role", "claude-sdk", "unavailable"),
@@ -111,7 +112,13 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
     from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
-    from tests.server.test_factory_tools import SHA, _call, _with_tools, _work_as_reviewer
+    from tests.server.test_factory_tools import (
+        SHA,
+        _call,
+        _created_session,
+        _with_tools,
+        _work_as_reviewer,
+    )
 
     queued_variant = delivery
     if delivery.startswith("queued-"):
@@ -127,7 +134,12 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
     }[author]
     app = client._transport.app
     store = app.state.factory.conversation_store
-    if source_cap in {"forwarded", "destination-read", "requester-off"}:
+    if source_cap == "created-read":
+        headers = await _created_session(
+            client, db_uri, store.get_conversation(target_id).project_id, LEVEL_READ
+        )
+        source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    elif source_cap in {"forwarded", "destination-read", "requester-off"}:
         reserve_input(store, source_id, "a" * 32, LEVEL_EDIT)
     elif source_cap is not None:
         store.set_labels(source_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
@@ -203,7 +215,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             )
         if delivery != "queued":
             store.set_labels(target_id, {"omnigent.startup": "ready"})
-            _bind_runner(db_uri, target_id)
+            target_runner_headers = _bind_runner(db_uri, target_id)
         if relay_child is not None:
             assert relay_child.project_id is None
             first_hop = await client.post(
@@ -257,7 +269,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             pending = store.list_pending_inputs(target_id)
             assert len(pending) == 1 and pending[0].created_by == actor
             assert pending[0].data.startup_options.factory_level_cap == (
-                LEVEL_EDIT if source_cap else None
+                LEVEL_READ if source_cap == "created-read" else LEVEL_EDIT if source_cap else None
             )
             assert f"[Message from session {source_id}]" in str(pending[0].data)
             assert pending[0].data.startup_options.factory_source_session_id == (
@@ -297,7 +309,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             store.set_labels(source_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
             if delivery == "queued":
                 store.set_labels(target_id, {"omnigent.startup": "ready"})
-                _bind_runner(db_uri, target_id)
+                target_runner_headers = _bind_runner(db_uri, target_id)
             # The capture runner has no live tunnel to drain saved inputs.
             await session_inputs(app)._deliver(app, target_id, pending[0])
             if queued_variant in {"queued-gate-off", "queued-project-off"}:
@@ -308,9 +320,14 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
                 assert _TURN_ACTOR_LABEL not in store.get_conversation(target_id).labels
                 assert store.get_item(target_id, pending[0].id).status == "failed"
                 return
+            assert store.get_item(target_id, pending[0].id).status != "failed"
         assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
         assert effective_level_cap(store.get_conversation(target_id).labels, forwarded=True) == (
-            LEVEL_READ if source_cap == "destination-read" else LEVEL_EDIT if source_cap else None
+            LEVEL_READ
+            if source_cap in {"destination-read", "created-read"}
+            else LEVEL_EDIT
+            if source_cap
+            else None
         )
         if harness == "claude-sdk":
             assert captured["body"]["caller_user_id"] == actor
@@ -324,8 +341,8 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             assert captured["body"]["type"] == "message"
             assert captured["body"].get("factory_capped_input", False) is bool(source_cap)
         target_headers = {
-            **headers,
             **HEADERS,
+            **target_runner_headers,
             ORCHESTRATION_SOURCE_HEADER: target_id,
         }
         failed, result = await _call(
@@ -340,7 +357,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
         if failed:
             assert (
                 "needs Editor access"
-                if source_cap == "destination-read"
+                if source_cap in {"destination-read", "created-read"}
                 else "Only the project owner"
             ) in result
         stored = app.state.factory.tickets.get_ticket(target.project_id, ticket.json()["id"])
@@ -754,7 +771,7 @@ async def test_factory_off_peer_messages_add_no_factory_reads(
     direct_share,
     actor,
 ):
-    """Guard static and in-flight gate changes without losing main's actor checks."""
+    """Guard static and in-flight gate changes while keeping actor checks."""
     from sqlalchemy import event
 
     from omnigent.db.utils import get_or_create_engine

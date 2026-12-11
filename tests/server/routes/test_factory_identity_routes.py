@@ -1045,13 +1045,10 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
         _as(db_uri, session, turn_user)
         failed, page = await _call(client, session, "identity_list")
         assert not failed, page
+        assert next(item for item in page["data"] if item["id"] == owner_view["id"]) == owner_view
         return [
             single.json(),
-            *(
-                item
-                for item in (*listing.json()["data"], *page["data"])
-                if item["id"] == owner_view["id"]
-            ),
+            *(item for item in listing.json()["data"] if item["id"] == owner_view["id"]),
         ]
 
     for shown in await views(AS_ALICE, ALICE) + await views(_from_agent(db_uri, ALICE), ALICE):
