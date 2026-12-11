@@ -6,12 +6,20 @@ and ``delete`` methods against a real SQLite database.
 
 from __future__ import annotations
 
+import threading
+import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
 import pytest
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.policy_store import ManagedSessionPolicy, SessionPolicyNameConflict
+from omnigent.stores.policy_store import sqlalchemy_store as sqlalchemy_store_module
 from omnigent.stores.policy_store.sqlalchemy_store import (
     SqlAlchemyPolicyStore,
 )
@@ -816,3 +824,78 @@ def test_delete_default_rejects_session_policy(
         handler="mod.func",
     )
     assert store.delete_default("8e2f6fb3fda2fb90e2c97fcb29940858") is False
+
+
+# ── sync_managed ─────────────────────────────────────────────
+
+
+def _managed(session_id: str, name: str) -> ManagedSessionPolicy:
+    return ManagedSessionPolicy(
+        policy_id=uuid.uuid5(uuid.NAMESPACE_URL, f"managed:{session_id}:{name}").hex,
+        name=name,
+        handler="pkg.mod.fn",
+        factory_params={"limit": 3},
+    )
+
+
+def _manages(session_id: str) -> Callable[[str, str], bool]:
+    return lambda policy_id, name: policy_id == _managed(session_id, name).policy_id
+
+
+def test_two_first_syncs_of_the_same_policies_both_succeed(
+    store: SqlAlchemyPolicyStore, session_id: str
+) -> None:
+    """Racing syncs converge on one row each, whichever insert the database lets through."""
+    wanted = [_managed(session_id, "ask"), _managed(session_id, "no_deploy")]
+    start = threading.Barrier(2)
+
+    def sync() -> int:
+        start.wait(timeout=10)
+        return store.sync_managed(session_id, wanted, manages=_manages(session_id))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        changed = [future.result(timeout=60) for future in [pool.submit(sync), pool.submit(sync)]]
+
+    # Each sync wrote the rows or found them written; neither failed.
+    assert sorted(changed) in ([0, 2], [2, 2])
+    assert sorted(policy.name for policy in store.list_for_session(session_id)) == [
+        "ask",
+        "no_deploy",
+    ]
+
+
+def test_a_sync_that_loses_the_insert_race_reads_the_winners_rows(
+    store: SqlAlchemyPolicyStore, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loser's duplicate-key failure, as a database without write serialization reports it."""
+    wanted = [_managed(session_id, "ask")]
+    real = sqlalchemy_store_module.run_write_transaction
+    attempts: list[str] = []
+
+    def lose_the_first_insert(maker: Any, name: str, callback: Any, **kwargs: Any) -> Any:
+        attempts.append(name)
+        if len(attempts) == 1:
+            # The other sync commits first; this one's insert then hits its row.
+            real(maker, name, callback, **kwargs)
+            raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+        return real(maker, name, callback, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store_module, "run_write_transaction", lose_the_first_insert)
+
+    assert store.sync_managed(session_id, wanted, manages=_manages(session_id)) == 0
+    assert len(attempts) == 2
+    assert [policy.name for policy in store.list_for_session(session_id)] == ["ask"]
+
+
+def test_a_sync_reports_a_name_held_by_another_policy_apart_from_a_lost_race(
+    store: SqlAlchemyPolicyStore, session_id: str
+) -> None:
+    store.create(
+        policy_id="f" * 32, session_id=session_id, name="ask", type="python", handler="pkg.mod.fn"
+    )
+
+    with pytest.raises(SessionPolicyNameConflict) as conflict:
+        store.sync_managed(session_id, [_managed(session_id, "ask")], manages=_manages(session_id))
+
+    assert conflict.value.name == "ask"
+    assert [policy.id for policy in store.list_for_session(session_id)] == ["f" * 32]

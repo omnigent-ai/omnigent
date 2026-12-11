@@ -41,6 +41,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.utils import (
     _build_alembic_config,
+    _get_current_db_revision,
     clear_engine_cache,
     get_or_create_engine,
 )
@@ -67,6 +68,8 @@ _RUN_SETTINGS_REVISION = "130b0e8d0e13"
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _NOTIFICATIONS_REVISION = "8e1a06fad781"
+_POLICIES_PREVIOUS = "oe1a2b3c4d5f"
+_POLICIES_REVISION = "c41f7a92d5b6"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -122,6 +125,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["source_session_id"]["nullable"] is True
     assert columns["workflow_id"]["nullable"] is True
     assert columns["mcp_services"]["nullable"] is True
+    assert columns["policies"]["nullable"] is True
     assert columns["kind"]["nullable"] is False
     assert columns["smart_routing"]["nullable"] is True
     assert columns["notifications"]["nullable"] is False
@@ -142,6 +146,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "permission_mode",
         "mcp_services",
         "max_cost_usd",
+        "policies",
         "workspace",
         "base_branch",
         "execution_target",
@@ -1793,3 +1798,68 @@ def test_notifications_migration_keeps_existing_tasks_notifying_and_round_trips(
     _migrate_on_one_connection(engine, _NOTIFICATIONS_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.notifications)).scalars().all() == [True] * 3
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_POLICIES_PREVIOUS], indirect=True)
+def test_policies_migration_keeps_existing_tasks_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    _migrate_on_one_connection(engine, _POLICIES_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    widest = b"x" * 8_191
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.policies)).scalar_one() is None
+        conn.execute(tasks.insert().values(id=b"b" * 16, policies=widest, **values))
+        stored = conn.execute(
+            sa.select(tasks.c.policies).where(tasks.c.id == b"b" * 16)
+        ).scalar_one()
+    assert bytes(stored) == widest
+    if engine.dialect.name in {"sqlite", "mysql"}:
+        # PostgreSQL and CockroachDB have no bounded binary type; the application caps them.
+        with pytest.raises(sa.exc.DBAPIError), engine.begin() as conn:
+            conn.execute(tasks.insert().values(id=b"c" * 16, policies=widest + b"x", **values))
+    _migrate_on_one_connection(engine, _POLICIES_PREVIOUS, downgrade=True)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "policies" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 2
+    _migrate_on_one_connection(engine, _POLICIES_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.policies)).scalars().all() == [None, None]
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_POLICIES_PREVIOUS], indirect=True)
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_policies_migration_retries_a_change_whose_version_stamp_was_lost(
+    dispatch_migration_engine: Engine, direction: str
+) -> None:
+    engine = dispatch_migration_engine
+    upgrading = direction == "upgrade"
+    start, target = (
+        (_POLICIES_PREVIOUS, _POLICIES_REVISION)
+        if upgrading
+        else (_POLICIES_REVISION, _POLICIES_PREVIOUS)
+    )
+    _migrate_on_one_connection(engine, start)
+    _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+    # The schema change committed, and its version stamp did not.
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE alembic_version SET version_num = :start"), {"start": start})
+
+    _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+
+    assert _get_current_db_revision(engine) == target
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert ("policies" in columns) is upgrading

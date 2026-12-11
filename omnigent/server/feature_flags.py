@@ -53,6 +53,7 @@ class Feature(StrEnum):
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
+    AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
@@ -289,6 +290,22 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_POLICIES,
+        description=(
+            "Save policies on automations, which every session a run starts is given "
+            "before its prompt is sent. Servers that have it are safe in any on/off mix: "
+            "off, they do no policy reads or writes at run start or launch, an automation "
+            "that has policies "
+            "fails its runs, and its sessions cannot launch others, until it is back on "
+            "or the policies are removed. A process from before it starts those sessions "
+            "without the policies, so turn it on once a rolling upgrade has replaced "
+            "every older process"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

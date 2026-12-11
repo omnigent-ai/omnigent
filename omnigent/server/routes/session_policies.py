@@ -49,6 +49,31 @@ from omnigent.telemetry.installation_id import get_installation_id as _get_insta
 _logger = logging.getLogger(__name__)
 
 
+async def require_registered_policy_handler(
+    handler: str, factory_params: dict[str, Any] | None
+) -> None:
+    """Refuse a Python policy handler outside the registry, or arguments it rejects.
+
+    The policy engine imports and calls the handler's dotted path, so an
+    unregistered one would run arbitrary code. A server admin adds custom
+    handlers to the registry with the ``policy_modules`` config.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for either problem.
+    """
+    if not is_registered_handler(handler):
+        raise OmnigentError(
+            f"Policy handler '{handler}' is not registered. Only "
+            f"handlers from the policy registry (browse "
+            f"GET /v1/policy-registry) may be attached; a server admin "
+            f"must add custom handlers via the 'policy_modules' config.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Off the event loop: a handler's validator can evaluate user code (CEL dry runs).
+    validation_error = await asyncio.to_thread(validate_factory_params, handler, factory_params)
+    if validation_error:
+        raise OmnigentError(validation_error, code=ErrorCode.INVALID_INPUT)
+
+
 def _generate_policy_id() -> str:
     """Generate a unique policy identifier.
 
@@ -186,26 +211,7 @@ def create_session_policies_router(
             )
         await _require_session_exists(session_id)
         if body.type == "python":
-            # Restrict handlers to the registry allowlist.
-            # An arbitrary dotted path is imported and called by the
-            # policy engine, so accepting unregistered handlers is RCE.
-            # Custom handlers must be added by a server admin via the
-            # ``policy_modules`` config so they appear in the registry.
-            if not is_registered_handler(body.handler):
-                raise OmnigentError(
-                    f"Policy handler '{body.handler}' is not registered. Only "
-                    f"handlers from the policy registry (browse "
-                    f"GET /v1/policy-registry) may be attached; a server admin "
-                    f"must add custom handlers via the 'policy_modules' config.",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            # Validate factory_params against the registry schema. Off the event
-            # loop: a handler's validator can evaluate user code (CEL dry runs).
-            validation_error = await asyncio.to_thread(
-                validate_factory_params, body.handler, body.factory_params
-            )
-            if validation_error:
-                raise OmnigentError(validation_error, code=ErrorCode.INVALID_INPUT)
+            await require_registered_policy_handler(body.handler, body.factory_params)
         policy_id = _generate_policy_id()
         try:
             policy = store.create(

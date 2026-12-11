@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
 from fastapi import (
@@ -48,6 +48,10 @@ from omnigent.debug_logging import (
     set_current_runner_id,
     set_current_user_id,
 )
+
+if TYPE_CHECKING:
+    from omnigent.server.scheduled.task_policies import LaunchTree
+
 from omnigent.entities import (
     Agent,
     CommentsFingerprint,
@@ -2155,17 +2159,33 @@ def register_core_routes(
                 body.sibling_source_id = sibling_source.id
                 body.project_id = sibling_source.project_id
         launching_task = None
+        launch_tree: LaunchTree | Exception | None = None
         if source is not None:
-            from omnigent.server.scheduled.run_sharing import launching_automation
+            from omnigent.server.scheduled.run_sharing import shared_launch_task
+            from omnigent.server.scheduled.task_policies import resolve_launch_tree
 
-            # An agent's launch from an automation run's tree joins that automation's runs.
-            launching_task = await asyncio.to_thread(
-                launching_automation,
-                source,
-                user_id=user_id,
-                conversation_store=conversation_store,
-                scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
-            )
+            # An agent's launch from an automation run's tree joins that automation's
+            # runs and is given its policies. One lookup serves both: a failure only
+            # leaves the launch unshared, but it must not pass for "no policies".
+            try:
+                launch_tree = await asyncio.to_thread(
+                    resolve_launch_tree,
+                    source,
+                    conversation_store=conversation_store,
+                    scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
+                    # Off, a launch from a session with an automation's policies is
+                    # refused below, so the automation is not read for them.
+                    read_policy_task=request.app.state.feature_flags.enabled(
+                        Feature.AUTOMATION_POLICIES
+                    ),
+                )
+            except Exception as exc:
+                _logger.exception(
+                    "could not find the automation session %s launches from", source.id
+                )
+                launch_tree = exc
+            else:
+                launching_task = shared_launch_task(launch_tree, user_id)
         create = _create_validated_session(
             request,
             user_id,
@@ -2173,6 +2193,7 @@ def register_core_routes(
             source=source,
             orchestration_source=orchestration_source,
             launching_task=launching_task,
+            launch_tree=launch_tree,
             running_task=running_task,
             continuation=continuation,
         )
@@ -2212,6 +2233,7 @@ def register_core_routes(
         source: Conversation | None,
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
+        launch_tree: LaunchTree | Exception | None = None,
         running_task: ScheduledTask | None = None,
         identity_source: str | None = None,
         continuation: Conversation | None = None,
@@ -2389,6 +2411,23 @@ def register_core_routes(
                         permission_store=permission_store,
                         app_state=request.app.state,
                         host_registry=getattr(request.app.state, "host_registry", None),
+                    )
+                if launch_tree is not None:
+                    from omnigent.server.scheduled.task_policies import (
+                        set_launched_session_policies,
+                    )
+
+                    # Before the first input is saved, so a session launched from an
+                    # automation's run never runs without that automation's policies.
+                    # A failure here undoes the create.
+                    await set_launched_session_policies(
+                        launch_tree,
+                        resp.id,
+                        enabled=request.app.state.feature_flags.enabled(
+                            Feature.AUTOMATION_POLICIES
+                        ),
+                        conversation_store=conversation_store,
+                        policy_store=getattr(request.app.state, "policy_store", None),
                     )
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)
                 if (

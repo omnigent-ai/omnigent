@@ -245,7 +245,15 @@ to customize.
   and session instructions. Returning to Schedule restores the schedule draft.
   Choose Run on, Agent, and session mode above Repeat. Expand Advanced to change
   model, effort, permissions, or an ending; for an integration trigger it also has
-  **Start a new session for each match**. With `automations_v2` on a server
+  **Start a new session for each match**. On a server that advertises
+  `scheduled_task_policies`, Advanced also has **Policies**: its + opens the
+  session Info panel's Add Policy dialog, each added policy shows as a chip with
+  a remove button, and every session a run starts is given them. Editing an
+  automation from its row menu or its detail page shows the saved policies;
+  removing chips replaces the list, and removing the last one clears it. On a
+  server without the capability, an automation that still has policies shows
+  them with **Remove all** only, since it does not run there until they are
+  removed. With `automations_v2` on a server
   supporting sub-hour schedules, use Repeat → Interval
   for a connected host or a continued sandbox session.
 - **Retries:** when `/v1/info` reports `scheduled_task_retries`, which needs

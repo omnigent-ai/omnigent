@@ -12210,6 +12210,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+        SCHEDULED_TASK_POLICIES_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
@@ -12267,6 +12268,8 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        # Clearing it would stop runs from removing policies the automation dropped.
+        SCHEDULED_TASK_POLICIES_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
     ):
         if key in labels:

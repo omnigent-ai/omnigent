@@ -168,6 +168,14 @@ from omnigent.server.scheduled.source_session import (
     run_copy_dropped_label_keys,
     run_prompt_text,
 )
+from omnigent.server.scheduled.task_policies import (
+    COST_BUDGET_POLICY_NAME,
+    AutomationPoliciesDisabled,
+    TaskPoliciesNotSet,
+    TaskPolicyConflict,
+    release_policies_label,
+    sync_task_policies,
+)
 from omnigent.server.scheduled.telemetry import (
     current_fire_stage,
     fire_stage,
@@ -199,6 +207,7 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
@@ -1141,6 +1150,11 @@ async def _run_fire_for_task(
             dispatch = fire_dispatch.reuse or _make_reuse_dispatch(deps)
             hand_off = False
 
+    if task.policies and not _automation_policies_enabled(deps):
+        await recorder.finish(
+            "failed", error=_POLICIES_DISABLED_ERROR, error_code="automation_policies_disabled"
+        )
+        return
     await recorder.check()
     try:
         start_fire_stage("session_create")
@@ -1155,6 +1169,7 @@ async def _run_fire_for_task(
                 **_session_labels(task, mcp_selection, recorder.managed_host_id),
                 SCHEDULED_TASK_RUN_LABEL_KEY: recorder.run_id,
                 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: recorder.run_id,
+                **({SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id} if task.policies else {}),
             },
             workflow=workflow,
         )
@@ -1185,6 +1200,22 @@ async def _run_fire_for_task(
             "failed",
             error="owner grant failed",
             error_code="owner_grant_failed",
+        )
+        return
+    try:
+        if task.policies:
+            start_fire_stage("session_policies", session_id=conv.id)
+            await sync_task_policies(deps.policy_store, task.id, task.policies, conv.id)
+    except (TaskPoliciesNotSet, TaskPolicyConflict):
+        _logger.exception(
+            "scheduled fire: could not set task %s's policies on session %s", task.id, conv.id
+        )
+        # A session without the automation's policies must not run or be continued.
+        await _discard_session(deps, conv)
+        await recorder.finish(
+            "failed",
+            error="could not set the automation's policies on the session",
+            error_code="session_policies_failed",
         )
         return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
@@ -1545,6 +1576,42 @@ async def _continue_session(
             error_code="continued_session_budget_conflict",
         )
         return
+    try:
+        await _sync_continued_session_policies(deps, task, conv)
+    except AutomationPoliciesDisabled:
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error=_POLICIES_DISABLED_ERROR,
+            error_code="automation_policies_disabled",
+        )
+        return
+    except TaskPolicyConflict as exc:
+        _logger.warning(
+            "scheduled fire: task %s session %s already has a policy named %r it did not set",
+            task.id,
+            session_id,
+            exc.name,
+        )
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error=f"the session already has a policy named {exc.name!r} this automation did "
+            f"not set; remove it from the session's policies, or {_recovery_hint(task)}",
+            error_code="continued_session_policy_conflict",
+        )
+        return
+    except TaskPoliciesNotSet:
+        _logger.exception(
+            "scheduled fire: could not set task %s's policies on session %s", task.id, session_id
+        )
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error="could not set the automation's policies on the session",
+            error_code="session_policies_failed",
+        )
+        return
     start_fire_stage("session_sharing", session_id=session_id)
     await sync_continued_session(
         task,
@@ -1592,6 +1659,66 @@ async def _continue_session(
         _PROMPT_SEND_PROGRESS.reset(progress_token)
     await recorder.finish("succeeded", conversation_id=session_id)
     _logger.info("scheduled fire: task %s continued session %s", task.id, session_id)
+
+
+_POLICIES_DISABLED_ERROR = (
+    "this automation has policies, and automation policies are turned off on this server; "
+    "it runs again once they are back on, or once its policies are removed"
+)
+
+
+def _automation_policies_enabled(deps: FireDeps) -> bool:
+    """Whether runs may read and write automation policies, read live from the flags."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_POLICIES)
+
+
+async def _sync_continued_session_policies(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation
+) -> None:
+    """Bring the session's task policies up to date before this run's prompt.
+
+    Setting them fails closed. Removing them is retried by the next run while the
+    session's label still names the task, since a policy too many only restricts;
+    once another task holds the label they stay until removed by hand. Does
+    nothing for a session no task keeps policies on, or while the feature is off.
+
+    :raises AutomationPoliciesDisabled: The task has policies and the feature is off.
+    :raises TaskPolicyConflict: See :func:`sync_task_policies`.
+    :raises TaskPoliciesNotSet: The task's policies could not be set.
+    """
+    marked = conv.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) == task.id
+    if not task.policies and not marked:
+        return
+    if not _automation_policies_enabled(deps):
+        if task.policies:
+            raise AutomationPoliciesDisabled
+        return
+    start_fire_stage("session_policies", session_id=conv.id)
+    try:
+        if task.policies and not marked:
+            await asyncio.to_thread(
+                deps.conversation_store.set_labels,
+                conv.id,
+                {SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id},
+            )
+        await sync_task_policies(deps.policy_store, task.id, task.policies, conv.id)
+        if not task.policies:
+            await asyncio.to_thread(
+                release_policies_label, deps.conversation_store, conv.id, task.id
+            )
+    except TaskPolicyConflict:
+        raise
+    except Exception as exc:
+        if task.policies:
+            raise TaskPoliciesNotSet from exc
+        _logger.warning(
+            "scheduled fire: could not remove task %s's dropped policies from session %s; "
+            "the next run retries",
+            task.id,
+            conv.id,
+            exc_info=True,
+        )
 
 
 async def _settle_run_label(
@@ -2771,7 +2898,7 @@ async def _copy_source_session_for_run(
 
 
 _COST_BUDGET_HANDLER = "omnigent.policies.builtins.cost.cost_budget"
-_COST_BUDGET_POLICY_NAME = "__scheduled_task_cost_budget"
+_COST_BUDGET_POLICY_NAME = COST_BUDGET_POLICY_NAME
 
 
 def _cost_budget_policy_id(task_id: str, conversation_id: str) -> str:

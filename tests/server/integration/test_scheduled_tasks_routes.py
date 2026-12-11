@@ -31,6 +31,7 @@ from fastapi import FastAPI
 
 from omnigent.automations_availability import AUTOMATIONS_HEADER
 from omnigent.db.utils import builtin_agent_id
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -49,6 +50,11 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
+from omnigent.server.scheduled.task_policies import (
+    launch_policies,
+    resolve_launch_tree,
+    sync_task_policies,
+)
 from omnigent.server.scheduled.workflow_automations import (
     CONTINUED_SESSION_MESSAGE,
     TASK_SESSION_MESSAGE,
@@ -58,10 +64,13 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_CLEARED,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
@@ -127,6 +136,8 @@ def _build_app(
     automations: bool | Callable[[], bool] | None = None,
     automations_feature: bool = True,
     workflows: bool = False,
+    policies: bool = False,
+    policy_store: bool | None = None,
 ) -> FastAPI:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.stores.host_store import HostStore
@@ -145,6 +156,12 @@ def _build_app(
         # ``app.state.host_store`` is None and the route skips the check.
         host_store=HostStore(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri) if projects else None,
+        # A store without the release feature shows the feature gates on its own.
+        policy_store=(
+            SqlAlchemyPolicyStore(db_uri)
+            if (policies if policy_store is None else policy_store)
+            else None
+        ),
         automations=automations,
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=local_single_user),
         feature_flags=resolve_feature_flags(
@@ -159,6 +176,7 @@ def _build_app(
                     + (",session_timers" if timers else "")
                     + (",session_loops" if loops else "")
                     + (",workflows" if workflows else ",-workflows")
+                    + (",automation_policies" if policies else "")
                 )
             }
         ),
@@ -194,6 +212,8 @@ def auth_app(
             "retries_and_overlap",
             "queue",
             "queue_without_overlap",
+            "policies",
+            "policy_store_without_feature",
         ),
         one_time=param in ("one_time", "one_time_without_dispatch"),
         retries=param in ("retries", "retries_without_dispatch", "retries_and_overlap"),
@@ -201,6 +221,8 @@ def auth_app(
         queue=param in ("queue", "queue_without_overlap"),
         timers=param in (True, "one_time"),
         loops=param in (True, "one_time"),
+        policies=param == "policies",
+        policy_store=param in ("policies", "policy_store_without_feature"),
     )
     _make_user(db_uri)
     _register_host(app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
@@ -9139,6 +9161,225 @@ async def test_retries_need_the_database_scheduler_and_the_release_feature(
         "/v1/scheduled-tasks", json=_create_body(max_retries=0), headers=_headers()
     )
     assert off.json()["max_retries"] == 0
+
+
+_ASK_POLICY = {"name": "ask", "handler": "omnigent.policies.builtins.safety.ask_on_os_tools"}
+_BLOCK_POLICY = {
+    "name": "no_deploy",
+    "handler": "omnigent.policies.builtins.safety.block_skills",
+    "factory_params": {"blocked": ["deploy"]},
+}
+
+
+# An older scheduler on the same database starts a run's session without the task's
+# policies, so saving them waits for the release feature.
+@pytest.mark.parametrize(
+    ("auth_app", "enabled"),
+    [(True, False), ("policy_store_without_feature", False), ("policies", True)],
+    indirect=["auth_app"],
+    ids=["no_policy_store", "store_without_release_feature", "enabled"],
+)
+async def test_policies_need_the_release_feature(
+    auth_client: httpx.AsyncClient, enabled: bool
+) -> None:
+    info = (await auth_client.get("/v1/info", headers=_headers())).json()
+    assert info["scheduled_task_policies"] is enabled
+
+    plain = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    assert plain["policies"] == []
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(policies=[_ASK_POLICY, _BLOCK_POLICY]),
+        headers=_headers(),
+    )
+    patched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{plain['id']}",
+        json={"policies": [_BLOCK_POLICY]},
+        headers=_headers(),
+    )
+
+    if not enabled:
+        assert created.status_code == 400, created.text
+        assert patched.status_code == 400, patched.text
+        assert "policies needs automation policies" in created.text
+        # Clearing policies is never refused.
+        cleared = await auth_client.patch(
+            f"/v1/scheduled-tasks/{plain['id']}", json={"policies": []}, headers=_headers()
+        )
+        assert cleared.status_code == 200, cleared.text
+        return
+    assert created.status_code == 200, created.text
+    assert created.json()["policies"] == [_ASK_POLICY, _BLOCK_POLICY]
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["policies"] == [_BLOCK_POLICY]
+    # An update that names no policies keeps them, and [] clears them.
+    renamed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{plain['id']}", json={"name": "renamed"}, headers=_headers()
+    )
+    assert renamed.json()["policies"] == [_BLOCK_POLICY]
+    cleared = await auth_client.patch(
+        f"/v1/scheduled-tasks/{plain['id']}", json={"policies": []}, headers=_headers()
+    )
+    assert cleared.json()["policies"] == []
+    copy = await auth_client.post(
+        f"/v1/scheduled-tasks/{created.json()['id']}/clone", headers=_headers()
+    )
+    assert copy.status_code == 200, copy.text
+    assert copy.json()["policies"] == [_ASK_POLICY, _BLOCK_POLICY]
+
+
+@pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
+@pytest.mark.parametrize(
+    ("policies", "status", "message"),
+    [
+        ([{"name": "x", "handler": "os.system"}], 400, "is not registered"),
+        ([_ASK_POLICY, _ASK_POLICY], 400, "Two policies are named 'ask'"),
+        (
+            [{**_ASK_POLICY, "name": "__scheduled_task_cost_budget"}],
+            400,
+            "reserved for the automation's cost budget",
+        ),
+        ([{**_BLOCK_POLICY, "factory_params": {"blocked": "deploy"}}], 400, "blocked"),
+        ([{**_ASK_POLICY, "type": "url"}], 422, "type"),
+        ([{**_ASK_POLICY, "name": f"ask{i}"} for i in range(17)], 422, "policies"),
+    ],
+    ids=[
+        "unregistered",
+        "duplicate",
+        "reserved",
+        "bad_params",
+        "extra",
+        "many",
+    ],
+)
+async def test_policies_are_checked_like_a_sessions(
+    auth_client: httpx.AsyncClient, policies: list[dict[str, Any]], status: int, message: str
+) -> None:
+    resp = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(policies=policies), headers=_headers()
+    )
+
+    assert resp.status_code == status, resp.text
+    assert message in resp.text
+    listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
+    assert listed["scheduled_tasks"] == []
+
+
+@pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
+@pytest.mark.parametrize("handed_over", [False, True], ids=["sole_owner", "handed_over"])
+async def test_an_update_takes_dropped_policies_off_the_session_the_task_continues(
+    auth_client: httpx.AsyncClient, db_uri: str, handed_over: bool
+) -> None:
+    created = (
+        await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(policies=[_ASK_POLICY, _BLOCK_POLICY]),
+            headers=_headers(),
+        )
+    ).json()
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    session_id = SqlAlchemyConversationStore(db_uri).create_conversation().id
+    # The owner picked a session of their own, as the create route requires.
+    SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", session_id, LEVEL_OWNER)
+    task = tasks.update(created["id"], session_mode="continue", session_id=session_id)
+    assert task is not None
+    policies = SqlAlchemyPolicyStore(db_uri)
+    # What a run leaves on the session, plus a policy its owner added there.
+    await sync_task_policies(policies, task.id, task.policies, session_id)
+    policies.create(
+        policy_id=uuid.uuid4().hex,
+        session_id=session_id,
+        name="mine",
+        type="python",
+        handler=_ASK_POLICY["handler"],
+    )
+
+    patched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{created['id']}",
+        json={"policies": [_BLOCK_POLICY]},
+        headers=_headers(),
+    )
+
+    assert patched.status_code == 200, patched.text
+    assert {policy.name for policy in policies.list_for_session(session_id)} == {
+        "no_deploy",
+        "mine",
+    }
+    conversations = SqlAlchemyConversationStore(db_uri)
+    assert (
+        conversations.get_conversation(session_id).labels[SCHEDULED_TASK_POLICIES_LABEL_KEY]
+        == created["id"]
+    )
+
+    other_id = uuid.uuid4().hex
+    other_policy = ScheduledTaskPolicy("other_guard", _ASK_POLICY["handler"])
+    if handed_over:
+        # Another automation now continues the session with its own policies, which
+        # its run sets after taking the label over.
+        tasks.create(
+            scheduled_task_id=other_id,
+            name="other",
+            prompt="p",
+            rrule="FREQ=DAILY",
+            user_id="alice@example.com",
+            agent_id=task.agent_id,
+            timezone="UTC",
+            session_mode="continue",
+            session_id=session_id,
+            policies=(other_policy,),
+        )
+        conversations.set_labels(session_id, {SCHEDULED_TASK_POLICIES_LABEL_KEY: other_id})
+        await sync_task_policies(policies, other_id, (other_policy,), session_id)
+
+    # A session the automation stops continuing no longer holds its policies.
+    repointed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{created['id']}", json={"session_id": None}, headers=_headers()
+    )
+
+    assert repointed.status_code == 200, repointed.text
+    session = conversations.get_conversation(session_id)
+    kept = {policy.name for policy in policies.list_for_session(session_id)}
+    tree = resolve_launch_tree(
+        session, conversation_store=conversations, scheduled_task_store=tasks
+    )
+    if not handed_over:
+        assert kept == {"mine"}
+        assert session.labels[SCHEDULED_TASK_POLICIES_LABEL_KEY] == SCHEDULED_TASK_POLICIES_CLEARED
+        assert tree is None
+        return
+    # The other automation keeps the label, its policies, and what launches are given.
+    assert kept == {"mine", "other_guard"}
+    assert session.labels[SCHEDULED_TASK_POLICIES_LABEL_KEY] == other_id
+    assert tree is not None
+    assert launch_policies(tree, policies) == (other_policy,)
+
+
+@pytest.mark.parametrize("auth_app", [True, "policy_store_without_feature"], indirect=True)
+async def test_saved_policies_stay_and_are_not_copied_while_the_feature_is_off(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    # Saved while the feature was on.
+    SqlAlchemyScheduledTaskStore(db_uri).update(
+        created["id"],
+        policies=(ScheduledTaskPolicy(_ASK_POLICY["name"], _ASK_POLICY["handler"]),),
+    )
+
+    fetched = await auth_client.get(f"/v1/scheduled-tasks/{created['id']}", headers=_headers())
+    renamed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{created['id']}", json={"name": "renamed"}, headers=_headers()
+    )
+    copy = await auth_client.post(f"/v1/scheduled-tasks/{created['id']}/clone", headers=_headers())
+
+    assert fetched.json()["policies"] == [_ASK_POLICY]
+    assert renamed.json()["policies"] == [_ASK_POLICY]
+    # A copy without the guardrails would run unguarded, so it is refused instead.
+    assert copy.status_code == 400, copy.text
+    assert "policies needs automation policies" in copy.text
 
 
 @_ON_DATABASE_SCHEDULER

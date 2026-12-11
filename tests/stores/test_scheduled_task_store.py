@@ -8,6 +8,7 @@ SQLite database.
 from __future__ import annotations
 
 import json
+import random
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from typing import Any
 import pytest
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -1228,6 +1230,76 @@ def test_update_mcp_services_replaces_clears_and_keeps(
     fetched = store.get(_uid("st_mcp"))
     assert fetched is not None
     assert fetched.mcp_services == ()
+
+
+_ASK_POLICY = ScheduledTaskPolicy("ask", "omnigent.policies.builtins.safety.ask_on_os_tools")
+_BLOCK_POLICY = ScheduledTaskPolicy(
+    "no_deploy", "omnigent.policies.builtins.safety.block_skills", {"blocked": ["deploy"]}
+)
+
+
+def test_update_policies_replaces_clears_and_keeps(store: SqlAlchemyScheduledTaskStore) -> None:
+    """A tuple replaces the policies, ``()`` clears them, and omission keeps them."""
+    created = store.create(
+        scheduled_task_id=_uid("st_policies"),
+        name="n",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        policies=(_ASK_POLICY, _BLOCK_POLICY),
+    )
+    assert created.policies == (_ASK_POLICY, _BLOCK_POLICY)
+    kept = store.update(_uid("st_policies"), name="renamed")
+    assert kept is not None
+    assert kept.policies == (_ASK_POLICY, _BLOCK_POLICY)
+    replaced = store.update(_uid("st_policies"), policies=(_BLOCK_POLICY,))
+    assert replaced is not None
+    assert replaced.policies == (_BLOCK_POLICY,)
+    cleared = store.update(_uid("st_policies"), policies=())
+    assert cleared is not None
+    assert cleared.policies == ()
+    fetched = store.get(_uid("st_policies"))
+    assert fetched is not None
+    assert fetched.policies == ()
+
+
+def test_policies_too_large_for_the_column_are_rejected_on_every_write(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """The column caps the compressed value, so the store checks that size."""
+    # Random text does not compress, so this stays over the 8,191-byte cap.
+    noise = "".join(random.Random(0).choices("0123456789abcdef", k=24_000))
+    too_large = (
+        ScheduledTaskPolicy(
+            "big", "omnigent.policies.builtins.cel.cel_policy", {"expression": noise}
+        ),
+    )
+    common = {
+        "name": "n",
+        "prompt": "p",
+        "rrule": "FREQ=MINUTELY",
+        "user_id": "u",
+        "agent_id": _uid("ag"),
+        "timezone": "UTC",
+    }
+    # Repeated text fits the column once compressed, and would expand on every read.
+    compressible = (
+        ScheduledTaskPolicy(
+            "big", "omnigent.policies.builtins.cel.cel_policy", {"expression": "a" * 100_000}
+        ),
+    )
+    store.create(scheduled_task_id=_uid("st_policies_fit"), policies=(_ASK_POLICY,), **common)
+    for oversized in (too_large, compressible):
+        with pytest.raises(OmnigentError, match="policies are too large"):
+            store.create(scheduled_task_id=_uid("st_policies_big"), policies=oversized, **common)
+        assert store.get(_uid("st_policies_big")) is None
+        with pytest.raises(OmnigentError, match="policies are too large"):
+            store.update(_uid("st_policies_fit"), policies=oversized)
+    kept = store.get(_uid("st_policies_fit"))
+    assert kept is not None
+    assert kept.policies == (_ASK_POLICY,)
 
 
 def test_mcp_services_longer_than_the_column_are_rejected_on_every_write(

@@ -171,6 +171,7 @@ RETRYABLE_STARTUP_ERROR_CODES = frozenset(
         "owner_identity_unavailable",
         "owner_grant_failed",
         "session_create_failed",
+        "session_policies_failed",
         "worktree_create_failed",
         "managed_sandbox_unavailable",
         "sandbox_create_failed",

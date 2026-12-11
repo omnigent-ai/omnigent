@@ -351,6 +351,30 @@ describe("createScheduledTask", () => {
     else expect(body.max_cost_usd).toBe(maxCostUsd);
   });
 
+  it("sends policies only when there are some, in the server's field names", async () => {
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    const wire = [
+      { name: "ask", handler: "h.ask" },
+      { name: "no_deploy", handler: "h.block", factory_params: { blocked: ["deploy"] } },
+    ];
+    const policies = [
+      { name: "ask", handler: "h.ask" },
+      { name: "no_deploy", handler: "h.block", factoryParams: { blocked: ["deploy"] } },
+    ];
+    // A server from before automation policies returns none.
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    fetchMock.mockResolvedValue(mockResponse({ ...TASK_WIRE, policies: wire }));
+    const older = await createScheduledTask(base);
+    await createScheduledTask({ ...base, policies: [] });
+    const created = await createScheduledTask({ ...base, policies });
+    const [unsaid, none, some] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    // A server without policies would refuse the field.
+    expect(unsaid).not.toHaveProperty("policies");
+    expect(none).not.toHaveProperty("policies");
+    expect(some.policies).toEqual(wire);
+    expect([older.policies, created.policies]).toEqual([[], policies]);
+  });
+
   it("sends the retry count whenever one is given, and only then", async () => {
     const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
@@ -569,6 +593,12 @@ describe("updateScheduledTask", () => {
   it.each([
     ["sends an explicit 0 to turn retries off", { maxRetries: 0 }, { max_retries: 0 }],
     ["changes the retry count", { maxRetries: 2 }, { max_retries: 2 }],
+    [
+      "replaces the policies",
+      { policies: [{ name: "ask", handler: "h.ask", factoryParams: { limit: 1 } }] },
+      { policies: [{ name: "ask", handler: "h.ask", factory_params: { limit: 1 } }] },
+    ],
+    ["sends an explicit [] to clear the policies", { policies: [] }, { policies: [] }],
     [
       "sends an explicit allow to stop skipping",
       { overlapMode: "allow" as const },

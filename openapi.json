@@ -2884,6 +2884,14 @@
             ],
             "title": "Permission Mode"
           },
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/ScheduledTaskPolicyInput"
+            },
+            "maxItems": 16,
+            "title": "Policies",
+            "type": "array"
+          },
           "project_id": {
             "anyOf": [
               {
@@ -8560,6 +8568,42 @@
         "title": "ScheduledTaskPermissionObject",
         "type": "object"
       },
+      "ScheduledTaskPolicyInput": {
+        "additionalProperties": false,
+        "description": "One policy a task gives the sessions its runs start.",
+        "properties": {
+          "factory_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Factory Params"
+          },
+          "handler": {
+            "maxLength": 512,
+            "pattern": "^[a-zA-Z_]\\w*(\\.[a-zA-Z_]\\w*)+$",
+            "title": "Handler",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "handler"
+        ],
+        "title": "ScheduledTaskPolicyInput",
+        "type": "object"
+      },
       "ScheduledTaskRunStats": {
         "description": "A scheduled task's runs per day over a range of days ending today.",
         "properties": {
@@ -8944,6 +8988,11 @@
             },
             "title": "Scheduled Task Overlap Modes",
             "type": "array"
+          },
+          "scheduled_task_policies": {
+            "default": false,
+            "title": "Scheduled Task Policies",
+            "type": "boolean"
           },
           "scheduled_task_projects": {
             "default": false,
@@ -17103,6 +17152,21 @@
               }
             ],
             "title": "Permission Mode"
+          },
+          "policies": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ScheduledTaskPolicyInput"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policies"
           },
           "project_id": {
             "anyOf": [

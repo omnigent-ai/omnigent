@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from sqlalchemy import asc, select
@@ -30,7 +31,13 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import Policy
-from omnigent.stores.policy_store import PolicyStore
+from omnigent.stores import policy_store as policy_store_module
+from omnigent.stores.policy_store import (
+    ManagedSessionPolicy,
+    PolicyStore,
+    SessionPolicyLimitExceeded,
+    SessionPolicyNameConflict,
+)
 
 
 def _to_entity(row: SqlPolicy) -> Policy:
@@ -54,6 +61,34 @@ def _to_entity(row: SqlPolicy) -> Policy:
         created_by=row.created_by,
         workspace_id=row.workspace_id,
     )
+
+
+# How often a managed sync runs before a lost insert race is reported.
+_SYNC_MANAGED_ATTEMPTS = 3
+
+
+def _bounded_session_rows(session: Session, session_id: str) -> list[SqlPolicy]:
+    """The session's policies, refusing a session that holds more than the read limit.
+
+    Seeks ``ix_policies_scope_session`` and reads in its ``id`` order, so the
+    limit bounds the rows examined as well as the rows returned.
+    """
+    limit = policy_store_module.MANAGED_SESSION_POLICY_READ_LIMIT
+    rows = list(
+        session.execute(
+            select(SqlPolicy)
+            .where(SqlPolicy.workspace_id == current_workspace_id())
+            .where(SqlPolicy.scope == encode_policy_scope("session"))
+            .where(SqlPolicy.session_id == session_id)
+            .order_by(asc(SqlPolicy.id))
+            .limit(limit + 1)
+        )
+        .scalars()
+        .all()
+    )
+    if len(rows) > limit:
+        raise SessionPolicyLimitExceeded(f"session {session_id} holds more than {limit} policies")
+    return rows
 
 
 class SqlAlchemyPolicyStore(PolicyStore):
@@ -241,6 +276,93 @@ class SqlAlchemyPolicyStore(PolicyStore):
             return _to_entity(row)
 
         return run_write_transaction(self._session_immediate, "update_policy", write)
+
+    def sync_managed(
+        self,
+        session_id: str,
+        policies: Sequence[ManagedSessionPolicy],
+        *,
+        manages: Callable[[str, str], bool],
+    ) -> int:
+        """Bring the session's managed policies to *policies* in one transaction."""
+        now = now_epoch()
+        wanted: dict[str, ManagedSessionPolicy] = {}
+        for policy in policies:
+            policy_id = normalize_uuid(policy.policy_id)
+            if policy_id is None:
+                raise ValueError("A managed policy needs an ID")
+            wanted[policy_id] = policy
+
+        def write(session: Session) -> int:
+            rows = _bounded_session_rows(session, session_id)
+            by_id = {row.id: row for row in rows}
+            holders = {row.name: row.id for row in rows}
+            for policy_id, policy in wanted.items():
+                if holders.get(policy.name, policy_id) != policy_id:
+                    raise SessionPolicyNameConflict(policy.name)
+            changed = 0
+            for row in rows:
+                if row.id not in wanted and manages(row.id, row.name):
+                    session.delete(row)
+                    changed += 1
+            for policy_id, policy in wanted.items():
+                encoded = json.dumps(policy.factory_params) if policy.factory_params else None
+                row = by_id.get(policy_id)
+                if row is None:
+                    session.add(
+                        SqlPolicy(
+                            id=policy_id,
+                            name=policy.name,
+                            session_id=session_id,
+                            scope=encode_policy_scope("session"),
+                            created_at=now,
+                            updated_at=None,
+                            type=encode_policy_type("python"),
+                            handler=policy.handler,
+                            factory_params=encoded,
+                            enabled=True,
+                        )
+                    )
+                    changed += 1
+                    continue
+                current = (row.name, row.handler, row.factory_params, bool(row.enabled))
+                if current == (policy.name, policy.handler, encoded, True) and (
+                    row.type == encode_policy_type("python")
+                ):
+                    continue
+                if row.name != policy.name:
+                    row.name = policy.name
+                    row.name_cksum = policy_name_cksum(policy.name)
+                row.type = encode_policy_type("python")
+                row.handler = policy.handler
+                row.factory_params = encoded
+                row.enabled = True
+                row.updated_at = now
+                changed += 1
+            return changed
+
+        # A sync racing this one for the same session can insert the same rows first.
+        # That insert fails here on the primary key; the next attempt reads its rows.
+        for attempt in range(_SYNC_MANAGED_ATTEMPTS):
+            try:
+                return run_write_transaction(
+                    self._session_immediate, "sync_managed_policies", write
+                )
+            except IntegrityError:
+                if attempt == _SYNC_MANAGED_ATTEMPTS - 1:
+                    raise
+        raise AssertionError("unreachable")
+
+    def list_managed(
+        self, session_id: str, *, manages: Callable[[str, str], bool]
+    ) -> list[Policy]:
+        """The session's policies that *manages* accepts, from a bounded read."""
+        with self._session("list_managed_session_policies") as session:
+            return [
+                _to_entity(row)
+                for row in _bounded_session_rows(session, session_id)
+                if manages(row.id, row.name)
+            ]
 
     def delete(self, policy_id: str, session_id: str) -> bool:
         """Delete a policy. Idempotent: returns ``False`` if not found."""

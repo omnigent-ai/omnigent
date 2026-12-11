@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 
 # Sentinel meaning "caller did not supply this argument; leave the column unchanged."
@@ -46,6 +47,58 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
     if not raw:
         return ()
     return tuple(json.loads(raw))
+
+
+def encode_task_policies(policies: tuple[ScheduledTaskPolicy, ...]) -> str | None:
+    """Serialize a task's policies for its column; empty stores NULL.
+
+    The column holds the compressed value. Both its serialized and its
+    compressed size are limited, checked here on every write path: arguments
+    that compress well would otherwise fit the column and expand on every read.
+    """
+    if not policies:
+        return None
+    # Imported here: runners and hosts import this package and must not load the database.
+    from omnigent.db.compression import encode as compress_text
+    from omnigent.db.db_models import (
+        SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
+        SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
+    )
+
+    encoded = json.dumps(
+        [
+            {"name": policy.name, "handler": policy.handler}
+            | (
+                {}
+                if policy.factory_params is None
+                else {"factory_params": dict(policy.factory_params)}
+            )
+            for policy in policies
+        ],
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    too_large = len(encoded.encode("utf-8")) > SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES
+    stored = None if too_large else compress_text(encoded)
+    if too_large or (
+        stored is not None and len(stored) > SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES
+    ):
+        raise OmnigentError(
+            "The automation's policies are too large to save", code=ErrorCode.INVALID_INPUT
+        )
+    return encoded
+
+
+def decode_task_policies(raw: str | None) -> tuple[ScheduledTaskPolicy, ...]:
+    """Read a task's policies column back; NULL is no policies."""
+    if not raw:
+        return ()
+    return tuple(
+        ScheduledTaskPolicy(
+            name=item["name"], handler=item["handler"], factory_params=item.get("factory_params")
+        )
+        for item in json.loads(raw)
+    )
 
 
 # How :meth:`ScheduledTaskStore.adopt_session` resolved: the task now continues
@@ -149,6 +202,7 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = None,
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
+        policies: tuple[ScheduledTaskPolicy, ...] = (),
         notifications: bool = True,
         max_retries: int = 0,
         overlap_mode: str = "allow",
@@ -186,6 +240,7 @@ class ScheduledTaskStore(ABC):
             (Claude Code), e.g. ``"acceptEdits"``.
         :param mcp_services: MCP service names every fired session starts with.
         :param max_cost_usd: Optional per-firing cost budget in USD.
+        :param policies: Policies every session a run starts is given.
         :param notifications: Whether the sessions the task's runs start notify
             ``user_id``; ``False`` starts them muted.
         :param max_retries: How many times a run whose startup failed before
@@ -346,6 +401,7 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = _UNSET,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
+        policies: tuple[ScheduledTaskPolicy, ...] | None = None,
         notifications: bool | None = None,
         max_retries: int | None = None,
         overlap_mode: str | None = None,
@@ -376,7 +432,8 @@ class ScheduledTaskStore(ABC):
 
         Passing ``rrule`` updates the recurring trigger; ``None``
         leaves it unchanged. ``mcp_services`` replaces the task's MCP services
-        (an empty tuple clears them); ``None`` leaves them unchanged.
+        (an empty tuple clears them); ``None`` leaves them unchanged. ``policies``
+        replaces the task's policies the same way.
 
         Passing ``agent_id`` rebinds the task to a different agent, which
         switches the harness its future firings run. The fire path reads
