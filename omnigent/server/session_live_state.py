@@ -745,7 +745,7 @@ def touch_runner_liveness(runner_ids: list[str]) -> None:
     _queue_liveness_stamp(runner_ids)
 
 
-def refresh_runner_liveness(runner_id: str) -> None:
+def refresh_runner_liveness(runner_id: str) -> Future[bool | None] | None:
     """
     Re-stamp a live runner from its tunnel's ping loop, skipping redundant writes.
 
@@ -755,17 +755,53 @@ def refresh_runner_liveness(runner_id: str) -> None:
     :func:`touch_runner_liveness`, which always writes.
 
     :param runner_id: Runner id with a live tunnel, e.g. ``"runner_abc123"``.
+    :returns: Future of ``True`` once the write lands, or of ``None`` if it failed;
+        ``None`` when no write was queued.
     """
     written_at = _last_liveness_write_at.get(runner_id)
     if written_at is not None and time.monotonic() - written_at < RUNNER_LIVENESS_REFRESH_S:
-        return
-    _queue_liveness_stamp([runner_id])
+        return None
+    return _queue_liveness_stamp([runner_id])
 
 
-def _queue_liveness_stamp(runner_ids: list[str]) -> None:
+class RunnerLivenessRefresher:
+    """
+    One runner tunnel's periodic liveness refreshes, retrying a failure once.
+
+    A failed write is retried as soon as its failure is seen, but only once until
+    a write succeeds again, so a persistent outage costs one attempt per ping.
+
+    :param runner_id: Runner id with a live tunnel, e.g. ``"runner_abc123"``.
+    """
+
+    def __init__(self, runner_id: str) -> None:
+        self._runner_id = runner_id
+        self._retry_armed = True
+
+    def refresh(self) -> Future[bool | None] | None:
+        """Refresh on a ping; see :func:`refresh_runner_liveness`."""
+        return refresh_runner_liveness(self._runner_id)
+
+    def completed(self, persisted: bool) -> Future[bool | None] | None:
+        """
+        Record a refresh outcome and retry a failure if this streak has not yet.
+
+        :param persisted: Whether the write landed.
+        :returns: The retry's future, or ``None`` when nothing was queued.
+        """
+        if persisted:
+            self._retry_armed = True
+            return None
+        if not self._retry_armed:
+            return None
+        self._retry_armed = False
+        return refresh_runner_liveness(self._runner_id)
+
+
+def _queue_liveness_stamp(runner_ids: list[str]) -> Future[bool | None] | None:
     """Queue one ``runner_last_seen`` write and record it for the refresh gate."""
     if _store is None or not runner_ids:
-        return
+        return None
     now = int(time.time())
     written_at = time.monotonic()
     for runner_id in runner_ids:
@@ -777,9 +813,13 @@ def _queue_liveness_stamp(runner_ids: list[str]) -> None:
             if _last_liveness_write_at.get(runner_id) == written_at:
                 _last_liveness_write_at.pop(runner_id, None)
 
-    submit(
-        "runner_liveness", _store.touch_runner_liveness, list(runner_ids), now, on_failure=_evict
-    )
+    touch = _store.touch_runner_liveness
+
+    def _write() -> bool:
+        touch(list(runner_ids), now)
+        return True
+
+    return submit("runner_liveness", _write, on_failure=_evict)
 
 
 async def stamp_runner_liveness(runner_id: str) -> None:

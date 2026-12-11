@@ -1490,16 +1490,21 @@ async def _heartbeat_loop(
     """Persist liveness off the ping loop; renew tokens halfway through their TTL.
 
     A routine heartbeat within :data:`HOST_HEARTBEAT_REFRESH_S` of the last
-    successful one is skipped, so a failed one is retried on the next request;
-    a due token renewal always writes.
+    successful one is skipped; a due token renewal always writes. A failed write
+    is retried once at once, then on each request until one succeeds, so a
+    persistent outage costs one attempt per ping.
     """
     failure_count = 0
     last_failure_log_at = 0.0
     next_token_renewal_at = 0.0
     last_heartbeat_at: float | None = None
+    retry_armed = True
+    retry_now = False
     heartbeat_cancelled = threading.Event()
     while True:
-        await requested.wait()
+        if not retry_now:
+            await requested.wait()
+        retry_now = False
         requested.clear()
         started_at = time.monotonic()
         renewal_started_at = monotonic()
@@ -1551,9 +1556,12 @@ async def _heartbeat_loop(
                     ),
                 )
                 last_failure_log_at = now
+            # One failed write would otherwise leave the next ping on the TTL boundary.
+            retry_now, retry_armed = retry_armed, False
             continue
 
         last_heartbeat_at = renewal_started_at
+        retry_armed = True
         if renewal_ttl_s is not None:
             next_token_renewal_at = renewal_started_at + renewal_ttl_s / 2
         if failure_count:
@@ -1587,9 +1595,7 @@ async def _ping_loop(
     Heartbeat persistence is signalled to a separate connection-owned worker,
     so a slow or failing store cannot delay application pings or tear down the
     socket route. The host's last-seen timestamp remains the liveness gate:
-    when a dead host stops responding, the ping timeout still closes it. A
-    second request a third of the way into each interval lets the worker retry
-    a failed heartbeat; it writes nothing when the last heartbeat succeeded.
+    when a dead host stops responding, the ping timeout still closes it.
 
     :param ws: Accepted Starlette WebSocket.
     :param conn: Host connection for timing checks.
@@ -1597,12 +1603,7 @@ async def _ping_loop(
     :param heartbeat_requested: Event consumed by the heartbeat writer.
     """
     while True:
-        retry_delay_s = PING_INTERVAL_S / 3
-        await asyncio.sleep(retry_delay_s)
-        # Retry a failed heartbeat well before the next ping, so one failed write
-        # cannot age a live host past the TTL.
-        heartbeat_requested.set()
-        await asyncio.sleep(PING_INTERVAL_S - retry_delay_s)
+        await asyncio.sleep(PING_INTERVAL_S)
         elapsed = time.monotonic() - conn.last_frame_monotonic
         if elapsed > PING_INTERVAL_S * PING_MISS_THRESHOLD:
             conn.close_requested_code = 4003

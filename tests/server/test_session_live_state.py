@@ -769,51 +769,86 @@ def test_failed_or_cleared_liveness_write_is_restored_on_the_next_refresh(
 
 
 @pytest.mark.parametrize("ping_delay_s", [0.0, 2.0], ids=["on-time", "late-pings"])
-@pytest.mark.parametrize("fail_from_ping", [None, 1, 2], ids=["no-failure", "fail-1", "fail-2"])
+@pytest.mark.parametrize(
+    ("failures", "failure_s"),
+    [(0, 0.0), (1, 0.0), (1, 14.0), (100, 0.0)],
+    ids=["no-failure", "one-failure", "one-slow-failure", "outage"],
+)
 def test_live_runner_is_never_stale_between_coalesced_refreshes(
     liveness_store: tuple[SqlAlchemyConversationStore, str],
     fake_clock: _FakeClock,
     monkeypatch: pytest.MonkeyPatch,
     ping_delay_s: float,
-    fail_from_ping: int | None,
+    failures: int,
+    failure_s: float,
 ) -> None:
-    """The persisted stamp reads fresh until every ping-loop refresh, even after a failed write.
+    """A live runner's stamp stays fresh after one failed write, without extra load.
 
-    Follows the runner tunnel's real schedule: a refresh on each ping and a retry
-    check a third of the way into each interval. The stamp only changes at those
-    calls, so checking just before each one covers its oldest point. With
-    ``fail_from_ping`` set, the first write at or after that ping fails.
+    Follows the ping loop: one refresh per ping, and a retry as soon as a write's
+    failure is seen. From ping 2, the next ``failures`` writes fail, each taking
+    ``failure_s`` seconds. Freshness is checked at every ping and every write
+    attempt, the oldest points the persisted stamp reaches.
     """
-    from omnigent.server.routes.runner_tunnel import PING_INTERVAL_S, liveness_retry_delay_s
+    from omnigent.server.routes.runner_tunnel import PING_INTERVAL_S
     from omnigent.stores.conversation_store import runner_seen_is_fresh
 
     store, conversation_id = liveness_store
     real_touch = store.touch_runner_liveness
-    fail_next = [False]
-    failed = []
+    attempts = 0
+    stale_at: list[float] = []
+    failing = False
+    remaining_failures = failures
+
+    def check_fresh() -> None:
+        stamp = _runner_last_seen(store, conversation_id)
+        if not runner_seen_is_fresh(stamp, now=int(fake_clock.wall)):
+            stale_at.append(fake_clock.wall)
 
     def touch(runner_ids: list[str], now: int) -> None:
-        if fail_next[0]:
-            fail_next[0] = False
-            failed.append(now)
+        nonlocal attempts, remaining_failures
+        attempts += 1
+        check_fresh()
+        if failing and remaining_failures:
+            remaining_failures -= 1
+            fake_clock.advance(failure_s)
+            check_fresh()
             raise RuntimeError("liveness write failed")
         real_touch(runner_ids, now)
 
-    monkeypatch.setattr(store, "touch_runner_liveness", touch)
     session_live_state.touch_runner_liveness(["runner_live"])
     _drain_live_state_writes()
-    interval = PING_INTERVAL_S + ping_delay_s
-    retry_delay = liveness_retry_delay_s()
-    for ping in range(1, 21):
-        for offset in (0.0, retry_delay):
-            fake_clock.advance(interval - retry_delay if offset == 0.0 else retry_delay)
-            stamp = _runner_last_seen(store, conversation_id)
-            assert runner_seen_is_fresh(stamp, now=int(fake_clock.wall)), (ping, offset, stamp)
-            if offset == 0.0 and ping == fail_from_ping:
-                fail_next[0] = True
-            session_live_state.refresh_runner_liveness("runner_live")
-            _drain_live_state_writes()
-    assert bool(failed) == (fail_from_ping is not None)
+    monkeypatch.setattr(store, "touch_runner_liveness", touch)
+    refresher = session_live_state.RunnerLivenessRefresher("runner_live")
+    pings = 20
+    for ping in range(1, pings + 1):
+        fake_clock.advance(PING_INTERVAL_S + ping_delay_s)
+        failing = ping >= 2
+        check_fresh()
+        pending = refresher.refresh()
+        while pending is not None:
+            pending = refresher.completed(bool(pending.result(timeout=10)))
+
+    # Even in an outage, one attempt per ping plus a single early retry.
+    assert attempts <= pings + 1
+    if failures < 100:
+        assert stale_at == []
+    if failures == 0:
+        assert attempts < 15, "refreshes were not coalesced"
+
+
+def test_refresher_retries_a_failure_once_until_a_write_succeeds(
+    recording_store: _RecordingStore,
+) -> None:
+    """A failure streak gets one early retry; a success re-arms it."""
+    refresher = session_live_state.RunnerLivenessRefresher("runner_a")
+    recording_store.fail_next_touch = True
+    first = refresher.refresh()
+    assert first is not None and first.result(timeout=10) is None
+    retry = refresher.completed(False)
+    assert retry is not None and retry.result(timeout=10) is True
+    assert refresher.completed(False) is None
+    assert refresher.completed(True) is None
+    assert recording_store.touches == [["runner_a"]]
 
 
 def test_unconfigured_module_is_a_no_op() -> None:
