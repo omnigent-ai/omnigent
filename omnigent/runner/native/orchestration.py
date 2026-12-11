@@ -1198,9 +1198,11 @@ _LAUNCH_CONFIG_FETCH_BACKOFF_CAP_S = 4.0
 _LAUNCH_CONFIG_RETRY_MAX_DELAY_S = 10.0
 _LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({500, 502, 503, 504})
 # A rate-limited read waits for the limit to lift, honoring Retry-After, for up to
-# this long. The server gives the runner 10 s to answer a terminal ensure, and the
-# launch after the read takes a few more seconds.
+# this long in all, across the timeout/5xx retries. The server gives the runner 10 s
+# to answer a terminal ensure, and the launch after the read takes a few more seconds.
 _LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S = 5.0
+# The read's clock for that budget; tests replace it to step time.
+_launch_config_clock = time.monotonic
 
 
 def _is_upstream_cancelled_launch_response(response: httpx.Response) -> bool:
@@ -1268,7 +1270,7 @@ async def _fetch_native_launch_snapshot(
     backoff and jitter, honoring bounded ``Retry-After`` hints, so one blip
     under load does not tear through native terminal
     launch, ensure, and the next turn. A ``429`` is waited out for up to
-    ``_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S``, with its ``Retry-After`` as the
+    ``_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S`` in all, with its ``Retry-After`` as the
     floor. A persistent transient failure, a 5xx,
     or a malformed body raises a server-attributed ``OmnigentError`` so
     startup-reliability signals count it as a platform fault.
@@ -1289,6 +1291,7 @@ async def _fetch_native_launch_snapshot(
             f"server_client is required for runner-owned {runtime_label} terminals."
         )
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}"
+    rate_limit_deadline = _launch_config_clock() + _LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S
     resp: httpx.Response | None = None
     for attempt in range(1, _LAUNCH_CONFIG_FETCH_ATTEMPTS + 1):
         last_attempt = attempt == _LAUNCH_CONFIG_FETCH_ATTEMPTS
@@ -1301,7 +1304,7 @@ async def _fetch_native_launch_snapshot(
                     params=_SESSION_METADATA_PARAMS,
                     timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
                 ),
-                budget_s=_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S,
+                budget_s=max(0.0, rate_limit_deadline - _launch_config_clock()),
             )
         except httpx.HTTPError as exc:
             transient = _launch_config_fetch_is_transient(exc)

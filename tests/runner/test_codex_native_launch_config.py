@@ -54,6 +54,7 @@ def retry_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     # The 429 wait sleeps in ``http_retry``; its clock advances only by those sleeps.
     monkeypatch.setattr(http_retry, "_sleep", _fake_sleep)
     monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(_orchestration, "_launch_config_clock", lambda: now[0], raising=False)
     monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: low)
     monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8123")
@@ -750,6 +751,25 @@ async def test_short_rate_limit_is_waited_out(retry_sleeps: list[float]) -> None
     assert cfg.workspace.name == "repo"
     assert client.calls == 4
     assert retry_sleeps == [1.0, 1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_wait_is_shared_across_5xx_retries(retry_sleeps: list[float]) -> None:
+    """A 5xx between bursts of 429s doesn't restart the read's 5 s rate-limit wait."""
+    limited = _Resp(429, None, headers={"Retry-After": "1"})
+    failed = _Resp(500, None)
+    client = _SequenceClient(
+        [limited, limited, limited, failed] * 2
+        + [limited, limited, limited, _Resp(200, {"workspace": "/tmp/repo"})]
+    )
+
+    with pytest.raises(OmnigentError, match="rate limited by the server") as info:
+        await _codex_native_launch_config(session_id="conv_1", server_client=client)
+
+    assert info.value.code == ErrorCode.RATE_LIMITED
+    # Three 429 waits and the 500's backoff, then a 429 past what's left of the 5 s.
+    assert retry_sleeps == [1.0, 1.0, 2.0, 0.5]
+    assert client.calls == 5
 
 
 @pytest.mark.asyncio
