@@ -16,7 +16,7 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.factory.access import FactoryAccess, FactoryCaller
 from omnigent.factory.asks import needs_human, open_ask
-from omnigent.factory.assignees import identity_assignee, project_roles
+from omnigent.factory.assignees import identity_assignee
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
@@ -295,8 +295,9 @@ def _stall_clocks(
     labels_of = {row["id"]: _stored_labels(row["labels"]) for row in watched}
     if not rules.enabled or not watched:
         return {}
+    # Names only: a card read must never decrypt a role's private instructions.
     roles = (
-        project_roles(factory.identities, caller.project).names
+        factory.identities.identity_names(caller.project.id)
         if any(assignee_role(labels_of[row["id"]]) for row in watched)
         else {}
     )
