@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import Request
 
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.runner.identity import (
@@ -86,6 +86,11 @@ async def interrupt_session(
         )
     try:
         result = await handler(request, target_id, route_only=route_only)
+    except WrongReplicaError as exc:
+        raise OmnigentError(
+            "This session is running on another server; ask its owner to press Stop",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        ) from exc
     except OmnigentError as exc:
         if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
             raise

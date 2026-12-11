@@ -180,6 +180,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
         listed = await _rpc(client, agent, "tools/list")
         for name, arguments in (
             ("ticket_list", {}),
+            ("session_interrupt", {"session_id": "0" * 32}),
             ("artifact_list", {}),
             ("artifact_save", {"filename": "a.md", "content": "a"}),
             ("file_view", {"file_id": "0" * 32}),

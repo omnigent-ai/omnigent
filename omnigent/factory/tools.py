@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.entities import Conversation
-from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
@@ -781,8 +781,8 @@ class FactoryTools:
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
         request: Request,
-    ) -> None:
-        """Re-address interrupts before policy approval or policy writes run."""
+    ) -> str | None:
+        """Refuse unavailable interrupts before policy approval or policy writes run."""
         try:
             parsed = parse_tool_arguments("session_interrupt", arguments)
             assert isinstance(parsed, _SessionInterrupt)
@@ -791,8 +791,8 @@ class FactoryTools:
                 request, self._factory, caller, parsed.session_id, route_only=True
             )
         except OmnigentError as exc:
-            if isinstance(exc, WrongReplicaError):
-                raise
+            return exc.message
+        return None
 
     async def call(
         self,
@@ -838,10 +838,6 @@ class FactoryTools:
             caller = await asyncio.to_thread(self._caller, conversation, actor)
             assert tool.run is not None
             payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
-        except WrongReplicaError as exc:
-            if isinstance(parsed, _SessionInterrupt):
-                raise
-            return _error(exc.message)
         except OmnigentError as exc:
             return _error(exc.message)
         except Exception:

@@ -14,7 +14,6 @@ from omnigent.cli_auth import (
     databricks_request_headers,
 )
 from omnigent.factory.slack_manager_routing import route_manager_setup
-from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.util.uuid import uuid_to_bytes
 
 # Local httpx metadata naming the host a request was addressed to; never sent as a header.
@@ -129,25 +128,11 @@ def _readdress_to_refused_host(request: httpx.Request, base_url: str, host_id: s
 
 
 def _split_session_path(request: httpx.Request) -> tuple[str, str] | None:
-    """Find the session addressed by a session route or Factory interrupt call."""
+    """Find the session addressed by a session route."""
     try:
         path = request.url.raw_path.split(b"?", 1)[0].decode("ascii")
     except UnicodeDecodeError:
         return None
-    prefix, separator, endpoint = path.rpartition("/v1/")
-    if (
-        request.method == "POST"
-        and separator
-        and endpoint in ("factory/mcp", f"mcp/{FACTORY_MCP_SERVICE}")
-    ):
-        try:
-            rpc = json.loads(request.content)
-            params = rpc["params"]
-            if rpc["method"] == "tools/call" and params["name"] == "session_interrupt":
-                target = normalize_session_id(params["arguments"]["session_id"])
-                return unquote(prefix), f"/{target}"
-        except (ValueError, TypeError, KeyError, httpx.RequestNotRead):
-            return None
     base_path, separator, route = path.partition("/v1/sessions")
     if not separator or (route and not route.startswith("/")):
         return None

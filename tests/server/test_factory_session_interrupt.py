@@ -14,11 +14,11 @@ from omnigent.entities import NewConversationItem
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
-from omnigent.runner import create_runner_app
+from omnigent.runner import create_runner_app, pending_approvals
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
-from omnigent.runtime import pending_inputs
+from omnigent.runtime import pending_elicitations, pending_inputs, session_stream
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server.routes._sessions.common import _interrupt_fenced_sessions
 from omnigent.server.schemas import SessionEventInput
@@ -29,8 +29,9 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.host_store import HostStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.polling import poll_until_async
 from tests.runner.test_routing import _FakeWebSocket
+from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     _agent_in,
@@ -39,19 +40,46 @@ from tests.server.routes.test_factory_identity_sessions import (
     client_for,  # noqa: F401
 )
 from tests.server.routes.test_factory_routes import _project
-from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_factory_tools import _rpc, _session_of, _with_tools
 from tests.server.test_project_access_provider import BOB, _seed_session
 
 pytestmark = pytest.mark.asyncio
 
 
-async def _board(make_client: Any, db_uri: str, *, configured_router: bool = False):
+async def _board(
+    make_client: Any, db_uri: str, *, configured_router: bool = False, ask: bool = False
+):
     client = make_client("factory")
     _with_tools(client, db_uri)
     project, role = await _project_with_identity(client, db_uri, factory_on=True)
     app = client._transport.app
-    lead = _agent_in(db_uri, project)
+    if ask:
+        agent = await create_test_agent(
+            client,
+            name="interrupt-router",
+            user=HEADERS["X-Forwarded-Email"],
+            executor={"type": "omnigent", "config": {"harness": "claude-sdk"}},
+            guardrails={
+                "policies": {
+                    "approve_interrupt": {
+                        "type": "function",
+                        "on": ["tool_call"],
+                        "function": {
+                            "path": "omnigent.policies.builtins.cel.cel_policy",
+                            "arguments": {
+                                "expression": (
+                                    'event.type == "tool_call" ? '
+                                    '{"result": "ASK", "reason": "Approve interrupt"} : null'
+                                )
+                            },
+                        },
+                    }
+                }
+            },
+        )
+        lead = _agent_in(db_uri, project, agent_id=agent["id"])
+    else:
+        lead = _agent_in(db_uri, project)
     source, _ = _session_of(lead)
     identity = role if configured_router else LEAD_IDENTITY_UUID
     store = app.state.factory.conversation_store
@@ -66,8 +94,42 @@ async def _board(make_client: Any, db_uri: str, *, configured_router: bool = Fal
     return client, project, lead
 
 
+async def _answer_interrupt(client, proxy, spec, source: str, target: str, accept: bool):
+    # This journey guards owner-visible prompts and both decisions through real routes.
+    stream = session_stream.subscribe(source, ready_event={"type": "ready"})
+    assert (await anext(stream))["type"] == "ready"
+    task = asyncio.create_task(
+        proxy.call_tool(spec, f"{FACTORY_MCP_SERVICE}__session_interrupt", {"session_id": target})
+    )
+    try:
+        event = await asyncio.wait_for(anext(stream), timeout=15)
+        assert event["type"] == "response.elicitation_request"
+        await poll_until_async(lambda: pending_approvals.has_pending(source))
+        response = await client.post(
+            f"/v1/sessions/{source}/elicitations/{event['elicitation_id']}/resolve",
+            headers=HEADERS,
+            json={"action": "accept" if accept else "decline"},
+        )
+        assert response.status_code == 202, response.text
+        return json.loads(await asyncio.wait_for(task, timeout=15))
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await stream.aclose()
+
+
 @pytest.mark.parametrize(
-    "state", ["lead", "configured-router", "inherited", "remote", "remote-inherited"]
+    "state",
+    [
+        "lead",
+        "configured-router",
+        "inherited",
+        "remote",
+        "remote-inherited",
+        "ask-accept",
+        "ask-decline",
+    ],
 )
 async def test_lead_interrupt_matches_a_persons_stop(
     client_for: Any,  # noqa: F811
@@ -77,7 +139,10 @@ async def test_lead_interrupt_matches_a_persons_stop(
 ) -> None:
     # The real runner's cancellation floor and both input stores must match the human route.
     client, project, lead = await _board(
-        client_for, db_uri, configured_router=state == "configured-router"
+        client_for,
+        db_uri,
+        configured_router=state == "configured-router",
+        ask=state.startswith(("remote", "ask-")),
     )
     app = client._transport.app
     remote = state.startswith("remote")
@@ -94,6 +159,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
     await manager.start()
     receiver = create_runner_app(server_client=target_client, process_manager=manager)
     outcomes = []
+    source = lead[ORCHESTRATION_SOURCE_HEADER]
     spec = AgentSpec(
         spec_version=1,
         mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
@@ -107,13 +173,12 @@ async def test_lead_interrupt_matches_a_persons_stop(
         if destination is client and request.method == "POST":
             body = json.loads(request.content)
             if body.get("params", {}).get("name") == "session_interrupt":
-                # A routing refusal must leave both queues untouched before the other replica acts.
+                # A cross-server refusal must leave the turn and both queues untouched.
                 assert store.get_item(target, saved.id) is not None, (
                     "saved input cancelled before routing"
                 )
                 assert pending_inputs.has_pending(target)
                 assert not turn.done()
-                assert response.status_code == 400
         return response
 
     transport = (
@@ -140,7 +205,21 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     capabilities=[],
                 ),
             )
-            for as_tool in (False, True):
+            source_runner = store.get_conversation(source).runner_id
+            if state.startswith("ask-"):
+                app.state.runner_router._clients[source_runner] = runner
+                app.state.tunnel_registry.register(
+                    source_runner,
+                    _FakeWebSocket(),
+                    HelloFrame(
+                        runner_version="test",
+                        frame_protocol_version=1,
+                        harnesses=["claude-sdk"],
+                        envs=["os_sandbox"],
+                        capabilities=[],
+                    ),
+                )
+            for as_tool in (True,) if state == "ask-decline" else (False, True):
                 target, _ = _session_of(_agent_in(db_uri, project))
                 if remote:
                     store.set_host_id(target, host_id, workspace="/work/target")
@@ -172,9 +251,46 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     if as_tool:
                         schemas = await proxy.schemas_for(spec)
                         assert name in schemas.tool_names
-                        result = json.loads(
-                            await proxy.call_tool(spec, name, {"session_id": target})
-                        )
+                        if remote:
+                            response = await sender.post(
+                                "/v1/factory/mcp",
+                                headers={"X-Omnigent-Session-Id": source},
+                                json={
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "session_interrupt",
+                                        "arguments": {"session_id": target},
+                                    },
+                                },
+                            )
+                            assert response.status_code == 200, response.text
+                            result = response.json()["result"]
+                            assert result.get("isError"), result
+                            assert "running on another server" in result["content"][0]["text"]
+                            assert not pending_elicitations.snapshot_for(source)
+                            assert not turn.done()
+                            assert store.get_item(target, saved.id) == saved
+                            assert pending_inputs.has_pending(target)
+                            continue
+                        if state.startswith("ask-"):
+                            result = await _answer_interrupt(
+                                client, proxy, spec, source, target, state == "ask-accept"
+                            )
+                            if state == "ask-decline":
+                                assert result.get("error") in (
+                                    "Tool call denied by user",
+                                    "Elicitation not found or already resolved",
+                                )
+                                assert not turn.done()
+                                assert store.get_item(target, saved.id) == saved
+                                assert pending_inputs.has_pending(target)
+                                continue
+                        else:
+                            result = json.loads(
+                                await proxy.call_tool(spec, name, {"session_id": target})
+                            )
                         assert "requested" in result.pop("note").lower()
                     else:
                         response = await target_client.post(
@@ -203,13 +319,20 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     _interrupt_fenced_sessions.discard(target)
                     set_session_host(target, None)
     finally:
+        if state.startswith("ask-"):
+            app.state.tunnel_registry.deregister(source_runner)
+            app.state.runner_router._clients.pop(source_runner, None)
         await sender.aclose()
         await manager.shutdown()
         pending_inputs.reset_for_tests()
         target_app.state.tunnel_registry.deregister(runner_id)
         target_app.state.runner_router._clients.pop(runner_id, None)
-    assert outcomes[0] == outcomes[1]
-    assert outcomes[1] == ({"queued": False}, None, False, True)
+    if state == "ask-decline":
+        assert outcomes == []
+    elif remote:
+        assert outcomes == [({"queued": False}, None, False, True)]
+    else:
+        assert outcomes[0] == outcomes[1] == ({"queued": False}, None, False, True)
 
 
 @pytest.mark.parametrize(
@@ -282,10 +405,23 @@ async def test_interrupt_refuses_unverified_or_out_of_scope_control(
         )
         if response.status_code == 200:
             assert response.json()["result"]["isError"], response.text
+            error = response.json()["result"]["content"][0]["text"]
             if refusal in ("offline", "split-plane"):
-                assert "press Stop" in response.json()["result"]["content"][0]["text"]
+                assert "press Stop" in error
+                assert ("offline" if refusal == "offline" else "isn't available") in error
+            elif refusal == "side-chat":
+                assert "side chat" in error and "role's own session" in error
+            else:
+                assert "Only the project's router can interrupt its sessions" in error
         else:
-            assert response.status_code == 403, response.text
+            assert refusal == "token-mismatch" and response.status_code == 403, response.text
+            assert any(
+                message in response.text
+                for message in (
+                    "This agent cannot change that session",
+                    "Factory tools require the session's runner",
+                )
+            ), response.text
         assert pending_inputs.has_pending(target)
         if saved is not None:
             assert store.get_item(target, saved.id) == saved
@@ -293,24 +429,3 @@ async def test_interrupt_refuses_unverified_or_out_of_scope_control(
         assert target not in _interrupt_fenced_sessions
     finally:
         pending_inputs.reset_for_tests()
-
-
-@pytest.mark.parametrize("state", ["factory-off", "unfiled"])
-async def test_sessions_outside_factory_get_no_interrupt_tool(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    state: str,
-) -> None:
-    # This security grid proves the existing Factory gate still hides the new control surface.
-    client = client_for("" if state == "factory-off" else "factory")
-    _with_tools(client, db_uri)
-    project, _ = await _project_with_identity(client, db_uri, factory_on=True)
-    source = _agent_in(db_uri, project)
-    if state == "unfiled":
-        client._transport.app.state.factory.conversation_store.set_conversation_project(
-            source[ORCHESTRATION_SOURCE_HEADER], None
-        )
-    with recorded_statements(db_uri) as statements:
-        response = await _rpc(client, source, "tools/list")
-    assert response.status_code == (404 if state == "factory-off" else 403), response.text
-    assert not any(table in sql for sql in statements for table in FACTORY_TABLES)
