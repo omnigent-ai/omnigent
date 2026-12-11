@@ -31,7 +31,7 @@ from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes import sessions
-from omnigent.server.startup_inputs import STARTUP_LABEL
+from omnigent.server.startup_inputs import STARTUP_LABEL, ManagedStartupInputs
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.automatic_updates import (
@@ -65,6 +65,10 @@ _STARTUP_READS_PER_BOUND_SESSION = 5
 _STARTUP_FIXED_READS = 0
 # Stamp runner liveness with two bulk metadata UPDATEs per connect.
 _STARTUP_WRITES_PER_RUNNER = 2
+# Flag-on connect pass: one page per runner (startup_inputs.py:1064, 1077, 1090).
+_RECOVERY_READS_PER_PAGE = 5
+# Each cancelled session's restore and drain reads (startup_inputs.py:170, 190, 198, 1247, 1254).
+_RECOVERY_READS_PER_CANCELLED_SESSION = 9
 _STEADY_READ_BUDGET = 0
 # Measured for ten runners of fifty sessions with two saved inputs: the connect-attached
 # reads plus both pages of each runner. The idle window adds none.
@@ -172,6 +176,14 @@ def _statement_shape(statement: str) -> str:
     return " ".join(statement.split())
 
 
+def _receipt_watches_armed(
+    inputs: ManagedStartupInputs, conversations: list[Conversation]
+) -> bool:
+    """Whether each cancelled session's drain has read its interrupted input and armed a watch."""
+    armed = {key[1] for key in inputs._receipt_watches}
+    return all(conversation.id in armed for conversation in conversations)
+
+
 def _create_cancelled_input(app: FastAPI, *, agent_id: str, runner_id: str) -> Conversation:
     """Set up a cancelled input for the poll row and its matching flags-off control."""
     store = app.state.runner_router._conversation_store
@@ -197,19 +209,20 @@ def _create_cancelled_input(app: FastAPI, *, agent_id: str, runner_id: str) -> C
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "runner_count,idle_session_count,features,cancelled_drain,delivery_enabled",
+    "runner_count,idle_session_count,features,cancelled_sessions,delivery_enabled",
     [
         pytest.param(n, m, flags, cancelled, False, id=f"{n}-{m}-{name}")
         for n, m in [(1, 0), (1, 50), (10, 0), (10, 50)]
         for flags, cancelled, name in [
-            ("", False, "default"),
-            ("-saved_message_delivery,-host_saved_input_scan", False, "strict"),
-            ("", True, "cancelled-default"),
+            ("", 0, "default"),
+            ("-saved_message_delivery,-host_saved_input_scan", 0, "strict"),
+            ("", 1, "cancelled-default"),
         ]
     ]
     + [
-        pytest.param(10, 50, "saved_message_delivery", False, True, id="10-50-saved-delivery-on"),
-        pytest.param(1, 0, "saved_message_delivery", True, True, id="1-0-cancelled-delivery-on"),
+        pytest.param(10, 50, "saved_message_delivery", 0, True, id="10-50-saved-delivery-on"),
+        pytest.param(1, 0, "saved_message_delivery", 1, True, id="1-0-cancelled-delivery-on"),
+        pytest.param(1, 0, "saved_message_delivery", 2, True, id="1-0-two-cancelled-delivery-on"),
     ],
 )
 async def test_idle_runner_query_budget(
@@ -218,7 +231,7 @@ async def test_idle_runner_query_budget(
     runner_count: int,
     idle_session_count: int,
     features: str,
-    cancelled_drain: bool,
+    cancelled_sessions: int,
     delivery_enabled: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -244,12 +257,11 @@ async def test_idle_runner_query_budget(
         store.set_session_live_status(conversation.id, "idle")
         conversations.append(conversation)
 
-    cancelled_conversation = None
-    if cancelled_drain:
-        cancelled_conversation = _create_cancelled_input(
-            app, agent_id=agent.id, runner_id=runner_ids[0]
-        )
-        conversations.append(cancelled_conversation)
+    cancelled_conversations = [
+        _create_cancelled_input(app, agent_id=agent.id, runner_id=runner_ids[0])
+        for _ in range(cancelled_sessions)
+    ]
+    conversations.extend(cancelled_conversations)
 
     communicators = []
     runner_clients = []
@@ -290,27 +302,32 @@ async def test_idle_runner_query_budget(
             await asyncio.wrap_future(
                 session_live_state.submit("query budget barrier", lambda: None)
             )
+            inputs = app.state.session_inputs
+            if delivery_enabled:
+                # The connect hook starts the saved-input pass, and each cancelled drain's first
+                # read arms its receipt watch. Wait for both so the snapshot excludes neither.
+                await poll_until_async(
+                    lambda: (
+                        not inputs._runner_workers
+                        and _receipt_watches_armed(inputs, cancelled_conversations)
+                    ),
+                    timeout_s=budget(10),
+                    interval_s=0.01,
+                )
             startup = observed.copy()
-            # Starting and settling the drain is test setup, outside the reconnect budget.
-            if cancelled_conversation is not None:
-                inputs = app.state.session_inputs
-                started = await inputs.deliver_pending(app, cancelled_conversation.id)
-                assert started is True
-                if started:
-                    # A receipt watch is armed after the cancelled drain's first database pass.
-                    # startup_inputs.py:1328–1330 expires it after 600 seconds; do not wait for it.
-                    await poll_until_async(
-                        lambda: any(
-                            key[1] == cancelled_conversation.id for key in inputs._receipt_watches
-                        ),
-                        timeout_s=budget(5),
-                        interval_s=0.01,
-                    )
-            if cancelled_drain and delivery_enabled:
-                # Measure the stopped drain after connection recovery has finished.
-                await poll_until_async(lambda: not inputs._runner_workers, timeout_s=10)
+            # Starting and settling the drains is test setup, outside the reconnect budget.
+            for conversation in cancelled_conversations:
+                assert await inputs.deliver_pending(app, conversation.id) is True
+            if cancelled_conversations:
+                # A receipt watch is armed after the cancelled drain's first database pass.
+                # startup_inputs.py:1328–1330 expires it after 600 seconds; do not wait for it.
+                await poll_until_async(
+                    lambda: _receipt_watches_armed(inputs, cancelled_conversations),
+                    timeout_s=budget(5),
+                    interval_s=0.01,
+                )
             steady_seconds = (
-                _CANCELLED_OFF_POLL_SECONDS + 1 if cancelled_drain else _STEADY_SECONDS
+                _CANCELLED_OFF_POLL_SECONDS + 1 if cancelled_sessions else _STEADY_SECONDS
             )
             steady_start = len(observed)
             await asyncio.sleep(steady_seconds)
@@ -325,14 +342,14 @@ async def test_idle_runner_query_budget(
         )
         result = {
             "features": features,
-            "cancelled_drain": cancelled_drain,
+            "cancelled_sessions": cancelled_sessions,
             "runners": runner_count,
             "idle_sessions": idle_session_count,
             "seconds": steady_seconds,
             "cancelled_poll_seconds": (
                 _CANCELLED_ON_POLL_SECONDS if delivery_enabled else _CANCELLED_OFF_POLL_SECONDS
             )
-            if cancelled_drain
+            if cancelled_sessions
             else None,
             "startup": _counts(startup),
             "steady": _counts(steady),
@@ -348,10 +365,10 @@ async def test_idle_runner_query_budget(
         assert bool(rescan_shapes) == delivery_enabled, result
         # With the gate off, the recovery pass's named statements do not run.
         assert bool(recovery_queries) == delivery_enabled, recovery_queries
-        if delivery_enabled and not cancelled_drain:
+        if delivery_enabled and not cancelled_sessions:
             # The dedicated pass and long-idle rows bound recovery reads.
             return
-        if cancelled_drain:
+        if cancelled_sessions:
             # The same budget catches rapid stopped-session polling in either flag state.
             assert (
                 _READS_PER_DRAIN_PASS
@@ -359,14 +376,23 @@ async def test_idle_runner_query_budget(
                 <= (
                     _READS_PER_DRAIN_PASS
                     * (math.ceil(steady_seconds / _CANCELLED_OFF_POLL_SECONDS) + 1)
+                    * cancelled_sessions
                 )
             ), result
         else:
             assert result["steady"]["reads"] <= _STEADY_READ_BUDGET, result
+        # The one-time saved-input pass adds its page and cancelled-session reads, flag on only.
+        recovery_reads = (
+            _RECOVERY_READS_PER_PAGE * runner_count
+            + _RECOVERY_READS_PER_CANCELLED_SESSION * cancelled_sessions
+            if delivery_enabled
+            else 0
+        )
         assert result["startup"]["reads"] <= (
             _STARTUP_READS_PER_RUNNER * runner_count
             + _STARTUP_READS_PER_BOUND_SESSION * len(conversations)
             + _STARTUP_FIXED_READS
+            + recovery_reads
         ), result
         assert result["startup"]["writes"] <= _STARTUP_WRITES_PER_RUNNER * runner_count, result
     finally:
