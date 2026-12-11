@@ -1227,6 +1227,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ):
                 require_active_account(session, row.user_id, generation=row.account_generation)
             schedule_before = (row.rrule, row.trigger_config, row.timezone, row.state)
+            state_before = row.state
             overlap_before = row.overlap_mode
             trigger_before = is_trigger_automation(_to_entity(row))
             changed = False
@@ -1346,7 +1347,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 _drop_ruled_out_retry(session, row, updated_at)
             if state is not None and row.state == encode_scheduled_task_state("paused"):
                 _drop_queued_run(session, row, updated_at, "task_paused")
-                if schedule_before[2] != row.state and not _skip_waiting_requests(
+                if state_before != row.state and not _skip_waiting_requests(
                     session, row, updated_at, self._cleanup_batch_size
                 ):
                     raise _RequestsStillWaiting
