@@ -13011,7 +13011,8 @@ async def test_automatic_approval_default_skips_child_sessions(
     client: httpx.AsyncClient,
 ) -> None:
     """A nested session keeps inheriting its parent rather than the account default."""
-    await client.put("/v1/settings/automatic-approval", json={"enabled": True})
+    saved = await client.put("/v1/settings/automatic-approval", json={"enabled": True})
+    assert saved.status_code == 200, saved.text
     parent_agent = await create_test_agent(client)
     child_agent = await create_test_agent(
         client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}

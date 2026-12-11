@@ -12837,6 +12837,19 @@ describe("account automatic approval default", () => {
     expect(body).not.toHaveProperty("automatic_approval");
   });
 
+  it("starts the Manual it shows without a viewer to read the setting for", async () => {
+    getCurrentUserIdMock.mockReturnValue(null);
+    mockAutomaticApprovalDefault(true);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await expectMode("Manual");
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.automatic_approval).toBe(false);
+    expect(authenticatedFetchMock).not.toHaveBeenCalledWith("/v1/settings/automatic-approval");
+  });
+
   it("starts the Manual it shows when the setting can't load", async () => {
     authenticatedFetchMock.mockImplementation(async (url) =>
       url === "/v1/settings/automatic-approval"

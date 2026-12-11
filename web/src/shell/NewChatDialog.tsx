@@ -2604,8 +2604,10 @@ function NewChatLandingContent({
     enabled: automaticApprovalDefault,
     query: automaticApprovalQuery,
   } = useAutomaticApprovalDefaultFor(cacheUser);
-  // A failed read leaves the composer on the harness default, which it then sends as shown.
-  const automaticApprovalSettled = automaticApprovalLoaded || automaticApprovalQuery.isError;
+  // An unread setting (failed, or no viewer to read it for) leaves the harness default,
+  // which the composer then starts as shown.
+  const automaticApprovalSettled =
+    automaticApprovalLoaded || automaticApprovalQuery.isError || cacheUser === null;
   // refetchOnFocus: returning from a terminal `omni setup` must clear the
   // readiness badge even if the live push was missed while the tab was hidden.
   const {
@@ -6689,19 +6691,16 @@ function NewChatLandingContent({
       const modePickedThisVisit =
         selectedNativeHarness != null &&
         pickedOptionKeysRef.current.get(selectedNativeHarness)?.has("mode") === true;
-      const shownMode = agentSupportsPermissionMode
-        ? permissionMode
-        : agentSupportsApprovalMode
-          ? bypassSandbox
-            ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
-            : approvalMode
-          : agentSupportsCursorMode
-            ? cursorExecMode
-            : agentSupportsAgySkip
-              ? agySkipMode
-              : agentSupportsDevinPermission
-                ? devinPermissionMode
-                : null;
+      const shownModeFor = (): string | null => {
+        if (agentSupportsPermissionMode) return permissionMode;
+        if (agentSupportsApprovalMode)
+          return bypassSandbox ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE : approvalMode;
+        if (agentSupportsCursorMode) return cursorExecMode;
+        if (agentSupportsAgySkip) return agySkipMode;
+        if (agentSupportsDevinPermission) return devinPermissionMode;
+        return null;
+      };
+      const shownMode = shownModeFor();
       // A mode the account default seeded isn't the user's pick. The server applies
       // it, so an agent's own mode still wins, and it isn't remembered.
       const modeSeeded =
