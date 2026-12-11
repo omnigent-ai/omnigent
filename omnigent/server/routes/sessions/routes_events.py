@@ -129,6 +129,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
+from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.routes._auth_helpers import (
@@ -1231,7 +1232,11 @@ def register_events_routes(
                 )
                 if target is not None and target.project_id:
                     project = await asyncio.to_thread(factory.project, target.project_id)
-            if factory is not None and project is not None and factory.project_active(project):
+            if (
+                factory is not None
+                and project is not None
+                and await asyncio.to_thread(factory.project_active, project)
+            ):
                 source = await asyncio.to_thread(
                     conversation_store.get_conversation, request.factory_source_session_id
                 )
@@ -1852,7 +1857,11 @@ def register_events_routes(
                 key in source.labels for key in (TURN_LEVEL_CAP_LABEL, FORWARDED_INPUT_CAP_LABEL)
             )
             if factory_message_actor is not None or context is not None or capped_project_relay:
-                from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+                from omnigent.server.factory_turn_cap import (
+                    cap_not_preserved,
+                    effective_level_cap,
+                    enabled,
+                )
 
                 caps_enabled = enabled(request.app, user_id)
                 forwarding_cap = effective_level_cap(source.labels, forwarded=caps_enabled)
@@ -1863,9 +1872,7 @@ def register_events_routes(
                         else LEVEL_EDIT
                     )
                 if forwarding_cap is not None and not caps_enabled:
-                    raise OmnigentError(
-                        "The source session's cap cannot be preserved", code=ErrorCode.FORBIDDEN
-                    )
+                    raise cap_not_preserved()
             body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
@@ -2157,9 +2164,14 @@ def register_events_routes(
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
-            if startup is not None and await startup.retry(session_id):
-                await startup.deliver_pending(request.app, session_id)
-                return {**result, "queued": True}
+            if startup is not None:
+                retried = await startup.retry(session_id)
+                if retried.changed or (
+                    retried.waiting
+                    and request.app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+                ):
+                    await startup.deliver_pending(request.app, session_id)
+                    return {**result, "queued": True}
             return result
         # Refuse input the session's saved provider can't serve before saving it.
         if (

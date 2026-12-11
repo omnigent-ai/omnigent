@@ -45,6 +45,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from omnigent.factory.sharing_policy import require_factory_sharing_allowed
 from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
@@ -556,6 +557,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         store = beta(request)
         existing = await asyncio.to_thread(_link_for, store, caller.project.id, channel_id)
+        if existing is None:
+            # Only a new link is refused; a retry for a channel already linked returns it.
+            await asyncio.to_thread(
+                require_factory_sharing_allowed, request.app.state, caller.project.user_id
+            )
         placement = None
         placement_error = None
         saved_task = None
