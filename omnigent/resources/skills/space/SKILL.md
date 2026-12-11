@@ -106,7 +106,8 @@ First build, in order:
    `collection_defaults` and `automation`. `references/example-page.html` is a complete, working page to
    start from: it puts `class="omni-page"` on `<body>` and uses the design kit (`omni-button`, `omni-row`,
    `omni-error`, `omni-working`, tokens such as `var(--omni-text)`), so it follows the viewer's light or dark
-   scheme with no extra work. Its leading comment gives the capabilities, collection and action it needs. To render it locally before publishing, read `references/local-preview.md`.
+   scheme with no extra work. Its leading comment gives the capabilities, collection and action it needs.
+   To render it locally before publishing, read `references/local-preview.md`.
 3. Publish with `sys_space_publish`. Pass `if_version` `null` only for a space's first publication. Once a
    space is published, pass the `version` from `sys_space_get`: `null` fails with `CONFLICT` saying the space
    is already published, and a stale version fails with `CONFLICT` too (another editor published meanwhile).

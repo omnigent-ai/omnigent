@@ -3,14 +3,19 @@ answers every method the SDK can call."""
 
 from __future__ import annotations
 
+import fnmatch
 import importlib.util
 import json
 import sys
+import tomllib
 from types import ModuleType
 
+from omnigent.spec.skill_sources import framework_skills
+from omnigent.spec.types import AgentSpec, SkillSpec, ToolGroupsConfig
+from omnigent.tools.builtins.load_skill import list_skill_resources
 from tests.spaces.space_preview_assets import REPO_ROOT, render_assets
 
-PREVIEW_DIR = REPO_ROOT / "omnigent" / "resources" / "skills" / "space" / "preview"
+PREVIEW_DIR = REPO_ROOT / "omnigent" / "resources" / "skills" / "space" / "scripts"
 SKILL_DIR = PREVIEW_DIR.parent
 SDK_DIR = REPO_ROOT / "web" / "src" / "spaces" / "sdk"
 
@@ -92,6 +97,40 @@ def test_the_driver_module_imports_without_playwright() -> None:
     assert preview.PREVIEW_DIR == PREVIEW_DIR
 
 
-def test_the_package_ships_the_preview_files() -> None:
-    pyproject = (REPO_ROOT / "pyproject.toml").read_text()
-    assert '"*/preview/*"' in pyproject
+def _space_skill() -> SkillSpec:
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False, memory=False))
+    [skill] = [item for item in framework_skills(spec) if item.name == "space"]
+    return skill
+
+
+def test_load_skill_lists_every_driver_file() -> None:
+    # load_skill lists only root files and references/, scripts/, assets/ (load_skill.py).
+    listed = set(list_skill_resources(_space_skill()))
+    shipped = {f"scripts/{path.name}" for path in PREVIEW_DIR.iterdir() if path.is_file()}
+    assert shipped <= listed, shipped - listed
+    assert "scripts/preview.py" in listed
+
+
+def test_package_data_includes_every_skill_file() -> None:
+    # Installed runners read the wheel's copy of the skill, so each file must match a pattern.
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    patterns = pyproject["tool"]["setuptools"]["package-data"]["omnigent.resources.skills"]
+    skills_root = REPO_ROOT / "omnigent" / "resources" / "skills"
+    unpackaged = [
+        path.relative_to(skills_root).as_posix()
+        for path in (skills_root / "space").rglob("*")
+        if path.is_file()
+        and "__pycache__" not in path.parts
+        and not any(
+            fnmatch.fnmatchcase(path.relative_to(skills_root).as_posix(), pattern)
+            for pattern in patterns
+        )
+    ]
+    assert unpackaged == [], unpackaged
+    assert "*/scripts/*" in patterns
+
+
+def test_the_reference_gives_the_driver_path_under_scripts() -> None:
+    reference = (SKILL_DIR / "references" / "local-preview.md").read_text()
+    assert "scripts/preview.py" in reference
+    assert "preview/" not in reference

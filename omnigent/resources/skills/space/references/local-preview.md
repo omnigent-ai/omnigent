@@ -1,6 +1,6 @@
 # Preview a space locally before publishing
 
-`preview/preview.py` (beside this skill's `SKILL.md`) renders a revision's HTML the way the app
+`scripts/preview.py` (beside this skill's `SKILL.md`) renders a revision's HTML the way the app
 renders it, in headless Chromium, and checks it. Use it before `sys_space_publish`, and whenever a
 space's page changes. It needs no server and sends nothing anywhere; records live in memory.
 
@@ -9,8 +9,8 @@ space's page changes. It needs no server and sends nothing anywhere; records liv
 It proves that the page:
 
 - runs in the frame's sandbox (`allow-scripts` only, an opaque origin) under the frame's Content
-  Security Policy, with the design kit's stylesheet and the real `window.omnigen` SDK runtime
-  (`preview/sdk_runtime.js`, copied from the app source by a test, so it does not drift);
+  Security Policy, with the design kit's stylesheet and the real `window.omnigent` SDK runtime
+  (`scripts/sdk_runtime.js`, copied from the app source by a test, so it does not drift);
 - makes SDK calls that succeed or fail as the page expects, against seeded records, actions and
   watches (cached first read, pending, failed, retried, empty);
 - renders in light and dark at the widths you pick, without horizontal overflow or console errors;
@@ -20,9 +20,15 @@ It does not prove:
 
 - the real server's behaviour: record schemas and constraints, permission rules beyond the seed's
   flags, session and ticket data, or what a real agent session does with an action;
-- the app's real colours and fonts. `preview/palette.json` holds synthetic values in both schemes,
+- the app's real colours and fonts. `scripts/palette.json` holds synthetic values in both schemes,
   so contrast and tone are approximate. The host sends the real tokens when the space runs;
 - real latency. `--latency-ms` and `host` steps simulate it.
+
+The driver is `scripts/preview.py`, with the files it loads beside it in `scripts/`. `load_skill`
+lists them. An agent with a shell and this skill's directory on disk runs it from there. An agent
+without a shell cannot run it: it can still read each listed file with `read_skill_file` (for
+example `scripts/preview.py`), write them unchanged into one scratch directory under their names,
+and run the driver from there. Paths below are relative to the skill's directory.
 
 ## Requirements
 
@@ -35,11 +41,10 @@ Without these, the driver exits with status 2 and prints this same install hint.
 
 ## Run it
 
-Paths are relative to this skill's directory. Write the revision's HTML to a file first (outside
-the skill directory), then:
+Write the revision's HTML to a file first (outside the skill directory), then:
 
 ```sh
-python3 preview/preview.py PAGE.html --seed SEED.json --steps STEPS.json --out OUT_DIR
+python3 scripts/preview.py PAGE.html --seed SEED.json --steps STEPS.json --out OUT_DIR
 ```
 
 Options:
@@ -67,8 +72,8 @@ horizontal overflow in pixels. Show the person the PNGs, for example the light a
 The example, which runs on synthetic data and checks the add, summarize and watch flows:
 
 ```sh
-python3 preview/preview.py references/example-page.html \
-  --seed preview/example-seed.json --steps preview/example-steps.json --out OUT_DIR
+python3 scripts/preview.py references/example-page.html \
+  --seed scripts/example-seed.json --steps scripts/example-steps.json --out OUT_DIR
 ```
 
 ## Seed
@@ -147,7 +152,7 @@ page.
 
 ## Limits of the stand-in
 
-`preview/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
+`scripts/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
 the revision's schemas or constraints, or the server's access rules beyond the seed's flags. A
 failure that the real server would produce must be injected with `failures`. A test in the
 repository keeps the stand-in's method list equal to the SDK's, and the copied runtime and kit
