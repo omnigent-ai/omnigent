@@ -13776,6 +13776,24 @@
             "description": "Per-shell detail for the running tally above, so a reload can restore each shell's description/command. `None` when none are tracked (or when an older runner reported only the count).",
             "title": "Background Tasks"
           },
+          "background_work_running": {
+            "default": false,
+            "description": "Whether work outlives the session's turn, as the session list reports it.",
+            "title": "Background Work Running",
+            "type": "boolean"
+          },
+          "blocked_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why a `running` session's agent is parked on a terminal prompt, e.g. `\"permission prompt\"`, as the session list reports it. `None` when it isn't parked.",
+            "title": "Blocked On"
+          },
           "context_window": {
             "anyOf": [
               {
@@ -15014,10 +15032,11 @@
           },
           "reason": {
             "default": "clear",
-            "description": "Why the session was superseded: `\"clear\"` (a `/clear`) or `\"rewind\"` (a `/rewind` onto a truncated fork).",
+            "description": "Why the session was superseded: `\"clear\"` (a `/clear`), `\"rewind\"` (a `/rewind` onto a truncated fork), or `\"role_restart\"` (a teammate replacement keeping its history).",
             "enum": [
               "clear",
-              "rewind"
+              "rewind",
+              "role_restart"
             ],
             "title": "Reason",
             "type": "string"
@@ -26119,7 +26138,7 @@
     },
     "/v1/sessions/{session_id}/labels": {
       "get": {
-        "description": "Return only the labels for a session.\n\nNative runner bridge setup needs labels during harness spawn,\nbut the full session snapshot also loads history, skills,\nrunner status, and agent metadata. This endpoint keeps that\nspawn-time dependency to one authorized conversation read.\n\n**Returns:** The session id and labels.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
+        "description": "Return only the labels for a session.\n\nNative runner bridge setup needs labels during harness spawn,\nbut the full session snapshot also loads history, skills,\nrunner status, and agent metadata. This endpoint keeps that\nspawn-time dependency to one authorized conversation read.\n\n**Returns:** The session id and labels.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists; `INVALID_INPUT` for more than `_MAX_LABEL_KEYS` keys.",
         "operationId": "get_session_labels_v1_sessions__session_id__labels_get",
         "parameters": [
           {
@@ -26130,6 +26149,26 @@
             "schema": {
               "title": "Session Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Exact label keys to read, e.g. `[\"omnigent.browser_agent_tools\"]`; only those are read and returned. Omitted, every label is.",
+            "in": "query",
+            "name": "key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Key"
             }
           }
         ],

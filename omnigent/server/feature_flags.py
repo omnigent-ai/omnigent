@@ -75,6 +75,7 @@ class Feature(StrEnum):
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     CHROME_BROWSER = "chrome_browser"
+    CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
@@ -90,6 +91,7 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -554,6 +556,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.28.0",
     ),
     FeatureDefinition(
+        feature=Feature.CHROME_BROWSER_AGENT_TOOLS,
+        description=(
+            "With chrome_browser on, agents' browser tools drive the session host's own "
+            "Chrome instead of the desktop app's embedded browser"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
         feature=Feature.FLOATING_PANES,
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
@@ -652,6 +663,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.32.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.COMPARISON_PATCH_DIFFS,
+        description=(
+            "Show the Changes review's diffs from the host's patch of the comparison, "
+            "reading whole files only to expand them"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
+        default_enabled=True,
+    ),
 )
 
 
@@ -710,6 +731,37 @@ class FeatureFlags:
 DeploymentGate = bool | Callable[[], bool]
 HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
+
+
+# The flags this process serves with, read live, so what it sends runners can carry
+# its current answers; unset outside a server.
+_serving_feature_flags: Callable[[], FeatureFlags] | None = None
+
+
+def serve_feature_flags(current: Callable[[], FeatureFlags]) -> None:
+    """Record where this server's flags are read, for :func:`host_chrome_agent_tools_stamp`."""
+    global _serving_feature_flags
+    _serving_feature_flags = current
+
+
+def host_chrome_agent_tools_stamp() -> bool | None:
+    """
+    Whether agents' browser tools may drive the session host's Chrome, right now.
+
+    Stamped on what a server sends a runner, so a connected runner hears the feature
+    turned on without asking. ``None`` outside a server; a failing provider is off.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        flags = current()
+        return flags.enabled(Feature.CHROME_BROWSER) and flags.enabled(
+            Feature.CHROME_BROWSER_AGENT_TOOLS
+        )
+    except Exception:  # a live provider fails closed
+        _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
+        return False
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

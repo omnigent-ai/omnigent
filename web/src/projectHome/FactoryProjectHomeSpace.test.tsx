@@ -170,6 +170,10 @@ function stubServer({
       if (url.pathname === `${PROJECT}/identities` && method === "GET") {
         return Response.json({ data: [], next_cursor: null });
       }
+      // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
+      if (url.pathname === `${PROJECT}/factory/mandate-proposals` && method === "GET") {
+        return Response.json({ items: [], next_cursor: null });
+      }
       if (url.pathname.endsWith("/spend") && method === "GET") {
         return Response.json({
           unit: "micro_usd",

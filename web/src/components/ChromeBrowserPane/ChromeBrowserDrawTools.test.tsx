@@ -185,13 +185,22 @@ describe("ChromeBrowserDrawTools", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Sending to agent…");
   });
 
-  it("keeps marks on the still, at their on-screen line width, when the pane is resized", async () => {
+  it("keeps marks on the still, at their on-screen line width, and the note, when the pane is resized", async () => {
     const capture = fakeImageDecoding();
     render(<Pane />);
     await openDraw();
-    // A level pen line across the 640-wide still, then the pane resized to half as wide.
+    // A level pen line across the 640-wide still, a note being typed, then the pane resized
+    // to half as wide.
     await stroke([20, 120], [200, 120]);
+    const note = screen.getByRole("textbox", { name: "Note for the agent" });
+    note.focus();
+    fireEvent.change(note, { target: { value: "Tighten" } });
     resizeStage({ left: 10, top: 20, width: 320, height: 400 });
+
+    // The note keeps its focus and words.
+    expect(screen.getByRole("textbox", { name: "Note for the agent" })).toBe(note);
+    expect(document.activeElement).toBe(note);
+    expect(note).toHaveValue("Tighten");
 
     // The still is 320x200, centered down the stage, and the line moved with it.
     expect(screen.getByTestId("frame-still")).toHaveStyle({ top: "120px", width: "320px" });
@@ -318,19 +327,6 @@ describe("ChromeBrowserDrawTools", () => {
     expect(tabTools(TAB).tool).toBeNull();
   });
 
-  it("keeps the note being typed focused when the pane is resized", async () => {
-    render(<Pane />);
-    await openDraw();
-    const note = screen.getByRole("textbox", { name: "Note for the agent" });
-    note.focus();
-    fireEvent.change(note, { target: { value: "Tighten" } });
-
-    resizeStage({ left: 10, top: 20, width: 320, height: 400 });
-
-    expect(document.activeElement).toBe(note);
-    expect(note).toHaveValue("Tighten");
-  });
-
   it("takes Esc only while focus is in Draw, leaving it to the app elsewhere", async () => {
     render(
       <>
@@ -354,6 +350,63 @@ describe("ChromeBrowserDrawTools", () => {
     expect(tabTools(TAB).tool).toBeNull();
     expect(screen.queryByTestId("draw-layer")).toBeNull();
     expect(isEscapeOwnerOpen()).toBe(false);
+  });
+
+  it("gives Esc back to the app on a press outside Draw after words are put down", async () => {
+    render(
+      <>
+        <Pane />
+        <div data-testid="elsewhere" />
+      </>,
+    );
+    await openDraw();
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    fireEvent.pointerDown(screen.getByTestId("draw-layer"), { clientX: 110, clientY: 120 });
+    const field = screen.getByRole("textbox", { name: "Text to add" });
+    fireEvent.change(field, { target: { value: "here" } });
+    // Enter puts the words down; their field goes, and Draw still owns Esc.
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.queryByRole("textbox", { name: "Text to add" })).toBeNull();
+    expect(isEscapeOwnerOpen()).toBe(true);
+
+    // A press somewhere that takes no focus.
+    fireEvent.pointerDown(screen.getByTestId("elsewhere"));
+    expect(isEscapeOwnerOpen()).toBe(false);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(tabTools(TAB).tool).toBe("draw");
+  });
+
+  it("owns Esc again on a press on the still after a press elsewhere that kept focus", async () => {
+    render(
+      <>
+        <Pane />
+        {/* An app control that keeps focus where it is when pressed. */}
+        <button type="button" onMouseDown={(event) => event.preventDefault()}>
+          Taller
+        </button>
+      </>,
+    );
+    await openDraw();
+    const layer = screen.getByTestId("draw-layer");
+    fireEvent.pointerDown(layer, { clientX: 20, clientY: 30 });
+    fireEvent.pointerUp(window, { clientX: 20, clientY: 30 });
+    const root = document.activeElement;
+    expect(isEscapeOwnerOpen()).toBe(true);
+
+    // Pressed elsewhere: Esc goes back to the app, though focus stayed in Draw.
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Taller" }));
+    fireEvent.mouseDown(screen.getByRole("button", { name: "Taller" }));
+    expect(document.activeElement).toBe(root);
+    expect(isEscapeOwnerOpen()).toBe(false);
+
+    // Pressing the still again takes it back, and Esc closes Draw.
+    fireEvent.pointerDown(layer, { clientX: 20, clientY: 30 });
+    fireEvent.pointerUp(window, { clientX: 20, clientY: 30 });
+    expect(isEscapeOwnerOpen()).toBe(true);
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    });
+    expect(tabTools(TAB).tool).toBeNull();
   });
 
   it("leaves Draw open on an Esc an input method or the text being placed takes", async () => {

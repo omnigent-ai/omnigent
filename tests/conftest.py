@@ -417,6 +417,18 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_serving_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test outside a server, whose flags would be stamped on runner messages.
+
+    A server app records where it reads its flags process-wide, so one built by an
+    earlier test would otherwise stamp the messages a later test builds.
+    """
+    from omnigent.server import feature_flags
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+
+
+@pytest.fixture(autouse=True)
 def _forget_space_grants() -> Generator[None, None, None]:
     """Forget the in-memory space grants after each test that used them.
 

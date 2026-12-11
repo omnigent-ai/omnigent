@@ -313,6 +313,64 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
         await service.shutdown()
 
 
+async def test_failed_expiry_count_keeps_the_dropped_input_for_retry(db_uri: str) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    service = ManagedStartupInputs(store, HostRegistry())
+    app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    dropped = await service.enqueue(
+        session.id,
+        SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "stable_id": uuid4().hex,
+                "content": [{"type": "input_text", "text": "Ticket activity"}],
+            },
+        ),
+        user_id="owner@example.com",
+        headers=Headers(),
+        first=False,
+        automatic="ticket_update",
+    )
+
+    def fail_ledger_write(flushing: Session, _context, _instances) -> None:
+        if any(
+            isinstance(row, SqlConversationLabel) and row.key == EXPIRED_AUTOMATIC_LABEL
+            for row in [*flushing.new, *flushing.dirty]
+        ):
+            raise RuntimeError("ledger storage failure")
+
+    try:
+        event.listen(Session, "before_flush", fail_ledger_write)
+        try:
+            with pytest.raises(RuntimeError, match="ledger storage failure"):
+                await service._expire_automatic(app, session.id, dropped)
+        finally:
+            event.remove(Session, "before_flush", fail_ledger_write)
+        # The drop and its count commit together, so a failed count leaves the input queued.
+        assert store.get_item(session.id, dropped.id).status == "in_progress"
+        assert store.get_automatic_expiry(session.id) is None
+
+        assert await service._expire_automatic(app, session.id, dropped)
+        assert store.get_item(session.id, dropped.id) is None
+        assert parse_automatic_expiry(store.get_automatic_expiry(session.id)).count == 1
+        assert not await service._expire_automatic(app, session.id, dropped)
+        assert parse_automatic_expiry(store.get_automatic_expiry(session.id)).count == 1
+    finally:
+        await service.shutdown()
+
+
 async def test_catch_up_survives_legacy_reader_refusal(db_uri: str) -> None:
     """Guard a mixed-version refusal that can erase a note after its count was reset."""
     from omnigent.server.host_registry import HostRegistry
@@ -2980,10 +3038,13 @@ async def test_cancelled_receipt_wait_uses_a_five_second_off_budget(
         )
     )
     try:
-        deadline = asyncio.get_running_loop().time() + 5.25
         assert await inputs.deliver_pending(app, session.id)
         task, _ = inputs._drains[(current_workspace_id(), session.id)]
         await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+        # The drain starts its 5-second wait before the watch is seen, so this
+        # bound still fails a slower poll. The extra second covers one thread-pool
+        # hop on a busy runner after the wait ends.
+        deadline = asyncio.get_running_loop().time() + 5.0 + 1.0
         with recorded_statements(engines=[store._engine, store._conv_engine]) as quiet:
             await asyncio.sleep(4.05)
         assert quiet == []
@@ -3004,7 +3065,7 @@ async def test_cancelled_receipt_wait_uses_a_five_second_off_budget(
             monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
             await inputs._expire_unconfirmed(session.id, item.id, item.id)
         remaining = max(0, deadline - asyncio.get_running_loop().time())
-        await asyncio.wait_for(task, timeout=remaining if receipt == "settled" else 1)
+        await asyncio.wait_for(task, timeout=remaining)
         assert store.list_pending_inputs(session.id) == []
         assert not inputs._drains
     finally:

@@ -1859,6 +1859,55 @@ describe("useRenameConversation cache patching", () => {
     expect(row.title).toBe("Second");
   });
 
+  it.each([
+    // The server wrote "First" before "Second", but its answer reached the page last.
+    ["keeps the newer title when an older rename's answer arrives after it", 200, "Second"],
+    // Both in the same second (updated_at is in seconds): the later rename made wins.
+    ["keeps the newer title when both renames land in the same second", 300, "Second"],
+    // The server wrote "First" last, so its title is what it holds.
+    ["shows the title the server wrote last when the answers arrive out of order", 400, "First"],
+  ] as const)("%s", async (_name, firstUpdatedAt, shown) => {
+    const { queryClient, rendered } = seedAndRename();
+    const held = new Map<string, (response: Response) => void>();
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      return new Promise<Response>((resolve) => {
+        held.set(title, resolve);
+      });
+    });
+    const answer = (title: string, updatedAt: number) =>
+      mockResponse({
+        id: "conv_x",
+        object: "conversation",
+        title,
+        created_at: 0,
+        updated_at: updatedAt,
+        labels: {},
+      });
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect([...held.keys()]).toEqual(["First", "Second"]));
+    // "Second" answers first, then "First".
+    await act(async () => {
+      held.get("Second")!(answer("Second", 300));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      held.get("First")!(answer("First", firstUpdatedAt));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+
+    const row = queryClient
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data.find((c) => c.id === "conv_x")!;
+    expect(row.title).toBe(shown);
+    expect(queryClient.getQueryData<Session>(["session", "conv_x"])?.title).toBe(shown);
+  });
+
   it("patches the new title into every cached list variant in place", async () => {
     const { queryClient, rendered } = seedAndRename();
 

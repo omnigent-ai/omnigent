@@ -37,14 +37,23 @@ title in the ticket body to edit it in place, with ✓ and ✕ at the field's en
 Leaving the field or pressing Enter saves; Escape or ✕ cancels, and focus returns to
 the pencil. Choose Edit description to edit the description. The title in the
 compact top bar is read-only. You can also use the comment composer. Viewers can read existing media but cannot upload or edit.
-Videos also open from the project's Files view using its existing file viewer.
+Uploaded files also open in the shared viewer from the project's Files view or a
+ticket's Attachments section. Its hosted URL uses `?artifact=<file-id>` and retains
+`ticket=<ticket-id>` for a ticket upload. In the viewer, File actions → Copy link
+to file copies that URL, and Open in new tab opens the hosted viewer in a new
+browser tab.
 
 ### Completed-ticket final update
 
 From the project's Board, select a completed ticket's card to open its panel.
 When the board groups end stages in a folded **Finished** strip, open that strip
 first. Alternatively, open the direct link,
-`/projects/<project-name>?ticket=<ticket-id>`. Board search results, related-ticket
+`/projects/<project-name>?ticket=<ticket-id>`, or a ticket's short link,
+`/projects/<project-id>/T-<number>`. A short link finds the ticket by its number in
+that project, then opens the same panel; an unknown number, a ticket you can't read
+or a server without Factory shows a not-found page. **Copy link** copies the short
+link, and the number button copies `T-<number>` as a rich-text link to it; a ticket
+without a number still copies the direct link. Board search results, related-ticket
 links, ticket links in Files and ticket links in Factory chat cards (router
 activity, comments routed to a role or relayed in review, and a ticket handed
 to the Reviewer as **Ready for review**) open the same panel. Chat card links retain the project ID so projects with the same

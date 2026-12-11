@@ -2354,7 +2354,7 @@ describe("omnigent SDK pending input", () => {
       expect(outcome).toBe("DEADLINE_EXCEEDED");
     });
 
-    it.each(["summary", "list"] as const)(
+    it.each(["summary", "list", "forProject"] as const)(
       "holds a tickets.%s call's deadline, started before or during the decision",
       async (method) => {
         const runtime = loadRuntime();
@@ -2367,7 +2367,9 @@ describe("omnigent SDK pending input", () => {
         const start = (key: "before" | "during") =>
           (method === "summary"
             ? client.tickets.summary({ timeoutMs: 1_000 })
-            : client.tickets.list({}, { timeoutMs: 1_000 })
+            : method === "list"
+              ? client.tickets.list({}, { timeoutMs: 1_000 })
+              : client.tickets.forProject("project-2").list({}, { timeoutMs: 1_000 })
           ).then(
             () => {
               outcomes[key] = "read";
@@ -3781,6 +3783,75 @@ describe("omnigent SDK tickets", () => {
 
     await expect(pending).rejects.toMatchObject({ code: "UNSUPPORTED" });
   });
+
+  it("reads a named project's tickets with its ID, and says when the host can read named projects", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, {
+      ...CONTEXT,
+      capabilities: ["tickets.read"],
+      ticketProjectsAvailable: true,
+    });
+    expect(client.tickets.canRead).toBe(false);
+    expect(client.tickets.canReadProjects).toBe(true);
+
+    const project = client.tickets.forProject("project-2");
+    expect(Object.isFrozen(project)).toBe(true);
+    const pending = project.list({ stageId: "open", limit: 5 });
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "tickets.v1.list",
+        params: { stageId: "open", limit: 5, projectId: "project-2" },
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: page });
+    await expect(pending).resolves.toEqual(page);
+
+    const summary = project.summary();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "tickets.v1.summary",
+        params: { projectId: "project-2" },
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { stages: [] } });
+    await expect(summary).resolves.toEqual({ stages: [] });
+  });
+
+  it("does not offer named projects without both the capability and the host's flag", async () => {
+    const runtime = loadRuntime();
+    const withoutFlag = await connected(runtime, { ...CONTEXT, capabilities: ["tickets.read"] });
+    expect(withoutFlag.client.tickets.canReadProjects).toBe(false);
+
+    const withoutCapability = await connected(loadRuntime(), {
+      ...CONTEXT,
+      capabilities: ["data.read"],
+      ticketProjectsAvailable: true,
+    });
+    expect(withoutCapability.client.tickets.canReadProjects).toBe(false);
+  });
+
+  it.each(["", "project 2", "project/2", ".", "..", "x".repeat(129), 7, null])(
+    "refuses the project ID %j locally, without sending a call",
+    async (projectId) => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, {
+        ...CONTEXT,
+        capabilities: ["tickets.read"],
+        ticketProjectsAvailable: true,
+      });
+      const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+      let thrown: unknown;
+      try {
+        client.tickets.forProject(projectId as unknown as string);
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toMatchObject({ code: "INVALID_ARGUMENT" });
+      expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+    },
+  );
 
   it("refuses ticket calls locally without the tickets.read capability", async () => {
     const runtime = loadRuntime();

@@ -470,7 +470,8 @@ class _ExpiredLoginHost:
         return self.start()
 
 
-@pytest.fixture(scope="module")
+# Per test, so a rerun gets a fresh HOME instead of a refresh lock its first attempt left behind.
+@pytest.fixture
 def expired_claude_login_host(
     live_server: str,
     mock_llm_server_url: str,

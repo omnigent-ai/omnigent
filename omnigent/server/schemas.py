@@ -2602,6 +2602,11 @@ class SessionResponse(BaseModel):
     :param todos: Current native Plan items reported by a harness. Each has
         ``content``, ``status``, and ``activeForm``. Persisted in conversation
         metadata; empty before the first report or after an explicit clear.
+    :param background_work_running: Whether work outlives the session's turn,
+        as the session list reports it.
+    :param blocked_on: Why a ``running`` session's agent is parked on a terminal
+        prompt, e.g. ``"permission prompt"``, as the session list reports it.
+        ``None`` when it isn't parked.
     :param model_options: Runner-owned model-picker options for native
         sessions. Claude supplies launch-time gateway aliases; Codex includes
         each model's supported reasoning efforts. Empty while unavailable.
@@ -2692,6 +2697,8 @@ class SessionResponse(BaseModel):
     git_branch: str | None = None
     archived: bool = False
     todos: list[dict[str, Any]] = Field(default_factory=list)
+    background_work_running: bool = False
+    blocked_on: str | None = None
     model_options: list[NativeModelOption] = Field(default_factory=list)
     inference_configured: bool = False
     inference_error: str | None = None
@@ -5221,7 +5228,7 @@ class SessionCreatedEvent(_SSEEventBase):
 
 
 # Why a session's work moved to another session (``session.superseded``).
-SupersessionReason = Literal["clear", "rewind"]
+SupersessionReason = Literal["clear", "rewind", "role_restart"]
 
 
 class SessionSupersededEvent(_SSEEventBase):
@@ -5254,7 +5261,8 @@ class SessionSupersededEvent(_SSEEventBase):
     :param target_conversation_id: The conversation to follow to, e.g.
         ``"conv_new"``.
     :param reason: Why the session was superseded: ``"clear"`` (a
-        ``/clear``) or ``"rewind"`` (a ``/rewind`` onto a truncated fork).
+        ``/clear``), ``"rewind"`` (a ``/rewind`` onto a truncated fork),
+        or ``"role_restart"`` (a teammate replacement keeping its history).
     """
 
     type: Literal["session.superseded"]

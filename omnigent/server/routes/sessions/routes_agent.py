@@ -201,7 +201,9 @@ def register_agent_routes(
             and host_registry is not None
             and native_coding_agent_for_agent_name(agent.name) is not None
         ):
-            normalized = host_interactive_shells_for_request(
+            # A host on another replica is detected from the host store, a DB read.
+            normalized = await asyncio.to_thread(
+                host_interactive_shells_for_request,
                 conv.host_id,
                 host_registry=host_registry,
                 runner_router=runner_router or get_server_runner_router(),
@@ -543,10 +545,13 @@ def register_agent_routes(
             uses_tcp_egress,
         )
 
-        require_runtime_support(
+        routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+        # The wrong-replica check reads the host store; keep it off the event loop.
+        await asyncio.to_thread(
+            require_runtime_support,
             registry_services(selected_mcp_spec(spec, conv.labels)),
             tcp_egress_required=uses_tcp_egress(spec),
-            host_id=await asyncio.to_thread(routing_host_id, conv, conversation_store),
+            host_id=routed_host_id,
             runner_id=conv.runner_id,
             host_registry=getattr(request.app.state, "host_registry", None),
             tunnel_registry=getattr(request.app.state, "tunnel_registry", None),

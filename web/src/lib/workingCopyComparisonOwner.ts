@@ -67,6 +67,8 @@ export interface ComparisonOwnerDependencies {
       spec: RevisionSpec | null;
       /** How the host answers for a nested repository: several repositories only where the runner can list them. */
       nestedRepositories: NestedRepositoryHandling;
+      /** The host and root the session's views report; empty while none has. */
+      workspace: string;
     },
   ) => Promise<BranchPointListing>;
   /**
@@ -866,6 +868,9 @@ export class WorkingCopyComparisonOwner {
         signal: controller.signal,
         spec,
         nestedRepositories,
+        workspace: session.workspace
+          ? JSON.stringify([session.workspace.hostId, session.workspace.root])
+          : "",
       })
       .then(
         (listing) => {
