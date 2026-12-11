@@ -25,6 +25,7 @@ Chromium build (`python3 -m playwright install chromium`), or an installed Chrom
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import secrets
@@ -34,12 +35,21 @@ from typing import Any
 
 PREVIEW_DIR = Path(__file__).resolve().parent
 SKILL_DIR = PREVIEW_DIR.parent
-# Imported by file path: `python3 -I` leaves the script's directory off sys.path.
-if str(PREVIEW_DIR) not in sys.path:
-    sys.path.insert(0, str(PREVIEW_DIR))
+# Loaded by file path, as setup.py does: `python3 -I` leaves the script's directory off sys.path.
+_ASSETS_SPEC = importlib.util.spec_from_file_location(
+    "space_preview_assets", PREVIEW_DIR / "preview_assets.py"
+)
+assert _ASSETS_SPEC is not None and _ASSETS_SPEC.loader is not None
+_assets_module = importlib.util.module_from_spec(_ASSETS_SPEC)
 # Keep the skill directory free of __pycache__, which would ship with the skill.
+_previous_dont_write_bytecode = sys.dont_write_bytecode
 sys.dont_write_bytecode = True
-from preview_assets import GENERATED_FILE_NAMES, render_assets  # noqa: E402
+try:
+    _ASSETS_SPEC.loader.exec_module(_assets_module)
+finally:
+    sys.dont_write_bytecode = _previous_dont_write_bytecode
+GENERATED_FILE_NAMES = _assets_module.GENERATED_FILE_NAMES
+render_assets = _assets_module.render_assets
 
 FRAME_ID = "space"
 EXAMPLE_PAGE = SKILL_DIR / "references" / "example-page.html"
