@@ -115,6 +115,7 @@ async def _project_members(
     """
     members: dict[str, dict[str, Any]] = {}
     after: str | None = None
+    seen_cursors: set[str] = set()
     for _ in range(_MAX_LOOKUP_PAGES):
         params: dict[str, str | int] = {
             "visibility": "mine",
@@ -131,9 +132,13 @@ async def _project_members(
         for row in page.get("data", []):
             if isinstance(row.get("id"), str):
                 members[row["id"]] = row
-        after = page.get("last_id")
-        if not page.get("has_more") or not after:
+        if not page.get("has_more"):
             return list(members.values()), True
+        next_after = page.get("last_id")
+        if not isinstance(next_after, str) or not next_after or next_after in seen_cursors:
+            return list(members.values()), False
+        seen_cursors.add(next_after)
+        after = next_after
     return list(members.values()), False
 
 
@@ -798,7 +803,14 @@ async def execute_project_update(
         # sidebar, promote it by creating the row under its final name and icon,
         # so a refused create leaves nothing behind.
         try:
-            members, _ = await _project_members(client, current_name)
+            members, complete = await _project_members(client, current_name)
+            if not complete:
+                return json.dumps(
+                    {
+                        "project": current_name,
+                        "error": "the project's sessions could not be listed completely",
+                    }
+                )
             if not members:
                 return json.dumps({"project": current_name, "error": error})
             project, error = await _promote_label_folder(
@@ -881,7 +893,7 @@ async def execute_project_update(
         result["sessions_not_moved"] = not_moved
     if not complete:
         result["warning"] = (
-            "the project has too many sessions to check them all; list the rest with "
+            "the project's sessions could not be listed completely; list the rest with "
             f"sys_project_list project={current_name!r} and move each with sys_session_update"
         )
     if new_name is not None and new_name != current_name:
