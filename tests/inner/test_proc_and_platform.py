@@ -43,6 +43,15 @@ def test_platform_flags_are_mutually_consistent() -> None:
     assert _platform.IS_WINDOWS != _platform.IS_POSIX
 
 
+def test_native_terminal_supported_tracks_windows_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Default: native tmux/PTY terminals run everywhere except native Windows.
+    assert _platform.native_terminal_supported() is (not _platform.IS_WINDOWS)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    assert _platform.native_terminal_supported() is False
+    monkeypatch.setattr(_platform, "IS_WINDOWS", False)
+    assert _platform.native_terminal_supported() is True
+
+
 def test_default_shell_argv_runs_an_echo() -> None:
     argv = _platform.default_shell_argv("echo omnigent-shell-ok")
     out = subprocess.run(argv, capture_output=True, text=True, check=True)
