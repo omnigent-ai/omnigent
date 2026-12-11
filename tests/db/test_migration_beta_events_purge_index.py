@@ -287,6 +287,13 @@ def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engi
         ("project_tickets", "ix_project_tickets_owner", "7a1d9c4e82b6", "e65ac7910b42", True),
         ("project_tickets", "ix_project_tickets_assignee", "7a1d9c4e82b6", "e65ac7910b42", True),
         ("project_tickets", "ix_project_tickets_kind", "7a1d9c4e82b6", "e65ac7910b42", True),
+        (
+            "conversation_items",
+            "ix_conversation_items_response_position",
+            "5edec2531dd2",
+            "oe1a2b3c4d5f",
+            False,
+        ),
     ],
 )
 def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
