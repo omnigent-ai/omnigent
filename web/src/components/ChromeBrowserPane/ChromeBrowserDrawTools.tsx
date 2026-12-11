@@ -220,14 +220,17 @@ export function ChromeBrowserDrawTools({
       event.preventDefault();
       closeTool(tabId);
     };
-    const focusMoved = (event: FocusEvent) => {
+    // Focus going elsewhere, or a press elsewhere (even on something that takes no focus).
+    const leftDraw = (event: Event) => {
       if (!inDraw(event.target)) setFocused(false);
     };
     window.addEventListener("keydown", escape);
-    window.addEventListener("focusin", focusMoved);
+    window.addEventListener("focusin", leftDraw);
+    window.addEventListener("pointerdown", leftDraw, true);
     return () => {
       window.removeEventListener("keydown", escape);
-      window.removeEventListener("focusin", focusMoved);
+      window.removeEventListener("focusin", leftDraw);
+      window.removeEventListener("pointerdown", leftDraw, true);
     };
   }, [open, focused, tabId]);
 
