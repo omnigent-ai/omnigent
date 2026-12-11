@@ -552,7 +552,12 @@ function FileViewerBody({
   // shows when the session's agent will open the attached path.
   const sessionHarness = useChatStore((s) => s.sessionHarness);
   const sessionHostId = useSessionHostId(conversationId);
-  const attachToAgent = useSessionFileMentions(conversationId, sessionHarness, sessionHostId, !project);
+  const attachToAgent = useSessionFileMentions(
+    conversationId,
+    sessionHarness,
+    sessionHostId,
+    !project,
+  );
   const [searchParams, setSearchParams] = useSearchParams();
   const rebasePath = useRebasePath();
   const isMobile = useIsMobileViewport();
@@ -668,11 +673,6 @@ function FileViewerBody({
   ]);
   const commentsInitializedRef = useRef(false);
   const linkedCommentAppliedRef = useRef(false);
-  useEffect(() => {
-    if (!projectDocument) return;
-    initialCommentIdRef.current = linkedCommentId ?? null;
-    linkedCommentAppliedRef.current = false;
-  }, [projectDocument, linkedCommentId]);
   const viewModeInitializedRef = useRef(false);
   const prevOpenRef = useRef(open);
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
@@ -953,9 +953,7 @@ function FileViewerBody({
     if (linkedCommentAppliedRef.current) return;
     const commentId = initialCommentIdRef.current;
     if (!commentId || fileQuery.data === undefined) return;
-    const comment = (project ? [...openComments, ...addressedComments] : openComments).find(
-      (c) => c.id === commentId,
-    );
+    const comment = openComments.find((c) => c.id === commentId);
     if (!comment) return;
     linkedCommentAppliedRef.current = true;
     commentsInitializedRef.current = true;
@@ -966,7 +964,7 @@ function FileViewerBody({
       anchor_content: comment.anchor_content ?? "",
       comment_id: comment.id,
     });
-  }, [openComments, addressedComments, linkedCommentId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [openComments]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -2488,7 +2486,7 @@ function FileViewerBody({
               activeSelection={activeSelection}
               viewedSelection={viewedSelection ?? activeSelection}
               pendingBodyRef={pendingBodyRef}
-              onCopyCommentLink={copyCommentLink}
+              onCopyCommentLink={project ? undefined : copyCommentLink}
               onAddComment={(body) => {
                 if (project) {
                   if ((activeSelection?.anchor_content.length ?? 0) > 2000)

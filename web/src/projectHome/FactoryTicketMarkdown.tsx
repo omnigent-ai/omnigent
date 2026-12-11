@@ -96,7 +96,6 @@ export function TicketMarkdown({
   className,
   personMentions,
   roleMentions,
-  linkComponent,
 }: {
   children: string;
   sessionId?: string | null;
@@ -104,7 +103,6 @@ export function TicketMarkdown({
   className?: string;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
-  linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
 }) {
   return (
     <TicketMediaProjectContext.Provider value={projectId}>
@@ -114,13 +112,7 @@ export function TicketMarkdown({
             <ProseMarkdown
               key={index === 0 ? "prose" : "attachments"}
               className={cn("text-sm wrap-anywhere", className)}
-              components={
-                projectId
-                  ? TICKET_MEDIA_COMPONENTS
-                  : linkComponent
-                    ? { a: linkComponent }
-                    : undefined
-              }
+              components={projectId ? TICKET_MEDIA_COMPONENTS : undefined}
               allowWorkspaceImages={Boolean(projectId)}
               personMentions={personMentions}
               roleMentions={roleMentions}

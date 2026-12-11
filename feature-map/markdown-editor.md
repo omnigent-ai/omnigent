@@ -37,6 +37,8 @@ and the recording protocol for comparing revisions.
 - `project-files`: open Markdown from a project's Files or a ticket's uploaded
   files to view Preview or Source and comment with project permissions. Document
   editing is deferred; project files never mount the rich-text or code editor.
+  Document links follow ordinary browser behavior. In-place file/comment links
+  and project comment permalinks are deferred to a follow-up.
 - Desktop with `workspace_direct_access` on, for a host on another machine:
   the first file opened may ask, in a native dialog, to read that host's files
   over SSH. "Not now" keeps reading through the server.
