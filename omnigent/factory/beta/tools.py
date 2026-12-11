@@ -154,8 +154,9 @@ TOOLS: dict[str, BetaTool] = {
         attribution_tool,
     ),
     "kpis_set": BetaTool(
-        "Replace KPI definitions with a new revision. Only the current Lead acting for "
-        "the owner may call, when the owner asked. Read first and pass base_revision. "
+        "Replace KPI definitions with a new revision. Only the current Lead may call, "
+        "under its own role's authority; the asker is recorded for audit. Read first "
+        "and pass base_revision. "
         "Needs Manager access. A role cannot set its own KPIs.",
         {
             **SetProjectKpis.model_json_schema(),
@@ -224,11 +225,11 @@ class BetaToolProvider:
         *,
         request: Request | None = None,
     ) -> dict[str, Any]:
-        del request  # Beta tools use the verified actor and do not issue session requests.
         tool = TOOLS.get(name)
         if tool is None:
             return _result(f"Unknown Factory tool {name!r}", error=True)
-        return await asyncio.to_thread(self._run, tool, conversation, arguments, actor)
+        owner = getattr(request.state, "factory_credential_owner", None) if request else None
+        return await asyncio.to_thread(self._run, tool, conversation, arguments, actor, owner)
 
     def _run(
         self,
@@ -236,6 +237,7 @@ class BetaToolProvider:
         conversation: Conversation,
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
+        credential_owner: str | None = None,
     ) -> dict[str, Any]:
         runtime = self._runtime
         project_id = conversation.project_id
@@ -257,6 +259,7 @@ class BetaToolProvider:
                 turn.user_id,
                 turn.level_cap,
                 conversation=conversation,
+                credential_owner=credential_owner,
             )
         except OmnigentError as exc:
             return _result(exc.message, error=True)

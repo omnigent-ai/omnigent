@@ -17,7 +17,13 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+)
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -89,11 +95,13 @@ def agent_caller(
     session: Session | None = None,
     require_current_role: bool = False,
     conversation: Conversation | None = None,
+    credential_owner: str | None = None,
 ) -> FactoryCaller:
     """Resolve the verified session's own project authority, retaining the audit asker.
 
     Role-specific operations also check the current identity binding. The session's
     credential owner supplies project grants; its turn author never supplies authority.
+    A supplied credential owner must already be verified for this source session.
     """
     store = factory.conversation_store
     if conversation is not None and conversation.id != source_session_id:
@@ -117,7 +125,7 @@ def agent_caller(
             raise OmnigentError(
                 "The source role binding is no longer current", code=ErrorCode.FORBIDDEN
             )
-    principal = factory.owner_of_session(source)
+    principal = credential_owner or factory.owner_of_session(source)
     if principal is None:
         if factory.project_session(project, source_session_id) is None:
             raise not_found()
@@ -290,7 +298,16 @@ async def require_project(
                     code=ErrorCode.FORBIDDEN,
                 )
         if source is not None:
-            resolved = agent_caller(factory, caller.project, source, user_id, level_cap)
+            resolved = agent_caller(
+                factory,
+                caller.project,
+                source,
+                user_id,
+                level_cap,
+                credential_owner=user_id
+                if access.auth_provider is not None and user_id != RESERVED_USER_LOCAL
+                else None,
+            )
             if resolved.level < min_level:
                 raise OmnigentError(
                     f"This needs {LEVEL_NAMES[min_level]} access to the project",

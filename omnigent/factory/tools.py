@@ -581,7 +581,8 @@ TOOLS: tuple[_Tool, ...] = (
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or one of the project's reviewers acting for an owner or Manager. Returns "
+        "owner or a current project Reviewer using its own uncapped Manager authority. "
+        "The asker is recorded for audit. Returns "
         "the ticket with completed_at, as ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
@@ -797,7 +798,8 @@ class FactoryTools:
                 except (BetaRateLimitError, BetaCapError) as exc:
                     return _error(str(exc))
                 return _result(payload)
-            caller = await asyncio.to_thread(self._caller, conversation, actor)
+            owner = getattr(request.state, "factory_credential_owner", None) if request else None
+            caller = await asyncio.to_thread(self._caller, conversation, actor, owner)
             assert tool.run is not None
             payload = await tool.run(_Call(self._factory, caller, conversation, request), parsed)
         except OmnigentError as exc:
@@ -812,7 +814,12 @@ class FactoryTools:
             return _error(f"{name} failed; try again")
         return _result(payload)
 
-    def _caller(self, conversation: Conversation, actor: dict[str, str] | None) -> FactoryCaller:
+    def _caller(
+        self,
+        conversation: Conversation,
+        actor: dict[str, str] | None,
+        credential_owner: str | None = None,
+    ) -> FactoryCaller:
         """The session's authority on its active project, with separate audit attribution.
 
         The project's owner-scoped Factory flag and current grants still apply.
@@ -832,4 +839,5 @@ class FactoryTools:
             turn.user_id,
             turn.level_cap,
             conversation=conversation,
+            credential_owner=credential_owner,
         )

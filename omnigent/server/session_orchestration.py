@@ -316,7 +316,14 @@ def require_orchestration_source(
         factory = request.app.state.factory
         project = factory.project(source.project_id) if factory.may_be_enabled() else None
         if project is not None and factory.project_active(project):
-            agent_caller(factory, project, source.id, actor, conversation=source)
+            agent_caller(
+                factory,
+                project,
+                source.id,
+                actor,
+                conversation=source,
+                credential_owner=user_id,
+            )
             request.state.factory_message_project_active = True
         elif not actor or not actor.strip():
             raise OmnigentError(

@@ -176,6 +176,7 @@ class McpPolicyAdapter:
             )
             if not await asyncio.to_thread(factory.session_active, conv, owner):
                 raise HTTPException(403, "Factory isn't on for this session")
+            request.state.factory_credential_owner = owner
             from omnigent.errors import OmnigentError
             from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
