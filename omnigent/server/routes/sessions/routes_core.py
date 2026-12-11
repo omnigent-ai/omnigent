@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import re
 import secrets
@@ -12,7 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from fastapi import (
@@ -55,7 +56,7 @@ from omnigent.entities import (
     StoredFile,
     synthesize_conversation_title,
 )
-from omnigent.entities.conversation import MessageData
+from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN, MessageData
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import (
@@ -123,6 +124,7 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
+from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import check_session_access, project_session_levels
 from omnigent.server.proactive_agent import (
@@ -312,6 +314,7 @@ from omnigent.server.session_orchestration import (
     require_orchestration_source,
 )
 from omnigent.server.session_provenance import with_execution_source
+from omnigent.server.session_sharing import drop_disallowed_continuation_grants
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -389,6 +392,8 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+# How many exact label keys one labels read may ask for.
+_MAX_LABEL_KEYS = 16
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -985,6 +990,21 @@ def register_core_routes(
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
             return
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            event.data.get("origin") == RUNTIME_MESSAGE_ORIGIN
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
+            # Only runners carry it where sender context is on, as on the events route.
+            # The cheap deployment gate comes first, so Factory off reads nothing.
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is not None and await session_sender_context(request.app, conv):
+                raise OmnigentError(
+                    f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated "
+                    "messages",
+                    code=ErrorCode.FORBIDDEN,
+                )
         startup = request.app.state.startup_inputs
         form = (
             await request.form()
@@ -1031,11 +1051,23 @@ def register_core_routes(
         )
         return {grant.user_id: grant.level for grant in grants}
 
-    async def _copy_session_grants(source_id: str, target_id: str) -> None:
-        """Give *target_id*, a session created with no grants, exactly *source_id*'s."""
+    async def _copy_session_grants(
+        source_id: str, target_id: str, state: Any, workspace: str | None
+    ) -> None:
+        """Give *target_id*, a session created with no grants, *source_id*'s allowed grants.
+
+        :param state: ``app.state``, whose sharing policy each copied grant must pass.
+        :param workspace: The session's working directory, for the sharing mode's checks.
+        """
         if permission_store is None:
             return
-        for user_id, level in (await _list_session_grants(source_id)).items():
+        grants = await asyncio.to_thread(
+            drop_disallowed_continuation_grants,
+            state,
+            await _list_session_grants(source_id),
+            load_workspace=lambda: workspace,
+        )
+        for user_id, level in grants.items():
             await asyncio.to_thread(permission_store.grant, user_id, target_id, level)
 
     async def _release_unreturned_runner_session(session_id: str, routing: Conversation) -> None:
@@ -2163,6 +2195,18 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
             )
+        # With Factory on, an agent's new session starts with its source's cap.
+        # With Factory off, nothing here changes.
+        source_level_cap = None
+        factory = getattr(request.app.state, "factory", None)
+        if source is not None and factory is not None and factory.enabled_for(user_id):
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            forwarded = FORWARDED_INPUT_CAP_LABEL in source.labels and enabled(
+                request.app, user_id
+            )
+            source_level_cap = effective_level_cap(source.labels, forwarded=forwarded)
         create = _create_validated_session(
             request,
             user_id,
@@ -2172,6 +2216,7 @@ def register_core_routes(
             launching_task=launching_task,
             running_task=running_task,
             continuation=continuation,
+            level_cap=source_level_cap,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so
@@ -2321,6 +2366,7 @@ def register_core_routes(
                         "agent_id": conv.agent_id,
                         "sub_agent_name": conv.sub_agent_name,
                     }
+                    enveloped = False
                     if conv.agent_id is not None:
                         try:
                             # ``initial_items`` are already persisted and forwarded by
@@ -2337,6 +2383,7 @@ def register_core_routes(
                                 ),
                                 conv,
                             )
+                            enveloped = True
                         except Exception:
                             # Must not fail the create, but the degradation loses the
                             # seeded override — surface it instead of silently
@@ -2348,9 +2395,17 @@ def register_core_routes(
                                 resp.id,
                                 exc_info=True,
                             )
+                    initializer = getattr(request.app.state, "runner_session_initializer", None)
                     try:
-                        await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
-                    except (httpx.HTTPError, ConnectionError):
+                        send = _rc.post("/v1/sessions", json=init_body, timeout=10.0)
+                        if initializer is None or not enveloped:
+                            # An id-only fallback isn't a full setup, so it isn't recorded.
+                            await send
+                        else:
+                            # Recorded for the runner's tunnel, so recovering the parent's tree
+                            # joins this setup instead of resuming the session's first turn again.
+                            await initializer.record(conv, _rc, send)
+                    except Exception:  # The notify is best effort: it never fails the create.
                         _logger.warning(
                             "Failed to notify runner about session %s",
                             resp.id,
@@ -2950,6 +3005,7 @@ def register_core_routes(
                         result.agent_id,
                         runner_router,
                         conversation_store=conversation_store,
+                        initializer=getattr(request.app.state, "runner_session_initializer", None),
                     )
                 # Grant the creator ownership BEFORE scheduling the managed
                 # launch, mirroring the JSON path: a managed-guard failure
@@ -3263,6 +3319,7 @@ def register_core_routes(
         request: Request,
         response: Response,
         session_id: str,
+        key: Annotated[list[str] | None, Query()] = None,
     ) -> SessionLabelsResponse:
         """
         Return only the labels for a session.
@@ -3276,25 +3333,39 @@ def register_core_routes(
         :param response: The FastAPI response (for cache headers).
         :param session_id: Session/conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param key: Exact label keys to read, e.g. ``["omnigent.browser_agent_tools"]``;
+            only those are read and returned. Omitted, every label is.
         :returns: The session id and labels.
-        :raises OmnigentError: 404 if no session exists.
+        :raises OmnigentError: 404 if no session exists; ``INVALID_INPUT`` for more
+            than :data:`_MAX_LABEL_KEYS` keys.
         """
         response.headers["Cache-Control"] = "no-store"
+        keys = tuple(dict.fromkeys(key)) if key else None
+        if keys is not None and len(keys) > _MAX_LABEL_KEYS:
+            raise OmnigentError(
+                f"at most {_MAX_LABEL_KEYS} label keys can be read at once",
+                code=ErrorCode.INVALID_INPUT,
+            )
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            user_id, session_id, LEVEL_READ, permission_store, conversation_store, label_keys=keys
         )
         conv = access.conversation
         if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            read = (
+                conversation_store.get_conversation
+                if keys is None
+                else functools.partial(conversation_store.get_conversation, label_keys=keys)
+            )
+            conv = await asyncio.to_thread(read, session_id)
         if conv is None:
             raise _session_not_found()
-        return SessionLabelsResponse(
-            id=conv.id,
-            # Collapse per-user pin keys for this caller (never leak another
-            # user's pin key to a native harness bridge).
-            labels=labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title),
-        )
+        # Collapse per-user pin keys for this caller (never leak another
+        # user's pin key to a native harness bridge).
+        labels = labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title)
+        if keys is not None:
+            labels = {name: value for name, value in labels.items() if name in keys}
+        return SessionLabelsResponse(id=conv.id, labels=labels)
 
     # ── GET /sessions ───────────────────────────────────────────
 
@@ -7263,9 +7334,12 @@ def register_core_routes(
                                 code=ErrorCode.CONFLICT,
                             )
                     # The same conversation continues there, and every live viewer
-                    # of the source is redirected to it, so it shares exactly as
-                    # the source does (no creation default was applied).
-                    await _copy_session_grants(source.id, fork.id)
+                    # of the source is redirected to it, so it shares as the source
+                    # does (no creation default was applied), less any grant the
+                    # sharing policy now refuses.
+                    await _copy_session_grants(
+                        source.id, fork.id, request.app.state, fork.workspace
+                    )
                     # Created with no grants of its own, the fork is the caller's
                     # only through the copy: a source deleted meanwhile had none.
                     try:

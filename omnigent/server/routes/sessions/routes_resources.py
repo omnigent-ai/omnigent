@@ -68,7 +68,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import Feature, FeatureFlags, github_read_budget_stamp
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -121,10 +121,12 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client_for_resource_access,
     _if_none_match_matches,
     _load_agent_spec_for_session,
+    _persist_resource_event,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
     _publish_and_persist_resource_event_off_loop,
     _publish_changed_files_invalidated,
+    _publish_resource_event,
     _raise_if_runner_session_agent_missing,
     _raise_if_session_agent_missing_payload,
     _read_upload_capped,
@@ -215,6 +217,55 @@ class _RunnerStreamResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self._upstream.aclose()
+
+
+class _RunnerJSONResponse(Response):
+    """A runner's JSON object, sent on in the bytes the runner rendered.
+
+    The runner renders with the same ``JSONResponse`` the server does, so parsing
+    a body here only to render it again sends the same bytes. For a whole file
+    inline (up to the runner's 10 MiB read cap, or a diff's before and after)
+    that round trip holds the GIL for hundreds of milliseconds, and with it the
+    event loop, in whichever thread it runs.
+    """
+
+    media_type = "application/json"
+
+
+class _RunnerJSONForwarded(Exception):
+    """Hands a runner's JSON object from :func:`_proxy_get_to_runner` to the route, unparsed.
+
+    Raised only for ``forward_json=True``, so the proxy helpers keep returning
+    parsed dicts to every caller that reads fields from them.
+
+    :param body: The runner's response body, a JSON object.
+    """
+
+    def __init__(self, body: bytes) -> None:
+        super().__init__()
+        self.response = _RunnerJSONResponse(body)
+
+
+def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
+    """Return the body of a runner's 200 JSON object, or ``None`` for anything else.
+
+    :param resp: The runner's response, read in full.
+    :returns: The body to forward as it is; ``None`` when it needs the parsing path.
+    """
+    body = resp.content
+    if (
+        resp.status_code == 200
+        and resp.headers.get("content-type") == "application/json"
+        and body.startswith(b"{")
+        and body.endswith(b"}")
+    ):
+        return body
+    return None
+
+
+# A forwarded binary file read. JSON escapes every quote inside a string, so these
+# bytes can only be an ``encoding`` member, and a read is the only object with one.
+_BASE64_ENCODING_MEMBER = b'"encoding":"base64"'
 
 
 # Runner wait for a PR label, reviewer, or merge request, above the runner's 15-second
@@ -645,6 +696,7 @@ def register_resources_routes(
         timeout: float = 10.0,
         unsupported_endpoint_message: str | None = None,
         *,
+        forward_json: bool = False,
         for_control: bool = False,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
@@ -656,6 +708,8 @@ def register_resources_routes(
             e.g. ``{"order": "asc"}``. ``None`` sends no query string.
         :param timeout: Seconds to wait for the runner response.
         :param unsupported_endpoint_message: Upgrade guidance for an unregistered runner route.
+        :param forward_json: Raise :class:`_RunnerJSONForwarded` with a 200 JSON object
+            instead of parsing it, for a route that returns the payload untouched.
         :param for_control: Read registry metadata without admitting execution.
         :returns: Parsed JSON response body.
         :raises OmnigentError: ``runner_unavailable`` (503) for an unsupported endpoint;
@@ -684,6 +738,8 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        if forward_json and (body := _forwardable_runner_json(resp)) is not None:
+            raise _RunnerJSONForwarded(body)
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -732,6 +788,7 @@ def register_resources_routes(
         session_id: str,
         conversation: Conversation,
         *,
+        forward_json: bool = False,
         op: str,
         host_params: dict[str, Any],
         runner_path: str,
@@ -751,6 +808,7 @@ def register_resources_routes(
 
         :param session_id: Session/conversation identifier.
         :param conversation: Conversation loaded during authorization.
+        :param forward_json: See :func:`_proxy_get_to_runner`.
         :param op: Host-side op name — ``"list_or_read"`` / ``"changes"``
             / ``"diff"`` / ``"search"`` / ``"github_info"`` /
             ``"github_changes"`` / ``"github_diff"`` / ``"github_pr_diff"`` /
@@ -780,6 +838,7 @@ def register_resources_routes(
                 session_id,
                 runner_path,
                 conversation,
+                forward_json=forward_json,
                 params=runner_params,
                 timeout=runner_timeout,
             )
@@ -804,6 +863,28 @@ def register_resources_routes(
             # error (503) so the client shows its reconnect affordance.
             raise runner_offline
         return payload
+
+    async def _fs_get_forwarding_json(
+        session_id: str, conversation: Conversation, **kwargs: Any
+    ) -> dict[str, Any] | _RunnerJSONResponse:
+        """Serve a read whose route returns the payload untouched.
+
+        As :func:`_fs_get_with_host_fallback`, except that the runner's JSON
+        object comes back as a :class:`_RunnerJSONResponse` carrying its own
+        bytes, neither parsed nor rendered again here. A host-served read and
+        every runner error take the usual path.
+
+        :param session_id: Session/conversation identifier.
+        :param conversation: Conversation loaded during authorization.
+        :param kwargs: Keyword arguments for :func:`_fs_get_with_host_fallback`.
+        :returns: The runner's response, or the host's parsed result.
+        """
+        try:
+            return await _fs_get_with_host_fallback(
+                session_id, conversation, forward_json=True, **kwargs
+            )
+        except _RunnerJSONForwarded as forwarded:
+            return forwarded.response
 
     async def _session_host(
         conv: Conversation, request: Request
@@ -1434,6 +1515,10 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
+        # The runner reads a GitHub request's read-budget stamp from its query, for every method.
+        stamp = Feature.GITHUB_READ_BUDGET.value
+        if isinstance(body.get(stamp), bool):
+            path = f"{path}?{stamp}={'true' if body[stamp] else 'false'}"
         try:
             resp = await runner_client.post(
                 path,
@@ -1844,7 +1929,9 @@ def register_resources_routes(
                 and host_registry is not None
                 and native_coding_agent_for_agent_name(spec.name) is not None
             ):
-                reported = host_interactive_shells_for_request(
+                # A host on another replica is detected from the host store, a DB read.
+                reported = await asyncio.to_thread(
+                    host_interactive_shells_for_request,
                     conv.host_id,
                     host_registry=host_registry,
                     runner_router=runner_router or get_server_runner_router(),
@@ -1908,7 +1995,7 @@ def register_resources_routes(
                 error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
                 code=error.get("code", ErrorCode.INTERNAL_ERROR),
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",
             resource_id=payload.get("id", ""),
@@ -2129,21 +2216,26 @@ def register_resources_routes(
                 conv.git_branch,
             )
 
-        _publish_and_persist_resource_event(
-            session_id,
-            "session.resource.deleted",
-            resource_id=terminal_id,
-            resource_type="terminal",
-            conversation_store=conversation_store,
+        # Announce both sides back to back on the loop, as the synchronous calls
+        # did, so no other request's event can land between them. Then append both
+        # in one joined worker call: a request cancelled during the appends still
+        # records the transfer on both sessions.
+        source_item = _publish_resource_event(
+            session_id, "session.resource.deleted", terminal_id, "terminal", None
         )
-        _publish_and_persist_resource_event(
+        target_item = _publish_resource_event(
             target_session_id,
             "session.resource.created",
-            resource_id=payload.get("id", ""),
-            resource_type="terminal",
-            conversation_store=conversation_store,
-            resource=payload,
+            payload.get("id", ""),
+            "terminal",
+            payload,
         )
+
+        def _persist_transfer() -> None:
+            _persist_resource_event(session_id, source_item, conversation_store)
+            _persist_resource_event(target_session_id, target_item, conversation_store)
+
+        await to_thread_joined(_persist_transfer)
         return payload
 
     @router.delete(
@@ -2185,7 +2277,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner terminal delete failed",
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=terminal_id,
@@ -2218,6 +2310,9 @@ def register_resources_routes(
         :param order: Sort direction, ``"desc"`` or ``"asc"``.
         :returns: ``PaginatedList`` of session file resources.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         await _validate_session(session_id, request, LEVEL_READ)
         if file_store is None:
             raise HTTPException(
@@ -2606,7 +2701,7 @@ def register_resources_routes(
         # 404 after the source deletes its copy.
         if await asyncio.to_thread(file_store.is_blob_key_orphaned, blob_key):
             await asyncio.to_thread(artifact_store.delete, blob_key)
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=file_id,
@@ -2670,9 +2765,8 @@ def register_resources_routes(
         # as the source — the contract is "copy files down from a parent",
         # and a top-level session has no lineage to copy from.
         await require_session_scope(request, body.source_session_id, "read")
-        if body.source_session_id not in set(
-            _ancestor_session_ids(conversation_store, session_id)
-        ):
+        ancestors = await asyncio.to_thread(_ancestor_session_ids, conversation_store, session_id)
+        if body.source_session_id not in set(ancestors):
             raise OmnigentError(
                 "Source session is not an ancestor of this session",
                 code=ErrorCode.FORBIDDEN,
@@ -3377,7 +3471,7 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/changes"
         )
         conv = await _authorize_browse_read(session_id, request)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="changes",
@@ -3903,10 +3997,16 @@ def register_resources_routes(
     # keeps the list and last states so the tab shows them while both are offline.
 
     async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Vouch for the PR a GitHub request targets, so the runner or host serves it.
+        """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
+        stamp whether ``github_read_budget`` is on, so it reads GitHub sparingly.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
+        vouched = await _vouched_github_params(session_id, params)
+        budget = github_read_budget_stamp()
+        return vouched if budget is None else {**vouched, Feature.GITHUB_READ_BUDGET.value: budget}
+
+    async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if pull_request_store is None:
             return params
         try:
@@ -4178,6 +4278,7 @@ def register_resources_routes(
         :returns: A page of linked PRs in display order.
         """
         await _validate_session(session_id, request, LEVEL_READ)
+        after = after or None
         if pull_request_store is None:
             return SessionPullRequestList()
         try:

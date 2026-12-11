@@ -1656,37 +1656,13 @@ def _create_memory_store(
     :returns: A :class:`omnigent.stores.memory_store.MemoryStore`.
     :raises click.ClickException: On an unknown backend or an incomplete Hindsight config.
     """
-    config = memory_config if isinstance(memory_config, dict) else {}
-    chosen = backend or config.get("backend") or "sqlalchemy"
-    if chosen == "sqlalchemy":
-        from omnigent.db.utils import schema_options
-        from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
-
-        return SqlAlchemyMemoryStore(db_uri, **schema_options(schema_policy))
-    if chosen != "hindsight":
-        raise click.ClickException(
-            f"Unknown memory backend {chosen!r}; expected 'sqlalchemy' or 'hindsight'."
-        )
-    hindsight_config = config.get("hindsight")
-    hindsight_config = hindsight_config if isinstance(hindsight_config, dict) else {}
-    key_ref = hindsight_config.get("api_key")
-    if not isinstance(key_ref, str) or not key_ref:
-        raise click.ClickException(
-            "The hindsight memory backend needs memory.hindsight.api_key in the config "
-            "file, as a secret reference such as 'env:HINDSIGHT_API_KEY'."
-        )
     from omnigent.errors import OmnigentError
-    from omnigent.onboarding.provider_config import resolve_secret
-    from omnigent.stores.memory_store.hindsight_store import (
-        HindsightMemoryStore,
-        create_hindsight_client,
-    )
+    from omnigent.stores.memory_store import create_memory_store
 
     try:
-        client = create_hindsight_client(hindsight_config.get("api_url"), resolve_secret(key_ref))
-    except OmnigentError as exc:
+        return create_memory_store(backend, db_uri, memory_config, schema_policy=schema_policy)
+    except (ValueError, OmnigentError) as exc:
         raise click.ClickException(str(exc)) from exc
-    return HindsightMemoryStore(client)
 
 
 def _create_artifact_store(location: str) -> Any:  # type: ignore[explicit-any]  # returns ArtifactStore protocol (optional deps)

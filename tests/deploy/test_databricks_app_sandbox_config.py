@@ -24,6 +24,7 @@ import yaml
 import omnigent.connections.databricks as connections
 import omnigent.stores.credential_store as credential_store
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
+from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from tests.deploy.test_databricks_app_lakebase_cold_start import (  # noqa: F401 — registers the fixture
     _APP_MODULE,
     _patch_migrations,
@@ -269,3 +270,64 @@ def test_registry_catalog_is_applied_during_databricks_boot(
         create_app = _boot_with_config(monkeypatch, tmp_path, None)
         assert exit_codes == []
         assert list(create_app.call_args.kwargs["mcp_registry"].services) == ["tracker"]
+
+
+def test_databricks_boot_wires_hindsight_memory_store(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """``memory.backend: hindsight`` constructs :class:`HindsightMemoryStore` at boot."""
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    created: list[tuple[str | None, str]] = []
+    monkeypatch.setenv("HINDSIGHT_API_KEY", "key-from-env")
+    monkeypatch.setattr(
+        "omnigent.stores.memory_store.hindsight_store.create_hindsight_client",
+        lambda api_url, api_key: created.append((api_url, api_key)) or object(),
+    )
+    config: dict[str, object] = {
+        "memory": {
+            "backend": "hindsight",
+            "hindsight": {
+                "api_url": "https://hs.example.com",
+                "api_key": "env:HINDSIGHT_API_KEY",
+            },
+        }
+    }
+
+    create_app = _boot_with_config(monkeypatch, tmp_path, config)
+
+    assert exit_codes == []
+    assert isinstance(create_app.call_args.kwargs["memory_store"], HindsightMemoryStore)
+    assert created == [("https://hs.example.com", "key-from-env")]
+
+
+@pytest.mark.parametrize(
+    ("memory_cfg", "expected_message"),
+    [
+        ({"backend": "redis"}, "Unknown memory backend"),
+        ({"backend": "hindsight"}, "memory.hindsight.api_key"),
+        (
+            {"backend": "hindsight", "hindsight": {"api_key": "env:HINDSIGHT_API_KEY"}},
+            "HINDSIGHT_API_KEY",
+        ),
+    ],
+)
+def test_databricks_boot_fails_loud_on_invalid_memory_config(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    memory_cfg: dict[str, object],
+    expected_message: str,
+) -> None:
+    """Invalid ``memory:`` config stops Databricks startup rather than falling back."""
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    monkeypatch.delenv("HINDSIGHT_API_KEY", raising=False)
+
+    with pytest.raises(SystemExit):
+        _boot_with_config(monkeypatch, tmp_path, {"memory": memory_cfg})
+
+    assert exit_codes == [1]
+    assert expected_message in capsys.readouterr().err
+    sys.modules.pop(_APP_MODULE, None)
