@@ -1,10 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { authenticatedFetch } from "@/lib/identity";
 import { ProjectFileViewer } from "@/projectHome/ProjectFileViewer";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useCanEdit } from "@/hooks/usePermissions";
 import type { FileContentResponse } from "@/hooks/useFileContent";
@@ -12,6 +12,7 @@ import type { FileContentResponse } from "@/hooks/useFileContent";
 vi.hoisted(() => {
   globalThis.Worker = vi.fn() as unknown as typeof Worker;
 });
+const { renderedPdfFiles } = vi.hoisted(() => ({ renderedPdfFiles: [] as unknown[] }));
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
   getCurrentUserId: () => "owner@example.test",
@@ -22,19 +23,32 @@ vi.mock("react-pdf", () => ({
   pdfjs: { GlobalWorkerOptions: {} },
   Document: ({
     children,
+    file,
     onLoadSuccess,
   }: {
     children: ReactNode;
+    file: unknown;
     onLoadSuccess: (doc: { numPages: number }) => void;
-  }) => (
-    <div>
-      <p>PDF document</p>
-      <button type="button" onClick={() => onLoadSuccess({ numPages: 1 })}>
-        Load PDF
-      </button>
-      {children}
-    </div>
-  ),
+  }) => {
+    renderedPdfFiles.push(file);
+    const loadSuccess = useRef(onLoadSuccess);
+    loadSuccess.current = onLoadSuccess;
+    useEffect(() => {
+      let cancelled = false;
+      void Promise.resolve().then(() => {
+        if (!cancelled) loadSuccess.current({ numPages: 1 });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [file]);
+    return (
+      <div>
+        <p>PDF document</p>
+        {children}
+      </div>
+    );
+  },
   Page: ({ children, pageNumber }: { children: ReactNode; pageNumber: number }) => (
     <div data-page-number={pageNumber}>
       <span>Selected PDF text</span>
@@ -67,6 +81,7 @@ afterEach(() => {
   window.getSelection()?.removeAllRanges();
   vi.restoreAllMocks();
   vi.clearAllMocks();
+  renderedPdfFiles.length = 0;
 });
 
 it("uses explicit project permissions without looking up a synthetic session", () => {
@@ -75,16 +90,21 @@ it("uses explicit project permissions without looking up a synthetic session", (
   expect(useCanEdit).not.toHaveBeenCalled();
 });
 
+it("passes an already fetched project PDF Blob through without base64 conversion", () => {
+  const blob = new Blob(["%PDF"], { type: "application/pdf" });
+  render(<PdfDocumentViewer data={blob} canComment={false} />);
+  expect(renderedPdfFiles).toContain(blob);
+});
+
 it("retains session permission lookup for workspace PDFs", () => {
   render(<PdfViewer data={data} conversationId="session" />);
   expect(useCanEdit).toHaveBeenCalledWith("session");
 });
 
-it.each([false, true])("gates PDF selection comments with canComment=%s", (canComment) => {
+it.each([false, true])("gates PDF selection comments with canComment=%s", async (canComment) => {
   const select = vi.fn();
   render(<PdfDocumentViewer data={data} canComment={canComment} onSetActiveSelection={select} />);
-  fireEvent.click(screen.getByRole("button", { name: "Load PDF" }));
-  const text = screen.getByText("Selected PDF text");
+  const text = await screen.findByText("Selected PDF text");
   const page = text.closest<HTMLElement>("[data-page-number]")!;
   vi.spyOn(page, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 800));
   selectPdfRange(text, [new DOMRect(10, 20, 100, 15)]);
@@ -150,8 +170,7 @@ it.each([false, true])(
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Load PDF" }));
-    const dialog = screen.getByRole("dialog");
+    const dialog = await screen.findByRole("dialog");
     const actions = dialog.querySelector<HTMLElement>("[data-pdf-comment-actions]")!;
     vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 200, 500, 400));
     Object.defineProperties(actions, {
@@ -160,7 +179,7 @@ it.each([false, true])(
       clientLeft: { value: 2 },
       clientTop: { value: 3 },
     });
-    const text = screen.getByText("Selected PDF text");
+    const text = await within(dialog).findByText("Selected PDF text");
     text.textContent = oversized ? "Selected text. ".repeat(40) : "Selected PDF text";
     const page = text.closest<HTMLElement>("[data-page-number]")!;
     vi.spyOn(page, "getBoundingClientRect").mockReturnValue(new DOMRect(300, 300, 600, 800));

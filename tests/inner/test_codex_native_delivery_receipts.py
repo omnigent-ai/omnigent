@@ -26,6 +26,7 @@ from omnigent.native.input_diagnostics import input_delivery_scope
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.harnesses._scaffold import TurnContext
 from omnigent.server.schemas import CreateResponseRequest
+from tests.budgets import budget
 
 
 @pytest.mark.asyncio
@@ -81,11 +82,13 @@ async def test_native_receipt_requires_exact_delivery_identity(
     close_blocked = "close-blocked" in receipt_kind
     reply_timeout = receipt_kind.startswith("reply-timeout-")
     if reply_timeout:
-        monkeypatch.setattr(native_executor, "_DELIVERY_RPC_TIMEOUT_SECONDS", 0.1, raising=False)
+        monkeypatch.setattr(
+            native_executor, "_DELIVERY_RPC_TIMEOUT_SECONDS", budget(0.1), raising=False
+        )
+    # The recovery budget covers close, reconnect, initialize and thread/read,
+    # not only the reply.
     if receipt_kind == "read-timeout":
-        monkeypatch.setattr(native_executor, "_DELIVERY_RECEIPT_TIMEOUT_SECONDS", 0.05)
-    if close_blocked:
-        monkeypatch.setattr(native_executor, "_DELIVERY_RECEIPT_TIMEOUT_SECONDS", 0.1)
+        monkeypatch.setattr(native_executor, "_DELIVERY_RECEIPT_TIMEOUT_SECONDS", budget(1.0))
 
     async def handle(websocket: ServerConnection) -> None:
         nonlocal connect_fault_installed
@@ -240,12 +243,12 @@ async def test_native_receipt_requires_exact_delivery_identity(
                 "reply-timeout-close-blocked-cancel-connect",
             }:
                 cancel_task = asyncio.create_task(adapter.run_turn(request, ctx))
-                await asyncio.wait_for(read_waiting.wait(), timeout=5)
+                await asyncio.wait_for(read_waiting.wait(), timeout=budget(5))
                 cancel_task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await cancel_task
             elif confirmed:
-                await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=5)
+                await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=budget(5))
             else:
                 expected = (
                     "explicit refusal"
@@ -253,7 +256,7 @@ async def test_native_receipt_requires_exact_delivery_identity(
                     else "may already be running"
                 )
                 with pytest.raises(RuntimeError, match=expected):
-                    await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=5)
+                    await asyncio.wait_for(adapter.run_turn(request, ctx), timeout=budget(5))
         finally:
             release_old_transport.set()
             for websocket in paused_connections:

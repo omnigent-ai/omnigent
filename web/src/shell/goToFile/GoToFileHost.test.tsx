@@ -16,10 +16,19 @@ import { requestFileFinder, requestTextSearch, useFileFinderStore } from "@/stor
 const workspace = vi.hoisted(() => ({
   paths: [] as string[],
   serveable: true as boolean | undefined,
+  // The options of the latest file search.
+  searchOptions: undefined as { indexedOnly?: boolean } | undefined,
 }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
   useWorkspaceServeable: () => workspace.serveable,
-  useWorkspaceFileSearch: (_sessionId: string, query: string) => {
+  useWorkspaceFileSearch: (
+    _sessionId: string,
+    query: string,
+    _include?: string,
+    _exclude?: string,
+    options?: { indexedOnly?: boolean },
+  ) => {
+    workspace.searchOptions = options;
     const typed = query.trim().toLowerCase();
     const data: WorkspaceFileSearchResult | undefined = typed
       ? {
@@ -207,6 +216,8 @@ describe("GoToFileHost", () => {
     await userEvent.type(field, "widg");
     const option = await screen.findByRole("option", { name: /widget\.ts/ });
     expect(screen.queryByRole("option", { name: /window\.ts/ })).toBeNull();
+    // Each keystroke searches Git's index alone, never waiting on a walk of the disk.
+    expect(workspace.searchOptions).toEqual({ indexedOnly: true });
     // The active match shows beside the list.
     expect(screen.getByTestId("go-to-file-preview")).toHaveTextContent("contents of src/widget.ts");
     await userEvent.click(option);

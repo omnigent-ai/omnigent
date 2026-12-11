@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { createContext, useContext, useMemo, useState } from "react";
+import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BotIcon,
@@ -26,8 +26,11 @@ import {
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
 import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { MessageResponse } from "@/components/ai-elements/message";
+import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
 import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
@@ -59,7 +62,12 @@ import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
-import { parseMentionPillTitle } from "@/lib/mentionPills";
+import {
+  parseMentionPillTitle,
+  type PersonMentionForm,
+  type RoleMentionForm,
+} from "@/lib/mentionPills";
+import { randomUUID } from "@/lib/randomUUID";
 import {
   useFileViewer,
   useFileViewerConversationId,
@@ -81,15 +89,17 @@ import {
 import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import { ChatPullRequestLinkMenu } from "@/shell/pullRequestLinks/ChatPullRequestLinkMenu";
 import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import {
   type PlainReferenceLook,
   PullRequestReferenceLink,
+  type PullRequestReferenceLinkBehavior,
+  usePullRequestClickDescription,
 } from "@/shell/pullRequestReferences/PullRequestReferenceLink";
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { showToast } from "@/components/ui/toast";
+import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
 import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
@@ -684,7 +694,8 @@ interface ChatPullRequestReferenceLook {
  * With Pull Requests v2, a pull request link in a session's chat opens the chat's PR menu: link it
  * to the session, open it, or copy it. Given the link's `reference` look in a chat that reads its
  * PRs, it also shows the PR's status and a hover card with its title, state and an action. A
- * side chat's links act for the side chat's own session.
+ * plain click opens the PR where the user chose; a side chat's links act for the side chat's own
+ * session, which reaches the sidebar on screen through the opener its menu registers.
  */
 function WithChatPullRequestMenu({
   href,
@@ -696,7 +707,7 @@ function WithChatPullRequestMenu({
   /** The PR as the session's own stored PR has it, for a reference resolved from one. */
   resolved?: CodeHostPullRequest | null;
   reference?: ChatPullRequestReferenceLook;
-  children: React.ReactElement;
+  children: React.ReactElement<React.ComponentProps<"a">>;
 }) {
   const scopedConversationId = useContext(ConversationScopeContext);
   const viewerConversationId = useFileViewerConversationId();
@@ -704,6 +715,8 @@ function WithChatPullRequestMenu({
   const sessionId = scopedConversationId ?? viewerConversationId;
   const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
   const referenceScope = usePullRequestReferenceScope();
+  // A URL still streaming in may name another PR once it's whole, so its PR behavior waits.
+  const active = !useIsStreamingText();
   // One identity per link while its text streams in, so a focused link's ⌘K target holds still.
   const pullRequest = useMemo(() => {
     if (!pullRequestsV2) return null;
@@ -711,12 +724,13 @@ function WithChatPullRequestMenu({
     return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
   }, [pullRequestsV2, resolved, href, githubHosts]);
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
-  const plainLink = (
-    <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
-      {children}
-    </ChatPullRequestLinkMenu>
-  );
-  if (!reference || !referenceScope?.hostSession || typeof href !== "string") return plainLink;
+  if (!reference || !referenceScope?.hostSession || typeof href !== "string") {
+    return (
+      <ChatPullRequestPlainLink sessionId={sessionId} pullRequest={pullRequest} active={active}>
+        {children}
+      </ChatPullRequestPlainLink>
+    );
+  }
   return (
     <ChatPullRequestReferenceLink
       sessionId={sessionId}
@@ -724,7 +738,50 @@ function WithChatPullRequestMenu({
       pullRequest={pullRequest}
       href={href}
       reference={reference}
+      active={active}
     />
+  );
+}
+
+/** The link's own click, after the PR opens where the user chose on a plain click. */
+function openedFirst(
+  behavior: PullRequestReferenceLinkBehavior,
+  pullRequest: CodeHostPullRequest,
+  onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined,
+): React.MouseEventHandler<HTMLAnchorElement> {
+  return (event) => {
+    behavior.onClick(pullRequest, event);
+    onClick?.(event);
+  };
+}
+
+/** A chat PR link with no status to show: the chat's menu around it, and its click. */
+function ChatPullRequestPlainLink({
+  sessionId,
+  pullRequest,
+  active,
+  children,
+}: {
+  sessionId: string;
+  pullRequest: CodeHostPullRequest;
+  /** False while its reply streams in, which leaves the link as written. */
+  active: boolean;
+  children: React.ReactElement<React.ComponentProps<"a">>;
+}) {
+  const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
+  const click = usePullRequestClickDescription(behavior, pullRequest, children.props.title);
+  return (
+    <>
+      {behavior.wrapTrigger(
+        pullRequest,
+        cloneElement(children, {
+          onClick: openedFirst(behavior, pullRequest, children.props.onClick),
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }),
+      )}
+      {click.description}
+    </>
   );
 }
 
@@ -739,26 +796,40 @@ function ChatPullRequestReferenceLink({
   pullRequest,
   href,
   reference,
+  active,
 }: {
   sessionId: string;
   hostSession: string;
   pullRequest: CodeHostPullRequest;
   href: string;
   reference: ChatPullRequestReferenceLook;
+  /** False while its reply streams in: nothing is read, and it shows neither status nor card. */
+  active: boolean;
 }) {
   const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
-  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
+  const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
   return (
-    <PullRequestReferenceLink
-      reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
-      href={href}
-      linkProps={reference.linkProps}
-      plain={reference.plain}
-      wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
-      cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
-    >
-      {reference.written}
-    </PullRequestReferenceLink>
+    <>
+      <PullRequestReferenceLink
+        reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
+        href={href}
+        linkProps={{
+          ...reference.linkProps,
+          onClick: openedFirst(behavior, pullRequest, reference.linkProps.onClick),
+          // Both looks carry it, so the status arriving keeps the destination hint.
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }}
+        plain={{ ...reference.plain, title: click.title }}
+        wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
+        cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
+        settled={active}
+      >
+        {reference.written}
+      </PullRequestReferenceLink>
+      {click.description}
+    </>
   );
 }
 
@@ -909,6 +980,12 @@ function ZoomableMarkdownImage({
 /** Same pink as the composer's mention tokens, so a tag looks alike before and after send. */
 const MENTION_PILL_CLASS =
   "inline-flex max-w-full items-center gap-1 rounded-[4px] bg-brand-accent/10 px-1 align-baseline text-[0.95em] leading-snug text-brand-accent no-underline ring-2 ring-brand-accent/10 hover:bg-brand-accent/20";
+const PERSON_MENTION_ATTRIBUTE = "data-omnigent-person-mention";
+const PERSON_MENTION_TITLE_PREFIX = "omnigent-person-mention:";
+const NO_PERSON_MENTIONS: readonly PersonMentionForm[] = [];
+const NO_ROLE_MENTIONS: readonly RoleMentionForm[] = [];
+const ROLE_MENTION_ATTRIBUTE = "data-omnigent-role-mention";
+type TicketMentionForm = PersonMentionForm & { roleId?: string | null };
 
 /** A tagged file in a sent message; opens it like a workspace file link. */
 function FileMentionPill({
@@ -946,6 +1023,17 @@ function FileMentionPill({
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
 function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const personName = trustedPersonMentionName(props);
+  if (personName !== null) {
+    const node = props.node as { properties?: Record<string, unknown> } | undefined;
+    const roleId = node?.properties?.[ROLE_MENTION_ATTRIBUTE];
+    return (
+      <PersonMentionPill
+        name={personName}
+        roleId={typeof roleId === "string" ? roleId : undefined}
+      />
+    );
+  }
   const target = parseMentionPillTitle(props.title);
   if (!target) return <WorkspaceFileLink {...props} />;
   if (target.kind === "file") {
@@ -959,6 +1047,28 @@ function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) 
     <SessionMentionPill id={target.id} isSubagent={target.isSubagent}>
       {props.children}
     </SessionMentionPill>
+  );
+}
+
+function trustedPersonMentionName(
+  props: WithHastNode<React.ComponentPropsWithoutRef<"a">>,
+): string | null {
+  const direct = (props as Record<string, unknown>)[PERSON_MENTION_ATTRIBUTE];
+  if (typeof direct === "string" && direct) return direct;
+  const node = props.node as { properties?: Record<string, unknown> } | undefined;
+  const property = node?.properties?.[PERSON_MENTION_ATTRIBUTE];
+  return typeof property === "string" && property ? property : null;
+}
+
+/** A person or role tagged in a ticket comment. */
+function PersonMentionPill({ name, roleId }: { name: string; roleId?: string }) {
+  return (
+    <span
+      data-testid={roleId ? "role-mention-pill" : "person-mention-pill"}
+      className={cn(MENTION_PILL_CLASS, "cursor-default align-middle leading-5")}
+    >
+      <FactoryAvatar name={name} colorKey={roleId} className="size-3.5" />@{name}
+    </span>
   );
 }
 
@@ -1061,11 +1171,15 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 // `MAX_MARKDOWN_TEXT_LENGTH`: total size above which we never run markdown.
 // `MAX_UNBROKEN_TOKEN_LENGTH`: longest run of non-whitespace chars above which
 //   layout becomes pathological regardless of total size (base64, long URLs).
+//   The `](url)` tail of an http(s) link is not counted: it only fills an
+//   href and is never laid out. Bare URLs, images and link text still count.
 // `MAX_PLAINTEXT_DISPLAY_LENGTH`: hard cap on what we paint even as plain text,
 //   so a multi-MB payload can't blow up the DOM; the rest is elided.
 const MAX_MARKDOWN_TEXT_LENGTH = 50_000;
 const MAX_UNBROKEN_TOKEN_LENGTH = 5_000;
 const MAX_PLAINTEXT_DISPLAY_LENGTH = 200_000;
+const MAX_PARSED_LINK_TAILS = 200;
+const MAX_PARSED_DELIMITERS = 2_000;
 
 /**
  * Longest run of consecutive non-whitespace characters in `text`. ASCII
@@ -1091,11 +1205,63 @@ function longestUnbrokenRun(text: string): number {
 /**
  * Whether `text` should bypass the markdown pipeline because rendering it
  * there would risk locking the tab. See the constants above for the why.
+ * `text` must be exactly what the renderer gets, math delimiters already
+ * normalized to `$$`.
  */
-function isPathologicalText(text: string): boolean {
-  return (
-    text.length > MAX_MARKDOWN_TEXT_LENGTH || longestUnbrokenRun(text) > MAX_UNBROKEN_TOKEN_LENGTH
-  );
+export function isPathologicalText(text: string): boolean {
+  if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
+  if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
+  // Math lays out its whole source unbroken, link syntax included.
+  if (text.includes("$$")) return true;
+  // Reject known parser-amplification shapes before parsing.
+  if ((text.match(/\]\(<?https?:\/\//gi)?.length ?? 0) > MAX_PARSED_LINK_TAILS) return true;
+  if ((text.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
+  // Only parse when cutting every `](http…` tail, link or not, could bring the runs under the limit.
+  const linkTailsCut = text.replace(/\]\(<?https?:\/\/\S*/gi, "");
+  if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
+  try {
+    return longestUnbrokenRun(withoutLinkDestinations(text)) > MAX_UNBROKEN_TOKEN_LENGTH;
+  } catch {
+    return true;
+  }
+}
+
+/** Exported only so tests can count parses. */
+export const linkDestinationParser = unified().use(remarkParse).use(remarkGfm);
+
+interface PositionedNode {
+  type: string;
+  url?: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: PositionedNode[];
+}
+
+/**
+ * `text` with each inline http(s) link's `](url "title")` tail cut out. Throws
+ * when a link lacks source offsets, so the caller fails closed.
+ */
+function withoutLinkDestinations(text: string): string {
+  const cuts: [number, number][] = [];
+  const visit = (node: PositionedNode) => {
+    const lastChild = node.children?.at(-1);
+    if (node.type === "link" && lastChild && /^https?:\/\//i.test(node.url ?? "")) {
+      const from = lastChild.position?.end.offset;
+      const to = node.position?.end.offset;
+      if (from === undefined || to === undefined) throw new Error("link without offsets");
+      // An autolink's cut is empty, or its closing `>`, which isn't laid out either.
+      cuts.push([from, to]);
+      return;
+    }
+    node.children?.forEach(visit);
+  };
+  visit(linkDestinationParser.parse(text) as PositionedNode);
+  let kept = "";
+  let at = 0;
+  for (const [from, to] of cuts) {
+    kept += text.slice(at, from);
+    at = to;
+  }
+  return kept + text.slice(at);
 }
 
 /**
@@ -1126,12 +1292,111 @@ function PlainTextFallback({ text, className }: { text: string; className?: stri
 
 interface MarkdownNode {
   type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  value?: string;
   children?: MarkdownNode[];
 }
 
 interface MarkdownTextNode extends MarkdownNode {
   value?: string;
-  data?: { hName?: string };
+  data?: { hName?: string; hProperties?: Record<string, string> };
+  url?: string;
+  title?: string | null;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function personMentionTitle(marker: string, label: string): string {
+  return `${marker}${label}`;
+}
+
+/** Turn trusted roster and person forms into links for non-clickable mention chips. */
+function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+  const orderedForms = [...forms].sort((left, right) => right.form.length - left.form.length);
+  const labels = orderedForms.map((mention) => ({
+    mention,
+    pattern: new RegExp(`^${escapeRegExp(mention.form)}$`, "iu"),
+  }));
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}_@])@(${orderedForms
+      .map(({ form }) => escapeRegExp(form))
+      .join("|")})(?![\\p{L}\\p{N}_]|[.+@-]+[\\p{L}\\p{N}_])`,
+    "giu",
+  );
+  const mentionNodes = (value: string): MarkdownTextNode[] => {
+    const result: MarkdownTextNode[] = [];
+    let offset = 0;
+    for (const match of value.matchAll(pattern)) {
+      const index = match.index;
+      const form = match[1];
+      const candidates = form ? labels.filter((candidate) => candidate.pattern.test(form)) : [];
+      const roles = candidates.filter(({ mention }) => mention.roleId !== undefined);
+      if (index === undefined || roles.length > 1) continue;
+      const mention = (roles[0] ?? candidates[0])?.mention;
+      if (!mention) continue;
+      if (mention.roleId === null) continue;
+      const { label } = mention;
+      if (index > offset) result.push({ type: "text", value: value.slice(offset, index) });
+      result.push({
+        type: "link",
+        url: "#mention",
+        title: personMentionTitle(marker, String(forms.indexOf(mention))),
+        children: [{ type: "text", value: `@${label}` }],
+      });
+      offset = index + match[0].length;
+    }
+    if (offset < value.length) result.push({ type: "text", value: value.slice(offset) });
+    return result;
+  };
+  const visit = (node: MarkdownTextNode) => {
+    if (["code", "inlineCode", "link", "linkReference", "definition", "html"].includes(node.type))
+      return;
+    if (!node.children) return;
+    for (let index = 0; index < node.children.length; index += 1) {
+      const child = node.children[index] as MarkdownTextNode;
+      if (child.type === "text" && child.value?.includes("@")) {
+        const replacements = mentionNodes(child.value);
+        node.children.splice(index, 1, ...replacements);
+        index += replacements.length - 1;
+      } else {
+        visit(child);
+      }
+    }
+  };
+  return visit;
+}
+
+/** Hand trusted mention links to the person renderer after sanitizing strips custom attributes. */
+function rehypePersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+  const titles = new Map(
+    forms.map((mention, index) => [personMentionTitle(marker, String(index)), mention]),
+  );
+  const visit = (node: MarkdownNode) => {
+    if (node.tagName === "a") {
+      const title = node.properties?.title;
+      const mention = typeof title === "string" ? titles.get(title) : undefined;
+      const label = mention?.label;
+      const child = node.children?.[0] as MarkdownTextNode | undefined;
+      if (
+        label &&
+        node.properties?.href === "#mention" &&
+        node.children?.length === 1 &&
+        child?.type === "text" &&
+        child.value === `@${label}`
+      ) {
+        node.properties = {
+          [PERSON_MENTION_ATTRIBUTE]: label,
+          ...(mention?.roleId ? { [ROLE_MENTION_ATTRIBUTE]: mention.roleId } : {}),
+        };
+        return;
+      }
+    }
+    node.children?.forEach(visit);
+  };
+  return visit;
 }
 
 /** Tag the leading token in mdast, as sanitize strips classes from raw HTML. */
@@ -1165,9 +1430,10 @@ function remarkHtmlAsText() {
  * block rendering too, stripping `<pre>` and collapsing whitespace.
  *
  * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
- * instead of collapsing to spaces per CommonMark. Used for user bubbles,
- * where people type multi-line messages without blank-line paragraph
- * separators and expect their line breaks preserved. NOTE: Streamdown's
+ * instead of collapsing to spaces per CommonMark. Used for user bubbles
+ * (people type multi-line messages without blank-line paragraph separators)
+ * and assistant text (terminal-style harnesses emit •-bullet lines single-
+ * newline separated). NOTE: Streamdown's
  * `remarkPlugins` prop *replaces* its defaults rather than merging, so we
  * extend `defaultRemarkPlugins` (which carries remark-gfm) — passing
  * `[remarkBreaks]` alone would silently drop GFM tables / strikethrough.
@@ -1188,27 +1454,54 @@ export function FilePathAwareMessageResponse({
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
+  personMentions = NO_PERSON_MENTIONS,
+  roleMentions = NO_ROLE_MENTIONS,
+  components: componentOverrides,
+  rehypePluginsAfterSanitizing,
   ...props
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
   linkPullRequestRefs?: boolean;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
-  const components =
-    leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+  const mentionForms = useMemo(
+    () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
+    [roleMentions, personMentions],
+  );
+  const components = useMemo(() => {
+    const defaults =
+      leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+    return componentOverrides ? { ...defaults, ...componentOverrides } : defaults;
+  }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
+  const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
   const remarkPlugins = useMemo(
     () =>
-      breaks || literalHtml || linkPullRequestRefs || leadingCommand !== undefined
+      breaks ||
+      literalHtml ||
+      linkPullRequestRefs ||
+      mentionForms.length > 0 ||
+      leadingCommand !== undefined
         ? [
             ...Object.values(defaultRemarkPlugins),
             // Before the leading command split: PR splitting rebuilds text nodes, which
             // would drop its `kbd` tag, and its new nodes have no source position.
             ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
+            ...(mentionForms.length > 0
+              ? [
+                  [remarkPersonMentions, mentionForms, personMentionMarker] as [
+                    typeof remarkPersonMentions,
+                    readonly TicketMentionForm[],
+                    string,
+                  ],
+                ]
+              : []),
             ...(literalHtml ? [remarkHtmlAsText] : []),
             ...(leadingCommand !== undefined
               ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
@@ -1216,7 +1509,22 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, leadingCommand],
+    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
+  );
+  const finalRehypePlugins = useMemo(
+    () => [
+      ...(mentionForms.length > 0
+        ? [
+            [rehypePersonMentions, mentionForms, personMentionMarker] as [
+              typeof rehypePersonMentions,
+              readonly TicketMentionForm[],
+              string,
+            ],
+          ]
+        : []),
+      ...(rehypePluginsAfterSanitizing ?? []),
+    ],
+    [mentionForms, personMentionMarker, rehypePluginsAfterSanitizing],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -1237,9 +1545,11 @@ export function FilePathAwareMessageResponse({
   // stream) would lock the tab in the markdown pipeline + layout. Render it as
   // plain break-anywhere text instead. Both call sites (assistant text blocks
   // and the user bubble) flow through here, so this one guard covers both.
+  // It checks the throttled text, the exact string the renderer gets, so its
+  // parse runs at most once per throttle window.
   const pathological = useMemo(
-    () => isString && isPathologicalText(children as string),
-    [isString, children],
+    () => isString && isPathologicalText(throttledText),
+    [isString, throttledText],
   );
   if (pathological) {
     return <PlainTextFallback text={children as string} className={props.className} />;
@@ -1250,10 +1560,11 @@ export function FilePathAwareMessageResponse({
       <MessageResponse
         // Streamdown's memo ignores plugin changes, so a command published after
         // the first render needs a fresh tree.
-        key={leadingCommand}
+        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
         {...props}
         components={components}
         remarkPlugins={remarkPlugins}
+        rehypePluginsAfterSanitizing={finalRehypePlugins}
         markFileLinks
         // The shown text can trail the latest by one interval after the stream ends.
         isStreaming={isStreaming || throttledText !== normalizedText}
@@ -1280,12 +1591,30 @@ const PROSE_MARKDOWN_CLASS =
  * size, its line breaks stay, and raw HTML, such as a `<date>` placeholder,
  * shows as written.
  */
-export function ProseMarkdown({ children, className }: { children: string; className?: string }) {
+export function ProseMarkdown({
+  children,
+  className,
+  components,
+  allowWorkspaceImages,
+  personMentions,
+  roleMentions,
+}: {
+  children: string;
+  className?: string;
+  components?: React.ComponentProps<typeof MessageResponse>["components"];
+  allowWorkspaceImages?: boolean;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
+}) {
   return (
     <FilePathAwareMessageResponse
       mode="static"
       breaks
       literalHtml
+      components={components}
+      allowWorkspaceImages={allowWorkspaceImages}
+      personMentions={personMentions}
+      roleMentions={roleMentions}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}

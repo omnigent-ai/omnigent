@@ -111,6 +111,20 @@ class SharingPolicyProvider:
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
 
+    def level_in_transaction(
+        self, project: Project, user_id: str | None, *, session: Session
+    ) -> int | None:
+        """Retain the live sharing policy when a provider reuses a write transaction."""
+        reader = getattr(self.inner, "level_in_transaction", None)
+        level = (
+            reader(project, user_id, session=session)
+            if reader is not None
+            else self.inner.level(project, user_id)
+        )
+        if project.user_id == user_id:
+            return level
+        return self._project_level(level, factory_sharing_mode(self._state))
+
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF:

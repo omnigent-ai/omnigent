@@ -7,7 +7,7 @@ the panes on screen and the web chat is the agent's pane. A shell tab in the wor
 splits the same way, and its split shows as one strip entry that closes whole. With the flag
 off, the same session keeps the classic Terminal view. A divider drag saves its size on
 release, also when the macOS app drops the divider's pointer capture just before it. With
-floating panes, each pane is a card whose move handle shows on hover and lifts it as it's
+floating panes, each pane is a card whose title shows as its grip on hover and lifts it as it's
 dragged.
 
 The session is terminal-first (``omnigent.ui = terminal``), so the runner starts the agent's
@@ -509,12 +509,12 @@ def test_flag_off_keeps_the_classic_terminal_view(
     expect(_header_splits(page)).to_have_count(2, timeout=30_000)
 
 
-def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
+def test_a_floating_pane_shows_its_title_grip_on_hover_and_lifts_when_pressed(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """Between floating panes the gap draws no resize line, only the cursor. A pane's move handle
-    shows while the pointer is over its row; pressing the row lifts the pane, through the drag,
-    and the drop sets it down on the other side."""
+    """Between floating panes the gap draws no resize line, only the cursor. A pane's title is its
+    grip: over it, it shows as a pill with the move icon; pressing it lifts the pane, through the
+    drag, and the drop sets it down on the other side."""
     base_url, session_id = panes_session
     _open(page, base_url, session_id, floating=True)
     expect(page.locator(".app-shell[data-floating-panes]")).to_have_count(1)
@@ -532,10 +532,12 @@ def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
     shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})").first
     agent_pane = panes.locator(_AGENT_PANE).first
     strip = shell_pane.locator("[data-pane-strip]")
-    handle = strip.locator("[data-pane-strip-drag-handle]")
+    grip = strip.locator("[data-pane-strip-grip]")
+    move_icon = grip.locator("[data-pane-strip-grip-icon]")
     held = panes.locator("[data-pane-held]")
     page.mouse.move(5, 5)
-    expect(handle).to_have_css("opacity", "0")
+    expect(move_icon).to_be_hidden()
+    expect(strip.locator("[data-pane-strip-drag-handle]")).to_have_count(0)
 
     # The gap between the cards resizes by its cursor alone, as the sidebars' edges do.
     divider = page.get_by_test_id("terminal-split-divider")
@@ -543,10 +545,13 @@ def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
     expect(divider).to_have_css("cursor", "col-resize")
     expect(divider.locator("> div")).to_have_css("background-color", "rgba(0, 0, 0, 0)")
 
-    box = strip.bounding_box()
+    # Over the title, its grip, the title shows as a pill with the move icon.
+    box = grip.bounding_box()
     assert box is not None
     page.mouse.move(box["x"] + 10, box["y"] + box["height"] / 2)
-    expect(handle).to_have_css("opacity", "1")
+    expect(move_icon).to_be_visible()
+    expect(grip).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    expect(strip).to_have_css("cursor", "grab")
     expect(held).to_have_count(0)
 
     # Pressed, not yet moved: the pane lifts.
@@ -590,6 +595,135 @@ def test_a_lone_floating_pane_keeps_one_toolbar_row_once_its_split_closes(
     expect(lone_row.get_by_role("button", name=re.compile("^Split right"))).to_be_visible()
     expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
     expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
+
+
+def _hover_grip(page: Page, row: Locator) -> Locator:
+    """Hover `row`'s title, its grip; return the grip."""
+    grip = row.locator("[data-pane-strip-grip]")
+    box = grip.bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + 8, box["y"] + box["height"] / 2)
+    return grip
+
+
+def _narrow_to_its_stop(page: Page, panes: Locator, pane: Locator) -> None:
+    """Step the split's divider toward `pane` with the arrow keys until it stops narrowing."""
+    divider = panes.get_by_test_id("terminal-split-divider")
+    divider_box, pane_box = divider.bounding_box(), pane.bounding_box()
+    assert divider_box is not None and pane_box is not None
+    key = "ArrowRight" if pane_box["x"] > divider_box["x"] else "ArrowLeft"
+    divider.focus()
+
+    def width() -> float:
+        page.evaluate(_TWO_FRAMES)
+        box = pane.bounding_box()
+        assert box is not None
+        return box["width"]
+
+    widths = [width()]
+    for _ in range(60):
+        page.keyboard.press(key)
+        widths.append(width())
+        if len(widths) > 3 and widths[-1] == widths[-2] == widths[-3]:
+            return
+    raise AssertionError(f"the pane kept narrowing: {widths[-5:]}")
+
+
+@pytest.mark.parametrize("floating", [True, False], ids=["floating", "flush"])
+def test_a_split_panes_title_is_its_drag_grip_clear_of_its_tasks(
+    page: Page, panes_session: tuple[str, str], floating: bool
+) -> None:
+    """A lone pane's title is no grip. In a split, hovering a pane's title shows it as the grip,
+    a pill with the move icon, with no placeholder over the rest of the row: the chat pane's task
+    preview stays clear. Dragged by its title, the pane moves. At the divider's stop the row hides
+    its name, and its icon stays the grip, with the switch still inside the row."""
+    base_url, session_id = panes_session
+    layout = "floating" if floating else "flush"
+    _open(page, base_url, session_id, floating=floating)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    # Alone, the pane can't move: its title is plain.
+    lone_row = panes.locator("[data-pane-strip]")
+    lone_row.hover()
+    expect(lone_row.locator("[data-pane-strip-grip]")).to_have_count(0)
+    _capture_both_schemes(page, f"title-grip-lone-{layout}")
+
+    _split_from(page, panes, agent)
+    _select_view(page, "chat")
+    expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
+    preview = page.get_by_test_id("tasks-preview")
+    _publish_until(base_url, session_id, _PLAN, lambda: expect(preview).to_be_visible())
+    chat_row = panes.get_by_role("toolbar", name="Chat pane", exact=True)
+    expect(chat_row.get_by_test_id("tasks-preview")).to_be_visible()
+
+    grip = _hover_grip(page, chat_row)
+    move_icon = grip.locator("[data-pane-strip-grip-icon]")
+    expect(move_icon).to_be_visible()
+    expect(grip).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    expect(chat_row).to_have_css("cursor", "grab")
+    expect(chat_row.locator("[data-pane-strip-drag-handle]")).to_have_count(0)
+    # The grip is the title alone, clear of the task preview after it.
+    grip_box, preview_box = grip.bounding_box(), preview.bounding_box()
+    assert grip_box is not None and preview_box is not None
+    assert grip_box["x"] + grip_box["width"] <= preview_box["x"], (grip_box, preview_box)
+    _capture_both_schemes(page, f"title-grip-split-chat-{layout}")
+    # Off the title, the pill and the move icon go.
+    preview_middle_y = preview_box["y"] + preview_box["height"] / 2
+    page.mouse.move(preview_box["x"] + preview_box["width"] + 30, preview_middle_y)
+    expect(move_icon).to_be_hidden()
+    expect(chat_row).not_to_have_css("cursor", "grab")
+
+    # Dragged by its title onto the shell's right half, the chat pane moves there.
+    shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})").first
+    grip = _hover_grip(page, chat_row)
+    page.mouse.down()
+    held = panes.locator("[data-pane-held]")
+    expect(held).to_have_count(1)
+    expect(move_icon).to_be_visible()
+    shell_box = shell_pane.bounding_box()
+    assert shell_box is not None
+    grip_box = grip.bounding_box()
+    assert grip_box is not None
+    page.mouse.move(grip_box["x"] + 40, grip_box["y"] + grip_box["height"] / 2, steps=4)
+    page.mouse.move(
+        shell_box["x"] + shell_box["width"] - 20,
+        shell_box["y"] + shell_box["height"] / 2,
+        steps=8,
+    )
+    expect(page.locator("[data-pane-drop]")).to_have_count(1)
+    _capture_both_schemes(page, f"title-grip-dragging-{layout}")
+    page.mouse.up()
+    expect(held).to_have_count(0)
+    page.wait_for_function(
+        "el => parseFloat(el.style.left) === 0", arg=shell_pane.element_handle(), timeout=15_000
+    )
+
+    # At its least width the chat pane's row hides its name, but its icon stays its grip, clear
+    # of the task preview and the switch.
+    agent_pane = panes.locator(_AGENT_PANE)
+    _narrow_to_its_stop(page, panes, agent_pane)
+    expect(chat_row).to_have_attribute("data-pane-strip-compact", "")
+    expect(chat_row.get_by_test_id("tasks-preview")).to_be_visible()
+    switch = chat_row.get_by_role("group", name="Switch between chat and terminal")
+    expect(switch).to_be_visible()
+    # The icon grip takes its room from the row without pushing the switch out of it.
+    switch_box, narrow_row = switch.bounding_box(), chat_row.bounding_box()
+    assert switch_box is not None and narrow_row is not None
+    assert switch_box["x"] + switch_box["width"] <= narrow_row["x"] + narrow_row["width"], (
+        switch_box,
+        narrow_row,
+    )
+    grip = _hover_grip(page, chat_row)
+    expect(move_icon).to_be_visible()
+    grip_box, narrow_preview = grip.bounding_box(), preview.bounding_box()
+    assert grip_box is not None and narrow_preview is not None
+    assert grip_box["x"] + grip_box["width"] <= narrow_preview["x"], (grip_box, narrow_preview)
+    _capture_both_schemes(page, f"title-grip-narrowest-{layout}")
+    page.mouse.down()
+    expect(held).to_have_count(1)
+    page.mouse.up()
+    expect(held).to_have_count(0)
 
 
 def _expect_tasks_before_the_switch(row: Locator) -> None:
@@ -801,7 +935,7 @@ def test_a_split_resizes_through_a_whole_drag(
     expect(divider).to_have_attribute("aria-valuenow", str(math.floor(saved * 100 + 0.5)))
 
 
-# Floating panes: an exiting shell and a pane row's move band.
+# Floating panes: an exiting shell and a pane row's title grip.
 
 _WIDE_DESKTOP = {"width": 2200, "height": 900}
 
@@ -845,11 +979,11 @@ def _capture_both_schemes(page: Page, name: str) -> None:
     page.emulate_media(color_scheme="light")
 
 
-def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
+def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_title(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """A double-click on a pane's toolbar away from its handle maximizes the pane without lifting
-    it; a double-click in the band around the handle, which moves the pane, maximizes nothing."""
+    """A double-click on a pane's toolbar away from its title maximizes the pane without lifting
+    it; a double-click on the title, the grip that moves the pane, maximizes nothing."""
     page.emulate_media(color_scheme="light")
     base_url, session_id = panes_session
     _open(page, base_url, session_id, floating=True)
@@ -863,6 +997,9 @@ def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
     box = strip.bounding_box()
     assert box is not None
     middle_x, middle_y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    grip_box = strip.locator("[data-pane-strip-grip]").bounding_box()
+    assert grip_box is not None
+    grip_x = grip_box["x"] + 8
     # Any press that lifts the pane, however brief, stays in the record.
     page.evaluate(
         """() => {
@@ -876,15 +1013,15 @@ def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
       });
     }"""
     )
-    page.mouse.move(middle_x, middle_y)
-    _capture_both_schemes(page, "pane-move-band")
+    page.mouse.move(grip_x, middle_y)
+    _capture_both_schemes(page, "pane-title-grip")
 
-    page.mouse.dblclick(middle_x, middle_y)
+    page.mouse.dblclick(grip_x, middle_y)
     page.evaluate(_TWO_FRAMES)
     expect(panes.locator("[data-pane-zoomed]")).to_have_count(0)
     page.evaluate("window.__lifted = false")
 
-    page.mouse.dblclick(box["x"] + box["width"] - 140, middle_y)
+    page.mouse.dblclick(middle_x, middle_y)
     expect(panes.locator("[data-pane-zoomed]")).to_have_count(1, timeout=10_000)
     assert page.evaluate("window.__lifted") is False
     _capture_both_schemes(page, "pane-maximized")

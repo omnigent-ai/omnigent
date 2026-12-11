@@ -37,6 +37,7 @@ import type {
   PullRequestDetailsState,
   PullRequestPreview,
 } from "./detailsLayout";
+import { PullRequestBranchRow } from "./PullRequestBranchRow";
 import { PullRequestStackCard } from "./PullRequestStack";
 import { type PullRequestStackView, useListedStack } from "./usePullRequestStack";
 import { MERGE_SECTION_ATTRIBUTE } from "./PullRequestMergeStatusBadge";
@@ -101,19 +102,8 @@ export function PullRequestSummarySlot({
   );
 }
 
-function BranchChip({ name, title }: { name: string; title?: string }) {
-  return (
-    <code
-      title={title ?? name}
-      className="max-w-full min-w-0 truncate rounded-md bg-muted px-2 py-0.5 font-mono text-ui text-foreground"
-    >
-      {name}
-    </code>
-  );
-}
-
 function PullRequestTitleBlock({ state }: { state: PullRequestDetailsState }) {
-  const { pr, files, lineTotals } = state;
+  const { pr, lineTotals } = state;
   return (
     <div className="space-y-2">
       <PullRequestTitle
@@ -127,26 +117,13 @@ function PullRequestTitleBlock({ state }: { state: PullRequestDetailsState }) {
       />
       {pr.author && <p className="text-ui text-muted-foreground">Opened by {pr.author}</p>}
       {/* The branches and the size of the change; where it's read is in the header. */}
-      <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pt-1 text-ui text-muted-foreground">
-        {pr.headRef && (
-          <span className="flex max-w-full min-w-0 items-center gap-2">
-            <BranchChip name={pr.headRef} />
-            <span aria-label="into">→</span>
-            <BranchChip name={pr.baseRef ?? "its base branch"} title={pr.baseRef ?? undefined} />
-          </span>
-        )}
-        {files && (
-          <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
-            <span>{files.length === 1 ? "1 file" : `${files.length} files`}</span>
-            {lineTotals && (
-              <>
-                <span className="font-semibold text-status-green">+{lineTotals.added}</span>
-                <span className="font-semibold text-status-red">−{lineTotals.removed}</span>
-              </>
-            )}
-          </span>
-        )}
-      </p>
+      <PullRequestBranchRow
+        repository={state.repository}
+        headRef={pr.headRef}
+        baseRef={pr.baseRef}
+        headRepositoryUrl={pr.headRepositoryUrl}
+        lineTotals={lineTotals}
+      />
     </div>
   );
 }

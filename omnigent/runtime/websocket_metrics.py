@@ -8,9 +8,10 @@ from typing import Literal, Protocol
 
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.util.types import Attributes
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from omnigent.runtime.telemetry import telemetry_enabled
+from omnigent.util.http_retry import parse_retry_after, rate_limit_close_hint
 
 _logger = logging.getLogger(__name__)
 
@@ -102,6 +103,24 @@ def websocket_close_reason(error: BaseException | None) -> str | None:
     if isinstance(direct, str) and direct:
         return direct
     return None
+
+
+def websocket_rate_limit_hint(error: BaseException | None) -> tuple[bool, float | None]:
+    """Return whether *error* is a server rate limit, and the wait the server asked for.
+
+    :param error: The failure that ended a WebSocket attempt, or ``None``.
+    :returns: ``(True, seconds)`` for an HTTP 429 upgrade rejection (``Retry-After``)
+        or a 1013 close with a rate-limit JSON reason (``retry_after_s``), with
+        ``None`` seconds when the server sent no usable hint; ``(False, None)``
+        otherwise.
+    """
+    if isinstance(error, InvalidStatus) and error.response.status_code == 429:
+        # A repeated header is legal on the wire; the first value wins.
+        values = error.response.headers.get_all("Retry-After")
+        return True, parse_retry_after(values[0] if values else None)
+    if websocket_close_code(error) == 1013:
+        return rate_limit_close_hint(websocket_close_reason(error))
+    return False, None
 
 
 def classify_disconnect_reason(

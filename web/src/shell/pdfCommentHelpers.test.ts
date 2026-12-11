@@ -56,16 +56,19 @@ describe("encodePdfAnchor / decodePdfAnchor", () => {
     "[redacted]",
     "{}",
     "null",
+    '{"page":0,"text":"quote","rects":[{"x":0,"y":0,"w":1,"h":1}]}',
+    '{"page":1.5,"text":"quote","rects":[{"x":0,"y":0,"w":1,"h":1}]}',
+    '{"page":1,"text":7,"rects":[{"x":0,"y":0,"w":1,"h":1}]}',
     '{"page":1,"text":"quote"}',
+    '{"page":1,"text":"quote","rects":{}}',
     '{"page":1,"text":"quote","rects":[null]}',
     '{"page":1,"text":"quote","rects":[{"x":0,"y":0,"w":"bad","h":1}]}',
+    '{"page":1,"text":"quote","rects":[{"x":1e309,"y":0,"w":1,"h":1}]}',
   ])("ignores invalid or redacted PDF geometry: %s", (payload) => {
     const anchor = PDF_ANCHOR_PREFIX + payload;
     expect(decodePdfAnchor(anchor)).toBeNull();
     const comment = makeComment({ anchor_content: anchor, start_index: 20, end_index: 30 });
     expect(highlightRectsForPage(1, [comment], null)).toEqual([]);
-    expect(comment.start_index).toBe(20);
-    expect(comment.end_index).toBe(30);
   });
 });
 

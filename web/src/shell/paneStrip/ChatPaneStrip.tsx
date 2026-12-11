@@ -8,7 +8,7 @@ import { PaneTitleStrip, type PaneStripPane } from "./PaneTitleStrip";
 import type { PaneStripLayout } from "./paneStripLayout";
 
 // Compact hides the icon and keeps the name for screen readers.
-const ALONE_LAYOUT: PaneStripLayout = { compact: true, actions: 0, title: false };
+const ALONE_LAYOUT: PaneStripLayout = { compact: true, actions: 0, title: false, icon: false };
 
 export function ChatPaneStrip({ conversationId }: { conversationId: string }) {
   const viewToggleHostRef = useChatPaneViewToggleHostRef(conversationId);

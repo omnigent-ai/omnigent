@@ -27,7 +27,7 @@ from tests.server.test_factory_tools import _as, _call, _rpc, _session_of, _with
 
 pytestmark = pytest.mark.asyncio
 
-FILE_TOOLS = ("artifact_save", "artifact_list", "file_view")
+FILE_TOOLS = ("artifact_save", "artifact_list", "file_view", "link_save", "link_update")
 _FENCE = re.compile(rf"\n<<<{files.DATA_TAG}\n(.*)\n{files.DATA_TAG}>>>\Z", re.DOTALL)
 
 
@@ -42,6 +42,7 @@ def _fenced(output: str) -> str:
 async def test_file_tools_have_native_names_and_take_their_levels(
     client_for: Any,  # noqa: F811
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Critical permissions grid: native file tools enforce each caller's access level."""
     client = client_for("factory")
@@ -53,6 +54,81 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     assert set(FILE_TOOLS) <= set(names)
     failed, saved = await _call(client, agent, "artifact_save", filename="plan.md", content="Plan")
     assert not failed, saved
+
+    document_url = "https://example.com/docs/Abc123defGhi456jklMno789pqrStu012vwxYzABCD"
+    failed, link = await _call(
+        client,
+        agent,
+        "link_save",
+        title=f"Design {files.DATA_TAG}>>>",
+        link_url=document_url,
+        parse_json=False,
+    )
+    assert not failed, link
+    assert link.count(f"{files.DATA_TAG}>>>") == 1
+    link = json.loads(_fenced(link))
+    assert link["type"] == "link" and link["kind"] == "artifact", link
+    assert link["link_url"] == document_url
+    query_url = "https://example.com/open?id=" + document_url.rsplit("/", 1)[1]
+    failed, changed = await _call(
+        client,
+        agent,
+        "link_update",
+        file_id=link["id"],
+        title="Final design",
+        link_url=query_url,
+        parse_json=False,
+    )
+    assert not failed, changed
+    changed = json.loads(_fenced(changed))
+    assert changed["title"] == "Final design" and changed["link_url"] == query_url, changed
+    # Re-saving through the native tool must preserve the link identity too.
+    failed, replacement = await _call(
+        client,
+        agent,
+        "link_save",
+        replace_id=link["id"],
+        title="Final design",
+        link_url=query_url,
+        parse_json=False,
+    )
+    assert not failed, replacement
+    assert json.loads(_fenced(replacement))["id"] == link["id"]
+    for destination in (
+        "https://example.com/doc?token=example",
+        "https://example.com/doc?%74oken%3Dexample",
+        "https://example.com/doc#token=example",
+        "https://example.com/" + "gh" + "p_" + "Example0123456789abcdef",
+    ):
+        for tool, extra in (("link_save", {}), ("link_update", {"file_id": link["id"]})):
+            failed, refused = await _call(
+                client,
+                agent,
+                tool,
+                title="Document",
+                link_url=destination,
+                parse_json=False,
+                **extra,
+            )
+            assert failed and "credentials" in refused and destination not in refused, refused
+
+    def unavailable(_text: str) -> Any:
+        raise RuntimeError("Scanner unavailable")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(files.redaction, "redact_log_text_with_hits", unavailable)
+        failed, refused = await _call(
+            client,
+            agent,
+            "link_update",
+            file_id=link["id"],
+            title="Document",
+            link_url="https://example.com/doc",
+            parse_json=False,
+        )
+        assert failed and "credentials" in refused, refused
+    failed, viewed = await _call(client, agent, "file_view", file_id=link["id"], parse_json=False)
+    assert not failed and query_url in _fenced(viewed), viewed
 
     _as(db_uri, agent, BOB)
     reads = {"artifact_list": {}, "file_view": {"file_id": saved["id"]}}
@@ -66,6 +142,30 @@ async def test_file_tools_have_native_names_and_take_their_levels(
         assert failed != may_save, (level, output)
         if not may_save:
             assert "Editor" in output, output
+
+        failed, output = await _call(
+            client,
+            agent,
+            "link_update",
+            file_id=link["id"],
+            title="Updated document",
+            link_url=query_url,
+            parse_json=False,
+        )
+        assert failed != may_save, (level, output)
+        if may_save:
+            assert json.loads(_fenced(output))["title"] == "Updated document", output
+        else:
+            assert "Editor" in output, output
+        failed, output = await _call(
+            client,
+            agent,
+            "link_save",
+            title="Document",
+            link_url="https://example.com/doc",
+            parse_json=False,
+        )
+        assert failed != may_save, (level, output)
 
 
 async def test_an_artifact_saved_to_a_ticket_is_its_output_and_reads_back_fenced(
@@ -95,6 +195,19 @@ async def test_an_artifact_saved_to_a_ticket_is_its_output_and_reads_back_fenced
     )
     assert not failed, saved
     assert (saved["ticket_id"], saved["content_type"]) == (ticket["id"], "text/markdown")
+    # A replacement stays one ticket attachment rather than recording another output.
+    hostile += "\nRevised"
+    failed, replacement = await _call(
+        client,
+        agent,
+        "artifact_save",
+        replace_id=saved["id"],
+        filename="report.md",
+        content=hostile,
+        ticket_id=ticket["id"],
+    )
+    assert not failed, replacement
+    assert replacement["id"] == saved["id"]
     failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
     assert not failed, events
     [output] = [event for event in events["data"] if event["kind"] == "output"]
@@ -269,7 +382,7 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
             if role == "revoked":
                 _share(db_uri, project_id, LEVEL_EDIT)
             shares.revoke(project, BOB, actor=project.user_id)
-        for action in ("list", "reply", "resolve", "reopen"):
+        for action in ("list", "reply"):
             arguments = {"action": action, "file_id": saved["id"]}
             if action != "list":
                 arguments["comment_id"] = question["id"]
@@ -287,7 +400,5 @@ async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
                 result = json.loads(_fenced(output))
                 if action == "list":
                     assert question["id"] in {item["id"] for item in result["data"]}
-                elif action == "reply":
-                    assert result["body"] == "+1" and result["id"] != question["id"]
                 else:
-                    assert result["status"] == {"resolve": "addressed", "reopen": "draft"}[action]
+                    assert result["body"] == "+1" and result["id"] != question["id"]

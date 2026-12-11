@@ -20,11 +20,13 @@ import { WIRE_STREAMED_ROW, wireListRow } from "@/test/sessionListWire";
 
 const socket = vi.hoisted(() => ({
   start: vi.fn(),
+  refreshRouting: vi.fn(),
   listeners: new Set<(frame: SessionUpdatesFrame) => void>(),
 }));
 vi.mock("@/lib/sessionUpdatesSocket", () => ({
   sessionUpdatesSocket: {
     start: () => socket.start(),
+    refreshRouting: () => socket.refreshRouting(),
     stop: vi.fn(),
     setWatched: vi.fn(),
     subscribe: (listener: (frame: SessionUpdatesFrame) => void) => {
@@ -76,6 +78,7 @@ beforeEach(() => {
   localStorage.clear();
   ownListUp = false;
   socket.start.mockClear();
+  socket.refreshRouting.mockClear();
   client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0, gcTime: Infinity } } });
   seedSavedSessionList("alice", [row("saved", "host_saved")]);
   vi.stubGlobal("fetch", fetchMock);
@@ -90,19 +93,21 @@ afterEach(() => {
   localStorage.clear();
 });
 
-it("starts session updates and picks their host only from a fetched list", async () => {
+it("starts session updates without the list but picks their host only from a fetched list", async () => {
   const { result } = renderHook(useSidebarData, { wrapper });
   await waitFor(() => expect(result.current.mine.isError).toBe(true));
   const listed = () => result.current.sessionList.mine.data?.pages[0].data.map((item) => item.id);
   expect(listed()).toEqual(["saved"]);
-  expect(socket.start).not.toHaveBeenCalled();
+  expect(socket.start).toHaveBeenCalledOnce();
+  expect(socket.refreshRouting).not.toHaveBeenCalled();
   expect(isModalHostResolved()).toBe(false);
 
   ownListUp = true;
   await act(async () => {
     await result.current.mine.refetch();
   });
-  await waitFor(() => expect(socket.start).toHaveBeenCalledOnce());
+  await waitFor(() => expect(socket.refreshRouting).toHaveBeenCalledOnce());
+  expect(socket.start).toHaveBeenCalledOnce();
   expect(modalHostId()).toBe("host_live");
   expect(result.current.mine.savedData).toBeUndefined();
   expect(listed()).toEqual(["live"]);

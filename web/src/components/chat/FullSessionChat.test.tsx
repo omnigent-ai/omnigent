@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SandboxStatus } from "@/lib/types";
+import type * as PermissionsModule from "@/hooks/usePermissions";
 import type * as ChatStoreModule from "@/store/chatStore";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -14,14 +15,19 @@ vi.mock("@/store/chatStore", async (importOriginal) => ({
   ...(await importOriginal<typeof ChatStoreModule>()),
   ensureConversationStreamed: vi.fn().mockResolvedValue(undefined),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (id: string | null) => ({
     session: id ? { id, labels: {} } : null,
     isLoading: false,
     error: null,
   }),
 }));
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => true }));
+vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
+  ...(await importOriginal<typeof PermissionsModule>()),
+  useCanEdit: () => true,
+}));
 
 const SESSION = "c".repeat(32);
 const FIRST_MESSAGE = "Help me design the reusable workflow.";

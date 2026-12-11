@@ -64,6 +64,8 @@ def literal(text: str) -> KeyPart:
 GIT_SHA = external_id("git_sha", "[0-9a-f]{40}", "0123456789abcdef0123456789abcdef01234567")
 SLACK_ID = external_id("slack_id", "[A-Z0-9]{1,32}", "C0123456789")
 SLACK_TS = external_id("slack_ts", r"[0-9]{1,12}\.[0-9]{1,8}", "1700000000.000100")
+#: Top-level hourly reply markers use this non-numeric thread component, never a Slack timestamp.
+SLACK_TOP_LEVEL = "top-level"
 #: A session id in its public form, kept as an opaque token and never parsed.
 SESSION_ID = external_id("session_id", "[0-9A-Za-z_-]{1,64}", "0e5d2c9a7b8f4e3d9c1a2b3c4d5e6f70")
 
@@ -237,6 +239,7 @@ DOC_KINDS: dict[str, DocKind] = {
         key=one_of(
             key_format(literal("r"), REPLY_ID),
             key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
+            key_format(HOUR, SLACK_ID, literal(SLACK_TOP_LEVEL), REPLY_ID),
         ),
         ttl_days=30,
     ),

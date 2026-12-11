@@ -1,4 +1,4 @@
-"""Ordinary messages between independent sessions owned by the same user."""
+"""Ordinary messages to owned or directly edit-shared sessions."""
 
 from typing import Any
 
@@ -26,7 +26,8 @@ class SysSessionMessageTool(Tool):
     @classmethod
     def description(cls) -> str:
         return (
-            "Send a message to another session the user owns. Use it only when the user "
+            "Send a message to another session the user owns or that was shared directly "
+            "with them with edit access or higher. Use it only when the user "
             "explicitly asks, directly or in their instructions. For your own subagents, "
             "use sys_session_send. The receiver sees it as a user message from your "
             "session ID, so make it self-contained. Replies are not forwarded; read them "

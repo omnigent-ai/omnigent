@@ -1,31 +1,45 @@
-"""Small helpers shared by the beta store and worker tests."""
+"""Shared clocks and direct row inspection support the remaining beta contracts."""
 
 from __future__ import annotations
 
-import json
-import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
-from urllib.parse import urlsplit
 
-import pytest
 import sqlalchemy as sa
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
-from omnigent.db.compression import decode
+from omnigent.db.db_models import SqlScheduledTaskShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
-from omnigent.entities import Project
+from omnigent.factory.beta import kinds
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from omnigent.stores.session_pull_request_store import (
-    FetchedState,
-    PullRequestReport,
-    SessionPullRequestStore,
-)
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1_800_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _docs(db_uri: str, project: str, kind: int, workspace: int = 0) -> dict[bytes, Any]:
+    """A project's stored documents of one kind code, by key: ``(payload, expires_day)``."""
+    docs = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).connect() as connection:
+        rows = connection.execute(
+            sa.select(docs.doc_key, docs.payload, docs.expires_day).where(
+                docs.workspace_id == workspace, docs.project_id == project, docs.kind == kind
+            )
+        )
+        return {row.doc_key: (row.payload, row.expires_day) for row in rows}
+
+
+COUNTS = {"sha": "a" * 40, "added": 3, "removed": 1, "raw_added": 5, "raw_removed": 2, "files": 2}
 
 
 @contextmanager
@@ -46,172 +60,6 @@ def opt_in_runtime(
         yield factory
     finally:
         factory.close()
-
-
-class FakeClock:
-    def __init__(self) -> None:
-        self.now = 1_800_000_000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-def record_doc_reads(
-    store: SqlAlchemyBetaFactoryStore, monkeypatch: pytest.MonkeyPatch
-) -> list[int]:
-    """Record how many rows each ``list_docs`` call on *store* fetches from the database.
-
-    The store reads one row past the requested limit to see whether another page
-    follows, so a call that returns a next cursor has fetched its limit and one row more.
-    Terminal pages also count rows whose envelopes could not be read.
-    """
-    reads: list[int] = []
-    original = store.list_docs
-
-    def record(*args: Any, **kwargs: Any) -> Any:
-        page = original(*args, **kwargs)
-        reads.append(
-            kwargs["limit"] + 1
-            if page.next_cursor is not None
-            else len(page.items) + page.unreadable
-        )
-        return page
-
-    monkeypatch.setattr(store, "list_docs", record)
-    return reads
-
-
-def _docs(db_uri: str, project: str, kind: int, workspace: int = 0) -> dict[bytes, Any]:
-    """A project's stored documents of one kind code, by key: ``(payload, expires_day)``."""
-    docs = SqlBetaFactoryDoc
-    with get_or_create_engine(db_uri).connect() as connection:
-        rows = connection.execute(
-            sa.select(docs.doc_key, docs.payload, docs.expires_day).where(
-                docs.workspace_id == workspace, docs.project_id == project, docs.kind == kind
-            )
-        )
-        return {row.doc_key: (row.payload, row.expires_day) for row in rows}
-
-
-@contextmanager
-def _statements(engines: list[sa.Engine]) -> Iterator[list[str]]:
-    """Record the SQL each engine runs inside the ``with`` block."""
-    statements: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement)
-
-    for engine in engines:
-        sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        yield statements
-    finally:
-        for engine in engines:
-            sa.event.remove(engine, "before_cursor_execute", record)
-
-
-def _cipher_down(patch: pytest.MonkeyPatch, cipher: Any, what: str) -> None:
-    """Make *cipher* unreachable for every ``"decrypt"``, for a ``"counter"``'s decrypt
-    only, or for every ``"encrypt"``."""
-    decrypt = cipher.decrypt
-
-    def refuse(*_args: Any) -> Any:
-        raise RuntimeError("the key service is down")
-
-    def refuse_counters(metadata: dict[str, str], ciphertext: bytes) -> bytes:
-        framed = decrypt(metadata, ciphertext)
-        try:
-            payload = json.loads(decode(framed) or "")
-        except ValueError:
-            # Text, not a JSON payload.
-            return framed
-        # The store's counters are the only payloads of this shape.
-        if isinstance(payload, dict) and payload.keys() == {"v", "n"}:
-            refuse()
-        return framed
-
-    if what == "encrypt":
-        patch.setattr(cipher, "encrypt", refuse)
-    else:
-        patch.setattr(cipher, "decrypt", refuse if what == "decrypt" else refuse_counters)
-
-
-URL = "https://example.com/team/repo/pull/7"
-COUNTS = {"sha": "a" * 40, "added": 3, "removed": 1, "raw_added": 5, "raw_removed": 2, "files": 2}
-
-
-def _project(runtime: FactoryRuntime, project: str) -> Project:
-    result = runtime.project(project)
-    assert result is not None
-    return result
-
-
-def _session(
-    runtime: FactoryRuntime,
-    project: str,
-    url: str = URL,
-    *,
-    relationship: str = "created",
-    state: str = "MERGED",
-    workspace: str | None = None,
-    parent_conversation_id: str | None = None,
-) -> str:
-    conversations = runtime.conversation_store
-    assert conversations is not None
-    session = conversations.create_conversation(
-        conversation_id=uuid.uuid4().hex,
-        workspace=workspace,
-        parent_conversation_id=parent_conversation_id,
-    )
-    conversations.set_conversation_project(session.id, project)
-    prs = SessionPullRequestStore(conversations.storage_location)
-    host = urlsplit(url).hostname
-    assert host is not None
-    report = PullRequestReport(url, "github", host, "team/repo", 7, relationship, 1, 2)
-    prs.apply_report(
-        session.id,
-        [report],
-        fetched=FetchedState(url, 7, state, False),
-        requested_at=10,
-        complete=True,
-    )
-    return session.id
-
-
-def finish_pr_refresh(runtime: Any, project: Any) -> dict[str, Any]:
-    """Drive explicit steps for scenarios that assert a finished snapshot."""
-    from omnigent.factory.beta.pr_metrics import refresh
-
-    for _ in range(20_000):
-        result = refresh(runtime, project)
-        if result["complete"]:
-            return runtime.beta.get_doc(project.id, "merged_prs_refresh", "refresh").payload
-    raise AssertionError("The bounded PR build did not finish")
-
-
-def snapshot_key(store: Any, project: str, key: str) -> str:
-    """Address a PR row in the served generation, or the first building generation."""
-    if ":" in key:
-        return key
-    head = store.get_doc(project, "merged_prs_refresh", "refresh")
-    assert head is not None
-    generation = head.payload.get("generation") or head.payload["building_generation"]
-    return f"{generation}:{key}"
-
-
-def snapshot_page(store: Any, project: str, **kwargs: Any) -> Any:
-    """Inspect one physical page of the served snapshot without mixing generations."""
-    prefix = snapshot_key(store, project, "")
-    return store.list_docs(project, "merged_prs", prefix=prefix, **kwargs)
-
-
-async def finish_http_pr_refresh(client: Any, url: str, **kwargs: Any) -> Any:
-    """Drive explicit HTTP steps in scenarios that inspect a completed snapshot."""
-    for _ in range(20_000):
-        response = await client.post(url, **kwargs)
-        if response.status_code != 200 or not response.json()["building"]:
-            return response
-    raise AssertionError("The bounded PR build did not finish")
 
 
 @contextmanager
@@ -309,3 +157,30 @@ def recorded_build_budget(engines: list[Any]) -> Iterator[dict[str, int]]:
     finally:
         for engine in unique:
             sa.event.remove(engine, "before_cursor_execute", record)
+
+
+def _damage(db_uri: str, scope: str, kind: str, payload: dict[str, Any] | None = None) -> None:
+    """Replace the payloads of *scope*'s *kind* documents with *payload*, or with bytes
+    no reader can open."""
+    docs = SqlBetaFactoryDoc
+    damaged = payload or sa.literal(b"\x01\x00not a compression frame", sa.LargeBinary)
+    with get_or_create_engine(db_uri).begin() as connection:
+        changed = connection.execute(
+            sa.update(docs)
+            .where(docs.project_id == scope, docs.kind == kinds.DOC_KINDS[kind].code)
+            .values(payload=damaged)
+        )
+        assert changed.rowcount
+
+
+def seed_legacy_manager_grant(permissions: Any, task_id: str, user_id: str, level: int) -> None:
+    """Seed persisted legacy grants: the current grant API refuses to share managers."""
+    with permissions._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlScheduledTaskShare).values(
+                workspace_id=current_workspace_id(),
+                scheduled_task_id=task_id,
+                user_id=user_id,
+                level=level,
+            )
+        )

@@ -235,6 +235,9 @@ _RESPONSE_START_EVENT_TYPES = (
 # short fallback instead of hanging forever before posting the user's
 # message.
 _STREAM_READY_TIMEOUT_S: float = 1.0
+# How long a message waits for its stream to open before it is posted anyway. It outlasts
+# a client's rate-limit retry budget (60 s in the CLI), so that budget ends the wait first.
+_STREAM_OPEN_TIMEOUT_S: float = 90.0
 
 
 @dataclass
@@ -571,10 +574,21 @@ class SessionsChat:
         # the first read and, when the server provides an immediate
         # ready/heartbeat event, wait for it before posting so fast
         # turns cannot publish all output before this subscriber exists.
-        stream_aiter = self._namespace.stream(self._session.id)
+        opened = asyncio.Event()
+        stream_aiter = self._namespace.stream(self._session.id, opened=opened)
         hook_state = _StreamHookState()
         first_event_task = asyncio.ensure_future(stream_aiter.__anext__())
         try:
+            # Post only once the stream is open, even if opening it is delayed.
+            opened_task = asyncio.ensure_future(opened.wait())
+            try:
+                await asyncio.wait(
+                    {opened_task, first_event_task},
+                    timeout=_STREAM_OPEN_TIMEOUT_S,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                opened_task.cancel()
             first_event: ServerStreamEvent | None
             try:
                 first_event = await asyncio.wait_for(

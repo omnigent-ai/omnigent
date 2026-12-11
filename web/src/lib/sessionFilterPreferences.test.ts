@@ -3,6 +3,8 @@ import {
   DEFAULT_SESSION_FILTER,
   readSessionFilter,
   writeSessionFilter,
+  readSidebarOwnerFilter,
+  writeSidebarOwnerFilter,
 } from "./sessionFilterPreferences";
 
 afterEach(() => {
@@ -21,6 +23,14 @@ describe("sessionFilterPreferences", () => {
     for (const filter of ["all", "mine", "shared", "archived"] as const) {
       writeSessionFilter(filter);
       expect(readSessionFilter(true)).toBe(filter);
+      expect(readSidebarOwnerFilter(true)).toBe(filter === "archived" ? "all" : filter);
+    }
+    // Migration and remount must not silently lose the owner scope on an archived view.
+    for (const owner of ["mine", "shared", "all", "none"] as const) {
+      writeSidebarOwnerFilter(owner);
+      writeSessionFilter("archived");
+      expect(readSidebarOwnerFilter(true)).toBe(owner);
+      expect(readSessionFilter(true)).toBe("archived");
     }
   });
 

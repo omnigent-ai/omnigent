@@ -343,6 +343,7 @@ const SHOWN: SettingsAvailability = {
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
   inAppBrowser: true,
+  chromeBrowser: false,
   desktopAppHandoff: true,
   adminView: true,
   accountsEnabled: true,
@@ -353,6 +354,7 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  pullRequestsV2: true,
 };
 
 describe("chord results in Settings search", () => {

@@ -1,0 +1,710 @@
+// Guards card polling policies, authoritative readability, and late-frame isolation.
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import { afterEach, expect, it, vi } from "vitest";
+import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
+import { fetchConversationsPage, useSetConversationMuted } from "@/hooks/useConversations";
+import { clearSessionMuteState, MUTED_LABEL_KEY } from "@/lib/sessionMute";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import {
+  clearRecentlyCreated,
+  recentlyCreatedSessions,
+  type ConversationsInfiniteData,
+} from "@/lib/sessionListCache";
+import { FactoryTicketRoles, useSessionReadable } from "./FactoryTicketRoles";
+import { TicketMarkdown } from "./FactoryTicketMarkdown";
+import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
+import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
+import { conversation } from "@/test/sidebarMockHelpers";
+
+async function pollingPolicy(enabled: boolean) {
+  const info = await resolveServerInfo();
+  info.features = { ...info.features, reduced_ui_polling: enabled };
+}
+
+// Only the browser transport is replaced; the socket, cache and components run together.
+class CardSocket {
+  static OPEN = 1;
+  static instances: CardSocket[] = [];
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  sent: { session_ids: string[] }[] = [];
+  constructor() {
+    CardSocket.instances.push(this);
+  }
+  send(message: string) {
+    this.sent.push(JSON.parse(message));
+  }
+  open() {
+    this.readyState = CardSocket.OPEN;
+    this.onopen?.();
+  }
+  close() {
+    this.readyState = 3;
+    this.onclose?.(new CloseEvent("close", { code: 1000, wasClean: true }));
+  }
+  emit(frame: unknown) {
+    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+  }
+}
+
+function Readable({ sessionId = "card-session" }: { sessionId?: string | null }) {
+  return <output aria-label="Session readable">{String(useSessionReadable(sessionId))}</output>;
+}
+
+afterEach(() => {
+  cleanup();
+  sessionUpdatesSocket.stop();
+  clearRecentlyCreated();
+  clearSessionMuteState();
+  CardSocket.instances = [];
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+async function cardSocketJourney(
+  initialReadFails: boolean,
+  insertAfterUnmount?: "list" | "discovery",
+  reducedPolling = true,
+  livePolicy = false,
+) {
+  vi.useFakeTimers();
+  vi.stubGlobal("WebSocket", CardSocket);
+  const requests: string[] = [];
+  let failRead = initialReadFails;
+  let status = "idle";
+  const coldOff = !reducedPolling && getCachedServerInfo() === null;
+  if (!reducedPolling) expect(coldOff).toBe(true);
+  let serverPolicy = reducedPolling;
+  let finishInfo!: (response: Response) => void;
+  const row = () => ({
+    id: "card-session",
+    created_at: 1,
+    status,
+    permission_level: 100,
+    labels: {},
+    runner_online: true,
+  });
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    requests.push(url.pathname);
+    if (url.pathname === "/v1/info") {
+      return coldOff
+        ? new Promise<Response>((resolve) => {
+            finishInfo = resolve;
+          })
+        : new Response(JSON.stringify({ features: { reduced_ui_polling: serverPolicy } }));
+    }
+    if (url.pathname === "/v1/sessions/card-session" && failRead) {
+      return new Response("{}", { status: 503 });
+    }
+    if (url.pathname === "/v1/sessions") {
+      return new Response(
+        JSON.stringify({
+          object: "list",
+          data: [
+            {
+              ...row(),
+              id: "sidebar-session",
+              object: "conversation",
+              title: "Recent session",
+              created_at: 100,
+              updated_at: 100,
+            },
+            { ...row(), object: "conversation", title: null, updated_at: 1 },
+          ],
+          first_id: "sidebar-session",
+          last_id: "card-session",
+          has_more: false,
+        }),
+      );
+    }
+    const body =
+      url.pathname === "/v1/sessions/card-session"
+        ? row()
+        : url.pathname.endsWith("/identities")
+          ? { data: [], next_cursor: null }
+          : url.pathname.endsWith("/sessions")
+            ? {
+                data: [{ session_id: "card-session", involvement: "Implements the fix" }],
+                next_cursor: null,
+              }
+            : {};
+    return new Response(JSON.stringify(body));
+  });
+  const boot = resolveServerInfo();
+  if (!coldOff) await pollingPolicy(reducedPolling);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const sidebarKey = ["conversations", "", false];
+  client.setQueryData<ConversationsInfiniteData>(sidebarKey, {
+    pages: [
+      {
+        data: [
+          {
+            ...row(),
+            id: "sidebar-session",
+            object: "conversation",
+            title: "Recent session",
+            status: "idle",
+            created_at: 100,
+            updated_at: 100,
+          },
+          ...(initialReadFails
+            ? [
+                {
+                  ...row(),
+                  object: "conversation" as const,
+                  title: null,
+                  status: "idle" as const,
+                  updated_at: 1,
+                },
+              ]
+            : []),
+        ],
+        first_id: "sidebar-session",
+        last_id: "sidebar-session",
+        has_more: false,
+      },
+    ],
+    pageParams: [undefined],
+  });
+  const sidebarIds = () =>
+    client
+      .getQueryData<ConversationsInfiniteData>(sidebarKey)
+      ?.pages.flatMap((page) => page.data.map((item) => item.id));
+  const expectedSidebarIds = initialReadFails
+    ? ["sidebar-session", "card-session"]
+    : ["sidebar-session"];
+  function App({ cards = true, readable = false }: { cards?: boolean; readable?: boolean }) {
+    return (
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/projects/Demo"]}>
+          <TooltipProvider>
+            <SessionUpdatesProvider>
+              {cards && (
+                <FactoryTicketRoles projectId="demo" ticketId="ticket" labels={[]} ask={null} />
+              )}
+              {readable && <Readable />}
+            </SessionUpdatesProvider>
+          </TooltipProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+  }
+  const view = render(<App readable={initialReadFails} />);
+  if (coldOff) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_010);
+    });
+    expect(requests.filter((path) => path === "/v1/sessions/card-session")).toHaveLength(0);
+    await act(async () => {
+      finishInfo(new Response(JSON.stringify({ features: { reduced_ui_polling: false } })));
+      await boot;
+    });
+  }
+  if (insertAfterUnmount) {
+    await act(async () => {
+      CardSocket.instances.at(-1)!.open();
+    });
+  }
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(310);
+  });
+  expect(screen.getByTestId("factory-role-status")).toHaveTextContent(
+    initialReadFails ? "Unavailable" : "Idle",
+  );
+  const socket = CardSocket.instances.at(-1)!;
+  if (insertAfterUnmount) {
+    // A watches the sidebar; B adds the card; C removes its last observer.
+    view.rerender(<App cards={false} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(socket.sent.map((watch) => watch.session_ids)).toEqual([
+      ["sidebar-session"],
+      ["sidebar-session", "card-session"],
+      ["sidebar-session"],
+    ]);
+    const sidebar = client.getQueryData<ConversationsInfiniteData>(sidebarKey)!.pages[0].data[0];
+    await act(async () => {
+      socket.emit({ type: "snapshot", items: [sidebar] });
+    });
+    expect.soft(sidebarIds()).toEqual(["sidebar-session"]);
+    expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
+    await act(async () => {
+      socket.emit({ type: "snapshot", items: [sidebar, row()] });
+    });
+    expect.soft(sidebarIds()).toEqual(["sidebar-session"]);
+    expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
+    await act(async () => {
+      socket.emit({ type: "changed", items: [{ ...row(), status: "running" }] });
+      socket.emit({ type: "snapshot", items: [sidebar] });
+    });
+    expect.soft(sidebarIds()).toEqual(["sidebar-session"]);
+    expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
+    if (insertAfterUnmount === "list") {
+      await act(async () => {
+        await client.fetchQuery({
+          queryKey: sidebarKey,
+          queryFn: async () => ({
+            pages: [
+              await fetchConversationsPage({
+                searchQuery: "",
+                includeArchived: false,
+                queryClient: client,
+              }),
+            ],
+            pageParams: [undefined],
+          }),
+          staleTime: 0,
+        });
+      });
+    } else {
+      // After C, an unsolicited announcement is normal sidebar discovery.
+      await act(async () => {
+        socket.emit({ type: "changed", items: [row()] });
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(sidebarIds()).toEqual(
+      insertAfterUnmount === "list"
+        ? ["sidebar-session", "card-session"]
+        : ["card-session", "sidebar-session"],
+    );
+    expect(recentlyCreatedSessions.has("card-session")).toBe(insertAfterUnmount === "discovery");
+    expect(socket.sent.at(-1)?.session_ids).toContain("card-session");
+    client.clear();
+    return;
+  }
+  await act(async () => {
+    socket.open();
+    socket.emit({
+      type: "snapshot",
+      items: reducedPolling ? [row()] : [{ ...row(), id: "sidebar-session" }],
+    });
+  });
+  expect.soft(sidebarIds()).toEqual(expectedSidebarIds);
+  expect.soft(recentlyCreatedSessions.has("card-session")).toBe(false);
+  const reads = () => requests.filter((path) => path === "/v1/sessions/card-session").length;
+  const seedReads = reads();
+  if (!reducedPolling) {
+    expect(initialReadFails).toBe(false);
+    expect(CardSocket.instances).toHaveLength(1);
+    expect(seedReads).toBe(1);
+    expect(socket.sent.at(-1)?.session_ids).not.toContain("card-session");
+    view.rerender(<App readable />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(reads()).toBe(2);
+    expect(client.getQueryData(["factory", "session-readable", "card-session"])).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads()).toBe(4);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads()).toBe(6);
+    expect(socket.sent.every((watch) => !watch.session_ids.includes("card-session"))).toBe(true);
+    view.unmount();
+    client.clear();
+    return;
+  }
+  if (initialReadFails) {
+    failRead = false;
+    expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_010);
+    });
+    expect.soft(reads()).toBe(seedReads + 1);
+    expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+  }
+  const initialReads = reads();
+  expect(initialReads).toBe(initialReadFails ? seedReads + 1 : 1);
+  view.rerender(<App readable />);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+  expect.soft(reads()).toBe(initialReads);
+  expect.soft(socket.sent.at(-1)?.session_ids).toContain("card-session");
+  if (livePolicy) {
+    const socketCount = CardSocket.instances.length;
+    expect(document.visibilityState).not.toBe("hidden");
+    serverPolicy = false;
+    vi.setSystemTime(Date.now() + 600_001);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(300);
+      socket.emit({ type: "snapshot", items: [{ ...row(), id: "sidebar-session" }] });
+    });
+    expect(socket.sent.at(-1)?.session_ids).not.toContain("card-session");
+    expect(client.getQueryData(["factory", "session-readable", "card-session"])).toBe(true);
+    const offReads = reads();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads()).toBe(offReads + 2);
+    serverPolicy = true;
+    vi.setSystemTime(Date.now() + 600_001);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(300);
+      socket.emit({ type: "snapshot", items: [{ ...row(), status: "running" }] });
+    });
+    expect(socket.sent.at(-1)?.session_ids).toContain("card-session");
+    expect(
+      client
+        .getQueryCache()
+        .find({ queryKey: ["factory", "session-readable", "card-session"], exact: true })
+        ?.isActive(),
+    ).toBe(false);
+    const onReads = reads();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads()).toBe(onReads);
+    expect(CardSocket.instances).toHaveLength(socketCount);
+    expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Running");
+    view.unmount();
+    client.clear();
+    return;
+  }
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect.soft(reads()).toBe(initialReads);
+  status = "error";
+  await act(async () => {
+    socket.emit({ type: "changed", items: [row()] });
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Error");
+  expect.soft(reads()).toBe(initialReads);
+  // A connected socket can omit the card when the server caps the watch-set.
+  await act(async () => {
+    socket.emit({ type: "snapshot", items: [] });
+    socket.emit({ type: "changed", items: [row()] });
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_010);
+  });
+  expect(reads()).toBe(initialReads + 1);
+  await act(async () => {
+    socket.emit({ type: "snapshot", items: [row()] });
+  });
+  const beforeDisconnect = reads();
+  await act(async () => {
+    socket.close();
+  });
+  status = "idle";
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(29_000);
+  });
+  expect(reads()).toBe(beforeDisconnect);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1_010);
+  });
+  expect(reads()).toBe(beforeDisconnect + 1);
+  expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Idle");
+  view.rerender(<App cards={false} />);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  const reconnect = CardSocket.instances.at(-1)!;
+  await act(async () => {
+    reconnect.open();
+  });
+  if (initialReadFails) expect(reconnect.sent.at(-1)?.session_ids).toContain("card-session");
+  else expect(reconnect.sent.at(-1)?.session_ids).not.toContain("card-session");
+  expect(sidebarIds()).toEqual(expectedSidebarIds);
+  client.clear();
+}
+
+it("keeps main's polling and separate readability with the flag off on a cold load", () =>
+  cardSocketJourney(false, undefined, false));
+
+it.each([false, true])(
+  "streams cards and preserves the fallback (initial read fails: %s)",
+  (initialReadFails) => cardSocketJourney(initialReadFails),
+);
+
+it("switches mounted card and panel polling on, off and on after shared refreshes", () =>
+  cardSocketJourney(false, undefined, true, true));
+
+it.each(["list", "discovery"] as const)(
+  "isolates queued card frames after unmount and permits a legitimate %s insert",
+  (source) => cardSocketJourney(false, source),
+);
+
+// A shared cache write clears query errors, which can silently undo a denied GET.
+it("keeps file context denied through optimistic mute and rollback until a GET succeeds", async () => {
+  const id = "denied-session";
+  const row = { id, object: "conversation", title: "Cached session", created_at: 1, labels: {} };
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = ["conversation-backfill", id];
+  client.setQueryData(key, row, { updatedAt: 0 });
+  client.setQueryData(["conversations", "", false], {
+    pages: [{ data: [row], has_more: false }],
+    pageParams: [undefined],
+  });
+  let readable = true;
+  let finishMute!: (response: Response) => void;
+  vi.stubGlobal("fetch", async (input: string | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (init?.method === "PATCH") {
+      return new Promise<Response>((resolve) => {
+        finishMute = resolve;
+      });
+    }
+    if (url.pathname === `/v1/sessions/${id}`) {
+      return new Response(JSON.stringify(readable ? row : { detail: "Forbidden" }), {
+        status: readable ? 200 : 403,
+      });
+    }
+    if (url.pathname.includes("/resources/environments/")) {
+      return new Response(
+        JSON.stringify(
+          url.pathname.endsWith("/filesystem")
+            ? {
+                object: "list",
+                base: "/workspace",
+                data: [{ id: "login.py", name: "login.py", path: "login.py", type: "file" }],
+                has_more: false,
+              }
+            : { metadata: { root: "/workspace", home: "/home/demo" } },
+        ),
+      );
+    }
+    return new Response("{}");
+  });
+  function PanelFileContext() {
+    const canRead = useSessionReadable(id);
+    const mute = useSetConversationMuted();
+    const location = useLocation();
+    return (
+      <>
+        <output aria-label="Session readable">{String(canRead)}</output>
+        <output aria-label="Mute status">{mute.status}</output>
+        <output aria-label="Location">{location.pathname + location.search}</output>
+        <button type="button" onClick={() => mute.mutate({ id, muted: true })}>
+          Mute
+        </button>
+        <TicketMarkdown sessionId={canRead ? id : null}>
+          {"[Implementation](/workspace/login.py)"}
+        </TicketMarkdown>
+      </>
+    );
+  }
+  await pollingPolicy(true);
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <TooltipProvider>
+          <PanelFileContext />
+        </TooltipProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("button", { name: "Implementation" });
+  readable = false;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: key });
+  });
+  await waitFor(() => expect(client.getQueryState(key)?.error?.message).toMatch(/^403/));
+  expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  fireEvent.click(screen.getByRole("button", { name: "Mute" }));
+  await waitFor(() => expect(screen.getByLabelText("Mute status")).toHaveTextContent("pending"));
+  expect(
+    client.getQueryData<{ labels: Record<string, string> }>(key)?.labels[MUTED_LABEL_KEY],
+  ).toBe("1");
+  expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  expect.soft(screen.queryByRole("button", { name: "Implementation" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Implementation"));
+  expect.soft(screen.getByLabelText("Location")).toHaveTextContent(/^\/$/);
+  await act(async () => finishMute(new Response("{}", { status: 500 })));
+  await waitFor(() => expect(screen.getByLabelText("Mute status")).toHaveTextContent("error"));
+  expect(
+    client.getQueryData<{ labels: Record<string, string> }>(key)?.labels[MUTED_LABEL_KEY],
+  ).toBeUndefined();
+  expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  expect.soft(screen.queryByRole("button", { name: "Implementation" })).not.toBeInTheDocument();
+  readable = true;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: key });
+  });
+  expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+  fireEvent.click(await screen.findByRole("button", { name: "Implementation" }));
+  expect(screen.getByLabelText("Location")).toHaveTextContent("/c/denied-session?file=login.py");
+  view.unmount();
+  client.clear();
+});
+
+// Streamed patches must neither starve validation nor authorize a cancelled older success.
+it.each([false, true])(
+  "preserves validation and polling (continuous frames: %s)",
+  async (continuous) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", CardSocket);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const id = "card-session";
+    const key = ["conversation-backfill", id];
+    const row = {
+      id,
+      object: "conversation",
+      title: "Cached session",
+      created_at: 1,
+      updated_at: 1,
+      labels: {},
+      permission_level: 100,
+      status: "idle",
+    };
+    if (!continuous) client.setQueryData(key, row, { updatedAt: 0 });
+    client.setQueryData(["conversations", "", false], {
+      pages: [{ data: continuous ? [] : [row], first_id: id, last_id: id, has_more: false }],
+      pageParams: [undefined],
+    });
+    let reads = 0;
+    let finishOld!: (response: Response) => void;
+    vi.stubGlobal("fetch", async (input: string | Request) => {
+      const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+      if (url.pathname !== `/v1/sessions/${id}`) return new Response("{}");
+      reads++;
+      if (continuous) {
+        const snapshot = { ...row, archived: false };
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(new Response(JSON.stringify(snapshot))), 6_000);
+        });
+      }
+      if (reads === 1) {
+        return new Promise<Response>((resolve) => {
+          finishOld = resolve;
+        });
+      }
+      return new Response("{}", { status: 403 });
+    });
+    function App() {
+      return (
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/projects/Demo"]}>
+            <SessionUpdatesProvider>
+              <Readable />
+            </SessionUpdatesProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+    }
+    await pollingPolicy(true);
+    const view = render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(reads).toBe(1);
+    const socket = CardSocket.instances.at(-1)!;
+    if (continuous) {
+      await act(async () => {
+        socket.open();
+        socket.emit({ type: "snapshot", items: [row] });
+      });
+      const frame = { ...row, archived: true, status: "running", title: "Streamed title" };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+        socket.emit({ type: "changed", items: [frame] });
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+      expect
+        .soft(client.getQueryData(key))
+        .toMatchObject({ archived: true, status: "running", title: "Streamed title" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+        socket.emit({ type: "changed", items: [{ ...frame, title: "Second frame" }] });
+        await vi.advanceTimersByTimeAsync(4_000);
+        socket.emit({ type: "changed", items: [{ ...frame, title: "Third frame" }] });
+      });
+      expect(reads).toBe(1);
+      expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+      expect(client.getQueryData(key)).toMatchObject({ archived: true, title: "Third frame" });
+      view.unmount();
+      client.clear();
+      return;
+    }
+    await act(async () => {
+      await client.cancelQueries({ queryKey: key });
+      await client.refetchQueries({ queryKey: key });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(reads).toBe(2);
+    expect(client.getQueryState(key)?.error?.message).toMatch(/^403/);
+    await act(async () => {
+      finishOld(new Response(JSON.stringify(row)));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    view.rerender(<App />);
+    expect(client.getQueryState(key)?.error?.message).toMatch(/^403/);
+    expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+    await act(async () => {
+      // A normal cache patch clears the query error, but cannot authorize reads.
+      socket.open();
+      socket.emit({ type: "snapshot", items: [{ ...row, status: "running" }] });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(client.getQueryState(key)?.error).toBeNull();
+    expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+    const beforeFallback = reads;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_010);
+    });
+    expect(reads).toBe(beforeFallback + 1);
+    expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+    view.unmount();
+    client.clear();
+  },
+);
+
+// A freshly remembered row has no GET provenance when a previously null id activates.
+it("validates a freshly remembered session immediately when its id activates", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const id = "remembered-session";
+  const row = conversation(id);
+  let reads = 0;
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (url.pathname === `/v1/sessions/${id}`) {
+      reads++;
+      return new Response(JSON.stringify(row));
+    }
+    return new Response("{}");
+  });
+  await pollingPolicy(true);
+  rememberOpenSessionRow(client, row);
+  expect(client.getQueryState(["conversation-backfill", id])?.dataUpdatedAt).toBeGreaterThan(0);
+  function App({ sessionId }: { sessionId: string | null }) {
+    return (
+      <QueryClientProvider client={client}>
+        <Readable sessionId={sessionId} />
+      </QueryClientProvider>
+    );
+  }
+  const view = render(<App sessionId={null} />);
+  expect(reads).toBe(0);
+  view.rerender(<App sessionId={id} />);
+  await waitFor(() => expect(screen.getByLabelText("Session readable")).toHaveTextContent("true"));
+  expect(reads).toBe(1);
+  view.unmount();
+  client.clear();
+});

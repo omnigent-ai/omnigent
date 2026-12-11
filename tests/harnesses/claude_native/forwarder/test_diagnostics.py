@@ -775,15 +775,32 @@ def test_clear_after_directory_removal_delivers_the_first_new_turn(tmp_path: Pat
     )
 
     async def _writer() -> None:
+        checkpoint: dict[str, Any] | None = None
+
         def attached() -> bool:
+            nonlocal checkpoint
             state = forwarder._read_forward_state(bridge_dir)
+            checkpoint = (
+                None
+                if state is None
+                else {
+                    "transcript_path": str(state.transcript_path),
+                    "byte_offset": state.byte_offset,
+                }
+            )
             return (
                 state is not None
                 and state.transcript_path == transcript_path
                 and state.byte_offset == 0
             )
 
-        await poll_until_async(attached, timeout_s=budget(10.0), interval_s=0.02)
+        try:
+            await poll_until_async(attached, timeout_s=budget(10.0), interval_s=0.02)
+        except AssertionError as exc:
+            raise AssertionError(
+                f"Checkpoint readiness timed out: expected {transcript_path} at offset 0; "
+                f"last observed checkpoint: {checkpoint!r}"
+            ) from exc
         slug.mkdir(parents=True)
         lines = [
             {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "first"}},

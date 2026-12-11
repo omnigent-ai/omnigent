@@ -130,6 +130,7 @@ vi.mock("@/components/ui/toast", async (importOriginal) => ({
   showToast: vi.fn(),
 }));
 vi.mock("@/hooks/useHosts", () => ({
+  useHostFileMentions: () => null,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),

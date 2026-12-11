@@ -15,6 +15,15 @@ import { SpaceListPage } from "./SpaceListPage";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
+// New space chooses where its session runs; those controls have their own tests.
+vi.mock("@/components/sessionStart/SessionStartFields", () => ({
+  useSessionStart: () => ({ ready: true, create: vi.fn() }),
+}));
+vi.mock("@/components/sessionStart/SessionStartControls", () => ({
+  SessionStartWorkspaceBar: () => null,
+  SessionStartPickers: () => <div data-testid="session-start-pickers" />,
+  SessionStartNotices: () => null,
+}));
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   listSpaces: vi.fn(),
@@ -91,6 +100,24 @@ describe("Space page", () => {
       "data-state",
       JSON.stringify({ keepSidebar: true }),
     );
+  });
+
+  it("badges a template among the viewer's spaces, and only a template", async () => {
+    vi.mocked(listSpaces).mockResolvedValue([
+      BOARD,
+      { ...spaceFixture({ id: "course", name: "Onboarding course" }), share_mode: "template" },
+    ]);
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    const yours = await screen.findByTestId("spaces-list");
+    const template = within(yours).getByRole("button", { name: "Open Onboarding course" });
+    expect(
+      within(template.closest("[data-testid='space-row']") as HTMLElement).getByText("Template"),
+    ).toBeInTheDocument();
+    const board = within(yours).getByRole("button", { name: "Open Launch board" });
+    expect(
+      within(board.closest("[data-testid='space-row']") as HTMLElement).queryByText("Template"),
+    ).toBeNull();
   });
 
   it("deletes a space after confirming", async () => {

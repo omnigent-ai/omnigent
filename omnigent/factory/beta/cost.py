@@ -144,14 +144,19 @@ class CostBuffer:
         project = event.conversation.project_id
         if project is None:
             return
-        day, root = day_of(self._clock()), event.conversation.root_conversation_id
+        day = event.day if event.day is not None else day_of(self._clock())
+        root = event.conversation.root_conversation_id
         if not math.isfinite(event.delta_usd) or not DOC_KINDS[_KIND].key.matches(
             total_key(day, root)
         ):
             self._drop(1)
             return
         try:
-            micros = round(event.delta_usd * 1_000_000)
+            micros = (
+                event.micro_usd
+                if event.micro_usd is not None
+                else round(event.delta_usd * 1_000_000)
+            )
         except OverflowError:
             self._drop(1)
             return

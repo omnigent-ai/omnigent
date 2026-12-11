@@ -19,6 +19,7 @@ import {
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 
 import { PageScroll } from "@/components/PageScroll";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -162,7 +163,10 @@ function SpaceRow({
         }
         className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 text-left outline-none after:absolute after:inset-0 after:content-['']"
       >
-        <span className="truncate text-[15px] font-semibold">{space.name}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-[15px] font-semibold">{space.name}</span>
+          {space.share_mode === "template" && <Badge variant="secondary">Template</Badge>}
+        </span>
         <span className="truncate text-ui text-muted-foreground">{subtitle}</span>
       </button>
       {hasMenu && (
