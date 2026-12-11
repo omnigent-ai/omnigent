@@ -125,6 +125,9 @@ def _role_permission(
     agent runs on this harness, then the harness default.
     """
     agent, spec = _role_agent_and_spec(factory, project, identity_agent_id, cache)
+    if agent is not None and spec is None:
+        # The agent exists but its spec can't be read, so none of the role's modes are known.
+        return _RolePermission(None, None, None)
     native = native_coding_agent_for_agent_name(agent.name) if agent is not None else None
     declared = spec_harness(spec)
     declared = canonicalize_harness(declared) or declared
