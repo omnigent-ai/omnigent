@@ -439,3 +439,53 @@ async def test_a_stale_cursor_skips_only_its_own_session(budget_app: FastAPI) ->
     assert response.json()["skipped"] == [session_ids[1]]
     assert set(served) == {session_ids[0], session_ids[2]}
     assert all(len(data) == 2 for data in served.values())
+
+
+async def test_an_allow_listed_batch_reads_a_session_named_in_another_uuid_spelling(
+    budget_app: FastAPI,
+) -> None:
+    # The persisted session is read under its dashed, uppercase spelling, and the entry keeps it.
+    allowed_token = "catch-up-spelling-token"
+    budget_app.state.runner_tunnel_tokens = frozenset({allowed_token})
+    store = budget_app.state.runner_router._conversation_store
+    [session_id] = _seed_sessions(store, 1, 2)
+    spelled = str(uuid.UUID(hex=session_id)).upper()
+    server_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=budget_app), base_url="http://server"
+    )
+    try:
+        response = await server_client.post(
+            _CATCH_UP_PATH,
+            json={"sessions": [{"session_id": spelled}], "limit": 100},
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: allowed_token},
+        )
+    finally:
+        await server_client.aclose()
+    assert response.status_code == 200, response.text
+    [entry] = response.json()["sessions"]
+    assert entry["session_id"] == spelled
+    assert len(entry["data"]) == 2
+    assert response.json()["skipped"] == []
+
+
+async def test_an_empty_cursor_reads_from_the_start_as_the_item_read_does(
+    budget_app: FastAPI,
+) -> None:
+    # The item read treats an empty ``after`` as no cursor; the batch must serve the same items.
+    store = budget_app.state.runner_router._conversation_store
+    [session_id] = _seed_sessions(store, 1, 2)
+    server_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=budget_app), base_url="http://server"
+    )
+    try:
+        response = await server_client.post(
+            _CATCH_UP_PATH,
+            json={"sessions": [{"session_id": session_id, "after": ""}], "limit": 100},
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN},
+        )
+    finally:
+        await server_client.aclose()
+    assert response.status_code == 200, response.text
+    assert response.json()["skipped"] == []
+    [entry] = response.json()["sessions"]
+    assert len(entry["data"]) == 2

@@ -69,7 +69,6 @@ from omnigent.server.schemas import (
     ChildSessionList,
     PaginatedList,
     SessionItemCatchUpRequest,
-    SessionItemCursor,
     SessionItemList,
     SideChatList,
     SideChatSummary,
@@ -77,6 +76,7 @@ from omnigent.server.schemas import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 # ``?descendants=true`` depth: the default matches the CLI tree and the web
 # Agents rail; the cap bounds the in-memory walk.
@@ -332,46 +332,56 @@ def register_items_routes(
             raise OmnigentError(_CATCH_UP_NO_BINDING, code=ErrorCode.FORBIDDEN)
         user_id = _get_user_id(request, auth_provider)
         session_ids = [cursor.session_id for cursor in body.sessions]
-        candidates = body.sessions
+        # Checks and reads use canonical ids; the caller's spelling is kept for the response.
+        # A session or cursor that cannot be normalized is skipped, never acknowledged.
+        prepared: list[tuple[str, str, str | None]] = []
+        for cursor in body.sessions:
+            canonical = parse_uuid(cursor.session_id)
+            # An empty cursor means no cursor, as the item read treats it.
+            after = parse_uuid(cursor.after) if cursor.after else None
+            if canonical is not None and (not cursor.after or after is not None):
+                prepared.append((cursor.session_id, canonical, after))
+        candidates = prepared
         narrowing = _catch_up_narrowing_runner(request)
         if narrowing is not None:
-            runner_ids = await asyncio.to_thread(conversation_store.get_runner_ids, session_ids)
-            candidates = [
-                cursor
-                for cursor in body.sessions
-                if runner_ids.get(cursor.session_id) == narrowing
-            ]
+            runner_ids = await asyncio.to_thread(
+                conversation_store.get_runner_ids, [canonical for _, canonical, _ in prepared]
+            )
+            candidates = [entry for entry in prepared if runner_ids.get(entry[1]) == narrowing]
         # The item read's own access check, once per session: the batch grants no more than it.
         if user_id is None and permission_store is not None:
             # The item read refuses a request with no user identity before any session check.
             raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
-        served: list[SessionItemCursor] = []
+        served: list[tuple[str, str, str | None]] = []
         scope = request.app.state.agent_session_scope
-        for cursor in candidates:
+        for entry in candidates:
+            _, canonical, _ = entry
             try:
                 # The same agent-scope check the item read's path dependency runs for its session.
-                await asyncio.to_thread(scope.require, request, cursor.session_id, "read")
+                await asyncio.to_thread(scope.require, request, canonical, "read")
                 await _require_access_and_level(
-                    user_id, cursor.session_id, LEVEL_READ, permission_store, conversation_store
+                    user_id, canonical, LEVEL_READ, permission_store, conversation_store
                 )
             except OmnigentError as error:
                 if error.code == ErrorCode.UNAUTHORIZED:
                     raise
                 continue
-            served.append(cursor)
+            served.append(entry)
         # A stale cursor names one session's item: that session is skipped, and the rest are read.
         stale: set[str] = set()
         while True:
-            served = [cursor for cursor in served if cursor.session_id not in stale]
+            served = [entry for entry in served if entry[1] not in stale]
             try:
                 pages = await asyncio.to_thread(
                     conversation_store.list_items_after_cursors,
-                    [(cursor.session_id, cursor.after) for cursor in served],
+                    [(canonical, after) for _, canonical, after in served],
                     body.limit,
                 )
                 break
             except StaleCursorError as error:
-                culprits = {c.session_id for c in served if c.after == error.cursor_id}
+                culprits = {
+                    canonical for _, canonical, after in served if after == error.cursor_id
+                }
                 if not culprits:
                     raise
                 stale |= culprits
@@ -380,13 +390,13 @@ def register_items_routes(
         )
         gate_by_project: dict[str | None, bool] = {}
         result: list[dict[str, object]] = []
-        for cursor in served:
-            page = pages.get(cursor.session_id)
+        for original, canonical, _ in served:
+            page = pages.get(canonical)
             data = [item.to_api_dict() for item in page.data] if page else []
             if page:
                 await _add_sender_context(
                     request.app,
-                    conversations[cursor.session_id],
+                    conversations[canonical],
                     data,
                     agent_store=agent_store,
                     agent_cache=agent_cache,
@@ -394,12 +404,12 @@ def register_items_routes(
                 )
             result.append(
                 {
-                    "session_id": cursor.session_id,
+                    "session_id": original,
                     "data": data,
                     "has_more": bool(page and page.has_more),
                 }
             )
-        served_ids = {cursor.session_id for cursor in served}
+        served_ids = {original for original, _, _ in served}
         skipped = [sid for sid in session_ids if sid not in served_ids]
         return {"sessions": result, "skipped": skipped}
 

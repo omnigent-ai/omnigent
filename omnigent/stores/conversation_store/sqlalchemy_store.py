@@ -4137,7 +4137,9 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> dict[str, PagedList[ConversationItem]]:
         """Return the items after each session's cursor, in one read of at most 33 sessions.
 
-        A session with no new items is left out. ``None`` reads from the session's start.
+        Ids are normalized on entry, so any accepted UUID spelling reads the same rows. The
+        result is keyed by the canonical 32-char hex session id. A session with no new items
+        is left out. ``None`` reads from the session's start.
 
         :raises ValueError: If more than 33 sessions are given.
         :raises StaleCursorError: If a cursor is not an item of its session.
@@ -4146,7 +4148,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ValueError("limit must be at least 1")
         after_by_session: dict[str, str | None] = {}
         for session_id, after_id in cursors:
-            after_by_session.setdefault(session_id, after_id)
+            after_by_session.setdefault(
+                uuid_to_bytes(session_id).hex(),
+                None if after_id is None else uuid_to_bytes(after_id).hex(),
+            )
         if not after_by_session:
             return {}
         if len(after_by_session) > _CURSOR_READ_MAX_SESSIONS:

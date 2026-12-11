@@ -174,3 +174,20 @@ def test_catch_up_pages_keep_position_order_and_skip_nothing(arrival: str) -> No
         if "conv_a" not in more:
             break
     assert seen == positions
+
+
+def test_equivalent_uuid_spellings_read_the_persisted_items(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    # Dashed, uppercase spellings of the session and its cursor read the same persisted rows.
+    import uuid
+
+    conversation = conversation_store.create_conversation(title="spellings")
+    items = conversation_store.append(conversation.id, [_message("a"), _message("b")])
+    canonical = uuid.UUID(hex=conversation.id).hex
+    spelled = str(uuid.UUID(hex=conversation.id)).upper()
+    first_cursor = str(uuid.UUID(hex=items[0].id)).upper()
+    everything = conversation_store.list_items_after_cursors([(spelled, None)], 100)
+    assert [item.id for item in everything[canonical].data] == [item.id for item in items]
+    after_first = conversation_store.list_items_after_cursors([(spelled, first_cursor)], 100)
+    assert [item.id for item in after_first[canonical].data] == [items[1].id]
