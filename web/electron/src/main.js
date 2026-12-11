@@ -433,7 +433,22 @@ const sshHosts = createSshHostStore(() => path.join(app.getPath("userData"), "ss
   onChange: onSshDestinationChanged,
 });
 const workspaceSshForwards = createWorkspaceSshForwards();
-const sshTargetChecks = createSshTargetChecks({ record: sshHosts.record });
+// One Allow for all SSH file reads on this computer, saved in settings.json.
+const sshTargetChecks = createSshTargetChecks({
+  record: sshHosts.record,
+  isAllowedEverywhere: () => {
+    try {
+      return loadSettings({ strict: true }).ssh_file_access_allowed === true;
+    } catch {
+      return false;
+    }
+  },
+  saveAllowedEverywhere: () => {
+    const settings = loadSettings({ strict: true });
+    settings.ssh_file_access_allowed = true;
+    saveSettings(settings);
+  },
+});
 // Preview identity proofs must not approve workspace file access.
 const sshPreviewDestinations = createSshHostStore(
   () => path.join(app.getPath("userData"), "ssh-preview-hosts.json"),
@@ -526,6 +541,7 @@ async function approveSshTarget(win, serverUrl, alias) {
     detail:
       `${new URL(serverUrl).host} says this session's host runs on the SSH destination "${alias}". ` +
       "Omnigent would connect with your SSH config and keys, check that the host is there, and read files from it directly instead of through the server.\n\n" +
+      "Allow applies to all SSH file reads on this computer, for every server and host, from now on. Omnigent won't ask again.\n\n" +
       `Allow only if you recognize "${alias}".`,
   });
   return response === 1;

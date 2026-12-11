@@ -27,9 +27,25 @@ function counted(answer, proof = true) {
   return steps;
 }
 
+/**
+ * Checks that read and save one setting, as main does with settings.json.
+ * `setting.allowed` is what the file says; `setting.saves` counts saves.
+ */
+function checksWith(setting = { allowed: false, saves: 0 }, deps = {}) {
+  return createSshTargetChecks({
+    record: () => {},
+    isAllowedEverywhere: () => setting.allowed,
+    saveAllowedEverywhere: () => {
+      setting.saves += 1;
+      setting.allowed = true;
+    },
+    ...deps,
+  });
+}
+
 describe("createSshTargetChecks", () => {
   it("asks once for a host however its id is written", async () => {
-    const checks = createSshTargetChecks({ record: () => {} });
+    const checks = checksWith();
     const steps = counted(() => true);
 
     assert.equal(await checks.verify(SERVER, "AB-12", "my-box", steps), true);
@@ -39,7 +55,7 @@ describe("createSshTargetChecks", () => {
   });
 
   it("asks a server nothing more after Not now, whatever the alias", async () => {
-    const checks = createSshTargetChecks({ record: () => {} });
+    const checks = checksWith();
     const declined = counted(() => false);
     const other = counted(() => true);
 
@@ -51,7 +67,7 @@ describe("createSshTargetChecks", () => {
   });
 
   it("leaves a server's other suggestions to a later read while its question is open", async () => {
-    const checks = createSshTargetChecks({ record: () => {} });
+    const checks = checksWith();
     let allow;
     const first = counted(
       () =>
@@ -69,11 +85,11 @@ describe("createSshTargetChecks", () => {
 
     assert.equal(await firstVerdict, true);
     assert.equal(await checks.verify(SERVER, "host-2", "a2", sameServer), true);
-    assert.equal(sameServer.asked, 1, "asked once the open question is answered");
+    assert.equal(sameServer.asked, 0, "the one Allow covers the server's other alias");
   });
 
   it("leaves one refused token to the page, then backs off when the next is refused too", async () => {
-    const checks = createSshTargetChecks({ record: () => {} });
+    const checks = checksWith();
     const steps = counted(() => true, "refused");
 
     assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), "refused");
@@ -85,7 +101,7 @@ describe("createSshTargetChecks", () => {
 
   it("forgets a refusal after five minutes, so a later one is renewed too", async () => {
     let clock = 0;
-    const checks = createSshTargetChecks({ record: () => {}, now: () => clock });
+    const checks = checksWith(undefined, { now: () => clock });
     const steps = counted(() => true, "refused");
 
     assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), "refused");
@@ -94,7 +110,7 @@ describe("createSshTargetChecks", () => {
   });
 
   it("asks again when the question couldn't be shown, but not after Not now", async () => {
-    const checks = createSshTargetChecks({ record: () => {} });
+    const checks = checksWith();
     let asked = 0;
     const verify = (answer) =>
       checks.verify(SERVER, "host-1", "my-box", {
@@ -119,7 +135,7 @@ describe("createSshTargetChecks", () => {
 
   it("keeps a proven alias, without probing again, when recording it fails", async (t) => {
     t.mock.method(console, "warn", () => {});
-    const checks = createSshTargetChecks({
+    const checks = checksWith(undefined, {
       record: () => {
         throw new Error("disk full");
       },
@@ -136,5 +152,97 @@ describe("createSshTargetChecks", () => {
     assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), true);
     assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), true);
     assert.equal(probes, 1);
+  });
+
+  it("asks no later server, host or alias once Allow is saved, but each still has to prove its host", async () => {
+    const setting = { allowed: false, saves: 0 };
+    const recorded = [];
+    const checks = checksWith(setting, { record: (...entry) => recorded.push(entry) });
+    const first = counted(() => true);
+    const later = counted(() => true);
+    const unproven = counted(() => true, false);
+
+    assert.equal(await checks.verify(SERVER, "host-1", "my-box", first), true);
+    assert.equal(await checks.verify(SERVER, "host-2", "devbox_alpha.ssh", later), true);
+    assert.equal(await checks.verify(OTHER_SERVER, "host-3", "devbox_beta.ssh", unproven), false);
+    assert.equal(first.asked, 1);
+    assert.equal(later.asked, 0);
+    assert.equal(later.probes, 1);
+    assert.equal(unproven.asked, 0);
+    assert.equal(unproven.probes, 1);
+    assert.equal(setting.saves, 1, "saved once");
+    assert.deepEqual(recorded, [
+      [SERVER, "host-1", "my-box"],
+      [SERVER, "host-2", "devbox_alpha.ssh"],
+    ]);
+  });
+
+  it("asks again on the next read once the saved setting is turned off", async () => {
+    const setting = { allowed: false, saves: 0 };
+    const checks = checksWith(setting);
+    const first = counted(() => true);
+
+    assert.equal(await checks.verify(SERVER, "host-1", "my-box", first), true);
+    setting.allowed = false;
+    const later = counted(() => false);
+    assert.equal(await checks.verify(SERVER, "host-2", "devbox_alpha.ssh", later), false);
+    assert.equal(later.asked, 1);
+  });
+
+  it("saves nothing after Not now, and asks again in a later run", async () => {
+    const setting = { allowed: false, saves: 0 };
+    const declined = counted(() => false);
+
+    assert.equal(await checksWith(setting).verify(SERVER, "host-1", "my-box", declined), false);
+    assert.equal(setting.saves, 0);
+
+    const nextRun = counted(() => true);
+    assert.equal(await checksWith(setting).verify(SERVER, "host-1", "my-box", nextRun), true);
+    assert.equal(nextRun.asked, 1);
+    assert.equal(setting.saves, 1);
+  });
+
+  it("doesn't ask at all when the setting is already saved, but still probes the host", async () => {
+    const checks = checksWith({ allowed: true, saves: 0 });
+    const steps = counted(() => false);
+
+    assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), true);
+    assert.equal(steps.asked, 0);
+    assert.equal(steps.probes, 1);
+  });
+
+  it("keeps a failed probe blocked, whether or not the setting is saved", async () => {
+    const recorded = [];
+    const checks = checksWith(
+      { allowed: true, saves: 0 },
+      { record: (...entry) => recorded.push(entry) },
+    );
+    const steps = counted(() => true, false);
+
+    assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), false);
+    assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), false);
+    assert.equal(steps.probes, 1, "the failed alias waits five minutes");
+    assert.deepEqual(recorded, []);
+  });
+
+  it("still allows the rest of this run when the setting can't be saved", async (t) => {
+    t.mock.method(console, "warn", () => {});
+    const checks = checksWith(undefined, {
+      saveAllowedEverywhere: () => {
+        throw new Error("read-only");
+      },
+    });
+    const first = counted(() => true);
+    const later = counted(() => true);
+
+    assert.equal(await checks.verify(SERVER, "host-1", "my-box", first), true);
+    assert.equal(await checks.verify(SERVER, "host-2", "devbox_alpha.ssh", later), true);
+    assert.equal(first.asked, 1);
+    assert.equal(later.asked, 0);
+    assert.equal(console.warn.mock.callCount(), 1);
+
+    const nextRun = counted(() => false);
+    assert.equal(await checksWith().verify(SERVER, "host-1", "my-box", nextRun), false);
+    assert.equal(nextRun.asked, 1, "a restart asks again");
   });
 });

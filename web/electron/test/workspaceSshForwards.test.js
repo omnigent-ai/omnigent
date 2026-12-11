@@ -363,9 +363,14 @@ describe("an SSH alias the page suggests", { skip: !unix && "needs Unix sockets"
     clock = 0;
     paths = [];
     probeFault = null;
+    const approval = { allowed: false };
     const checks = createSshTargetChecks({
       record: (...entry) => recorded.push(entry),
       now: () => clock,
+      isAllowedEverywhere: () => approval.allowed,
+      saveAllowedEverywhere: () => {
+        approval.allowed = true;
+      },
     });
     routes = {
       sshDestination: (hostId) => recorded.find(([, id]) => id === hostId)?.[2] ?? null,
@@ -441,12 +446,9 @@ describe("an SSH alias the page suggests", { skip: !unix && "needs Unix sockets"
       [200, 200],
     );
     assert.deepEqual(paths, [PROBE, METHOD, METHOD]);
-    userAnswer = async () => true;
     assert.equal((await suggest({ hostId: "host-2", socketPath: GONE })).status, 200);
-    assert.deepEqual(asked, [
-      ["host-1", "my-box"],
-      ["host-2", "my-box"],
-    ]);
+    assert.deepEqual(paths.slice(3), [PROBE, METHOD], "the other host still proves itself first");
+    assert.deepEqual(asked, [["host-1", "my-box"]], "the one Allow covers the other host");
   });
 
   it("answers a refused token itself, without sending the call, and probes again with the next", async () => {

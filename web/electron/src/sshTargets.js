@@ -1,8 +1,8 @@
 "use strict";
 
 // SSH aliases a page suggests for a host this desktop has no record for. Main
-// asks the user before it runs SSH with one, and records it only after a call
-// the host checks a token for succeeds over it.
+// asks the user once per install, before SSH first runs with one, and records an
+// alias only after a call the host checks a token for succeeds over it.
 
 const { canonicalHostId } = require("./sshHosts");
 const { validateDestination } = require("./ssh_connect");
@@ -23,12 +23,18 @@ function suggestedAlias(alias) {
 /**
  * @param {{
  *   record: (serverUrl: string, hostId: string, alias: string) => void,
+ *   isAllowedEverywhere: () => boolean,
+ *   saveAllowedEverywhere: () => void,
  *   now?: () => number,
  * }} deps
  */
 function createSshTargetChecks(deps) {
   const now = deps.now ?? Date.now;
-  const allowed = new Set();
+  // Set only when Allow couldn't be saved. Otherwise the saved setting alone decides,
+  // so turning it off applies at once.
+  let allowedForRun = false;
+  // Read on each check, so the saved setting takes effect without a restart.
+  const isAllowed = () => allowedForRun || deps.isAllowedEverywhere();
   // Servers the user said "Not now" to, so a server can't keep asking with new names.
   const declined = new Set();
   // Also kept here, so a record that fails to save isn't probed on every read.
@@ -40,8 +46,18 @@ function createSshTargetChecks(deps) {
   // Servers with a question open; their other suggestions wait for a later read.
   const asking = new Set();
 
+  // One Allow covers every server, host and alias, so it is saved rather than kept per alias.
+  function allowEverywhere() {
+    try {
+      deps.saveAllowedEverywhere();
+    } catch (error) {
+      allowedForRun = true;
+      console.warn("[omnigent] couldn't save the SSH file access approval:", error);
+    }
+  }
+
   async function check(key, serverUrl, hostId, alias, { approve, proves }) {
-    if (!allowed.has(key)) {
+    if (!isAllowed()) {
       asking.add(serverUrl);
       // null: the question couldn't be shown, so nothing is remembered.
       const answer = await Promise.resolve()
@@ -52,7 +68,7 @@ function createSshTargetChecks(deps) {
         if (answer === false) declined.add(serverUrl);
         return false;
       }
-      allowed.add(key);
+      allowEverywhere();
     }
     const proof = await proves().catch(() => false);
     const refusedRecently = now() - (refusedAt.get(key) ?? -Infinity) < RETRY_MS;
@@ -98,7 +114,7 @@ function createSshTargetChecks(deps) {
       if (declined.has(serverUrl)) return Promise.resolve(false);
       if ((failedUntil.get(key) ?? 0) > now()) return Promise.resolve(false);
       failedUntil.delete(key);
-      if (asking.has(serverUrl) && !allowed.has(key)) return Promise.resolve("busy");
+      if (asking.has(serverUrl) && !isAllowed()) return Promise.resolve("busy");
       const attempt = check(key, serverUrl, hostId, alias, steps).finally(() =>
         pending.delete(key),
       );

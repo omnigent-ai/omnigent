@@ -670,6 +670,15 @@ The remote app's port must already be forwarded to the desktop; Omnigent does
 not establish or verify forwarding. The URL restrictions described above still
 apply.
 
+### SSH file access
+
+For a host with no recorded SSH destination, the native dialog asks once before
+the desktop first reads its files over an SSH alias. **Allow** covers every
+server and host on this computer and isn't asked again. It is saved as
+`ssh_file_access_allowed: true` in the same `settings.json` as above. To ask
+again, set that key to `false` or remove it; the next read for such a host
+asks, with no restart. Hosts whose destination is already recorded keep it.
+
 ### Local network permission
 
 Sites in the embedded pane can ask for **local network access**, including

@@ -109,7 +109,11 @@ source with Rust.
    - **The host's SSH alias.** For a host with no record, the file viewer passes
      the alias the web app infers for it, the same one the "Open in" editor
      links use (`web/src/hooks/useHostSshTarget.ts`). Main first asks the user
-     in a native dialog, and records the alias only after a token-checked
+     in a native dialog. One Allow covers every server, host and alias on this
+     computer: it is saved as `ssh_file_access_allowed` in `settings.json`, and
+     setting that to `false` or removing it makes the next read for a host with
+     no recorded destination ask again, with no restart. Recorded destinations
+     are unchanged. Main records the alias only after a token-checked
      `ListDirectory` call over it succeeds (`web/electron/src/sshTargets.js`).
      A server has one question open at a time. Its other suggestions read
      through the server meanwhile, without the page backing off, and are asked
@@ -132,8 +136,10 @@ source with Rust.
   (`ssh-hosts.json` in the app's data folder, mode 0600), per server. A page
   can suggest any destination without a user or options, such as an alias or a
   host name. Main runs no SSH for it, so no config, proxy or `Match exec`
-  either, until the user allows it in a native dialog. The user's consent is
-  the only check on which destination is tried. Main records it only after the
+  either, until the user allows it in a native dialog. That Allow is saved once
+  for the install, so it covers later servers, hosts and aliases too. The
+  user's consent is the only check on which destination is tried. Main records
+  it only after the
   host accepts that session's token over it. After "Not now", the server gets
   no more questions until the app restarts, so it can't keep asking with new
   names.
