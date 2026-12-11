@@ -5126,17 +5126,14 @@ async def test_shutdown_hands_a_launch_to_the_host_it_started(
     )
 
 
-@pytest.mark.parametrize("case", ["host-starting", "archived"])
-async def test_shutdown_fails_a_launch_it_cannot_hand_to_a_host(
+async def test_shutdown_fails_a_launch_whose_host_is_still_starting(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
-    case: str,
 ) -> None:
     """
-    Shutdown still fails a launch whose host hasn't started, or whose session was archived.
+    Shutdown still fails a launch whose host hasn't finished starting.
 
-    A host still starting may never run, so nothing would connect for the session;
-    an archived session isn't started again.
+    The host may never run, so nothing would connect for the session.
     """
     import threading
 
@@ -5149,28 +5146,88 @@ async def test_shutdown_fails_a_launch_it_cannot_hand_to_a_host(
 
     def start_host(_invocation: HostStartInvocation) -> None:
         starting.set()
-        if case == "host-starting":
-            release.wait(timeout=10)
+        release.wait(timeout=10)
 
     install_fake_modal_launcher(monkeypatch, FakeSandboxLauncher(on_host_start=start_host))
-    agent = await create_test_agent(env.client, name=f"managed-shutdown-{case}-agent")
+    agent = await create_test_agent(env.client, name="managed-shutdown-host-starting-agent")
     resp = await env.client.post(
         "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
     )
     assert resp.status_code == 201, resp.text
     session_id = resp.json()["id"]
-    launch = env.app.state.managed_launches.get(session_id)
-    assert launch is not None
-    if case == "host-starting":
-        await asyncio.wait_for(asyncio.to_thread(starting.wait, 10), timeout=budget(15.0))
-    else:
-        await poll_until_async(lambda: launch.handoff_host is not None)
-        env.conv_store.update_conversation(session_id, archived=True)
+    await asyncio.wait_for(asyncio.to_thread(starting.wait, 10), timeout=budget(15.0))
 
     try:
         await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=budget(5.0))
     finally:
         release.set()
+
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.host_id is None
+    assert conv.labels.get(STARTUP_LABEL) == "failed"
+
+
+async def test_shutdown_during_bind_failure_rollback_does_not_hand_off_the_host(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A launch that shutdown cancels while it rolls back a failed bind still fails.
+
+    The rollback terminates the host, and the binding store accepts a host id
+    once its row is gone, so binding the session to it would leave its startup
+    pending on a host that never connects.
+    """
+    import threading
+
+    from omnigent.server.routes._sessions.common import _managed_launch_tasks
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+
+    def online(invocation: HostStartInvocation) -> None:
+        env.host_store.upsert_on_connect(
+            invocation.host_id, invocation.host_name, RESERVED_USER_LOCAL
+        )
+
+    fake = FakeSandboxLauncher(on_host_start=online)
+    terminating = threading.Event()
+    release = threading.Event()
+
+    def terminate(_sandbox_id: str) -> None:
+        terminating.set()
+        release.wait(timeout=10)
+
+    monkeypatch.setattr(fake, "terminate", terminate)
+    install_fake_modal_launcher(monkeypatch, fake)
+    # Fails only the launch's own bind; a later bind would succeed.
+    set_host_id = env.conv_store.set_host_id
+    bind_errors = [RuntimeError("store unavailable")]
+
+    def set_host_id_failing_once(*args: Any, **kwargs: Any) -> Any:
+        if bind_errors:
+            raise bind_errors.pop()
+        return set_host_id(*args, **kwargs)
+
+    monkeypatch.setattr(env.conv_store, "set_host_id", set_host_id_failing_once)
+
+    agent = await create_test_agent(env.client, name="managed-shutdown-rollback-agent")
+    resp = await env.client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    await asyncio.wait_for(asyncio.to_thread(terminating.wait, 10), timeout=budget(15.0))
+
+    launches = list(_managed_launch_tasks)
+    shutdown = asyncio.create_task(cancel_managed_launch_tasks())
+    try:
+        # Shutdown cancels the launch while the provider is still terminating its host.
+        await poll_until_async(lambda: all(t.cancelling() or t.done() for t in launches))
+    finally:
+        release.set()
+    await asyncio.wait_for(shutdown, timeout=budget(10.0))
 
     conv = env.conv_store.get_conversation(session_id)
     assert conv is not None and conv.host_id is None

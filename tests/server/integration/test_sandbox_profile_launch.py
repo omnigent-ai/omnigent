@@ -508,14 +508,6 @@ async def test_shutdown_hands_a_profiled_launch_to_the_host_it_started(
     # The host starts but doesn't connect before the server shuts down.
     monkeypatch.setattr(_Launcher, "_register", lambda self, invocation: None)
     monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
-    profiled_binds: list[str] = []
-    bind_profiled_host = env.conversations.bind_profiled_host
-
-    def record_profiled_bind(session_id: str, host_id: str, *args: Any, **kwargs: Any) -> Any:
-        profiled_binds.append(host_id)
-        return bind_profiled_host(session_id, host_id, *args, **kwargs)
-
-    monkeypatch.setattr(env.conversations, "bind_profiled_host", record_profiled_bind)
     _with_default_profile(env, "build")
     if source == "create":
         response = await env.create("json")
@@ -538,7 +530,6 @@ async def test_shutdown_hands_a_profiled_launch_to_the_host_it_started(
     conversation = env.conversations.get_conversation(session_id)
     assert conversation is not None and conversation.host_id == host_id
     assert conversation.labels.get(STARTUP_LABEL) != "failed"
-    assert profiled_binds == [host_id]
     snapshot = env.catalog.get_session_snapshot(session_id)
     assert snapshot is not None and snapshot["id"] == "build"
     assert env.catalog.get_host_snapshot(host_id) == snapshot

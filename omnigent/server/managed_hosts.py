@@ -681,6 +681,7 @@ class ManagedLaunch:
     # The host this launch started, as (host_id, workspace), once it runs with its
     # armed token: from then on it can connect to any replica, so a shutdown that
     # cancels the launch binds the session to it instead of failing the launch.
+    # Cleared when the launch starts tearing that host down.
     handoff_host: tuple[str, str] | None = None
 
 
@@ -4927,6 +4928,9 @@ async def _register_and_start_host(
         await _wait_for_host_online(host_store, host_id)
         startup_timer.log_online(host_id)
     except Exception as exc:
+        # The teardown below can be cancelled midway; the host must not be handed off.
+        if launch_state is not None:
+            launch_state.handoff_host = None
         # The provider allocated the sandbox before registration or startup
         # could fail, so both failures must attempt cleanup.
         if record is None:

@@ -7665,10 +7665,11 @@ def _start_managed_launch_task(
 
         That host can still connect once this server is gone, and the replica it
         connects to starts the runner of a bound session whose startup is pending,
-        so a launch only shutdown stopped needn't fail. A move keeps its own
-        settlement: its claim and its earlier binding are the move's to settle.
+        so a launch only shutdown stopped needn't fail. A launch that already
+        failed has torn its host down. A move keeps its own settlement: its claim
+        and its earlier binding are the move's to settle.
         """
-        if entry is None or entry.handoff_host is None:
+        if entry is None or entry.handoff_host is None or entry.error is not None:
             return False
         if held_runner_id is not None or conv.archived:
             return False
