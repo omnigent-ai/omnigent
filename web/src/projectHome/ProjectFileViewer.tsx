@@ -1048,6 +1048,8 @@ export function ProjectFileViewerHost({
     };
     const onClick = (event: MouseEvent) => {
       if (
+        !factoryAvailable ||
+        !displayedId ||
         event.defaultPrevented ||
         event.button !== 0 ||
         event.metaKey ||
@@ -1058,6 +1060,12 @@ export function ProjectFileViewerHost({
         return;
       const anchor = (event.target as Element | null)?.closest?.("a[href]");
       if (!anchor || anchor.closest('[contenteditable="true"]') || anchor.hasAttribute("download"))
+        return;
+      const surface = anchor.closest("[data-project-document]");
+      if (
+        surface?.getAttribute("data-project-document") !== projectId ||
+        surface.getAttribute("data-project-file") !== displayedId
+      )
         return;
       const href = anchor.getAttribute("href")!;
       try {
@@ -1073,7 +1081,7 @@ export function ProjectFileViewerHost({
       window.removeEventListener(OPEN_PROJECT_FILE, onRequest);
       document.removeEventListener("click", onClick, true);
     };
-  }, [projectId, level, open, onOpenLink]);
+  }, [projectId, level, open, onOpenLink, factoryAvailable, displayedId]);
   if (!factoryAvailable || !retainedProjectId || !displayedId) return null;
   return (
     <ProjectFileDialog

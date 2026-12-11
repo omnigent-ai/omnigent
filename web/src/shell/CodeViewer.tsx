@@ -1330,7 +1330,12 @@ function CodeViewerBody({
         renderedContent={
           projectFile ? (
             <Suspense fallback={<p>Loading Markdown…</p>}>
-              <ProjectMarkdown linkComponent={ProjectMarkdownLink}>{content}</ProjectMarkdown>
+              <div
+                data-project-document={projectFile.projectId}
+                data-project-file={projectFile.file.id}
+              >
+                <ProjectMarkdown linkComponent={ProjectMarkdownLink}>{content}</ProjectMarkdown>
+              </div>
             </Suspense>
           ) : undefined
         }
