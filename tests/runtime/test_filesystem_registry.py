@@ -2078,56 +2078,41 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
         entry.chmod(0o755)
 
 
-def test_multi_repo_routing_keeps_a_repository_verdict_until_its_git_entry_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Routing a path validates its repository once, not on every call, yet follows changes."""
-    import omnigent.runtime.filesystem_registry as registry_module
-
+def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path) -> None:
+    """Routing keeps each verdict until a listing or a changed ``.git`` entry renews it."""
     clone = tmp_path / "clone"
     clone.mkdir()
     _init_git_with_commit(clone, "file.txt", "original")
+    linked = tmp_path / "linked"
     subprocess.run(
-        ["git", "worktree", "add", "-q", str(tmp_path / "linked")],
+        ["git", "worktree", "add", "-q", str(linked)],
         cwd=clone,
         check=True,
         capture_output=True,
         env=_git_env(),
     )
-    validations: list[Path] = []
-    validate = registry_module._is_readable_git_repo
-
-    def counted(root: Path) -> bool:
-        validations.append(root)
-        return validate(root)
-
-    monkeypatch.setattr(registry_module, "_is_readable_git_repo", counted)
     registry = MultiRepositoryFilesystemRegistry(tmp_path)
-    for _ in range(50):
-        assert not registry.needs_snapshot("linked/file.txt")
-        assert registry.revert_generation("linked/file.txt", session_id="session") is None
-    assert validations == [tmp_path / "linked"]
+    assert not registry.needs_snapshot("linked/file.txt")  # git tracks the worktree's files
 
-    # The worktree's own git directory is removed; its `.git` link is unchanged.
-    subprocess.run(
-        ["git", "worktree", "remove", "--force", str(tmp_path / "linked")],
-        cwd=clone,
-        check=True,
-        capture_output=True,
-        env=_git_env(),
-    )
-    (tmp_path / "linked").mkdir()
-    (tmp_path / "linked" / ".git").write_text(
-        f"gitdir: {clone / '.git' / 'worktrees' / 'linked'}\n"
-    )
-    assert registry.needs_snapshot("linked/file.txt")  # a new `.git` entry is checked again
-    validations.clear()
+    # The worktree stops being a repository while its `.git` link file stays the same.
+    worktree_head = clone / ".git" / "worktrees" / "linked" / "HEAD"
+    head = worktree_head.read_bytes()
+    worktree_head.unlink()
+    assert not registry.needs_snapshot("linked/file.txt")  # kept until something renews it
     reader = registry.with_git_runner(_trusted_test_git)
-    assert {r.get("repository_root") for r in reader.list_changed_files("session", limit=100)} <= {
-        None
+    reader.record_change("linked/notes.txt", "modified", "session")
+    rows = {
+        r["path"]: r.get("repository_root")
+        for r in reader.list_changed_files("session", limit=100)
     }
-    assert sorted(validations) == [clone, tmp_path / "linked"]  # discovery always checks
-    assert registry.needs_snapshot("linked/file.txt")
+    assert rows == {"linked/notes.txt": None}  # the listing treats it as an ordinary folder
+    assert registry.needs_snapshot("linked/file.txt")  # and routing now agrees with it
+
+    # Repaired, with a changed `.git` link: routing checks again without waiting for a listing.
+    worktree_head.write_bytes(head)
+    git_link = linked / ".git"
+    git_link.write_text(git_link.read_text() + "\n")
+    assert not registry.needs_snapshot("linked/file.txt")
 
 
 def test_git_line_counts_modified(tmp_path: Path) -> None:
