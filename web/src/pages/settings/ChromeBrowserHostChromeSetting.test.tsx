@@ -315,12 +315,17 @@ describe("Run a Chrome browser on this host", () => {
         .filter((request) => request === "GET /v1/hosts/h1/chrome_browser/host_chrome").length;
 
     await waitFor(() => expect(reads()).toBe(7));
-    // The last read's answer is in once its promise settles; it schedules no further retry.
+    // Once the last read's answer is in, a retry would be due at once (the delay is 0): let
+    // timers and the network run, then the seventh read is still the last.
     await act(async () => {
       await vi.mocked(hostChromeApi.getHostChrome).mock.results.at(-1)?.value;
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
     });
-    expect(nextReconnectDelay).toHaveBeenCalledTimes(6);
+    await waitFor(() => expect(table.inFlight()).toEqual([]));
     expect(reads()).toBe(7);
+    expect(nextReconnectDelay).toHaveBeenCalledTimes(6);
     expect(
       row().getByRole("button", { name: "Try reading this host's Chrome browser again" }),
     ).toBeInTheDocument();

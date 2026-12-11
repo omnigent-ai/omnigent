@@ -1980,7 +1980,10 @@ async def test_a_host_whose_chrome_cant_launch_at_startup_keeps_running(
     )
     squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     if cause == "chrome-missing":
-        monkeypatch.setattr("omnigent.host.chrome_browser_host.find_chrome_binary", lambda: None)
+        # The configured Chrome isn't there, so the real lookup finds none.
+        monkeypatch.setenv(
+            "OMNIGENT_CHROME_BROWSER_BINARY", str(tmp_path / "no-chrome" / "chrome")
+        )
     else:
         squatter.bind(("127.0.0.1", chrome.port))
         squatter.listen()
