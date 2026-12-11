@@ -2218,6 +2218,9 @@ def register_resources_routes(
         :param order: Sort direction, ``"desc"`` or ``"asc"``.
         :returns: ``PaginatedList`` of session file resources.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         await _validate_session(session_id, request, LEVEL_READ)
         if file_store is None:
             raise HTTPException(
@@ -4178,6 +4181,7 @@ def register_resources_routes(
         :returns: A page of linked PRs in display order.
         """
         await _validate_session(session_id, request, LEVEL_READ)
+        after = after or None
         if pull_request_store is None:
             return SessionPullRequestList()
         try:
