@@ -8,13 +8,15 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, CircleDashedIcon, HourglassIcon } from "lucide-react";
 import { AvatarStack } from "@/components/PresenceAvatars";
 import { RunningDot } from "@/components/RunningDot";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
+  commentOnTicket,
   factoryKeys,
   listTicketSessionNames,
   type NamedTicketSession,
@@ -22,11 +24,13 @@ import {
   type TicketCardStatus,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
-import { apiRoleId } from "./factoryTicketLabels";
+import { apiRoleId, defaultAssigneeRoleId } from "./factoryTicketLabels";
+import { useFactoryIdentities } from "./FactoryTicketRoles";
 
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
@@ -156,6 +160,102 @@ export function TicketCardStatusLine({
       <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate" title={text}>
         {text}
       </span>
+    </span>
+  );
+}
+
+/** How long the card's stall clock has run, once it's past its limit with no linked agent running. */
+export function stalledFor(
+  status: TicketCardStatus | null | undefined,
+  now: number,
+): string | null {
+  const stall = status?.stall;
+  if (!status || !stall) return null;
+  if (status.agents?.some((agent) => agent.state === "running")) return null;
+  const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
+  if (serverNow / 1000 - stall.idle_since < stall.after_s) return null;
+  return relativeTime(stall.idle_since * 1000, serverNow);
+}
+
+/** The card's stall note and Wake the Lead; shown only while the card reads as stalled. */
+export function TicketCardStall({
+  ticketId,
+  status,
+}: {
+  ticketId: string;
+  status: TicketCardStatus | null | undefined;
+}) {
+  const { enabled, projectId } = useCardStatus();
+  const now = useContext(CardStatusClock);
+  const idleFor = enabled ? stalledFor(status, now) : null;
+  if (idleFor === null) return null;
+  return <StalledNote projectId={projectId} ticketId={ticketId} idleFor={idleFor} />;
+}
+
+function StalledNote({
+  projectId,
+  ticketId,
+  idleFor,
+}: {
+  projectId: string;
+  ticketId: string;
+  idleFor: string;
+}) {
+  const queryClient = useQueryClient();
+  const identities = useFactoryIdentities(projectId);
+  // Pending state arrives a tick late, so a second click in that gap reads this instead.
+  const sent = useRef(false);
+  const routerId = defaultAssigneeRoleId(identities.data?.router_identity_id);
+  // A comment @mentions the router by its role name, so the note names that role.
+  const routerName =
+    identities.data?.data.find((identity) => identity.id === routerId)?.name ?? "Lead";
+  const who = routerName === "Lead" ? "the Lead" : routerName;
+  const wake = useMutation({
+    mutationFn: () =>
+      commentOnTicket(
+        projectId,
+        ticketId,
+        `@${routerName} Wake from the board: this ticket has had no one on it for ${idleFor}. ` +
+          "Please find out why and get it moving.",
+      ),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) }),
+    onError: () => {
+      sent.current = false;
+    },
+  });
+  return (
+    <span
+      data-testid="factory-card-stall"
+      className="flex min-w-0 flex-wrap items-center gap-2 text-xs"
+    >
+      <span className="min-w-0 flex-1 truncate font-medium text-amber-800 dark:text-amber-300">
+        {`Stalled · no one on this for ${idleFor}`}
+      </span>
+      {wake.isSuccess ? (
+        <span className="text-muted-foreground">{`Wake sent to ${who}`}</span>
+      ) : (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={identities.isPending || wake.isPending}
+          title={`Ask ${who} to find out why and get this moving`}
+          onClick={(event) => {
+            // The card is a link; the button must not also open the ticket.
+            event.preventDefault();
+            event.stopPropagation();
+            if (sent.current) return;
+            sent.current = true;
+            wake.mutate();
+          }}
+        >
+          {`Wake ${who}`}
+        </Button>
+      )}
+      {wake.isError && (
+        <span role="alert" className="w-full text-destructive">
+          {`Couldn't wake ${who}: ${wake.error.message}`}
+        </span>
+      )}
     </span>
   );
 }

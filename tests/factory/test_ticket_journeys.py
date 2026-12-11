@@ -1465,6 +1465,86 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
             }
 
 
+@pytest.mark.parametrize("scenario", ["quiet", "moving", "reminded", "waiting"])
+async def test_list_card_stall_clock_follows_the_scanner(
+    board: Any, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Guards the card's stall clock: the scanner's activity signal, skipping its own reminders."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.board_scan import SYSTEM_ACTOR, SYSTEM_MESSAGE_PREFIX
+    from omnigent.factory.ticket_store import EventActor
+
+    real_now = ticket_store.now_epoch
+    long_ago = real_now() - 3 * 3600
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: long_ago)
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+    labels = [{"key": "assignee", "value": identity_assignee(role.id)}]
+    if scenario == "waiting":
+        labels.append({"key": "waiting", "value": "2030-01-01T10:00Z Later"})
+    ticket = board.factory.tickets.create_ticket(
+        board.project,
+        title="Stuck work",
+        description="",
+        stage_id="in_progress",
+        actor=EventActor(user_id=ALICE),
+        labels=labels,
+    )
+    monkeypatch.setattr(ticket_store, "now_epoch", real_now)
+    if scenario == "moving":
+        await board.request("POST", f"/{ticket.id}/comments", text="Still on it")
+    if scenario == "reminded":
+        board.factory.tickets.append_scan_reminder(
+            ticket,
+            event_id=uuid.uuid4().hex,
+            actor=EventActor(user_id=ALICE, agent_id=SYSTEM_ACTOR),
+            text=SYSTEM_MESSAGE_PREFIX + "The ticket has stalled.",
+        )
+    listed = (await board.request("GET"))["data"][0]
+    stall = listed["card_status"]["stall"]
+    if scenario == "waiting":
+        assert stall is None
+    elif scenario == "quiet" or scenario == "reminded":
+        assert stall == {"idle_since": long_ago, "after_s": 1800}
+    else:
+        assert stall["after_s"] == 1800 and stall["idle_since"] > long_ago
+
+
+async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_uri: str) -> None:
+    """Guards the stall clock's read budget: a page costs the same reads at one card or many."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.ticket_store import EventActor
+
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+
+    def file_stalled_cards(count: int) -> None:
+        for _ in range(count):
+            board.factory.tickets.create_ticket(
+                board.project,
+                title="Stalled card",
+                description="",
+                stage_id="in_progress",
+                actor=EventActor(user_id=ALICE),
+                labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+            )
+
+    async def selects() -> list[str]:
+        with recorded_statements(db_uri) as observed:
+            listed = await board.request("GET", "?limit=100")
+        assert all(row["card_status"]["stall"] for row in listed["data"])
+        return [sql for sql in observed if sql.lstrip().upper().startswith("SELECT")]
+
+    file_stalled_cards(1)
+    await selects()
+    one_card = await selects()
+    file_stalled_cards(99)
+    hundred_cards = await selects()
+    assert len(hundred_cards) == len(one_card), hundred_cards
+
+
 @pytest.mark.parametrize("count", [1, 100])
 @pytest.mark.parametrize("access_mode", ["direct", "project", "restricted"])
 async def test_list_card_query_budget_is_constant(

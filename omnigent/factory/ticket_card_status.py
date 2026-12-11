@@ -7,7 +7,7 @@ Unavailable link totals are null, distinct from a known count of zero.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -16,7 +16,16 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.factory.access import FactoryAccess, FactoryCaller
 from omnigent.factory.asks import needs_human, open_ask
+from omnigent.factory.assignees import identity_assignee, project_roles
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.stages import project_stages
+from omnigent.factory.stall import (
+    assignee_role,
+    genuine_activity,
+    stall_rules,
+    stall_watched,
+)
 from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
 from omnigent.server.permissions import project_session_levels, resolved_allows
@@ -257,6 +266,67 @@ def name_linked_sessions(
     return page
 
 
+def _stored_labels(labels: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The labels as stored, where a role's assignee is ``identity:<id>`` not its name."""
+    return [
+        {**label, "value": identity_assignee(label["identity_id"])}
+        if label.get("key") == "assignee" and label.get("identity_id")
+        else label
+        for label in labels
+    ]
+
+
+def _stall_clocks(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    rows: Sequence[dict[str, Any]],
+    link_totals: Mapping[str, int] | None,
+) -> dict[str, dict[str, int]]:
+    """Each card's stall clock, decided by the board scanner's rules and activity signal.
+
+    A fixed number of batched reads per page: the roles when a card is role-assigned,
+    and one activity read for the cards the scanner would watch.
+    """
+    if link_totals is None:
+        return {}
+    settings = caller.project.config
+    rules = stall_rules(settings, project_stages(factory_settings(settings)).stages)
+    watched = [row for row in rows if row["stage_id"] in rules.watched]
+    labels_of = {row["id"]: _stored_labels(row["labels"]) for row in watched}
+    if not rules.enabled or not watched:
+        return {}
+    roles = (
+        project_roles(factory.identities, caller.project).names
+        if any(assignee_role(labels_of[row["id"]]) for row in watched)
+        else {}
+    )
+    candidates = [
+        row
+        for row in watched
+        if stall_watched(
+            labels_of[row["id"]],
+            row["stage_id"],
+            rules.watched,
+            roles,
+            linked=link_totals.get(row["id"], 0) > 0,
+        )
+    ]
+    if not candidates:
+        return {}
+    activity = factory.tickets.scan_ticket_activity(
+        caller.project.id, [row["id"] for row in candidates]
+    )
+    clocks: dict[str, dict[str, int]] = {}
+    for row in candidates:
+        genuine = genuine_activity(activity.get(row["id"], []))
+        if genuine is not None:
+            clocks[row["id"]] = {
+                "idle_since": genuine.created_at,
+                "after_s": int(rules.minutes_for(row["stage_id"]) * 60),
+            }
+    return clocks
+
+
 def enrich_ticket_page(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -281,6 +351,11 @@ def enrich_ticket_page(
         named = _named_sessions(factory, caller, access, _candidates(links))
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
+    try:
+        stalls = _stall_clocks(factory, caller, rows, totals)
+    except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
+        _logger.warning("Could not read ticket card stall clocks (%s)", type(exc).__name__)
+        stalls = {}
     for row in rows:
         ask = open_ask(
             row["labels"],
@@ -312,5 +387,6 @@ def enrich_ticket_page(
             "agents_total_capped": totals.get(row["id"], 0) > CARD_AGENTS_TOTAL_MAX
             if totals is not None
             else None,
+            "stall": stalls.get(row["id"]),
         }
     return page

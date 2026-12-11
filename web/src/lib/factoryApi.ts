@@ -414,6 +414,8 @@ export interface TicketCardStatus {
     | null;
   agents_total: number | null;
   agents_total_capped: boolean | null;
+  /** The stall clock the board scanner reads, or null when the card can't stall; older servers omit it. */
+  stall?: { idle_since: number; after_s: number } | null;
 }
 
 export interface Ticket {
