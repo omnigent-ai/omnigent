@@ -270,6 +270,27 @@ def function_policy_handler_allowed(
     return False
 
 
+def resolve_function_policy(
+    path: str,
+    arguments: dict[str, object] | None,
+) -> tuple[str, dict[str, object] | None]:
+    """Resolve a legacy-shim-wrapped function policy to its real handler and params.
+
+    :param path: The policy's function path, possibly the legacy shim.
+    :param arguments: The policy's factory arguments.
+    :returns: ``(handler, factory_params)``; unchanged unless *path* is the shim.
+    """
+    from omnigent.spec._omnigent_legacy_shim import BUILD_PATH as _SHIM_BUILD_PATH
+
+    if path != _SHIM_BUILD_PATH or not isinstance(arguments, dict):
+        return path, arguments
+    target = arguments.get("target")
+    kwargs = arguments.get("factory_kwargs")
+    if not isinstance(target, str):
+        return path, arguments
+    return target, kwargs if isinstance(kwargs, dict) else None
+
+
 def get_params_schema(handler: str) -> dict[str, object] | None:
     """Look up the params schema for a handler path.
 

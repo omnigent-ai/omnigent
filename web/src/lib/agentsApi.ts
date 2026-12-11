@@ -19,7 +19,11 @@ export interface InstalledAgent {
 export async function installAgentBundle(bundle: File): Promise<InstalledAgent> {
   const form = new FormData();
   form.append("bundle", bundle, bundle.name);
-  const res = await authenticatedFetch("/v1/agents", { method: "POST", body: form });
+  const res = await authenticatedFetch("/v1/agents", {
+    method: "POST",
+    retryRateLimited: true,
+    body: form,
+  });
   if (!res.ok) throw await apiErrorFromResponse(res);
   const body = (await res.json().catch(() => null)) as Partial<InstalledAgent> | null;
   if (typeof body?.id !== "string" || typeof body.name !== "string") {

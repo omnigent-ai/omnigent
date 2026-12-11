@@ -204,7 +204,7 @@ _BENEATH_SUPPORTED = (
 )
 
 
-def _lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
+def lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
     """``lstat`` *root*/*rel* without letting any component be a symlink.
 
     Every parent is opened with ``O_NOFOLLOW`` relative to the previous one,
@@ -262,7 +262,7 @@ def _open_directory_beneath(root: Path, parts: Sequence[str], *, follow_root: bo
 def read_regular_file_beneath(root: Path, rel: str, max_bytes: int) -> bytes | None:
     """Read at most ``max_bytes + 1`` bytes of the regular file *root*/*rel*.
 
-    Like :func:`_lstat_beneath`, no component may be a symlink, even if one
+    Like :func:`lstat_beneath`, no component may be a symlink, even if one
     is swapped in mid-read, and a FIFO cannot block the open. Unlike it,
     *root* itself may not be a symlink and *rel* may not step outside it.
 
@@ -419,7 +419,7 @@ def describe_indexed_path(
         paths are left out.
     :returns: The entry, or ``None`` when the path is gone or is a link left out.
     """
-    st = _lstat_beneath(root, rel)
+    st = lstat_beneath(root, rel)
     if st is None:
         return None
     if stat.S_ISLNK(st.st_mode):

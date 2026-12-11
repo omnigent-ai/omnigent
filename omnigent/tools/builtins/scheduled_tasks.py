@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_RETRIES,
 )
@@ -258,7 +259,10 @@ class SysScheduledTaskCreateTool(Tool):
                             "description": (
                                 "Optional project to file every fired session into, by "
                                 "name: your existing project with this name, or a new one "
-                                "if you have none. Do not set project_id with it."
+                                "if you have none. Do not set project_id with it. With "
+                                "neither project field and no session_id, new sessions go "
+                                f"into the '{DEFAULT_AUTOMATION_PROJECT_NAME}' project, "
+                                "created if missing; pick another only if the user names one."
                             ),
                         },
                         "workflow_id": {"type": "string", "description": _WORKFLOW_ID_DESC},
@@ -267,10 +271,11 @@ class SysScheduledTaskCreateTool(Tool):
                             "description": _WORKFLOW_DETAILS_DESC,
                         },
                         "project_id": {
-                            "type": "string",
+                            "type": ["string", "null"],
                             "description": (
                                 "Optional existing project id to file every fired session "
-                                "into. Do not set project_name with it."
+                                "into. Do not set project_name with it. Send JSON null only "
+                                "when the user wants the runs in no project."
                             ),
                         },
                     },
@@ -651,8 +656,8 @@ class SysReminderSetTool(Tool):
             "say what to check or do. The Automations page doesn't list "
             "reminders; sys_scheduled_task_list does. Cancel one with "
             "sys_scheduled_task_delete and the returned "
-            "scheduled_task_id. Works in top-level sessions you own on a "
-            "connected host, not in sub-agent sessions, side chats or managed sandboxes, "
+            "scheduled_task_id. Works in top-level sessions you own, on a connected "
+            "host or in a managed sandbox, not in sub-agent sessions or side chats, "
             "and wakes the session in whatever permission mode it is in then. For "
             "a shorter wait inside an active turn, use sys_timer_set (when enabled)."
         )

@@ -151,6 +151,37 @@ export function viewedBatch(
   return batch;
 }
 
+/** How many of a review's files are viewed, out of the ones that can be. */
+export interface ViewedProgress {
+  viewed: number;
+  total: number;
+}
+
+/**
+ * The review's viewed count, over all its files whatever the filters show. A file that can
+ * never be marked isn't counted: one whose changes can't be compared, or a binary file whose
+ * source loads no content for it.
+ */
+export function viewedProgress(
+  files: readonly DiffReviewFile[],
+  viewedPaths: ReadonlySet<string>,
+  contents: ReadonlyMap<string, DiffReviewContent>,
+): ViewedProgress {
+  const progress: ViewedProgress = { viewed: 0, total: 0 };
+  for (const file of files) {
+    if (viewedPaths.has(file.path)) {
+      progress.viewed += 1;
+      progress.total += 1;
+      continue;
+    }
+    const content = contents.get(file.path);
+    if (content === undefined && file.isBinary) continue;
+    if (content?.status === "unavailable" && !content.revision) continue;
+    progress.total += 1;
+  }
+  return progress;
+}
+
 /** Forget marks kept only in memory; for tests. */
 export function resetUnsavedViewedMarks(): void {
   memory.resetUnsaved();

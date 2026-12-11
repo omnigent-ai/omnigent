@@ -172,8 +172,10 @@ interface ChatHeaderProps {
   subAgentName?: string | null;
   /** Active session id, or undefined on the landing composer. */
   conversationId: string | undefined;
-  /** The URL-owned workspace can lag a warm header switch. */
+  /** The session the main column shows, whose chat pane row holds the Chat/Terminal switch. */
   workspaceConversationId?: string | null;
+  /** Hide the Chat/Terminal switch, as while the column shows a session the route hasn't reached. */
+  viewToggleHidden?: boolean;
   workingDirectory?: string | null;
   /** Effective access to the active session. */
   permissionLevel?: number | null;
@@ -197,6 +199,10 @@ interface ChatHeaderProps {
    * for the default folder glyph. Shown as the breadcrumb's leading segment.
    */
   projectIcon?: string | null;
+  /** Show the authorized Factory name before its Lead's session title. */
+  showProjectName?: boolean;
+  /** Hide project controls for the currently gated role row. */
+  projectReadOnly?: boolean;
   /**
    * Route the title links to (the parent session, when inside a sub-agent),
    * making the title a way back out. ``undefined`` renders it as plain text.
@@ -381,6 +387,8 @@ export function ChatHeader({
   conversationTitle,
   projectName,
   projectIcon,
+  showProjectName = false,
+  projectReadOnly = false,
   titleLinkTo,
   pageTitle,
   pageActions,
@@ -402,6 +410,7 @@ export function ChatHeader({
   onToggleRightPanel,
   rightPanelCollapsesItself = false,
   pending = false,
+  viewToggleHidden = false,
   mobileMenu,
 }: ChatHeaderProps) {
   const isMobile = useIsMobileViewport();
@@ -571,6 +580,7 @@ export function ChatHeader({
         conversation={actionConversation}
         workingDirectory={workingDirectory}
         currentProject={projectName}
+        projectReadOnly={projectReadOnly}
         canShare={canShare}
         canFork={canFork}
         forkDisabledReason={forkDisabledReason}
@@ -608,6 +618,7 @@ export function ChatHeader({
       </div>
     ) : !pending &&
       !isMobile &&
+      !projectReadOnly &&
       actionConversation &&
       !isChildSession &&
       !isIndentedSibling(actionConversation) ? (
@@ -633,10 +644,12 @@ export function ChatHeader({
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
-        "chat-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
+        "chat-header group/project-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
         (conversationId || hasPageTitle) && !isMobile && "session-header-glass",
-        // On desktop a page title gets a taller header, with room above it for hover toolbars.
-        hasPageTitle && "md:h-26 md:pt-8 md:pb-0",
+        // Other desktop page titles sit below the sidebar controls.
+        hasPageTitle &&
+          "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
+        "md:has-[[data-factory-project-header]]:h-16 md:has-[[data-factory-project-header]]:translate-y-0 md:has-[[data-factory-project-header]]:py-3",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -654,22 +667,31 @@ export function ChatHeader({
           sidebar row — on a phone the sidebar is collapsed and the
           nesting is invisible, so this affordance is the only way
           out of a child session without opening the sidebar. */}
-      {/* With the sidebar closed this slot reaches the window corner,
-          where the macOS Electron shell's traffic lights float — drop
-          just this slot below them (the right action cluster stays up
-          in the title-bar strip). Inert outside the shell (index.css). */}
+      {/* Collapsed sessions and compact Factory titles clear native controls horizontally.
+          Other page titles sit below that row. */}
       <div
         className={cn(
-          "flex min-w-0 items-center gap-1 md:gap-6",
-          !sidebarOpen && !canvas && "traffic-light-clearance",
+          "flex min-w-0 items-center gap-1 md:gap-6 md:has-[[data-factory-project-title]]:flex-1",
+          !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
+          !sidebarOpen &&
+            hasPageTitle &&
+            "md:group-has-[[data-factory-project-header]]/project-header:pl-[var(--mac-header-actions-clearance,0px)]",
         )}
       >
         {!sidebarOpen && (!canvas || canvas.compact || canvas.focused) && (
-          <SidebarOpenButton
-            onOpenSidebar={onOpenSidebar}
-            settingsMode={settingsMode}
-            componentId="chat.header.open_sidebar"
-          />
+          <div
+            className={cn(
+              "contents",
+              hasPageTitle &&
+                "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center md:group-has-[[data-factory-project-header]]/project-header:static md:group-has-[[data-factory-project-header]]/project-header:h-auto md:group-has-[[data-factory-project-header]]/project-header:contents",
+            )}
+          >
+            <SidebarOpenButton
+              onOpenSidebar={onOpenSidebar}
+              settingsMode={settingsMode}
+              componentId="chat.header.open_sidebar"
+            />
+          </div>
         )}
         {canvas?.compact && (
           <Button
@@ -695,6 +717,7 @@ export function ChatHeader({
             conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
             projectName={projectName}
             projectIcon={projectIcon}
+            showProjectName={showProjectName}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}
             titleLinkTo={titleLinkTo}
@@ -748,8 +771,7 @@ export function ChatHeader({
             permissionLevel={permissionLevel}
           />
         )}
-        {/* Split the Terminal view into shell panes — self-gates to null
-            unless the feature is on and the agent terminal is shown. */}
+        {/* The classic Terminal view's split controls; null elsewhere, the panes view included. */}
         {!pending && conversationId && (
           <TerminalSplitControls
             conversationId={conversationId}
@@ -759,6 +781,7 @@ export function ChatHeader({
         {/* Chat/Terminal switcher for terminal-first sessions — self-gates to
             null otherwise. Renders on every shell, iOS included. */}
         {!pending &&
+          !viewToggleHidden &&
           conversationId &&
           (viewToggleHost ? (
             createPortal(<ViewModeToggle variant="pane" alwaysVisible />, viewToggleHost)

@@ -333,6 +333,7 @@ jobs:
       - name: Upload Playwright artifacts
         # Explicit --video=on requests retain successful native/UI demo captures too.
         if: failure() || (always() && contains(github.event.inputs.extra_pytest_args, '--video=on'))
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: playwright-attempt-${{ matrix.attempt }}-${{ github.run_id }}

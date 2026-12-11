@@ -20,6 +20,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, rsa
 from cryptography.x509.oid import NameOID
 
+from omnigent.inner.egress.ca import CERTIFICATE_CLOCK_SKEW_ALLOWANCE
+
 logger = logging.getLogger(__name__)
 
 _HOST_KEY_SIZE = 2048
@@ -81,7 +83,7 @@ class HostCertCache:
             .issuer_name(self._ca_cert.subject)
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(now)
+            .not_valid_before(now - CERTIFICATE_CLOCK_SKEW_ALLOWANCE)
             .not_valid_after(now + datetime.timedelta(hours=_HOST_CERT_VALIDITY_HOURS))
             .add_extension(
                 x509.SubjectAlternativeName([x509.DNSName(hostname)]),

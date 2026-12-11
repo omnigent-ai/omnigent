@@ -33,7 +33,7 @@ describe("PanelStateMessage", () => {
       <PanelStateMessage
         variant="failure"
         title="Changes Unavailable"
-        actions={<button type="button">Try Again</button>}
+        actions={<button type="button">Try again</button>}
       >
         GitHub is unavailable.
       </PanelStateMessage>,
@@ -42,7 +42,7 @@ describe("PanelStateMessage", () => {
     expect(alert).toHaveTextContent("Changes Unavailable");
     expect(alert).toHaveTextContent("GitHub is unavailable.");
     // The action sits outside the announced text, so the alert reads only the message.
-    expect(alert).not.toHaveTextContent("Try Again");
-    expect(screen.getByRole("button", { name: "Try Again" })).toBeVisible();
+    expect(alert).not.toHaveTextContent("Try again");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 });

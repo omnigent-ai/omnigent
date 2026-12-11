@@ -4,6 +4,7 @@ import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequest
 
 import {
   knownPullRequestStatus,
+  knownPullRequestTitle,
   recentPullRequestRows,
   recentPullRequestUrl,
   type RecentPullRequestFacts,
@@ -195,5 +196,18 @@ describe("knownPullRequestStatus", () => {
     const onlyDetails = facts([], [[URL_338, details(URL_338, { state: "OPEN" })]]);
     expect(knownPullRequestStatus(URL_338, onlyDetails)?.state).toBe("OPEN");
     expect(knownPullRequestStatus(ENTERPRISE_338, onlyDetails)).toBeUndefined();
+  });
+});
+
+describe("knownPullRequestTitle", () => {
+  it("prefers the details read over the session's link, then falls back to the link", () => {
+    const both = facts([linked(URL_338)], [[URL_338, details(URL_338, { title: " Read title " })]]);
+    expect(knownPullRequestTitle(URL_338, both)).toBe("Read title");
+    const untitled = facts([linked(URL_338)], [[URL_338, details(URL_338, { title: "  " })]]);
+    expect(knownPullRequestTitle(URL_338, untitled)).toBe("Show who wrote each review comment");
+  });
+
+  it("has no title for a PR it knows nothing about", () => {
+    expect(knownPullRequestTitle(ENTERPRISE_338, facts([linked(URL_338)]))).toBeUndefined();
   });
 });

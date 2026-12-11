@@ -86,11 +86,72 @@ export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
 
 export const OPEN_LINKS_IN_APP_ENTRY = settingsEntry({
   id: "open-links-in-app",
-  available: (availability) => availability.inAppBrowser,
+  // With the Chrome browser, Default browser takes this switch's place.
+  available: (availability) => availability.inAppBrowser && !availability.chromeBrowser,
   section: "general",
   label: "Open links in the in-app browser",
   description: `Open chat links in-app, reusing matching tabs. ${MOD_KEY}+click also opens in-app; Shift+click opens your default browser.`,
   keywords: ["links", "browser", "in-app", "tabs", "click"],
+});
+
+export const DEFAULT_BROWSER_ENTRY = settingsEntry({
+  id: "default-browser",
+  available: (availability) => availability.chromeBrowser,
+  section: "general",
+  label: "Default browser",
+  description: `Where chat links and the workspace's new browser tab open. ${MOD_KEY}+click also opens there; Shift+click opens your system browser.`,
+  keywords: ["links", "browser", "in-app", "chrome", "tabs", "click", "open links"],
+  // As the preference select names them; a plain browser offers no in-app browser.
+  choices: ["System browser", "In-app browser", "Chrome browser"],
+});
+
+export const CHROME_BROWSER_HOST_CHROME_ENTRY = settingsEntry({
+  id: "chrome-browser-host-chrome",
+  available: (availability) => availability.chromeBrowser,
+  section: "general",
+  label: "Run a Chrome browser on this host",
+  description:
+    "The host runs its own headless Chrome, with its own sign-ins, for its sessions' Chrome browser tab. It starts or stops right away and stays that way when the host restarts. Turning it off reaches every session at once; a session already running when it's turned on gets it the next time it starts. Only the host's owner can change it.",
+  keywords: ["chrome", "browser", "host", "machine", "headless", "turn on", "enable", "start"],
+  parts: { machine: "Machine", retry: "Try reading this host's Chrome browser again" },
+  // The host picker lists the user's online hosts by name.
+  overlays: { machine: { runtimeChoices: {} } },
+  // Shown only while a read failed in a way that may pass.
+  presence: { retry: { states: ["read failed"] } },
+});
+
+export const CHROME_BROWSER_PROFILE_SETUP_ENTRY = settingsEntry({
+  id: "chrome-browser-profile-setup",
+  available: (availability) => availability.chromeBrowser,
+  section: "general",
+  label: "Advanced: profile setup",
+  description:
+    "Where the Chrome browser's guided sign-in starts on a host, which pages mean it needs signing in, and which sites' cookies to copy from your Chrome. Saved on the host for sessions started afterwards. Only the host's owner can change it.",
+  keywords: [
+    "chrome",
+    "browser",
+    "sign in",
+    "sign-in",
+    "profile",
+    "setup",
+    "sso",
+    "advanced",
+    "copy",
+    "cookies",
+  ],
+  parts: {
+    startUrl: "Sign-in start page",
+    donePage: "Signed in when this page loads",
+    doneRegex: "Signed-in page is a regular expression",
+    needsPages: "Needs sign-in",
+    needsRegex: "Needs sign-in addresses are regular expressions",
+    firstPages: "Needs sign-in until the first sign-in",
+    firstRegex: "Needs sign-in until the first sign-in addresses are regular expressions",
+    copyDomains: "Sites to copy from your Chrome",
+    save: "Save profile setup",
+  },
+  // A deployment setting with sign-in fields and sites shows read-only, without Save.
+  presence: { save: { states: ["editable"] } },
 });
 
 export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
@@ -101,6 +162,17 @@ export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
   description:
     "When a conversation link opens in this browser and the Omnigent desktop app is running, open it there. Your browser may ask once to let this site reach apps on this device.",
   keywords: ["desktop", "app", "links", "browser", "open", "conversation", "hand off"],
+});
+
+export const PULL_REQUEST_OPEN_DESTINATION_ENTRY = settingsEntry({
+  id: "pull-request-open-destination",
+  available: (availability) => availability.pullRequestsV2,
+  section: "general",
+  label: "Open pull requests in",
+  description: `Where a click on a pull request link opens it: in its own tab of the chat's workspace sidebar, or on its code host. ${MOD_KEY}+click or Shift+click opens the link as usual.`,
+  keywords: ["links", "pull requests", "sidebar", "workspace", "click", "github", "destination"],
+  // The select's base labels; it shows Automatic with what it gives now, e.g. "Automatic (Omnigent)".
+  choices: ["Automatic", "Omnigent", "GitHub"],
 });
 
 export const ADMIN_VIEW_ENTRY = settingsEntry({
@@ -248,7 +320,11 @@ export const GENERAL_SETTINGS = [
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
+  DEFAULT_BROWSER_ENTRY,
+  CHROME_BROWSER_HOST_CHROME_ENTRY,
+  CHROME_BROWSER_PROFILE_SETUP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
+  PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,

@@ -28,6 +28,6 @@ describe("commentWritesRecovery", () => {
       openLabel: "Open on GitLab",
       message: "The session’s machine can’t post comments on this merge request.",
     });
-    expect(commentWritesRecovery(gitProviderCopy(null))!.openLabel).toBe("Open in Browser");
+    expect(commentWritesRecovery(gitProviderCopy(null))!.openLabel).toBe("Open in browser");
   });
 });

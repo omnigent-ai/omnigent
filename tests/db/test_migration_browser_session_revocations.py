@@ -24,7 +24,7 @@ from omnigent.db.utils import (
 )
 
 _TABLE = "browser_session_revocations"
-_PREVIOUS_HEAD = "130b0e8d0e13"
+_PREVIOUS_HEAD = "oe1a2b3c4d5f"
 # Past the 32-bit signed limit (2038-01-19), e.g. a login plus a long lifetime.
 _BEYOND_INT32 = 2**31 + 3600
 

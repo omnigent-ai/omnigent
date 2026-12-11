@@ -1813,6 +1813,29 @@ describe("PullRequestPanel", () => {
     expect(screen.queryByTestId("diff")).toBeNull();
   });
 
+  it("names a checkout with no remote instead of pointing at sign-in", () => {
+    state.info = {
+      data: {
+        object: "session.github.info",
+        available: true,
+        reason: "no_remote",
+        branch: "main",
+        gh_available: true,
+        authenticated: false,
+        repo: null,
+        pr: null,
+      },
+      isLoading: false,
+      error: null,
+      isFetching: false,
+    };
+    renderPanel();
+    expect(screen.getByText("This checkout has no remote")).toBeInTheDocument();
+    expect(screen.getByText("git remote add origin <url>")).toBeInTheDocument();
+    expect(screen.queryByText(/sign/i)).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
+  });
+
   it("prompts to update the host when it predates the GitHub route", () => {
     // fetchPullRequestInfo synthesizes this payload with no provider.
     state.info = {
@@ -2337,7 +2360,7 @@ describe("PullRequestPanel", () => {
         "Pull request URL",
       );
       const picker = screen.getByRole("list", { name: "Pull requests" });
-      expect(picker).toHaveTextContent("contoso/web/app !7 · Add the widget");
+      expect(picker).toHaveTextContent("Add the widget !7");
       expect(
         screen.getByRole("button", {
           name: "other.example.test/fabrikam/api/svc !12 (from branch)",
@@ -2897,6 +2920,26 @@ describe("derivePullRequestPanelState", () => {
     expect(derivePullRequestPanelState(q({ data: { ...ready, repo: null } })).kind).toBe(
       "repo-unresolved",
     );
+    expect(
+      derivePullRequestPanelState(
+        q({ data: { ...ready, repo: null, pr: null, authenticated: false, reason: "no_remote" } }),
+      ).kind,
+    ).toBe("no-remote");
+    // Installing the CLI can't help a checkout with no remote either.
+    expect(
+      derivePullRequestPanelState(
+        q({
+          data: {
+            ...ready,
+            gh_available: false,
+            authenticated: false,
+            repo: null,
+            pr: null,
+            reason: "no_remote",
+          },
+        }),
+      ).kind,
+    ).toBe("no-remote");
     const noPr = derivePullRequestPanelState(q({ data: { ...ready, pr: null } }));
     expect(noPr).toEqual({ kind: "no-pr", branch: "feat/x" });
     expect(derivePullRequestPanelState(q({ data: ready }))).toEqual({ kind: "ready" });
@@ -3383,6 +3426,197 @@ describe("session PR selection", () => {
     expect(screen.queryByRole("button", { name: /Filter pull requests/ })).toBeNull();
   });
 
+  describe("row fields", () => {
+    const FIELDS_KEY = "omnigent:pull-request-panel-fields";
+    const longUrl =
+      "https://github.enterprise.example.com/acme/an-extremely-long-repository-name/pull/12345";
+    const longLabel =
+      "github.enterprise.example.com/acme/an-extremely-long-repository-name #12345 — Fix the thing";
+    const linkPrs = (prs: PullRequestAssociation[] = [OTHER_PR]) => {
+      const base = state.info!.data!;
+      const longPr: PullRequestAssociation = {
+        url: longUrl,
+        host: "github.enterprise.example.com",
+        repository: "acme/an-extremely-long-repository-name",
+        number: 12345,
+        title: "Fix the thing",
+        relationship: "attached",
+      };
+      state.infoByUrl = {
+        [longUrl]: {
+          isLoading: false,
+          error: null,
+          data: {
+            ...base,
+            pr: {
+              ...base.pr!,
+              url: longUrl,
+              number: 12345,
+              title: "Fix the thing",
+              state: "MERGED",
+            },
+          },
+        },
+      };
+      Object.assign(base, {
+        tracking_available: true,
+        selected_pr_url: longUrl,
+        prs: [longPr, ...prs],
+      });
+    };
+    const longRow = () => screen.getByRole("button", { name: longLabel });
+
+    it("shows the title before the number and hides the repository, keeping the full label", () => {
+      linkPrs();
+      renderPanel();
+      expect(longRow()).toHaveTextContent(/^Fix the thing #12345$/);
+      expect(longRow()).toHaveAttribute("title", longLabel);
+      expect(screen.getByLabelText("Pull request status: Merged")).toBeVisible();
+    });
+
+    it("toggles fields from the menu and remembers them after a remount", async () => {
+      const user = userEvent.setup();
+      linkPrs();
+      const { unmount } = renderPanel();
+      await user.click(screen.getByRole("button", { name: "Show fields" }));
+      await user.click(screen.getByRole("menuitemcheckbox", { name: "Repository" }));
+      // The menu stays open for the next toggle.
+      await user.click(screen.getByRole("menuitemcheckbox", { name: "Status" }));
+      await user.click(screen.getByRole("menuitemcheckbox", { name: "Number" }));
+      await user.keyboard("{Escape}");
+      expect(longRow()).toHaveTextContent(
+        /^Fix the thing github\.enterprise\.example\.com\/acme\/an-extremely-long-repository-name$/,
+      );
+      expect(screen.queryByLabelText("Pull request status: Merged")).toBeNull();
+
+      unmount();
+      renderPanel();
+      expect(longRow()).toHaveTextContent(
+        /^Fix the thing github\.enterprise\.example\.com\/acme\/an-extremely-long-repository-name$/,
+      );
+      expect(screen.queryByLabelText("Pull request status: Merged")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Show fields" }));
+      expect(screen.getByRole("menuitemcheckbox", { name: "Repository" })).toBeChecked();
+      expect(screen.getByRole("menuitemcheckbox", { name: "Status" })).not.toBeChecked();
+      expect(screen.getByRole("menuitemcheckbox", { name: "Number" })).not.toBeChecked();
+    });
+
+    it.each([
+      ["corrupt JSON", "{not json", /^Fix the thing #12345$/],
+      // Bad values fall back per field; names a later version dropped are ignored.
+      [
+        "unknown fields and values",
+        JSON.stringify({ repository: true, number: null, avatar: true }),
+        /^Fix the thing github\.enterprise\.example\.com\/acme\/an-extremely-long-repository-name #12345$/,
+      ],
+    ])("falls back to the default fields for %s", (_case, stored, text) => {
+      window.localStorage.setItem(FIELDS_KEY, stored);
+      linkPrs();
+      renderPanel();
+      expect(longRow()).toHaveTextContent(text);
+      expect(screen.getByLabelText("Pull request status: Merged")).toBeVisible();
+    });
+
+    it("keeps the title, or the identity of an untitled PR, with every field hidden", async () => {
+      const user = userEvent.setup();
+      window.localStorage.setItem(
+        FIELDS_KEY,
+        JSON.stringify({ number: false, repository: false, status: false }),
+      );
+      linkPrs([]);
+      // A single PR has nothing to filter, but its fields can still be chosen.
+      const { rerender } = renderPanel(false, undefined, vi.fn());
+      expect(screen.queryByRole("button", { name: /Filter pull requests/ })).toBeNull();
+      expect(longRow()).toHaveTextContent(/^Fix the thing$/);
+      await user.click(screen.getByRole("button", { name: "Show fields" }));
+      const title = screen.getByRole("menuitemcheckbox", { name: "Title" });
+      expect(title).toBeChecked();
+      expect(title).toHaveAttribute("aria-disabled", "true");
+      await user.click(title);
+      await user.keyboard("{Escape}");
+      expect(longRow()).toHaveTextContent(/^Fix the thing$/);
+
+      state.info!.data!.prs = [{ ...state.info!.data!.prs![0], title: null }];
+      state.infoByUrl = {};
+      rerender(<PullRequestPanel conversationId="conv_1" onOpenPullRequest={vi.fn()} />);
+      const untitled =
+        "github.enterprise.example.com/acme/an-extremely-long-repository-name #12345";
+      expect(screen.getByRole("button", { name: untitled })).toHaveTextContent(untitled);
+    });
+
+    it("keeps the menu's tooltip closed when focus returns after the menu closes", async () => {
+      const user = userEvent.setup();
+      linkPrs();
+      renderPanel();
+      const trigger = screen.getByRole("button", { name: "Show fields" });
+      await user.hover(trigger);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent("Show fields");
+      await user.click(trigger);
+      await user.keyboard("{Escape}");
+      expect(trigger).toHaveFocus();
+      expect(screen.queryByRole("tooltip")).toBeNull();
+    });
+
+    it("keeps the from-branch marker with the number hidden", () => {
+      window.localStorage.setItem(FIELDS_KEY, JSON.stringify({ number: false }));
+      const url = "https://github.com/example/one/pull/42";
+      Object.assign(state.info!.data!, {
+        tracking_available: true,
+        selected_pr_url: url,
+        prs: [
+          OTHER_PR,
+          {
+            url,
+            host: "github.com",
+            repository: "example/one",
+            number: 42,
+            title: "Branch work",
+            relationship: "inferred",
+          },
+        ],
+      });
+      renderPanel();
+      expect(
+        screen.getByRole("button", { name: "example/one #42 (from branch) — Branch work" }),
+      ).toHaveTextContent(/^Branch work \(from branch\)$/);
+    });
+
+    it("keeps the merge action and the Host offline note with Status hidden", () => {
+      window.localStorage.setItem(FIELDS_KEY, JSON.stringify({ status: false }));
+      const pr = {
+        ...state.info!.data!.pr!,
+        checks: { total: 1, passing: 1, failing: 0, pending: 0, runs: [] },
+        merge_state_status: "CLEAN",
+        head_sha: "head",
+      };
+      Object.assign(state.info!.data!, {
+        pr,
+        capabilities: { merging: true },
+        tracking_available: true,
+        prs: [
+          OTHER_PR,
+          {
+            url: pr.url,
+            repository: "example/repo",
+            host: "github.com",
+            number: pr.number,
+            title: "Ready work",
+            state: "OPEN",
+            relationship: "created",
+          },
+        ],
+      });
+      const { rerender } = renderPanel();
+      expect(screen.getByRole("button", { name: "Merge" })).toBeVisible();
+
+      state.info = { ...state.info!, error: new RunnerOfflineError() };
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      const list = screen.getByRole("list", { name: "Pull requests" });
+      expect(within(list).getAllByText("Host offline")).toHaveLength(2);
+      expect(within(list).queryByLabelText("Pull request status: Open")).toBeNull();
+    });
+  });
+
   it("shows the server's stored PRs and lets them be unlinked while the host is offline", async () => {
     const user = userEvent.setup();
     const one = "https://github.com/example/one/pull/42";
@@ -3841,7 +4075,7 @@ describe("session PR selection", () => {
     renderPanel();
     const picker = screen.getByRole("list", { name: "Pull requests" });
     const label = "github.example.com/example/one #42 (from branch) — Fix session selection";
-    expect(picker).toHaveTextContent(label.replace(" — ", " · "));
+    expect(picker).toHaveTextContent("Fix session selection #42 (from branch)");
     expect(picker).not.toHaveAttribute("title");
     expect(screen.getByRole("button", { name: label })).toBeVisible();
   });

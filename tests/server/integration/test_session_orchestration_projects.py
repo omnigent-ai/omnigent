@@ -13,18 +13,23 @@ from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes._sessions import common as sessions_common
 from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
 from tests.server.integration.test_sessions_permissions import _create_session_as
@@ -75,6 +80,7 @@ async def _start_worker(
     *,
     body: dict | None = None,
     tool_args: dict | None = None,
+    runner_headers: dict[str, str] | None = None,
 ) -> str:
     """Start a managed worker from ``source``.
 
@@ -84,7 +90,7 @@ async def _start_worker(
     """
     from omnigent.server.routes.sessions import routes_core
 
-    auth_client.headers.update(_bind_runner(db_uri, source["id"]))
+    auth_client.headers.update(runner_headers or _bind_runner(db_uri, source["id"]))
     _stub_late_runner_bind(monkeypatch)
     launched = asyncio.Event()
 
@@ -147,10 +153,18 @@ _NESTED_ONLY = pytest.mark.parametrize(
 )
 
 
+@pytest.mark.parametrize("factory", [False, True])
 @pytest.mark.parametrize("filed", [True, False])
 @pytest.mark.parametrize("child_sender", [True, False])
 async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
-    auth_client, auth_app, db_uri, monkeypatch, filed, child_sender, orchestration_environment
+    auth_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    filed,
+    child_sender,
+    orchestration_environment,
+    factory,
 ):
     auth_client.headers["X-Forwarded-Email"] = "alice"
     source = await _create_session_as(auth_client, "", "alice")
@@ -165,6 +179,14 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         )
         await _file(auth_client, db_uri, source["id"], project_id)
 
+    runner_headers = None
+    if factory:
+        flags = "factory," + (
+            "sibling_sessions" if orchestration_environment else "-sibling_sessions"
+        )
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
+        runner_headers = _bind_runner(db_uri, source["id"])
+        auth_client.headers.update(runner_headers)
     sender = source
     if child_sender:
         response = await auth_client.post(
@@ -173,19 +195,78 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         )
         assert response.status_code == 201, response.text
         sender = response.json()
-    worker_id = await _start_worker(auth_client, auth_app, db_uri, monkeypatch, sender)
+        child = SqlAlchemyConversationStore(db_uri).get_conversation(sender["id"])
+        assert child.project_id is None
+        assert child.workspace != "/project-default"
+        assert child.git_branch is None
+    worker_id = await _start_worker(
+        auth_client, auth_app, db_uri, monkeypatch, sender, runner_headers=runner_headers
+    )
 
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(worker_id)
     assert worker.labels[CREATED_BY_SESSION_LABEL_KEY] == sender["id"]
     assert worker.family_id == (source["id"] if orchestration_environment else None)
     assert worker.parent_conversation_id is None
     assert worker.project_id == (
-        project_id if orchestration_environment or not child_sender else None
+        project_id if factory or orchestration_environment or not child_sender else None
     )
     # Only the filing carries over: the worker keeps its own agent and placement.
     assert worker.agent_id == source["agent_id"]
     assert worker.workspace != "/project-default"
     assert worker.git_branch is None
+
+    if factory and filed and child_sender and not orchestration_environment:
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+        from tests.server.integration.test_sessions_permissions import _register_online_host
+
+        store = SqlAlchemyConversationStore(db_uri)
+        assert store.get_conversation(sender["id"]).project_id is None
+        host_id = uuid.uuid4().hex
+        _register_online_host(auth_app, host_id, "alice")
+        monkeypatch.setattr(
+            auth_app.state.host_registry, "send_text", _answer_workspace_and_launch
+        )
+        store.set_host_id(sender["id"], host_id, workspace="/work/agent")
+        launched = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {"agent_id": source["agent_id"], "placement": "same_host", "message": "Go"}
+                ),
+                server_client=auth_client,
+                conversation_id=sender["id"],
+            )
+        )
+        assert "error" not in launched, launched
+        worker_id = launched["conversation_id"]
+        same_host = store.get_conversation(worker_id)
+        assert same_host.project_id == project_id
+        assert same_host.workspace == "/work/agent" and same_host.git_branch is None
+        changed = await auth_client.patch(
+            f"/v1/sessions/{worker_id}",
+            json={"title": "Continue here"},
+            headers={ORCHESTRATION_SOURCE_HEADER: sender["id"]},
+        )
+        assert changed.status_code == 200, changed.text
+
+    if factory and filed and child_sender:
+        for key in runner_headers or {}:
+            auth_client.headers.pop(key, None)
+        auth_client.headers.pop(ORCHESTRATION_SOURCE_HEADER, None)
+        moved_project = await _project(auth_client, "Moved")
+        await _file(auth_client, db_uri, source["id"], moved_project)
+        auth_client.headers.update(runner_headers or {})
+        changed = await auth_client.patch(
+            f"/v1/sessions/{sender['id']}",
+            json={"title": "Follow the parent"},
+            headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        )
+        assert changed.status_code == 200, changed.text
+        child = SqlAlchemyConversationStore(db_uri).get_conversation(sender["id"])
+        assert child.project_id is None
+        assert child.title == "Follow the parent"
 
 
 async def test_worker_handles_unavailable_source_project(
@@ -234,6 +315,60 @@ async def test_a_project_named_in_the_request_wins_over_the_source_project(
     # Only the source's own project keeps the worker in the source's family.
     nested = orchestration_environment and requested == "source"
     assert worker.family_id == (source["id"] if nested else None)
+
+
+@pytest.mark.parametrize(
+    ("automation_project", "is_run", "expected_project"),
+    [
+        pytest.param("moved", True, "moved", id="moved"),
+        pytest.param("poller", True, "poller", id="unchanged"),
+        pytest.param(None, True, None, id="cleared"),
+        # A session the automation no longer runs in keeps filing workers beside it.
+        pytest.param("moved", False, "poller", id="not-its-run"),
+    ],
+)
+async def test_an_automation_run_files_workers_in_the_automations_current_project(
+    auth_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    automation_project,
+    is_run,
+    expected_project,
+    orchestration_environment,
+):
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    poller = await _create_session_as(auth_client, "", "alice")
+    projects = {
+        "poller": await _project(auth_client, "Automation V1"),
+        "moved": await _project(auth_client, "Automation V2"),
+        None: None,
+    }
+    await _file(auth_client, db_uri, poller["id"], projects["poller"])
+    schedules = SqlAlchemyScheduledTaskStore(db_uri)
+    task = schedules.create(
+        scheduled_task_id=uuid.uuid4().hex,
+        name="PR Review",
+        prompt="Start a session for each new pull request",
+        rrule="FREQ=HOURLY",
+        user_id="alice",
+        agent_id=poller["agent_id"],
+        timezone="UTC",
+        session_mode="continue" if is_run else "new",
+        session_id=poller["id"] if is_run else None,
+        project_id=projects[automation_project],
+    )
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        poller["id"], {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id}
+    )
+    monkeypatch.setattr(auth_app.state, "scheduled_task_store", schedules, raising=False)
+
+    worker_id = await _start_worker(auth_client, auth_app, db_uri, monkeypatch, poller)
+
+    worker = SqlAlchemyConversationStore(db_uri).get_conversation(worker_id)
+    assert worker.project_id == projects[expected_project]
+    nested = orchestration_environment and expected_project == "poller"
+    assert worker.family_id == (poller["id"] if nested else None)
 
 
 @_NESTED_ONLY
