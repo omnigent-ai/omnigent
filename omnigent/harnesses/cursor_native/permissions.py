@@ -501,11 +501,11 @@ class CursorPendingScan:
     published: list[CursorPendingToolCall] = field(default_factory=list)
 
     def reset(self, file_id: tuple[int, int] | None) -> None:
+        """Restart the fold; ``published`` stays until a read of the new contents completes."""
         self.file_id = file_id
         self.last_rowid = 0
         self.pending.clear()
         self.finished.clear()
-        self.published = []
 
     def fold_new_rows(self, con: sqlite3.Connection) -> None:
         """Fold rows up to the current ``MAX(rowid)`` in bounded batches, then publish."""
@@ -585,6 +585,7 @@ def read_cursor_pending_tool_calls(
         stat = store_path.stat()
     except OSError:
         scan.reset(None)
+        scan.published = []
         return []
     file_id = (stat.st_dev, stat.st_ino)
     if scan.file_id != file_id:

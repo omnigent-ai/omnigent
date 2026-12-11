@@ -392,8 +392,10 @@ def test_read_pending_scan_folds_appended_rows_like_a_full_read(
 
 
 @pytest.mark.parametrize("change", ["replaced_file", "rows_removed", "file_missing"])
-def test_read_pending_scan_starts_over_when_the_store_changes(change: str, tmp_path: Path) -> None:
-    """A replaced or shrunken store is reread from its first row."""
+def test_read_pending_scan_starts_over_when_the_store_changes(
+    change: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A replaced or shrunken store is reread from its first row once a read completes."""
     store = tmp_path / "store.db"
     old_call = _framed(_pending_tool_call_obj("call_old\nfc", "Delete", {"path": "/a"}))
     new_call = _framed(_pending_tool_call_obj("call_new\nfc", "Write", {"path": "/b"}))
@@ -402,6 +404,7 @@ def test_read_pending_scan_starts_over_when_the_store_changes(change: str, tmp_p
     assert _pending_ids(store, scan) == ["call_old\nfc"]
 
     expected = ["call_new\nfc"]
+    while_rebuilding = ["call_old\nfc"]
     if change == "replaced_file":
         # More rows than before, so only the file identity reveals the swap.
         replacement = tmp_path / "replacement.db"
@@ -417,8 +420,13 @@ def test_read_pending_scan_starts_over_when_the_store_changes(change: str, tmp_p
         _append_blobs(store, [new_call])
     else:
         store.unlink()
-        expected = []
+        expected = while_rebuilding = []
 
+    reads = _ObservedStore(monkeypatch)
+    # MAX(rowid) succeeds; the first batch and the fallback connection fail.
+    reads.statements_left = 1
+    assert _pending_ids(store, scan) == while_rebuilding
+    reads.statements_left = None
     assert _pending_ids(store, scan) == expected
 
 
