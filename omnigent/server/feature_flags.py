@@ -90,6 +90,7 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -651,6 +652,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMPARISON_PATCH_DIFFS,
+        description=(
+            "Show the Changes review's diffs from the host's patch of the comparison, "
+            "reading whole files only to expand them"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
+        default_enabled=True,
     ),
 )
 

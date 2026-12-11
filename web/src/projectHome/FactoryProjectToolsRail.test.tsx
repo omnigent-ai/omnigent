@@ -6,9 +6,12 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FactoryProjectToolsRail, availableProjectTool } from "./FactoryProjectToolsRail";
 import { projectToolSearch } from "./projectHomeNavigation";
+import { FACTORY_SHARED_PROJECT_KEY, useFactoryProject } from "./useFactoryProject";
 
 const PROJECT_ID = "example-project";
 const SESSION_ID = "example-lead-session";
@@ -207,4 +210,90 @@ it("shows the Lead's avatar, falling back to the chat icon, without requests of 
   expect(within(lead).getByTestId("rail-lead-avatar")).toBeInTheDocument();
   // Only the open's own roster read; the avatar and its badge add none.
   expect(requests).toEqual([`/v1/projects/${PROJECT_ID}/identities?limit=100`]);
+});
+
+function BoardLookup() {
+  const project = useFactoryProject("Shared plan");
+  return <output aria-label="Board project">{String(project.projectId)}</output>;
+}
+
+it("drives the board's lookup with its own options when the rail renders last", async () => {
+  let failing = false;
+  let twin = false;
+  let lookups = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://app.example.test");
+      if (url.pathname === "/v1/factory/shared-projects") {
+        lookups += 1;
+        return failing
+          ? Response.json({}, { status: 500 })
+          : Response.json({
+              object: "list",
+              data: [
+                { id: PROJECT_ID, name: "Shared plan", shared: true, permission_level: 1 },
+                ...(twin ? [{ id: "other-project", name: "Shared plan", shared: true }] : []),
+              ],
+              next_cursor: null,
+            });
+      }
+      if (url.pathname === "/v1/sessions/projects") return Response.json([]);
+      if (url.pathname === `/v1/projects/${PROJECT_ID}/factory`)
+        return Response.json({ enabled: true, permission_level: 1, stages: { stages: [] } });
+      if (url.pathname === `/v1/projects/${PROJECT_ID}/identities`) return Response.json(ROSTER);
+      return Response.json({}, { status: 404 });
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // Stand in for the app's default of three retries, which only the shared options turn off.
+  client.setQueryDefaults(FACTORY_SHARED_PROJECT_KEY, { retry: 3, retryDelay: 0 });
+  const lookupKey = [...FACTORY_SHARED_PROJECT_KEY, "Shared plan"];
+  render(
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={["/projects/Shared%20plan"]}>
+            <Routes>
+              <Route
+                path="/projects/:projectName"
+                element={
+                  <>
+                    <BoardLookup />
+                    <RailJourney />
+                  </>
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(screen.getByLabelText("Board project")).toHaveTextContent(PROJECT_ID));
+  expect(await screen.findByRole("button", { name: "Lead chat" })).toBeInTheDocument();
+  expect(lookups).toBe(1);
+  // The rail's observer set the query's options last, so this refetch runs with them: one
+  // real request, no retries.
+  failing = true;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
+  });
+  expect(lookups).toBe(2);
+  expect(client.getQueryState(lookupKey)?.status).toBe("error");
+  expect(screen.getByLabelText("Board project")).toHaveTextContent(PROJECT_ID);
+  expect(screen.getByRole("button", { name: "Lead chat" })).toBeInTheDocument();
+  failing = false;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
+  });
+  expect(lookups).toBe(3);
+  expect(client.getQueryState(lookupKey)?.status).toBe("success");
+  // An ambiguous name drops the rail's Lead with the board's project, not just the board's.
+  twin = true;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
+  });
+  await waitFor(() => expect(screen.getByLabelText("Board project")).toHaveTextContent("null"));
+  expect(screen.queryByRole("button", { name: "Lead chat" })).toBeNull();
 });

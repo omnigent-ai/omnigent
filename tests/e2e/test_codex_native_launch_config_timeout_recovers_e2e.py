@@ -5,8 +5,10 @@ the terminal must launch without attempting that callback. Without an
 envelope, the first GET raises ReadTimeout and the next uses the real server:
 the legacy-server path must retry and launch successfully.
 
-Both cases start an isolated real server, runner, Codex app-server and TUI,
-then ensure the terminal through the public API. No model turn is requested.
+The cases start an isolated real server, runner, Codex app-server and TUI,
+then ensure the terminal through the public API. A remote upstream-cancelled
+response also exercises a real host and the server's HTTP response boundary.
+No model turn is requested.
 
 Run::
 
@@ -39,14 +41,19 @@ import omnigent.runner.native.orchestration as _orch
 
 _orig_launch_config = _orch._codex_native_launch_config
 _USE_ENVELOPE = __USE_ENVELOPE__
+_FAULT = __FAULT__
 
 
-class _ConfigFetchTimesOut:
+class _ConfigFetchWithFault:
     def __init__(self, real):
         self._real = real
         self._failed_once = False
 
     async def get(self, url, *args, **kwargs):
+        if _FAULT == "upstream_cancelled":
+            return await self._real.get(
+                url, *args, headers={"X-Test-Launch-Config-Cancellation": "on"}, **kwargs
+            )
         if _USE_ENVELOPE or not self._failed_once:
             self._failed_once = True
             raise httpx.ReadTimeout(
@@ -59,7 +66,7 @@ class _ConfigFetchTimesOut:
 async def _launch_config_with_fault(*, session_id, server_client, session_init=None):
     kwargs = {
         "session_id": session_id,
-        "server_client": _ConfigFetchTimesOut(server_client),
+        "server_client": _ConfigFetchWithFault(server_client),
     }
     if _USE_ENVELOPE:
         assert session_init is not None, "test server must supply initialization metadata"
@@ -70,6 +77,40 @@ async def _launch_config_with_fault(*, session_id, server_client, session_init=N
 _orch._codex_native_launch_config = _launch_config_with_fault
 
 from omnigent.runner._entry import main
+
+main()
+"""
+
+_SERVER_BOOTSTRAP = """
+import omnigent.server.app as server_app
+from starlette.responses import JSONResponse
+
+_create_app = server_app.create_app
+
+
+def create_app(*args, **kwargs):
+    app = _create_app(*args, **kwargs)
+    cancelled = set()
+
+    @app.middleware("http")
+    async def cancel_one_launch_snapshot(request, call_next):
+        if (
+            request.method == "GET"
+            and request.headers.get("X-Test-Launch-Config-Cancellation") == "on"
+            and request.url.path not in cancelled
+        ):
+            cancelled.add(request.url.path)
+            return JSONResponse(
+                status_code=499,
+                content={"error": {"code": "upstream_cancelled"}},
+            )
+        return await call_next(request)
+
+    return app
+
+
+server_app.create_app = create_app
+from omnigent.cli import main
 
 main()
 """
@@ -90,20 +131,35 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("use_envelope", [False, True], ids=["legacy", "envelope"])
+@pytest.mark.parametrize(
+    "use_envelope,fault",
+    [
+        pytest.param(False, "timeout", id="legacy"),
+        pytest.param(True, "timeout", id="envelope"),
+        pytest.param(False, "upstream_cancelled", id="upstream-cancelled"),
+    ],
+)
 def test_codex_native_launch_handles_config_fetch_timeouts(
     tmp_path: Path,
     use_envelope: bool,
+    fault: str,
 ) -> None:
     """Initialization avoids failing reads; legacy metadata reads still retry."""
     # Pin the runner's process log to a known file so the launch records are
     # readable from the test without globbing ~/.omnigent/logs/runner/.
     runner_log_file = tmp_path / "runner-process.log"
 
-    with server_runner(tmp_path) as stack:
+    with server_runner(
+        tmp_path,
+        server_bootstrap=_SERVER_BOOTSTRAP if fault == "upstream_cancelled" else None,
+    ) as stack:
         base_url, runner_id = stack.base_url, stack.runner_id
+        if fault == "upstream_cancelled":
+            stack.start_host()
         stack.start_runner(
-            bootstrap=_RUNNER_BOOTSTRAP.replace("__USE_ENVELOPE__", str(use_envelope)),
+            bootstrap=_RUNNER_BOOTSTRAP.replace("__USE_ENVELOPE__", str(use_envelope)).replace(
+                "__FAULT__", repr(fault)
+            ),
             env={
                 "OMNIGENT_PROCESS_LOG_FILE": str(runner_log_file),
                 "OMNIGENT_LOG_LEVEL": "INFO",
