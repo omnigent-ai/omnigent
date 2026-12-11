@@ -619,6 +619,44 @@ async def test_mid_turn_claude_native_text_is_typed_exactly_as_before(
     assert _prompt_hook_context(tmp_path, typed, monkeypatch) == expected_context
 
 
+# Two people send the same short reply while Claude is mid-turn: each prompt is submitted
+# in order and must get its own sender, not the last one queued.
+async def test_same_text_queued_mid_turn_keeps_each_senders_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import claude_native_executor
+    from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
+    from omnigent.server.message_sender import claude_native_content_with_sender
+
+    monkeypatch.setattr(
+        claude_native_executor, "inject_user_message", lambda *_args, **_kwargs: None
+    )
+    executor = ClaudeNativeExecutor(tmp_path)
+    for author in (BOB, ALICE):
+        content = claude_native_content_with_sender(
+            [{"type": "input_text", "text": "yes"}], author
+        )
+        assert await executor.enqueue_session_message("session-key", content)
+
+    contexts = [_prompt_hook_context(tmp_path, "yes", monkeypatch) for _ in range(3)]
+
+    assert contexts == [sender_notice(BOB), sender_notice(ALICE), None]
+
+
+# The pending queue is bounded: the oldest unsubmitted prompts drop first.
+def test_pending_context_queue_drops_its_oldest_entries(tmp_path: Path) -> None:
+    from omnigent.harnesses.claude_native import bridge
+
+    limit = bridge._MAX_PENDING_FRAMEWORK_CONTEXT
+    for index in range(limit + 2):
+        bridge.add_pending_framework_context(tmp_path, f"prompt {index}", f"notice {index}")
+
+    entries = json.loads((tmp_path / bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text())
+    assert [entry["prompt"] for entry in entries] == [
+        f"prompt {index}" for index in range(2, limit + 2)
+    ]
+
+
 # Runner provenance: stamped only with sender context on, reserved there, and a retry
 # across a stamping change (upgrade, or Factory turned off) still dedupes.
 async def test_runtime_origin_is_stamped_reserved_and_retry_safe(

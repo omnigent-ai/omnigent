@@ -240,10 +240,19 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
-        harness = canonicalize_harness(
-            await asyncio.to_thread(
-                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+        # A page with no recorded author has no sender note, so its harness is never read.
+        names_authors = any(
+            item.get("type") == "message" and item.get("role") == "user" and item.get("created_by")
+            for item in data
+        )
+        harness = (
+            canonicalize_harness(
+                await asyncio.to_thread(
+                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                )
             )
+            if names_authors
+            else None
         )
         # Only SDK replay reads this; native transcripts replay what was typed.
         if harness not in {None, "auto"} and not is_native_harness(harness):

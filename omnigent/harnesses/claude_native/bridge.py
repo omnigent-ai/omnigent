@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import fcntl
 import functools
 import hashlib
 import ipaddress
@@ -130,13 +131,29 @@ CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
 
 
+# Most unsubmitted prompts kept at once; the oldest drop first, so a stale entry
+# cannot grow the file without bound.
+_MAX_PENDING_FRAMEWORK_CONTEXT = 32
+
+
 def _normalized_prompt(prompt: str) -> str:
     """Compare prompts the way Claude does: whitespace runs count as one space."""
     return " ".join(prompt.split())
 
 
+@contextlib.contextmanager
+def _framework_context_lock(bridge_dir: Path) -> Iterator[None]:
+    """Hold an exclusive lock across the executor and the hook processes."""
+    with (bridge_dir / f"{CLAUDE_FRAMEWORK_CONTEXT_FILE}.lock").open("a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
 def _read_pending_framework_context(bridge_dir: Path) -> list[dict[str, str]]:
-    """Return the pending {"prompt", "notice"} entries, or none when unreadable."""
+    """Return the pending entries in queue order, or none when unreadable."""
     try:
         data = json.loads((bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text("utf-8"))
     except (OSError, ValueError):
@@ -163,38 +180,40 @@ def _write_pending_framework_context(bridge_dir: Path, entries: list[dict[str, s
     os.replace(temporary, path)
 
 
-def add_pending_framework_context(bridge_dir: Path, prompt: str, notice: str) -> None:
-    """Queue *notice* for the next submission of *prompt*, replacing an older one for it."""
-    entries = [
-        entry
-        for entry in _read_pending_framework_context(bridge_dir)
-        if _normalized_prompt(entry["prompt"]) != _normalized_prompt(prompt)
-    ]
-    entries.append({"prompt": prompt, "notice": notice})
-    _write_pending_framework_context(bridge_dir, entries)
+def add_pending_framework_context(bridge_dir: Path, prompt: str, notice: str) -> str:
+    """Queue *notice* behind earlier prompts; returns the entry id for a later removal.
+
+    Each submission keeps its own entry, so the same text sent twice keeps two senders.
+    """
+    entry_id = secrets.token_hex(8)
+    with _framework_context_lock(bridge_dir):
+        entries = _read_pending_framework_context(bridge_dir)
+        entries.append({"id": entry_id, "prompt": prompt, "notice": notice})
+        _write_pending_framework_context(bridge_dir, entries[-_MAX_PENDING_FRAMEWORK_CONTEXT:])
+    return entry_id
 
 
-def remove_pending_framework_context(bridge_dir: Path, prompt: str) -> None:
-    """Drop the pending entry for *prompt*, e.g. when its injection failed."""
-    entries = _read_pending_framework_context(bridge_dir)
-    kept = [
-        entry
-        for entry in entries
-        if _normalized_prompt(entry["prompt"]) != _normalized_prompt(prompt)
-    ]
-    if len(kept) != len(entries):
-        _write_pending_framework_context(bridge_dir, kept)
+def remove_pending_framework_context(bridge_dir: Path, entry_id: str) -> None:
+    """Drop the entry queued under *entry_id*, e.g. when its injection failed."""
+    with _framework_context_lock(bridge_dir):
+        entries = _read_pending_framework_context(bridge_dir)
+        kept = [entry for entry in entries if entry.get("id") != entry_id]
+        if len(kept) != len(entries):
+            _write_pending_framework_context(bridge_dir, kept)
 
 
 def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str | None:
-    """Return and remove the notice queued for *prompt*; ``None`` when none is pending."""
-    if prompt is None:
+    """Return and remove the oldest notice queued for *prompt*; ``None`` when none is."""
+    if prompt is None or not (bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists():
         return None
-    entries = _read_pending_framework_context(bridge_dir)
-    for index, entry in enumerate(entries):
-        if _normalized_prompt(entry["prompt"]) == _normalized_prompt(prompt):
-            _write_pending_framework_context(bridge_dir, entries[:index] + entries[index + 1 :])
-            return entry["notice"]
+    with _framework_context_lock(bridge_dir):
+        entries = _read_pending_framework_context(bridge_dir)
+        for index, entry in enumerate(entries):
+            if _normalized_prompt(entry["prompt"]) == _normalized_prompt(prompt):
+                _write_pending_framework_context(
+                    bridge_dir, entries[:index] + entries[index + 1 :]
+                )
+                return entry["notice"]
     return None
 
 

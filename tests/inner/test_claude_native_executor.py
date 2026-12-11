@@ -819,7 +819,9 @@ async def test_resize_notice_uses_hidden_hook_context(
 
     assert sent[0]["content"] == "inspect this"
     pending = json.loads((tmp_path / "pending_framework_context.json").read_text())
-    assert pending == [{"prompt": "inspect this", "notice": resize_notice(dimensions)}]
+    assert [(entry["prompt"], entry["notice"]) for entry in pending] == [
+        ("inspect this", resize_notice(dimensions))
+    ]
 
 
 @pytest.mark.asyncio
@@ -1182,7 +1184,9 @@ async def test_enqueue_session_message_materializes_image(
     assert "look at this" in injected
     assert "downscaled" not in injected
     pending = json.loads((tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text())
-    assert pending == [{"prompt": injected, "notice": resize_notice(dimensions)}]
+    assert [(entry["prompt"], entry["notice"]) for entry in pending] == [
+        (injected, resize_notice(dimensions))
+    ]
     # File was written to the bridge directory.
     written = list((attachment_cache_dir(tmp_path)).iterdir())
     assert len(written) == 1

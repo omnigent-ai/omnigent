@@ -354,14 +354,19 @@ class ClaudeNativeExecutor(Executor):
     async def _inject_prompt(self, text: str, notices: list[str]) -> None:
         """Inject user text with its one-shot context, held under the injection lock."""
         self._require_active_session()
+        entry_id: str | None = None
         if notices:
             # Queued before typing: the hook only runs once Claude takes the prompt.
-            add_pending_framework_context(self._bridge_dir, text, "\n\n".join(notices))
+            entry_id = await asyncio.to_thread(
+                add_pending_framework_context, self._bridge_dir, text, "\n\n".join(notices)
+            )
         try:
             await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException:
-            if notices:
-                remove_pending_framework_context(self._bridge_dir, text)
+            if entry_id is not None:
+                await asyncio.to_thread(
+                    remove_pending_framework_context, self._bridge_dir, entry_id
+                )
             raise
 
     def _require_active_session(self) -> None:
