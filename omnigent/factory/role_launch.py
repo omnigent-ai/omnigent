@@ -77,7 +77,9 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
 def spec_declared_mode(harness: str | None, config: Mapping[str, Any]) -> Any:
     """The permission mode a spec's config declares for *harness*; Cursor also reads exec_mode."""
     if harness == "cursor-native":
-        return config.get("permission_mode") or config.get("exec_mode") or ""
+        mode = str(config.get("permission_mode") or config.get("exec_mode") or "").strip().lower()
+        # Launch treats "auto" and "auto-review" alike, so both name the same mode.
+        return "auto-review" if mode == "auto" else mode
     return config.get("permission_mode")
 
 
