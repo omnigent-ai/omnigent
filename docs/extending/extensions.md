@@ -46,9 +46,11 @@ omni extensions list
 omni extensions doctor publisher.extension
 ```
 
-`check` imports the entry points a project's `pyproject.toml` declares from its
-own source files and runs the same manifest and bundle checks as the server,
-so an author can validate a change without installing it or restarting.
+`check` loads the entry points a project's `pyproject.toml` declares from its
+own source files, as the server loads installed ones, and runs the server's
+per-extension manifest, metadata and bundle checks, so an author can validate
+a change without installing it or restarting. Collisions with other installed
+extensions are only visible to `doctor`.
 
 A broken extension does not stop healthy extensions or the server. Public
 catalog entries omit rejected extensions. Administrators can inspect concise

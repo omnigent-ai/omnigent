@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import importlib.metadata
 import logging
 import sys
@@ -15,7 +14,11 @@ from packaging.version import Version
 
 from omnigent.extensions.api import ExtensionManifest
 from omnigent.extensions.assets import ExtensionAssetError, ResolvedBundle, resolve_bundle
-from omnigent.extensions.registry import ENTRY_POINT_GROUP, validate_manifest
+from omnigent.extensions.registry import (
+    ENTRY_POINT_GROUP,
+    load_entry_point_manifest,
+    validate_manifest,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -98,28 +101,27 @@ def _import_source_root(project_root: Path, package: str) -> Path:
 
 
 def _check_project_entry_point(
-    project_root: Path, name: str, target: str
+    project_root: Path, entry_point: importlib.metadata.EntryPoint
 ) -> ProjectEntryPointCheck:
-    module_name, _, attribute = target.partition(":")
-    package = module_name.split(".")[0]
+    package = entry_point.module.split(".")[0]
     source_root = _import_source_root(project_root, package)
     sys.path.insert(0, str(source_root))
     try:
-        module = importlib.import_module(module_name)
-        loaded = getattr(module, attribute) if attribute else module
-        manifest = loaded() if callable(loaded) else loaded
+        manifest = load_entry_point_manifest(entry_point)
     finally:
         sys.path.remove(str(source_root))
-    module_file = Path(module.__file__ or "").resolve()
+    module_file = Path(sys.modules[entry_point.module].__file__ or "").resolve()
     if not module_file.is_relative_to(source_root.resolve()):
-        raise ExtensionAssetError(f"{module_name} was already imported from {module_file}")
-    if not isinstance(manifest, ExtensionManifest):
-        raise ExtensionAssetError(f"{target} gave {type(manifest).__name__}, not a manifest")
+        raise ExtensionAssetError(f"{entry_point.module} was already imported from {module_file}")
+    package_root = source_root / package
+    # The server serves bundles only from a regular package (see ``assets._resource_root``).
+    if manifest.entrypoints.browser is not None and not (package_root / "__init__.py").is_file():
+        raise ExtensionAssetError("extension asset root must be a regular package")
     bundle = check_extension_package(
-        manifest, package_root=source_root / package, project_root=project_root
+        manifest, package_root=package_root, project_root=project_root
     )
     return ProjectEntryPointCheck(
-        entry_point=f"{name} = {target}", manifest=manifest, bundle=bundle
+        entry_point=f"{entry_point.name} = {entry_point.value}", manifest=manifest, bundle=bundle
     )
 
 
@@ -134,12 +136,14 @@ def check_extension_project(project_root: Path) -> list[ProjectEntryPointCheck]:
     """
     results = []
     for name, target in _project_entry_points(project_root).items():
+        entry_point = importlib.metadata.EntryPoint(
+            name=name, value=target, group=ENTRY_POINT_GROUP
+        )
         try:
-            results.append(_check_project_entry_point(project_root, name, target))
-        # The author's factory may raise anything; report it and check the rest.
-        except Exception as exc:
+            results.append(_check_project_entry_point(project_root, entry_point))
+        # The author's code may raise anything, or exit; report it and check the rest.
+        except (Exception, SystemExit) as exc:
             _logger.warning("could not check extension entry point %s", target, exc_info=True)
-            results.append(
-                ProjectEntryPointCheck(entry_point=f"{name} = {target}", error=str(exc))
-            )
+            error = f"exited with status {exc.code}" if isinstance(exc, SystemExit) else str(exc)
+            results.append(ProjectEntryPointCheck(entry_point=f"{name} = {target}", error=error))
     return results
