@@ -23,6 +23,7 @@ from pathlib import Path
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
+_REPO_ROOT = Path(__file__).resolve().parent
 _MINIMUM_NODE_VERSION = (22, 13, 0)
 _MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in _MINIMUM_NODE_VERSION)
 
@@ -44,6 +45,29 @@ class _GenerateBuildInfo(build_py):
         super().run()
         self._bundle_examples()
         self._bundle_scripts()
+        self._bundle_space_preview()
+
+    def _bundle_space_preview(self) -> None:
+        """Write the space skill preview's SDK copies into the wheel's ``scripts/``.
+
+        The runtime, the design kit and the frame contract come from ``web/src/spaces``, which
+        is not in every sdist. Without it there is nothing to write, and the preview reports
+        that its install has no assets. Needs no node, so it runs with OMNIGENT_SKIP_WEB_UI too.
+        """
+        import importlib.util
+
+        spaces_web = _REPO_ROOT / "web" / "src" / "spaces"
+        if not (spaces_web / "sdk" / "omnigentSdkRuntimeSource.ts").is_file():
+            return
+        skill_scripts = _REPO_ROOT / "omnigent" / "resources" / "skills" / "space" / "scripts"
+        spec = importlib.util.spec_from_file_location(
+            "_omnigent_space_preview_assets", skill_scripts / "preview_assets.py"
+        )
+        assert spec is not None and spec.loader is not None
+        assets = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(assets)
+        target = Path(self.build_lib) / "omnigent" / "resources" / "skills" / "space" / "scripts"
+        assets.write_assets(spaces_web, target)
 
     def _bundle_scripts(self) -> None:
         """Copy top-level maintenance scripts into package resources."""

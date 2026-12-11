@@ -34,6 +34,13 @@ from typing import Any
 
 PREVIEW_DIR = Path(__file__).resolve().parent
 SKILL_DIR = PREVIEW_DIR.parent
+# Imported by file path: `python3 -I` leaves the script's directory off sys.path.
+if str(PREVIEW_DIR) not in sys.path:
+    sys.path.insert(0, str(PREVIEW_DIR))
+# Keep the skill directory free of __pycache__, which would ship with the skill.
+sys.dont_write_bytecode = True
+from preview_assets import GENERATED_FILE_NAMES, render_assets  # noqa: E402
+
 FRAME_ID = "space"
 EXAMPLE_PAGE = SKILL_DIR / "references" / "example-page.html"
 EXPECTED_SANDBOX_REFUSALS = ("Refused to connect", "Failed to fetch", "Access is denied")
@@ -67,8 +74,25 @@ class PreviewError(Exception):
     """A setup problem the caller should see as a message, not a traceback."""
 
 
-def load_contract() -> dict[str, Any]:
-    return json.loads((PREVIEW_DIR / "frame_contract.json").read_text())
+def resolve_assets() -> dict[str, str]:
+    """The generated SDK files: the copies in an installed wheel, or rendered from a checkout.
+
+    A checkout has no copies, so they are rendered in memory from ``web/src/spaces`` and nothing is
+    written into the source tree.
+    """
+    if all((PREVIEW_DIR / name).is_file() for name in GENERATED_FILE_NAMES):
+        return {name: (PREVIEW_DIR / name).read_text() for name in GENERATED_FILE_NAMES}
+    # In a checkout the skill is at <repo>/omnigent/resources/skills/space.
+    checkout_root = SKILL_DIR.parents[3] if len(SKILL_DIR.parents) > 3 else SKILL_DIR
+    spaces_web = checkout_root / "web" / "src" / "spaces"
+    if not (spaces_web / "sdk" / "omnigentSdkRuntimeSource.ts").is_file():
+        raise PreviewError(
+            "This install has no space preview assets: sdk_runtime.js, design_kit.css and "
+            "frame_contract.json are generated from the web app's sources when the package is "
+            "built, and this build did not have them. Use a source checkout or a wheel built "
+            "from one."
+        )
+    return render_assets(spaces_web)
 
 
 def build_context(
@@ -92,17 +116,18 @@ def build_context(
     }
 
 
-def frame_document(html: str, contract: dict[str, Any], nonce: str) -> str:
+def frame_document(html: str, assets: dict[str, str], nonce: str) -> str:
     """The frame's document, built as the app's buildSpaceFrameDocument does."""
+    contract = json.loads(assets["frame_contract.json"])
     doctype_match = re.match(r"\s*<!doctype[^>]*>", html, re.IGNORECASE)
     doctype = doctype_match.group(0).strip() if doctype_match else "<!DOCTYPE html>"
     body = html[doctype_match.end() :] if doctype_match else html
     policy = contract["contentSecurityPolicy"].replace('"', "&quot;")
     config = dict(contract["bootstrapConfig"], frameId=FRAME_ID, nonce=nonce)
-    runtime = (PREVIEW_DIR / "sdk_runtime.js").read_text()
+    runtime = assets["sdk_runtime.js"]
     # Same inline-JSON escaping as the app: `<` cannot close the script element.
     config_json = json.dumps(config).replace("<", "\\u003c")
-    kit = (PREVIEW_DIR / "design_kit.css").read_text()
+    kit = assets["design_kit.css"]
     return (
         f'{doctype}<meta http-equiv="Content-Security-Policy" content="{policy}">'
         '<meta http-equiv="x-dns-prefetch-control" content="off">'
@@ -229,15 +254,15 @@ def run_combination(
     seed: dict[str, Any],
     steps: list[dict[str, Any]],
     palette: dict[str, Any],
+    assets: dict[str, str],
     scheme: str,
     width: int,
     out: Path,
 ) -> dict[str, Any]:
-    contract = load_contract()
     label = f"{scheme}-{width}"
     nonce = secrets.token_hex(16)
     context = build_context(seed, scheme, palette, args.read_only)
-    srcdoc = frame_document(html, contract, nonce)
+    srcdoc = frame_document(html, assets, nonce)
     browser = playwright.chromium.launch(headless=True, executable_path=args.browser or None)
     result: dict[str, Any] = {"label": label, "scheme": scheme, "width": width, "checks": []}
     try:
@@ -257,7 +282,7 @@ def run_combination(
         page.evaluate(
             "options => window.OmnigentPreviewHost.mount(options)",
             {
-                "contract": contract,
+                "contract": json.loads(assets["frame_contract.json"]),
                 "frameId": FRAME_ID,
                 "nonce": nonce,
                 "srcdoc": srcdoc,
@@ -434,6 +459,11 @@ def main(argv: list[str]) -> int:
     steps = json.loads(args.steps.read_text()) if args.steps else []
     palette = json.loads((PREVIEW_DIR / "palette.json").read_text())
     palette.pop("_note", None)
+    try:
+        assets = resolve_assets()
+    except PreviewError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     schemes = [item.strip() for item in args.scheme.split(",") if item.strip()]
     widths = [int(item) for item in args.width.split(",") if item.strip()]
     for scheme in schemes:
@@ -448,7 +478,16 @@ def main(argv: list[str]) -> int:
                 for width in widths:
                     results.append(
                         run_combination(
-                            playwright, args, html, seed, steps, palette, scheme, width, args.out
+                            playwright,
+                            args,
+                            html,
+                            seed,
+                            steps,
+                            palette,
+                            assets,
+                            scheme,
+                            width,
+                            args.out,
                         )
                     )
     except Exception as error:  # noqa: BLE001 - browser launch failures get the install hint

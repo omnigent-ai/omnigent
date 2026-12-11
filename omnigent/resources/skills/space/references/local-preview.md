@@ -10,7 +10,7 @@ It proves that the page:
 
 - runs in the frame's sandbox (`allow-scripts` only, an opaque origin) under the frame's Content
   Security Policy, with the design kit's stylesheet and the real `window.omnigent` SDK runtime
-  (`scripts/sdk_runtime.js`, copied from the app source by a test, so it does not drift);
+  (`sdk_runtime.js`, generated from the app source when the package is built);
 - makes SDK calls that succeed or fail as the page expects, against seeded records, actions and
   watches (cached first read, pending, failed, retried, empty);
 - renders in light and dark at the widths you pick, without horizontal overflow or console errors;
@@ -24,11 +24,19 @@ It does not prove:
   so contrast and tone are approximate. The host sends the real tokens when the space runs;
 - real latency. `--latency-ms` and `host` steps simulate it.
 
-The driver is `scripts/preview.py`, with the files it loads beside it in `scripts/`. `load_skill`
-lists them. An agent with a shell and this skill's directory on disk runs it from there. An agent
-without a shell cannot run it: it can still read each listed file with `read_skill_file` (for
-example `scripts/preview.py`), write them unchanged into one scratch directory under their names,
-and run the driver from there. Paths below are relative to the skill's directory.
+Run the driver where it is, `scripts/preview.py` in this skill's directory. An agent with a shell
+does this and never reads the files in `scripts/` into context: `sdk_runtime.js` alone is about
+85 KB. Three files are generated, not hand-written: `sdk_runtime.js`, `design_kit.css` and
+`frame_contract.json`. An installed wheel contains them. A checkout does not, so the driver renders
+them in memory from `web/src/spaces` on each run and writes nothing into the tree. If neither is
+possible, the driver exits with a message that this install has no preview assets.
+
+An agent without a shell cannot run the driver. It can read the hand-written files with
+`read_skill_file` (`scripts/preview.py`, `scripts/preview_assets.py`, `scripts/fake_host.js`,
+`scripts/palette.json`, the example seed and steps), write them unchanged into one scratch
+directory, and run `python3 preview.py` there. Without the generated files it cannot run, because
+the driver needs them and they are only present in an installed wheel. Paths below are relative to
+the skill's directory.
 
 ## Requirements
 
@@ -155,5 +163,5 @@ page.
 `scripts/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
 the revision's schemas or constraints, or the server's access rules beyond the seed's flags. A
 failure that the real server would produce must be injected with `failures`. A test in the
-repository keeps the stand-in's method list equal to the SDK's, and the copied runtime and kit
-equal their sources.
+repository keeps the stand-in's method list equal to the SDK's, and a test checks that the
+extraction of the generated files still succeeds on the web sources.
