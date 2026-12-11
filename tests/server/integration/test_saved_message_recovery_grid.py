@@ -489,3 +489,38 @@ async def test_saved_message_recovery(
         if output := os.environ.get("SAVED_RECOVERY_MEASUREMENTS"):
             with Path(output).open("a") as stream:
                 stream.write(json.dumps(reconnect) + "\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["saved_message_delivery", ""], ids=["on", "off"])
+async def test_retry_empty_saved_queue_keeps_history_and_starts_no_drain(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A real connected runner must not turn an empty Retry into a queued input.
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        conv = env.session()
+        await env.connect()
+        before = await env.client.get(f"/v1/sessions/{conv.id}")
+        assert before.status_code == 200, before.text
+        assert env.store.list_pending_inputs(conv.id) == []
+        response = await env.client.post(
+            f"/v1/sessions/{conv.id}/events", json={"type": "retry_session", "data": {}}
+        )
+        assert response.status_code == 202, response.text
+        assert response.json() == {
+            "queued": False,
+            "recovered": False,
+            "recovery": "already_connected",
+        }
+        after = await env.client.get(f"/v1/sessions/{conv.id}")
+        assert after.status_code == 200, after.text
+        assert after.json()["items"] == before.json()["items"]
+        assert not env.app.state.session_inputs._drains
+        assert env.store.list_pending_inputs(conv.id) == []
+        assert await env.requests() == []

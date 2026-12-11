@@ -12,7 +12,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from starlette.datastructures import Headers
@@ -87,6 +87,11 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
+
+
+class PendingInputRetryResult(NamedTuple):
+    changed: bool
+    waiting: bool
 
 
 def catch_up_message(*, since: int, count: int, now: float, on_board: bool) -> str:
@@ -1711,9 +1716,11 @@ class ManagedStartupInputs:
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
             drain[1].set()
 
-    async def retry(self, session_id: str) -> bool:
+    async def retry(self, session_id: str) -> PendingInputRetryResult:
         changed = False
+        waiting = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+            waiting |= item.status in ("in_progress", "incomplete")
             if item.status == "failed":
                 changed |= await asyncio.to_thread(
                     self.conversations.transition_pending_input,
@@ -1722,7 +1729,7 @@ class ManagedStartupInputs:
                     expected="failed",
                     status="in_progress",
                 )
-        return changed
+        return PendingInputRetryResult(changed=changed, waiting=waiting or changed)
 
     async def cancel(self, session_id: str) -> None:
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)

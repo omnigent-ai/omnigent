@@ -1384,7 +1384,7 @@ async def test_uncertain_native_submission_is_not_retried_on_restart(
     entered.clear()
     await startup._deliver(env.app, session_id, entry)
     assert not entered.is_set()
-    assert not await startup.retry(session_id)
+    assert not (await startup.retry(session_id)).changed
     pending_inputs.reset_for_tests()
     await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
     assert env.conv_store.list_pending_inputs(session_id) == []
@@ -2250,7 +2250,7 @@ async def test_refused_input_does_not_hold_back_the_next_one(
         }
 
         denied_texts.clear()
-        assert await startup.retry(session_id)
+        assert (await startup.retry(session_id)).changed
         await recover_until_idle()
         assert sent() == ["Second input", _TEXT]
         assert env.conv_store.list_pending_inputs(session_id) == []
@@ -2707,7 +2707,7 @@ async def test_saved_delivery_identifies_failed_boundary(
             with pytest.raises(asyncio.CancelledError, match="bookkeeping cancelled"):
                 await startup._deliver(env.app, session_id, entry)
             assert env.conv_store.list_pending_inputs(session_id) == []
-            assert not await startup.retry(session_id)
+            assert not (await startup.retry(session_id)).changed
             await startup._deliver(env.app, session_id, entry)
             assert len([event for event in forwarded if event.get("type") == "message"]) == 1
         else:
