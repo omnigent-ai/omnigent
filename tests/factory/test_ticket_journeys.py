@@ -1383,6 +1383,20 @@ async def test_list_card_status_preserves_session_privacy(
     await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
     answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
     assert not any(agent["raised_ask"] or agent["can_respond"] for agent in answered)
+    # Idle sessions fill the sample while the oldest link, outside it, still runs: no stall claim.
+    from omnigent.factory.assignees import identity_assignee
+
+    for session_id in linked[1:]:
+        sessions.set_session_live_status(session_id, "idle")
+    await board.request(
+        "PATCH",
+        f"/{ticket['id']}",
+        add_labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+    )
+    quiet = (await board.request("GET"))["data"][0]["card_status"]
+    assert quiet["agents_total"] == 4 and len(quiet["agents"]) == 3
+    assert quiet["stall"] is None
+    answered = quiet["agents"]
 
     if ask_reason == "question" and not archived:
         for count in (500, 501):

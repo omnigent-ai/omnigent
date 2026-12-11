@@ -170,8 +170,8 @@ export function stalledFor(
   now: number,
 ): string | null {
   const stall = status?.stall;
+  // The server withholds the clock while any linked session may still be working.
   if (!status || !stall) return null;
-  if (status.agents?.some((agent) => agent.state === "running")) return null;
   const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
   if (serverNow / 1000 - stall.idle_since < stall.after_s) return null;
   return relativeTime(stall.idle_since * 1000, serverNow);
@@ -206,16 +206,16 @@ function StalledNote({
   // Pending state arrives a tick late, so a second click in that gap reads this instead.
   const sent = useRef(false);
   const routerId = defaultAssigneeRoleId(identities.data?.router_identity_id);
-  // A comment @mentions the router by its role name, so the note names that role.
+  // A comment @mentions the router by its role name, so Wake waits for that name to load.
   const routerName =
-    identities.data?.data.find((identity) => identity.id === routerId)?.name ?? "Lead";
-  const who = routerName === "Lead" ? "the Lead" : routerName;
+    identities.data?.data.find((identity) => identity.id === routerId)?.name ?? null;
+  const who = routerName === null ? "" : routerName === "Lead" ? "the Lead" : routerName;
   const wake = useMutation({
-    mutationFn: () =>
+    mutationFn: (name: string) =>
       commentOnTicket(
         projectId,
         ticketId,
-        `@${routerName} Wake from the board: this ticket has had no one on it for ${idleFor}. ` +
+        `@${name} Wake from the board: this ticket has had no one on it for ${idleFor}. ` +
           "Please find out why and get it moving.",
       ),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) }),
@@ -237,19 +237,39 @@ function StalledNote({
         <Button
           size="sm"
           variant="outline"
-          disabled={identities.isPending || wake.isPending}
-          title={`Ask ${who} to find out why and get this moving`}
+          disabled={routerName === null || wake.isPending}
+          title={
+            routerName === null
+              ? "Loading the project's router"
+              : `Ask ${who} to find out why and get this moving`
+          }
           onClick={(event) => {
             // The card is a link; the button must not also open the ticket.
             event.preventDefault();
             event.stopPropagation();
-            if (sent.current) return;
+            if (sent.current || routerName === null) return;
             sent.current = true;
-            wake.mutate();
+            wake.mutate(routerName);
           }}
         >
-          {`Wake ${who}`}
+          {routerName === null ? "Wake" : `Wake ${who}`}
         </Button>
+      )}
+      {identities.isError && (
+        <span role="alert" className="w-full text-destructive">
+          Couldn't load the project's router, so Wake is unavailable.{" "}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              void identities.refetch();
+            }}
+          >
+            Retry
+          </Button>
+        </span>
       )}
       {wake.isError && (
         <span role="alert" className="w-full text-destructive">

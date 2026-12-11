@@ -276,6 +276,26 @@ def _stored_labels(labels: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any
     ]
 
 
+# Sessions in these states may still be working, or the card can't tell that they aren't.
+_WORKING_OR_UNKNOWN = frozenset({"running", "waiting for approval", "unknown"})
+
+
+def _stall_claimable(
+    ticket_id: str,
+    agents: list[dict[str, Any]] | None,
+    totals: Mapping[str, int] | None,
+    links: Mapping[str, list[str]],
+) -> bool:
+    """Whether the card may claim a stall: every linked session is in view and not working.
+
+    The agent sample holds only the newest links, so a ticket with more links than that
+    can't be checked and makes no claim.
+    """
+    if totals is None or totals.get(ticket_id, 0) > len(links.get(ticket_id, [])):
+        return False
+    return not any(agent["state"] in _WORKING_OR_UNKNOWN for agent in agents or [])
+
+
 def _stall_clocks(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -365,10 +385,8 @@ def enrich_ticket_page(
             owner=caller.project.user_id,
         )
         row["ask"] = ask.view() if ask is not None else None
-        row["card_status"] = {
-            "observed_at": now,
-            "wait": _wait(row, row["ask"]),
-            "agents": [
+        agents = (
+            [
                 _agent(
                     session_id,
                     named.sessions,
@@ -381,13 +399,20 @@ def enrich_ticket_page(
                 for session_id in links[row["id"]]
             ]
             if row["id"] in links
-            else None,
+            else None
+        )
+        row["card_status"] = {
+            "observed_at": now,
+            "wait": _wait(row, row["ask"]),
+            "agents": agents,
             "agents_total": min(totals.get(row["id"], 0), CARD_AGENTS_TOTAL_MAX)
             if totals is not None
             else None,
             "agents_total_capped": totals.get(row["id"], 0) > CARD_AGENTS_TOTAL_MAX
             if totals is not None
             else None,
-            "stall": stalls.get(row["id"]),
+            "stall": stalls.get(row["id"])
+            if _stall_claimable(row["id"], agents, totals, links)
+            else None,
         }
     return page
