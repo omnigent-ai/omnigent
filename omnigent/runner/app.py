@@ -1724,6 +1724,10 @@ def create_runner_app(
     # session_id → the routing availability its built-in schemas were built under.
     _session_tool_schemas_routing: dict[str, bool] = {}
     _session_mcp_spec_hash: dict[str, str] = {}  # session_id → last MCP spec hash
+    # session_id → InitializeResult.instructions keyed by unique config name
+    _session_mcp_instructions: dict[str, dict[str, str]] = {}
+    # session_id → config name → display heading (serverInfo.name when present)
+    _session_mcp_labels: dict[str, dict[str, str]] = {}
     _session_comment_relays: dict[str, _CommentRelayBinding] = {}
 
     # Process-lifetime monotonic fill-generation counter per session id.
@@ -4554,6 +4558,9 @@ def create_runner_app(
         _session_agent_ids.pop(session_id, None)
         _session_tool_schemas.pop(session_id, None)
         _session_tool_schemas_routing.pop(session_id, None)
+        _session_mcp_spec_hash.pop(session_id, None)
+        _session_mcp_instructions.pop(session_id, None)
+        _session_mcp_labels.pop(session_id, None)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
         if _binding := _session_comment_relays.pop(session_id, None):
@@ -6948,9 +6955,16 @@ def create_runner_app(
 
         if cached_spec and cached_spec.mcp_servers:
             from omnigent.runner.mcp_manager import compute_spec_hash
+            from omnigent.runtime.prompt import (
+                append_framework_instructions,
+                format_mcp_routing_guidance,
+            )
 
             _mcp_hash = compute_spec_hash(list(cached_spec.mcp_servers))
             if _mcp_hash != _session_mcp_spec_hash.get(conv):
+                # The previous spec's server text must not outlive a failed refresh.
+                _session_mcp_instructions.pop(conv, None)
+                _session_mcp_labels.pop(conv, None)
                 _session_mcp_proxy = ProxyMcpManager(
                     conv,
                     server_client,
@@ -6968,6 +6982,8 @@ def create_runner_app(
                     ]
                     _session_tool_schemas[conv] = _builtin_tools + list(mcp_result.schemas)
                     _session_mcp_spec_hash[conv] = _mcp_hash
+                    _session_mcp_instructions[conv] = dict(mcp_result.server_instructions)
+                    _session_mcp_labels[conv] = dict(mcp_result.server_labels)
                 except (
                     httpx.HTTPError,
                     RuntimeError,
@@ -6979,6 +6995,20 @@ def create_runner_app(
                         exc_info=True,
                         extra={"session_id": conv},
                     )
+            # Append after MCP connect so initialize.instructions are available.
+            # Agent AGENTS.md stays first.
+            mcp_guidance = format_mcp_routing_guidance(
+                _session_mcp_instructions.get(conv, {}),
+                server_labels=_session_mcp_labels.get(conv, {}),
+            )
+            if mcp_guidance:
+                combined = append_framework_instructions(
+                    cast(str | None, harness_body.get("instructions")),
+                    (mcp_guidance,),
+                )
+                if combined:
+                    harness_body["instructions"] = combined
+                    instructions = combined
 
         from omnigent.runner.tool_dispatch import filter_workflow_tool_schemas
 
@@ -10060,6 +10090,8 @@ def create_runner_app(
         _session_tool_schemas.pop(session_id, None)
         _session_tool_schemas_routing.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
+        _session_mcp_instructions.pop(session_id, None)
+        _session_mcp_labels.pop(session_id, None)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
 
