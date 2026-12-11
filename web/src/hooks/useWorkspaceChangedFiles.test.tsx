@@ -924,9 +924,8 @@ describe("folderListingRetry", () => {
     expect(appDefault(3, new ApiError("Bad Gateway", 502, null))).toBe(false);
     expect(folderListingRetry(false)(0, new ApiError("Bad Gateway", 502, null))).toBe(false);
     expect(folderListingRetry(1)(1, new ApiError("Bad Gateway", 502, null))).toBe(false);
-  });
 
-  it("asks a client's retry function about failures another attempt might change", () => {
+    // A client's own retry function is asked, with the failure count and the error.
     const asked: [number, Error][] = [];
     const retry = folderListingRetry((failureCount: number, error: Error) => {
       asked.push([failureCount, error]);

@@ -24,18 +24,18 @@ import httpx
 import pytest
 import yaml
 
+from tests._helpers.compat import meets_min_server_version, resolve_server_version
 from tests._helpers.operator_agents import operator_agent_store, post_operator_session
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files
 
-pytestmark = [
-    pytest.mark.min_server_version("0.26.0"),
-    pytest.mark.skipif(
-        not (sys.platform.startswith("linux") and shutil.which("bwrap")),
-        reason="needs the linux_bwrap sandbox",
-    ),
-]
+pytestmark = pytest.mark.skipif(
+    not (sys.platform.startswith("linux") and shutil.which("bwrap")),
+    reason="needs the linux_bwrap sandbox",
+)
+# The relay is in the server, and this test starts its own, so that is the one it gates on.
+_MIN_SERVER_VERSION = "0.26.0"
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 # omnigent/server/auth.py LEVEL_EDIT, mirrored so a renumbering trips this test. Browsing a
@@ -113,6 +113,9 @@ def linked_workspace(
             headers={"X-Forwarded-Email": _COLLABORATOR},
         ) as collaborator,
     ):
+        version = resolve_server_version(stack.base_url)
+        if not meets_min_server_version(version, _MIN_SERVER_VERSION):
+            pytest.skip(f"requires server >= {_MIN_SERVER_VERSION}; running {version}")
         stack.start_host(env=env, cwd=workspace)
         # A trusted fixture agent, because the sandbox grants here are host paths.
         with operator_agent_store(stack.base_url, stack.database_uri, stack.artifact_location):

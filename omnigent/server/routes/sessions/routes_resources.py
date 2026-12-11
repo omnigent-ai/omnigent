@@ -245,22 +245,40 @@ _RUNNER_FILESYSTEM_REFUSALS = {
     (413, "file_too_large"): "This file is too large to open here.",
     (415, "unsupported_media_type"): "This file type can't be opened here.",
 }
-# A runner error code as logged; anything else is logged as "unrecognized", so no path gets in.
+# A runner error code or exception name as logged; anything else is logged as "unrecognized",
+# so no path gets in.
 _RUNNER_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_EXCEPTION_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+_RUNNER_READ_FAILURE_CODES = frozenset({"non-JSON", "untyped", "no_runner", "transport"})
 
 
-def _log_runner_read_failure(session_id: str, runner_status: int, runner_error_code: str) -> None:
-    """Record a runner read answer the server turns into a 502, by its status and code alone.
+def _log_runner_read_failure(
+    session_id: str,
+    runner_status: int,
+    runner_error_code: str,
+    *,
+    transport_error: str | None = None,
+) -> None:
+    """Record a runner read the server answers with a 502, by its status and code alone.
 
-    :param session_id: The session whose runner answered.
-    :param runner_status: The runner's HTTP status, e.g. ``500``.
+    :param session_id: The session whose runner was asked.
+    :param runner_status: The runner's HTTP status, e.g. ``500``; ``0`` when no runner answered.
     :param runner_error_code: The runner's error code, e.g. ``"git_status_failed"``;
-        ``"non-JSON"`` for a body that isn't JSON or ``"untyped"`` for one without a code.
+        ``"non-JSON"`` for a body that isn't JSON, ``"untyped"`` for one without a code,
+        ``"no_runner"`` when no runner client was found and ``"transport"`` when the request
+        to the runner failed.
+    :param transport_error: For ``"transport"``, the exception's class name, e.g.
+        ``"ConnectError"``.
     """
-    if runner_error_code not in ("non-JSON", "untyped") and not _RUNNER_ERROR_CODE_RE.fullmatch(
+    if runner_error_code not in _RUNNER_READ_FAILURE_CODES and not _RUNNER_ERROR_CODE_RE.fullmatch(
         runner_error_code
     ):
         runner_error_code = "unrecognized"
+    transport: dict[str, str] = {}
+    if transport_error is not None:
+        transport["transport_error"] = (
+            transport_error if _EXCEPTION_NAME_RE.fullmatch(transport_error) else "unrecognized"
+        )
     _logger.warning(
         "Runner resource read failed; answering 502",
         extra=debug_event(
@@ -268,6 +286,7 @@ def _log_runner_read_failure(session_id: str, runner_status: int, runner_error_c
             session_id=session_id,
             http_status=runner_status,
             runner_error_code=runner_error_code,
+            **transport,
         ),
     )
 
@@ -714,6 +733,7 @@ def register_resources_routes(
                 session_id, conversation=conversation
             )
         if runner_client is None:
+            _log_runner_read_failure(session_id, 0, "no_runner")
             raise HTTPException(
                 status_code=502,
                 detail="no runner available for resource access",
@@ -721,6 +741,9 @@ def register_resources_routes(
         try:
             resp = await runner_client.get(path, params=params, timeout=timeout)
         except (httpx.HTTPError, ConnectionError) as exc:
+            _log_runner_read_failure(
+                session_id, 0, "transport", transport_error=type(exc).__name__
+            )
             raise HTTPException(
                 status_code=502,
                 detail="runner resource endpoint unavailable",

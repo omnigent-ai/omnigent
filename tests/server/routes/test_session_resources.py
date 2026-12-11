@@ -13032,6 +13032,7 @@ _RUNNER_REFUSAL = "Path '/srv/cache/execroot' is outside this session's reach"
 )
 async def test_folder_listing_relays_the_runners_filesystem_refusals(
     runner_globals_reset: None,
+    caplog: pytest.LogCaptureFixture,
     runner_status: int,
     runner_code: str,
     level: int,
@@ -13057,17 +13058,25 @@ async def test_folder_listing_relays_the_runners_filesystem_refusals(
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         permission_store=permissions,
     )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://server"
-    ) as client:
-        resp = await client.get(
-            listing,
-            params={"limit": "1000", "order": "asc"},
-            headers={"X-Forwarded-Email": "alice@example.com"},
-        )
+    with caplog.at_level(logging.WARNING):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            resp = await client.get(
+                listing,
+                params={"limit": "1000", "order": "asc"},
+                headers={"X-Forwarded-Email": "alice@example.com"},
+            )
 
     assert resp.status_code == status, resp.text
     assert resp.json() == {"detail": detail}
+    # Only an answer reported as 502 is recorded; a relayed refusal isn't a failure.
+    logged = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_resource_read_failed"
+    ]
+    assert len(logged) == (1 if status == 502 else 0)
 
 
 @pytest.mark.asyncio
@@ -13082,16 +13091,17 @@ async def test_folder_listing_relays_the_runners_filesystem_refusals(
         (500, "Internal Server Error", "non-JSON"),
         (422, {"detail": [{"loc": ["query", "limit"], "msg": _RUNNER_REFUSAL}]}, "untyped"),
         (500, {"error": {"code": "Path /srv/cache", "message": _RUNNER_REFUSAL}}, "unrecognized"),
-        # A relayed refusal isn't a 502, so nothing is logged for it.
-        (403, {"error": {"code": "path_unreachable", "message": _RUNNER_REFUSAL}}, None),
+        # No runner answered: none was found, or the request to it failed.
+        (0, None, "no_runner"),
+        (0, httpx.ConnectError(f"runner at {_RUNNER_REFUSAL} is offline"), "transport"),
     ],
 )
 async def test_folder_listing_logs_each_runner_answer_it_turns_into_502(
     runner_globals_reset: None,
     caplog: pytest.LogCaptureFixture,
     runner_status: int,
-    runner_body: dict[str, Any] | str,
-    logged_code: str | None,
+    runner_body: dict[str, Any] | str | Exception | None,
+    logged_code: str,
 ) -> None:
     """Each 502 records the runner's status and error code, and nothing naming the path."""
     del runner_globals_reset
@@ -13100,15 +13110,19 @@ async def test_folder_listing_logs_each_runner_answer_it_turns_into_502(
     permissions.add_grant("alice@example.com", session_id, LEVEL_OWNER)
     listing = f"/v1/sessions/{session_id}/resources/environments/default/filesystem/bazel-out"
     runner_url = f"{listing}?limit=1000&order=asc&scope=reach"
-    fake_runner = (
-        _FakeRunnerClient(
+    fake_runner: _FakeRunnerClient | None
+    if isinstance(runner_body, str):
+        fake_runner = _FakeRunnerClient(
             text_responses={
                 runner_url: (runner_status, runner_body, {"content-type": "text/plain"})
             }
         )
-        if isinstance(runner_body, str)
-        else _FakeRunnerClient(responses={runner_url: (runner_status, runner_body)})
-    )
+    elif isinstance(runner_body, Exception):
+        fake_runner = _FakeRunnerClient(exc=runner_body)
+    elif runner_body is None:
+        fake_runner = None  # the router finds no runner client
+    else:
+        fake_runner = _FakeRunnerClient(responses={runner_url: (runner_status, runner_body)})
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
     app = _sessions_app(
         _ConversationStore(),
@@ -13125,20 +13139,20 @@ async def test_folder_listing_logs_each_runner_answer_it_turns_into_502(
                 headers={"X-Forwarded-Email": "alice@example.com"},
             )
 
-    assert fake_runner.calls, "the listing must reach the runner"
+    assert resp.status_code == 502, resp.text
+    if fake_runner is not None:
+        assert fake_runner.calls, "the listing must reach the runner"
     logged = [
         record
         for record in caplog.records
         if getattr(record, "event_name", None) == "runner_resource_read_failed"
     ]
-    if logged_code is None:
-        assert resp.status_code == runner_status, resp.text
-        assert logged == []
-        return
-    assert resp.status_code == 502, resp.text
     assert len(logged) == 1
     record = logged[0]
-    assert record.attributes == {"http_status": runner_status, "runner_error_code": logged_code}
+    expected: dict[str, object] = {"http_status": runner_status, "runner_error_code": logged_code}
+    if logged_code == "transport":
+        expected["transport_error"] = "ConnectError"
+    assert record.attributes == expected
     assert getattr(record, "session_id", None) == session_id
     for private in ("bazel-out", "/srv/cache", _RUNNER_REFUSAL):
         assert private not in record.getMessage()

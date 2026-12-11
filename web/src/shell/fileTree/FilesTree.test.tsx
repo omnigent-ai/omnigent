@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { type DefaultOptions, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import type { ChangedSort } from "../FlatFileList";
@@ -76,8 +76,9 @@ function renderTree(
   rootEntries: readonly WorkspaceFile[],
   onFileSelect = vi.fn(),
   extra: Partial<FilesTreeProps> = {},
+  queries: DefaultOptions["queries"] = { retry: false },
 ) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = new QueryClient({ defaultOptions: { queries } });
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
@@ -282,13 +283,23 @@ describe("FilesTree", () => {
       Response.json({ detail: reason }, { status: 403 }),
     );
     try {
-      // A folder no other case opens: the tree remembers open folders per session.
-      renderTree([folder("linked-out"), file("README.md")]);
+      // A folder no other case opens: the tree remembers open folders per session. Retries
+      // are on, so only the tree's own retry option keeps the refusal to one request.
+      renderTree(
+        [folder("linked-out"), file("README.md")],
+        vi.fn(),
+        {},
+        { retry: 1, retryDelay: 0 },
+      );
 
       fireEvent.click(await screen.findByRole("treeitem", { name: "linked-out" }));
       expect(await screen.findByRole("status")).toHaveTextContent(
         `Couldn’t load linked-out: ${reason}`,
       );
+      const asked = vi
+        .mocked(authenticatedFetch)
+        .mock.calls.filter(([input]) => String(input).includes("/filesystem/linked-out?"));
+      expect(asked).toHaveLength(1);
     } finally {
       vi.mocked(listDirectoryViaWorkspaceApi).mockImplementation(async () => null);
     }
