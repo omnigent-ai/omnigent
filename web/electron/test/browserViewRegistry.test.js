@@ -777,6 +777,44 @@ function makeNetworkGuardRegistry({ proxy = "DIRECT", ...extra } = {}) {
 }
 
 describe("browserViewRegistry — network-layer agent guard (DNS + connected address)", () => {
+  it("lets a session's views, and only its views, load its workspace preview", async () => {
+    const previewOrigin = `http://p-${"a".repeat(32)}.localhost:43210`;
+    const { registry, idOf, fire } = makeNetworkGuardRegistry({
+      isWorkspacePreviewUrl: (url, partition) =>
+        url.startsWith(`${previewOrigin}/`) && partition === agentPartition("w-test", "s1"),
+    });
+    const page = `${previewOrigin}/site/index.html`;
+    assert.equal((await registry.checkAgentNavigation("browser-tab:s1:t1", page, null)).ok, true);
+    assert.equal((await registry.checkAgentNavigation("browser-tab:s2:t1", page, null)).ok, false);
+    // The session's host is remote, so other loopback servers stay out of reach.
+    const otherLocal = "http://localhost:43210/site/index.html";
+    assert.equal(
+      (await registry.checkAgentNavigation("browser-tab:s1:t1", otherLocal, null)).ok,
+      false,
+    );
+
+    registry.openOrNavigate("browser-tab:s2:t1", "https://example.com/", undefined, {
+      agent: true,
+    });
+    registry.openOrNavigate("browser-tab:s1:t1", page, undefined, { agent: true });
+    assert.equal(fire("will-navigate", `${previewOrigin}/site/about.html`).prevented, false);
+    assert.equal(fire("will-navigate", otherLocal).prevented, true);
+    const stylesheet = {
+      webContentsId: idOf("browser-tab:s1:t1"),
+      url: `${previewOrigin}/site/style.css`,
+      resourceType: "stylesheet",
+      ip: "127.0.0.1",
+    };
+    assert.equal(await registry.shouldCancelAgentRequest(stylesheet), false);
+    assert.equal(await registry.shouldCancelAgentResponse(stylesheet), false);
+    const fromOtherSession = { ...stylesheet, webContentsId: idOf("browser-tab:s2:t1") };
+    assert.equal(await registry.shouldCancelAgentRequest(fromOtherSession), true);
+    assert.equal(
+      await registry.shouldCancelAgentRequest({ ...stylesheet, url: "http://127.0.0.1:5173/" }),
+      true,
+    );
+  });
+
   it("scopes loopback document access to the eligible view, including frames", async () => {
     const { registry, idOf, fire } = makeNetworkGuardRegistry({
       allowsLocalhost: (context) => context?.hostIsThisMachine === true,
