@@ -245,6 +245,32 @@ _RUNNER_FILESYSTEM_REFUSALS = {
     (413, "file_too_large"): "This file is too large to open here.",
     (415, "unsupported_media_type"): "This file type can't be opened here.",
 }
+# A runner error code as logged; anything else is logged as "unrecognized", so no path gets in.
+_RUNNER_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def _log_runner_read_failure(session_id: str, runner_status: int, runner_error_code: str) -> None:
+    """Record a runner read answer the server turns into a 502, by its status and code alone.
+
+    :param session_id: The session whose runner answered.
+    :param runner_status: The runner's HTTP status, e.g. ``500``.
+    :param runner_error_code: The runner's error code, e.g. ``"git_status_failed"``;
+        ``"non-JSON"`` for a body that isn't JSON or ``"untyped"`` for one without a code.
+    """
+    if runner_error_code not in ("non-JSON", "untyped") and not _RUNNER_ERROR_CODE_RE.fullmatch(
+        runner_error_code
+    ):
+        runner_error_code = "unrecognized"
+    _logger.warning(
+        "Runner resource read failed; answering 502",
+        extra=debug_event(
+            "runner_resource_read_failed",
+            session_id=session_id,
+            http_status=runner_status,
+            runner_error_code=runner_error_code,
+        ),
+    )
+
 
 # Automatic previews can require this acknowledgement when talking to older servers.
 _WORKSPACE_FILE_SCOPE_HEADERS = {
@@ -702,6 +728,8 @@ def register_resources_routes(
         try:
             response_payload = resp.json()
         except ValueError as exc:
+            if not resp.is_success:
+                _log_runner_read_failure(session_id, resp.status_code, "non-JSON")
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint returned invalid JSON"
             ) from exc
@@ -732,16 +760,19 @@ def register_resources_routes(
             ):
                 raise HTTPException(status_code=400, detail=response_payload["detail"])
             msg = "runner resource endpoint failed"
+            code = "untyped"
             refusal = None
             if isinstance(response_payload, dict):
                 error = response_payload.get("error")
                 if isinstance(error, dict) and isinstance(error.get("message"), str):
                     msg = error["message"] or msg
                 if isinstance(error, dict) and isinstance(error.get("code"), str):
-                    refusal = _RUNNER_FILESYSTEM_REFUSALS.get((resp.status_code, error["code"]))
+                    code = error["code"]
+                    refusal = _RUNNER_FILESYSTEM_REFUSALS.get((resp.status_code, code))
             if filesystem_refusals is not None and refusal is not None:
                 detail = msg if filesystem_refusals == "runner_message" else refusal
                 raise HTTPException(status_code=resp.status_code, detail=detail)
+            _log_runner_read_failure(session_id, resp.status_code, code)
             raise HTTPException(status_code=502, detail=msg)
         if not isinstance(response_payload, dict):
             raise HTTPException(
