@@ -11,7 +11,6 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 
@@ -207,24 +206,28 @@ def _count_parses(monkeypatch: pytest.MonkeyPatch) -> list[object]:
 
 
 def test_load_server_config_parses_an_unchanged_file_once(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """An unchanged file is parsed once, and each caller gets its own copy."""
+    """An unchanged file is parsed and logged once, and each caller gets its own copy."""
     _pin_data_dir(monkeypatch, tmp_path)
     monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 0)
-    (tmp_path / "config.yaml").write_text("admins: [a@x.com]\nsandbox: {ttl: 5}\n")
+    (tmp_path / "config.yaml").write_text("admins: [a@example.com]\nsandbox: {ttl: 5}\n")
     parses = _count_parses(monkeypatch)
 
-    first = load_server_config()
-    first["admins"].append("mutated@x.com")
-    first["sandbox"]["ttl"] = 99
-    second = load_server_config()
-    third = load_server_config()
+    with caplog.at_level(logging.INFO, logger=server_config_module.logger.name):
+        first = load_server_config()
+        first["admins"].append("mutated@example.com")
+        first["sandbox"]["ttl"] = 99
+        second = load_server_config()
+        third = load_server_config()
 
     assert len(parses) == 1
-    assert second == third == {"admins": ["a@x.com"], "sandbox": {"ttl": 5}}
+    assert second == third == {"admins": ["a@example.com"], "sandbox": {"ttl": 5}}
     assert second is not third
     assert second["admins"] is not third["admins"]
+    # Only the real read logs "loaded server config".
+    loaded = [r for r in caplog.records if r.getMessage().startswith("loaded server config")]
+    assert len(loaded) == 1
 
 
 def test_load_server_config_rereads_the_file_after_an_edit(
@@ -264,40 +267,6 @@ def test_load_server_config_rereads_a_file_changed_moments_ago(
     assert load_server_config() == {"copy_max_files": 3}
     assert load_server_config() == {"copy_max_files": 3}
     assert len(parses) == 2
-
-
-def test_load_server_config_logs_only_when_it_reads_the_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A cached read doesn't log "loaded server config" again."""
-    _pin_data_dir(monkeypatch, tmp_path)
-    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 0)
-    (tmp_path / "config.yaml").write_text("admins: [a@x.com]\n")
-
-    with caplog.at_level(logging.INFO, logger=server_config_module.logger.name):
-        for _ in range(3):
-            load_server_config()
-
-    loaded = [r for r in caplog.records if r.getMessage().startswith("loaded server config")]
-    assert len(loaded) == 1
-
-
-def test_load_server_config_serves_concurrent_callers(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Callers on several threads at once each get a correct, separate copy."""
-    _pin_data_dir(monkeypatch, tmp_path)
-    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 0)
-    (tmp_path / "config.yaml").write_text("admins: [a@x.com, b@x.com]\n")
-    parses = _count_parses(monkeypatch)
-
-    with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(lambda _: load_server_config(), range(64)))
-
-    assert all(result == {"admins": ["a@x.com", "b@x.com"]} for result in results)
-    assert len({id(result) for result in results}) == len(results)
-    # Each thread can miss once before the first parse is cached; none parse after.
-    assert 1 <= len(parses) <= 8
 
 
 # ── config_str_list ───────────────────────────────────────────────

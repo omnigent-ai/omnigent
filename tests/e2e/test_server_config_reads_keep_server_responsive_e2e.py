@@ -248,6 +248,13 @@ def _loop_problem(call: _TimedCopies) -> str | None:
     return None
 
 
+def _wait_until_settled(path: Path, settle_s: float = 1.5) -> None:
+    """Sleep until *path* was last written or changed more than *settle_s* ago."""
+    stat = path.stat()
+    changed_at = max(stat.st_mtime_ns, stat.st_ctime_ns) / 1e9
+    time.sleep(max(0.0, changed_at + settle_s - time.time()))
+
+
 def test_copies_with_a_slow_config_parse_keep_other_requests_fast_and_see_edits(
     tmp_path: Path,
 ) -> None:
@@ -273,6 +280,8 @@ def test_copies_with_a_slow_config_parse_keep_other_requests_fast_and_see_edits(
             assert uploaded.status_code == 201, uploaded.text
             file_ids.append(uploaded.json()["id"])
         # The server has read its config; this copy is the request before the slow ones.
+        # A file changed in the last second is re-read on every call, so let it settle.
+        _wait_until_settled(slow.config)
         warm = _copy(client, parent, child, file_ids[:1])
         assert warm.status_code == 200, warm.text
 
