@@ -192,11 +192,16 @@ class _FakeChrome:
     def held_reply_count(self) -> int:
         return len(self._held_replies)
 
-    def release_held(self) -> None:
-        self.held = set()
-        for _command, reply in self._held_replies:
-            self._outbox.put_nowait(json.dumps(reply))
-        self._held_replies = []
+    def release_held(self, method: str | None = None) -> None:
+        """Send the held replies, or only *method*'s, and stop holding them."""
+        self.held = set() if method is None else self.held - {method}
+        kept = []
+        for command, reply in self._held_replies:
+            if method is None or command["method"] == method:
+                self._outbox.put_nowait(json.dumps(reply))
+            else:
+                kept.append((command, reply))
+        self._held_replies = kept
 
     async def recv(self) -> str:
         message = await self._outbox.get()
@@ -1714,6 +1719,63 @@ async def test_closing_the_last_tab_reports_its_stand_in_only_once_chrome_answer
         assert viewer.of_type("notice")[-1]["failed_tab_action"] == "close_tab"
         assert viewer.of_type("notice")[-1]["tab_id"] == "page-1"
     await _finish(viewer, task)
+
+
+async def test_a_state_report_already_waiting_doesnt_settle_a_close_of_the_last_tab() -> None:
+    chrome = _FakeChrome(targets=[_PAGE], created_id="new-1")
+    viewer, task = await _start(chrome)
+    await _settle()
+    states = len(viewer.of_type("state"))
+    # A page event's report is waiting for Chrome's history when the close begins.
+    asked = len(chrome.sent("Page.getNavigationHistory"))
+    chrome.held = {"Page.getNavigationHistory"}
+    chrome.navigate()
+    await poll_until_async(
+        lambda: len(chrome.sent("Page.getNavigationHistory")) > asked, timeout_s=5
+    )
+    chrome.held = {"Page.getNavigationHistory", "Target.closeTarget"}
+    chrome.refused = {"Target.closeTarget"}
+    viewer.say(type="close_tab", id="page-1")
+    await poll_until_async(lambda: chrome.held_reply_count == 2, timeout_s=5)
+    assert _attached_targets(chrome)[-1] == "new-1"
+
+    # The waiting report's history arrives while Chrome hasn't answered the close.
+    chrome.release_held("Page.getNavigationHistory")
+    await _settle()
+    assert len(viewer.of_type("state")) == states
+
+    # Chrome refuses the close: the one state then says so, with the tab still listed.
+    chrome.release_held()
+    await poll_until_async(lambda: len(viewer.of_type("state")) > states, timeout_s=5)
+    assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "new-1"]
+    await _finish(viewer, task)
+
+
+async def test_a_connection_full_of_answers_fails_the_next_request_and_ends() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    # Each fails at once, as no tab opens for a non-web address.
+    for index in range(chrome_browser._MAX_REQUEST_ANSWERS):
+        viewer.say(type="new_tab", url="file:///x", request_id=f"r{index}")
+    await poll_until_async(
+        lambda: (
+            len(viewer.of_type("state")[-1]["failed_requests"])
+            == chrome_browser._MAX_REQUEST_ANSWERS
+        ),
+        timeout_s=10,
+    )
+    # One asked again still has its answer, and opens nothing.
+    viewer.say(type="new_tab", request_id="r0")
+    await _settle()
+    assert not task.done()
+
+    # A new one fails, rather than an old answer being forgotten, and the connection ends.
+    viewer.say(type="new_tab", request_id="one-more")
+    with pytest.raises(ChromeBrowserError) as ended:
+        await asyncio.wait_for(task, timeout=5)
+    assert ended.value.close_code == chrome_browser.WS_CLOSE_CHROME_BROWSER_REQUESTS_FULL
+    assert "one-more" in viewer.of_type("state")[-1]["failed_requests"]
+    assert chrome.sent("Target.createTarget") == []
 
 
 async def test_the_stream_moves_to_a_neighbor_when_its_tab_is_closed_elsewhere() -> None:

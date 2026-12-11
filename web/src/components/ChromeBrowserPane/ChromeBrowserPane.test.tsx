@@ -2472,6 +2472,60 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       expect(rail?.selectedTabId).toBe("t1");
     });
 
+    it.each([
+      ["opens it, and the page needs a sign-in", true],
+      ["can't open it", false],
+    ])("opens a chat link in a new Chrome tab when the host %s", async (_case, opens) => {
+      openElsewhere.mockReset().mockReturnValue(true);
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<Rail />);
+      await connect();
+
+      // A tab of its own, shown once it opens, so no switch between tabs can hide the page.
+      const [asked] = socket().sentOfType("new_tab");
+      expect(asked).toEqual({
+        type: "new_tab",
+        url: "https://wiki.example.com/page",
+        request_id: expect.any(String),
+      });
+      expect(socket().sentOfType("navigate")).toEqual([]);
+      const wiki = { id: "w1", title: "Wiki", url: "https://wiki.example.com/page" };
+      if (opens) {
+        answers.opened[String(asked.request_id)] = "w1";
+        await receive(stateOn("w1", [...TABS, wiki]));
+        expect(rail?.selectedTabId).toBe("w1");
+        expect(openElsewhere).not.toHaveBeenCalled();
+        // Its page needs a sign-in this profile lacks, as a navigated link's would.
+        await showProfile({ status: "needs_setup" });
+      } else {
+        answers.failed.push(String(asked.request_id));
+        await receive(stateOn("t1"));
+      }
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+    });
+
+    it.each(["the session's runner is offline", "no connection comes in time"])(
+      "sends a chat link to another browser when %s, though the rail has saved tabs",
+      (reason) => {
+        vi.useFakeTimers();
+        openElsewhere.mockReset().mockReturnValue(true);
+        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+        render(<Rail />);
+
+        if (reason === "no connection comes in time") {
+          act(() => {
+            vi.advanceTimersByTime(10_000);
+          });
+        } else {
+          act(() => socket().drop(4503));
+        }
+
+        expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+      },
+    );
+
     it("turns down a new tab asked for once the pane has stopped dialing", async () => {
       writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
       render(<Rail />);

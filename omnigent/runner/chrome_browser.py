@@ -90,6 +90,8 @@ WS_CLOSE_CHROME_BROWSER_PAGE_GONE: Final[int] = 4405
 WS_CLOSE_CHROME_BROWSER_UNREACHABLE: Final[int] = 4502
 # The host is signing its Chrome profile in; the pane retries until setup ends.
 WS_CLOSE_CHROME_BROWSER_SETTING_UP: Final[int] = 4409
+# This connection has answered as many new-tab requests as it keeps; the viewer connects again.
+WS_CLOSE_CHROME_BROWSER_REQUESTS_FULL: Final[int] = 4410
 
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 _DISCOVERY_TIMEOUT_S: Final[float] = 5.0
@@ -145,7 +147,8 @@ _WEB_ADDRESSES_ONLY: Final[str] = "Only http and https addresses can be opened."
 # Viewer messages whose failure notice names the action, so a viewer can tell it apart.
 _TAB_ACTIONS: Final[frozenset[str]] = frozenset({"select_tab", "new_tab", "close_tab"})
 _REQUEST_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,64}")
-# New-tab answers a connection keeps; its viewer asks for a handful at a time.
+# New-tab answers a connection keeps; its viewer asks for a handful at a time. One forgotten could
+# open twice if asked again, so a connection that has this many ends instead.
 _MAX_REQUEST_ANSWERS: Final[int] = 100
 # Sessions whose last shown tab this runner keeps for their next connection.
 _MAX_REMEMBERED_SESSIONS: Final[int] = 200
@@ -823,8 +826,7 @@ class ChromeBrowserSession:
         # replying to the next start, so frames count once the latest start's marker arrives.
         self._screencast_starts = 0
         self._measured_start = 0
-        # How this connection's new-tab requests ended: the tab each opened, or None. Oldest
-        # first, so the oldest go once there are too many.
+        # How this connection's new-tab requests ended: the tab each opened, or None.
         self._request_answers: dict[str, str | None] = {}
         # A state report failed and none went out since, so the viewer's view is stale.
         self._state_unsent = False
@@ -1168,12 +1170,18 @@ class ChromeBrowserSession:
             # Sent once the close is done, either way.
             self._state_unsent = True
             return False
+        shown = self._target_id
         try:
             history = await self._page("Page.getNavigationHistory")
         except (CdpCommandError, TimeoutError):
             # The page is between documents, or slow to say; its next event sends state, else
             # the ownership clock does. A report failing after an action took effect mustn't
             # read as the action failing.
+            self._state_unsent = True
+            return False
+        if self._closing_shown or self._target_id != shown:
+            # A close or a switch began meanwhile: this history is the old tab's, and the state
+            # goes out once that ends.
             self._state_unsent = True
             return False
         self._state_unsent = False
@@ -1505,16 +1513,22 @@ class ChromeBrowserSession:
             # Asked again on this connection: its answer goes out again, and no second tab.
             await self._send_state()
             return
+        if request_id is not None and len(self._request_answers) >= _MAX_REQUEST_ANSWERS:
+            # Full: this request fails, and the connection ends, as forgetting an answer could
+            # let a request open twice. Its viewer connects again with none.
+            self._answer_request(request_id, None)
+            with contextlib.suppress(CdpCommandError, TimeoutError):
+                await self._send_state()
+            raise ChromeBrowserError(
+                "too many new tabs asked on one connection",
+                close_code=WS_CLOSE_CHROME_BROWSER_REQUESTS_FULL,
+            )
         await self._open_new_tab(raw_url, request_id)
 
     def _answer_request(self, request_id: str | None, tab_id: str | None) -> None:
         """Keep how *request_id* ended, for this connection's states."""
-        if request_id is None:
-            return
-        self._request_answers.pop(request_id, None)
-        self._request_answers[request_id] = tab_id
-        while len(self._request_answers) > _MAX_REQUEST_ANSWERS:
-            del self._request_answers[next(iter(self._request_answers))]
+        if request_id is not None:
+            self._request_answers[request_id] = tab_id
 
     async def _open_new_tab(self, raw_url: object, request_id: str | None) -> None:
         """Open a tab of this session's, blank or at *raw_url*, and show it."""

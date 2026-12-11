@@ -33,6 +33,7 @@ import {
   takeChromeBrowserNewTabs,
 } from "@/lib/chromeBrowserCommands";
 import { onChromeBrowserLinkQueued, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { randomUUID } from "@/lib/randomUUID";
 import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { openLinkOutsideChromeBrowser } from "@/lib/openLinkInApp";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
@@ -376,7 +377,8 @@ export function ChromeBrowserPane({
   // The session this pane shows now; async setup calls stop when it changes.
   const sessionRef = useRef(conversationId);
   // A page opened here from a link or another part of the app, until it has loaded.
-  const linkRef = useRef<{ url: string; navigated: boolean } | null>(null);
+  /** A link to open here; `requestId` names the new tab it went to, with a host that lists tabs. */
+  const linkRef = useRef<{ url: string; navigated: boolean; requestId?: string } | null>(null);
   const linkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const liveRef = useRef(false);
   // A page this tab couldn't open, offered as a link where nothing else can take it.
@@ -562,9 +564,17 @@ export function ChromeBrowserPane({
       return;
     }
     if (!liveRef.current) return;
-    // Counts as opened only once a live connection took it; else the next ready opens it.
-    if (!send({ type: "navigate", url: link.url })) return;
+    // A host that lists its tabs opens it in a new tab, shown once it opens, so no tab switch
+    // can hide it; an older host's tab on screen navigates. Counts as opened only once a live
+    // connection took it; else the next ready opens it.
+    const requestId = railRef.current.railTabs ? randomUUID() : undefined;
+    const message: ChromeBrowserClientMessage =
+      requestId === undefined
+        ? { type: "navigate", url: link.url }
+        : { type: "new_tab", url: link.url, request_id: requestId };
+    if (!send(message)) return;
     link.navigated = true;
+    link.requestId = requestId;
     // The user asked for this page, so a setup finishing later doesn't take them off it.
     userActionsRef.current += 1;
     // Remembered like a typed address, so a sign-in it needs reopens it after setup.
@@ -680,6 +690,12 @@ export function ChromeBrowserPane({
         } else if (message.type === "state") {
           browserRef.current = message.state;
           railRef.current.stateSeen = true;
+          // The host couldn't open a link's new tab: the page goes elsewhere, as when it can't
+          // be shown here at all.
+          const linkRequest = linkRef.current?.requestId;
+          if (linkRequest !== undefined && message.state.requests?.failed.includes(linkRequest)) {
+            fallBackFromLink();
+          }
           const shownUrl = message.state.url;
           if (
             typedUrlRef.current !== null &&

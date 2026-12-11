@@ -1459,28 +1459,15 @@ function WorkspacePanelImpl({
       });
     }
   };
-  // With Chrome browser as the default browser, links opened in this session land in its tab:
-  // a new Chrome tab, shown once the host opens it, so no tab switch can hide the page. A host
-  // that doesn't list its tabs, or Draw holding the page, leaves it to the pane, which opens it
-  // in the tab on screen or elsewhere.
-  const openChromeLink = (url: string) => {
-    if (chromeBrowser.tabs !== undefined && !chromeDrawing) {
-      chromeBrowser.openTab({ url }, (result) => {
-        if (!result.ok && result.reason !== "cancelled")
-          queueChromeBrowserLink(conversationId, url);
-      });
-    } else {
-      queueChromeBrowserLink(conversationId, url);
-    }
-    openChromeBrowser();
-  };
-  const openChromeLinkRef = useRef(openChromeLink);
-  openChromeLinkRef.current = openChromeLink;
+  // With Chrome browser as the default browser, links opened in this session land in its tab.
+  const openChromeBrowserRef = useRef(openChromeBrowser);
+  openChromeBrowserRef.current = openChromeBrowser;
   const takesChromeBrowserLinks = chromeBrowserAllowed && !pending && !contained;
   useEffect(() => {
     if (!takesChromeBrowserLinks) return;
     return registerChromeBrowserLinkHandler(conversationId, (url) => {
-      openChromeLinkRef.current(url);
+      queueChromeBrowserLink(conversationId, url);
+      openChromeBrowserRef.current();
       return true;
     });
   }, [conversationId, takesChromeBrowserLinks]);

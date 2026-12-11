@@ -1772,61 +1772,31 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       takeChromeBrowserLink("conv_ws");
     });
 
-    it("opens a link in the session's Chrome browser tab", async () => {
-      const { onRightRailTabChange } = renderWorkspace({ showChromeBrowser: true });
+    it.each([false, true])(
+      "opens a link in the session's Chrome browser tab (saved Chrome tabs: %s)",
+      async (savedTabs) => {
+        // The pane opens it, with its deadline and fallbacks, even when the rail lists tabs.
+        if (savedTabs) {
+          writeSessionWorkspaceState("conv_ws", {
+            chromeBrowserOpen: true,
+            chromeBrowserTabs: [{ id: "t1", title: "Docs", url: "https://docs.example.org/" }],
+          });
+        }
+        const { onRightRailTabChange } = renderWorkspace({ showChromeBrowser: true });
 
-      let taken = false;
-      act(() => {
-        taken = openLinkInChromeBrowser("conv_ws", "https://wiki.example.com/page");
-      });
-
-      expect(taken).toBe(true);
-      expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
-      expect(await screen.findByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
-      expect(takeChromeBrowserLink("conv_ws")).toBe("https://wiki.example.com/page");
-    });
-
-    it.each([
-      ["opens it", true],
-      ["can't open it", false],
-    ])("opens a link as a new Chrome tab when the host lists its tabs, and %s", (_case, opens) => {
-      const docs = [{ id: "t1", title: "Docs", url: "https://docs.example.org/" }];
-      writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true, chromeBrowserTabs: docs });
-      renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
-
-      act(() => {
-        openLinkInChromeBrowser("conv_ws", "https://wiki.example.com/page");
-      });
-
-      // Asked of the host as a tab of its own, so no switch between tabs can hide the page.
-      const [asked] = takeChromeBrowserNewTabs("conv_ws");
-      expect(asked).toEqual({
-        url: "https://wiki.example.com/page",
-        requestId: expect.any(String),
-      });
-      expect(takeChromeBrowserLink("conv_ws")).toBeNull();
-      const wiki = { id: "w1", title: "Wiki", url: "https://wiki.example.com/page" };
-      act(() => {
-        chromePane.props?.onTabsChange?.({
-          tabs: opens ? [...docs, wiki] : docs,
-          shownTabId: "t1",
-          tabControls: true,
-          firstOfConnection: false,
-          requests: opens
-            ? { opened: { [asked.requestId]: "w1" }, failed: [] }
-            : { opened: {}, failed: [asked.requestId] },
+        let taken = false;
+        act(() => {
+          taken = openLinkInChromeBrowser("conv_ws", "https://wiki.example.com/page");
         });
-      });
 
-      if (opens) {
-        expect(chromePane.props?.pickedTabId).toBe("w1");
-        expect(screen.getByRole("tab", { name: "Wiki" })).toHaveAttribute("aria-selected", "true");
-        expect(takeChromeBrowserLink("conv_ws")).toBeNull();
-      } else {
-        // The pane takes it instead: the tab on screen, or another browser.
+        expect(taken).toBe(true);
+        expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
+        const railTab = savedTabs ? "Docs" : "Chrome browser";
+        expect(await screen.findByRole("tab", { name: railTab })).toBeInTheDocument();
         expect(takeChromeBrowserLink("conv_ws")).toBe("https://wiki.example.com/page");
-      }
-    });
+        expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+      },
+    );
 
     it("leaves a link to another browser where the viewer can't have the tab", () => {
       isSessionOwnerMock.mockReturnValue(false);
