@@ -1,5 +1,5 @@
 // The space templates as cards. Templates are previewed before use.
-import { useId, useMemo, useState } from "react";
+import { useId, useState } from "react";
 import {
   BugIcon,
   ChartLineIcon,
@@ -32,7 +32,6 @@ import {
   deleteSpace,
   publishSpaceRevision,
 } from "@/spaces/api/spaceApi";
-import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import {
   type SpaceTemplate,
@@ -42,6 +41,7 @@ import {
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { IN_APP_SPACE_OPEN } from "./spaceNavigation";
 import { SharedSpaceTemplates } from "./SharedSpaceTemplates";
+import { SpaceTemplatePreview } from "./SpaceTemplatePreview";
 
 /** The longest name the server takes. */
 export const MAX_SPACE_NAME_LENGTH = 120;
@@ -64,30 +64,14 @@ const THUMBNAIL_SCALE = 4;
 
 /** A template running in the frame with in-memory sample data; nothing is saved. */
 function TemplatePreview({ template, height }: { template: SpaceTemplate; height: number }) {
-  const { space, content } = useMemo(() => {
-    const previewSpace: Space = {
-      id: `preview-${template.id}`,
-      name: template.name,
-      owner_id: "",
-      viewer_id: "",
-      published_revision: "preview",
-      version: null,
-      permissions: { read: true, write_data: true, publish: false, manage: false },
-    };
-    const previewContent: SpaceContent = {
-      revision_id: "preview",
-      html: template.revision?.html ?? "",
-      sdk_version: SPACE_SDK_VERSION,
-      capabilities: template.revision?.capabilities ?? [],
-    };
-    return { space: previewSpace, content: previewContent };
-  }, [template]);
   if (!template.revision) return null;
-  return (
-    <div className="flex min-h-0" style={{ height }}>
-      <SpaceFrame app={space} content={content} onRevisionChanged={() => undefined} preview />
-    </div>
-  );
+  const content: SpaceContent = {
+    revision_id: "preview",
+    html: template.revision.html,
+    sdk_version: SPACE_SDK_VERSION,
+    capabilities: template.revision.capabilities,
+  };
+  return <SpaceTemplatePreview name={template.name} content={content} height={height} />;
 }
 
 /** The template itself, small and inert: a card shows what the space looks like. */

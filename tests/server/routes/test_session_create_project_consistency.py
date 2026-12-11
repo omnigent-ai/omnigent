@@ -17,7 +17,7 @@ from omnigent.errors import OmnigentError
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._session_create_validation import (
     resolve_project_session_create,
@@ -110,6 +110,87 @@ async def test_omitted_values_are_filled_and_membership_is_immediate(
     assert body["agent_id"] == CUSTOM_AGENT_ID
     assert body["workspace"] == "/work/project"
     assert body["project_id"] == project_id
+
+
+@pytest.mark.parametrize("archived_workers", [False, True], ids=["all-live", "archived"])
+async def test_full_session_family_reuses_archived_workers(
+    project_create_client: httpx.AsyncClient,
+    db_uri: str,
+    archived_workers: bool,
+) -> None:
+    # Admission spans concurrent requests; detached workers must remain readable in the archive.
+    import asyncio
+
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+        family_pinned_label_key,
+    )
+
+    client = project_create_client
+    project_id = await _project(client, {"agent_id": CUSTOM_AGENT_ID})
+    created = await client.post(
+        "/v1/sessions", json={"project_id": project_id}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    source_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation(agent_id=CUSTOM_AGENT_ID)
+        store.add_new_sibling(source_id, worker.id, user_id=ALICE)
+        workers.append(worker.id)
+    body = {"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": source_id}
+    if not archived_workers:
+        refused = await client.post("/v1/sessions", json=body, headers=_headers())
+        assert refused.status_code == 400, refused.text
+        assert "Archive finished sessions" in refused.text
+        assert len(store.get_session_family(source_id)) == MAX_SESSION_FAMILY_MEMBERS
+        return
+
+    store.set_family_pin(source_id, "123", user_id=ALICE)
+    store.set_family_pin(source_id, "456", user_id=BOB)
+    # Creation order differs from archive order; labels survive later session updates.
+    newer, oldest = workers[:2]
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for worker_id, stamp in ((newer, "200"), (oldest, "100")):
+        permissions.grant(ALICE, worker_id, LEVEL_OWNER)
+        permissions.grant(BOB, worker_id, LEVEL_READ)
+        shared = await client.get(f"/v1/sessions/{worker_id}", headers=_headers(BOB))
+        assert shared.status_code == 200, shared.text
+        store.update_conversation(worker_id, archived=True)
+        store.set_labels(worker_id, {ARCHIVED_AT_LABEL_KEY: stamp})
+    admitted = await client.post("/v1/sessions", json=body, headers=_headers())
+    assert admitted.status_code == 201, admitted.text
+    members = {member.id for member in store.get_session_family(source_id)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert oldest not in members and newer in members and admitted.json()["id"] in members
+
+    # Only one archived slot remains when two independent requests race for room.
+    outcomes = await asyncio.gather(
+        *(client.post("/v1/sessions", json=body, headers=_headers()) for _ in range(2))
+    )
+    assert sorted(response.status_code for response in outcomes) == [201, 400]
+    members = {member.id for member in store.get_session_family(source_id)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert newer not in members
+    for worker_id in (oldest, newer):
+        # HTTP reads use the same permission path after family membership is removed.
+        store_row = store.get_conversation(worker_id)
+        assert store_row is not None and store_row.archived and store_row.family_id is None
+        assert store_row.project_id == project_id
+        assert family_pinned_label_key(ALICE) not in store_row.labels
+        assert store_row.labels[family_pinned_label_key(BOB)] == "456"
+        for user in (ALICE, BOB):
+            readable = await client.get(f"/v1/sessions/{worker_id}", headers=_headers(user))
+            assert readable.status_code == 200, readable.text
+            assert readable.json()["archived"] is True
+    for user in (ALICE, BOB):
+        archive = await client.get(
+            "/v1/sessions", params={"visibility": "archived"}, headers=_headers(user)
+        )
+        assert archive.status_code == 200, archive.text
+        assert {oldest, newer} <= {row["id"] for row in archive.json()["data"]}
 
 
 async def test_explicit_values_are_not_overridden(

@@ -93,6 +93,7 @@ SysSpaceCreateTool = _space_tool(
     {
         "name": {"type": "string", "minLength": 1, "maxLength": 120},
         "session_id": {"type": ["string", "null"]},
+        "as_template": {"type": "boolean"},
     },
     ["name"],
 )
@@ -198,7 +199,10 @@ SysSpaceRevisionCreateTool = _space_tool(
         "sdk_version": {"type": "integer", "enum": [1]},
         "capabilities": {
             "type": "array",
-            "items": {"type": "string", "enum": ["data.read", "data.write", "sessions.read"]},
+            "items": {
+                "type": "string",
+                "enum": ["data.read", "data.write", "sessions.read", "tickets.read"],
+            },
         },
         "collections": {"type": "object"},
         # Values "shared" or "viewer"; the skill explains them and the server checks them.

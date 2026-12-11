@@ -150,6 +150,23 @@ describe("FeatureFlagsPicker", () => {
     },
   );
 
+  it("lists Terminal theme colors as Automatic (Off) and saves On", () => {
+    const input = renderPicker(true, { terminal_theme_colors: false });
+    const option = screen.getByRole("option", { name: /^Terminal theme colors/ });
+    expect(option).toHaveTextContent("Automatic (Off)");
+    expect(within(option).getByText("terminal_theme_colors")).toBeVisible();
+    fireEvent.change(input, { target: { value: "Terminal theme colors" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const values = screen.getByRole("combobox", { name: "Choose a value" });
+    expect(screen.getByRole("option", { name: /Automatic \(Off\)/ })).toHaveTextContent(
+      "Color terminal panes from the active theme",
+    );
+    fireEvent.change(values, { target: { value: "on" } });
+    fireEvent.keyDown(values, { key: "Enter" });
+    expect(localStorage.getItem(key)).toBe('{"terminal_theme_colors":true}');
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
   it("hides clear all when stored choices are not in effect", () => {
     localStorage.setItem(key, '{"project_kanban":true,"unknown":true}');
     renderPicker();

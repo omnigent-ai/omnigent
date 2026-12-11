@@ -1,9 +1,16 @@
+import { rateLimitWaitMs } from "@/lib/throttleWindow";
+
 // Reconnect backoff shared by the session-updates WebSocket and the chat SSE
 // pump. Visible retries jitter to 50–100% of the capped 250 ms → 5 s delay; a
 // hidden page has nothing to refresh, so every retry waits a stretched 45–60 s.
 
 export const RECONNECT_BASE_MS = 250;
 export const RECONNECT_MAX_MS = 5_000;
+// The updates socket can't see a refused upgrade's 429 (it reads as a dropped
+// connection). After about a minute of opens that never stayed up, its cap
+// stretches toward 30 s; a short outage such as a restart never gets there.
+export const RECONNECT_STRETCH_AFTER = 20;
+export const RECONNECT_STRETCHED_MAX_MS = 30_000;
 export const HIDDEN_RECONNECT_MS = 60_000;
 // Spread hidden retries over the last quarter of the window so tabs that were
 // hidden together don't redial together.
@@ -21,11 +28,24 @@ export function isPageHidden(): boolean {
  *
  * @param failedAttempts - Consecutive failed opens so far, starting at 1.
  * @param hidden - Whether the page is hidden; defaults to the live document state.
- * @returns The jittered delay in milliseconds.
+ * @param stretch - Let the cap grow past {@link RECONNECT_MAX_MS} after
+ *   {@link RECONNECT_STRETCH_AFTER} failures in a row.
+ * @returns The jittered delay in milliseconds, never shorter than the page's
+ *   open rate-limit window.
  */
-export function nextReconnectDelay(failedAttempts: number, hidden = isPageHidden()): number {
+export function nextReconnectDelay(
+  failedAttempts: number,
+  hidden = isPageHidden(),
+  stretch = false,
+): number {
+  return Math.max(ownReconnectDelay(failedAttempts, hidden, stretch), rateLimitWaitMs());
+}
+
+function ownReconnectDelay(failedAttempts: number, hidden: boolean, stretch: boolean): number {
   if (hidden) return HIDDEN_RECONNECT_MS - Math.random() * HIDDEN_RECONNECT_JITTER_MS;
-  const base = Math.min(RECONNECT_BASE_MS * 2 ** (failedAttempts - 1), RECONNECT_MAX_MS);
+  const beyond = stretch ? Math.max(0, failedAttempts - RECONNECT_STRETCH_AFTER) : 0;
+  const cap = Math.min(RECONNECT_MAX_MS * 2 ** beyond, RECONNECT_STRETCHED_MAX_MS);
+  const base = Math.min(RECONNECT_BASE_MS * 2 ** (failedAttempts - 1), cap);
   return base / 2 + Math.random() * (base / 2);
 }
 

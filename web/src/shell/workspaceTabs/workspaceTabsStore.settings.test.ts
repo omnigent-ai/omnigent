@@ -183,6 +183,25 @@ describe("a strip following the Workspace settings", () => {
     expect(reloaded.store.applyTabSettings(settings(["tasks"], "tasks"), showsAll)).toBe(false);
   });
 
+  it("pins the first of several Files tabs for Files, and adds no other", () => {
+    const filesTab = (id: string): WorkspaceTab => ({
+      id,
+      place: { kind: "files" },
+      role: "files",
+      openedBy: "user",
+    });
+    const { store } = makeStore({
+      tabs: [filesTab("F1"), filesTab("F2")],
+      selectedTabId: "F2",
+      timeline: [{ tabId: "F2", place: { kind: "files" } }],
+      cursor: 0,
+      closed: [],
+    });
+    store.applyTabSettings(settings(["files"], "files"), showsAll);
+    expect(strip(store)).toEqual(["files (pinned)", "files"]);
+    expect(store.findTab("F1")?.pinned).toBe(true);
+  });
+
   it("gives a strip saved before this record the current settings once", () => {
     const files: WorkspaceTab = {
       id: "F",

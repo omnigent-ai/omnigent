@@ -5,14 +5,21 @@ import json
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.kpi_models import SetProjectKpis, parse_revision
-from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, BetaValueTooLargeError
+from omnigent.factory.beta.routes import BetaCaller, BetaGate, _refusal
+from omnigent.factory.beta.store import (
+    PAGE_MAX,
+    BetaKpiDefinitionsUnreadableError,
+    BetaStoreError,
+    BetaUnreadableDocumentError,
+    BetaValueTooLargeError,
+)
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.server.auth import LEVEL_MANAGE
 
@@ -36,14 +43,22 @@ def _head_key(runtime: "FactoryRuntime", project: str, identity_id: str | None) 
     return identity.id
 
 
-def _head_revision(runtime: "FactoryRuntime", project: str, head: str) -> int:
-    """Return zero when the head is missing or cannot be read by this server."""
-    doc = runtime.beta.get_doc(project, "kpi_head", head)
+def _head_revision(runtime: "FactoryRuntime", project: str, head: str) -> int | None:
+    """Return zero for no head and None for a present head this server cannot read."""
+    try:
+        doc = runtime.beta.get_doc(project, "kpi_head", head, require_readable=True)
+    except BetaUnreadableDocumentError:
+        return None
     if doc is None:
         return 0
     revision = doc.payload.get("revision")
-    if doc.payload.get("v") != 1 or type(revision) is not int or not 1 <= revision < 10**18:
-        return 0
+    if (
+        type(doc.payload.get("v")) is not int
+        or doc.payload["v"] != 1
+        or type(revision) is not int
+        or not 1 <= revision < 10**18
+    ):
+        return None
     return revision
 
 
@@ -53,6 +68,13 @@ def current(
     """Read current definitions, marking unreadable content at its real revision."""
     head = _head_key(runtime, project, identity_id)
     revision = _head_revision(runtime, project, head)
+    if revision is None:
+        return {
+            "revision": None,
+            "kpis": [],
+            "readable": False,
+            "unreadable_reason": "unsupported_head",
+        }
     if revision == 0:
         return {"revision": 0, "kpis": []}
     kind, key = (
@@ -116,6 +138,8 @@ def revisions(
         raise BetaStoreError("Invalid revision page")
     head = _head_key(runtime, project, identity_id)
     latest = _head_revision(runtime, project, head)
+    if latest is None:
+        return {"items": [], "next_before": None}
     start = min(latest, before - 1) if before is not None else latest
     end = max(0, start - limit)
     kind = "kpi_rev" if head == "project" else "role_kpi_rev"
@@ -239,7 +263,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             current, request.app.state.factory, caller.project.id, identity_id=identity_id
         )
 
-    @router.put(path)
+    @router.put(path, response_model=None)
     async def replace(
         request: Request,
         body: SetProjectKpis,
@@ -247,7 +271,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE, owner_only=True))
         ],
         identity_id: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | JSONResponse:
         try:
             return await asyncio.to_thread(
                 save,
@@ -257,6 +281,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 identity_id=identity_id,
                 user_id=caller.user_id,
             )
+        except BetaKpiDefinitionsUnreadableError as exc:
+            return _refusal(409, "kpi_definitions_unreadable", str(exc))
         except KpiSizeError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 

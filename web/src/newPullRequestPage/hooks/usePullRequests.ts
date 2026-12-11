@@ -45,6 +45,11 @@ import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import {
+  lostLoadedPullRequest,
+  lostPullRequestReason,
+  PullRequestRefreshFailedError,
+} from "@/lib/pullRequestRefreshFailure";
+import {
   rowBackstopAfter,
   rowBackstopIn,
   rowFollowsSnapshot,
@@ -56,7 +61,15 @@ import {
   PULL_REQUEST_CHECKS_PACING_FLAG,
 } from "@/lib/pullRequestChecksPacing";
 import { useDesktopFeatureFlag } from "@/hooks/useDesktopFeatureFlag";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   hashKey,
   onlineManager,
@@ -84,6 +97,7 @@ import {
   sessionRecordOwner,
 } from "@/lib/pullRequestRecord";
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { ASSOCIATION_REPLY } from "@/lib/sessionPullRequestReply";
 import type { CodeHostReadPriority } from "@/lib/nativeBridge";
 import {
   infoReadMeta,
@@ -301,6 +315,12 @@ export interface PullRequest {
   base_sha?: string;
   /** HTTPS web URL of the source (possibly fork) repository; null when unknown or deleted. */
   head_repository_url?: string | null;
+  /** GitHub's lines added and removed and files changed across the PR; absent from older hosts. */
+  additions?: number | null;
+  deletions?: number | null;
+  changed_files?: number | null;
+  /** When GitHub last updated the PR, ISO 8601; absent from older hosts. */
+  updated_at?: string | null;
   /** PR description (GitHub-flavored markdown); null when empty. Optional: a
    *  host predating the Summary tab omits it, so treat undefined as none. */
   body?: string | null;
@@ -389,9 +409,16 @@ export interface PullRequestCapabilities {
  *  - `unsupported_remote` — no supported provider serves the workspace's
  *    remote (see `remote_host`).
  *  - `host_outdated` — the host predates the `/resources/github` route and
- *    404s "Resource 'github' not found"; synthesized in {@link fetchPullRequestInfo}. */
+ *    404s "Resource 'github' not found"; synthesized in {@link fetchPullRequestInfo}.
+ *  - `no_remote` — with `available: true`, a checkout with no git remote, so there's
+ *    no repository to look up. */
 export type PullRequestUnavailableReason =
-  "not_a_git_repo" | "no_os_env" | "unsupported_remote" | "provider_unavailable" | "host_outdated";
+  | "not_a_git_repo"
+  | "no_os_env"
+  | "unsupported_remote"
+  | "provider_unavailable"
+  | "host_outdated"
+  | "no_remote";
 
 export interface PullRequestAssociation {
   url: string;
@@ -422,6 +449,8 @@ export interface PullRequestInfo {
   prs?: PullRequestAssociation[];
   selected_pr_url?: string;
   tracking_available?: boolean;
+  /** `"association"` on a link or unlink answer that lists only the session's PRs. */
+  reply?: typeof ASSOCIATION_REPLY;
   /**
    * Set by this client when the session's host answered with its whole list of the session's
    * PRs, rather than this Mac's links standing in or a partial answer. Never sent by the server.
@@ -435,6 +464,13 @@ export interface PullRequestInfo {
   remote_host?: string;
   /** Client time this read was sent; set by the client, which orders status reads by it. */
   dispatched_at?: number;
+  /**
+   * `"failed"` when one of the host's sign-in checks for this read gave no answer (timed out or
+   * rate limited), so its accounts may be the last good ones. Never a sign-out.
+   */
+  accounts_check?: "failed";
+  /** Set on the page only, once an account switch made this read's account unknown. */
+  account_changed?: true;
   /** Set by this client on an overview restored from this device, until GitHub answers again. */
   restored?: true;
   /**
@@ -922,7 +958,15 @@ export function pullRequestInfoQueryOptions(
           });
         return options?.prUrl ? readSettlingMerge(options.prUrl, read) : read();
       });
-      return { ...info, dispatched_at: dispatchedAt };
+      const answered = { ...info, dispatched_at: dispatchedAt };
+      // Once the PR has shown, a read that lost it fails instead: the query keeps the PR, the
+      // page says the update failed, and the failed read's backoff paces the next ones.
+      const previous = client.getQueryData<PullRequestInfo>(queryKey);
+      const next = normalizePullRequestInfo(answered);
+      if (lostLoadedPullRequest(previous && normalizePullRequestInfo(previous), next)) {
+        throw new PullRequestRefreshFailedError(lostPullRequestReason(next));
+      }
+      return answered;
     },
     enabled: readable && !!readSession && mayAskHost,
     retry: (failureCount, error) =>
@@ -1850,7 +1894,7 @@ export async function updateSessionPr(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, reply: ASSOCIATION_REPLY }),
     },
   );
   if (!response.ok) throw await errorFromResponse(response);
@@ -3030,6 +3074,9 @@ function draftWaiting(draft: PullRequestCommentDraft): boolean {
 
 function usePullRequestCommentDraft(key: readonly string[]) {
   const queryClient = useQueryClient();
+  // React Query re-renders a moment after a write. A field showing the draft must re-render
+  // within its input event, or React resets the field and the caret jumps to the end.
+  const [, showWrite] = useReducer((writes: number) => writes + 1, 0);
   const initialDraft: PullRequestCommentDraft = { body: "", pending: false, error: null };
   const { data: draft = initialDraft } = useQuery<PullRequestCommentDraft>({
     queryKey: key,
@@ -3038,10 +3085,12 @@ function usePullRequestCommentDraft(key: readonly string[]) {
     enabled: false,
     gcTime: 24 * 60 * 60 * 1000,
   });
-  const updateDraft = (update: Partial<PullRequestCommentDraft>) =>
+  const updateDraft = (update: Partial<PullRequestCommentDraft>) => {
     queryClient.setQueryData<PullRequestCommentDraft>(key, (current) =>
       current ? { ...current, ...update } : current,
     );
+    showWrite();
+  };
   return { draft, updateDraft };
 }
 
@@ -3442,7 +3491,7 @@ export function usePullRequestCommentComposer(
     draft,
     /** The draft's key, which a pending review add clears only as it was sent. */
     draftKey: key,
-    /** The name Quote Reply asks this draft's box to open by. */
+    /** The name Quote reply asks this draft's box to open by. */
     boxName: commentBoxName(key),
     markdown: commentMarkdownBinding(queryClient, key, draft, conversationId, prUrl),
     setBody: (body: string) => updateDraft({ body, error: null, sentId: undefined }),
@@ -3459,7 +3508,7 @@ export function usePullRequestCommentComposer(
 }
 
 /**
- * Where Quote Reply puts a quote: the draft of the conversation's box, or of a thread's reply
+ * Where Quote reply puts a quote: the draft of the conversation's box, or of a thread's reply
  * box. The quote follows what's written, read as the click happens, and opens that box.
  */
 export function usePullRequestCommentQuote(

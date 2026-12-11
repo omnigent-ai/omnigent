@@ -651,7 +651,7 @@ def test_claude_sdk_expired_login_first_turn_fails_without_warning_or_fix(
 async def _drive_expired_login(
     base_url: str, mock_url: str, host: _ExpiredLoginHost, outcomes: dict[str, Any]
 ) -> None:
-    from tests.e2e_ui.conftest import configure_mock_llm, set_fallback_mock_llm
+    from tests.e2e_ui.conftest import set_fallback_mock_llm
 
     sdk_agent = _register_harness_agent(
         base_url, f"expired-claude-sdk-{uuid.uuid4().hex[:6]}", "claude-sdk", "claude-sonnet-4-5"
@@ -659,8 +659,9 @@ async def _drive_expired_login(
     codex_agent = _register_harness_agent(
         base_url, f"expired-codex-{uuid.uuid4().hex[:6]}", "codex", _CODEX_CONTROL_MODEL
     )
+    # Fallback only: queued entries would outlive this test on the shared mock
+    # and answer the next gpt-4o session's turns with this "pong".
     set_fallback_mock_llm(mock_url, _CODEX_CONTROL_MODEL, "pong")
-    configure_mock_llm(mock_url, [{"text": "pong"}] * 3, key=_CODEX_CONTROL_MODEL)
     record_dir = os.environ.get("OMNIGENT_E2E_RECORD_DIR")
     context_options: dict[str, Any] = {}
     if record_dir:

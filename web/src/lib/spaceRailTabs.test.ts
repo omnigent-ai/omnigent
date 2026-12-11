@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  beginSpaceOpening,
   clearSpaceRailRequest,
+  endSpaceOpening,
   exitSpaceRailFullScreen,
   spaceCount,
   noteSpaceFrameConnected,
+  noteSpaceFrameTimedOut,
+  noteSpaceFullScreenUnavailable,
   noteSpaceStartFailed,
   requestSpaceRailTab,
   resetSpaceRailRequests,
@@ -58,5 +62,64 @@ describe("per-space counts", () => {
     expect(spaceCount(state.frameConnections, "constructor")).toBe(2);
     expect(spaceCount(state.failedStarts, "constructor")).toBe(1);
     expect(spaceCount(state.frameConnections, "toString")).toBe(0);
+  });
+});
+
+describe("a space opened from a link in this tab", () => {
+  it("counts its frame connections, failed starts and frame timeouts from the moment it begins", () => {
+    // Earlier events, of each kind, belong to the past: they don't dismiss a new opening screen.
+    noteSpaceFrameConnected("space-a");
+    noteSpaceStartFailed("space-a");
+    noteSpaceFrameTimedOut("space-a");
+    beginSpaceOpening("space-a", "Board");
+    expect(useSpaceRailRequest.getState().opening).toEqual({
+      spaceId: "space-a",
+      name: "Board",
+      connections: 1,
+      failures: 1,
+      timeouts: 1,
+    });
+  });
+
+  it("keeps its baseline when the name arrives later, and takes the name once known", () => {
+    beginSpaceOpening("space-a", null);
+    noteSpaceFrameConnected("space-a");
+    beginSpaceOpening("space-a", "Board");
+    expect(useSpaceRailRequest.getState().opening).toMatchObject({
+      name: "Board",
+      connections: 0,
+    });
+  });
+
+  it("ends only for the space it names, or for any space when none is named", () => {
+    beginSpaceOpening("space-a", "Board");
+    endSpaceOpening("space-b");
+    expect(useSpaceRailRequest.getState().opening?.spaceId).toBe("space-a");
+    endSpaceOpening("space-a");
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
+    beginSpaceOpening("space-a", null);
+    endSpaceOpening();
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
+  });
+
+  it("forgets the opening screen with the other requests", () => {
+    beginSpaceOpening("space-a", null);
+    resetSpaceRailRequests();
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
+  });
+
+  it("forgets a can't-show mark left by an earlier visit to the space", () => {
+    noteSpaceFullScreenUnavailable({ conversationId: "conv_1", spaceId: "space-a" });
+    beginSpaceOpening("space-a", null);
+    expect(useSpaceRailRequest.getState().fullScreenUnavailable).toBeNull();
+  });
+
+  it("keeps a can't-show mark for another space", () => {
+    noteSpaceFullScreenUnavailable({ conversationId: "conv_1", spaceId: "space-b" });
+    beginSpaceOpening("space-a", null);
+    expect(useSpaceRailRequest.getState().fullScreenUnavailable).toEqual({
+      conversationId: "conv_1",
+      spaceId: "space-b",
+    });
   });
 });

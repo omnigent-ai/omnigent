@@ -19,9 +19,11 @@ from omnigent.db.cockroachdb import (
 )
 from omnigent.db.utils import (
     _build_alembic_config,
+    _ensure_conversation_tables,
     _get_current_db_revision,
     _get_head_db_revision,
     _initialize_or_verify_schema,
+    get_or_create_conversation_engine,
     get_or_create_engine,
     is_cockroachdb,
 )
@@ -66,6 +68,27 @@ def test_cockroachdb_uses_read_committed(db_uri: str) -> None:
     with engine.connect() as connection:
         isolation = connection.execute(text("SHOW transaction_isolation")).scalar_one()
     assert str(isolation).lower() == "read committed"
+
+
+@pytest.mark.parametrize("entrypoint", ["primary", "conversation", "cached-conversation"])
+def test_verification_rejects_serializable_isolation(db_uri: str, entrypoint: str) -> None:
+    # A live driver can silently substitute isolation even when the schema revision matches.
+    engine = _crdb_engine(db_uri)
+    if entrypoint == "cached-conversation":
+        # The prepared engine is already cached under this URI; change its real pool policy.
+        engine.update_execution_options(isolation_level="SERIALIZABLE")
+        try:
+            with pytest.raises(RuntimeError, match="requires READ COMMITTED"):
+                get_or_create_conversation_engine(db_uri, schema_policy="verify")
+        finally:
+            engine.update_execution_options(isolation_level="READ COMMITTED")
+    else:
+        serializable = engine.execution_options(isolation_level="SERIALIZABLE")
+        with pytest.raises(RuntimeError, match="requires READ COMMITTED"):
+            if entrypoint == "primary":
+                _initialize_or_verify_schema(serializable, db_uri, schema_policy="verify")
+            else:
+                _ensure_conversation_tables(serializable, schema_policy="verify")
 
 
 def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:

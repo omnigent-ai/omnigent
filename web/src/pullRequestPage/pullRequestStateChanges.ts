@@ -1,4 +1,4 @@
-// Close and Reopen Pull Request, defined once for every place that offers them: the comment
+// Close and Reopen pull request, defined once for every place that offers them: the comment
 // box, a list row's menus and ⌘K. Each surface reads its labels, when it applies and why it's
 // held from here, so they can't drift.
 
@@ -28,8 +28,8 @@ export interface StateChangeDefinition {
 export const STATE_CHANGES: Record<StateChangeOperation, StateChangeDefinition> = {
   pull_request_close: {
     operation: "pull_request_close",
-    label: "Close Pull Request",
-    menuLabel: "Close Pull Request",
+    label: "Close pull request",
+    menuLabel: "Close pull request",
     paletteLabel: (name) => `Close ${name}`,
     githubLabel: "Close on GitHub",
     confirms: false,
@@ -39,8 +39,8 @@ export const STATE_CHANGES: Record<StateChangeOperation, StateChangeDefinition> 
   },
   pull_request_reopen: {
     operation: "pull_request_reopen",
-    label: "Reopen Pull Request",
-    menuLabel: "Reopen Pull Request",
+    label: "Reopen pull request",
+    menuLabel: "Reopen pull request",
     paletteLabel: (name) => `Reopen ${name}`,
     githubLabel: "Reopen on GitHub",
     confirms: false,
@@ -67,7 +67,7 @@ export function stateChangeOperationFor(
 
 export const STATE_CHANGE_BUSY_REASON = "Wait for the last change to this pull request to finish.";
 export const STATE_CHANGE_UNKNOWN_REASON =
-  "GitHub may already have changed this pull request. Open it and choose Check Again.";
+  "GitHub may already have changed this pull request. Open it and choose Check again.";
 
 /** Why Close or Reopen can't start now, or null: one is running, or an outcome is unknown. */
 export function stateChangeHeldReason(

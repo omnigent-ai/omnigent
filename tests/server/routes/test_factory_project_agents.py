@@ -117,7 +117,7 @@ async def test_an_agent_that_skips_approval_is_refused_when_set_and_when_a_sessi
     # So is a project agent the Lead inherits.
     patched = await client.patch(
         f"/v1/projects/{project_id}",
-        json={"config": {"agent_id": BYPASS_AGENT_ID}},
+        json={"config": {"agent_id": BYPASS_AGENT_ID, "workspace": "/work/p"}},
         headers=HEADERS,
     )
     assert patched.status_code == 200, patched.text

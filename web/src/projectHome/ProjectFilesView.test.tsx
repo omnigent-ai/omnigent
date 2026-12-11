@@ -1,0 +1,1921 @@
+// Guards file permissions, previews, mutations and navigation through the HTTP adapters.
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useEffect } from "react";
+import type * as FileContentModule from "@/hooks/useFileContent";
+import { downloadApiFile } from "@/hooks/useFileContent";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import { factoryKeys, type ProjectFile } from "@/lib/factoryApi";
+import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { ApiError } from "@/lib/sessionsApi";
+import { ProjectFilesView, projectFolderPaths } from "./ProjectFilesView";
+import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
+import { ProjectFileViewer } from "./ProjectFileViewer";
+import { encodePdfAnchor } from "@/shell/pdfCommentHelpers";
+import type { ActiveSelection } from "@/shell/codeViewerHelpers";
+
+const { pdfSelectionEffect } = vi.hoisted(() => ({ pdfSelectionEffect: vi.fn() }));
+
+vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
+  ...(await importOriginal<typeof FileContentModule>()),
+  downloadApiFile: vi.fn(),
+}));
+vi.mock("@/lib/identity", () => ({
+  authenticatedFetch: vi.fn(),
+  getCurrentUserId: vi.fn(() => "owner@example.test"),
+  subscribeIdentity: () => () => {},
+}));
+vi.mock("@/shell/PdfViewer", () => ({
+  PdfDocumentViewer: ({
+    data,
+    canComment,
+    comments,
+    activeSelection,
+  }: {
+    data: Blob;
+    canComment: boolean;
+    comments: { anchor_content: string | null }[];
+    activeSelection: ActiveSelection | null;
+  }) => {
+    useEffect(() => {
+      if (activeSelection) pdfSelectionEffect();
+    }, [activeSelection]);
+    return (
+      <p>
+        PDF {typeof data.arrayBuffer === "function" ? "blob" : "unknown"} {String(canComment)}{" "}
+        {JSON.stringify(comments.map((comment) => comment.anchor_content))}
+      </p>
+    );
+  },
+}));
+
+const file: ProjectFile = {
+  id: "file",
+  filename: "[redacted]",
+  title: "Design notes",
+  description: "",
+  kind: "upload",
+  content_type: "text/plain",
+  bytes: 12,
+  ticket_id: null,
+  session_id: null,
+  user_id: "owner@example.test",
+  folder: "",
+  created_at: 0,
+  url: "/v1/projects/project/files/file/content",
+};
+const base = "/v1/projects/project";
+const page = (data: unknown[], next_cursor: string | null = null) => ({ data, next_cursor });
+const json = (value: unknown, status = 200) =>
+  new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+const comment = {
+  id: "comment",
+  conversation_id: "scope",
+  path: "file",
+  start_index: 17,
+  end_index: 25,
+  body: "Review this",
+  anchor_content: "__pdf__[redacted]",
+  status: "draft",
+  created_by: "owner@example.test",
+  created_at: 0,
+  updated_at: 0,
+};
+
+function serve(
+  override?: (
+    path: string,
+    init?: RequestInit,
+    url?: URL,
+  ) => Response | undefined | Promise<Response | undefined>,
+) {
+  vi.mocked(authenticatedFetch).mockImplementation(async (path, init) => {
+    const url = new URL(String(path), "https://example.test");
+    const response = await override?.(url.pathname, init, url);
+    if (response) return response;
+    if (url.pathname === `${base}/files`) return json(page([file]));
+    if (url.pathname === `${base}/files/folders`)
+      return json(page([{ path: "design/research", created_at: 0 }]));
+    if (url.pathname.endsWith("/attachments"))
+      return json(
+        page([
+          {
+            event_id: "event",
+            position: 1,
+            output: { file_id: file.id },
+            file: { ...file, ticket_id: "ticket" },
+          },
+        ]),
+      );
+    if (url.pathname === `${base}/files/file`) return json(file);
+    if (url.pathname.endsWith("/comments")) return json(page([]));
+    if (url.pathname.endsWith("/content"))
+      return new Response("<script>unsafe()</script>", {
+        headers: { "Content-Type": "text/plain" },
+      });
+    return json({ error: { message: "Missing file", code: "not_found" } }, 404);
+  });
+}
+
+function show(
+  ui: React.ReactNode,
+  client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  }),
+) {
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
+  return client;
+}
+
+beforeEach(() => {
+  vi.mocked(getCurrentUserId).mockReturnValue("owner@example.test");
+  vi.mocked(downloadApiFile).mockResolvedValue();
+  serve();
+});
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("Factory files", () => {
+  it("includes inferred parents without duplicating registered folders", () => {
+    expect(projectFolderPaths(["design/research", "design", "design/research", ""])).toEqual([
+      "design",
+      "design/research",
+    ]);
+  });
+
+  it("lets Viewers browse files and inferred folders without write controls", async () => {
+    show(
+      <ProjectFilesView
+        projectId="project"
+        projectName="Example"
+        level={LEVEL_READ}
+        canEdit={false}
+      />,
+    );
+    expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
+    expect(await screen.findByRole("button", { name: /Open folder research/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+    expect(screen.queryByLabelText("Upload project file")).toBeNull();
+    expect(screen.queryByRole("button", { name: "New" })).toBeNull();
+
+    expect(
+      vi
+        .mocked(authenticatedFetch)
+        .mock.calls.every(([, init]) => !init?.method || init.method === "GET"),
+    ).toBe(true);
+  });
+
+  it("keeps a folder implied by files reachable without a placeholder", async () => {
+    const archivedFile = { ...file, folder: "archive" };
+    serve((path, _init, url) => {
+      if (path === `${base}/files`)
+        return json(page(url?.searchParams.has("folder") ? [] : [archivedFile]));
+      if (path === `${base}/files/folders`) return json(page([]));
+      return undefined;
+    });
+    show(
+      <ProjectFilesView
+        projectId="project"
+        projectName="Example"
+        level={LEVEL_READ}
+        canEdit={false}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Open folder archive" }));
+    expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+  });
+
+  it("continues empty filtered file and folder pages using their cursor", async () => {
+    serve((path, _init, url) => {
+      if (path === `${base}/files`)
+        return json(url?.searchParams.get("after") ? page([file]) : page([], "next files"));
+      if (path === `${base}/files/folders`)
+        return json(
+          url?.searchParams.get("after")
+            ? page([{ path: "empty", created_at: 0 }])
+            : page([], "next folders"),
+        );
+      return undefined;
+    });
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more files" }));
+    expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more folders" }));
+    expect(await screen.findByRole("button", { name: /Open folder empty/ })).toBeInTheDocument();
+  });
+
+  it("retries the failed continuation cursor without replacing loaded files", async () => {
+    const cursors: (string | null)[] = [];
+    let attempts = 0;
+    serve((path, _init, url) => {
+      if (path !== `${base}/files`) return undefined;
+      const cursor = url!.searchParams.get("after");
+      cursors.push(cursor);
+      if (!cursor) return json(page([file], "next files"));
+      return ++attempts === 1
+        ? json({ error: { message: "Try again" } }, 500)
+        : json(page([{ ...file, id: "next", title: "More notes" }]));
+    });
+    show(
+      <ProjectFilesView
+        projectId="project"
+        projectName="Example"
+        level={LEVEL_READ}
+        canEdit={false}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Load more files" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Try again");
+    expect(screen.getByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry files" }));
+    expect(await screen.findByRole("button", { name: /More notes/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+    expect(cursors).toEqual([null, "next files", "next files"]);
+  });
+
+  it("uploads multipart ticket attachments and displays a lifecycle refusal without retrying", async () => {
+    serve((path, init) =>
+      path.endsWith("/attachments") && init?.method === "POST"
+        ? json({ error: { code: "conflict", message: "Project files are being deleted" } }, 409)
+        : undefined,
+    );
+    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
+    expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+    const upload = new File(["notes"], "notes.txt", { type: "text/plain" });
+    fireEvent.change(screen.getByLabelText("Upload attachment"), { target: { files: [upload] } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Project files are being deleted");
+    const calls = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe(`${base}/tickets/ticket/attachments`);
+    expect((calls[0]![1]!.body as FormData).get("file")).toBe(upload);
+    expect(calls[0]![1]!.headers).toBeUndefined();
+  });
+
+  it("refreshes the file list after a successful project upload", async () => {
+    let uploaded = false;
+    const uploadedFile = { ...file, id: "uploaded", title: "Uploaded notes", folder: "design" };
+    serve((path, init) => {
+      if (path === `${base}/files` && init?.method === "POST") {
+        uploaded = true;
+        return json(uploadedFile, 201);
+      }
+      if (path === `${base}/files`) return json(page(uploaded ? [uploadedFile] : [file]));
+      return undefined;
+    });
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
+    const upload = new File(["notes"], "notes.ts", { type: "text/plain" });
+    const input = screen.getByLabelText("Upload project file");
+    expect(input).toHaveAttribute("accept", expect.stringContaining(".ts"));
+    fireEvent.change(input, { target: { files: [upload] } });
+    expect(await screen.findByRole("button", { name: /Uploaded notes/ })).toBeInTheDocument();
+  });
+
+  it("preserves an upload's destination and lifecycle refusal across folder navigation", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    serve((path, init) =>
+      path === `${base}/files` && init?.method === "POST" ? pending : undefined,
+    );
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
+    const upload = new File(["notes"], "notes.txt", { type: "text/plain" });
+    fireEvent.change(screen.getByLabelText("Upload project file"), { target: { files: [upload] } });
+    expect(await screen.findByRole("button", { name: "Uploading…" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Example" }));
+    expect(screen.getByRole("button", { name: "Uploading…" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /\/ design/ })).toBeNull();
+    finish(json({ error: { code: "conflict", message: "Project files are being deleted" } }, 409));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Project files are being deleted");
+    const calls = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe(`${base}/files`);
+    const body = calls[0]![1]!.body as FormData;
+    expect(body.get("file")).toBe(upload);
+    expect(body.get("folder")).toBe("design");
+  });
+
+  it("hides cached files and controls after a permission refusal", async () => {
+    const client = show(
+      <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+    );
+    expect(await screen.findByRole("button", { name: /Design notes/ })).toBeInTheDocument();
+    serve((path) =>
+      path === `${base}/files`
+        ? json({ error: { code: "forbidden", message: "Access removed" } }, 403)
+        : undefined,
+    );
+    await client.invalidateQueries({ queryKey: factoryKeys.files("project") });
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Design notes/ })).toBeNull());
+    expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
+    expect(screen.queryByLabelText("Upload project file")).toBeNull();
+    expect(screen.queryByRole("button", { name: "New" })).toBeNull();
+  });
+
+  it.each(["text/plain", "video/mp4"])(
+    "hides a loaded %s preview, comments and writes after permission is revoked",
+    async (content_type) => {
+      let refused = false;
+      serve((path) => {
+        if (path === `${base}/files/file`) return json({ ...file, content_type });
+        if (path.endsWith("/comments")) return json(page([comment]));
+        if (path.endsWith("/content") && refused)
+          return json({ error: { code: "forbidden", message: "Access removed" } }, 403);
+        return undefined;
+      });
+      const client = show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      if (content_type === "text/plain") await screen.findByText("<script>unsafe()</script>");
+      else await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
+      expect(await screen.findByText("Review this")).toBeInTheDocument();
+      refused = true;
+      await client.invalidateQueries({
+        queryKey: [...factoryKeys.file("project", "file"), "content"],
+      });
+      expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
+      expect(screen.queryByText("<script>unsafe()</script>")).toBeNull();
+      expect(screen.queryByText("Review this")).toBeNull();
+      expect(document.querySelector("video")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
+      expect(screen.queryByLabelText("File comment")).toBeNull();
+      expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+    },
+  );
+
+  it("keeps controls when preview bytes are missing but metadata remains readable", async () => {
+    let contentMissing = false;
+    serve((path) => {
+      if (path.endsWith("/comments")) return json(page([comment]));
+      if (path.endsWith("/content") && contentMissing)
+        return json({ error: { code: "not_found", message: "Preview missing" } }, 404);
+      return undefined;
+    });
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    await screen.findByText("<script>unsafe()</script>");
+    const metadataReadsBeforeFailure = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([path]) => path === `${base}/files/file`).length;
+    contentMissing = true;
+    await client.invalidateQueries({
+      queryKey: [...factoryKeys.file("project", "file"), "content"],
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Preview missing");
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([path]) => path === `${base}/files/file`)
+          .length,
+      ).toBeGreaterThan(metadataReadsBeforeFailure),
+    );
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.file("project", "file"))?.fetchStatus).toBe("idle"),
+    );
+    expect(screen.getByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    expect(screen.getByText("Review this")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Move" })).toBeInTheDocument();
+    expect(screen.getByLabelText("File comment")).toBeInTheDocument();
+  });
+
+  it("keeps file comment drafts through a transient metadata failure and retry", async () => {
+    let metadataFailure: number | null = null;
+    serve((path) => {
+      if (path === `${base}/files/file` && metadataFailure)
+        return json(
+          {
+            error: {
+              code: metadataFailure === 403 ? "forbidden" : "internal_error",
+              message: metadataFailure === 403 ? "Access removed" : "Temporary failure",
+            },
+          },
+          metadataFailure,
+        );
+      if (path.endsWith("/comments")) return json(page([comment]));
+      return undefined;
+    });
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    await screen.findByText("Review this");
+    fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
+    fireEvent.change(screen.getByLabelText("Edit file comment"), {
+      target: { value: "Keep this edit" },
+    });
+    fireEvent.change(screen.getByLabelText("File comment"), {
+      target: { value: "Keep this new comment" },
+    });
+
+    metadataFailure = 500;
+    await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Temporary failure");
+    expect(screen.getByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep this edit");
+    expect(screen.getByLabelText("File comment")).toHaveValue("Keep this new comment");
+
+    metadataFailure = null;
+    fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep this edit");
+    expect(screen.getByLabelText("File comment")).toHaveValue("Keep this new comment");
+
+    metadataFailure = 403;
+    await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
+    expect(screen.getByRole("heading", { name: "File" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Design notes" })).toBeNull();
+    expect(screen.queryByLabelText("Edit file comment")).toBeNull();
+    expect(screen.queryByLabelText("File comment")).toBeNull();
+  });
+
+  // This journey guards normalized destinations and failed retries through the HTTP adapter.
+  it("moves a file, reports failures, and retries without losing the destination", async () => {
+    let stored = { ...file };
+    let fail = true;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    serve(async (path, init) => {
+      if (path !== `${base}/files/file`) return undefined;
+      if (init?.method === "PATCH") {
+        await pending;
+        if (fail) return json({ error: { code: "conflict", message: "Try the move again" } }, 409);
+        stored = { ...stored, folder: JSON.parse(String(init.body)).folder };
+      }
+      return json(stored);
+    });
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    const move = await screen.findByRole("button", { name: "Move" });
+    expect(move).toBeDisabled();
+    const destination = screen.getByRole("textbox", { name: "Move to folder" });
+    for (const alias of ["/", " // \\\\ / ", "\u001c \u0085/\u001f"]) {
+      fireEvent.change(destination, { target: { value: alias } });
+      expect(move).toBeDisabled();
+    }
+    fireEvent.change(destination, { target: { value: " archive " } });
+    fireEvent.click(move);
+    await waitFor(() => expect(move).toBeDisabled());
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.click(document.body);
+    release();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Try the move again");
+    expect(destination).toHaveValue(" archive ");
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(within(confirmation).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    fail = false;
+    fireEvent.click(move);
+    expect(await screen.findByRole("status")).toHaveTextContent("Moved to archive");
+    expect(destination).toHaveValue("archive");
+    for (const alias of ["archive/", "/ archive //", "\\archive\\"]) {
+      fireEvent.change(destination, { target: { value: alias } });
+      expect(move).toBeDisabled();
+    }
+    fireEvent.change(destination, { target: { value: " archive // cafe\u0301 / " } });
+    fireEvent.click(move);
+    expect(await screen.findByRole("status")).toHaveTextContent("Moved to archive/café");
+    expect(destination).toHaveValue("archive/café");
+    expect(move).toBeDisabled();
+    fireEvent.change(destination, { target: { value: "" } });
+    fireEvent.click(move);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Moved to root"));
+    expect(stored.folder).toBe("");
+  });
+
+  // A deferred HTTP refusal guards against hiding errors during modal dismissal.
+  it("keeps a pending delete open through dismissal attempts", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    serve((path, init) =>
+      path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
+    );
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() =>
+      expect(
+        within(confirmation).getByRole("button", { name: "Delete permanently" }),
+      ).toBeDisabled(),
+    );
+    expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(
+      within(confirmation).getByRole("button", { name: "Delete permanently" }),
+    ).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(confirmation, { key: "Escape" });
+    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.click(document.body);
+    finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, 500));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
+    expect(confirmation).toBeVisible();
+    expect(within(confirmation).getByRole("alert")).toBeVisible();
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
+  });
+
+  it("cancels and retries deletion, then refreshes attachment history across a remount", async () => {
+    let removed = false;
+    let rejectDelete = true;
+    let finishDelete!: () => void;
+    const pendingDelete = new Promise<void>((resolve) => {
+      finishDelete = resolve;
+    });
+    const attached = { ...file, ticket_id: "ticket" };
+    const other = {
+      ...attached,
+      id: "other",
+      title: "Other notes",
+      url: `${base}/files/other/content`,
+    };
+    serve((path, init) => {
+      if (path.endsWith("/attachments"))
+        return json(
+          page([
+            {
+              event_id: "event",
+              output: { file_id: file.id, title: file.title },
+              file: removed ? null : attached,
+            },
+            { event_id: "other-event", output: { file_id: other.id }, file: other },
+          ]),
+        );
+      if (path === `${base}/files/file`) {
+        if (init?.method === "DELETE") {
+          if (rejectDelete) {
+            rejectDelete = false;
+            return json({ error: { code: "conflict", message: "Delete could not finish" } }, 409);
+          }
+          return pendingDelete.then(() => {
+            removed = true;
+            return json({ deleted: true });
+          });
+        }
+        return json(attached);
+      }
+      if (path === `${base}/files/other`) return json(other);
+      return undefined;
+    });
+    const client = show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(confirmation).toHaveTextContent(file.filename);
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete file…" })).toHaveFocus());
+    expect(screen.queryByRole("button", { name: "Delete permanently" })).toBeNull();
+    expect(
+      vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "DELETE"),
+    ).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    const retryDialog = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(await within(retryDialog).findByRole("alert")).toHaveTextContent(
+      "Delete could not finish",
+    );
+    expect(removed).toBe(false);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("heading", { name: "Design notes", hidden: true })).toBeInTheDocument();
+    fireEvent.click(within(retryDialog).getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+      ).toHaveLength(2),
+    );
+    // The cache survives replacing the parent during the pending deletion.
+    cleanup();
+    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />, client);
+    fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
+    const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
+    fireEvent.change(newerDraft, { target: { value: "Keep the second file draft" } });
+    finishDelete();
+    expect(await screen.findByText("Design notes — File no longer available")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent("Other notes");
+    expect(newerDraft).toHaveValue("Keep the second file draft");
+    expect(
+      vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+    ).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("refreshes a deleted file without disturbing a remounted viewer and its draft", async () => {
+    let finishFirstDelete!: () => void;
+    const pendingFirstDelete = new Promise<void>((resolve) => {
+      finishFirstDelete = resolve;
+    });
+    const other = {
+      ...file,
+      id: "other",
+      title: "Other notes",
+      url: `${base}/files/other/content`,
+    };
+    const removed = new Set<string>();
+    serve(async (path, init) => {
+      if (path === `${base}/files`)
+        return json(page([file, other].filter((entry) => !removed.has(entry.id))));
+      if (path === `${base}/files/file`) {
+        if (init?.method === "DELETE") {
+          await pendingFirstDelete;
+          removed.add(file.id);
+          return json({ deleted: true });
+        }
+        return json(file);
+      }
+      if (path === `${base}/files/other`) {
+        if (init?.method === "DELETE") {
+          removed.add(other.id);
+          return json({ deleted: true });
+        }
+        return json(other);
+      }
+      return undefined;
+    });
+    const client = show(
+      <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+      ).toHaveLength(1),
+    );
+    // Pending writes block dismissal; a remount establishes the separate cache boundary.
+    cleanup();
+    show(
+      <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+      client,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
+    const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
+    fireEvent.change(newerDraft, { target: { value: "Keep the project file draft" } });
+    finishFirstDelete();
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Design notes/ })).toBeNull());
+    expect(screen.getByRole("dialog")).toHaveTextContent("Other notes");
+    expect(newerDraft).toHaveValue("Keep the project file draft");
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(removed.has(other.id)).toBe(true);
+  });
+
+  it.each([false, true])(
+    "creates and removes a folder without replacing newer navigation: %s",
+    async (navigateAway) => {
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      let finishCreate!: () => void;
+      const pendingCreate = new Promise<void>((resolve) => {
+        finishCreate = resolve;
+      });
+      let paths = ["design/research", "other/nested"];
+      serve(async (path, init, url) => {
+        if (path !== `${base}/files/folders`) return undefined;
+        if (init?.method === "POST") {
+          const created = JSON.parse(init.body as string).path as string;
+          await pendingCreate;
+          paths.push(created);
+          return json({ path: created });
+        }
+        if (init?.method === "DELETE") {
+          await pending;
+          paths = paths.filter((entry) => entry !== url?.searchParams.get("path"));
+          return json({ deleted: true });
+        }
+        return json(page(paths.map((entry) => ({ path: entry, created_at: 0 }))));
+      });
+      show(
+        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
+      expect(
+        screen.queryByText("Removing a folder placeholder keeps its files and subfolders."),
+      ).toBeNull();
+      fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      await waitFor(() => expect(screen.getByLabelText("New folder name")).toHaveFocus());
+      fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      await waitFor(() => expect(screen.getByLabelText("New folder name")).toHaveFocus());
+      fireEvent.keyDown(screen.getByLabelText("New folder name"), { key: "Escape" });
+      expect(screen.queryByLabelText("New folder name")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "New" })).toHaveFocus();
+      fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      fireEvent.change(screen.getByLabelText("New folder name"), { target: { value: " notes " } });
+      fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Create folder" })).toBeDisabled(),
+      );
+      fireEvent.change(screen.getByLabelText("New folder name"), {
+        target: { value: "Newer folder draft" },
+      });
+      if (navigateAway) {
+        fireEvent.click(screen.getByRole("button", { name: "Example" }));
+        fireEvent.click(screen.getByRole("button", { name: /Open folder other/ }));
+      }
+      finishCreate();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Create folder" })).toBeEnabled(),
+      );
+      expect(screen.getByLabelText("New folder name")).toHaveValue("Newer folder draft");
+      expect(paths).toContain("design/notes");
+      expect(paths).not.toContain("other/notes");
+      fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+      await waitFor(() => expect(screen.getByLabelText("New folder name")).toHaveValue(""));
+      expect(
+        await screen.findByRole("button", { name: /Open folder Newer folder draft/ }),
+      ).toBeInTheDocument();
+      if (navigateAway) {
+        fireEvent.click(screen.getByRole("button", { name: "Example" }));
+        fireEvent.click(await screen.findByRole("button", { name: /Open folder design/ }));
+      }
+      fireEvent.click(await screen.findByRole("button", { name: /Open folder notes/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Remove folder placeholder" }));
+      await waitFor(() =>
+        expect(
+          vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
+        ).toHaveLength(1),
+      );
+      if (navigateAway) {
+        fireEvent.click(screen.getByRole("button", { name: "Example" }));
+        fireEvent.click(screen.getByRole("button", { name: /Open folder other/ }));
+        fireEvent.click(screen.getByRole("button", { name: /Open folder nested/ }));
+      }
+      finish();
+      if (navigateAway) {
+        await waitFor(() =>
+          expect(screen.getByRole("button", { name: "Remove folder placeholder" })).toBeEnabled(),
+        );
+        expect(screen.getByRole("button", { name: /\/ other/ })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /\/ nested/ })).toBeInTheDocument();
+        const calls = vi
+          .mocked(authenticatedFetch)
+          .mock.calls.filter(([, init]) => init?.method === "DELETE");
+        expect(new URL(String(calls[0]![0]), "https://example.test").searchParams.get("path")).toBe(
+          "design/notes",
+        );
+        return;
+      }
+      await waitFor(() => expect(screen.queryByRole("button", { name: /\/ notes/ })).toBeNull());
+      expect(screen.getByRole("button", { name: /\/ design/ })).toBeInTheDocument();
+      expect(
+        await screen.findByRole("button", { name: /Open folder research/ }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it("shows a deleted historical attachment as unavailable", async () => {
+    serve((path) =>
+      path === `${base}/files/file`
+        ? json({ error: { code: "not_found", message: "File not found" } }, 404)
+        : undefined,
+    );
+    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit={false} />);
+    expect(screen.queryByLabelText("Upload attachment")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("File not found");
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+  });
+
+  it("keeps deleted output history visible when the attachment envelope has no live file", async () => {
+    serve((path, _init, url) =>
+      path.endsWith("/attachments")
+        ? json(
+            url?.searchParams.get("after")
+              ? page([
+                  {
+                    event_id: "pull-request",
+                    output: { type: "pull_request", url: "https://example.test/repo/pull/1" },
+                    file: null,
+                  },
+                  {
+                    event_id: "live",
+                    position: 4,
+                    output: { file_id: file.id },
+                    file: { ...file, ticket_id: "ticket" },
+                  },
+                  {
+                    event_id: "deleted",
+                    position: 3,
+                    output: { file_id: "gone", title: "Earlier report", filename: "report.txt" },
+                    file: null,
+                  },
+                ])
+              : page(
+                  [{ event_id: "first-pr", output: { type: "pull_request" }, file: null }],
+                  "more",
+                ),
+          )
+        : undefined,
+    );
+    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit={false} />);
+    expect(await screen.findByText("No attachments loaded.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load more attachments" }));
+    expect(
+      await screen.findByText("Earlier report — File no longer available"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Earlier report/ })).toBeNull();
+    const section = screen.getByRole("region", { name: "Attachments" });
+    expect(section.querySelectorAll("ul")).toHaveLength(1);
+    expect(section.querySelectorAll("li")).toHaveLength(2);
+    expect(screen.queryByRole("link", { name: "Ticket" })).toBeNull();
+  });
+
+  it("keeps a newly selected range while the previous comment post finishes", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    serve((path, init) =>
+      path.endsWith("/comments") && init?.method === "POST" ? pending : undefined,
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    const text = await screen.findByText("<script>unsafe()</script>");
+    const selectRange = (start: number, end: number) => {
+      const range = document.createRange();
+      range.setStart(text.firstChild!, start);
+      range.setEnd(text.firstChild!, end);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      fireEvent.mouseUp(text);
+    };
+    selectRange(0, 2);
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+    selectRange(3, 6);
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
+    finish(json({ ...comment, body: "First" }));
+    expect(await screen.findByText("First")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveValue("Second"));
+    expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
+    window.getSelection()!.removeAllRanges();
+  });
+
+  it("keeps a new-comment draft when the server refuses the write", async () => {
+    serve((path, init) =>
+      path.endsWith("/comments") && init?.method === "POST"
+        ? json({ error: { code: "forbidden", message: "Comment refused" } }, 403)
+        : undefined,
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    const draft = await screen.findByLabelText("File comment");
+    fireEvent.change(draft, { target: { value: "Keep this draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comment refused");
+    expect(draft).toHaveValue("Keep this draft");
+  });
+
+  it("blocks a text selection that is too long to quote", async () => {
+    const content = "x".repeat(2_001);
+    serve((path) =>
+      path.endsWith("/content")
+        ? new Response(content, { headers: { "Content-Type": "text/plain" } })
+        : undefined,
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    const text = await screen.findByText(content);
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(text);
+    expect(screen.getByRole("alert")).toHaveTextContent("Select a smaller range");
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Review" } });
+    expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+    window.getSelection()!.removeAllRanges();
+  });
+
+  it("clears a revoked image URL when a replacement preview fails", async () => {
+    const create = vi
+      .fn()
+      .mockReturnValueOnce("blob:preview")
+      .mockImplementationOnce(() => {
+        throw new Error("Preview failed");
+      });
+    const revoke = vi.fn();
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL = create;
+        static override revokeObjectURL = revoke;
+      },
+    );
+    serve((path) =>
+      path === `${base}/files/file` ? json({ ...file, content_type: "image/png" }) : undefined,
+    );
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(await screen.findByRole("img", { name: "Design notes" })).toHaveAttribute(
+      "src",
+      "blob:preview",
+    );
+    await client.invalidateQueries({
+      queryKey: [...factoryKeys.file("project", "file"), "content"],
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Preview failed");
+    expect(screen.queryByRole("img", { name: "Design notes" })).toBeNull();
+    expect(revoke).toHaveBeenCalledWith("blob:preview");
+  });
+
+  it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
+    "offers download only for %s",
+    async (content_type) => {
+      serve((path) => {
+        if (path === `${base}/files/file`) return json({ ...file, content_type });
+        return undefined;
+      });
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_READ}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      expect(
+        await screen.findByText("Preview unavailable for this file type. Download to open it."),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Download" })).toBeInTheDocument();
+      expect(vi.mocked(authenticatedFetch).mock.calls.some(([path]) => path === file.url)).toBe(
+        false,
+      );
+      expect(
+        screen.getByRole("region", { name: "File preview" }).querySelector("iframe,svg,img"),
+      ).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Download" }));
+      await waitFor(() => expect(downloadApiFile).toHaveBeenCalledWith(file.url, file.filename));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
+      vi.mocked(downloadApiFile).mockRejectedValueOnce(new Error("Download refused"));
+      fireEvent.click(screen.getByRole("button", { name: "Download" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Download refused");
+      expect(
+        screen.getByText("Preview unavailable for this file type. Download to open it."),
+      ).toBeInTheDocument();
+      vi.mocked(downloadApiFile).mockResolvedValueOnce();
+      fireEvent.click(screen.getByRole("button", { name: "Download" }));
+      await waitFor(() => expect(downloadApiFile).toHaveBeenCalledTimes(3));
+    },
+  );
+
+  it("hides cached file details after a managed download confirms revoked access", async () => {
+    let metadataDenied = false;
+    serve((path) =>
+      path === `${base}/files/file` && metadataDenied
+        ? json({ error: { code: "forbidden", message: "File refused" } }, 403)
+        : undefined,
+    );
+    vi.mocked(downloadApiFile).mockRejectedValueOnce(
+      new ApiError("Download refused", 403, "forbidden"),
+    );
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("File comment"), {
+      target: { value: "Discard after access loss" },
+    });
+    expect(screen.getByLabelText("File comment")).toHaveValue("Discard after access loss");
+    metadataDenied = true;
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
+    expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Design notes" })).toBeNull();
+    expect(screen.queryByLabelText("File comment")).toBeNull();
+
+    metadataDenied = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    expect(screen.getByLabelText("File comment")).toHaveValue("");
+  });
+
+  it("keeps cached file details when metadata remains readable after a missing download", async () => {
+    vi.mocked(downloadApiFile).mockRejectedValueOnce(
+      new ApiError("Download missing", 404, "not_found"),
+    );
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    const metadataReadsBeforeDownload = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([path]) => path === `${base}/files/file`).length;
+    fireEvent.click(screen.getByRole("button", { name: "Download" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Download missing");
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([path]) => path === `${base}/files/file`)
+          .length,
+      ).toBeGreaterThan(metadataReadsBeforeDownload),
+    );
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.file("project", "file"))?.fetchStatus).toBe("idle"),
+    );
+    expect(screen.getByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    expect(screen.getByLabelText("File comment")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["text", "text/plain", 2 * 1024 * 1024, true],
+    ["text", "text/plain", 2 * 1024 * 1024 + 1, false],
+    ["PDF", "application/pdf", 8 * 1024 * 1024, true],
+    ["PDF", "application/pdf", 8 * 1024 * 1024 + 1, false],
+    ["image", "image/png", 10 * 1024 * 1024, true],
+    ["image", "image/png", 10 * 1024 * 1024 + 1, false],
+    ["video", "video/mp4", 50 * 1024 * 1024, true],
+    ["video", "video/mp4", 50 * 1024 * 1024 + 1, false],
+  ])(
+    "%s (%s) preview at %i bytes fetches content: %s",
+    async (_kind, content_type, bytes, fetchesContent) => {
+      serve((path) =>
+        path === `${base}/files/file` ? json({ ...file, content_type, bytes }) : undefined,
+      );
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_READ}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+
+      await screen.findByRole("heading", { name: "Design notes" });
+      if (fetchesContent) {
+        await waitFor(() =>
+          expect(vi.mocked(authenticatedFetch).mock.calls.some(([path]) => path === file.url)).toBe(
+            true,
+          ),
+        );
+      } else {
+        expect(
+          await screen.findByText("File is too large to preview. Download to open it."),
+        ).toBeInTheDocument();
+        expect(vi.mocked(authenticatedFetch).mock.calls.some(([path]) => path === file.url)).toBe(
+          false,
+        );
+      }
+    },
+  );
+
+  it("renders text as inert text using the returned authorized URL", async () => {
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(await screen.findByText("<script>unsafe()</script>")).toBeInTheDocument();
+    expect(document.querySelector("script")).toBeNull();
+    expect(vi.mocked(authenticatedFetch).mock.calls.some(([path]) => path === file.url)).toBe(true);
+    expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
+    expect(screen.queryByLabelText("File comment")).toBeNull();
+  });
+
+  it.each([
+    "![Remote preview](https://images.example.test/preview.png)",
+    '<img src="https://images.example.test/preview.png" alt="Remote preview">',
+  ])("keeps uploaded Markdown readable without remote image sources: %s", async (image) => {
+    const fetchRequest = vi.fn();
+    vi.stubGlobal("fetch", fetchRequest);
+    serve((path) => {
+      if (path === `${base}/files/file`)
+        return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
+      if (path.endsWith("/content"))
+        return new Response(`# Shared notes\n\nKeep this text.\n\n${image}`, {
+          headers: { "Content-Type": "text/markdown" },
+        });
+      return undefined;
+    });
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+    expect(screen.getByText("Keep this text.")).toBeInTheDocument();
+    expect(document.querySelector('img[src^="https:"], img[src^="http:"], img[srcset]')).toBeNull();
+    expect(fetchRequest).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Show source" }));
+    expect(screen.queryByRole("heading", { name: "Shared notes" })).toBeNull();
+    expect(screen.getByText(/# Shared notes/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Preview Markdown" }));
+    expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+  });
+
+  it("uses the stored PDF MIME without a filename extension and tolerates scanned geometry", async () => {
+    serve((path) => {
+      if (path === `${base}/files/file`) return json({ ...file, content_type: "application/pdf" });
+      if (path.endsWith("/comments")) return json(page([comment]));
+      if (path.endsWith("/content")) return new Response(new Uint8Array([37, 80, 68, 70]));
+      return undefined;
+    });
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_READ}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    expect(await screen.findByText(/PDF blob false \[\]/)).toBeInTheDocument();
+    expect(screen.getByText("Review this")).toBeInTheDocument();
+    expect(screen.queryByText(/__pdf__/)).toBeNull();
+  });
+
+  it.each([
+    { text: "Quote", oversized: false },
+    { text: "Quote".repeat(500), oversized: true },
+  ])(
+    "keeps PDF reply selection stable while typing (oversized=$oversized)",
+    async ({ text, oversized }) => {
+      const anchor = encodePdfAnchor(1, [{ x: 0.1, y: 0.2, w: 0.3, h: 0.04 }], text);
+      serve((path) => {
+        if (path === `${base}/files/file`)
+          return json({ ...file, content_type: "application/pdf" });
+        if (path.endsWith("/comments")) return json(page([{ ...comment, ...anchor }]));
+        if (path.endsWith("/content")) return new Response(new Uint8Array([37, 80, 68, 70]));
+        return undefined;
+      });
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      await screen.findByText(/PDF blob true/);
+      fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+      await waitFor(() => expect(pdfSelectionEffect).toHaveBeenCalledTimes(1));
+      fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
+      fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
+      expect(pdfSelectionEffect).toHaveBeenCalledTimes(1);
+      if (oversized) {
+        expect(screen.getByRole("alert")).toHaveTextContent("Select a smaller range");
+        expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+        expect(
+          vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "POST"),
+        ).toBe(false);
+      }
+    },
+  );
+
+  it.each([{ viewerId: null, createdBy: null }])(
+    "keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion: %j",
+    async ({ viewerId, createdBy }) => {
+      vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
+      let saved = { ...comment, id: "new-comment", body: "Fresh comment", created_by: createdBy };
+      let finishEdit: (() => void) | undefined;
+      let delayEdit = true;
+      serve(async (path, init) => {
+        if (path.endsWith("/comments"))
+          return json(init?.method === "POST" ? saved : page([], "later"));
+        if (path.endsWith("/comments/new-comment")) {
+          if (init?.method === "PATCH") {
+            const changes = JSON.parse(init.body as string);
+            if (changes.body && delayEdit) {
+              await new Promise<void>((resolve) => {
+                finishEdit = resolve;
+              });
+              delayEdit = false;
+            }
+            saved = { ...saved, ...changes };
+          }
+          return json(saved);
+        }
+        return undefined;
+      });
+      const client = show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      fireEvent.change(await screen.findByLabelText("File comment"), {
+        target: { value: "Fresh comment" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+      expect(await screen.findByText("Fresh comment")).toBeInTheDocument();
+      expect(screen.getByLabelText("File comment")).toHaveValue("");
+      await client.invalidateQueries({
+        queryKey: [...factoryKeys.file("project", "file"), "comments"],
+      });
+      expect(screen.getByText("Fresh comment")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Edit comment" }));
+      fireEvent.change(screen.getByLabelText("Edit file comment"), {
+        target: { value: "Edited comment" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
+      await waitFor(() => expect(finishEdit).toBeTypeOf("function"));
+      fireEvent.change(screen.getByLabelText("Edit file comment"), {
+        target: { value: "Newer comment draft" },
+      });
+      finishEdit!();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Save comment" })).toBeEnabled(),
+      );
+      expect(screen.getByLabelText("Edit file comment")).toHaveValue("Newer comment draft");
+      expect(saved.body).toBe("Edited comment");
+      fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
+      await waitFor(() => expect(screen.queryByLabelText("Edit file comment")).toBeNull());
+      expect(screen.getByText("Newer comment draft")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
+      expect(await screen.findByRole("button", { name: "Reopen" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Delete comment" }));
+      await waitFor(() => expect(screen.queryByText("Newer comment draft")).toBeNull());
+      await client.invalidateQueries({
+        queryKey: [...factoryKeys.file("project", "file"), "comments"],
+      });
+      expect(screen.queryByText("Newer comment draft")).toBeNull();
+    },
+  );
+
+  it.each([
+    { viewerId: null, createdBy: null, level: LEVEL_READ, canEdit: false, canDelete: false },
+    {
+      viewerId: "owner@example.test",
+      createdBy: "owner@example.test",
+      level: LEVEL_EDIT,
+      canEdit: true,
+      canDelete: true,
+    },
+    {
+      viewerId: "owner@example.test",
+      createdBy: null,
+      level: LEVEL_EDIT,
+      canEdit: true,
+      canDelete: true,
+    },
+    {
+      viewerId: null,
+      createdBy: "other@example.test",
+      level: LEVEL_EDIT,
+      canEdit: false,
+      canDelete: false,
+    },
+    {
+      viewerId: "owner@example.test",
+      createdBy: "other@example.test",
+      level: LEVEL_EDIT,
+      canEdit: false,
+      canDelete: false,
+    },
+    {
+      viewerId: "owner@example.test",
+      createdBy: "other@example.test",
+      level: LEVEL_MANAGE,
+      canEdit: false,
+      canDelete: true,
+    },
+  ])(
+    "keeps file comment author controls gated: %j",
+    async ({ viewerId, createdBy, level, canEdit, canDelete }) => {
+      vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
+      serve((path) =>
+        path.endsWith("/comments")
+          ? json(page([{ ...comment, created_by: createdBy }]))
+          : undefined,
+      );
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={level}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      await screen.findByText("Review this");
+      if (canEdit) expect(screen.getByRole("button", { name: "Edit comment" })).toBeEnabled();
+      else expect(screen.queryByRole("button", { name: "Edit comment" })).toBeNull();
+      if (canDelete) expect(screen.getByRole("button", { name: "Delete comment" })).toBeEnabled();
+      else expect(screen.queryByRole("button", { name: "Delete comment" })).toBeNull();
+      if (level === LEVEL_READ) expect(screen.queryByLabelText("File comment")).toBeNull();
+    },
+  );
+
+  it("moves metadata without re-downloading unchanged content or refetching comments", async () => {
+    serve((path, init) =>
+      path === `${base}/files/file` && init?.method === "PATCH"
+        ? json({ ...file, folder: "design" })
+        : undefined,
+    );
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    await screen.findByText("<script>unsafe()</script>");
+    fireEvent.change(screen.getByLabelText("Move to folder"), { target: { value: "design" } });
+    fireEvent.click(screen.getByRole("button", { name: "Move" }));
+    await waitFor(() =>
+      expect(client.getQueryData<ProjectFile>(factoryKeys.file("project", "file"))?.folder).toBe(
+        "design",
+      ),
+    );
+    expect(
+      vi.mocked(authenticatedFetch).mock.calls.filter(([path]) => path === file.url),
+    ).toHaveLength(1);
+    expect(
+      vi
+        .mocked(authenticatedFetch)
+        .mock.calls.filter(([path]) => String(path).includes("/comments")),
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    { start_index: 17, end_index: 25, anchor_content: "__pdf__[redacted]" },
+    { start_index: 0, end_index: 0, anchor_content: null },
+    { start_index: 17, end_index: 25, anchor_content: null },
+  ])("pages comments and preserves reply offsets/anchor: %j", async (anchor) => {
+    const reply = { ...comment, ...anchor };
+    serve((path, init, url) => {
+      if (path.endsWith("/comments")) {
+        if (init?.method === "POST") return json({ ...comment, body: "Reply" });
+        return json(url?.searchParams.get("after") ? page([reply]) : page([], "comments next"));
+      }
+      return undefined;
+    });
+    show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_MANAGE}
+        onClose={() => {}}
+        onDeleted={() => {}}
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Load more comments" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+    if (anchor.start_index === 0 && anchor.end_index === 0 && anchor.anchor_content === null)
+      expect(screen.queryByText(/Comment on selected range/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Reply" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+    await waitFor(() =>
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "POST"),
+      ).toBe(true),
+    );
+    const [, init] = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.find(([, request]) => request?.method === "POST")!;
+    expect(JSON.parse(init!.body as string)).toEqual({
+      body: "Reply",
+      ...anchor,
+    });
+  });
+});
+
+async function openProjectLinkDialog() {
+  fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Link…" }));
+  await screen.findByRole("heading", { name: "Add a link" });
+}
+
+it("adds an optional-name link through New and uses ordinary row actions", async () => {
+  let saved: ProjectFile | undefined;
+  const writes: unknown[] = [];
+  serve((path, init) => {
+    if (path === `${base}/files/links` && init?.method === "POST") {
+      const fields = JSON.parse(String(init.body));
+      writes.push(fields);
+      saved = { ...file, ...fields, id: "link", type: "link", filename: "link", bytes: 0 };
+      return json(saved, 201);
+    }
+    if (path === `${base}/files`) return json(page(saved ? [saved] : []));
+    if (path === `${base}/files/link/link` && init?.method === "PATCH") {
+      saved = { ...saved!, ...JSON.parse(String(init.body)) };
+      return json(saved);
+    }
+    if (path === `${base}/files/link`) {
+      if (init?.method === "DELETE") {
+        saved = undefined;
+        return json({ deleted: true });
+      }
+      if (init?.method === "PATCH") saved = { ...saved!, ...JSON.parse(String(init.body)) };
+      return json(saved);
+    }
+    return undefined;
+  });
+  const client = show(
+    <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open folder design" }));
+  await openProjectLinkDialog();
+  await waitFor(() => expect(screen.getByLabelText("URL")).toHaveFocus());
+  expect(screen.getByText("Saved in design.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Add link" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("URL"), { target: { value: "javascript:alert(1)" } });
+  expect(screen.getByRole("button", { name: "Add link" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("URL"), { target: { value: "https://example.com/doc" } });
+  expect(screen.getByLabelText("Name")).toHaveValue("");
+  fireEvent.click(screen.getByRole("button", { name: "Add link" }));
+  const destination = await screen.findByRole("link", { name: "Open link: example.com" });
+  expect(destination).toHaveAttribute("href", "https://example.com/doc");
+  expect(destination).toHaveAttribute("rel", "noopener noreferrer");
+  expect(writes).toEqual([
+    {
+      title: "example.com",
+      link_url: "https://example.com/doc",
+      description: "",
+      folder: "design",
+    },
+  ]);
+
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Actions for example.com" }), {
+    button: 0,
+  });
+  expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+    "Rename…",
+    "Move to…",
+    "Delete…",
+  ]);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  expect(await screen.findByRole("heading", { name: "Rename link" })).toBeInTheDocument();
+  expect(screen.queryByLabelText("URL")).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Planning doc" } });
+  saved = { ...saved!, link_url: "https://example.com/current", description: "Changed remotely" };
+  await client.invalidateQueries({ queryKey: factoryKeys.file("project", "link"), exact: true });
+  await screen.findByText("Changed remotely");
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  expect(await screen.findByRole("link", { name: "Open link: Planning doc" })).toHaveAttribute(
+    "href",
+    "https://example.com/current",
+  );
+  expect(saved?.description).toBe("Changed remotely");
+
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Actions for Planning doc" }), {
+    button: 0,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Move to…" }));
+  fireEvent.change(await screen.findByLabelText("Move to folder"), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Move" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(saved?.folder).toBe("");
+  fireEvent.click(screen.getByRole("button", { name: "Example" }));
+  fireEvent.pointerDown(await screen.findByRole("button", { name: "Actions for Planning doc" }), {
+    button: 0,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete…" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Delete permanently" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("link", { name: "Open link: Planning doc" })).not.toBeInTheDocument(),
+  );
+  expect(saved).toBeUndefined();
+});
+
+it("retains refused and reopened link drafts across delayed saves", async () => {
+  let refuse = true;
+  let completeSave: ((response: Response) => void) | undefined;
+  const writes: unknown[] = [];
+  serve((path, init) => {
+    if (path === `${base}/files/links` && init?.method === "POST") {
+      writes.push(JSON.parse(String(init.body)));
+      return refuse
+        ? json({ error: { message: "Use an HTTP or HTTPS link", code: "invalid_input" } }, 400)
+        : new Promise<Response>((resolve) => {
+            completeSave = resolve;
+          });
+    }
+    return undefined;
+  });
+  const client = show(
+    <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+  );
+  await openProjectLinkDialog();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Design doc" } });
+  fireEvent.change(screen.getByLabelText("URL"), { target: { value: "https://example.com/doc" } });
+  fireEvent.click(screen.getAllByRole("button", { name: "Add link" }).at(-1)!);
+  await screen.findByText("Use an HTTP or HTTPS link");
+  expect(screen.getByLabelText("Name")).toHaveValue("Design doc");
+  refuse = false;
+  fireEvent.click(screen.getAllByRole("button", { name: "Add link" }).at(-1)!);
+  await waitFor(() => expect(screen.getByLabelText("Name")).toBeDisabled());
+  expect(screen.getByLabelText("URL")).toBeDisabled();
+  await waitFor(() => expect(completeSave).toBeDefined());
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByLabelText("URL")).not.toBeInTheDocument());
+  await openProjectLinkDialog();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Another draft" } });
+  fireEvent.change(screen.getByLabelText("URL"), {
+    target: { value: "https://example.com/another" },
+  });
+  completeSave!(json({ ...file, type: "link", link_url: "https://example.com/doc" }, 201));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(screen.getByLabelText("Name")).toHaveValue("Another draft");
+  expect(screen.getByLabelText("URL")).toHaveValue("https://example.com/another");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(writes).toEqual(
+    Array(2).fill({
+      title: "Design doc",
+      link_url: "https://example.com/doc",
+      description: "",
+      folder: "",
+    }),
+  );
+});
+
+it("keeps a newer row dialog open when an earlier rename finishes", async () => {
+  const links = ["first", "second"].map((id) => ({
+    ...file,
+    id,
+    title: id,
+    type: "link",
+    link_url: `https://example.com/${id}`,
+  }));
+  let finish: ((response: Response) => void) | undefined;
+  serve((path, init) => {
+    if (path === `${base}/files`) return json(page(links));
+    if (path === `${base}/files/first/link` && init?.method === "PATCH")
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    const link = links.find((entry) => path === `${base}/files/${entry.id}`);
+    return link ? json(link) : undefined;
+  });
+  const client = show(
+    <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+  );
+  fireEvent.pointerDown(await screen.findByRole("button", { name: "Actions for first" }), {
+    button: 0,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "First renamed" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(finish).toBeDefined());
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  fireEvent.pointerDown(await screen.findByRole("button", { name: "Actions for second" }), {
+    button: 0,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Second draft" } });
+  finish!(json({ ...links[0], title: "First renamed" }));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(screen.getByLabelText("Name")).toHaveValue("Second draft");
+});
+
+it("lets Rename correct an unsafe stored URL instead of silently disabling the form", async () => {
+  const saved = { ...file, type: "link", link_url: "javascript:alert(1)" };
+  const closed = vi.fn();
+  let updated: unknown;
+  serve((path, init) => {
+    if (path === `${base}/files/file/link` && init?.method === "PATCH") {
+      updated = JSON.parse(String(init.body));
+      return json({ ...saved, ...(updated as object) });
+    }
+    return path === `${base}/files/file` ? json(saved) : undefined;
+  });
+  show(
+    <ProjectFileViewer
+      projectId="project"
+      fileId="file"
+      level={LEVEL_EDIT}
+      initialAction="rename"
+      onClose={closed}
+      onDeleted={vi.fn()}
+    />,
+  );
+  expect(await screen.findByLabelText("URL")).toHaveValue("javascript:alert(1)");
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("URL"), {
+    target: { value: "https://example.com/corrected" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(closed).toHaveBeenCalledOnce());
+  expect(updated).toEqual({
+    title: file.title,
+    link_url: "https://example.com/corrected",
+    description: "",
+  });
+});
+
+it("opens and edits saved links without content or comment requests", async () => {
+  let current = {
+    ...file,
+    type: "link",
+    bytes: 0,
+    content_type: "application/x.omnigent-link",
+    link_url: "https://example.com/doc",
+    description: "Existing description",
+  };
+  let updated: unknown;
+  serve((path, init) => {
+    if (path === `${base}/files/file/link` && init?.method === "PATCH") {
+      updated = JSON.parse(String(init.body));
+      current = { ...current, ...(updated as object) };
+      return json(current);
+    }
+    if (path === `${base}/files`) return json(page([current]));
+    if (path === `${base}/files/file`) return json(current);
+    return undefined;
+  });
+  show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+  const link = await screen.findByRole("link", { name: "Open link: Design notes" });
+  expect(link).toHaveAttribute("href", "https://example.com/doc");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  fireEvent.click(screen.getByRole("button", { name: "Design notes" }));
+  expect(await screen.findByRole("heading", { name: "Edit link" })).toBeInTheDocument();
+  expect(await screen.findByText("Existing description")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Revised title" } });
+  fireEvent.change(screen.getByLabelText("URL"), {
+    target: { value: "https://example.com/revised" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() =>
+    expect(updated).toEqual({
+      title: "Revised title",
+      link_url: "https://example.com/revised",
+      description: "Existing description",
+    }),
+  );
+  expect(await screen.findByRole("button", { name: "Revised title" })).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Open link: Revised title" })).toHaveAttribute(
+    "href",
+    "https://example.com/revised",
+  );
+  expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+  expect(
+    vi
+      .mocked(authenticatedFetch)
+      .mock.calls.some(([path]) => /\/(content|comments)$/.test(String(path))),
+  ).toBe(false);
+});
+
+it.each([
+  ["edit", 401, true],
+  ["edit", 403, true],
+  ["edit", 404, true],
+  ["edit", 403, false],
+  ["move", 403, true],
+] as const)(
+  "refetches a denied link %s (%s, read denied: %s)",
+  async (action, status, readDenied) => {
+    const saved = {
+      ...file,
+      type: "link",
+      link_url: "https://example.com/doc",
+      description: "Protected design review description",
+    };
+    let denied = false;
+    let reads = 0;
+    serve((path, init) => {
+      const writePath = action === "move" ? `${base}/files/file` : `${base}/files/file/link`;
+      if (path === writePath && init?.method === "PATCH") {
+        denied = true;
+        return json({ error: { code: "forbidden", message: "Change refused" } }, status);
+      }
+      if (path === `${base}/files/file`) {
+        reads++;
+        return denied && readDenied
+          ? json({ error: { code: "not_found", message: "File unavailable" } }, status)
+          : json(saved);
+      }
+      return undefined;
+    });
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={vi.fn()}
+        onDeleted={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+    expect(await screen.findByText(saved.description)).toBeInTheDocument();
+    if (action === "move") {
+      fireEvent.pointerDown(screen.getByRole("button", { name: `Actions for ${file.title}` }), {
+        button: 0,
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Move to…" }));
+      fireEvent.change(await screen.findByLabelText("Move to folder"), {
+        target: { value: "design" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Move" }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Edit link" }));
+      fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Pending edit" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    }
+    await waitFor(() => {
+      expect(reads).toBe(2);
+      expect(client.isFetching()).toBe(0);
+    });
+    if (!readDenied) {
+      expect(screen.getByLabelText("Name")).toHaveValue("Pending edit");
+      expect(screen.getByRole("alert")).toHaveTextContent("Change refused");
+      return;
+    }
+    expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
+    expect(screen.queryByText(saved.description)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Move to folder")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Open link:/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
+    denied = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+    expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+  },
+);
+
+it.each(["https://example.com/doc", "javascript:alert(1)"])(
+  "keeps link rows read-only and refuses unsafe opening: %s",
+  async (destination) => {
+    const saved = {
+      ...file,
+      type: "link",
+      link_url: destination,
+      description: "Existing description",
+    };
+    serve((path) =>
+      path === `${base}/files`
+        ? json(page([saved]))
+        : path === `${base}/files/file`
+          ? json(saved)
+          : undefined,
+    );
+    show(
+      <ProjectFilesView
+        projectId="project"
+        projectName="Example"
+        level={LEVEL_READ}
+        canEdit={false}
+      />,
+    );
+    const name = await screen.findByRole("button", { name: /Design notes/ });
+    expect(screen.queryByRole("button", { name: /^Actions for/ })).not.toBeInTheDocument();
+    if (destination.startsWith("https:"))
+      expect(screen.getByRole("link", { name: "Open link: Design notes" })).toHaveAttribute(
+        "rel",
+        "noopener noreferrer",
+      );
+    else expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    fireEvent.click(name);
+    expect(await screen.findByText("Existing description")).toBeInTheDocument();
+    if (!destination.startsWith("https:")) {
+      expect(await screen.findByText("This link cannot be opened safely.")).toBeInTheDocument();
+      expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    }
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit link" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Actions for/ })).not.toBeInTheDocument();
+  },
+);
+
+it.each([405, 501])(
+  "disables unsupported saved links across surfaces while keeping uploads available (%s)",
+  async (status) => {
+    serve((path, init) =>
+      path === `${base}/files/links` && init?.method === "POST"
+        ? json({ detail: "Method not available" }, status)
+        : undefined,
+    );
+    show(
+      <>
+        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />
+        <FactoryTicketAttachments
+          projectId="project"
+          ticketId="ticket"
+          level={LEVEL_EDIT}
+          canEdit
+        />
+      </>,
+    );
+    await openProjectLinkDialog();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Document" } });
+    fireEvent.change(screen.getByLabelText("URL"), {
+      target: { value: "https://example.com/doc" },
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: "Add link" }).at(-1)!);
+    await screen.findAllByText("Saved links are not available on this server. Uploads still work.");
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("button", { name: "Add link" })
+          .every((button) => button.hasAttribute("disabled")),
+      ).toBe(true),
+    );
+    expect(screen.getByLabelText("Name")).toHaveValue("Document");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Upload file" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Add link" })).toBeDisabled();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+    expect(await screen.findByRole("menuitem", { name: "Link…" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByRole("menuitem", { name: "Folder…" })).not.toHaveAttribute("aria-disabled");
+  },
+);

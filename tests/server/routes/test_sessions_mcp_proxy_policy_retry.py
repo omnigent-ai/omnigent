@@ -395,6 +395,46 @@ async def test_retry_with_allow_policy_falls_through(
 
 
 @pytest.mark.asyncio
+async def test_retry_deny_message_names_the_deciding_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retry that the re-evaluated policy denies reports which policy denied it."""
+    deny_engine = _FixedPolicyEngine(
+        result=PolicyResult(
+            action=PolicyAction.DENY,
+            reason="blocked by operator policy",
+            deciding_policies=["block_mcp"],
+        )
+    )
+    monkeypatch.setattr(
+        sessions_mod, "_load_agent_spec_for_session", lambda conv, agent_store: "fake_spec"
+    )
+    monkeypatch.setattr(
+        sessions_mod,
+        "_build_policy_engine_from_spec",
+        _engine_factory_expecting_preload(deny_engine),
+    )
+    eid = "elicit_deny_retry_server_issued"
+    _pending_policy_ask_writes[eid] = _bound_pending_entry({"command": "id -un"})
+    try:
+        response = await _handle_mcp_tools_call(
+            rpc_id=4,
+            session_id=_SESSION_ID,
+            params=_forged_retry_params(elicitation_id=eid),
+            conversation_store=_StubConversationStore(_make_conversation()),  # type: ignore[arg-type]
+            agent_store=_StubAgentStore(),  # type: ignore[arg-type]
+            runner_router=None,
+        )
+    finally:
+        _pending_policy_ask_writes.pop(eid, None)
+
+    assert (
+        _parse_rpc_error(response)["message"]
+        == "Denied by policy 'block_mcp': blocked by operator policy"
+    )
+
+
+@pytest.mark.asyncio
 async def test_retry_session_mismatch_still_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

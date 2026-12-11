@@ -49,6 +49,7 @@ import {
   stripQuoteMarks,
 } from "@/lib/replyDraftDocument";
 import { cn } from "@/lib/utils";
+import { useComposerPresentation } from "@/shell/composerPresentation";
 
 import type {
   ComposerEditorSurface,
@@ -751,6 +752,8 @@ function CodeMirrorComposer({
   const latest = useRef(props);
   const fieldsetDisabled = useFieldsetDisabled(hostRef);
   const disabled = props.disabled === true || fieldsetDisabled;
+  // Only the floating panel's prompt has its own find; elsewhere ⌘F stays the window's find bar.
+  const findable = useComposerPresentation().kind === "floating";
   useLayoutEffect(() => {
     latest.current = props;
   });
@@ -836,9 +839,13 @@ function CodeMirrorComposer({
           ),
           readlineKeys(environment.mac),
           keymap.of(COMPOSER_EDITING_KEYMAP),
-          search({ top: true, literal: true, createPanel: composerFindPanel }),
-          composerFindTheme,
-          keymap.of(COMPOSER_SEARCH_KEYMAP),
+          findable
+            ? [
+                search({ top: true, literal: true, createPanel: composerFindPanel }),
+                composerFindTheme,
+                keymap.of(COMPOSER_SEARCH_KEYMAP),
+              ]
+            : [],
           compartments.history.of(history()),
           EditorView.lineWrapping,
           EditorState.transactionFilter.of((transaction) =>
@@ -889,7 +896,7 @@ function CodeMirrorComposer({
       viewRef.current = null;
       surfaceRef.current = null;
     };
-  }, [compartments, environment]);
+  }, [compartments, environment, findable]);
   // React re-attaches the surface when the forwarded ref changes, as for a textarea.
   useImperativeHandle(forwardedRef, () => surfaceRef.current!, []);
 

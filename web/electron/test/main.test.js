@@ -160,6 +160,8 @@ function loadNavigationHarness({
   ensureSession = async (_ses, origin) => origin,
   normalizeServer = (url) => url,
   expandWorkspace = async (url) => url,
+  // Which origins count as Databricks hosts; the real rule by default.
+  isDatabricksHost = urlHelpers.isDatabricksOAuthServerUrl,
   realBrowserRegistry = false,
   arcaPath = null,
   arcaResult = { ok: true, alreadyRunning: false },
@@ -545,6 +547,7 @@ function loadNavigationHarness({
       ...urlHelpers,
       normalizeUrl: normalizeServer,
       expandDatabricksWorkspaceUrl: expandWorkspace,
+      isDatabricksOAuthServerUrl: isDatabricksHost,
       fetchServerManifest: async (url) => {
         calls.manifests.push(url);
         return manifest;
@@ -743,6 +746,8 @@ function loadNavigationHarness({
     },
     "./hostIdentity": {
       ...require("../src/hostIdentity"),
+      isHostThisMachine: (input) =>
+        require("../src/hostIdentity").isHostThisMachine(input, localHostCli),
       createHostThisMachineChecker: () =>
         require("../src/hostIdentity").createHostThisMachineChecker({
           cli: localHostCli,
@@ -929,7 +934,8 @@ describe("Arca extend IPC", () => {
     const features = h.ipc.get("omnigent:get-desktop-features");
     const event = { sender: h.webContents, senderFrame: { url: serverUrl } };
     assert.deepEqual(
-      { ...features(event) },
+      // A copy in this realm: the handler's nested values come from the harness's context.
+      JSON.parse(JSON.stringify(features(event))),
       {
         databricksInternalFeatures: true,
         canExtendArca: true,
@@ -941,6 +947,7 @@ describe("Arca extend IPC", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
     assert.deepEqual(await extend(event, "overnight"), { ok: true, shutdownAt: null });
@@ -4116,8 +4123,66 @@ describe("browser conversation handoff", () => {
     // The window's current server, and one saved from an earlier connection.
     assert.equal(options.isKnownOrigin("http://localhost:6767"), true);
     assert.equal(options.isKnownOrigin("https://saved.example.com"), true);
-    assert.equal(options.isKnownOrigin("https://attacker.example"), false);
+    assert.equal(await options.isKnownOrigin("https://attacker.example"), false);
+    assert.equal(
+      await options.serverOriginFor("http://localhost:6767", undefined),
+      "http://localhost:6767",
+    );
     h.api.disposeAuth();
+  });
+
+  // Wiring only: the listener and the Databricks-host rule are stand-ins here, and are
+  // tested for real in desktopOpenServer.test.js and url.test.js.
+  it("takes a page on an account's shared host to the connected workspace its address names", async (t) => {
+    const front = "https://front.cloud.example";
+    const first = "https://workspace-1.cloud.example";
+    const second = "https://workspace-2.cloud.example";
+    const configs = {
+      [front]: { host_type: "unified", account_id: "account-a" },
+      [first]: { host_type: "workspace", account_id: "account-a", workspace_id: "111" },
+      [second]: { host_type: "workspace", account_id: "account-a", workspace_id: "222" },
+      // A shared host of an account the app has no workspace of.
+      "https://other.cloud.example": { host_type: "unified", account_id: "account-b" },
+    };
+    const asked = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      asked.push(String(url));
+      const config = configs[new URL(url).origin];
+      return new Response(JSON.stringify(config ?? {}), { status: config ? 200 : 404 });
+    };
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+    let options;
+    const h = loadNavigationHarness({
+      // One workspace has a window open; the other is only saved from an earlier connection.
+      serverUrl: `${first}/omnigent`,
+      savedServerUrl: `${second}/omnigent`,
+      isDatabricksHost: (origin) => /^https:\/\/[a-z0-9-]+\.cloud\.example$/.test(origin),
+      desktopOpenServer: async (given) => {
+        options = given;
+        return { port: 28417, close: async () => {} };
+      },
+    });
+    t.after(() => h.api.disposeAuth());
+    await h.api.startDesktopOpenListener();
+
+    assert.equal(await options.isKnownOrigin(front), true);
+    assert.equal(await options.serverOriginFor(front, `${front}/ml/c/abc?o=222`), second);
+    assert.equal(await options.serverOriginFor(front, `${front}/ml/c/abc?o=111`), first);
+    // The page names no workspace, or one the app isn't connected to.
+    for (const pageUrl of [undefined, `${front}/?o=333`]) {
+      // oxlint-disable-next-line no-await-in-loop -- one address at a time
+      assert.equal(await options.serverOriginFor(front, pageUrl), null, String(pageUrl));
+    }
+    // Another account's shared host, and a host the Databricks-host rule turns away, unasked.
+    assert.equal(await options.isKnownOrigin("https://other.cloud.example"), false);
+    assert.equal(await options.isKnownOrigin("https://front.elsewhere.example"), false);
+    assert.equal(
+      asked.some((url) => url.includes("elsewhere.example")),
+      false,
+    );
   });
 
   /** Start the listener with a short wait, and return what it hands to `openLink`. */
@@ -4341,7 +4406,7 @@ describe("floating panel wiring", () => {
   it("Find does nothing while a panel has focus, instead of searching the window behind", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
-    // No composer has claimed the key in either window.
+    // No find in either page has claimed the key.
     const notClaimed = { executeJavaScript: async () => false };
     h.webContents.executeJavaScript = notClaimed.executeJavaScript;
     const panel = {
@@ -6104,6 +6169,7 @@ describe("browser-view teardown on server change (src/main.js)", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
   });
@@ -8058,6 +8124,43 @@ describe("main-owned local host eligibility", () => {
         .hostIsThisMachine,
       false,
     );
+  });
+});
+
+describe("Terminal local paths host check", () => {
+  it("answers changed when enrollment ends during the stat, inside the host cache window", async (t) => {
+    const serverUrl = "https://server.example";
+    const dropped = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-drop-")), "a.txt");
+    fs.writeFileSync(dropped, "x");
+    t.after(() => fs.rmSync(path.dirname(dropped), { recursive: true, force: true }));
+    let enrolled = true;
+    const h = loadNavigationHarness({
+      serverUrl,
+      // The clock never moves, so a cached answer would still be fresh at the second check.
+      localHostNow: () => 0,
+      localHostCli: {
+        readLocalHostId: () => "local",
+        liveDaemonRecordFor: () => {
+          const record = enrolled ? { host_id: "local" } : null;
+          // The host leaves the server right after the first check, while main stats the item.
+          enrolled = false;
+          return record;
+        },
+      },
+    });
+    t.after(h.cleanup);
+    h.webContents.mainFrame ??= { url: `${serverUrl}/c/conv_1` };
+    h.api.registerIpc();
+    const ask = h.ipc.get("omnigent:terminal-local-paths");
+    const event = { sender: h.webContents, senderFrame: h.webContents.mainFrame };
+
+    const answer = await ask(event, {
+      requestId: "drop-1",
+      sessionHostId: "local",
+      paths: [dropped],
+    });
+
+    assert.deepEqual(JSON.parse(JSON.stringify(answer)), { ok: false, refused: "changed" });
   });
 });
 

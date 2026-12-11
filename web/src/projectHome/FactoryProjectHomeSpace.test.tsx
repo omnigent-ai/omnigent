@@ -1,0 +1,588 @@
+import { useState } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import type * as ConversationsModule from "@/hooks/useConversations";
+import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
+import type { Space } from "@/spaces/api/spaceApi";
+import { FactoryProjectGate } from "./FactoryTicketBoard";
+import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
+import { ProjectHomeTitle } from "./ProjectHomeHeader";
+
+const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+const PROJECT = `/v1/projects/${PROJECT_ID}`;
+
+const ownership = vi.hoisted(() => ({ owned: true }));
+const actions = vi.hoisted(() => ({
+  openRename: () => undefined,
+  openSettings: () => undefined,
+  openDelete: () => undefined,
+  onMenuOpen: () => undefined,
+  onMenuClose: () => undefined,
+  onCloseAutoFocus: () => undefined,
+}));
+
+vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
+  ...(await importOriginal<typeof MobileViewportModule>()),
+  useIsMobileViewport: () => false,
+}));
+vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "owner@example.com" }));
+vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+  ...(await importOriginal<typeof ConversationsModule>()),
+  useProjects: () => ({
+    data: ownership.owned ? [{ id: PROJECT_ID, name: "Payments" }] : [],
+    isPending: false,
+    isSuccess: true,
+  }),
+  useProjectConfig: () => ({ data: {} }),
+}));
+vi.mock("@/components/ProjectIconPicker", () => ({ ProjectLandingIcon: () => null }));
+vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: () => ({ actions, dialogs: null }) }));
+vi.mock("@/spaces/ui/SpaceView", () => ({
+  SpaceView: ({
+    space,
+    renderToolbar,
+    ticketsProject,
+    ticketsViewerId,
+  }: {
+    space: Space;
+    renderToolbar: (commentsButton: React.ReactNode) => React.ReactNode;
+    ticketsProject?: { id: string; name: string };
+    ticketsViewerId?: string | null;
+  }) => {
+    const [draft, setDraft] = useState("");
+    return (
+      <div
+        data-testid="mock-space-view"
+        data-space-id={space.id}
+        data-tickets-project={JSON.stringify(ticketsProject ?? null)}
+        data-tickets-viewer={JSON.stringify(ticketsViewerId ?? null)}
+      >
+        <div role="toolbar">{renderToolbar(<button type="button">Comments</button>)}</div>
+        <div>Space content for {space.name}</div>
+        <input
+          aria-label="Space draft"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </div>
+    );
+  },
+}));
+
+function makeSpace(id: string, name: string, overrides: Partial<Space> = {}): Space {
+  return {
+    id,
+    name,
+    owner_id: "owner@example.com",
+    viewer_id: "owner@example.com",
+    published_revision: "rev1",
+    version: "1",
+    permissions: { read: true, write_data: true, publish: true, manage: true },
+    share_mode: "space",
+    ...overrides,
+  };
+}
+
+function serverInfo({ spaces = true }: { spaces?: boolean } = {}) {
+  return {
+    ...FALLBACK_SERVER_INFO,
+    factory_available: true,
+    features: {
+      ...FALLBACK_SERVER_INFO.features,
+      factory: true,
+      spaces,
+    },
+  };
+}
+
+function stubServer({
+  homeSpaceId,
+  omitHomeSpaceField = false,
+  spaces = [
+    makeSpace("overview_1", "Project Overview"),
+    makeSpace("tpl_1", "Template Blueprint", { share_mode: "template" }),
+    makeSpace("ops_2", "Ops Board"),
+  ],
+  missingSpaceIds = new Set<string>(),
+}: {
+  homeSpaceId: string | null;
+  omitHomeSpaceField?: boolean;
+  spaces?: Space[];
+  missingSpaceIds?: Set<string>;
+}) {
+  const state = {
+    homeSpaceId,
+    spaceStatusOverride: null as number | null,
+    saveGate: null as Promise<void> | null,
+    requests: [] as { method: string; path: string; body: unknown }[],
+  };
+  const settings = () => ({
+    project_id: PROJECT_ID,
+    enabled: true,
+    beta_available: true,
+    mandate: "",
+    stages: { stages: [{ id: "open", name: "Open" }] },
+    permission_level: LEVEL_MANAGE,
+    ...(ownership.owned
+      ? {
+          board_readers: [],
+          ...(omitHomeSpaceField ? {} : { home_space_id: state.homeSpaceId }),
+        }
+      : {}),
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+      state.requests.push({ method, path: url.pathname, body });
+
+      if (url.pathname === "/v1/factory/shared-projects" && method === "GET") {
+        return Response.json({
+          data: ownership.owned ? [] : [{ id: PROJECT_ID, name: "Payments" }],
+          next_cursor: null,
+        });
+      }
+      if (url.pathname === `${PROJECT}/factory` && method === "GET") {
+        return Response.json(settings());
+      }
+      if (url.pathname === `${PROJECT}/factory/settings` && method === "PATCH") {
+        if (state.saveGate) await state.saveGate;
+        const patch = body as { home_space_id?: string | null };
+        if ("home_space_id" in patch) state.homeSpaceId = patch.home_space_id ?? null;
+        return Response.json(settings());
+      }
+      if (url.pathname === `${PROJECT}/tickets/summary` && method === "GET") {
+        return Response.json({ stages: [{ id: "open", count: 0, exact: true }] });
+      }
+      if (url.pathname === `${PROJECT}/tickets` && method === "GET") {
+        return Response.json({ data: [], next_cursor: null });
+      }
+      if (url.pathname === `${PROJECT}/identities` && method === "GET") {
+        return Response.json({ data: [], next_cursor: null });
+      }
+      // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
+      if (url.pathname === `${PROJECT}/factory/mandate-proposals` && method === "GET") {
+        return Response.json({ items: [], next_cursor: null });
+      }
+      if (url.pathname.endsWith("/spend") && method === "GET") {
+        return Response.json({
+          unit: "micro_usd",
+          first_day: 0,
+          last_day: 0,
+          by_day: [],
+          total_micros: 0,
+          approximate: false,
+          approximation_reasons: [],
+        });
+      }
+      if (url.pathname === `${PROJECT}/tickets/card-status` && method === "POST") {
+        return Response.json({ statuses: {} });
+      }
+      if (url.pathname === "/v1/spaces" && method === "GET") {
+        return Response.json({ items: spaces, next_cursor: null });
+      }
+      const spaceMatch = /^\/v1\/spaces\/([^/]+)$/.exec(url.pathname);
+      if (spaceMatch && method === "GET") {
+        const id = spaceMatch[1];
+        if (state.spaceStatusOverride !== null) {
+          return Response.json(
+            { error: { code: "UNAVAILABLE", message: "Error" } },
+            { status: state.spaceStatusOverride },
+          );
+        }
+        if (missingSpaceIds.has(id)) {
+          return Response.json(
+            { error: { code: "NOT_FOUND", message: "Not found" } },
+            { status: 404 },
+          );
+        }
+        const found = spaces.find((s) => s.id === id);
+        if (!found) {
+          return Response.json(
+            { error: { code: "NOT_FOUND", message: "Not found" } },
+            { status: 404 },
+          );
+        }
+        return Response.json(found);
+      }
+      return Response.json({});
+    }),
+  );
+  return state;
+}
+
+function renderWithProviders(
+  ui: React.ReactNode,
+  {
+    initialEntry = "/projects/Payments",
+    spaces = true,
+  }: { initialEntry?: string; spaces?: boolean } = {},
+) {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, retryDelay: 0 },
+      mutations: { retry: false },
+    },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider info={serverInfo({ spaces })}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[initialEntry]}>
+            <Routes>
+              <Route path="/projects/:projectName" element={ui} />
+              <Route path="/space/:spaceId" element={<div data-testid="standalone-space" />} />
+              <Route path="/space" element={<div data-testid="space-list" />} />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  ownership.owned = true;
+  vi.unstubAllGlobals();
+});
+
+describe("Factory Home Space", () => {
+  it("hides the Home tab when no space is linked, and shows Home first once linked while keeping Board default", async () => {
+    const unlinked = stubServer({ homeSpaceId: null });
+    const { unmount } = renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+    );
+
+    const navUnlinked = await screen.findByRole("navigation", { name: "Project views" });
+    expect(
+      within(navUnlinked)
+        .getAllByRole("link")
+        .map((el) => el.textContent),
+    ).toEqual(["Board", "Summary", "Rules"]);
+    expect(unlinked.requests.some((r) => r.path.startsWith("/v1/spaces"))).toBe(false);
+    unmount();
+
+    const linked = stubServer({ homeSpaceId: "overview_1" });
+    renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+    );
+
+    const navLinked = await screen.findByRole("navigation", { name: "Project views" });
+    const tabs = within(navLinked).getAllByRole("link");
+    expect(tabs.map((el) => el.textContent)).toEqual(["Home", "Board", "Summary", "Rules"]);
+    expect(tabs[1]).toHaveAttribute("aria-current", "page");
+    // Board load does not fetch the linked space until the owner opens Home.
+    expect(linked.requests.some((r) => r.path === "/v1/spaces/overview_1")).toBe(false);
+
+    fireEvent.click(tabs[0]);
+    const view = await screen.findByTestId("mock-space-view");
+    expect(view).toHaveAttribute("data-space-id", "overview_1");
+    expect(within(view).getByText("Space content for Project Overview")).toBeInTheDocument();
+    // The Home space is bound to this project, so its tickets are readable to the space.
+    expect(view).toHaveAttribute(
+      "data-tickets-project",
+      JSON.stringify({ id: PROJECT_ID, name: "Payments" }),
+    );
+    // Ownership reads compare tickets with the viewer's own Factory id.
+    expect(view).toHaveAttribute("data-tickets-viewer", JSON.stringify("owner@example.com"));
+  });
+
+  it("hides the Home tab when spaces is disabled or the viewer is not the owner", async () => {
+    stubServer({ homeSpaceId: "overview_1" });
+    const { unmount } = renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+      { spaces: false },
+    );
+    const navDisabled = await screen.findByRole("navigation", { name: "Project views" });
+    expect(
+      within(navDisabled)
+        .getAllByRole("link")
+        .map((el) => el.textContent),
+    ).toEqual(["Board", "Summary", "Rules"]);
+    unmount();
+
+    ownership.owned = false;
+    stubServer({ homeSpaceId: "overview_1" });
+    renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+    );
+    const navMember = await screen.findByRole("navigation", { name: "Project views" });
+    expect(
+      within(navMember)
+        .getAllByRole("link")
+        .map((el) => el.textContent),
+    ).toEqual(["Board", "Summary", "Rules"]);
+  });
+
+  it("shows a recovery state when the linked Home space is gone", async () => {
+    stubServer({ homeSpaceId: "deleted_1", missingSpaceIds: new Set(["deleted_1"]) });
+    const onChangeSpace = vi.fn();
+    const onUnlink = vi.fn();
+    renderWithProviders(
+      <FactoryProjectHomeSpace
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        spaceId="deleted_1"
+        active
+        onChangeSpace={onChangeSpace}
+        onUnlink={onUnlink}
+      />,
+    );
+
+    expect(await screen.findByText(/This Home space is no longer available/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Choose another space" }));
+    expect(onChangeSpace).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Remove Home space" }));
+    expect(onUnlink).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the mounted space and draft on a transient refetch error, and recovers when deleted", async () => {
+    const server = stubServer({ homeSpaceId: "overview_1" });
+    renderWithProviders(
+      <FactoryProjectHomeSpace
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        spaceId="overview_1"
+        active
+        onChangeSpace={vi.fn()}
+        onUnlink={vi.fn()}
+      />,
+    );
+
+    const draft = await screen.findByLabelText("Space draft");
+    fireEvent.change(draft, { target: { value: "unsaved note" } });
+    expect(draft).toHaveValue("unsaved note");
+
+    // Transient server failure during refresh keeps the running SpaceView and its draft mounted.
+    server.spaceStatusOverride = 500;
+    const refreshButton = screen.getByRole("button", { name: "Refresh Home space" });
+    fireEvent.click(refreshButton);
+    await waitFor(() =>
+      expect(
+        server.requests.filter((r) => r.path === "/v1/spaces/overview_1").length,
+      ).toBeGreaterThan(1),
+    );
+    await waitFor(() => expect(refreshButton).not.toBeDisabled());
+    expect(screen.getByTestId("mock-space-view")).toBeInTheDocument();
+    expect(screen.getByLabelText("Space draft")).toHaveValue("unsaved note");
+
+    // Genuine unavailability (404) replaces the mounted SpaceView with the recovery notice.
+    server.spaceStatusOverride = 404;
+    fireEvent.click(refreshButton);
+    expect(await screen.findByText(/This Home space is no longer available/i)).toBeInTheDocument();
+  });
+
+  it("lets the owner pick a non-template space or remove the Home space in the dialog", async () => {
+    const server = stubServer({ homeSpaceId: "overview_1" });
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    const { unmount } = renderWithProviders(
+      <FactoryHomeSpaceDialog
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        onClose={onClose}
+        onSaved={onSaved}
+      />,
+    );
+
+    const radios = await screen.findAllByRole("radio");
+    expect(radios.map((r) => r.textContent)).toEqual(["Ops Board", "Project Overview"]);
+    expect(radios[1]).toHaveAttribute("aria-checked", "true");
+
+    let releaseSave!: () => void;
+    server.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+
+    fireEvent.click(radios[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    // Dismissing via Escape while the PATCH is pending keeps the dialog open until it settles.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled());
+    fireEvent.keyDown(screen.getByTestId("factory-home-space-dialog"), { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    releaseSave();
+    await waitFor(() => {
+      expect(onSaved).toHaveBeenCalledWith("ops_2");
+    });
+    expect(server.requests).toContainEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: "ops_2" },
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    server.saveGate = null;
+    unmount();
+
+    onClose.mockClear();
+    onSaved.mockClear();
+    renderWithProviders(
+      <FactoryHomeSpaceDialog
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        onClose={onClose}
+        onSaved={onSaved}
+      />,
+    );
+    const removeButton = await screen.findByRole("button", { name: "Remove Home space" });
+    fireEvent.click(removeButton);
+    await waitFor(() => {
+      expect(onSaved).toHaveBeenCalledWith(null);
+    });
+    expect(server.requests).toContainEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: null },
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes Home space in the owner project menu only when spaces and server support are enabled", async () => {
+    stubServer({ homeSpaceId: null });
+    const supported = renderWithProviders(<ProjectHomeTitle projectName="Payments" />);
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    expect(await screen.findByTestId("project-home-space")).toBeInTheDocument();
+    supported.unmount();
+
+    // Older server omitting `home_space_id` hides the menu item so the owner cannot trigger a 422.
+    stubServer({ homeSpaceId: null, omitHomeSpaceField: true });
+    const olderServer = renderWithProviders(<ProjectHomeTitle projectName="Payments" />);
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    await screen.findByTestId("project-edit-mandate");
+    expect(screen.queryByTestId("project-home-space")).not.toBeInTheDocument();
+    olderServer.unmount();
+
+    // Spaces feature off hides the menu item.
+    stubServer({ homeSpaceId: null });
+    const spacesOff = renderWithProviders(<ProjectHomeTitle projectName="Payments" />, {
+      spaces: false,
+    });
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    await screen.findByTestId("project-edit-mandate");
+    expect(screen.queryByTestId("project-home-space")).not.toBeInTheDocument();
+    spacesOff.unmount();
+
+    // Non-owner Manager does not see the owner-only menu item.
+    ownership.owned = false;
+    stubServer({ homeSpaceId: "overview_1" });
+    renderWithProviders(<ProjectHomeTitle projectName="Payments" />);
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    await screen.findByTestId("project-edit-mandate");
+    expect(screen.queryByTestId("project-home-space")).not.toBeInTheDocument();
+  });
+
+  it("clears tab=home when searching tickets and preserves unrelated URL parameters", async () => {
+    stubServer({ homeSpaceId: "overview_1" });
+    function LocationProbe() {
+      const location = useLocation();
+      return <div data-testid="location-search">{location.search}</div>;
+    }
+    renderWithProviders(
+      <>
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />
+        <LocationProbe />
+      </>,
+      { initialEntry: "/projects/Payments?tab=home&tool=team" },
+    );
+
+    expect(await screen.findByTestId("mock-space-view")).toBeInTheDocument();
+    const search = screen.getByRole("searchbox", { name: "Search tickets" });
+    fireEvent.change(search, { target: { value: "invoice" } });
+
+    await waitFor(() => {
+      const params = new URLSearchParams(screen.getByTestId("location-search").textContent ?? "");
+      expect(params.get("tab")).toBeNull();
+      expect(params.get("tool")).toBe("team");
+    });
+  });
+
+  it("does not override navigation if the user leaves the project while saving a Home space", async () => {
+    const server = stubServer({ homeSpaceId: null });
+    let releaseSave!: () => void;
+    server.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    let leaveProject!: () => void;
+    function LeaveHarness() {
+      const navigate = useNavigate();
+      leaveProject = () => void navigate("/space");
+      return null;
+    }
+    function PathProbe() {
+      const location = useLocation();
+      return <div data-testid="current-path">{location.pathname + location.search}</div>;
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryDelay: 0 }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={serverInfo({ spaces: true })}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/projects/Payments"]}>
+              <PathProbe />
+              <LeaveHarness />
+              <Routes>
+                <Route
+                  path="/projects/:projectName"
+                  element={<ProjectHomeTitle projectName="Payments" />}
+                />
+                <Route path="/space" element={<div data-testid="space-list">Spaces</div>} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Project actions for Payments" }),
+      { button: 0 },
+    );
+    fireEvent.click(await screen.findByTestId("project-home-space"));
+    const radios = await screen.findAllByRole("radio");
+    fireEvent.click(radios[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled());
+
+    // User leaves the project (e.g., browser Back) before the settings PATCH completes.
+    act(() => leaveProject());
+    expect(await screen.findByTestId("space-list")).toBeInTheDocument();
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/space");
+
+    releaseSave();
+    await waitFor(() =>
+      expect(server.requests).toContainEqual({
+        method: "PATCH",
+        path: `${PROJECT}/factory/settings`,
+        body: { home_space_id: "ops_2" },
+      }),
+    );
+    // Settling the stale save must not redirect back to the project.
+    expect(screen.getByTestId("current-path")).toHaveTextContent("/space");
+  });
+});

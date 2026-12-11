@@ -1,6 +1,7 @@
 """Pending startup messages reuse item status, ordering, encryption and deletion."""
 
 import base64
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -8,16 +9,19 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import event, select, text
+from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlConversationItem, workspace_scope
+from omnigent.db.db_models import SqlConversationItem, SqlConversationLabel, workspace_scope
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
 from omnigent.errors import OmnigentError
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     STARTUP_LABEL,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 
 
 def _input(message="saved prompt", **kwargs):
@@ -199,6 +203,93 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
     assert "ix_conversation_items_response_id" in str(plan)
 
 
+def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    pending = store.append(session.id, [_input()])[0]
+    history = store.append(
+        session.id,
+        [NewConversationItem(type="message", response_id="turn", data=pending.data)],
+    )[0]
+
+    def no_decode(_stored):
+        raise AssertionError("a transition must not decode item payloads")
+
+    monkeypatch.setattr(store, "_decode_item_data_batch", no_decode)
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        assert store.transition_pending_input(
+            session.id, pending.id, expected="in_progress", status="incomplete"
+        )
+    item_statements = [sql for sql in statements if "conversation_items" in sql.lower()]
+    assert len(item_statements) == 1
+    assert item_statements[0].lstrip().upper().startswith("UPDATE")
+    # The loser of a race, a missing row and committed history all change nothing.
+    assert not store.transition_pending_input(
+        session.id, pending.id, expected="in_progress", status="failed"
+    )
+    assert not store.transition_pending_input(
+        session.id, uuid4().hex, expected="in_progress", status="incomplete"
+    )
+    assert not store.transition_pending_input(
+        session.id, history.id, expected=history.status, status=None
+    )
+    assert store.transition_pending_input(
+        session.id, pending.id, expected="incomplete", status=None
+    )
+    monkeypatch.undo()
+    assert store.get_item(session.id, pending.id) is None
+    assert store.list_items(session.id).data == [history]
+
+
+def test_discard_with_expiry_count_commits_drop_and_ledger_together(db_uri):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    dropped, kept = store.append(session.id, [_input(), _input()])
+
+    def fail_ledger_write(flushing, _context, _instances):
+        if any(
+            isinstance(row, SqlConversationLabel) and row.key == EXPIRED_AUTOMATIC_LABEL
+            for row in [*flushing.new, *flushing.dirty]
+        ):
+            raise RuntimeError("ledger storage failure")
+
+    with pytest.raises(ValueError, match="Only a discard"):
+        store.transition_pending_input(
+            session.id,
+            dropped.id,
+            expected="in_progress",
+            status="failed",
+            expired_since=dropped.created_at,
+        )
+    event.listen(Session, "before_flush", fail_ledger_write)
+    try:
+        with pytest.raises(RuntimeError, match="ledger storage failure"):
+            store.transition_pending_input(
+                session.id,
+                dropped.id,
+                expected="in_progress",
+                status=None,
+                expired_since=dropped.created_at,
+            )
+    finally:
+        event.remove(Session, "before_flush", fail_ledger_write)
+    # A failed count rolls the discard back, so the input is still there to be retried.
+    assert store.get_item(session.id, dropped.id).status == "in_progress"
+    assert store.get_automatic_expiry(session.id) is None
+
+    assert store.transition_pending_input(
+        session.id,
+        dropped.id,
+        expected="in_progress",
+        status=None,
+        expired_since=dropped.created_at,
+    )
+    assert store.get_item(session.id, dropped.id) is None
+    assert store.list_pending_inputs(session.id) == [kept]
+    ledger = parse_automatic_expiry(store.get_automatic_expiry(session.id))
+    assert (ledger.count, ledger.since) == (1, dropped.created_at)
+
+
 def test_host_pagination_and_workspace_isolation(db_uri):
     store = SqlAlchemyConversationStore(db_uri)
     host_id = uuid4().hex
@@ -315,3 +406,50 @@ def test_pending_input_pages_continue_in_submission_order(db_uri):
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
         item.id for item in saved
     ]
+
+
+def _item_write_predicate(statements: list[str]) -> str:
+    """Return the WHERE clause of the one statement that wrote conversation_items."""
+    [statement] = [
+        statement
+        for statement in statements
+        if re.match(r"\s*(UPDATE|DELETE FROM) conversation_items\s", statement)
+    ]
+    return re.split(r"\sWHERE\s", statement, maxsplit=1)[1]
+
+
+@pytest.mark.parametrize("known_created_at", [False, True], ids=["id_only", "full_key"])
+def test_transition_with_known_created_at_matches_and_writes_by_full_key(db_uri, known_created_at):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    item = store.append(session.id, [_input()])[0]
+    created_at = {"created_at": item.created_at} if known_created_at else {}
+
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        claimed = store.transition_pending_input(
+            session.id, item.id, expected="in_progress", status="incomplete", **created_at
+        )
+    stale = store.transition_pending_input(
+        session.id, item.id, expected="in_progress", status="failed", **created_at
+    )
+    unclaimed = store.transition_pending_input(
+        session.id, item.id, expected="incomplete", status="in_progress", **created_at
+    )
+    assert (claimed, stale, unclaimed) == (True, False, True)
+    assert [pending.status for pending in store.list_pending_inputs(session.id)] == ["in_progress"]
+
+    predicate = _item_write_predicate(statements)
+    key_columns = ("workspace_id", "conversation_id", "id")
+    assert all(f"conversation_items.{column} = " in predicate for column in key_columns)
+    # With created_at the write names the whole primary key, so a partition is pruned.
+    assert ("conversation_items.created_at = " in predicate) is known_created_at
+
+    # A created_at that is not the row's addresses no row and changes nothing.
+    assert not store.transition_pending_input(
+        session.id,
+        item.id,
+        expected="in_progress",
+        status=None,
+        created_at=item.created_at + 1,
+    )
+    assert [pending.id for pending in store.list_pending_inputs(session.id)] == [item.id]

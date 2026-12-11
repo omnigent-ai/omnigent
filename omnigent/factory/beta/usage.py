@@ -175,6 +175,8 @@ def record(
 
 def record_turn_end(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
     """Record a captured turn boundary once, including across callback retries."""
+    if not contextvars.Context().run(runtime.background_enabled):
+        return
     conversation = event.conversation
     boundary = conversation.next_position
     store = runtime.conversation_store

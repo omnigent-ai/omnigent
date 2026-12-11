@@ -323,6 +323,25 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   getPathForFile: (file) =>
     ipcRenderer.invoke("omnigent:dropped-file-path", webUtils.getPathForFile(file)),
   /**
+   * The own paths of Files dropped on a terminal whose session runs on this machine, in drop
+   * order, or a refusal code. Only real Files are passed; main checks the host and the items.
+   */
+  terminalLocalPaths: ({ requestId, sessionHostId, files } = {}) => {
+    const items = Array.isArray(files) ? files : [];
+    if (items.length === 0 || !items.every((item) => item instanceof File)) {
+      return Promise.resolve({ ok: false, refused: "invalid_request" });
+    }
+    return ipcRenderer.invoke("omnigent:terminal-local-paths", {
+      requestId,
+      sessionHostId,
+      paths: items.map((item) => webUtils.getPathForFile(item)),
+    });
+  },
+  /** Stop a terminalLocalPaths request this page started. */
+  cancelTerminalLocalPaths: (requestId) => {
+    ipcRenderer.send("omnigent:terminal-local-paths-cancel", requestId);
+  },
+  /**
    * This machine's identity — `{ cliInstalled, hostId }` — read from local
    * config with no subprocess, so it's instant. Lets the SPA recognize "this
    * machine" in the server's host list.

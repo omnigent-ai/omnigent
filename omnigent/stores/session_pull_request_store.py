@@ -536,10 +536,13 @@ class SessionPullRequestStore:
             synced=stored.synced,
         )
 
-    def read_many(self, conversation_ids: Sequence[str]) -> dict[str, SessionPullRequests]:
+    def read_many(
+        self, conversation_ids: Sequence[str], *, strict: bool = False
+    ) -> dict[str, SessionPullRequests]:
         """Return each session's linked PRs in one query, as :meth:`read` returns one session's.
 
         :param conversation_ids: Sessions to read; ones without a metadata row are absent.
+        :param strict: Raise for unreadable documents instead of returning unsynced entries.
         """
         if not conversation_ids:
             return {}
@@ -551,6 +554,8 @@ class SessionPullRequestStore:
             try:
                 result[row.id] = _result(_decode(row.pull_requests))
             except UnreadablePullRequestsError:
+                if strict:
+                    raise
                 _logger.warning("Unreadable session pull request document", exc_info=True)
                 result[row.id] = SessionPullRequests(entries=[], synced=False)
         return result

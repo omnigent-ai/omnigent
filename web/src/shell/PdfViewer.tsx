@@ -76,6 +76,12 @@ export interface PdfViewerProps {
   onSetActiveSelection?: (sel: ActiveSelection | null) => void;
 }
 
+/** Workspace PDFs derive commenting access from their session. */
+export function PdfViewer(props: PdfViewerProps) {
+  const canComment = useCanEdit(props.conversationId);
+  return <PdfDocumentViewer {...props} canComment={canComment} />;
+}
+
 function centered(message: string, tone: "muted" | "error" = "muted") {
   return (
     <div
@@ -128,14 +134,19 @@ function PdfCommentHighlights({
   );
 }
 
-export function PdfViewer({
+/** Project previews supply their permission level without a session lookup. */
+export function PdfDocumentViewer({
   data,
-  conversationId,
   comments = EMPTY_COMMENTS,
   activeSelection = null,
   onSetActiveSelection,
-}: PdfViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+  canComment: canEdit,
+  selectionActionContainer,
+}: Omit<PdfViewerProps, "conversationId" | "data"> & {
+  data: FileContentResponse | Blob;
+  canComment: boolean;
+  selectionActionContainer?: HTMLElement | null;
+}) {
   const [numPages, setNumPages] = useState(0);
   const [errored, setErrored] = useState(false);
   const [scale, setScale] = useState(1);
@@ -161,12 +172,17 @@ export function PdfViewer({
   // so every load gets its own buffer. Memoized so the Document only reloads
   // when the file changes. A truncated PDF is a partial byte stream pdf.js can't
   // parse, so show the error/banner UI instead.
-  const pdfFile = useMemo(() => (data.truncated ? null : fileContentToBlob(data)), [data]);
+  const truncated = !(data instanceof Blob) && !!data.truncated;
+  const pdfFile = useMemo(() => {
+    if (data instanceof Blob) return data;
+    if (truncated) return null;
+    return fileContentToBlob(data);
+  }, [data, truncated]);
 
   useEffect(() => {
-    setErrored(!!data.truncated);
+    setErrored(truncated);
     setNumPages(0);
-  }, [data]);
+  }, [data, truncated]);
 
   // Measure the container so pages fit its width (minus padding) at scale 1.
   useEffect(() => {
@@ -265,16 +281,28 @@ export function PdfViewer({
       }
 
       const firstRect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+      // Modal actions stay inside their focus/pointer boundary, in local coordinates.
+      const target = selectionActionContainer;
+      const bounds = target?.getBoundingClientRect();
+      const scaleX = bounds?.width && target?.offsetWidth ? bounds.width / target.offsetWidth : 1;
+      const scaleY =
+        bounds?.height && target?.offsetHeight ? bounds.height / target.offsetHeight : 1;
       setFloating({
-        x: firstRect.left,
-        y: firstRect.top - 6,
+        x:
+          target && bounds
+            ? (firstRect.left - bounds.left) / scaleX - target.clientLeft + target.scrollLeft
+            : firstRect.left,
+        y:
+          target && bounds
+            ? (firstRect.top - 6 - bounds.top) / scaleY - target.clientTop + target.scrollTop
+            : firstRect.top - 6,
         selection,
       });
     };
 
     container.addEventListener("mouseup", handleMouseUp);
     return () => container.removeEventListener("mouseup", handleMouseUp);
-  }, [canEdit, onSetActiveSelection]);
+  }, [canEdit, onSetActiveSelection, selectionActionContainer]);
 
   // Dismiss the floating button on mousedown outside or scroll.
   useEffect(() => {
@@ -296,11 +324,11 @@ export function PdfViewer({
 
   if (errored) {
     const body = centered(
-      data.truncated
+      truncated
         ? "PDF is too large to preview (truncated by the server)."
         : "Unable to render PDF.",
     );
-    if (!data.truncated) return body;
+    if (!truncated) return body;
     return (
       <div className="flex h-full flex-col">
         <TruncatedBanner />
@@ -392,7 +420,7 @@ export function PdfViewer({
           <button
             data-add-comment-btn
             type="button"
-            className={`fixed z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
+            className={`${selectionActionContainer ? "absolute" : "fixed"} pointer-events-auto z-50 ${ADD_COMMENT_BUTTON_CLASS_NAME}`}
             style={{ left: floating.x, top: floating.y, transform: "translateY(-100%)" }}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
@@ -403,7 +431,7 @@ export function PdfViewer({
             <MessageSquarePlusIcon className="size-3.5" />
             Add comment
           </button>,
-          getEmbedRoot() ?? document.body,
+          selectionActionContainer ?? getEmbedRoot() ?? document.body,
         )}
     </div>
   );

@@ -22,6 +22,7 @@ import logging
 import math
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -42,7 +43,9 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.factory.slack_manager_edits import manager_mutation_guard
+from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
@@ -854,6 +857,26 @@ def create_scheduled_tasks_router(
         """The live scheduler off app state, or ``None`` if not running."""
         return getattr(request.app.state, "scheduled_task_scheduler", None)
 
+    # Registration locks, one per task id. The legacy scheduler's jobs live in
+    # this process, so keeping a task's persistence and its scheduler sync in
+    # order only needs a process-local lock per task. Weak values keep the
+    # registry from growing with the number of tasks ever touched.
+    _task_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    def _task_lock(task_id: str) -> asyncio.Lock:
+        """The lock serializing one task's persistence against its scheduler sync.
+
+        A write settles on a worker, so between its commit and the route's
+        registration an edit or delete of the same row can register newer
+        state; registering a stale snapshot afterwards would replace it, since
+        the scheduler drops an existing job before adding another.
+        """
+        lock = _task_locks.get(task_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _task_locks[task_id] = lock
+        return lock
+
     async def _validate_launch_inputs(
         request: Request,
         *,
@@ -1442,6 +1465,20 @@ def create_scheduled_tasks_router(
             # The original error still reaches the client.
             _logger.exception("could not release the unused scheduled task ID %s", task_id)
 
+    async def _save_allocated_task(
+        **fields: Any,
+    ) -> tuple[ScheduledTask, asyncio.CancelledError | None]:
+        """Settle a save before its ID can be released, deferring cancellation to the caller."""
+        saving = asyncio.create_task(asyncio.to_thread(store.create, **fields))
+        try:
+            return await asyncio.shield(saving), None
+        except asyncio.CancelledError as cancelled:
+            try:
+                await await_cleanup_task(saving)
+            except Exception as exc:
+                raise cancelled from exc
+            return saving.result(), cancelled
+
     async def _require_mode_fits_session(request: Request, task: ScheduledTask) -> None:
         """Reject a mode change that leaves *task*'s continued session unable to take prompts.
 
@@ -1618,9 +1655,12 @@ def create_scheduled_tasks_router(
                 code=ErrorCode.INVALID_INPUT,
             )
         owner = _owner(request)
-        task = _require_owned(scheduled_task_id, None if owner == RESERVED_USER_LOCAL else owner)
+        task = await asyncio.to_thread(
+            _require_owned, scheduled_task_id, None if owner == RESERVED_USER_LOCAL else owner
+        )
         if task.kind != "automation":
             raise OmnigentError("Only an automation can be cloned", code=ErrorCode.INVALID_INPUT)
+        manager_marker_policy(task.prompt, "clone")
         if body is not None and body.host_id is not None and body.host_id != task.host_id:
             raise OmnigentError(
                 "host_id must be the automation's own host", code=ErrorCode.INVALID_INPUT
@@ -1658,7 +1698,8 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
-        require_agent_origin(
+        await asyncio.to_thread(
+            require_agent_origin,
             request,
             action=_AGENT_AUTOMATION_ACTION,
             owner=owner,
@@ -1719,161 +1760,197 @@ def create_scheduled_tasks_router(
         project_owner = _project_owner(owner)
         # Known before the task exists, since a sandbox session must run on the
         # sandbox host derived from it.
-        async with _allocated_task_id(owner_id, body.name) as task_id:
-            host_id = joined_sandbox or body.host_id
-            source: Conversation | None = None
-            source_up_to = ""
-            carry = False
-            mcp_services = await _validated_mcp_services(
-                request, body.mcp_services, agent, owner, execution_target, joined_sandbox
-            )
-            if body.session_id is not None:
-                # A picked session keeps the agent it runs, so the task takes no copy.
-                bound = agent
-                picked = await _require_continuable(
-                    request,
-                    ScheduledTask(
-                        id=task_id,
+        # The task's registration lock spans the save's allocation context: it
+        # is held from before the save commits until after the scheduler sync,
+        # so an edit or delete of the new row cannot register its newer state
+        # in between (add drops an existing job before adding another).
+        # Allocation rollback ends when the save's context exits, so a
+        # post-save failure cannot release a persisted task's ID.
+        registration: asyncio.Lock | None = None
+        try:
+            async with _allocated_task_id(owner_id, body.name) as task_id:
+                host_id = joined_sandbox or body.host_id
+                source: Conversation | None = None
+                source_up_to = ""
+                carry = False
+                mcp_services = await _validated_mcp_services(
+                    request, body.mcp_services, agent, owner, execution_target, joined_sandbox
+                )
+                if body.session_id is not None:
+                    # A picked session keeps the agent it runs, so the task takes no copy.
+                    bound = agent
+                    picked = await _require_continuable(
+                        request,
+                        ScheduledTask(
+                            id=task_id,
+                            name=body.name,
+                            prompt=prompt,
+                            rrule=body.rrule,
+                            user_id=owner_id,
+                            agent_id=agent.id,
+                            timezone=timezone,
+                            created_at=0,
+                            workspace=workspace,
+                            base_branch=body.base_branch,
+                            host_id=host_id,
+                            execution_target=execution_target,
+                            permission_mode=permission_mode,
+                            session_mode=body.session_mode,
+                            session_id=body.session_id,
+                            kind=body.kind,
+                        ),
+                    )
+                    _require_mcp_services_fit_session(request, picked, mcp_services)
+                    # The session cannot move, so the task routes every run to its host.
+                    if host_id is None and execution_target != "managed_sandbox":
+                        host_id = picked.host_id
+                else:
+                    if body.source_session_id is not None:
+                        await require_session_scope(request, body.source_session_id, "read")
+                        source, source_up_to = await _require_source_session(
+                            body.source_session_id,
+                            owner,
+                            cloned_task_id=cloned_from.id if cloned_from is not None else None,
+                        )
+                        await role_source_launch_options(
+                            source, agent, permission_mode, agent_cache
+                        )
+                        # Runs rebuild the copied history in the task's agent, so it
+                        # must carry one, and open the files it refers to.
+                        await _source_history_carry(agent)
+                        await _require_openable_attachments(source.id, agent, source_up_to)
+                        carry = await _copy_history_carry(source)
+                    bound = await _bind_agent(agent, owner_id)
+                project_id: str | None = None
+                source_copy: Conversation | None = None
+                # Acquired before the save, so the commit and the registration
+                # below are one critical section for this task.
+                lock = _task_lock(task_id)
+                await lock.acquire()
+                registration = lock
+                try:
+                    if body.project_id is not None:
+                        project_id = await _owned_project_id(project_owner, body.project_id)
+                    if source is not None:
+                        source_copy = await _copy_source_session(
+                            source,
+                            up_to=source_up_to,
+                            task_id=task_id,
+                            name=body.name,
+                            owner=owner,
+                            project_id=project_id,
+                            carry=carry,
+                            browser_labels=browser_agent_tools_creation_labels(request.headers),
+                        )
+                    task, cancellation = await _save_allocated_task(
+                        scheduled_task_id=task_id,
                         name=body.name,
                         prompt=prompt,
                         rrule=body.rrule,
                         user_id=owner_id,
-                        agent_id=agent.id,
+                        agent_id=bound.id,
                         timezone=timezone,
-                        created_at=0,
+                        model_override=model_override,
+                        reasoning_effort=reasoning_effort,
+                        permission_mode=permission_mode,
+                        mcp_services=mcp_services,
+                        max_cost_usd=body.max_cost_usd,
+                        notifications=body.notifications,
+                        max_retries=max_retries,
+                        overlap_mode=body.overlap_mode,
+                        session_mode=body.session_mode,
+                        session_id=body.session_id,
+                        source_session_id=source_copy.id if source_copy is not None else None,
+                        workflow_id=workflow_id,
                         workspace=workspace,
                         base_branch=body.base_branch,
                         host_id=host_id,
-                        execution_target=execution_target,
-                        permission_mode=permission_mode,
-                        session_mode=body.session_mode,
-                        session_id=body.session_id,
-                        kind=body.kind,
-                    ),
-                )
-                _require_mcp_services_fit_session(request, picked, mcp_services)
-                # The session cannot move, so the task routes every run to its host.
-                if host_id is None and execution_target != "managed_sandbox":
-                    host_id = picked.host_id
-            else:
-                if body.source_session_id is not None:
-                    await require_session_scope(request, body.source_session_id, "read")
-                    source, source_up_to = await _require_source_session(
-                        body.source_session_id,
-                        owner,
-                        cloned_task_id=cloned_from.id if cloned_from is not None else None,
-                    )
-                    await role_source_launch_options(source, agent, permission_mode, agent_cache)
-                    # Runs rebuild the copied history in the task's agent, so it must carry one,
-                    # and open the files it refers to.
-                    await _source_history_carry(agent)
-                    await _require_openable_attachments(source.id, agent, source_up_to)
-                    carry = await _copy_history_carry(source)
-                bound = await _bind_agent(agent, owner_id)
-            project_id: str | None = None
-            source_copy: Conversation | None = None
-            try:
-                if body.project_id is not None:
-                    project_id = await _owned_project_id(project_owner, body.project_id)
-                if source is not None:
-                    source_copy = await _copy_source_session(
-                        source,
-                        up_to=source_up_to,
-                        task_id=task_id,
-                        name=body.name,
-                        owner=owner,
                         project_id=project_id,
-                        carry=carry,
-                        browser_labels=browser_agent_tools_creation_labels(request.headers),
+                        execution_target=execution_target,
+                        first_run_at=body.first_run_at,
+                        kind=body.kind,
+                        # A clone of a paused automation stays paused, so it can't run unasked.
+                        state=(
+                            "paused"
+                            if cloned_from is not None and cloned_from.state == "paused"
+                            else "active"
+                        ),
+                        # An interval schedule's phase follows the creation time, so a
+                        # clone keeps the original's to run on the same days.
+                        schedule_anchor=cloned_from.created_at
+                        if cloned_from is not None
+                        else None,
                     )
-                # Synchronous, so a cancel can't land after the save and release the saved ID.
-                task = store.create(
-                    scheduled_task_id=task_id,
-                    name=body.name,
-                    prompt=prompt,
-                    rrule=body.rrule,
-                    user_id=owner_id,
-                    agent_id=bound.id,
-                    timezone=timezone,
-                    model_override=model_override,
-                    reasoning_effort=reasoning_effort,
-                    permission_mode=permission_mode,
-                    mcp_services=mcp_services,
-                    max_cost_usd=body.max_cost_usd,
-                    notifications=body.notifications,
-                    max_retries=max_retries,
-                    overlap_mode=body.overlap_mode,
-                    session_mode=body.session_mode,
-                    session_id=body.session_id,
-                    source_session_id=source_copy.id if source_copy is not None else None,
-                    workflow_id=workflow_id,
-                    workspace=workspace,
-                    base_branch=body.base_branch,
-                    host_id=host_id,
-                    project_id=project_id,
-                    execution_target=execution_target,
-                    first_run_at=body.first_run_at,
-                    kind=body.kind,
-                    # A clone of a paused automation stays paused, so it can't run unasked.
-                    state=(
-                        "paused"
-                        if cloned_from is not None and cloned_from.state == "paused"
-                        else "active"
-                    ),
-                    # An interval schedule's phase follows the creation time, so a
-                    # clone keeps the original's to run on the same days.
-                    schedule_anchor=cloned_from.created_at if cloned_from is not None else None,
-                )
-            except Exception as exc:
-                if source_copy is not None:
-                    await _delete_session_quietly(source_copy.id)
-                if bound.id != agent.id:
-                    agent_store.delete(bound.id)
-                if isinstance(exc, ScheduledTaskFirstRunMismatchError):
-                    actual = (
-                        datetime.fromtimestamp(exc.actual, UTC).isoformat()
-                        if exc.actual is not None
-                        else "never"
-                    )
-                    raise OmnigentError(
-                        "The schedule's first run would be "
-                        f"{actual}, not {datetime.fromtimestamp(exc.expected, UTC).isoformat()} "
-                        "as requested: the request may have arrived after that time, the "
-                        "client's clock may be behind the server's, or the rule may not match "
-                        "it. The task was not created.",
-                        code=ErrorCode.INVALID_INPUT,
-                    ) from exc
-                if isinstance(exc, RRuleSearchError):
-                    raise OmnigentError(
-                        "Could not calculate the next run time for this schedule. "
-                        "The task was not created.",
-                        code=ErrorCode.INVALID_INPUT,
-                    ) from exc
-                raise
-        if source_copy is not None:
-            from omnigent.server.routes._sessions.helpers import _announce_session_added
+                except BaseException as exc:
 
-            # Surface the copy in the owner's open sidebars, keyed as they subscribe.
-            _announce_session_added(require_user(request, auth_provider), source_copy.id)
-        log_task_created(
-            task,
-            owner=owner,
-            source=request.headers.get("x-omnigent-automation-source"),
-            template=request.headers.get("x-omnigent-automation-template"),
-        )
-        scheduler = _scheduler(request)
-        if scheduler is not None and not getattr(
-            request.app.state, "scheduled_task_dispatch_enabled", False
-        ):
-            scheduler.add(task)
-        # A freshly created task has no runs (last_run_status is None); its
-        # next_run_at comes from the legacy timer or the persisted schedule.
-        return _to_response(
-            task,
-            shareable=scheduled_task_shareable(permission_store, task.id),
-            hide_trigger_rrule=_hides_trigger_rrule(request),
-            next_run_at=_next_run_at(task, request),
-        )
+                    async def cleanup_failed_create() -> None:
+                        if source_copy is not None:
+                            await _delete_session_quietly(source_copy.id)
+                        if bound.id != agent.id:
+                            await asyncio.to_thread(agent_store.delete, bound.id)
+
+                    try:
+                        await await_joined(cleanup_failed_create())
+                    finally:
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise exc
+                    if isinstance(exc, ScheduledTaskFirstRunMismatchError):
+                        actual = (
+                            datetime.fromtimestamp(exc.actual, UTC).isoformat()
+                            if exc.actual is not None
+                            else "never"
+                        )
+                        raise OmnigentError(
+                            "The schedule's first run would be "
+                            f"{actual}, not "
+                            f"{datetime.fromtimestamp(exc.expected, UTC).isoformat()} "
+                            "as requested: the request may have arrived after that time, the "
+                            "client's clock may be behind the server's, or the rule may not match "
+                            "it. The task was not created.",
+                            code=ErrorCode.INVALID_INPUT,
+                        ) from exc
+                    if isinstance(exc, RRuleSearchError):
+                        raise OmnigentError(
+                            "Could not calculate the next run time for this schedule. "
+                            "The task was not created.",
+                            code=ErrorCode.INVALID_INPUT,
+                        ) from exc
+                    raise
+            scheduler = _scheduler(request)
+            try:
+                if source_copy is not None:
+                    from omnigent.server.routes._sessions.helpers import (
+                        _announce_session_added,
+                    )
+
+                    # Surface the copy in the owner's open sidebars, keyed as they subscribe.
+                    _announce_session_added(require_user(request, auth_provider), source_copy.id)
+                log_task_created(
+                    task,
+                    owner=owner,
+                    source=request.headers.get("x-omnigent-automation-source"),
+                    template=request.headers.get("x-omnigent-automation-template"),
+                )
+                if scheduler is not None and not getattr(
+                    request.app.state, "scheduled_task_dispatch_enabled", False
+                ):
+                    scheduler.add(task)
+            finally:
+                # A deferred cancellation outranks a finalization failure: the
+                # caller is cancelled, and the committed row keeps its ID.
+                if cancellation is not None:
+                    raise cancellation
+            # A freshly created task has no runs (last_run_status is None); its
+            # next_run_at comes from the legacy timer or the persisted schedule.
+            return _to_response(
+                task,
+                shareable=scheduled_task_shareable(permission_store, task.id),
+                hide_trigger_rrule=_hides_trigger_rrule(request),
+                next_run_at=_next_run_at(task, request),
+            )
+        finally:
+            if registration is not None:
+                registration.release()
 
     @router.put("/scheduled-tasks/default-timezone")
     async def set_default_timezone(
@@ -1920,7 +1997,8 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         tasks = [
             t
-            for t in store.list(
+            for t in await asyncio.to_thread(
+                store.list,
                 owner_user_id=owner_id,
                 exclude_agent_ids=PROACTIVE_AGENT_IDS,
                 kinds=None if kind == "all" else ("automation",),
@@ -1928,11 +2006,11 @@ def create_scheduled_tasks_router(
             if owns_scheduled_task(t, owner_id)
         ]
         task_ids = [t.id for t in tasks]
-        running = store.list_running_runs_for_tasks(task_ids)
+        running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
         # dead run as ``failed`` rather than a stuck ``running``.
-        force_fail_stale_runs(store, running)
-        latest_status = store.list_latest_run_status_for_tasks(task_ids)
+        await asyncio.to_thread(force_fail_stale_runs, store, running)
+        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
         return {
             "scheduled_tasks": [
@@ -2072,9 +2150,9 @@ def create_scheduled_tasks_router(
         owner's ``owner_display_name``.
         """
         task, role = await _require_readable(request, scheduled_task_id)
-        running = store.list_running_runs_for_tasks([task.id])
-        force_fail_stale_runs(store, running)
-        latest_status = store.list_latest_run_status_for_tasks([task.id])
+        running = await asyncio.to_thread(store.list_running_runs_for_tasks, [task.id])
+        await asyncio.to_thread(force_fail_stale_runs, store, running)
+        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, [task.id])
         owner_name = None
         if role == "viewer":
             owner_name = (await _owner_display_names([task])).get(task.user_id or "", task.user_id)
@@ -2123,12 +2201,14 @@ def create_scheduled_tasks_router(
         conditional ``update_run`` never clobbers an already-terminal row.
         """
         _, role = await _require_readable(request, scheduled_task_id)
-        runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
+        runs, next_cursor = await asyncio.to_thread(
+            store.list_runs, scheduled_task_id, limit=limit, after_id=after
+        )
         if role != "viewer":
             for session_id in dict.fromkeys(run.conversation_id for run in runs):
                 if session_id is not None:
                     await require_session_scope(request, session_id, "read")
-        runs = force_fail_stale_runs(store, runs)
+        runs = await asyncio.to_thread(force_fail_stale_runs, store, runs)
         if role == "viewer":
             return {
                 "runs": [_run_to_response(r, include_error_detail=False) for r in runs],
@@ -2141,7 +2221,11 @@ def create_scheduled_tasks_router(
         # the frontend can compute unread dots without per-row session GETs.
         # Runs without a conversation_id (skipped/failed) contribute null fields.
         conv_ids = [r.conversation_id for r in runs if r.conversation_id is not None]
-        sessions = conversation_store.get_session_activity(conv_ids) if conv_ids else {}
+        sessions = (
+            await asyncio.to_thread(conversation_store.get_session_activity, conv_ids)
+            if conv_ids
+            else {}
+        )
         live_counts = pending_elicitations.counts_for(list(sessions))
         # Only runner-bound sessions need the persisted cross-replica mirror.
         pending_counts = {
@@ -2217,7 +2301,9 @@ def create_scheduled_tasks_router(
         _, role = await _require_readable(request, scheduled_task_id)
         if role == "viewer":
             return {"runs": [], "next_cursor": None}
-        runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
+        runs, next_cursor = await asyncio.to_thread(
+            store.list_runs, scheduled_task_id, limit=limit, after_id=after
+        )
         journal = open_store(conversation_store)
         served = [run for run in runs if run.conversation_id is not None]
         for session_id in dict.fromkeys(run.conversation_id for run in served):
@@ -2281,7 +2367,9 @@ def create_scheduled_tasks_router(
         empty: dict[str, Any] = {"runs": [], "refresh_pending": False, "next_cursor": None}
         if role == "viewer":
             return empty
-        runs, next_cursor = store.list_runs(scheduled_task_id, limit=limit, after_id=after)
+        runs, next_cursor = await asyncio.to_thread(
+            store.list_runs, scheduled_task_id, limit=limit, after_id=after
+        )
         pull_request_store = server_prs.open_store(conversation_store)
         served = [run for run in runs if run.conversation_id is not None]
         for session_id in dict.fromkeys(run.conversation_id for run in served):
@@ -2402,9 +2490,10 @@ def create_scheduled_tasks_router(
         """
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        task = _require_owned(scheduled_task_id, owner_id)
+        task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         _refuse_timer(task)
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
+        await asyncio.to_thread(manager_mutation_guard, request, task, "run")
         authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
@@ -2449,7 +2538,8 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
         owner = _owner(request)
-        require_agent_origin(
+        await asyncio.to_thread(
+            require_agent_origin,
             request,
             action=_AGENT_AUTOMATION_ACTION,
             owner=owner,
@@ -2458,10 +2548,11 @@ def create_scheduled_tasks_router(
             permission_store=permission_store,
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        stored = _require_owned(scheduled_task_id, owner_id)
+        stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )
+        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, stored, "edit")
         _refuse_timer(stored)
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
@@ -2610,7 +2701,12 @@ def create_scheduled_tasks_router(
                 next_sandbox if continues_in_sandbox else None,
             )
         switching_to_managed = target_execution == "managed_sandbox"
-        if not switching_to_managed and "workspace" in fields and fields["workspace"] is None:
+        if (
+            not switching_to_managed
+            and "workspace" in fields
+            and "workspace" in body.model_fields_set
+            and fields.get("workspace") is None
+        ):
             # Target-dependent validation retains the schema's original 422 response.
             raise RequestValidationError(
                 [
@@ -2717,6 +2813,8 @@ def create_scheduled_tasks_router(
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
         def guard(locked: ScheduledTask) -> None:
+            if manager_guard is not None:
+                manager_guard(locked)
             if agent_scope_enabled(request):
                 for target, destination, rule in (
                     (locked.session_id, locked.project_id, locked.rrule),
@@ -2744,63 +2842,93 @@ def create_scheduled_tasks_router(
                     workflow_checks[locked_change] = workflow_session_reuse_error(*locked_change)
                 _refuse_workflow_reuse(workflow_checks[locked_change])
 
+        # Hold the task's registration lock from before the write commits
+        # until the scheduler sync: between them the write settles on a
+        # worker, and a create still finalizing this task must not be
+        # overwritten by the snapshot this request registered afterwards
+        # (update drops and re-adds the job; add does the same). A
+        # cancellation while waiting must not leak the agent copy bound
+        # above; the copy a successful update binds is kept.
+        registration = _task_lock(scheduled_task_id)
         try:
-            # Inside the try, so a refusal deletes the agent copy bound above.
-            if keeps_session_sandbox and not fits_reminder(
-                replace(continuing, rrule=fields.get("rrule", existing.rrule))
-            ):
-                raise OmnigentError(_SESSION_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT)
-            # On the derived fields, so a session the update clears counts as a change.
-            await require_agent_keeps_shared_target(request, fields, existing, permission_store)
-            if fields.get("project_id") is not None:
-                fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
-            # Off the event loop: a deployment's store may call out while it writes.
-            updating = asyncio.ensure_future(
-                asyncio.to_thread(
-                    store.update,
-                    scheduled_task_id,
-                    expected_schedule=existing,
-                    guard=guard,
-                    **fields,
-                )
-            )
-            try:
-                updated = await asyncio.shield(updating)
-            except asyncio.CancelledError as cancelled:
-                # The write runs on; settle it as usual, then let the cancel propagate.
-                cancellation = cancelled
-                await await_cleanup_task(updating)
-                updated = updating.result()
-            if updated is None:
-                raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
-        except Exception as exc:
-            # The task never bound the copy, so nothing else uses it.
+            await registration.acquire()
+        except BaseException as exc:
             if new_copy is not None:
-                agent_store.delete(new_copy.id)
+                try:
+                    await await_joined(asyncio.to_thread(agent_store.delete, new_copy.id))
+                except Exception as cleanup_exc:
+                    raise exc from cleanup_exc
+            raise exc
+        try:
+            try:
+                # Inside the try, so a refusal deletes the agent copy bound above.
+                if keeps_session_sandbox and not fits_reminder(
+                    replace(continuing, rrule=fields.get("rrule", existing.rrule))
+                ):
+                    raise OmnigentError(
+                        _SESSION_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT
+                    )
+                # On the derived fields, so a session the update clears counts as a change.
+                await require_agent_keeps_shared_target(
+                    request, fields, existing, permission_store
+                )
+                if fields.get("project_id") is not None:
+                    fields["project_id"] = await _owned_project_id(
+                        project_owner, fields["project_id"]
+                    )
+                # Off the event loop: a deployment's store may call out while it writes.
+                updating = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        store.update,
+                        scheduled_task_id,
+                        expected_schedule=existing,
+                        guard=guard,
+                        **fields,
+                    )
+                )
+                try:
+                    updated = await asyncio.shield(updating)
+                except asyncio.CancelledError as cancelled:
+                    # The write runs on; settle it as usual, then let the cancel propagate.
+                    cancellation = cancelled
+                    await await_cleanup_task(updating)
+                    updated = updating.result()
+                if updated is None:
+                    raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+            except Exception as exc:
+                # The task never bound the copy, so nothing else uses it.
+                try:
+                    if new_copy is not None:
+                        await await_joined(asyncio.to_thread(agent_store.delete, new_copy.id))
+                finally:
+                    if cancellation is not None:
+                        raise cancellation from exc
+                if isinstance(exc, RRuleSearchError):
+                    raise OmnigentError(
+                        "Could not calculate the next run time for this schedule. "
+                        "Your changes were not saved.",
+                        code=ErrorCode.INVALID_INPUT,
+                    ) from exc
+                raise
+            scheduler = _scheduler(request)
+            if scheduler is not None and not getattr(
+                request.app.state, "scheduled_task_dispatch_enabled", False
+            ):
+                scheduler.update(updated)
             if cancellation is not None:
-                raise cancellation from exc
-            if isinstance(exc, RRuleSearchError):
-                raise OmnigentError(
-                    "Could not calculate the next run time for this schedule. "
-                    "Your changes were not saved.",
-                    code=ErrorCode.INVALID_INPUT,
-                ) from exc
-            raise
-        scheduler = _scheduler(request)
-        if scheduler is not None and not getattr(
-            request.app.state, "scheduled_task_dispatch_enabled", False
-        ):
-            scheduler.update(updated)
-        if cancellation is not None:
-            raise cancellation
-        latest_status = store.list_latest_run_status_for_tasks([updated.id])
-        return _to_response(
-            updated,
-            shareable=scheduled_task_shareable(permission_store, updated.id),
-            hide_trigger_rrule=_hides_trigger_rrule(request),
-            last_run_status=latest_status.get(updated.id),
-            next_run_at=_next_run_at(updated, request),
-        )
+                raise cancellation
+            latest_status = await asyncio.to_thread(
+                store.list_latest_run_status_for_tasks, [updated.id]
+            )
+            return _to_response(
+                updated,
+                shareable=scheduled_task_shareable(permission_store, updated.id),
+                hide_trigger_rrule=_hides_trigger_rrule(request),
+                last_run_status=latest_status.get(updated.id),
+                next_run_at=_next_run_at(updated, request),
+            )
+        finally:
+            registration.release()
 
     @router.delete("/scheduled-tasks/{scheduled_task_id}")
     async def delete_scheduled_task(
@@ -2809,12 +2937,13 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Check ownership, then delete the task and history in a worker thread.
 
-        The ownership lookup remains synchronous; remove the timer after deletion.
+        Remove the timer after deletion.
         """
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        task = _require_owned(scheduled_task_id, owner_id)
+        task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)
+        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, task, "delete")
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
 
         copy_id = task.source_session_id
@@ -2822,39 +2951,47 @@ def create_scheduled_tasks_router(
             await asyncio.to_thread(conversation_store.get_conversation, copy_id) is None
         ):
             copy_id = None
-        if copy_id is not None:
-            # The copy stays, like a run's session, but no longer belongs to an automation.
-            # Cleared first: if that fails, the automation and its label stay for a retry.
-            await asyncio.to_thread(
-                conversation_store.delete_label, copy_id, SCHEDULED_TASK_SOURCE_LABEL_KEY
-            )
 
         def guard(locked: ScheduledTask) -> None:
+            if manager_guard is not None:
+                manager_guard(locked)
             if agent_scope_enabled(request):
                 request.app.state.agent_session_scope.require_automation(
                     request, locked.session_id, locked.project_id
                 )
 
-        try:
-            await asyncio.to_thread(store.delete, scheduled_task_id, guard=guard)
-        except Exception:
+        # Hold the task's registration lock from before the source session's
+        # label is cleared until the scheduler forgets the task: the delete
+        # settles on a worker, and a create still finalizing this task must
+        # not re-arm what this request removed. A cancellation while waiting
+        # leaves the label and the automation exactly as they were.
+        async with _task_lock(scheduled_task_id):
             if copy_id is not None:
-                # The automation stays, so its copy goes on naming it.
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(
-                        conversation_store.set_labels,
-                        copy_id,
-                        {SCHEDULED_TASK_SOURCE_LABEL_KEY: task.id},
-                    )
-            raise
-        # After the task, so a grant racing the delete is refused rather than left behind.
-        await delete_task_grants(permission_store, scheduled_task_id)
-        scheduler = _scheduler(request)
-        if scheduler is not None and not getattr(
-            request.app.state, "scheduled_task_dispatch_enabled", False
-        ):
-            scheduler.remove(scheduled_task_id)
-        return {"deleted": True, "id": scheduled_task_id}
+                # The copy stays, like a run's session, but no longer belongs to an automation.
+                # Cleared first: if that fails, the automation and its label stay for a retry.
+                await asyncio.to_thread(
+                    conversation_store.delete_label, copy_id, SCHEDULED_TASK_SOURCE_LABEL_KEY
+                )
+            try:
+                await asyncio.to_thread(store.delete, scheduled_task_id, guard=guard)
+            except Exception:
+                if copy_id is not None:
+                    # The automation stays, so its copy goes on naming it.
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            conversation_store.set_labels,
+                            copy_id,
+                            {SCHEDULED_TASK_SOURCE_LABEL_KEY: task.id},
+                        )
+                raise
+            # After the task, so a grant racing the delete is refused rather than left behind.
+            await delete_task_grants(permission_store, scheduled_task_id)
+            scheduler = _scheduler(request)
+            if scheduler is not None and not getattr(
+                request.app.state, "scheduled_task_dispatch_enabled", False
+            ):
+                scheduler.remove(scheduled_task_id)
+            return {"deleted": True, "id": scheduled_task_id}
 
     def _load_owned_by_caller(request: Request, scheduled_task_id: str) -> ScheduledTask:
         owner = _owner(request)
@@ -3036,10 +3173,9 @@ def create_scheduled_tasks_router(
         interval = max(1, math.ceil(seconds))
         fire_at = math.ceil(time.time() + seconds)
 
-        async def save() -> ScheduledTask:
+        async def save() -> tuple[ScheduledTask, asyncio.CancelledError | None]:
             async with _allocated_task_id(user_id, "Timer") as task_id:
-                # Synchronous, so a cancel can't land after the save and release the saved ID.
-                return store.create(
+                return await _save_allocated_task(
                     scheduled_task_id=task_id,
                     name=(
                         f"{LOOP_TIMER_NAME}: {note}"
@@ -3067,51 +3203,69 @@ def create_scheduled_tasks_router(
                 )
 
         replaced: ScheduledTask | None = None
-        task = await save()
-        if origin is not None:
-            # Keep cleanup in the worker: cancelling the await cannot undo a committed arm.
-            def record() -> str | None:
-                try:
-                    return conversation_store.arm_loop(conv.id, task.id)
-                except LoopSessionSupersededError as exc:
-                    store.delete(task.id)
-                    raise OmnigentError(_LOOP_SUPERSEDED, code=ErrorCode.INVALID_INPUT) from exc
-                except Exception:
-                    # A lost commit acknowledgement leaves the outcome unknown. Only delete
-                    # an unreferenced task. If the read fails too, leave the candidate paused.
-                    key = LOOP_TIMER_LABEL_KEY
-                    if conversation_store.get_labels(conv.id, (key,)).get(key) == task.id:
-                        return None
-                    store.delete(task.id)
-                    raise
+        task, cancellation = await save()
 
-            previous_id = await asyncio.to_thread(record)
-            try:
-                active = await asyncio.to_thread(store.update, task.id, state="active")
-            except OmnigentError:
-                # Domain validation rejects before writing, so the result is definite.
-                raise
-            except Exception:
-                _logger.warning("Could not confirm loop activation %s", task.id, exc_info=True)
-                return JSONResponse({"status": "unknown", "timer_id": task.id}, status_code=202)
-            if active is None:
-                raise OmnigentError("This loop was stopped or replaced", code=ErrorCode.CONFLICT)
-            task = active
-            # The label names the new loop, so it is armed whatever happens next. Retiring
-            # the loop it replaced is best-effort: one the label no longer names retires
-            # itself at its next firing, which never sends.
-            try:
-                replaced = await _running_loop(conv, previous_id)
-                if replaced is not None:
-                    await asyncio.to_thread(store.delete, replaced.id)
-            except Exception:
-                _logger.warning(
-                    "loop %s replaced %s in session %s, which its next firing retires instead",
-                    task.id,
-                    previous_id,
-                    conv.id,
-                    exc_info=True,
-                )
+        async def activate() -> JSONResponse | None:
+            nonlocal task, replaced
+            if origin is not None:
+                # Keep cleanup in the worker: cancelling the await cannot undo a committed arm.
+                def record() -> str | None:
+                    try:
+                        return conversation_store.arm_loop(conv.id, task.id)
+                    except LoopSessionSupersededError as exc:
+                        store.delete(task.id)
+                        raise OmnigentError(
+                            _LOOP_SUPERSEDED, code=ErrorCode.INVALID_INPUT
+                        ) from exc
+                    except Exception:
+                        # A lost commit acknowledgement leaves the outcome unknown. Only delete
+                        # an unreferenced task. If the read fails too, leave the candidate paused.
+                        key = LOOP_TIMER_LABEL_KEY
+                        if conversation_store.get_labels(conv.id, (key,)).get(key) == task.id:
+                            return None
+                        store.delete(task.id)
+                        raise
+
+                previous_id = await asyncio.to_thread(record)
+                try:
+                    active = await asyncio.to_thread(store.update, task.id, state="active")
+                except OmnigentError:
+                    # Domain validation rejects before writing, so the result is definite.
+                    raise
+                except Exception:
+                    _logger.warning("Could not confirm loop activation %s", task.id, exc_info=True)
+                    return JSONResponse(
+                        {"status": "unknown", "timer_id": task.id}, status_code=202
+                    )
+                if active is None:
+                    raise OmnigentError(
+                        "This loop was stopped or replaced", code=ErrorCode.CONFLICT
+                    )
+                task = active
+                # The label names the new loop, so it is armed whatever happens next. Retiring
+                # the loop it replaced is best-effort: one the label no longer names retires
+                # itself at its next firing, which never sends.
+                try:
+                    replaced = await _running_loop(conv, previous_id)
+                    if replaced is not None:
+                        await asyncio.to_thread(store.delete, replaced.id)
+                except Exception:
+                    _logger.warning(
+                        "loop %s replaced %s in session %s, which its next firing retires instead",
+                        task.id,
+                        previous_id,
+                        conv.id,
+                        exc_info=True,
+                    )
+            return None
+
+        try:
+            activation_response = await await_joined(activate())
+        finally:
+            if cancellation is not None:
+                raise cancellation
+        if activation_response is not None:
+            return activation_response
         return {
             "durable": True,
             "timer_id": task.id,

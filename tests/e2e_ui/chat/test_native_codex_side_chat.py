@@ -186,6 +186,8 @@ def test_native_codex_side_chat_inherits_context_and_closes_independently(
         effort_option.click()
     assert picked_effort.value.ok
     page.keyboard.press("Escape")
+    # Closing the menu can collapse the empty mobile composer and hide its settings.
+    page.get_by_test_id("side-chat-input").focus()
     expect(settings).to_contain_text(selected_effort_label)
     expected_followup_effort = selected_effort
     if mobile:

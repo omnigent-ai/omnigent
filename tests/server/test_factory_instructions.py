@@ -2,13 +2,14 @@
 
 With Factory present but the flag off, the init carries empty text, which clears what
 the runner kept: no Factory store is read and native launches are what they are on a
-server without any provider. A server without Factory registers nothing.
+server without any provider. A server without Factory registers no Factory provider.
 """
 
 from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,8 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.entities import Conversation
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
     UNTRUSTED_INPUT_NOTICE,
     FactoryInstructionsProvider,
@@ -24,7 +26,11 @@ from omnigent.factory.instructions import (
     mandate_block,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.factory.role_guidance import TICKET_WORK_INSTRUCTIONS
+from omnigent.factory.role_guidance import (
+    LEAD_SKILL,
+    TICKET_WORK_INSTRUCTIONS,
+    helper_limit_section,
+)
 from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
@@ -34,6 +40,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_instructions
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -45,6 +52,9 @@ from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_feature_gate import _AllowlistFlags
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 from tests.server.test_session_instructions import _initializer, _recording_runner
+
+# The helper section that role and Lead guidance ends with at the default limit.
+DEFAULT_HELPERS = helper_limit_section(DEFAULT_MAX_CONCURRENT_HELPERS)
 
 
 def _app_without_factory(db_uri: str, tmp_path: Path) -> FastAPI:
@@ -104,7 +114,9 @@ async def _launch_text(session_id: str) -> str:
 
 # Last in the file: locally, a server lifespan in a test can stall later thread hand-offs.
 @pytest.mark.asyncio
-@pytest.mark.parametrize("server", ["no-factory", "flag-off", "factory", "allowlisted-owner"])
+@pytest.mark.parametrize(
+    "server", ["no-factory", "flag-off", "factory", "allowlisted-owner", "factory-empty-lead"]
+)
 async def test_the_server_registers_the_provider_for_its_lifetime(
     runtime_init: None,
     db_uri: str,
@@ -119,10 +131,25 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     monkeypatch.setattr(runner_instructions, "_latest", {})
     owner_id = "pilot@example.com" if server == "allowlisted-owner" else None
     conversation = _reviewer_session(db_uri, owner_id=owner_id)
+    ordinary = conversation
+    empty_lead = server == "factory-empty-lead"
+    dispatch = "Report what you did instead of asking whether you should assign or start it."
+    if empty_lead:
+        # Blank owner settings must not hide dispatch guidance or give it to ordinary roles.
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            conversation.project_id, actor_user_id=owner_id, changes={"mandate": None}
+        )
+        conversation = replace(
+            conversation,
+            id="conv_lead_instr",
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
     if server == "no-factory":
         app = _app_without_factory(db_uri, tmp_path)
     else:
-        app = _app(db_uri, tmp_path, "factory" if server == "factory" else "")
+        app = _app(
+            db_uri, tmp_path, "factory" if server in {"factory", "factory-empty-lead"} else ""
+        )
         if server == "allowlisted-owner":
             app.state.feature_flags = _AllowlistFlags()
             assert not app.state.factory_enabled_for(None)
@@ -133,13 +160,29 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         registered = list(session_instructions._providers)
         with recorded_statements(db_uri) as statements:
             body = await _init_body(conversation, monkeypatch)
+        if empty_lead:
+            ordinary_body = await _init_body(ordinary, monkeypatch)
+            ordinary_text = json.loads(ordinary_body)[SESSION_INIT_PAYLOAD_KEY][
+                "session_instructions"
+            ]
+            assert ordinary_text == "\n\n".join(
+                (
+                    UNTRUSTED_INPUT_NOTICE,
+                    identity_block("Reviewer", "Review every PR."),
+                    TICKET_WORK_INSTRUCTIONS,
+                    DEFAULT_HELPERS,
+                )
+            )
+            assert dispatch not in " ".join(ordinary_text.split())
     assert not session_instructions.has_session_instructions_providers()
 
+    # Every server registers the fork provider, which skips this non-fork session.
+    assert sum(isinstance(p, ForkEnvironmentInstructionsProvider) for p in registered) == 1
+    factory_providers = [p for p in registered if isinstance(p, FactoryInstructionsProvider)]
     if server == "no-factory":
-        assert app.state.factory is None and registered == []
+        assert app.state.factory is None and factory_providers == []
     else:
-        [provider] = registered
-        assert isinstance(provider, FactoryInstructionsProvider)
+        [provider] = factory_providers
         assert provider._runtime is app.state.factory
     envelope = json.loads(body)[SESSION_INIT_PAYLOAD_KEY]
     text = envelope.pop("session_instructions", None)
@@ -150,10 +193,16 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             mandate_block("Ship weekly."),
             identity_block("Reviewer", "Review every PR."),
             TICKET_WORK_INSTRUCTIONS,
+            DEFAULT_HELPERS,
         )
     )
-    enabled = server in {"factory", "allowlisted-owner"}
-    assert text == (expected if enabled else None if server == "no-factory" else "")
+    if empty_lead:
+        expected = "\n\n".join(
+            (UNTRUSTED_INPUT_NOTICE, identity_block("Lead", ""), LEAD_SKILL, DEFAULT_HELPERS)
+        )
+        assert dispatch in " ".join(text.split())
+    enabled = server in {"factory", "allowlisted-owner", "factory-empty-lead"}
+    assert text == (expected if enabled else "")
     if server == "flag-off":
         # No Factory or project table is read, and no Factory store is even opened.
         tables = (*FACTORY_TABLES, "beta_factory", "projects")
@@ -162,11 +211,26 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
 
     # The runner keeps the text from each init. A Factory session's earlier text is
     # replaced, or cleared with the flag off, so that launch matches a provider-less one.
-    if server != "no-factory":
-        runner_instructions.remember_session_instructions(conversation.id, "Earlier text.")
+    runner_instructions.remember_session_instructions(conversation.id, "Earlier text.")
     parsed = parse_runner_session_init_envelope(json.loads(body))
     assert parsed is not None
     runner_instructions.remember_session_instructions(conversation.id, parsed.session_instructions)
     launch = await _launch_text(conversation.id)
     provider_less = await _launch_text("conv_never_initialized")
     assert launch == (f"{provider_less}\n\n{expected}" if enabled else provider_less)
+
+
+async def test_the_factory_provider_reads_the_spaces_gate_at_each_use(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app = _app(db_uri, tmp_path, "factory")
+    async with app.router.lifespan_context(app):
+        [provider] = [
+            p
+            for p in session_instructions._providers
+            if isinstance(p, FactoryInstructionsProvider)
+        ]
+        app.state.spaces_available = lambda: True
+        assert provider._spaces_on() is True
+        app.state.spaces_available = lambda: False
+        assert provider._spaces_on() is False

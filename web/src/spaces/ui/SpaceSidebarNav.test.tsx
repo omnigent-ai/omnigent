@@ -1,18 +1,39 @@
-import { fireEvent, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { QueryClient } from "@tanstack/react-query";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useMemo } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Conversation } from "@/hooks/useConversations";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { resetReadStateForTests, seedRunUnreadBaseline } from "@/hooks/useUnseenConversations";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
-import { getSpaceShelf } from "@/spaces/api/spaceApi";
+import {
+  noteSpaceHandoffCover,
+  resetSpaceRailRequests,
+  setFullScreenSpace,
+} from "@/lib/spaceRailTabs";
+import { getSpaceSession, getSpaceShelf, linkSpaceToSession } from "@/spaces/api/spaceApi";
+import { openSpaceInSession } from "@/spaces/host/spaceSession";
 import { SpaceSidebarNav } from "./SpaceSidebarNav";
+import { spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
 import { renderWithSpaces } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   getSpaceShelf: vi.fn(),
+  getSpaceSession: vi.fn(),
+  linkSpaceToSession: vi.fn(),
 }));
 
-afterEach(() => vi.clearAllMocks());
+beforeEach(() => {
+  vi.mocked(getSpaceSession).mockResolvedValue(null);
+});
+afterEach(() => {
+  vi.clearAllMocks();
+  resetSpaceRailRequests();
+  resetReadStateForTests();
+});
 
 describe("Space in the sidebar", () => {
   it("lists the viewer's pinned spaces under Space, each opening full screen with the sidebar kept", async () => {
@@ -46,5 +67,215 @@ describe("Space in the sidebar", () => {
     renderWithSpaces(<SpaceSidebarNav active={false} />, { info: SERVER_INFO_OFFLINE_FALLBACK });
     expect(screen.queryByRole("link", { name: "Spaces" })).toBeNull();
     expect(getSpaceShelf).not.toHaveBeenCalled();
+    expect(getSpaceSession).not.toHaveBeenCalled();
+  });
+
+  describe("a pinned space's session state", () => {
+    const session = (fields: Partial<Conversation>) =>
+      ({
+        id: "session-1",
+        title: "Launch board session",
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+        status: "idle",
+        ...fields,
+      }) as Conversation;
+    function Sidebar({ rows }: { rows: Conversation[] }) {
+      const sidebar = useMemo(() => ({ loadedRows: rows }) as never, [rows]);
+      return (
+        <SidebarDataContext.Provider value={sidebar}>
+          <SpaceSidebarNav active={false} />
+        </SidebarDataContext.Provider>
+      );
+    }
+    const withRows = (rows: Conversation[], path = "/") =>
+      renderWithSpaces(<Sidebar rows={rows} />, { path });
+    // The row has read its space's session: a missing badge is then an answer, not a wait.
+    const sessionKnown = (queryClient: QueryClient) =>
+      waitFor(() => expect(queryClient.getQueryData(spaceSessionKey("board"))).toBe("session-1"));
+    const stateOf = async (name: string) => {
+      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      const row = within(pinned).getByRole("link", { name }).closest("li") as HTMLElement;
+      return within(row).queryByTestId("session-state-badge");
+    };
+
+    beforeEach(() => {
+      vi.mocked(getSpaceShelf).mockResolvedValue({
+        pinned: [
+          { id: "board", name: "Launch board" },
+          { id: "kpi", name: "KPI story" },
+        ],
+        hasOwned: true,
+      });
+      vi.mocked(getSpaceSession).mockImplementation(async (spaceId) =>
+        spaceId === "board" ? "session-1" : null,
+      );
+    });
+
+    it("ends the row with its space session's state, as the session's own row does", async () => {
+      withRows([session({ status: "running" })]);
+
+      await waitFor(async () =>
+        expect(await stateOf("Launch board")).toHaveAttribute("data-state", "running"),
+      );
+      // The link is still named by the space alone.
+      expect(screen.getByRole("link", { name: "Launch board" })).toBeInTheDocument();
+      // A space with no session shows nothing.
+      expect(await stateOf("KPI story")).toBeNull();
+    });
+
+    it("shows a session waiting for an answer as the tag a session's row shows", async () => {
+      withRows([session({ pending_elicitations_count: 2 })]);
+
+      await waitFor(async () =>
+        expect(await stateOf("Launch board")).toHaveAttribute("data-state", "awaiting"),
+      );
+      expect(screen.getByTestId("pinned-space-session-state")).toHaveAttribute(
+        "data-marker",
+        "tag",
+      );
+    });
+
+    it("shows nothing for an idle session, or one the sidebar has not loaded", async () => {
+      const idle = withRows([session({ status: "idle" })]);
+      await sessionKnown(idle.queryClient);
+      expect(await stateOf("Launch board")).toBeNull();
+      idle.unmount();
+
+      const unloaded = withRows([session({ id: "another-session", status: "running" })]);
+      await sessionKnown(unloaded.queryClient);
+      expect(await stateOf("Launch board")).toBeNull();
+    });
+
+    it("counts the session's new messages as unseen only while its chat is off screen", async () => {
+      // Updated after it was last seen: the session has output the viewer hasn't read.
+      seedRunUnreadBaseline("session-1", 1_700_000_100);
+      const unread = session({ updated_at: 1_700_000_100 });
+      const unseen = () =>
+        waitFor(async () =>
+          expect(await stateOf("Launch board")).toHaveAttribute("data-state", "unseen"),
+        );
+      // On the session's own page its chat shows, and the messages are being read.
+      const view = withRows([unread], "/c/session-1");
+      await sessionKnown(view.queryClient);
+      expect(await stateOf("Launch board")).toBeNull();
+
+      // A space filling the screen covers the chat: the messages go unseen.
+      act(() => setFullScreenSpace("board"));
+      await unseen();
+      act(() => setFullScreenSpace(null));
+      await waitFor(async () => expect(await stateOf("Launch board")).toBeNull());
+
+      // So does the space that started the session, until the session shows it itself.
+      act(() => noteSpaceHandoffCover("session-1"));
+      await unseen();
+      view.unmount();
+    });
+
+    it("counts them as unseen on a link that opens a space full screen, before it has", async () => {
+      seedRunUnreadBaseline("session-1", 1_700_000_100);
+      const view = withRows([session({ updated_at: 1_700_000_100 })], "/c/session-1?space=board");
+      await sessionKnown(view.queryClient);
+      await waitFor(async () =>
+        expect(await stateOf("Launch board")).toHaveAttribute("data-state", "unseen"),
+      );
+    });
+
+    it("keeps what it reads after the space is shown to a session over a lookup asked before it", async () => {
+      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+      let answerFirstLookup: (sessionId: string | null) => void = () => {};
+      let lookups = 0;
+      vi.mocked(getSpaceSession).mockImplementation((spaceId) => {
+        if (spaceId !== "kpi") return Promise.resolve(null);
+        lookups += 1;
+        return lookups === 1
+          ? new Promise((resolve) => {
+              answerFirstLookup = resolve;
+            })
+          : Promise.resolve("session-2");
+      });
+      withRows([session({ id: "session-2", status: "running" })]);
+      await waitFor(() => expect(lookups).toBe(1));
+
+      await act(() => openSpaceInSession("kpi", "session-2", () => {}));
+      await waitFor(async () =>
+        expect(await stateOf("KPI story")).toHaveAttribute("data-state", "running"),
+      );
+
+      // The row's first lookup answers last, with what was true before the show.
+      await act(async () => {
+        answerFirstLookup(null);
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(await stateOf("KPI story")).toHaveAttribute("data-state", "running");
+    });
+
+    it("does not read again when the space is shown beside the session it already has", async () => {
+      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+      const view = withRows([session({ status: "running" })]);
+      await sessionKnown(view.queryClient);
+      const reads = vi.mocked(getSpaceSession).mock.calls.length;
+
+      await act(async () => {
+        await openSpaceInSession("board", "session-1", () => {});
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+
+      expect(getSpaceSession).toHaveBeenCalledTimes(reads);
+      expect(await stateOf("Launch board")).toHaveAttribute("data-state", "running");
+    });
+
+    it("does not read the space's session again when the space is hidden from a session", async () => {
+      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+      function Hide() {
+        const hide = useShowSpaceInSession();
+        return (
+          <button
+            type="button"
+            onClick={() => hide.mutate({ spaceId: "board", sessionId: "session-1", shown: false })}
+          >
+            Hide
+          </button>
+        );
+      }
+      const view = renderWithSpaces(
+        <>
+          <SpaceSidebarNav active={false} />
+          <Hide />
+        </>,
+      );
+      await sessionKnown(view.queryClient);
+      const reads = vi.mocked(getSpaceSession).mock.calls.length;
+
+      fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+      await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalled());
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+
+      expect(getSpaceSession).toHaveBeenCalledTimes(reads);
+    });
+
+    it("reads the space's session again once the space is shown beside a session to take its actions", async () => {
+      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+      withRows([session({ id: "session-2", status: "running" })]);
+      await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("kpi", expect.anything()));
+      expect(await stateOf("KPI story")).toBeNull();
+
+      vi.mocked(getSpaceSession).mockImplementation(async (spaceId) =>
+        spaceId === "kpi" ? "session-2" : null,
+      );
+      await act(() => openSpaceInSession("kpi", "session-2", () => {}));
+
+      await waitFor(async () =>
+        expect(await stateOf("KPI story")).toHaveAttribute("data-state", "running"),
+      );
+    });
   });
 });

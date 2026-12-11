@@ -1,6 +1,6 @@
 # Automation sharing
 
-An automation's owner can share it with users and groups at Read access. Each
+An automation's owner can share it with users and groups as Viewers. Each
 run's session is then shared with them, and a continue-session automation keeps
 its one session's sharing in step with the automation's list. The session's own
 share dialog warns its owner when an automation manages that session's sharing.
@@ -12,7 +12,7 @@ runs' sessions in their own Omnigent Automation folder.
 - `share-action`: Share appears on an automation's detail page and in its row's
   ⋯ and right-click menus only when the server advertises
   `scheduled_task_sharing`, the server is not single-user, and the viewer owns
-  the automation.
+  the automation. The server refuses sharing a Factory manager, even with Factory off.
 - `share-dialog`: Share opens the same dialog as session sharing, titled Share
   this automation. It lists grantees by display name, with the user or group ID
   beside a name that differs, and adds or removes one at a time. Loading and
@@ -20,8 +20,8 @@ runs' sessions in their own Omnigent Automation folder.
 - `load-error`: when the grants list fails to load, the automation and session
   dialogs say they couldn't load who has access, with the server's message,
   instead of No grants yet.
-- `read-only`: Read is the only level. Rows and the add form show a fixed Read,
-  with no level picker.
+- `read-only`: Viewer is the only role. Rows and the add form show a fixed
+  Viewer, with no role picker.
 - `no-public`: there is no General access, Copy link or Open in mobile app.
 - `refusals`: the server's message appears under the form when it refuses a
   grant (the owner, `__public__` or a reserved ID; a sharing-policy refusal) or a
@@ -68,7 +68,8 @@ runs' sessions in their own Omnigent Automation folder.
   copy is paused like the original.). A copy of a finite schedule with no runs
   left says so (Its schedule has no runs left.); otherwise the toast says to pause
   or delete the original so they don't both run. A refused clone shows the
-  server's reason in a toast and stays put.
+  server's reason in a toast and stays put. Factory managers cannot be cloned,
+  even with Factory off.
 - `palette-automation-list`: with `quick_pick_palette` on (off by default), the
   Automations list offers its actions in ⌘K on Your automations: New automation…,
   an Automations filter setting (All, Active, Paused) while the filter tabs show,
@@ -91,8 +92,9 @@ runs' sessions in their own Omnigent Automation folder.
   details, approvals, unread dots, tasks or pull requests. The owner's host
   reads The owner's host, the Project field is hidden, and Starts from names no
   session.
-- `sidebar-folder`: in the sidebar's All sessions and My sessions views (and
-  Archived), another user's run session shared with the viewer, or a session
+- `sidebar-folder`: with Archived off and Owner → Me selected (alone or with
+  Others), or with Archived on and both owners selected, another user's run
+  session shared with the viewer, or a session
   launched from a run's session tree, sits in the viewer's Omnigent Automation
   folder instead of Shared with me, wherever its owner filed it. Its row stays
   on one line with the people icon owners see on a shared session; hovering it
@@ -101,9 +103,9 @@ runs' sessions in their own Omnigent Automation folder.
   new project would go (by name, or last under a manual order) without creating
   one: it has no project menu or New session button, takes no drops and can't be
   dragged. The viewer's first own automation creates the project, which takes
-  its place. My sessions lists no other shared session, and a pinned run stays
-  in Pinned. The Shared with me filter lists every shared session flat. Grouped
-  views have no folders, so grouped My sessions leaves the runs out. Shared runs
+  its place. Owner → Me alone lists no other shared session, and a pinned run stays
+  in Pinned. Owner → Others alone lists every shared session flat. Grouped
+  views have no folders, so grouped Me alone leaves the runs out. Shared runs
   can't be moved to a project.
 - `palette-automation-actions`: with `quick_pick_palette` on (off by default),
   an automation's page lists its header actions in ⌘K: Run automation now
@@ -115,6 +117,12 @@ runs' sessions in their own Omnigent Automation folder.
   only where sharing applies. Delete stays on its button, which deletes without
   asking (`web/src/components/scheduled/AutomationPaletteCommands.test.tsx`,
   `tests/e2e_ui/scheduled/test_quick_pick_automation_commands.py`).
+  Factory Slack watchers are an exception: list actions for the current watcher
+  or a displaced watcher awaiting cleanup open read-only details. Editing, sharing,
+  deletion and state changes stay unavailable there; use Connections to manage
+  the link. An ordinary or unbound task keeps its usual palette actions. The stored
+  watcher ownership journey in `web/src/projectHome/FactorySmokeJourneys.test.tsx`
+  covers this distinction.
 
 ## How to get to it (user POV)
 
@@ -135,8 +143,8 @@ runs' sessions in their own Omnigent Automation folder.
 - **Shared with me:** as someone an automation is shared with, open Automations
   and the Shared with me tab, or follow `/tasks?view=shared`. Select a card to
   open its read-only page.
-- **Sidebar folder:** as that person, choose All sessions or My sessions in the
-  sidebar's filter menu and expand Omnigent Automation.
+- **Sidebar folder:** as that person, select Me in the sidebar's Owner menu
+  (alone or with Others) and expand Omnigent Automation.
 - **Mobile web / managed embedded:** the same page, row menu and dialog, under the
   host's mount path.
 - **⌘K on the list:** with `quick_pick_palette` on, open Automations, press
@@ -188,7 +196,7 @@ uses, because the session Share button is disabled on a local server.
   the creation time a clone keeps. Run
   them with plain `uv run --no-sync pytest`.
 - **Detail page and row menu, manually:** as alice, open an automation you own
-  and choose Share. Add bob: he appears with Read, and the dialog offers no level
+  and choose Share. Add bob: he appears as Viewer, and the dialog offers no role
   picker or General access. Add `__public__`: the refusal appears under the form.
   Remove bob. Repeat from the row's ⋯ menu and right-click menu. With sharing off
   (`OMNIGENT_SHARING_MODE=off`), Share is disabled with its tooltip in both places.
@@ -202,9 +210,9 @@ uses, because the session Share button is disabled on a local server.
   bob, open Automations → Shared with me: the card says Shared by alice, and
   its menu's actions are disabled with their tooltips. Open it: the page is
   read-only with the run listed, without the session cost alice's page shows.
-  In the sidebar, choose All sessions: the run's session is in Omnigent
+  In the sidebar, select both Me and Others under Owner: the run's session is in Omnigent
   Automation with alice on its row, and bob, who has no such project, sees the
-  folder anyway. Choose My sessions: the run stays in that folder, and no other
+  folder anyway. Uncheck Others under Owner: the run stays in that folder, and no other
   session alice shared lists. Fork that session as bob: the fork is bob's own
   and lists with his sessions. Remove bob from the automation: the automation
   leaves his list and its page shows not found.
@@ -236,10 +244,10 @@ uses, because the session Share button is disabled on a local server.
   store has no groups, so a grant to a group reaches nobody there.
 - The sidebar only places shared runs it has loaded: the Omnigent Automation
   folder's own page fetch is the viewer's sessions, so shared runs further down
-  the All sessions list appear as it loads. My sessions fetches nothing for
+  list with Me and Others selected appear as it loads. Me alone fetches nothing for
   them: it places runs from the shared sessions already loaded for the inbox,
   and pages only the viewer's own. An embedding host that sets
-  `inboxIncludesShared: false` loads none there, so My sessions shows none.
+  `inboxIncludesShared: false` loads none there, so Me alone shows none.
 - Only a permission store that cannot keep some automation's grants reports
   `shareable: false`. The built-in stores never do, so `legacy-automation` appears
   only on deployments with such a store and is covered by the component tests.

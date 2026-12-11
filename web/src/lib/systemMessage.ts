@@ -78,7 +78,7 @@ const TASK_RE = /^task (\S+) \((tool|sub_agent|client_tool)\) (completed|failed|
 const TIMER_RE = /^timer (\S+) fired$/;
 const TERMINAL_RE = /^terminal (\S+) is idle$/;
 const SUBAGENT_WAKE_RE =
-  /^sub-agent .+ finished \((completed|failed|cancelled)\) — \d+ results? waiting in inbox\. Call sys_read_inbox to collect\.$/;
+  /^sub-agent .+ finished \((completed|failed|cancelled)\) — (?:\d+ )?results? waiting in inbox\. Call sys_read_inbox to collect\.$/;
 
 // Claude Code's background-task wake, re-labelled by the client from the raw
 // `<task-notification>` block the CLI injects (see `claudeTaskNotificationMarker`).
@@ -288,7 +288,7 @@ const AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n";
 
 // The opening of a note that starts with its run time, as unattended_run_note sends it.
 const AUTOMATION_CONTEXT_OPENING =
-  /\n\n<omnigent-automation-context>\n(?:Run time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n)?$/;
+  /\n\n<omnigent-automation-context>\n(?:(?:Run time|Scheduled occurrence time): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n)?$/;
 
 /** Hide only a canonical suffix; arbitrary text inside matching tags stays visible. */
 export function stripAutomationContext(text: string): string {

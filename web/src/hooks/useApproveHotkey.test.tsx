@@ -407,6 +407,20 @@ describe("useApproveHotkey Esc", () => {
     }
   });
 
+  it("leaves Escape to a panel covering an inert one, as a tool covering a ticket's chat", () => {
+    blocks = [pending];
+    renderHook(() => useApproveHotkey(true));
+    document.body.innerHTML =
+      '<aside data-escape-owner="" inert><button>Covered</button></aside>' +
+      '<section data-escape-owner=""><button>Team</button></section>';
+    pressEscapeFrom(screen.getByRole("button", { name: "Team" }));
+    expect(submitApproval).not.toHaveBeenCalled();
+    // The inert panel alone doesn't hold Escape, so without the covering owner it declines.
+    document.querySelector("section")!.removeAttribute("data-escape-owner");
+    pressEscapeFrom(screen.getByRole("button", { name: "Team" }));
+    expect(submitApproval).toHaveBeenCalledWith("e1", "decline");
+  });
+
   it("embedded, declines only for Escape pressed inside the app", () => {
     blocks = [pending];
     embedded = true;

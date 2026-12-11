@@ -434,7 +434,14 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                 str(client.base_url).rstrip("/"),
                 harness="antigravity",
                 instructions="Begin every reply with AGY-STARTUP.",
-                metadata={"host_id": host["host_id"], "workspace": str(workspace)},
+                metadata={
+                    "host_id": host["host_id"],
+                    "workspace": str(workspace),
+                    "terminal_launch_args": [
+                        "--settings",
+                        json.dumps({"trustedWorkspaces": [str(workspace.resolve())]}),
+                    ],
+                },
             )
             session_id = created["session_id"]
             agent_id = created["agent_id"]

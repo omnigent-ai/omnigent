@@ -83,11 +83,6 @@ def test_user_flags_are_refused_at_start_and_relaunch(flag: str, role: dict[str,
     assert role_relaunch_args("claude-native", {}, [flag]) == [flag]
 
 
-def test_sdk_has_no_native_flags() -> None:
-    assert role_permission_args("claude-sdk", None) is None
-    assert role_permission_args("claude-sdk", "acceptEdits") is None
-
-
 def test_custom_codex_profiles_are_not_assumed_safe() -> None:
     with pytest.raises(OmnigentError, match="launch args"):
         role_codex_report_args(

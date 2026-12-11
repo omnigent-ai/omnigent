@@ -64,6 +64,8 @@ def literal(text: str) -> KeyPart:
 GIT_SHA = external_id("git_sha", "[0-9a-f]{40}", "0123456789abcdef0123456789abcdef01234567")
 SLACK_ID = external_id("slack_id", "[A-Z0-9]{1,32}", "C0123456789")
 SLACK_TS = external_id("slack_ts", r"[0-9]{1,12}\.[0-9]{1,8}", "1700000000.000100")
+#: Top-level hourly reply markers use this non-numeric thread component, never a Slack timestamp.
+SLACK_TOP_LEVEL = "top-level"
 #: A session id in its public form, kept as an opaque token and never parsed.
 SESSION_ID = external_id("session_id", "[0-9A-Za-z_-]{1,64}", "0e5d2c9a7b8f4e3d9c1a2b3c4d5e6f70")
 
@@ -134,6 +136,10 @@ class HeldBy:
         return f"{self.kind}.{self.key_field}"
 
 
+#: Most documents one project keeps across its kinds.
+PROJECT_DOC_CAP = 50_000
+
+
 @dataclass(frozen=True)
 class DocKind:
     """A document kind.
@@ -149,6 +155,8 @@ class DocKind:
     :param burst: Per-pod token-bucket size.
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
+    :param project_total_cap: Shared total allowed when this kind inserts a new key.
+        Build rows stop at 40,000 so ordinary writes retain headroom.
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
@@ -162,6 +170,7 @@ class DocKind:
     burst: int = 20
     ttl_days: int | None = None
     held_by: HeldBy | None = None
+    project_total_cap: int = PROJECT_DOC_CAP
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -210,7 +219,14 @@ DOC_KINDS: dict[str, DocKind] = {
     # Rebuilt from ticket events: ticket, then position.
     "stage_moves": DocKind(code=102, cap=20_000, key=key_format(ID, REVISION)),
     # Keyed by the sha256 of the PR's canonical URL; the URL is in the payload.
-    "merged_prs": DocKind(code=103, cap=2_000, key=key_format(HASH)),
+    "merged_prs": DocKind(
+        code=103,
+        cap=4_000,
+        key=key_format(ID, HASH),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
     # A project's link to one Slack channel; its payload names the channel.
     "slack_binding": DocKind(code=105, cap=50, key=key_format(ID)),
@@ -223,6 +239,7 @@ DOC_KINDS: dict[str, DocKind] = {
         key=one_of(
             key_format(literal("r"), REPLY_ID),
             key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
+            key_format(HOUR, SLACK_ID, literal(SLACK_TOP_LEVEL), REPLY_ID),
         ),
         ttl_days=30,
     ),
@@ -249,6 +266,54 @@ DOC_KINDS: dict[str, DocKind] = {
     # One rolling read window per source project, retained through a short outage.
     "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
     "ticket_intake_window": DocKind(code=116, cap=500, key=key_format(ID), ttl_days=2),
+    "spend_attribution": DocKind(
+        code=117,
+        cap=20_000,
+        key=one_of(
+            key_format(ID, literal("r"), ID),
+            key_format(ID, literal("r"), literal("orchestrator")),
+            key_format(ID, literal("t"), ID),
+            key_format(
+                ID,
+                literal("a"),
+                external_id("session_id", "[0-9A-Za-z_-]{1,53}", SESSION_ID.example),
+                DAY,
+                ID,
+            ),
+            key_format(
+                ID,
+                literal("l"),
+                external_id("session_id", "[0-9A-Za-z_-]{1,60}", SESSION_ID.example),
+                ID,
+            ),
+            key_format(ID, literal("a"), literal("i"), ID, DAY, ID),
+            key_format(ID, literal("l"), literal("i"), ID, ID),
+            key_format(ID, literal("c"), ID),
+            key_format(ID, literal("s"), DAY, SESSION_ID),
+        ),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
+    "spend_attribution_head": DocKind(
+        code=118,
+        cap=3,
+        key=key_format(external_id("days", r"[1-9][0-9]?|[1-3][0-9]{2}|400", "30")),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
+    "merged_prs_cursor": DocKind(
+        code=120, cap=2_000, key=key_format(HASH), writes_per_second=10, burst=50, ttl_days=1
+    ),
+    "merged_prs_staging": DocKind(
+        code=119,
+        cap=2_000,
+        key=key_format(ID, ID, HASH),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
 }
 
 

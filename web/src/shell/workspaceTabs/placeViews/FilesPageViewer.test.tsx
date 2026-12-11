@@ -230,8 +230,8 @@ describe("FilesPageViewer", () => {
       "Copy link to file",
       "Download file",
       "Sticky scroll",
-      "Go to File in Workspace…",
-      "Search Text in Workspace…",
+      "Go to file in workspace…",
+      "Search text in workspace…",
     ]);
     expect(captured.editor!.searchOpen).toBe(false);
     await userEvent.click(within(menu).getByRole("menuitem", { name: "Find in file" }));
@@ -293,16 +293,16 @@ describe("FilesPageViewer", () => {
     renderViewer("src/a.ts", { data: file("src/a.ts", "x") });
     await userEvent.click(screen.getByRole("button", { name: "File actions" }));
     expect(screen.getByRole("menuitem", { name: "Find in file" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Go to File in Workspace…" })).toBeNull();
-    expect(screen.queryByRole("menuitem", { name: "Search Text in Workspace…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Go to file in workspace…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Search text in workspace…" })).toBeNull();
   });
 
   it("offers Go to File but not Search Text where the session's files can't be searched for text", async () => {
     useFileFinderStore.getState().setAvailableSession("conv_1");
     renderViewer("src/a.ts", { data: file("src/a.ts", "x") });
     await userEvent.click(screen.getByRole("button", { name: "File actions" }));
-    expect(screen.getByRole("menuitem", { name: "Go to File in Workspace…" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Search Text in Workspace…" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Go to file in workspace…" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Search text in workspace…" })).toBeNull();
   });
 
   it("opens a finder from File actions only once focus is back on ⋯", async () => {
@@ -321,8 +321,8 @@ describe("FilesPageViewer", () => {
       stop();
       expect(focusedOnRequest).toBe(trigger);
     };
-    await openFromMenu("Go to File in Workspace…", "files");
-    await openFromMenu("Search Text in Workspace…", "text");
+    await openFromMenu("Go to file in workspace…", "files");
+    await openFromMenu("Search text in workspace…", "text");
   });
 
   it("shows the editor's save status in the toolbar", () => {

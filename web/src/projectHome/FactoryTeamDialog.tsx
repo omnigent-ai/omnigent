@@ -1,12 +1,15 @@
-// A Factory project's Team: its mandate, its Lead and its roles with their
-// instructions for this project, and the owner's way into each role's session.
+// A Factory project's Team: its Lead and its roles with their instructions for this
+// project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PlusIcon, UsersIcon } from "lucide-react";
+import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
+import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
+import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -19,6 +22,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
   LEAD_IDENTITY_ID,
+  FACTORY_REVIEWERS_MAX,
   createIdentity,
   deleteIdentity,
   factoryKeys,
@@ -26,19 +30,25 @@ import {
   restoreIdentity,
   retireIdentity,
   startIdentitySession,
+  stopIdentitySession,
   updateIdentity,
-  updateMandate,
   setFactoryRouter,
   setFactoryReviewer,
+  setFactoryReviewers,
   writeErrorMessage,
-  type FactorySettings,
   type IdentityEdit,
   type IdentityPage,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
+import { getCliServerUrl } from "@/lib/host";
+import { ConnectHostInstructions } from "@/shell/NewChatDialog";
 import { cn } from "@/lib/utils";
+import { FactoryAvatar } from "./FactoryAvatar";
+import { personName } from "./factoryTicketLabels";
+import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
 import {
   APPROVAL_SKIPPING_MODES,
   IdentitySessionSettings,
@@ -46,22 +56,77 @@ import {
   normalizedOverrides,
   type SessionOverrides,
 } from "./FactoryIdentitySettings";
+import { FactoryIdentityPlacement } from "./FactoryIdentityPlacement";
 
 /** Character caps; the server also validates UTF-8 byte and storage limits. */
 const NAME_MAX_CHARS = 60;
-const INSTRUCTIONS_MAX_CHARS = 8_000;
-const MANDATE_MAX_CHARS = 32_000;
 const RETIRE_REASON_MAX_CHARS = 200;
+/** The server's cap on a role's instructions, in UTF-8 bytes once trimmed. */
+const INSTRUCTIONS_MAX_BYTES = 8_000;
+/** The identity routes also cap the untrimmed text at this many characters. */
+const INSTRUCTIONS_MAX_CHARS = 8_000;
+// Show the size once the instructions near their limit.
+const INSTRUCTIONS_BYTES_SHOWN_FROM = Math.floor(INSTRUCTIONS_MAX_BYTES * 0.8);
 
-/** Shown once the mandate or a role's instructions are saved. */
+const encoder = new TextEncoder();
+
+// The whitespace Python's str.strip() removes, which the server strips before counting.
+// It differs from String.trim(): it includes U+001C–U+001F and U+0085 but not U+FEFF.
+const SERVER_WHITESPACE =
+  "[\\t\\n\\v\\f\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+const SERVER_TRIM = new RegExp(`^${SERVER_WHITESPACE}+|${SERVER_WHITESPACE}+$`, "g");
+
+function instructionBytes(text: string): number {
+  return encoder.encode(text.replace(SERVER_TRIM, "")).length;
+}
+
+/** Whether the server refuses *text* as a role's instructions: too many trimmed bytes or characters. */
+function instructionsTooLong(text: string): boolean {
+  return instructionBytes(text) > INSTRUCTIONS_MAX_BYTES || text.length > INSTRUCTIONS_MAX_CHARS;
+}
+
+interface RoleTemplate {
+  name: string;
+  instructions: string;
+}
+
+/** Starting points for a new team member; each prefills its name and instructions. */
+export const ROLE_TEMPLATES: readonly RoleTemplate[] = [
+  {
+    name: "Reviewer",
+    instructions:
+      "You are the code reviewer. Review each change for correctness, regressions and missing tests before it lands. Lead every comment with the exact commit you reviewed, separate blocking findings from suggestions, and approve only what you checked yourself.",
+  },
+  {
+    name: "Designer",
+    instructions:
+      "You are the product designer. Own how the product looks and feels: layouts, wording, states and accessibility. Turn requests into clear UI decisions, show before and after, and keep new screens consistent with the existing ones.",
+  },
+  {
+    name: "PM",
+    instructions:
+      "You are the product manager. Own scope, priorities and acceptance criteria. Turn requests into small, well-defined tickets with a clear done-when, keep the board ordered, and ask people for decisions only when they're really theirs to make. Write tickets, not code.",
+  },
+  {
+    name: "Engineer",
+    instructions:
+      "You are a software engineer. Take assigned tickets from plan to a tested, reviewable commit. Keep changes focused, run the relevant tests, and explain what changed and how you checked it when you hand off for review.",
+  },
+];
+
+/** Clears whatever a role template filled in, keeping the agent and session settings. */
+const BLANK_TEMPLATE: RoleTemplate = { name: "", instructions: "" };
+
+/** Shown once a role's instructions are saved. */
 export const SNAPSHOT_NOTE =
   "Saved. Running sessions keep their current instructions until they’re restarted.";
 /** Shown once only a role's session settings are saved. */
 export const SETTINGS_NOTE =
   "Saved. Running sessions keep their current settings until they’re restarted.";
 
-const MANDATE = "mandate";
 const NEW_ROLE = "new";
+/** As `initialSelection`, opens the dialog on Routing, where the router and reviewers are set. */
+export const TEAM_ROUTING = "routing";
 
 /** Ownership comes from the caller's own project listing, never their share level. */
 export interface TeamAccess {
@@ -73,81 +138,72 @@ export function teamAccess(owner: boolean, level: number): TeamAccess {
   return { owner, canManage: owner || level >= LEVEL_MANAGE };
 }
 
-/** Opens the project's Team. */
-export function FactoryTeamButton({
-  projectId,
-  projectName,
-  settings,
-  access,
-}: {
-  projectId: string;
-  projectName: string;
-  settings: FactorySettings;
-  access: TeamAccess;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-        <UsersIcon /> Team
-      </Button>
-      {open && (
-        <FactoryTeamDialog
-          projectId={projectId}
-          projectName={projectName}
-          settings={settings}
-          access={access}
-          onClose={() => setOpen(false)}
-        />
-      )}
-    </>
-  );
-}
-
 export function FactoryTeamDialog({
   projectId,
   projectName,
-  settings,
   access,
+  betaAvailable = false,
+  initialSelection = LEAD_IDENTITY_ID,
+  reviewWorkflow,
   onClose,
 }: {
   projectId: string;
   projectName: string;
-  settings: FactorySettings;
   access: TeamAccess;
+  /** Role KPIs are a beta feature: without it the dialog never asks for them. */
+  betaAvailable?: boolean;
+  /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
+  initialSelection?: string;
+  /** Whether this project has an automatic review handoff stage. */
+  reviewWorkflow: boolean;
   onClose: () => void;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
-  // The mandate, the new-role form, or an identity's id.
-  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  // The new-member form or an identity's id; Routing opens over it without closing it.
+  const [selected, setSelected] = useState<string>(initialSelection);
+  const [routingOpen, setRoutingOpen] = useState(initialSelection === TEAM_ROUTING);
+  const select = (id: string) => {
+    setSelected(id);
+    setRoutingOpen(false);
+  };
+  const retiredLabel = useId();
+  const routingLabel = useId();
   const all = identities.data?.data ?? [];
   const lead = all.find((identity) => identity.is_lead);
   const agentSelectionSupported =
     all.length > 0 &&
     all.every((identity) => identity.agent_id === null || typeof identity.agent_id === "string");
-  const reviewerSupported =
-    identities.data?.reviewer_identity_id === null ||
-    typeof identities.data?.reviewer_identity_id === "string";
-  const roles = all.filter((identity) => !identity.is_lead);
-  const current = all.find((identity) => identity.id === selected);
-  // A missing selection falls back to the mandate.
-  let pane = MANDATE;
-  if (selected === NEW_ROLE && access.canManage) pane = NEW_ROLE;
-  else if (current !== undefined) pane = current.id;
+  const reviewerSupported = reviewerAssignmentSupported(identities.data);
+  const roles = all.filter((identity) => !identity.is_lead && !identity.retired);
+  const retired = all.filter((identity) => !identity.is_lead && identity.retired);
+  // A missing selection, such as a deleted role, falls back to the Lead.
+  const current = all.find((identity) => identity.id === selected) ?? lead;
+  const editorPane = selected === NEW_ROLE && access.canManage ? NEW_ROLE : current?.id;
+  const pane = routingOpen ? TEAM_ROUTING : editorPane;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
         className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl"
         data-testid="factory-team-dialog"
+        // Opened on Routing to choose a reviewer, the dialog starts at the reviewer picker.
+        onOpenAutoFocus={(event) => {
+          if (initialSelection !== TEAM_ROUTING) return;
+          const picker = (event.currentTarget as HTMLElement).querySelector<HTMLSelectElement>(
+            "[data-reviewer-picker]:not(:disabled)",
+          );
+          if (!picker) return;
+          event.preventDefault();
+          picker.focus();
+        }}
       >
         <DialogHeader>
           <DialogTitle>Team</DialogTitle>
           <DialogDescription>
-            The roles that work in <span className="font-medium">{projectName}</span>, and the
-            mandate they all follow.
+            Add specialists to <span className="font-medium">{projectName}</span> and assign them
+            tickets from a ticket’s Assignee picker.
           </DialogDescription>
         </DialogHeader>
         {identities.isError && identities.data !== undefined && (
@@ -172,60 +228,106 @@ export function FactoryTeamDialog({
         {identities.data !== undefined && (
           <div className="flex flex-col gap-4 sm:flex-row">
             <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 sm:w-48">
-              <TeamNavItem active={pane === MANDATE} onClick={() => setSelected(MANDATE)}>
-                Mandate
-              </TeamNavItem>
+              {access.canManage && (
+                <TeamNavItem active={pane === NEW_ROLE} onClick={() => select(NEW_ROLE)}>
+                  <PlusIcon /> New team member
+                </TeamNavItem>
+              )}
               {lead && (
-                <TeamNavItem active={pane === lead.id} onClick={() => setSelected(lead.id)}>
-                  {lead.name}
+                <TeamNavItem active={pane === lead.id} onClick={() => select(lead.id)}>
+                  <FactoryAvatar name={lead.name} colorKey={lead.id} />
+                  <span className="truncate">{lead.name}</span>
                 </TeamNavItem>
               )}
               {roles.map((identity) => (
                 <TeamNavItem
                   key={identity.id}
                   active={pane === identity.id}
-                  onClick={() => setSelected(identity.id)}
+                  onClick={() => select(identity.id)}
                 >
-                  <span className={cn("truncate", identity.retired && "text-muted-foreground")}>
-                    {identity.name}
-                  </span>
-                  {identity.retired && <span className="sr-only"> (retired)</span>}
+                  <FactoryAvatar name={identity.name} colorKey={identity.id} />
+                  <span className="truncate">{identity.name}</span>
                 </TeamNavItem>
               ))}
-              {access.canManage && (
-                <TeamNavItem active={pane === NEW_ROLE} onClick={() => setSelected(NEW_ROLE)}>
-                  <PlusIcon /> New role
-                </TeamNavItem>
+              {retired.length > 0 && (
+                <div
+                  role="group"
+                  aria-labelledby={retiredLabel}
+                  className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2"
+                >
+                  <span
+                    id={retiredLabel}
+                    className="px-2 text-xs font-medium text-muted-foreground"
+                  >
+                    Retired
+                  </span>
+                  {retired.map((identity) => (
+                    <RetiredNavItem
+                      key={identity.id}
+                      projectId={projectId}
+                      identity={identity}
+                      active={pane === identity.id}
+                      canRestore={access.canManage}
+                      onSelect={() => select(identity.id)}
+                    />
+                  ))}
+                </div>
               )}
+              <div className="mt-2 flex flex-col border-t border-border/60 pt-2">
+                <TeamNavItem active={pane === TEAM_ROUTING} onClick={() => setRoutingOpen(true)}>
+                  Routing
+                  <ChevronRightIcon className="ml-auto" />
+                </TeamNavItem>
+              </div>
             </nav>
             <div className="flex min-w-0 flex-1 flex-col gap-3">
-              <RoutingChoices
-                projectId={projectId}
-                identities={all}
-                access={access}
-                reviewerSupported={reviewerSupported}
-                reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
-              />
-              {pane === MANDATE && (
-                <MandateEditor projectId={projectId} settings={settings} access={access} />
-              )}
-              {pane === NEW_ROLE && (
-                <NewRoleForm
+              {/* Kept mounted while hidden, so a write's error outlives a visit elsewhere. */}
+              <section
+                aria-labelledby={routingLabel}
+                hidden={pane !== TEAM_ROUTING}
+                className={cn("flex flex-col gap-2", pane !== TEAM_ROUTING && "hidden")}
+              >
+                <h3 id={routingLabel} className="text-base font-medium">
+                  Routing
+                </h3>
+                <p className="text-sm text-muted-foreground">
+                  Who receives the board’s routed events, and who reviews changes.
+                </p>
+                <RoutingChoices
                   projectId={projectId}
-                  owner={access.owner}
-                  agentSelectionSupported={agentSelectionSupported}
-                  onCreated={setSelected}
-                />
-              )}
-              {pane !== MANDATE && pane !== NEW_ROLE && current && (
-                <IdentityPane
-                  key={current.id}
-                  projectId={projectId}
-                  identity={current}
+                  identities={all}
                   access={access}
-                  onDeleted={() => setSelected(MANDATE)}
+                  reviewerSupported={reviewerSupported}
+                  reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
+                  reviewerIdentityIds={identities.data.reviewer_identity_ids}
+                  reviewWorkflow={reviewWorkflow}
                 />
-              )}
+              </section>
+              {/* Kept mounted under Routing, so an unsaved draft survives a look at it. */}
+              <div
+                hidden={routingOpen}
+                className={cn("flex flex-col gap-3", routingOpen && "hidden")}
+              >
+                {editorPane === NEW_ROLE && (
+                  <NewMemberForm
+                    projectId={projectId}
+                    owner={access.owner}
+                    agentSelectionSupported={agentSelectionSupported}
+                    onCreated={select}
+                  />
+                )}
+                {editorPane !== NEW_ROLE && current && (
+                  <IdentityPane
+                    key={current.id}
+                    projectId={projectId}
+                    identity={current}
+                    access={access}
+                    betaAvailable={betaAvailable}
+                    leadSessionControls={identities.data.lead_session_controls === true}
+                    onDeleted={() => select(LEAD_IDENTITY_ID)}
+                  />
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -237,10 +339,14 @@ export function FactoryTeamDialog({
 function TeamNavItem({
   active,
   onClick,
+  className,
+  title,
   children,
 }: {
   active: boolean;
   onClick: () => void;
+  className?: string;
+  title?: string;
   children: ReactNode;
 }) {
   return (
@@ -248,12 +354,72 @@ function TeamNavItem({
       type="button"
       variant={active ? "secondary" : "ghost"}
       size="sm"
-      className="justify-start"
+      className={cn("justify-start", className)}
       aria-current={active ? "true" : undefined}
+      title={title}
       onClick={onClick}
     >
       {children}
     </Button>
+  );
+}
+
+/** A retired role in the nav: it still opens, and a Manager restores it in place. */
+function RetiredNavItem({
+  projectId,
+  identity,
+  active,
+  canRestore,
+  onSelect,
+}: {
+  projectId: string;
+  identity: ProjectIdentity;
+  active: boolean;
+  canRestore: boolean;
+  onSelect: () => void;
+}) {
+  const { refresh, cacheIdentity } = useTeamCache(projectId);
+  const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
+  const restore = useMutation({
+    mutationKey,
+    mutationFn: () => restoreIdentity(projectId, identity.id),
+    onSuccess: async (next) => {
+      cacheIdentity(next);
+      await refresh();
+    },
+  });
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center gap-1">
+        <TeamNavItem
+          active={active}
+          onClick={onSelect}
+          className="min-w-0 flex-1"
+          title={identity.retired?.reason}
+        >
+          <FactoryAvatar name={identity.name} colorKey={identity.id} className="opacity-60" />
+          <span className="truncate text-muted-foreground">{identity.name}</span>
+          <span className="sr-only"> (retired)</span>
+        </TeamNavItem>
+        {canRestore && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 shrink-0 px-2"
+            aria-label={`Restore ${identity.name}`}
+            loading={restore.isPending}
+            disabled={busy}
+            onClick={() => {
+              if (canStartWrite()) restore.mutate();
+            }}
+          >
+            Restore
+          </Button>
+        )}
+      </div>
+      <InlineError error={restore.error} />
+    </div>
   );
 }
 
@@ -285,7 +451,22 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-function useTeamCache(projectId: string) {
+export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
+const REVIEWER_EDIT_ACCESS_MESSAGE = "Only project owners and Managers can edit reviewers.";
+
+export function reviewerAssignmentSupported(page: IdentityPage | undefined): boolean {
+  return (
+    Array.isArray(page?.reviewer_identity_ids) ||
+    page?.reviewer_identity_id === null ||
+    typeof page?.reviewer_identity_id === "string"
+  );
+}
+
+export function reviewerEmptyStateText(reviewWorkflow: boolean): string {
+  return reviewWorkflow ? "No reviewer set" : "Project owner only";
+}
+
+export function useTeamCache(projectId: string) {
   const queryClient = useQueryClient();
   const queryKey = factoryKeys.identities(projectId);
   return {
@@ -314,90 +495,36 @@ function useTeamCache(projectId: string) {
             })),
           },
       ),
-    removeCachedIdentity: (identityId: string) =>
+    cacheReviewers: (identityIds: string[]) =>
       queryClient.setQueryData<IdentityPage>(
         queryKey,
-        (page) => page && { ...page, data: page.data.filter((item) => item.id !== identityId) },
+        (page) =>
+          page && {
+            ...page,
+            reviewer_identity_id: identityIds[0] ?? null,
+            reviewer_identity_ids: identityIds,
+            data: page.data.map((identity) => ({
+              ...identity,
+              reviewer: identityIds.includes(identity.id),
+            })),
+          },
       ),
+    removeCachedIdentity: (identityId: string) =>
+      queryClient.setQueryData<IdentityPage>(queryKey, (page) => {
+        if (!page) return page;
+        const reviewers = page.reviewer_identity_ids?.filter((id) => id !== identityId);
+        return {
+          ...page,
+          ...(reviewers !== undefined
+            ? { reviewer_identity_ids: reviewers, reviewer_identity_id: reviewers[0] ?? null }
+            : page.reviewer_identity_id === identityId && { reviewer_identity_id: null }),
+          data: page.data.filter((item) => item.id !== identityId),
+        };
+      }),
   };
 }
 
-function MandateEditor({
-  projectId,
-  settings,
-  access,
-}: {
-  projectId: string;
-  settings: FactorySettings;
-  access: TeamAccess;
-}) {
-  const queryClient = useQueryClient();
-  const mutationKey = ["factory", projectId, "mandate-write"];
-  const mutationFilter = { mutationKey, exact: true };
-  const busy = useIsMutating(mutationFilter) > 0;
-  const [draft, setDraft] = useState(settings.mandate);
-  const [baseline, setBaseline] = useState(settings.mandate);
-  if (settings.mandate !== baseline) {
-    if (draft === baseline) setDraft(settings.mandate);
-    setBaseline(settings.mandate);
-  }
-  const [saved, setSaved] = useState(false);
-  const save = useMutation({
-    mutationKey,
-    mutationFn: () => updateMandate(projectId, draft),
-    onSuccess: (next) => {
-      queryClient.setQueryData(factoryKeys.settings(projectId), next);
-      setDraft(next.mandate);
-      setSaved(true);
-    },
-  });
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (access.canManage && queryClient.isMutating(mutationFilter) === 0) save.mutate();
-  }
-  return (
-    <form onSubmit={submit} className="flex flex-col gap-3">
-      <label className="flex flex-col gap-1 text-sm">
-        <span className="font-medium">Mandate</span>
-        <span className="text-muted-foreground">
-          What the project is for. Every role, the Lead included, follows it.
-        </span>
-        <Textarea
-          aria-label="Mandate"
-          value={draft}
-          rows={8}
-          maxLength={MANDATE_MAX_CHARS}
-          readOnly={!access.canManage || busy}
-          placeholder={access.canManage ? "e.g. Keep the payments service fast and safe." : ""}
-          onChange={(event) => {
-            setDraft(event.target.value);
-            setSaved(false);
-          }}
-        />
-      </label>
-      {access.canManage ? (
-        <div className="flex items-center gap-3">
-          <Button
-            type="submit"
-            size="sm"
-            loading={busy}
-            disabled={busy || draft === settings.mandate}
-          >
-            Save mandate
-          </Button>
-        </div>
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          Only a Manager or the project owner changes the mandate.
-        </p>
-      )}
-      <InlineError error={save.error} />
-      {saved && <SavedNote>{SNAPSHOT_NOTE}</SavedNote>}
-    </form>
-  );
-}
-
-function NewRoleForm({
+function NewMemberForm({
   projectId,
   owner,
   agentSelectionSupported,
@@ -414,6 +541,7 @@ function NewRoleForm({
   const [overrides, setOverrides] = useState<SessionOverrides>({});
   const [agentId, setAgentId] = useState<string | null>(null);
   const submittedOverrides = normalizedOverrides(overrides);
+  const tooLarge = instructionsTooLong(instructions);
   const create = useMutation({
     mutationFn: () =>
       createIdentity(projectId, {
@@ -432,86 +560,241 @@ function NewRoleForm({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!create.isPending && name.trim()) create.mutate();
+    if (!create.isPending && name.trim() && !tooLarge) create.mutate();
   }
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
-      <h3 className="text-base font-medium">New role</h3>
-      <NameField value={name} onChange={setName} readOnly={create.isPending} />
+      <MemberHeader
+        name={name}
+        caption="New team member"
+        editable
+        readOnly={create.isPending}
+        onNameChange={setName}
+      />
+      <TemplateChoices
+        name={name}
+        instructions={instructions}
+        disabled={create.isPending}
+        onChoose={(template) => {
+          setName(template.name);
+          setInstructions(template.instructions);
+        }}
+      />
       <InstructionsField
+        label="Instructions"
+        placeholder="e.g. You are the product manager. Own scope, priorities and acceptance criteria; write tickets, don’t write code."
         value={instructions}
         onChange={setInstructions}
         readOnly={create.isPending}
       />
-      <IdentitySessionSettings
-        projectId={projectId}
-        overrides={overrides}
-        agentId={agentId}
-        onAgentChange={setAgentId}
-        agentSelectionSupported={agentSelectionSupported}
-        onChange={setOverrides}
-        owner={owner}
-        canEdit={!create.isPending}
-      />
+      <AgentAndModel custom={agentId !== null || Object.keys(submittedOverrides).length > 0}>
+        <IdentitySessionSettings
+          projectId={projectId}
+          overrides={overrides}
+          agentId={agentId}
+          onAgentChange={setAgentId}
+          agentSelectionSupported={agentSelectionSupported}
+          onChange={setOverrides}
+          owner={owner}
+          canEdit={!create.isPending}
+          className="border-0 p-0"
+        />
+      </AgentAndModel>
       <InlineError error={create.error} />
+      <p className="text-sm text-muted-foreground">All team members follow the project mandate.</p>
       <div>
-        <Button type="submit" size="sm" loading={create.isPending} disabled={!name.trim()}>
-          Add role
+        <Button
+          type="submit"
+          size="sm"
+          loading={create.isPending}
+          disabled={!name.trim() || tooLarge}
+        >
+          Add member
         </Button>
       </div>
     </form>
   );
 }
 
-function NameField({
-  value,
-  onChange,
-  readOnly,
+/** "Start from a role": each template fills in the name and instructions. */
+function TemplateChoices({
+  name,
+  instructions,
+  disabled,
+  onChoose,
 }: {
-  value: string;
-  onChange: (value: string) => void;
-  readOnly: boolean;
+  name: string;
+  instructions: string;
+  disabled: boolean;
+  onChoose: (template: RoleTemplate) => void;
+}) {
+  const labelId = useId();
+  return (
+    <div role="group" aria-labelledby={labelId} className="flex flex-col gap-1.5 text-sm">
+      <span id={labelId}>
+        Start from a role <span className="text-muted-foreground">(optional)</span>
+      </span>
+      <div className="flex flex-wrap gap-1.5">
+        {[BLANK_TEMPLATE, ...ROLE_TEMPLATES].map((template) => (
+          <Button
+            key={template.name || "blank"}
+            type="button"
+            variant="outline"
+            size="xs"
+            aria-pressed={name === template.name && instructions === template.instructions}
+            className="aria-pressed:border-brand-accent/40 aria-pressed:bg-brand-accent/10 aria-pressed:text-brand-accent dark:aria-pressed:border-brand-accent/40 dark:aria-pressed:bg-brand-accent/15"
+            disabled={disabled}
+            onClick={() => onChoose(template)}
+          >
+            {template.name || "Blank"}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** A team member's avatar and name; roles other than the Lead rename it in place. */
+function MemberHeader({
+  name,
+  colorKey,
+  caption,
+  editable,
+  readOnly = false,
+  formId,
+  onNameChange,
+  children,
+}: {
+  name: string;
+  colorKey?: string;
+  caption: string;
+  editable: boolean;
+  readOnly?: boolean;
+  /** The form the name saves with, when the header sits outside it. */
+  formId?: string;
+  onNameChange?: (value: string) => void;
+  children?: ReactNode;
 }) {
   return (
-    <label className="flex flex-col gap-1 text-sm">
-      <span className="font-medium">Name</span>
-      <Input
-        aria-label="Name"
-        value={value}
-        maxLength={NAME_MAX_CHARS}
-        readOnly={readOnly}
-        placeholder="e.g. Reviewer"
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </label>
+    <div className="flex flex-wrap items-center gap-3">
+      {name.trim() ? (
+        <FactoryAvatar
+          name={name}
+          colorKey={colorKey}
+          className="size-6 [&_[data-slot=avatar-fallback]]:text-xs"
+        />
+      ) : (
+        <span
+          aria-hidden
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-dashed border-muted-foreground/50 text-muted-foreground"
+        >
+          <UserIcon className="size-3.5" />
+        </span>
+      )}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {editable ? (
+          <Input
+            aria-label="Name"
+            form={formId}
+            value={name}
+            maxLength={NAME_MAX_CHARS}
+            readOnly={readOnly}
+            placeholder="Name, e.g. Designer"
+            onChange={(event) => onNameChange?.(event.target.value)}
+            className="-ml-2 h-8 border-transparent px-2 text-base font-medium hover:border-input md:text-base"
+          />
+        ) : (
+          <h3 className="truncate text-base font-medium">{name}</h3>
+        )}
+        <span className="text-xs text-muted-foreground">{caption}</span>
+      </div>
+      {children}
+    </div>
   );
 }
 
 function InstructionsField({
+  label,
+  helper,
+  note,
+  placeholder,
   value,
   onChange,
   readOnly,
 }: {
+  label: string;
+  helper?: string;
+  note?: string;
+  placeholder?: string;
   value: string;
   onChange: (value: string) => void;
   readOnly: boolean;
 }) {
+  const bytes = instructionBytes(value);
+  const tooLarge = instructionsTooLong(value);
   return (
     <label className="flex flex-col gap-1 text-sm">
-      <span className="font-medium">Instructions for this project</span>
-      <span className="text-muted-foreground">
-        What this role does here. Guidance for every project belongs in its agent’s own
-        instructions.
-      </span>
+      <span className="font-medium">{label}</span>
+      {helper && <span className="text-muted-foreground">{helper}</span>}
       <Textarea
-        aria-label="Instructions"
+        aria-label={label}
         value={value}
         rows={8}
         maxLength={INSTRUCTIONS_MAX_CHARS}
         readOnly={readOnly}
+        placeholder={placeholder}
+        aria-invalid={tooLarge || undefined}
         onChange={(event) => onChange(event.target.value)}
       />
+      {bytes >= INSTRUCTIONS_BYTES_SHOWN_FROM && (
+        <span
+          data-testid="factory-team-instructions-size"
+          className={tooLarge ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+        >
+          {bytes.toLocaleString()} / {INSTRUCTIONS_MAX_BYTES.toLocaleString()} bytes
+          {tooLarge ? ". Shorten it to save." : ""}
+        </span>
+      )}
+      {note && <span className="text-xs text-muted-foreground">{note}</span>}
     </label>
+  );
+}
+
+/** The folded agent and session settings, saying at a glance whether any differ. */
+function AgentAndModel({
+  custom,
+  open,
+  keepMounted = false,
+  onOpenChange,
+  children,
+}: {
+  custom: boolean;
+  open?: boolean;
+  keepMounted?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  children: ReactNode;
+}) {
+  return (
+    <Collapsible
+      className="rounded-lg border border-border/60"
+      open={open}
+      onOpenChange={onOpenChange}
+    >
+      <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-left text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+        <span>
+          Agent &amp; model{" "}
+          <span className="text-muted-foreground">· {custom ? "Custom" : "Project defaults"}</span>
+        </span>
+        <ChevronRightIcon className="ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
+      </CollapsibleTrigger>
+      <CollapsibleContent
+        className="px-3 pb-3"
+        forceMount={keepMounted || undefined}
+        hidden={keepMounted ? !open : undefined}
+      >
+        {children}
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 
@@ -548,16 +831,24 @@ function IdentityPane({
   projectId,
   identity,
   access,
+  betaAvailable,
+  leadSessionControls,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
+  betaAvailable: boolean;
+  leadSessionControls: boolean;
   onDeleted: () => void;
 }) {
   const { refresh, cacheIdentity } = useTeamCache(projectId);
   const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
   const canEdit = access.canManage;
+  const formId = useId();
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpened, setSettingsOpened] = useState(false);
+  const [placementUnsaved, setPlacementUnsaved] = useState(false);
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
   const [overrides, setOverrides] = useState<SessionOverrides>(identity.session_overrides);
@@ -588,6 +879,12 @@ function IdentityPane({
     edit.session_overrides !== undefined &&
     typeof overrides.permission_mode === "string" &&
     APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
+  const tooLarge = instructionsTooLong(instructions);
+  const customSettings =
+    agentId !== null ||
+    Object.keys(submittedOverrides).length > 0 ||
+    // Settings only the owner sees count for others; the owner's own draft speaks for itself.
+    (!access.owner && (identity.owner_set?.length ?? 0) > 0);
   const save = useMutation({
     mutationKey,
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
@@ -605,18 +902,35 @@ function IdentityPane({
   });
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (canStartWrite() && !blockedSettings && Object.keys(edit).length > 0 && name.trim())
+    if (
+      canStartWrite() &&
+      !blockedSettings &&
+      !tooLarge &&
+      Object.keys(edit).length > 0 &&
+      name.trim()
+    )
       save.mutate(edit);
   }
   return (
     <>
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-base font-medium">{identity.name}</h3>
-        {identity.is_lead && <Badge variant="outline">Lead</Badge>}
-        {identity.router && !identity.is_lead && <Badge variant="outline">Routes events</Badge>}
-        {identity.reviewer && <Badge variant="outline">Reviewer</Badge>}
-        {identity.retired && <Badge variant="outline">Retired</Badge>}
-      </div>
+      <MemberHeader
+        name={!identity.is_lead && canEdit ? name : identity.name}
+        colorKey={identity.id}
+        caption={identity.is_lead ? "Built-in coordinator · can’t be renamed" : "Team member"}
+        editable={!identity.is_lead && canEdit}
+        readOnly={busy}
+        formId={formId}
+        onNameChange={(value) => {
+          setName(value);
+          setSaved(null);
+        }}
+      >
+        <div className="flex flex-wrap gap-2">
+          {identity.router && !identity.is_lead && <Badge variant="outline">Routes events</Badge>}
+          {identity.reviewer && <Badge variant="outline">Reviewer</Badge>}
+          {identity.retired && <Badge variant="outline">Retired</Badge>}
+        </div>
+      </MemberHeader>
       {identity.retired && (
         <p className="text-sm text-muted-foreground">Retired: {identity.retired.reason}</p>
       )}
@@ -624,20 +938,28 @@ function IdentityPane({
         projectId={projectId}
         identity={identity}
         owner={access.owner}
-        hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
+        manager={access.canManage}
+        leadSessionControls={leadSessionControls}
+        hasUnsavedChanges={Object.keys(edit).length > 0 || busy || placementUnsaved}
       />
-      <form onSubmit={submit} className="flex flex-col gap-3">
-        {!identity.is_lead && (
-          <NameField
-            value={name}
-            onChange={(value) => {
-              setName(value);
-              setSaved(null);
-            }}
-            readOnly={!canEdit || busy}
-          />
-        )}
+      <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
         <InstructionsField
+          label={identity.is_lead ? "Charter" : "Instructions"}
+          helper={
+            identity.is_lead
+              ? "How the Lead coordinates this project."
+              : `What ${identity.name} is responsible for and how it works.`
+          }
+          note={
+            identity.is_lead
+              ? "The project mandate also applies. Changes apply from the Lead’s next session; agents can’t edit the charter."
+              : `The project mandate also applies. Changes apply from ${identity.name}’s next session.`
+          }
+          placeholder={
+            identity.is_lead
+              ? "e.g. Batch reviews into one daily summary. Prefer fewer, larger tickets."
+              : undefined
+          }
           value={instructions}
           onChange={(value) => {
             setInstructions(value);
@@ -645,26 +967,52 @@ function IdentityPane({
           }}
           readOnly={!canEdit || busy}
         />
-        <IdentitySessionSettings
-          projectId={projectId}
-          overrides={overrides}
-          agentId={agentId}
-          agentSelectionSupported={agentSelectionSupported}
-          ownerSet={identity.owner_set}
-          onAgentChange={(next) => {
-            setAgentId(next);
-            setSaved(null);
+        <AgentAndModel
+          custom={customSettings}
+          open={settingsOpen}
+          keepMounted={settingsOpened}
+          onOpenChange={(open) => {
+            setSettingsOpen(open);
+            if (open) setSettingsOpened(true);
           }}
-          onChange={(next) => {
-            setOverrides(next);
-            setSaved(null);
-          }}
-          owner={access.owner}
-          canEdit={canEdit && !busy}
-        />
+        >
+          {settingsOpened && access.canManage && !access.owner && (
+            <FactoryIdentityPlacement
+              projectId={projectId}
+              identityId={identity.id}
+              onSaved={refresh}
+              onUnsavedChange={setPlacementUnsaved}
+            />
+          )}
+          <IdentitySessionSettings
+            projectId={projectId}
+            overrides={overrides}
+            agentId={agentId}
+            agentSelectionSupported={agentSelectionSupported}
+            ownerSet={identity.owner_set}
+            onAgentChange={(next) => {
+              setAgentId(next);
+              setSaved(null);
+            }}
+            onChange={(next) => {
+              setOverrides(next);
+              setSaved(null);
+            }}
+            owner={access.owner}
+            canEdit={canEdit && !busy}
+            className="border-0 p-0"
+          />
+        </AgentAndModel>
         {identity.created_by_session_id && (
           <p className="text-sm text-muted-foreground">
             An agent created this role, so agents can edit it too.
+          </p>
+        )}
+        {blockedSettings && !settingsOpen && (
+          <p className="text-sm text-muted-foreground">
+            {access.owner
+              ? "Choose a supported permission mode under Agent & model to save these settings."
+              : "Ask the project owner to choose a supported permission mode before saving these settings."}
           </p>
         )}
         {canEdit ? (
@@ -673,7 +1021,13 @@ function IdentityPane({
               type="submit"
               size="sm"
               loading={save.isPending}
-              disabled={busy || blockedSettings || Object.keys(edit).length === 0 || !name.trim()}
+              disabled={
+                busy ||
+                blockedSettings ||
+                tooLarge ||
+                Object.keys(edit).length === 0 ||
+                !name.trim()
+              }
             >
               Save
             </Button>
@@ -686,6 +1040,18 @@ function IdentityPane({
         <InlineError error={save.error} />
         {saved && <SavedNote>{saved}</SavedNote>}
       </form>
+      {betaAvailable && !identity.is_lead && (
+        <section
+          aria-label={`${identity.name} KPIs`}
+          className="flex flex-col gap-2 border-t border-border/60 pt-3"
+        >
+          <h4 className="text-sm font-medium">{identity.name} KPIs · Beta</h4>
+          <p className="text-xs text-muted-foreground">
+            This role’s own measures, over the last {ROLE_KPI_DAYS} completed days.
+          </p>
+          <FactoryRoleKpiValues projectId={projectId} identityId={identity.id} />
+        </section>
+      )}
       {access.canManage && !identity.is_lead && (
         <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
       )}
@@ -693,19 +1059,24 @@ function IdentityPane({
   );
 }
 
-/** Owners resume or start via the bodyless start route; others follow existing links. */
+/** Owners and, for the Lead, Managers start or stop through the identity routes. */
 function IdentitySessionAction({
   projectId,
   identity,
   owner,
+  manager,
+  leadSessionControls,
   hasUnsavedChanges,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   owner: boolean;
+  manager: boolean;
+  leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
 }) {
   const navigate = useNavigate();
+  const [connectOpen, setConnectOpen] = useState(false);
   const { refresh } = useTeamCache(projectId);
   const start = useMutation({
     mutationFn: () => startIdentitySession(projectId, identity.id),
@@ -715,6 +1086,17 @@ function IdentitySessionAction({
     },
   });
   const live = identity.active_session_id;
+  const canStart = owner || (leadSessionControls && manager && identity.is_lead);
+  const stop = useMutation({
+    mutationFn: () => stopIdentitySession(projectId, identity.id),
+    onSuccess: () => {
+      void refresh();
+    },
+  });
+  const needsHost =
+    start.error instanceof ApiError &&
+    start.error.code === "factory_role_agent_required" &&
+    start.error.message.startsWith("Connect a host");
   if (identity.retired) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -722,7 +1104,7 @@ function IdentitySessionAction({
       </p>
     );
   }
-  if (!owner) {
+  if (!canStart) {
     return live ? (
       <div>
         <Button asChild size="sm" variant="outline">
@@ -731,7 +1113,9 @@ function IdentitySessionAction({
       </div>
     ) : (
       <p className="text-sm text-muted-foreground">
-        Only the project owner starts {identity.name}’s sessions.
+        {identity.is_lead && leadSessionControls
+          ? "Only the project owner or a Manager starts the Lead’s sessions."
+          : `Only the project owner starts ${identity.name}’s sessions.`}
       </p>
     );
   }
@@ -740,17 +1124,52 @@ function IdentitySessionAction({
       <Button
         size="sm"
         loading={start.isPending}
-        disabled={hasUnsavedChanges}
+        disabled={hasUnsavedChanges || stop.isPending}
         onClick={() => start.mutate()}
       >
         {live ? "Open session" : "Start session"}
       </Button>
+      {live && identity.is_lead && leadSessionControls && (
+        <Button
+          size="sm"
+          variant="outline"
+          loading={stop.isPending}
+          disabled={start.isPending}
+          onClick={() => stop.mutate()}
+        >
+          Stop session
+        </Button>
+      )}
+      {identity.session_started_by && live && (
+        <p className="text-sm text-muted-foreground">
+          Started by {personName(identity.session_started_by)}
+        </p>
+      )}
+      {identity.session_stopped_by && !live && (
+        <p className="text-sm text-muted-foreground">
+          Stopped by {personName(identity.session_stopped_by)}
+        </p>
+      )}
       {hasUnsavedChanges && (
         <p className="text-sm text-muted-foreground">
           Save changes before opening or starting this session.
         </p>
       )}
-      <InlineError error={start.error} />
+      {needsHost && (
+        <Button variant="link" className="h-auto p-0" onClick={() => setConnectOpen(true)}>
+          {`Connect a host to start the ${identity.name}`}
+        </Button>
+      )}
+      <InlineError error={needsHost ? null : start.error} />
+      <InlineError error={stop.error} />
+      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Connect a host</DialogTitle>
+          </DialogHeader>
+          <ConnectHostInstructions serverUrl={getCliServerUrl()} />
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -779,14 +1198,6 @@ function ManagerIdentityActions({
       await refresh();
     },
   });
-  const restore = useMutation({
-    mutationKey,
-    mutationFn: () => restoreIdentity(projectId, identity.id),
-    onSuccess: async (next) => {
-      cacheIdentity(next);
-      await refresh();
-    },
-  });
   const remove = useMutation({
     mutationKey,
     mutationFn: () => deleteIdentity(projectId, identity.id),
@@ -801,20 +1212,9 @@ function ManagerIdentityActions({
       aria-label="Role actions"
       className="flex flex-col gap-2 border-t border-border/60 pt-3"
     >
-      <div className="flex flex-wrap gap-2">
-        {identity.retired ? (
-          <Button
-            size="sm"
-            variant="outline"
-            loading={restore.isPending}
-            disabled={busy}
-            onClick={() => {
-              if (canStartWrite()) restore.mutate();
-            }}
-          >
-            Restore
-          </Button>
-        ) : (
+      <div className="flex flex-wrap items-center gap-2">
+        {/* A retired role is restored from the Retired group in the team list. */}
+        {!identity.retired && (
           <Button
             size="sm"
             variant="outline"
@@ -886,8 +1286,65 @@ function ManagerIdentityActions({
           </div>
         </div>
       )}
-      <InlineError error={retire.error ?? restore.error ?? remove.error} />
+      <InlineError error={retire.error ?? remove.error} />
     </section>
+  );
+}
+
+// Radix reserves the empty string; the HTTP boundary still receives the original empty value.
+const PROJECT_DEFAULT_ROLE = "project-default-role";
+
+function TeamRoleSelect({
+  label,
+  value,
+  emptyLabel,
+  identities,
+  disabled,
+  onValueChange,
+  reviewerPicker,
+}: {
+  label: string;
+  value: string;
+  emptyLabel: string;
+  identities: ProjectIdentity[];
+  disabled: boolean;
+  onValueChange: (value: string) => void;
+  reviewerPicker?: boolean;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span>{label}</span>
+      <Select
+        value={value || PROJECT_DEFAULT_ROLE}
+        disabled={disabled}
+        onValueChange={(next) => onValueChange(next === PROJECT_DEFAULT_ROLE ? "" : next)}
+      >
+        <SelectTrigger asChild hideIcon>
+          <ComposerHarnessTrigger
+            label={label}
+            model={identities.find((identity) => identity.id === value)?.name ?? emptyLabel}
+            className="w-full justify-between border border-input px-2.5 py-2"
+            data-reviewer-picker={reviewerPicker ? "" : undefined}
+          />
+        </SelectTrigger>
+        <SelectContent
+          position="popper"
+          align="end"
+          className="max-w-[min(var(--radix-select-content-available-width),calc(100vw-2rem))]"
+        >
+          <SelectItem value={PROJECT_DEFAULT_ROLE}>{emptyLabel}</SelectItem>
+          {identities.map((identity) => (
+            <SelectItem
+              key={identity.id}
+              value={identity.id}
+              className="break-words whitespace-normal"
+            >
+              {identity.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
   );
 }
 
@@ -897,15 +1354,26 @@ function RoutingChoices({
   access,
   reviewerSupported,
   reviewerIdentityId,
+  reviewerIdentityIds,
+  reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   access: TeamAccess;
   reviewerSupported: boolean;
   reviewerIdentityId: string | null;
+  reviewerIdentityIds?: string[];
+  reviewWorkflow: boolean;
 }) {
   const { refresh, cacheAssignment } = useTeamCache(projectId);
+  const queryClient = useQueryClient();
+  // Project-scoped keys keep a write locked when the pane closes and reopens mid-request.
+  const routerFilter = { mutationKey: ["factory", projectId, "router-write"], exact: true };
+  const reviewerFilter = { mutationKey: ["factory", projectId, "reviewer-write"], exact: true };
+  const routerBusy = useIsMutating(routerFilter) > 0;
+  const reviewerBusy = useIsMutating(reviewerFilter) > 0;
   const router = useMutation({
+    mutationKey: routerFilter.mutationKey,
     mutationFn: (id: string) => setFactoryRouter(projectId, id || null),
     onSuccess: async (assigned) => {
       cacheAssignment("router", assigned.identity_id);
@@ -913,6 +1381,7 @@ function RoutingChoices({
     },
   });
   const reviewer = useMutation({
+    mutationKey: reviewerFilter.mutationKey,
     mutationFn: (id: string) => setFactoryReviewer(projectId, id || null),
     onSuccess: async (assigned) => {
       cacheAssignment("reviewer", assigned.identity_id);
@@ -921,44 +1390,168 @@ function RoutingChoices({
   });
   const available = identities.filter((identity) => !identity.retired);
   return (
-    <section aria-label="Routing" className="flex flex-col gap-2 border-b pb-3 text-sm">
-      <label className="flex flex-col gap-1">
-        Receives routed events
-        <select
-          aria-label="Receives routed events"
-          className="rounded-md border bg-background p-2"
-          value={identities.find((identity) => identity.router)?.id ?? ""}
-          disabled={!access.canManage || router.isPending}
-          onChange={(event) => router.mutate(event.target.value)}
-        >
-          <option value="">Use project default routing</option>
-          {available.map((identity) => (
-            <option key={identity.id} value={identity.id}>
-              {identity.name}
-            </option>
-          ))}
-        </select>
-      </label>
-      {reviewerSupported && (
-        <label className="flex flex-col gap-1">
-          Reviews changes
-          <select
-            aria-label="Reviews changes"
-            className="rounded-md border bg-background p-2"
-            value={reviewerIdentityId ?? ""}
-            disabled={!access.owner || reviewer.isPending}
-            onChange={(event) => reviewer.mutate(event.target.value)}
-          >
-            <option value="">Project owner</option>
-            {available.map((identity) => (
-              <option key={identity.id} value={identity.id}>
-                {identity.name}
-              </option>
-            ))}
-          </select>
-        </label>
+    <div className="flex flex-col gap-2 text-sm">
+      <TeamRoleSelect
+        label="Receives routed events"
+        value={identities.find((identity) => identity.router)?.id ?? ""}
+        emptyLabel="Use project default routing"
+        identities={available}
+        disabled={!access.canManage || routerBusy}
+        onValueChange={(value) => {
+          if (queryClient.isMutating(routerFilter) === 0) router.mutate(value);
+        }}
+      />
+      {reviewerSupported && reviewerIdentityIds !== undefined ? (
+        <ReviewerChoices
+          projectId={projectId}
+          identities={identities}
+          identityIds={reviewerIdentityIds}
+          canManage={access.canManage}
+          reviewWorkflow={reviewWorkflow}
+        />
+      ) : (
+        reviewerSupported && (
+          <div className="flex flex-col gap-2">
+            {reviewerIdentityId === null && <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />}
+            <TeamRoleSelect
+              label="Reviews changes"
+              value={reviewerIdentityId ?? ""}
+              emptyLabel="Project owner"
+              identities={available}
+              disabled={!access.canManage || reviewerBusy}
+              reviewerPicker
+              onValueChange={(value) => {
+                if (queryClient.isMutating(reviewerFilter) === 0) reviewer.mutate(value);
+              }}
+            />
+            {!access.canManage && <p role="status">{REVIEWER_EDIT_ACCESS_MESSAGE}</p>}
+            {access.canManage && reviewerBusy && <p role="status">Saving reviewer…</p>}
+          </div>
+        )
       )}
       <InlineError error={router.error ?? reviewer.error} />
-    </section>
+    </div>
+  );
+}
+
+function ReviewerChoices({
+  projectId,
+  identities,
+  identityIds,
+  canManage,
+  reviewWorkflow,
+}: {
+  projectId: string;
+  identities: ProjectIdentity[];
+  identityIds: string[];
+  canManage: boolean;
+  reviewWorkflow: boolean;
+}) {
+  const { refresh, cacheReviewers } = useTeamCache(projectId);
+  const queryClient = useQueryClient();
+  const mutationKey = ["factory", projectId, "reviewers-write"];
+  const mutationFilter = { mutationKey, exact: true };
+  const busy = useIsMutating(mutationFilter) > 0;
+  const reviewer = useMutation({
+    mutationKey,
+    mutationFn: (ids: string[]) => setFactoryReviewers(projectId, ids),
+    onSuccess: async (assigned) => {
+      cacheReviewers(assigned.identity_ids);
+      await refresh();
+    },
+  });
+  function choose(ids: string[]) {
+    if (
+      canManage &&
+      ids.length <= FACTORY_REVIEWERS_MAX &&
+      queryClient.isMutating(mutationFilter) === 0
+    ) {
+      reviewer.mutate(ids);
+    }
+  }
+  const available = identities.filter(
+    (identity) =>
+      !identity.retired &&
+      !identityIds.includes(identity.id) &&
+      (identityIds.length === 0 || identity.created_by_session_id === null),
+  );
+  const unavailableReason = !canManage
+    ? REVIEWER_EDIT_ACCESS_MESSAGE
+    : busy
+      ? "Saving reviewers…"
+      : identityIds.length >= FACTORY_REVIEWERS_MAX
+        ? "Reviewer limit reached. Remove a reviewer before adding another."
+        : available.length === 0
+          ? "No eligible roles are available to add."
+          : null;
+  return (
+    <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
+      <legend className="mb-1">Reviews changes</legend>
+      <p className="text-muted-foreground">
+        Any selected role may approve changes. Tickets entering review go to the first role. Choose
+        up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
+      </p>
+      {identityIds.length === 0 ? (
+        <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />
+      ) : (
+        <ol className="flex flex-col gap-2">
+          {identityIds.map((id, index) => {
+            const identity = identities.find((item) => item.id === id);
+            const name = identity?.name ?? id;
+            return (
+              <li key={id} className="flex items-center justify-between gap-2">
+                <span>
+                  {name}
+                  {index === 0 && " (first)"}
+                  {identity?.retired && " (retired)"}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  aria-label={`Remove reviewer ${name}`}
+                  onClick={() => choose(identityIds.filter((item) => item !== id))}
+                >
+                  Remove
+                </Button>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      <TeamRoleSelect
+        label="Add reviewer"
+        value=""
+        emptyLabel="Choose a role…"
+        identities={available}
+        disabled={
+          !canManage ||
+          busy ||
+          identityIds.length >= FACTORY_REVIEWERS_MAX ||
+          available.length === 0
+        }
+        reviewerPicker
+        onValueChange={(value) => {
+          if (available.some((identity) => identity.id === value)) {
+            choose([...identityIds, value]);
+          }
+        }}
+      />
+      {unavailableReason && <p role="status">{unavailableReason}</p>}
+      <InlineError error={reviewer.error} />
+    </fieldset>
+  );
+}
+
+function ReviewerEmptyState({ reviewWorkflow }: { reviewWorkflow: boolean }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <p className={reviewWorkflow ? "text-amber-700 dark:text-amber-300" : undefined}>
+        {reviewerEmptyStateText(reviewWorkflow)}
+      </p>
+      {reviewWorkflow && (
+        <p className="text-muted-foreground">{REVIEWER_HANDOFF_MISSING_MESSAGE}</p>
+      )}
+    </div>
   );
 }

@@ -22,6 +22,7 @@ import {
   fetchSessionRepositoryBranches,
   forkSession,
   getSession,
+  getSessionContextBreakdown,
   getSessionSlim,
   getSessionUsage,
   importLocalSessions,
@@ -32,6 +33,7 @@ import {
   postEvent,
   continueFailedTurn,
   SESSION_HISTORY_PAGE_SIZE,
+  retrySession,
   stopSession,
   updateSession,
 } from "./sessionsApi";
@@ -1917,6 +1919,114 @@ describe("exportSessionTranscript", () => {
   });
 });
 
+describe("getSessionContextBreakdown", () => {
+  it("encodes the session ID, forwards the signal, and maps the response", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        measured: { total_tokens: 300, context_window: 1000 },
+        categories: [
+          {
+            kind: "history",
+            source: "estimated",
+            tokens: 0,
+            origin: "runner",
+            count: 0,
+            detail: "Empty",
+          },
+          { kind: "tools", source: "unknown" },
+        ],
+        attachments: [
+          {
+            file_id: "file_1",
+            filename: "example.txt",
+            content_type: "text/plain",
+            bytes: 40,
+            delivery: "inline",
+            estimated_tokens: 10,
+          },
+          { delivery: "missing" },
+        ],
+        estimates_exceed_measured: true,
+        bytes_per_token: 5,
+      }),
+    );
+    const { signal } = new AbortController();
+
+    expect(await getSessionContextBreakdown("session/with space", { signal })).toEqual({
+      measured: { totalTokens: 300, contextWindow: 1000 },
+      categories: [
+        {
+          kind: "history",
+          source: "estimated",
+          tokens: 0,
+          origin: "runner",
+          count: 0,
+          detail: "Empty",
+        },
+        {
+          kind: "tools",
+          source: "unknown",
+          tokens: null,
+          origin: "server",
+          count: null,
+          detail: null,
+        },
+      ],
+      attachments: [
+        {
+          fileId: "file_1",
+          filename: "example.txt",
+          contentType: "text/plain",
+          bytes: 40,
+          delivery: "inline",
+          estimatedTokens: 10,
+        },
+        {
+          fileId: null,
+          filename: null,
+          contentType: null,
+          bytes: null,
+          delivery: "missing",
+          estimatedTokens: null,
+        },
+      ],
+      estimatesExceedMeasured: true,
+      bytesPerToken: 5,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/sessions/session%2Fwith%20space/context-breakdown",
+      expect.objectContaining({ signal }),
+    );
+  });
+
+  it("defaults missing totals, rows, and estimate metadata", async () => {
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+    expect(await getSessionContextBreakdown("conv_1")).toEqual({
+      measured: null,
+      categories: [],
+      attachments: [],
+      estimatesExceedMeasured: false,
+      bytesPerToken: 4,
+    });
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({ measured: { total_tokens: 0 } }));
+    expect((await getSessionContextBreakdown("conv_1")).measured).toEqual({
+      totalTokens: 0,
+      contextWindow: null,
+    });
+  });
+
+  it("propagates a 404 when the server lacks the endpoint", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ detail: "Not Found" }, { ok: false, status: 404 }),
+    );
+    await expect(getSessionContextBreakdown("conv_1")).rejects.toMatchObject({
+      name: "ApiError",
+      status: 404,
+      message: "Not Found",
+    });
+  });
+});
+
 describe("fetchSessionItemsPage", () => {
   it("requests the newest page (order=desc) and returns items oldest-to-newest", async () => {
     // Server returns newest-first; the helper must reverse to chronological
@@ -2097,6 +2207,46 @@ describe("interrupt", () => {
       expect(out.queued).toBe(false);
     },
   );
+});
+
+describe("control events under a rate limit", () => {
+  it.each([
+    ["stop_session", () => stopSession("conv_abc")],
+    ["retry_session", () => retrySession("conv_abc")],
+  ])(
+    "doesn't resend a refused %s, since a late one could act on newer work",
+    async (_type, call) => {
+      fetchMock.mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+          {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          },
+        ),
+      );
+
+      await expect(call()).rejects.toMatchObject({ status: 429 });
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("doesn't resend an interrupt the limiter refused, since a late one could stop a newer turn", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        },
+      ),
+    );
+
+    await expect(interrupt("conv_abc")).rejects.toMatchObject({ status: 429 });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
 });
 
 describe("stopSession", () => {

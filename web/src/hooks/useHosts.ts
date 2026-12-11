@@ -12,11 +12,26 @@ import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
 
+export interface HostDiskStatus {
+  level: "normal" | "low" | "critical";
+  checked_at: number;
+  volumes: {
+    path: string;
+    free_bytes: number;
+    total_bytes: number;
+    level: "normal" | "low" | "critical";
+  }[];
+}
+
 export interface Host {
   host_id: string;
   name: string;
   owner: string;
   status: "online" | "offline";
+  /** Absent on older servers; null until a connected host reports disk usage. */
+  disk_status?: HostDiskStatus | null;
+  /** Browser receipt time for disk reports; client cache metadata, not an API field. */
+  diskStatusReceivedAt?: number;
   /**
    * Sandbox provider backing a server-managed host (e.g. "modal");
    * null for user-connected hosts. Optional because older servers
@@ -30,6 +45,7 @@ export interface Host {
    * "nothing configured".
    */
   configured_harnesses?: Record<string, boolean | string> | null;
+  workspace_file_mentions?: Record<string, boolean> | null;
   /** Non-secret account metadata reported by newer hosts. */
   harness_accounts?: Record<string, HarnessAccount> | null;
   /** Whether this connected host supports on-demand account probes. */
@@ -78,7 +94,11 @@ export async function fetchHosts(
   const res = await authenticatedFetch("/v1/hosts", signal ? { signal } : undefined);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const body = (await res.json()) as HostsResponse;
-  return includeSandbox ? body.hosts : withoutSandboxHosts(body.hosts, sourceHostId);
+  const receivedAt = Date.now();
+  const hosts = body.hosts.map((host) =>
+    host.disk_status ? { ...host, diskStatusReceivedAt: receivedAt } : host,
+  );
+  return includeSandbox ? hosts : withoutSandboxHosts(hosts, sourceHostId);
 }
 
 // Hide server-managed sandbox hosts from every host picker: they
@@ -93,6 +113,37 @@ export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null)
 
 /** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */
 const HOSTS_QUERY_KEY = ["hosts", { includeSandbox: true }] as const;
+
+export async function fetchHostDetail(hostId: string, signal: AbortSignal): Promise<Host> {
+  const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export function useHostFileMentions(hostId: string | null) {
+  const query = useQuery({
+    queryKey: ["host-file-mentions", hostId, getOmnigentServerIdentity()],
+    queryFn: async ({ signal }) => {
+      const deadline = AbortSignal.timeout(5_000);
+      const host = await fetchHostDetail(
+        hostId!,
+        AbortSignal.any?.([signal, deadline]) ?? deadline,
+      );
+      return host.host_id === hostId && host.status === "online"
+        ? (host.workspace_file_mentions ?? null)
+        : null;
+    },
+    enabled: !!hostId,
+    staleTime: 60_000,
+    refetchInterval: ({ state }) =>
+      state.status === "success" && Object.values(state.data ?? {}).includes(true) ? 60_000 : false,
+    retry: false,
+    retryOnMount: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  });
+  return hostId && query.isSuccess ? query.data : null;
+}
 
 /**
  * Fetch the host list now and store it where every `useHosts` consumer reads it,

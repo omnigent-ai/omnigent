@@ -1561,3 +1561,102 @@ async def test_timed_out_batch_is_split_not_dropped(
     updated = checkpoint.state.subagents["split"]
     assert updated.byte_offset == 30
     assert updated.seen_source_ids == tuple(item.source_id for item in items)
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_batch_is_retried_whole_instead_of_split(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch that runs out of attempts on 429s is retried whole once the limit lifts.
+
+    Splitting it would answer a rate limit with one post per item.
+    """
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    subagents_dir = tmp_path / "subagents"
+    subagents_dir.mkdir()
+    (subagents_dir / "agent-limited.jsonl").write_text("{}\n", encoding="utf-8")
+    items = [
+        ClaudeTranscriptItem(
+            source_id=f"item-{index}",
+            item_type="message",
+            data={"role": "assistant", "content": [{"type": "text", "text": f"m{index}"}]},
+            response_id="resp-limited",
+        )
+        for index in range(3)
+    ]
+    read_result = TranscriptReadResult(
+        line_cursor=1,
+        byte_offset=30,
+        current_response_id=None,
+        items=items,
+        record_items=(TranscriptRecordItems(next_byte_offset=30, items=tuple(items)),),
+    )
+    monkeypatch.setattr(
+        forwarder,
+        "read_transcript_items_from_offset",
+        lambda *args, **kwargs: read_result,
+    )
+    entry = forwarder.SubagentEntry(
+        subagent_id="limited",
+        child_conversation_id="conv_child_limited",
+    )
+    checkpoint = forwarder._SubagentStateCheckpoint(
+        bridge_dir,
+        forwarder.SubagentForwardState(subagents={"limited": entry}),
+    )
+    rate_limited = True
+    batch_posts = 0
+    item_posts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal batch_posts, item_posts
+        body = json.loads(request.content.decode("utf-8"))
+        if isinstance(body, list):
+            batch_posts += 1
+        elif body.get("type") == "external_conversation_item":
+            item_posts += 1
+        if rate_limited:
+            return httpx.Response(429)
+        if isinstance(body, list):
+            return httpx.Response(
+                202,
+                json=[
+                    {"queued": False, "item_id": f"item-{index}"} for index, _ in enumerate(body)
+                ],
+            )
+        return httpx.Response(204)
+
+    retry_tracker = forwarder._PostRetryTracker(base_delay_s=0.0)
+    monkeypatch.setattr(forwarder, "_SUBAGENT_BATCH_MAX_TRANSIENT_ATTEMPTS", 2)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+
+        async def forward_once() -> None:
+            await forwarder._forward_one_subagent(
+                client=client,
+                parent_session_id="conv_parent",
+                bridge_dir=bridge_dir,
+                subagents_dir=subagents_dir,
+                entry=checkpoint.state.subagents["limited"],
+                agent_name="claude-native-ui",
+                checkpoint=checkpoint,
+                item_retry_tracker=retry_tracker,
+                status_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+                batch_capability=forwarder._SessionEventBatchCapability(),
+                status_capability=forwarder._SubagentStatusCapability(),
+            )
+
+        for _ in range(3):
+            await forward_once()
+        assert (batch_posts, item_posts) == (3, 0)
+        rate_limited = False
+        await forward_once()
+
+    assert (batch_posts, item_posts) == (4, 0)
+    assert not (bridge_dir / "dead_letter.jsonl").exists()
+    assert checkpoint.state.subagents["limited"].seen_source_ids == tuple(
+        item.source_id for item in items
+    )

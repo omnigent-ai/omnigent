@@ -58,7 +58,7 @@ export function authorGroupActions({
   return targets.map((target) => ({
     id: `filter-author:${authorFilterKey(target)}`,
     label: `Filter to @${target.login}${onHost(target)}`,
-    paletteLabel: `Filter Pull Requests to @${target.login}${onHost(target)}`,
+    paletteLabel: `Filter pull requests to @${target.login}${onHost(target)}`,
     icon: UserIcon,
     keywords: ["filter", "author", "only", "person", target.host],
     run: () => filter(target),

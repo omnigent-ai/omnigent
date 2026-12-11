@@ -1,4 +1,4 @@
-// A ticket's linked pull requests: each stays a link, and shows its live GitHub state
+// A ticket's linked pull requests: each stays a link, and shows its live provider state
 // and CI once the server reads them.
 
 import { useId, useRef, useState } from "react";
@@ -156,9 +156,14 @@ export function FactoryTicketPullRequests({
   }
   if (linkCount === 0 && !linked.hasNextPage && !canAttach) return null;
   return (
-    <section aria-label="Pull requests" className="flex flex-col gap-1.5">
+    <section
+      aria-label="Pull requests"
+      className="flex flex-col gap-1.5 group-data-[columns=2]/ticket:gap-3"
+    >
       <div className="flex min-w-0 items-center gap-2">
-        <h3 className="min-w-0 flex-1 text-sm font-medium text-muted-foreground">Pull requests</h3>
+        <h3 className="min-w-0 flex-1 text-sm font-medium text-muted-foreground group-data-[columns=2]/ticket:text-base group-data-[columns=2]/ticket:font-semibold group-data-[columns=2]/ticket:text-foreground">
+          Pull requests
+        </h3>
         {canAttach && (
           <Button
             ref={attachButton}
@@ -250,9 +255,26 @@ function PullRequestRows({
     retry: false,
   });
   const byUrl = new Map((statuses.data?.data ?? []).map((status) => [status.url, status]));
-  return links.map(({ url, parsed }) => (
-    <li key={url}>
-      <TicketPullRequestLink url={url} parsed={parsed} status={byUrl.get(url)} />
-    </li>
-  ));
+  return links.map(({ url, parsed }) => {
+    const status = byUrl.get(url);
+    const retryable =
+      status?.availability === "unavailable" &&
+      ["rate_limited", "timeout", "provider_error"].includes(status.reason);
+    return (
+      <li key={url}>
+        <TicketPullRequestLink url={url} parsed={parsed} status={status} />
+        {retryable && (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={statuses.isFetching}
+            aria-label={`Retry status for ${url}`}
+            onClick={() => void statuses.refetch()}
+          >
+            Retry status
+          </Button>
+        )}
+      </li>
+    );
+  });
 }

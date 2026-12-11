@@ -61,7 +61,12 @@ from omnigent.runner.git_providers import (
     with_offered_capabilities,
 )
 from omnigent.runner.pull_request_errors import SandboxAccountError
-from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry, SessionPullRequest
+from omnigent.runner.session_prs import (
+    ASSOCIATION_REPLY,
+    PullRequestRef,
+    SessionPrRegistry,
+    SessionPullRequest,
+)
 from omnigent.runtime.filesystem_registry import _git_timeout_seconds
 
 _logger = logging.getLogger(__name__)
@@ -536,6 +541,15 @@ def _session_prs_with_titles(
         except (OSError, ValueError, FileLockTimeout):
             _logger.debug("Could not cache session PR titles", exc_info=True)
 
+    return _listed_prs(entries, titles, statuses)
+
+
+def _listed_prs(
+    entries: list[SessionPullRequest],
+    titles: dict[str, str | None],
+    statuses: dict[str, PullRequestStatus],
+) -> list[dict[str, Any]]:
+    """The ``prs`` of a ``session.github.info`` payload, with the titles and states looked up."""
     return [
         {
             **entry.model_dump(),
@@ -871,14 +885,20 @@ def _with_account_rights(info: dict[str, Any], account_rights: bool) -> dict[str
 
 
 @_invalidates_panel_reads
-def update_session_pr(root: str, session_id: str, url: str, action: str) -> dict[str, Any]:
+def update_session_pr(
+    root: str, session_id: str, url: str, action: str, *, reply: str | None = None
+) -> dict[str, Any]:
     """Attach a PR the host can read, or remember that the user removed one.
 
+    :param reply: :data:`ASSOCIATION_REPLY` answers with the session's associations: an attach
+        makes only the provider's access check, and a remove calls no provider. The panel's next
+        read loads the details. Anything else answers with a full :func:`pr_info` read.
     :raises ValueError: If the provider cannot read the PR, has no pull request
         support, the registry is busy, or ``action`` is unknown.
     """
     reference = PullRequestRef.from_url(url)
     registry = SessionPrRegistry(session_id)
+    associations_only = reply == ASSOCIATION_REPLY
     try:
         if action == "attach":
             facet = _facet(reference.provider)
@@ -886,17 +906,52 @@ def update_session_pr(root: str, session_id: str, url: str, action: str) -> dict
                 descriptor = provider(reference.provider)
                 name = descriptor.display_name if descriptor else reference.provider
                 raise ValueError(f"{name} pull requests are not supported")
-            facet.verify_accessible(root, reference)
+            status = facet.verify_accessible(root, reference)
             registry.record([reference], relationship="attached", source="user")
+            if associations_only:
+                return _association_reply(registry, selected=reference.url, status=status)
             return _with_account_rights(
                 pr_info(root, session_id=session_id, pr_url=reference.url), False
             )
         if action == "remove":
             registry.remove(reference.url)
+            if associations_only:
+                return _association_reply(registry)
             return _with_account_rights(pr_info(root, session_id=session_id), False)
     except FileLockTimeout as exc:
         raise ValueError("PR tracking is busy; try again.") from exc
     raise ValueError("Expected attach or remove")
+
+
+def _association_reply(
+    registry: SessionPrRegistry,
+    *,
+    selected: str | None = None,
+    status: PullRequestStatus | None = None,
+) -> dict[str, Any]:
+    """The session's PRs as the registry holds them, with what the access check read.
+
+    :param selected: The PR just attached, which the reply selects.
+    :param status: That PR's title and state from its access check, cached as a title lookup.
+    """
+    if selected is not None and status is not None and status.title is not None:
+        try:
+            registry.update_titles({selected: status.title})
+        except (OSError, ValueError, FileLockTimeout):
+            _logger.debug("Could not cache a linked PR's title", exc_info=True)
+    statuses = (
+        {selected: status}
+        if selected is not None and status is not None and status.state is not None
+        else {}
+    )
+    info: dict[str, Any] = {
+        "reply": ASSOCIATION_REPLY,
+        "tracking_available": True,
+        "prs": _listed_prs(registry.list(), {}, statuses),
+    }
+    if selected is not None:
+        info["selected_pr_url"] = selected
+    return info
 
 
 @_invalidates_panel_reads

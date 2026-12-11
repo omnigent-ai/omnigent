@@ -1,4 +1,4 @@
-// A split pane whose shell exits closes at once, as Close Pane does. Its attach reports the end
+// A split pane whose shell exits closes at once, as Close pane does. Its attach reports the end
 // within milliseconds of `exit`, seconds before the terminals list drops the shell.
 
 import { useCallback, useRef } from "react";

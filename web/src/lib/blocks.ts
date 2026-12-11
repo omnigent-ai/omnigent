@@ -1,3 +1,4 @@
+import type { ApprovalSendFailure } from "./approvalSendFailure";
 import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Mirrors sdks/python-client/omnigent_client/_blocks.py.
@@ -696,6 +697,8 @@ export interface ElicitationBlock {
     content?: Record<string, unknown>;
     _meta?: Record<string, unknown>;
   } | null;
+  /** The last verdict the server didn't take, kept for Retry; null once a send starts. */
+  sendFailure?: ApprovalSendFailure | null;
   /**
    * Structured AskUserQuestion payload — present when the gated
    * tool is Claude's built-in AskUserQuestion. ApprovalCard reads
@@ -720,6 +723,8 @@ export interface ElicitationBlock {
    * codex-native command approvals so the card can show command,
    * working directory, and reason without exposing transport ids.
    */
+  /** Working directory the gated tool runs in, when the producer sent one (Claude prompts). */
+  cwd?: string | null;
   codexCommand?: {
     command: string;
     cwd: string | null;

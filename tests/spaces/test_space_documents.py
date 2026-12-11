@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import omnigent.stores.space_store.local as local_module
-from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
+from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits, WriteOutcome
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -969,3 +969,25 @@ def test_reclaiming_capacity_looks_at_a_bounded_number_of_records(tmp_path: Path
     # Ten candidates looked at, two removed (each probing at most 64 slots for its claim),
     # and the new slot claimed: a fixed budget, whatever the collection holds.
     assert files.examined <= 10 * 6 + 2 * 90 + 70
+
+
+def test_only_the_write_that_lands_reports_it(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two writers that both read the record as absent: the create-only write of one lands,
+    # and the other is answered from it. Only the writer that landed reports it.
+    landed, lost = WriteOutcome(), WriteOutcome()
+    first = env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR, outcome=landed)
+    real_load_head = env.docs._load_head
+    stale_reads = []
+
+    def absent_once(ref):
+        # The loser's first read predates the winning write; later reads see the record.
+        if not stale_reads:
+            stale_reads.append(ref)
+            return None
+        return real_load_head(ref)
+
+    monkeypatch.setattr(env.docs, "_load_head", absent_once)
+    replayed = env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR, outcome=lost)
+
+    assert replayed.version == first.version
+    assert (landed.created, lost.created) == (True, False)
