@@ -329,7 +329,7 @@ def _read_git_marker(path: Path) -> str | None:
 
     :param path: The marker file, e.g. ``repo/.git``.
     :returns: Its text, stripped; ``None`` when it is missing, not a small regular file,
-        or not UTF-8.
+        or can't be decoded as a filesystem path.
     """
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -347,7 +347,8 @@ def _read_git_marker(path: Path) -> str | None:
     if len(data) > _GIT_MARKER_MAX_BYTES:
         return None
     try:
-        return data.decode("utf-8").strip()
+        # Decoded as the filesystem encodes names, so a link to a non-UTF-8 path still resolves.
+        return os.fsdecode(data).strip()
     except UnicodeDecodeError:
         return None
 

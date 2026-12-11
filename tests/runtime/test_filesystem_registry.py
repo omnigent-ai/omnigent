@@ -2115,6 +2115,36 @@ def test_multi_repo_discovery_reads_git_markers_without_blocking(
     assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
 
 
+@pytest.mark.posix_only
+def test_multi_repo_lists_a_worktree_whose_git_dir_name_is_not_utf8(tmp_path: Path) -> None:
+    """A linked worktree whose git directory has a non-UTF-8 name is still a repository."""
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    _init_git_with_commit(clone, "file.txt", "original")
+    added = os.fsencode(tmp_path) + b"/wt\xff"
+    try:
+        subprocess.run(
+            ["git", "worktree", "add", "-q", os.fsdecode(added)],
+            cwd=clone,
+            check=True,
+            capture_output=True,
+            env=_git_env(),
+        )
+    except subprocess.CalledProcessError as exc:  # a filesystem that takes only UTF-8 names
+        pytest.skip(f"git can't add a worktree with a non-UTF-8 name here: {exc.stderr!r}")
+    os.rename(added, tmp_path / "worktree")  # its .git link still names the non-UTF-8 git dir
+    (tmp_path / "worktree" / "file.txt").write_text("changed")
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+    rows = {
+        row["path"]: row.get("repository_root")
+        for row in reader.list_changed_files("session", limit=100)
+    }
+    assert rows == {"worktree/file.txt": "worktree"}
+    assert reader.get_baseline("worktree/file.txt") == "original"
+    assert not reader.needs_snapshot("worktree/file.txt")  # git tracks the worktree's files
+
+
 def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path) -> None:
     """Routing keeps each verdict until a listing or a changed ``.git`` entry renews it."""
     clone = tmp_path / "clone"
