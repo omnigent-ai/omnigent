@@ -351,3 +351,89 @@ def test_invalid_renewal_interval_keeps_a_finite_default(
 ) -> None:
     monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_RENEWAL_S", interval)
     assert serve_module._tunnel_renewal_interval_s() == 85800.0
+
+
+# ── Close budgets: which closes wait out a slow peer ──────────────────────────
+
+
+@pytest.fixture
+def client_closes(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str, float | None]]:
+    """Record each runner-side close as ``(code, reason, close_timeout)`` at call time."""
+    from websockets.asyncio.client import ClientConnection
+
+    closes: list[tuple[int, str, float | None]] = []
+    original = ClientConnection.close
+
+    async def recording_close(self: ClientConnection, code: int = 1000, reason: str = "") -> None:
+        closes.append((code, reason, self.close_timeout))
+        await original(self, code, reason)
+
+    monkeypatch.setattr(ClientConnection, "close", recording_close)
+    return closes
+
+
+async def test_renewal_close_keeps_the_graceful_close_budget(
+    short_renewal: None,
+    client_closes: list[tuple[int, str, float | None]],
+) -> None:
+    """A planned renewal closes the old socket with the full graceful close timeout."""
+
+    class Credential:
+        def __call__(self) -> str:
+            return "bootstrap"
+
+        def refresh(self) -> str:
+            return "renewed"
+
+    async with _running_tunnel(Credential(), shutdown=asyncio.Event()) as (accepted, _task):
+        first = await asyncio.wait_for(accepted.get(), timeout=2)
+        await asyncio.wait_for(accepted.get(), timeout=2)
+        await asyncio.wait_for(first.socket.wait_closed(), timeout=2)
+
+    assert first.socket.close_code == 1001
+    renewal_closes = [
+        timeout
+        for _code, reason, timeout in client_closes
+        if reason == serve_module._TUNNEL_RENEWAL_REASON
+    ]
+    assert renewal_closes == [serve_module._GRACEFUL_SHUTDOWN_CLOSE_TIMEOUT_S]
+
+
+async def test_idle_shutdown_close_keeps_the_graceful_close_budget(
+    client_closes: list[tuple[int, str, float | None]],
+) -> None:
+    """The idle reaper's close attests idle work and waits the full graceful close timeout."""
+    from omnigent.runner.transports.ws_tunnel.frames import RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+
+    shutdown = asyncio.Event()
+    async with _running_tunnel(lambda: "tok", shutdown=shutdown) as (accepted, task):
+        first = await asyncio.wait_for(accepted.get(), timeout=2)
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(first.socket.wait_closed(), timeout=2)
+
+    assert (first.socket.close_code, first.socket.close_reason) == (
+        1000,
+        RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+    )
+    idle_closes = [
+        timeout
+        for _code, reason, timeout in client_closes
+        if reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+    ]
+    assert idle_closes == [serve_module._GRACEFUL_SHUTDOWN_CLOSE_TIMEOUT_S]
+
+
+async def test_cancelled_tunnel_still_closes_cleanly_for_the_server() -> None:
+    """A stop cancels the tunnel task; the server still reads a clean 1000 close, not a drop."""
+    from omnigent.runner.transports.ws_tunnel.frames import RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+
+    async with _running_tunnel(lambda: "tok", shutdown=asyncio.Event()) as (accepted, task):
+        first = await asyncio.wait_for(accepted.get(), timeout=2)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(first.socket.wait_closed(), timeout=2)
+
+    assert first.socket.close_code == 1000
+    assert first.socket.close_reason != RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
