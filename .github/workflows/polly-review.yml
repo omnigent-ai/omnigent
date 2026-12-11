@@ -746,7 +746,7 @@ jobs:
           is non-blocking. A blocker clears with the evidence the reference names: a
           stated bound, or a test that shows the loop stays free. Suggest its
           remedies: cut the work, or move it off the loop with a bound
-          (`to_thread_joined` or `await_joined`). Never suggest a rate limit, a
+          (`to_thread_joined` for writes). Never suggest a rate limit, a
           throttle, a longer interval or a smaller workload.
 
           For routing changes, consider `host_id` sharding, including parent-host

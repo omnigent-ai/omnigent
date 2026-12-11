@@ -37,7 +37,9 @@ report a guess about what a function might do.
 - a test proves it: an end-to-end test where a concurrent `/health` request
   answers quickly while the operation runs with its dependency slowed, a test
   that attributes SQL statements to threads and expects none on the loop
-  thread, or a statement-count test (`tests/_helpers/statements.py`).
+  thread, or, for a duplicate read or a query bound, a statement-count test
+  (`tests/_helpers/statements.py`). A count alone doesn't show which thread
+  ran a statement.
 
 **Small constant work is non-blocking:** an in-memory lookup, a primary-key
 read on a path that already offloads its store work, or encoding a few
@@ -90,8 +92,9 @@ No new per-request, per-connect, per-message or per-tick work that reads,
 builds or serializes everything an owner has: every child or descendant
 session, every item, event, terminal or resource, every member of a tree.
 **Offloading does not fix this.** Pure-Python work in a worker thread holds
-the GIL, so the loop still waits: a worker that spends 50 ms building rows
-delays the loop by about that much. Bound the work instead:
+the GIL for most of its run, so the loop has to compete for it: every
+callback waits longer, and the loop's latency grows with the work. Bound the
+work instead:
 - paginate or cap it, with an index that bounds the rows scanned;
 - keep incremental or cached state with a clear invalidation point;
 - forward bytes without parsing them;
@@ -113,9 +116,11 @@ invariant when:
   has not happened, or has finished;
 - several writes must land in order.
 
-In those cases use `to_thread_joined` or `await_joined` from
-`omnigent/inner/_subprocess_lifecycle.py`. They wait for the worker even if
-the caller is cancelled.
+In those cases use `to_thread_joined(work)` from
+`omnigent/inner/_subprocess_lifecycle.py`, which runs `work` in a worker and
+waits for it even if the caller is cancelled. `await_joined` does the same
+for an awaitable that is already off the loop or asynchronous; it doesn't
+offload anything itself.
 
 ### 5. Duplicate reads on a hot path (Required)
 
@@ -131,9 +136,9 @@ Prefer, in this order:
 1. **Cut the work.** Bound the read, cache an expensive recompute, forward
    bytes instead of re-encoding them, encode once for every viewer, or pass a
    loaded object down instead of reading it again.
-2. **Move it off the loop with a bound.** Use `to_thread_joined` or
-   `await_joined` for writes and lock-held work, and `asyncio.to_thread` for
-   read-only work. This is only a fix when the work is bounded (rule 3).
+2. **Move it off the loop with a bound.** Use `to_thread_joined` for writes
+   and lock-held work, and `asyncio.to_thread` for read-only work. This is
+   only a fix when the work is bounded (rule 3).
 
 Never mask a stall with a rate limit, a throttle, a longer poll interval, a
 smaller page than the product needs, or a skipped feature. Those change the
