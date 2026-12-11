@@ -201,6 +201,10 @@ def downgrade() -> None:
     if context.is_offline_mode():
         raise RuntimeError("Downgrade requires a live connection to check task rules")
     _refuse_while_a_task_has_no_rule()
+    # Restore the rule's NOT NULL first, so a ruleless task written after the guard
+    # fails the downgrade before any event-trigger storage is dropped.
+    with op.batch_alter_table("scheduled_tasks") as batch_op:
+        batch_op.alter_column("rrule", existing_type=sa.String(512), nullable=False)
     op.drop_index(
         "ix_scheduled_task_event_receipts_age", table_name="scheduled_task_event_receipts"
     )
@@ -218,7 +222,6 @@ def downgrade() -> None:
             batch_op.drop_constraint(_TRIGGER_CONFIG_CHECK, type_="check")
         batch_op.drop_column("trigger_provider")
         batch_op.drop_column("pending_event_run_id")
-        batch_op.alter_column("rrule", existing_type=sa.String(512), nullable=False)
         batch_op.drop_column("trigger_config")
 
 
