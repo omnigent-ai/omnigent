@@ -105,6 +105,12 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
             ],
             ("--verbose",),
         ),
+        (
+            None,
+            None,
+            ["--sandbox", "read-only", "--", "--sandbox=read-only"],
+            ("--", "--sandbox=read-only"),
+        ),
     ],
     ids=[
         "effort-only",
@@ -119,6 +125,7 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         "unknown-effort-dropped",
         "leading-prompt-stays-first",
         "codex-permission-args-dropped",
+        "positional-text-after-terminator-kept",
     ],
 )
 def test_build_claude_native_base_args(

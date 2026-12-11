@@ -8692,7 +8692,8 @@ def _build_claude_native_base_args(
         e.g. ``["--dangerously-skip-permissions"]``. ``None`` or an
         empty list contributes nothing. A legacy leading positional
         prompt is omitted when ``skip_initial_prompt`` is set. Codex
-        approval and sandbox selectors are dropped: Claude exits on them.
+        approval and sandbox selectors before any ``--`` are dropped:
+        Claude exits on them.
     :param resume_external_session_id: Claude-native session id to
         resume, e.g. ``"02857840-6362-408f-b41f-309e396ed7c6"``.
         Prepended as ``--resume <value>`` so Claude reopens the prior
@@ -8724,13 +8725,14 @@ def _build_claude_native_base_args(
         passthrough = terminal_launch_args[1:] if skip_leading_prompt else terminal_launch_args
         if resume_external_session_id:
             passthrough = _without_claude_session_id_arg(passthrough)
-        claude_passthrough = without_codex_permission_args(passthrough)
-        if len(claude_passthrough) < len(passthrough):
+        separator = passthrough.index("--") if "--" in passthrough else len(passthrough)
+        claude_options = without_codex_permission_args(passthrough[:separator])
+        if len(claude_options) < separator:
             _logger.warning(
                 "Dropped %d Codex permission launch args that claude does not accept",
-                len(passthrough) - len(claude_passthrough),
+                separator - len(claude_options),
             )
-        args.extend(claude_passthrough)
+        args.extend((*claude_options, *passthrough[separator:]))
     # model_override is a default: it applies only when the user did
     # not pass their own ``--model`` (in either the long ``--model X``
     # or the joined ``--model=X`` form).

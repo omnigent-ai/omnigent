@@ -126,7 +126,12 @@ def without_codex_permission_args(args: Sequence[str] | None) -> list[str]:
         if arg.startswith(("--ask-for-approval=", "-a=", "--sandbox=", "-s=")):
             index += 1
             continue
-        if arg in {"--config", "-c"} and index + 1 < len(args):
+        # An option after ``-c`` is not its value: there ``-c`` is Claude's bare ``--continue``.
+        if (
+            arg in {"--config", "-c"}
+            and index + 1 < len(args)
+            and not args[index + 1].startswith("-")
+        ):
             key = args[index + 1].partition("=")[0].strip()
             if key in config_keys:
                 index += 2
