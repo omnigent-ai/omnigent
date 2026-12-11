@@ -17,6 +17,7 @@ level it needs, so routes and tools share one set of rules.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
@@ -43,7 +44,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.role_launch import (
-    role_default_permission_mode,
+    role_launch_mode,
     role_offered_permission_modes,
     role_permission_args,
 )
@@ -58,6 +59,8 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.spec import AgentSpec
+
+_logger = logging.getLogger(__name__)
 
 # An agent's parsed spec, or None when the agent or its spec can't be read.
 _AgentAndSpec = tuple[Agent | None, AgentSpec | None]
@@ -83,29 +86,37 @@ def _role_agent_id(
 
 
 def _role_agent_and_spec(
-    factory: FactoryRuntime, agent_id: str | None, cache: dict[str, _AgentAndSpec]
+    factory: FactoryRuntime,
+    project: Project,
+    identity_agent_id: str | None,
+    cache: dict[str, _AgentAndSpec],
 ) -> _AgentAndSpec:
-    if agent_id is None:
-        return None, None
-    if agent_id not in cache:
-        agent = find_agent(factory, agent_id)
+    """A role's agent and parsed spec, read once per distinct agent id.
+
+    A spec that can't be loaded leaves the role's permission fields unknown; it doesn't
+    fail the request that reads or saves the role.
+    """
+    key = identity_agent_id or ""
+    if key not in cache:
+        agent_id = _role_agent_id(factory, project, identity_agent_id)
+        agent = find_agent(factory, agent_id) if agent_id is not None else None
         spec = None
         if agent is not None and factory.agent_cache is not None:
             try:
                 spec = factory.agent_cache.load_spec(
                     agent.id, agent.bundle_location, expand_env=agent.operator_authored
                 )
-            except (KeyError, ValueError, OSError):
-                spec = None
-        cache[agent_id] = (agent, spec)
-    return cache[agent_id]
+            except Exception:
+                _logger.warning("agent %r spec failed to load", agent.id, exc_info=True)
+        cache[key] = (agent, spec)
+    return cache[key]
 
 
 def _role_permission(
     factory: FactoryRuntime,
     project: Project,
     overrides: Mapping[str, Any],
-    agent_id: str | None,
+    identity_agent_id: str | None,
     cache: dict[str, _AgentAndSpec],
 ) -> _RolePermission:
     """Resolve the harness and modes the create path would use for these overrides.
@@ -113,7 +124,7 @@ def _role_permission(
     The role's override wins, then the project's mode, then its agent's mode when the
     agent runs on this harness, then the harness default.
     """
-    agent, spec = _role_agent_and_spec(factory, agent_id, cache)
+    agent, spec = _role_agent_and_spec(factory, project, identity_agent_id, cache)
     native = native_coding_agent_for_agent_name(agent.name) if agent is not None else None
     declared = spec_harness(spec)
     declared = canonicalize_harness(declared) or declared
@@ -132,7 +143,8 @@ def _role_permission(
     if spec is not None and declared == harness:
         spec_mode = spec.executor.config.get("permission_mode")
         spec_mode = spec_mode if isinstance(spec_mode, str) else None
-    effective = saved or project_mode or spec_mode or role_default_permission_mode(harness)
+    # Normalized as launch does, so an alias such as codex "default" shows its real mode.
+    effective = role_launch_mode(harness, saved or project_mode or spec_mode)
     return _RolePermission(harness, saved, effective)
 
 
@@ -143,9 +155,7 @@ def _require_offered_mode(
     mode = overrides["permission_mode"]
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         return  # The store refuses these with its own message.
-    permission = _role_permission(
-        factory, project, overrides, _role_agent_id(factory, project, agent_id), {}
-    )
+    permission = _role_permission(factory, project, overrides, agent_id, {})
     if permission.harness is None:
         return  # Without a harness there is nothing to check the mode against; launch refuses it.
     # The create path checks every requested mode against its harness before the role's rules.
@@ -164,11 +174,7 @@ def _permission_view(
 ) -> dict[str, Any]:
     """The role's saved, effective and harness modes, and the modes its harness offers."""
     permission = _role_permission(
-        factory,
-        project,
-        identity.session_overrides,
-        _role_agent_id(factory, project, identity.agent_id),
-        cache,
+        factory, project, identity.session_overrides, identity.agent_id, cache
     )
     return {
         "saved_permission_mode": permission.saved_mode,

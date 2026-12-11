@@ -60,7 +60,7 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
         )
     if not harness or not harness.endswith("-native"):
         return None
-    selected = _DEFAULT_MODES.get(harness) if mode in (None, "default", "normal") else mode
+    selected = role_launch_mode(harness, mode)
     try:
         if selected is None:
             raise ValueError(f"{harness!r} has no explicit approval-asking default")
@@ -74,9 +74,11 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
     return args
 
 
-def role_default_permission_mode(harness: str | None) -> str | None:
-    """The mode a role on *harness* runs in when neither it nor its agent names one."""
-    return _DEFAULT_MODES.get(harness or "")
+def role_launch_mode(harness: str | None, mode: str | None) -> str | None:
+    """The mode a role on *harness* launches with: the harness default for no mode or an alias."""
+    if mode in (None, "default", "normal"):
+        return _DEFAULT_MODES.get(harness or "")
+    return mode
 
 
 def role_offered_permission_modes(harness: str | None) -> list[str]:

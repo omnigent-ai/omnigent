@@ -3640,6 +3640,57 @@ async def test_a_manager_reads_each_roles_permission_mode_and_harness(
     assert "permission_mode" not in body["session_overrides"]
 
 
+async def test_a_role_whose_agent_spec_wont_load_still_lists_and_saves(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    original_load_spec = AgentCache.load_spec
+
+    def load_spec(self: AgentCache, agent_id: str, *args: Any, **kwargs: Any) -> Any:
+        if agent_id == IDENTITY_AGENT_ID:
+            raise OmnigentError("policy handler was removed", code=ErrorCode.INVALID_INPUT)
+        return original_load_spec(self, agent_id, *args, **kwargs)
+
+    monkeypatch.setattr(AgentCache, "load_spec", load_spec)
+    listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+    assert listed.status_code == 200, listed.text
+    [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
+    assert role["effective_harness"] is None
+    assert role["effective_permission_mode"] is None
+    assert role["available_permission_modes"] == []
+
+    # The write commits before its response is built, so the response must still succeed.
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/identities/{identity_id}",
+        json={"session_overrides": {"workspace": "/work/reviewer"}},
+        headers=HEADERS,
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["effective_permission_mode"] is None
+    assert saved.json()["session_overrides"] == {"workspace": "/work/reviewer"}
+
+
+async def test_codex_default_saves_as_default_and_launches_as_approve_for_me(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    # A role on a non-native agent, so its harness override takes effect.
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"harness": "codex-native", "permission_mode": "default"},
+    )
+    read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert body["saved_permission_mode"] == "default"
+    assert body["effective_permission_mode"] == "approve-for-me"
+    assert body["effective_harness"] == "codex-native"
+
+
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
