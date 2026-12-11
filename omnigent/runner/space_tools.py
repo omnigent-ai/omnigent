@@ -212,7 +212,9 @@ async def _run(
         # A null session_id is this session too: models that fill every optional field send
         # null for one they mean to leave out, and a space no session shows sends its
         # actions and replies to a new session instead of this one.
-        session_id = args.get("session_id") or conversation_id
+        session_id = args.get("session_id")
+        if session_id is None:
+            session_id = conversation_id
         try:
             await server.call(
                 "PUT",
