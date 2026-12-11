@@ -2182,6 +2182,18 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
             )
+        # With Factory on, an agent's new session starts with its source's cap.
+        # With Factory off, nothing here changes.
+        source_level_cap = None
+        factory = getattr(request.app.state, "factory", None)
+        if source is not None and factory is not None and factory.enabled_for(user_id):
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            forwarded = FORWARDED_INPUT_CAP_LABEL in source.labels and enabled(
+                request.app, user_id
+            )
+            source_level_cap = effective_level_cap(source.labels, forwarded=forwarded)
         create = _create_validated_session(
             request,
             user_id,
@@ -2191,6 +2203,7 @@ def register_core_routes(
             launching_task=launching_task,
             running_task=running_task,
             continuation=continuation,
+            level_cap=source_level_cap,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so

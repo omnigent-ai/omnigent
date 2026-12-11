@@ -251,7 +251,11 @@ class StartupInputContext:
     ) -> bool:
         # Leave the row queued throughout launch, authorization and policy checks.
         # A submitted native input is never replayed without its transcript receipt.
-        from omnigent.server.factory_turn_cap import inputs_closed, reserve_input
+        from omnigent.server.factory_turn_cap import (
+            cap_not_preserved,
+            inputs_closed,
+            reserve_input,
+        )
 
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
@@ -264,6 +268,10 @@ class StartupInputContext:
             status="incomplete",
             created_at=self.input_created_at,
         )
+        if won and self.factory_level_cap is not None and not capped:
+            # Caps were switched off while the capped input waited, so it fails, not runs uncapped.
+            await self._unclaim(store, session_id)
+            raise cap_not_preserved()
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
             # Only the claim's winner reserves, and before the prompt is sent: a claimant
