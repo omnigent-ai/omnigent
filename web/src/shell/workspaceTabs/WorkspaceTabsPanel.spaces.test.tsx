@@ -28,9 +28,11 @@ import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 import { resetSpaceDrafts } from "@/spaces/ui/spaceDrafts";
+import { SPACES_KEY } from "@/spaces/ui/spaceQueries";
 import { renderWithSpaces, spaceFixture } from "@/spaces/ui/testUtils";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as PanesViewGateModule from "../panesViewGate";
+import type * as WorkspaceTabsPersistenceModule from "./workspaceTabsPersistence";
 import { openTabAsPane, resetAppPanes, setAppPaneHost } from "../appPanes";
 
 import { WorkspaceTabsPanel, type WorkspaceTabsPanelProps } from "./WorkspaceTabsPanel";
@@ -84,6 +86,12 @@ vi.mock("../panesViewGate", async (importOriginal) => ({
   ...(await importOriginal<typeof PanesViewGateModule>()),
   usePanesView: () => panesGate.shown,
   usePanesSplitsAllowed: (readOnly: boolean) => panesGate.shown && !readOnly,
+}));
+// A full strip with the real 200 tabs takes seconds to render on a loaded machine; the cases
+// here only need it full.
+vi.mock("./workspaceTabsPersistence", async (importOriginal) => ({
+  ...(await importOriginal<typeof WorkspaceTabsPersistenceModule>()),
+  MAX_WORKSPACE_TABS: 20,
 }));
 
 const SESSION = "conv_spaces";
@@ -211,6 +219,13 @@ const settle = () =>
         setTimeout(resolve, 100);
       }),
   );
+
+/**
+ * The server's spaces changed: refetches the spaces queries only. Every query would also wait on
+ * ones these tests don't stub, which take seconds to fail on a loaded machine.
+ */
+const refetchSpaces = (queryClient: QueryClient) =>
+  act(() => queryClient.invalidateQueries({ queryKey: SPACES_KEY }));
 
 const workspaceTabs = () => screen.getByRole("tablist", { name: "Workspace tabs" });
 const spaceTabsInStore = () =>
@@ -477,7 +492,7 @@ describe("space tabs in the tabs sidebar", () => {
     await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
     // Report is shown too, but the strip is full: its tab can't open, and a request for it waits.
     shown = [BOARD, REPORT];
-    await act(() => queryClient.invalidateQueries());
+    await refetchSpaces(queryClient);
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(
         "Couldn't open a tab for Report. Close some workspace tabs to open more.",
@@ -510,8 +525,13 @@ describe("space tabs in the tabs sidebar", () => {
     const { queryClient } = renderFullScreen();
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
     await waitFor(() => expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("board"));
+    // Full screen has settled once its URL names the space; a link naming a space the session
+    // no longer shows would show it again.
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(`/c/${SESSION}?space=board`),
+    );
     shown = [];
-    await act(() => queryClient.invalidateQueries());
+    await refetchSpaces(queryClient);
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
     await waitFor(() => expect(fullScreenShown()).toHaveTextContent("false"));
   });
@@ -566,7 +586,7 @@ describe("space tabs in the tabs sidebar", () => {
     const { queryClient } = renderPanel();
     await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
     shown = [];
-    await act(() => queryClient.invalidateQueries());
+    await refetchSpaces(queryClient);
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
     expect(linkSpaceToSession).not.toHaveBeenCalled();
   });
@@ -584,7 +604,7 @@ describe("space tabs in the tabs sidebar", () => {
     expect(await tab(/Report/)).toHaveAttribute("aria-selected", "true");
     // Hidden elsewhere: the strip goes back to Board, though Tracker follows Report in the list.
     shown = [BOARD, TRACKER];
-    await act(() => queryClient.invalidateQueries());
+    await refetchSpaces(queryClient);
     await waitFor(() =>
       expect(within(workspaceTabs()).queryByRole("tab", { name: /Report/ })).toBeNull(),
     );
@@ -756,7 +776,7 @@ describe("space tabs in the tabs sidebar", () => {
     await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     expect(store.tabs().map((tab) => tab.id)).toEqual(before);
 
-    await act(() => queryClient.invalidateQueries());
+    await refetchSpaces(queryClient);
     expect(await screen.findByText("shows Board")).toBeInTheDocument();
     expect(store.tabs().map((tab) => tab.id)).toEqual(before);
     expect(store.findTab(opened.tabId)).toMatchObject({ pinned: true });
