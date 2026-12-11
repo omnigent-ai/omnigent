@@ -3883,14 +3883,26 @@ async def _persist_external_conversation_item_unlocked(
         native_agent = _native_coding_agent_for_session(conv)
         is_claude = native_agent is not None and native_agent.harness == "claude-native"
         echo = pending_inputs.InputEcho(text)
+        unlabelled_content: list[dict[str, Any]] | None = None
         if is_claude:
-            echo = echo.with_native_images(
-                sum(
-                    block.get("type") == "input_image"
-                    for block in item.data.content
-                    if isinstance(block, dict)
-                )
+            from omnigent.harnesses.claude_native.bridge import strip_image_labels
+
+            attached = sum(
+                block.get("type") == "input_image"
+                for block in item.data.content
+                if isinstance(block, dict)
             )
+            reported = body.data.get("native_image_count")
+            native_images = (
+                max(attached, reported)
+                if isinstance(reported, int) and not isinstance(reported, bool)
+                else attached
+            )
+            if native_images and not attached:
+                # The host left these images out of the mirror and kept their labels.
+                unlabelled_content = strip_image_labels(item.data.content, native_images)
+                echo = pending_inputs.InputEcho(_message_text(unlabelled_content) or "")
+            echo = echo.with_native_images(native_images)
         matched = pending_inputs.resolve_matching_text(
             session_id,
             echo,
@@ -3927,6 +3939,11 @@ async def _persist_external_conversation_item_unlocked(
         if drained is not None:
             cleared_pending_id = drained.pending_id
             text_matched = match_method != "fifo_fallback"
+            if text_matched and unlabelled_content is not None:
+                # The matched entry brings the images back, so their labels go.
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"content": unlabelled_content})}
+                )
             item = _merge_pending_file_blocks(item, drained.content, text_matched=text_matched)
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.

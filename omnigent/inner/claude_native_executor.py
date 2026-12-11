@@ -364,7 +364,7 @@ class ClaudeNativeExecutor(Executor):
         prompt_path.unlink(missing_ok=True)
         if notices:
             # Written first: the hook only starts once the context file exists.
-            prompt_path.write_text(text, encoding="utf-8")
+            prompt_path.write_text(prompt.text, encoding="utf-8")
             context_path.write_text("\n\n".join(notices), encoding="utf-8")
         # Text-only prompts keep the bridge's original string input.
         content = prompt if prompt.image_paths else prompt.text

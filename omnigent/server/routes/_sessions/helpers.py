@@ -5212,8 +5212,10 @@ def _merge_pending_file_blocks(
     persisting its text echo. This keeps uploaded previews intact on reload.
 
     Each attachment kind is restored when the echo has none of it. A
-    text-matched entry with more images than the echo also replaces the
-    echo's images: the missing ones reached Claude as file references.
+    text-matched entry with at least as many images as the echo also replaces
+    the echo's images with its own uploads: the echo can point at an earlier
+    upload of the same bytes, and any missing ones reached Claude as file
+    references.
 
     :param item: The parsed user-message item about to be persisted.
         Its ``data`` is a :class:`MessageData` whose ``content`` is a
@@ -5232,7 +5234,7 @@ def _merge_pending_file_blocks(
     native_content = item.data.content
     if text_matched and sum(
         isinstance(block, dict) and block.get("type") == "input_image" for block in pending_content
-    ) > sum(
+    ) >= sum(
         isinstance(block, dict) and block.get("type") == "input_image" for block in native_content
     ):
         native_content = [

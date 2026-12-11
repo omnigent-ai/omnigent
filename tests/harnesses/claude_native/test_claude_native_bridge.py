@@ -1442,7 +1442,7 @@ def test_image_echo_removes_only_native_leading_markers(
     content = items[0].data["content"]
     # The transcript text stays whole for hosts that leave the images out of the chat.
     assert [block["text"] for block in content if block["type"] == "input_text"] == [text]
-    mirrored = strip_image_labels(content)
+    mirrored = strip_image_labels(content, 2)
     assert sum(block["type"] == "input_image" for block in mirrored) == 2
     assert [block["text"] for block in mirrored if block["type"] == "input_text"] == (
         [expected_text] if expected_text else []
@@ -6289,6 +6289,13 @@ def test_image_input_uses_shared_paste_after_clear_before_text_and_enter(
             "Enter",
         ]
     )
+
+
+@pytest.mark.parametrize("draft", ["[Image #1] [Image\n  #2]", "[Image #1] [Ima\n  ge #2]"])
+def test_image_labels_count_when_the_draft_wraps(draft: str) -> None:
+    from omnigent.harnesses.claude_native import bridge
+
+    assert bridge._attached_image_count(_composer_pane(draft)) == 2
 
 
 @pytest.mark.parametrize("failure_phase", ["write", "close"])

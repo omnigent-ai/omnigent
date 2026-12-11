@@ -65,7 +65,10 @@ reattach when the session moves to another host.
   exits. Folders, more than 10 files, files over 10 MB, Windows hosts and
   refused types get a notice instead. Text pastes are unchanged, including a copy that carries text
   beside an image (spreadsheet cells, rich text). With the flag off every gesture
-  behaves as before.
+  behaves as before. In a Claude Code terminal, Claude Code attaches a staged image
+  path as an image without sending the draft. The chat shows that image as a
+  thumbnail only with `claude_native_images` also on; otherwise the message keeps
+  Claude Code's `[Image #1]` label.
 
 ## How to get to it (user POV)
 
@@ -251,6 +254,10 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   drop on the agent terminal not reaching the chat composer. A third journey gives the
   page a desktop bridge that answers a path with spaces, a quote and shell syntax,
   and checks a real shell reads the typed word back as that exact path.
+  `tests/harnesses/claude_native/forwarder/test_transport.py` covers the chat
+  mirror of an image Claude Code attached, with `claude_native_images` on and off.
+  Manually, with both flags on, drop a PNG on a Claude Code terminal: its prompt
+  shows `[Image #1]` and stays unsent, and after Enter the chat shows the thumbnail.
   `web/electron/e2e/desktop_terminal_local_paths.e2e.js` drags a file and a folder
   onto the real desktop shell and checks main answers their own paths. A real
   Finder drag isn't automated: in the desktop app with the flag on, drag a file

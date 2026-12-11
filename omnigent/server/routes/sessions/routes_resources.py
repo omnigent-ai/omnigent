@@ -32,6 +32,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import generate_file_id
 from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.entities import (
     Conversation,
@@ -2512,28 +2513,47 @@ def register_resources_routes(
             elif native_image:
                 source_metadata = {**(source_metadata or {}), DELIVERY_KEY: NATIVE_IMAGE_DELIVERY}
 
-            def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
-                if native_image:
-                    # Claude Code's transcript returns these bytes; the host finds them by hash.
-                    stored = files.create_with_preferred_id(
+            def _write_native_image(files: FileStore, blobs: ArtifactStore) -> StoredFile:
+                # The host finds the image by its hash id from Claude Code's transcript, so
+                # its bytes are stored before the row that names them.
+                blob_key = generate_file_id()
+                try:
+                    blobs.put(blob_key, content)
+                    return files.create_with_preferred_id(
                         session_id=session_id,
                         filename=filename,
                         bytes=len(content),
                         content_type=content_type,
                         source_metadata=source_metadata,
                         file_id=image_file_id(session_id, content),
+                        blob_key=blob_key,
                     )
-                else:
-                    stored = files.create(
-                        session_id=session_id,
-                        filename=filename,
-                        bytes=len(content),
-                        content_type=content_type,
-                        source_metadata=source_metadata,
-                    )
-                blob_key = stored.blob_key or stored.id
+                except Exception as exc:
+                    try:
+                        blobs.delete(blob_key)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete uploaded image blob during rollback: session=%s",
+                            session_id,
+                            exc_info=True,
+                        )
+                    raise OmnigentError(
+                        "Failed to upload file. Please try again.",
+                        code=ErrorCode.INTERNAL_ERROR,
+                    ) from exc
+
+            def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
+                if native_image:
+                    return _write_native_image(files, blobs)
+                stored = files.create(
+                    session_id=session_id,
+                    filename=filename,
+                    bytes=len(content),
+                    content_type=content_type,
+                    source_metadata=source_metadata,
+                )
                 try:
-                    blobs.put(blob_key, content)
+                    blobs.put(stored.id, content)
                 except Exception as exc:
                     # Release quota before another upload can acquire the session lock.
                     try:
@@ -2546,7 +2566,7 @@ def register_resources_routes(
                             exc_info=True,
                         )
                     try:
-                        blobs.delete(blob_key)
+                        blobs.delete(stored.id)
                     except Exception:
                         _logger.warning(
                             "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
@@ -2719,7 +2739,10 @@ def register_resources_routes(
                 code=ErrorCode.NOT_FOUND,
             )
         blob_key = stored.blob_key or stored.id
-        if not await asyncio.to_thread(file_store.delete, file_id, session_id=session_id):
+        # A first image upload's id comes back once its row is gone; keep a re-upload's row.
+        if not await asyncio.to_thread(
+            file_store.delete, file_id, session_id=session_id, expected_blob_key=blob_key
+        ):
             raise OmnigentError(
                 "File not found",
                 code=ErrorCode.NOT_FOUND,

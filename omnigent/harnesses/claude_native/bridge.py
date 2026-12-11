@@ -5618,6 +5618,7 @@ def _paste_and_submit(
 # Claude Code's composer label for an attached image, e.g. ``[Image #2]``.
 _IMAGE_LABEL_PREFIX = "[Image #"
 _IMAGE_LABEL_RE = re.compile(rf"{re.escape(_IMAGE_LABEL_PREFIX)}\d+\]\s*")
+_COMPARABLE_IMAGE_LABEL_RE = re.compile(rf"{re.escape(_IMAGE_LABEL_PREFIX.replace(' ', ''))}\d+\]")
 
 
 def _strip_leading_image_labels(text: str, count: int) -> str:
@@ -5631,12 +5632,9 @@ def _strip_leading_image_labels(text: str, count: int) -> str:
     return text[offset:]
 
 
-def strip_image_labels(content: Sequence[object]) -> list[object]:
-    """Drop Claude Code's label per attached image from the text that opens a user message."""
+def strip_image_labels(content: Sequence[Any], image_count: int) -> list[Any]:
+    """Drop Claude Code's labels for *image_count* images from the text that opens a message."""
     blocks = list(content)
-    image_count = sum(
-        isinstance(block, dict) and block.get("type") == "input_image" for block in blocks
-    )
     for index, block in enumerate(blocks if image_count else []):
         text = block.get("text") if isinstance(block, dict) else None
         if isinstance(block, dict) and block.get("type") == "input_text" and isinstance(text, str):
@@ -5649,13 +5647,20 @@ def strip_image_labels(content: Sequence[object]) -> list[object]:
     return blocks
 
 
+def _attached_image_count(pane: str) -> int:
+    """Count the image labels in the composer; a long draft wraps them across rows."""
+    box = _composer_box(pane)
+    if box is None:
+        return 0
+    return len(_COMPARABLE_IMAGE_LABEL_RE.findall(_comparable_draft_text("\n".join(box.rows))))
+
+
 def _wait_for_image_draft(socket_path: str, tmux_target: str, count: int) -> str:
     """Wait until the composer shows a label for each pasted image, then return the pane."""
     deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
-        box = _composer_box(pane)
-        if box is not None and len(_IMAGE_LABEL_RE.findall("\n".join(box.rows))) >= count:
+        if _attached_image_count(pane) >= count:
             return pane
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
     raise ClaudeMessageNotAccepted(

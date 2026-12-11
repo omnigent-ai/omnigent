@@ -30,9 +30,9 @@ from tests.harnesses.claude_native.forwarder._support import (
 )
 
 
-@pytest.mark.parametrize("image_count", [0, 4])
+@pytest.mark.parametrize(("image_count", "mirrored"), [(0, True), (4, True), (4, False)])
 async def test_subagent_watcher_forwards_transcript_items_to_child_session(
-    tmp_path: Path, image_count: int
+    tmp_path: Path, image_count: int, mirrored: bool
 ) -> None:
     """
     After registering a sub-agent, the forwarder tails its
@@ -83,6 +83,18 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
                     "content": [{"type": "text", "text": "looking now"}],
                 },
             },
+            *(
+                [
+                    {
+                        "isSidechain": True,
+                        "type": "user",
+                        "uuid": "sa-user-2",
+                        "message": {"role": "user", "content": user_content[1:]},
+                    }
+                ]
+                if image_count
+                else []
+            ),
         ],
     )
     record_hook_event(
@@ -108,9 +120,13 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
             return {"queued": False, "child_session_id": "conv_child_beta"}
         return {}
 
+    info_reads = 0
+
     def get_response_for(path: str) -> object | None:
+        nonlocal info_reads
         if path == "/v1/info":
-            return {"features": {"claude_native_images": True}}
+            info_reads += 1
+            return {"features": {"claude_native_images": mirrored}}
         if "/resources/files/" in path:
             return {"id": "stored-image", "name": "image.png"}
         return None
@@ -139,14 +155,22 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
                 batch = req["body"]
                 break
         assert batch is not None
-        assert len(batch) == 2
         assert all(event["type"] == "external_conversation_item" for event in batch)
-        if image_count:
-            assert (
-                batch[0]["data"]["item_data"]["content"][1:]
-                == [{"type": "input_image", "file_id": "stored-image", "filename": "image.png"}]
-                * image_count
-            )
+        user_contents = [
+            event["data"]["item_data"]["content"]
+            for event in batch
+            if event["data"]["item_data"].get("role") == "user"
+        ]
+        text = [{"type": "input_text", "text": "go"}]
+        stored = [{"type": "input_image", "file_id": "stored-image", "filename": "image.png"}]
+        if not image_count:
+            assert user_contents == [text]
+        elif mirrored:
+            assert user_contents == [text + stored * image_count, stored * image_count]
+        else:
+            # The image-only message is left out, as single-item delivery leaves it out.
+            assert user_contents == [text]
+        assert info_reads == (0 if not image_count else 2 if mirrored else 1)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

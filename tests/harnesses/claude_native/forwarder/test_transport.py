@@ -6,7 +6,7 @@ import asyncio
 import base64
 import json
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -121,10 +121,17 @@ async def test_large_user_images_reference_existing_uploads(retry: bool) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("flag", [False, None])
+@pytest.mark.parametrize(
+    "info",
+    [
+        pytest.param(lambda: _server_info(False), id="off"),
+        pytest.param(lambda: _server_info(None), id="older-server"),
+        pytest.param(lambda: httpx.Response(503), id="unreadable"),
+    ],
+)
 @pytest.mark.parametrize("text", ["[Image #1] describe this image", "[Image #1]"])
 async def test_images_stay_out_of_the_mirror_while_the_flag_is_off(
-    flag: bool | None, text: str
+    info: Callable[[], httpx.Response], text: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     item = ClaudeTranscriptItem(
         source_id="flag-off-image",
@@ -139,10 +146,13 @@ async def test_images_stay_out_of_the_mirror_while_the_flag_is_off(
         },
     )
     delivered: list[dict[str, Any]] = []
+    reads = 0
 
     def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
         if request.url.path == "/v1/info":
-            return _server_info(flag)
+            reads += 1
+            return info()
         assert request.url.path.endswith("/events"), f"unexpected {request.method} {request.url}"
         delivered.append(json.loads(request.content))
         return httpx.Response(202)
@@ -150,10 +160,63 @@ async def test_images_stay_out_of_the_mirror_while_the_flag_is_off(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle), base_url="http://example.test"
     ) as client:
+        for _ in range(2):
+            await forwarder._post_external_conversation_item(
+                client, session_id="parent", item=item
+            )
+        assert reads == 1
+        monkeypatch.setattr(forwarder, "_SERVER_IMAGE_FLAG_OFF_TTL_S", 0.0)
         await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
 
+    assert reads == 2
     assert [event["data"]["item_data"]["content"] for event in delivered] == [
         [{"type": "input_text", "text": text}]
+    ] * 3
+    assert [event["data"]["native_image_count"] for event in delivered] == [1] * 3
+
+
+@pytest.mark.asyncio
+async def test_turning_the_flag_off_stops_the_mirror_at_the_next_message() -> None:
+    item = ClaudeTranscriptItem(
+        source_id="flag-turned-off",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "[Image #1] describe"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        },
+    )
+    flag = True
+    requests: list[tuple[str, str]] = []
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/info":
+            return _server_info(flag)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+        flag = False
+        requests.clear()
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    assert requests == [("GET", "/v1/info"), ("POST", "/v1/sessions/parent/events")]
+    assert [event["data"]["item_data"]["content"] for event in delivered] == [
+        [
+            {"type": "input_text", "text": "describe"},
+            {"type": "input_image", "file_id": "stored-image", "filename": "image.png"},
+        ],
+        [{"type": "input_text", "text": "[Image #1] describe"}],
     ]
 
 
@@ -242,13 +305,13 @@ async def test_a_message_of_left_out_images_is_not_posted(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("info_status", "upload_status"), [(503, 201), (200, 403), (200, 503)])
-async def test_other_image_failures_fail_the_post(info_status: int, upload_status: int) -> None:
+@pytest.mark.parametrize("upload_status", [403, 503])
+async def test_other_image_failures_fail_the_post(upload_status: int) -> None:
     delivered: list[dict[str, Any]] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/info":
-            return _server_info(True) if info_status == 200 else httpx.Response(info_status)
+            return _server_info(True)
         if request.method == "GET":
             return httpx.Response(404)
         if request.url.path.endswith("/resources/files"):
