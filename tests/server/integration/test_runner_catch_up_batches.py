@@ -20,7 +20,6 @@ from omnigent.entities import MessageData, NewConversationItem
 from omnigent.runner import create_runner_app
 from omnigent.runner._entry import _on_tunnel_reconnect
 from omnigent.runner.identity import (
-    RUNNER_ID_ENV_VAR,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
@@ -352,17 +351,15 @@ async def test_a_finished_session_restarts_while_another_sessions_next_page_is_h
             assert _texts_in_order(histories[busy_id], r"busy-(\d+)") == list(range(5))
 
 
-async def test_an_allow_listed_stable_runner_is_served_and_unserved_sessions_fall_back(
+async def test_an_allow_listed_runner_is_served_by_the_access_check_alone(
     budget_app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # With an allow-listed token, the runner is its stable id, not the token's. The batch must
-    # serve its own sessions; a session bound elsewhere is unserved and reads from its cursor.
-    stable_runner = "runner_stable_local"
+    # An allow-listed token names no runner, so the batch is not narrowed by binding; the item
+    # read's access check decides, and both sessions are served in one request.
     allowed_token = "catch-up-allow-listed-token"
-    monkeypatch.setenv(RUNNER_ID_ENV_VAR, stable_runner)
     budget_app.state.runner_tunnel_tokens = frozenset({allowed_token})
     store = budget_app.state.runner_router._conversation_store
-    served = store.create_conversation(runner_id=stable_runner)
+    served = store.create_conversation(runner_id="runner_stable_local")
     store.append(served.id, [_message("served-0"), _message("served-1")])
     rebound = store.create_conversation(runner_id="runner_rebound_elsewhere")
     store.append(rebound.id, [_message("rebound-0"), _message("rebound-1")])
@@ -378,7 +375,6 @@ async def test_an_allow_listed_stable_runner_is_served_and_unserved_sessions_fal
             await runner_app.state.catch_up_scan()
 
             assert wire.posts == 1
-            assert ("GET", f"/v1/sessions/{served.id}/items") not in wire.requests
-            assert ("GET", f"/v1/sessions/{rebound.id}/items") in wire.requests
+            assert all(method == "POST" for method, _path in wire.requests)
             assert _texts_in_order(histories[served.id], r"served-new-(\d+)") == [0, 1]
             assert _texts_in_order(histories[rebound.id], r"rebound-new-(\d+)") == [0, 1]

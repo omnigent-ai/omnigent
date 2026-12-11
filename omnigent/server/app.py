@@ -6471,10 +6471,6 @@ def create_app(
                 return owner
         return None
 
-    if auth_provider is not None:
-        # Batched catch-up reads check the same runner authority as tunnel admission.
-        app.state.resolve_runner_owner = _resolve_managed_runner_owner
-
     # WS tunnel endpoint for runners (RUNNER.md §2-3).
     app.include_router(
         create_runner_tunnel_router(

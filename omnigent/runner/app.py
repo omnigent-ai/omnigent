@@ -117,7 +117,6 @@ from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMP
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
-from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
@@ -10296,7 +10295,6 @@ def create_runner_app(
                         for session_id in pending
                     ],
                     "limit": _CATCH_UP_PAGE_LIMIT,
-                    "runner_id": os.environ.get(RUNNER_ID_ENV_VAR),
                 },
                 timeout=10.0,
             )

@@ -69,6 +69,7 @@ from omnigent.server.schemas import (
     ChildSessionList,
     PaginatedList,
     SessionItemCatchUpRequest,
+    SessionItemCursor,
     SessionItemList,
     SideChatList,
     SideChatSummary,
@@ -107,19 +108,17 @@ _CATCH_UP_NO_BINDING = "A runner binding token is required for catch-up reads."
 # Items a catch-up request may return across all of its sessions.
 
 
-def _catch_up_runner_id(request: Request, claimed: str | None) -> str | None:
-    """The runner a catch-up caller speaks for, resolved as the tunnel route resolves it.
+def _catch_up_narrowing_runner(request: Request) -> str | None:
+    """The runner a token-bound caller is limited to, or ``None`` when not narrowed.
 
-    Without an allow-list the binding token names the runner. With one, a listed token
-    authorizes the runner id the caller claims, as the tunnel route does with the path id.
+    Without an allow-list the binding token names the runner. An allow-listed token does
+    not imply a runner id, so such a caller is not narrowed by binding; its reads are
+    authorized by the item read's access check alone.
     """
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-    if not token:
+    if not token or getattr(request.app.state, "runner_tunnel_tokens", None) is not None:
         return None
-    allowed = getattr(request.app.state, "runner_tunnel_tokens", None)
-    if allowed is None:
-        return token_bound_runner_id(token)
-    return claimed if token in allowed else None
+    return token_bound_runner_id(token)
 
 
 async def _add_sender_context(
@@ -327,30 +326,30 @@ def register_items_routes(
         ``skipped``. Raises 403 when the binding token is missing, and 401 when the runner
         no longer has a delegated owner.
         """
-        runner_id = _catch_up_runner_id(request, body.runner_id)
-        if runner_id is None:
+        token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+        if not token:
             raise OmnigentError(_CATCH_UP_NO_BINDING, code=ErrorCode.FORBIDDEN)
-        resolve_owner = getattr(request.app.state, "resolve_runner_owner", None)
-        authority_owner: str | None = None
-        if resolve_owner is not None:
-            # The tunnel's admission rule: the runner must still have a live delegated owner.
-            authority_owner = await asyncio.to_thread(resolve_owner, runner_id)
-            if authority_owner is None:
-                raise OmnigentError("unauthenticated", code=ErrorCode.UNAUTHORIZED)
+        user_id = _get_user_id(request, auth_provider)
         session_ids = [cursor.session_id for cursor in body.sessions]
-        runner_ids = await asyncio.to_thread(conversation_store.get_runner_ids, session_ids)
-        served = [
-            cursor for cursor in body.sessions if runner_ids.get(cursor.session_id) == runner_id
-        ]
-        if resolve_owner is not None:
-            # A session counts only if the authority's owner owns it, as the item read requires.
-            owners = {
-                cursor.session_id: await asyncio.to_thread(
-                    conversation_store.get_session_owner, cursor.session_id, owner_only=True
+        candidates = body.sessions
+        narrowing = _catch_up_narrowing_runner(request)
+        if narrowing is not None:
+            runner_ids = await asyncio.to_thread(conversation_store.get_runner_ids, session_ids)
+            candidates = [
+                cursor
+                for cursor in body.sessions
+                if runner_ids.get(cursor.session_id) == narrowing
+            ]
+        # The item read's own access check, once per session: the batch grants no more than it.
+        served: list[SessionItemCursor] = []
+        for cursor in candidates:
+            try:
+                await _require_access_and_level(
+                    user_id, cursor.session_id, LEVEL_READ, permission_store, conversation_store
                 )
-                for cursor in served
-            }
-            served = [cursor for cursor in served if owners[cursor.session_id] == authority_owner]
+            except OmnigentError:
+                continue
+            served.append(cursor)
         pages = await asyncio.to_thread(
             conversation_store.list_items_after_cursors,
             [(cursor.session_id, cursor.after) for cursor in served],
