@@ -55,7 +55,7 @@ from omnigent.entities import (
     StoredFile,
     synthesize_conversation_title,
 )
-from omnigent.entities.conversation import MessageData
+from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN, MessageData
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import (
@@ -881,6 +881,12 @@ def register_core_routes(
         if getattr(request.app.state, "startup_inputs", None) is None:
             raise OmnigentError(
                 "durable initial input is not configured", code=ErrorCode.INVALID_INPUT
+            )
+        if event.data.get("origin") == RUNTIME_MESSAGE_ORIGIN:
+            # Only the events route stamps it, on what a runner posts.
+            raise OmnigentError(
+                f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated messages",
+                code=ErrorCode.FORBIDDEN,
             )
         if files and (
             file_store is None or not all(isinstance(file, FormUploadFile) for file in files)

@@ -240,7 +240,9 @@ def register_items_routes(
                 if (
                     item.get("type") == "message"
                     and item.get("role") == "user"
-                    and names_sender(item.get("content", []), item.get("created_by"))
+                    and names_sender(
+                        item.get("content", []), item.get("created_by"), item.get("origin")
+                    )
                 ):
                     item["agent_content"] = message_with_sender(
                         item.get("content", []), item.get("created_by")

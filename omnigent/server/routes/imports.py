@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from omnigent.db.utils import builtin_agent_id, generate_item_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
+from omnigent.entities.conversation import without_runtime_origin
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -73,7 +74,7 @@ class ImportItemInput(BaseModel):
     def to_item(self) -> NewConversationItem:
         """Validate the type-specific payload and return a new item entity."""
         try:
-            data = parse_item_data(self.type, self.data)
+            data = parse_item_data(self.type, without_runtime_origin(self.data))
             return NewConversationItem(type=self.type, response_id=self.response_id, data=data)
         except (TypeError, ValueError) as exc:
             raise OmnigentError(

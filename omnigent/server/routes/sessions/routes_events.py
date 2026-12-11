@@ -40,7 +40,9 @@ from omnigent.entities import (
     NewConversationItem,
 )
 from omnigent.entities.conversation import (
+    RUNTIME_MESSAGE_ORIGIN,
     parse_item_data,
+    without_runtime_origin,
 )
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.harness_aliases import is_native_harness
@@ -1181,6 +1183,16 @@ def register_events_routes(
             return True
         return _has_bound_runner_authority(request, conv)
 
+    def _without_claimed_runtime_origin(
+        request: Request | _RunnerEventContext | StartupInputContext, conv: Any, body: Any
+    ) -> Any:
+        """A transcript item from anyone but the bound runner can't keep the runtime origin."""
+        item_data = body.data.get("item_data")
+        cleaned = without_runtime_origin(item_data)
+        if cleaned is item_data or _has_runner_created_by_authority(request, conv):
+            return body
+        return body.model_copy(update={"data": {**body.data, "item_data": cleaned}})
+
     async def _authorized_conversation(
         request: Request | _RunnerEventContext | StartupInputContext,
         session_id: str,
@@ -1344,10 +1356,17 @@ def register_events_routes(
                                 )
                             )
                         continue
-                    await _authorized_conversation(request, session_id, external_transcript=True)
+                    _, run_conv = await _authorized_conversation(
+                        request, session_id, external_transcript=True
+                    )
                     add_audit_attrs(event_type=_EXTERNAL_CONVERSATION_ITEM_TYPE)
                     item_ids = await _persist_external_conversation_items(
-                        session_id, list(run), conversation_store
+                        session_id,
+                        [
+                            _without_claimed_runtime_origin(request, run_conv, event)
+                            for event in run
+                        ],
+                        conversation_store,
                     )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
@@ -1838,6 +1857,24 @@ def register_events_routes(
                 pass
             else:
                 created_by = body_created_by
+        if body.type == "message":
+            # The runtime origin is server-set provenance: stamped on what a runner
+            # posts, refused from anyone else, so history can trust it.
+            runner_post = _has_runner_created_by_authority(request, conv)
+            origin = body.data.get("origin")
+            # A saved input replays from the server itself, after this check let it be saved.
+            replayed = isinstance(request, StartupInputContext)
+            if origin == RUNTIME_MESSAGE_ORIGIN and not runner_post and not replayed:
+                raise OmnigentError(
+                    f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated messages",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            if runner_post and origin is None and body.data.get("role", "user") == "user":
+                body = body.model_copy(
+                    update={"data": {**body.data, "origin": RUNTIME_MESSAGE_ORIGIN}}
+                )
+        elif body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
+            body = _without_claimed_runtime_origin(request, conv, body)
         # Validate event type at the route boundary. Anything not in
         # ``_ALLOWED_EVENT_TYPES`` is a client mistake — failing here
         # is far better than silently persisting an item the agent
