@@ -635,6 +635,7 @@ async def test_feedback_the_store_refuses_names_the_stored_size_limit(
 
 
 async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:
+    fields = ("resolution", "action_index", "status", "operation")
     headers = _from(_session(stores))
     item = (await client.post("/v1/inbox/items", json=_body(), headers=headers)).json()["item"]
     url = f"/v1/inbox/items/{item['id']}"
@@ -644,29 +645,63 @@ async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespa
     assert (listed["unread_count"], listed["unread_count_capped"]) == (1, False)
     assert listed["next_cursor"] is None
 
-    taken = await client.patch(url, json={"resolution": "action_taken", "resolution_action": 0})
+    with capture_debug_rows("server") as rows:
+        taken = await client.patch(
+            url, json={"resolution": "action_taken", "resolution_action": 0}
+        )
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("action_taken", "0", "done", "patch")
     assert taken.status_code == 200
     assert (taken.json()["status"], taken.json()["resolution_action"]) == ("done", 0)
     # Each change reports the caller's unread total after it.
     assert (taken.json()["unread_count"], taken.json()["unread_count_capped"]) == (0, False)
-    reopened = (await client.patch(url, json={"resolution": "none"})).json()
+    with capture_debug_rows("server") as rows:
+        reopened = (await client.patch(url, json={"resolution": "none"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("none", "none", "read", "patch")
     assert (reopened["status"], reopened["resolution"]) == ("read", "none")
-    back = (await client.patch(url, json={"status": "unread"})).json()
+    with capture_debug_rows("server") as rows:
+        back = (await client.patch(url, json={"status": "unread"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("mark_unread", "none", "unread", "patch")
     assert (back["status"], back["unread_count"], back["unread_count_capped"]) == (
         "unread",
         1,
         False,
     )
+    with capture_debug_rows("server") as rows:
+        marked = (await client.patch(url, json={"status": "read"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("mark_read", "none", "read", "patch")
+    assert (marked["status"], marked["unread_count"]) == ("read", 0)
     # "Already done" closes the item as done, not as a dismissal.
-    already = (await client.patch(url, json={"resolution": "already_done"})).json()
+    with capture_debug_rows("server") as rows:
+        already = (await client.patch(url, json={"resolution": "already_done"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("already_done", "none", "done", "patch")
     assert (already["status"], already["resolution"]) == ("done", "already_done")
     done = (await client.get("/v1/inbox/items", params={"status": "done"})).json()
     assert [entry["id"] for entry in done["data"]] == [item["id"]]
     assert (await client.get("/v1/inbox/items", params={"status": "dismissed"})).json()[
         "data"
     ] == []
-    assert (await client.patch(url, json={"resolution": "none"})).json()["status"] == "read"
-    dismissed = (await client.patch(url, json={"resolution": "not_now"})).json()
+    with capture_debug_rows("server") as rows:
+        assert (await client.patch(url, json={"resolution": "none"})).json()["status"] == "read"
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("none", "none", "read", "patch")
+    with capture_debug_rows("server") as rows:
+        useful = (await client.patch(url, json={"resolution": "useful"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("useful", "none", "dismissed", "patch")
+    assert (useful["status"], useful["resolution"]) == ("dismissed", "useful")
+    with capture_debug_rows("server") as rows:
+        assert (await client.patch(url, json={"resolution": "none"})).json()["status"] == "read"
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("none", "none", "read", "patch")
+    with capture_debug_rows("server") as rows:
+        dismissed = (await client.patch(url, json={"resolution": "not_now"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("not_now", "none", "dismissed", "patch")
     assert (dismissed["status"], dismissed["resolution"]) == ("dismissed", "not_now")
     unread = (await client.get("/v1/inbox/items", params={"status": "unread"})).json()
     assert (unread["data"], unread["unread_count"]) == ([], 0)
@@ -687,24 +722,8 @@ async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespa
     assert (late_read["status"], late_read["resolution"]) == ("dismissed", "not_now")
 
 
-@pytest.mark.parametrize(
-    ("patch", "resolution", "action_index", "status"),
-    [
-        ({"resolution": "action_taken", "resolution_action": 0}, "action_taken", "0", "done"),
-        ({"resolution": "already_done"}, "already_done", "none", "done"),
-        ({"resolution": "useful"}, "useful", "none", "dismissed"),
-        ({"resolution": "none"}, "none", "none", "read"),
-        ({"status": "read"}, "mark_read", "none", "read"),
-        ({"status": "unread"}, "mark_unread", "none", "unread"),
-    ],
-)
 async def test_response_event_records_bounded_fields_without_feedback(
-    client: httpx.AsyncClient,
-    stores: SimpleNamespace,
-    patch: dict[str, Any],
-    resolution: str,
-    action_index: str,
-    status: str,
+    client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:
     session_id = _session(stores)
     body = _body(actions=[{"label": "Private action", "prompt": "Private prompt"}])
@@ -713,7 +732,11 @@ async def test_response_event_records_bounded_fields_without_feedback(
     with capture_debug_rows("server") as rows:
         response = await client.patch(
             f"/v1/inbox/items/{item['id']}",
-            json={**patch, "feedback_text": "Private feedback"},
+            json={
+                "resolution": "action_taken",
+                "resolution_action": 0,
+                "feedback_text": "Private feedback",
+            },
         )
     assert response.status_code == 200, response.text
     [event] = [row for row in rows if row["event_name"] == "inbox_item_updated"]
@@ -723,9 +746,9 @@ async def test_response_event_records_bounded_fields_without_feedback(
         >= {
             "item_id": item["id"],
             "operation": "patch",
-            "resolution": resolution,
-            "action_index": action_index,
-            "status": status,
+            "resolution": "action_taken",
+            "action_index": "0",
+            "status": "done",
             "item_count": "1",
         }.items()
     )
