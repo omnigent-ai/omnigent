@@ -80,7 +80,7 @@ describe("Factory files", () => {
       };
       const client = mount(
         <>
-          <ProjectFilesView projectId="project" projectName="Example" level={2} />
+          <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />
           <ProjectFileViewerHost projectId="project" level={2} />
         </>,
         undefined,
@@ -305,11 +305,21 @@ describe("Factory files", () => {
     cleanup();
     state.file.bytes += 1;
     state.requests.length = 0;
-    mount();
+    state.onRequest = (request) =>
+      request.url.pathname.endsWith("/comments")
+        ? json(
+            request.url.searchParams.get("after")
+              ? page([{ ...comment, status: "addressed", body: "Review without preview" }])
+              : page([], "target"),
+          )
+        : undefined;
+    mount(undefined, undefined, ["/?comment=comment"]);
     expect(
       await screen.findByText("File is too large to preview. Download to open it."),
     ).toBeVisible();
     expect(state.requests.some((r) => r.url.pathname.endsWith("/content"))).toBe(false);
+    expect(await screen.findByText("Review without preview")).toBeVisible();
+    expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(2);
   });
 
   it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
