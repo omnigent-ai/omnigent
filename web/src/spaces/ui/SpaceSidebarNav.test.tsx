@@ -7,6 +7,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { resetReadStateForTests, seedRunUnreadBaseline } from "@/hooks/useUnseenConversations";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import {
   noteSpaceHandoffCover,
   resetSpaceRailRequests,
@@ -16,7 +17,7 @@ import { getSpaceSession, getSpaceShelf, linkSpaceToSession } from "@/spaces/api
 import { openSpaceInSession } from "@/spaces/host/spaceSession";
 import { SpaceSidebarNav } from "./SpaceSidebarNav";
 import { spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
-import { renderWithSpaces } from "./testUtils";
+import { renderWithSpaces, SPACES_INFO } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
@@ -106,6 +107,26 @@ describe("Space in the sidebar", () => {
       );
       // The first row, above the shown rows, comes back to the list's top edge.
       expect(pinned.scrollTop).toBe(0);
+    });
+
+    it("scroll the open space's row into view again when spaces come back", async () => {
+      const nav = (spaces: boolean) => (
+        <CapabilitiesProvider info={spaces ? SPACES_INFO : SERVER_INFO_OFFLINE_FALLBACK}>
+          <SpaceSidebarNav active />
+        </CapabilitiesProvider>
+      );
+      const { rerender } = renderWithSpaces(nav(true), { path: "/space/pin-8" });
+      await waitFor(() =>
+        expect(screen.getByRole("list", { name: "Pinned spaces" }).scrollTop).toBe(
+          ROW * 9 - VISIBLE,
+        ),
+      );
+
+      rerender(nav(false));
+      expect(screen.queryByRole("list", { name: "Pinned spaces" })).toBeNull();
+      // The shelf stays cached and the open space is the same, but the list is a new one.
+      rerender(nav(true));
+      expect(screen.getByRole("list", { name: "Pinned spaces" }).scrollTop).toBe(ROW * 9 - VISIBLE);
     });
 
     it("leave the list where it is when the open space's row is already in view", async () => {

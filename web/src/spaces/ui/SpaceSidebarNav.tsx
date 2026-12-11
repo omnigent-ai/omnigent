@@ -179,7 +179,10 @@ export function SpaceSidebarNav({
   const pinned = shelf.data?.pinned ?? [];
   const isCurrent = (pinId: string) =>
     rebasePath(spaceBoardPath(pinId)) === pathname || fullScreenId === pinId;
-  const listRef = useCurrentRowInView(pinned.find((pin) => isCurrent(pin.id))?.id ?? null);
+  // No list while spaces are off: one that comes back is new, and shows its current row again.
+  const listRef = useCurrentRowInView(
+    enabled ? (pinned.find((pin) => isCurrent(pin.id))?.id ?? null) : null,
+  );
   if (!enabled) return null;
   const spaceCurrent =
     (active || fullScreenId !== null) && pinned.every((pin) => !isCurrent(pin.id));
