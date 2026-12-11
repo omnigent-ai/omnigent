@@ -11343,18 +11343,22 @@ def test_sibling_room_check_follows_a_store_that_maps_ids_and_leaves_out_members
     )
 
 
-def test_sibling_room_check_defers_when_the_source_leaves_before_the_lock(
-    conversation_store, monkeypatch
+@pytest.mark.parametrize("change", ["detach", "archive"])
+def test_sibling_room_check_defers_when_the_source_changes_before_the_lock(
+    conversation_store, monkeypatch, change
 ):
-    # The source leaves its full-looking family between the check's unlocked read and
-    # its locked one, and others then fill the family. Admission would give the source
-    # a family of its own, so the check must not refuse.
+    # Between the check's unlocked read and its locked one, the source either leaves its
+    # family (which others then fill) or is archived in a full family. Admission decides
+    # either case otherwise (a new family; "Sibling source is no longer available"), so the
+    # check must not refuse.
+    from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS, sqlalchemy_store
 
     store = conversation_store
     root = store.create_conversation()
     workers = []
-    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 2):
+    size = MAX_SESSION_FAMILY_MEMBERS - 1 if change == "detach" else MAX_SESSION_FAMILY_MEMBERS
+    for _ in range(size - 1):
         worker = store.create_conversation()
         store.add_new_sibling(root.id, worker.id, user_id="alice")
         workers.append(worker.id)
@@ -11362,22 +11366,30 @@ def test_sibling_room_check_defers_when_the_source_leaves_before_the_lock(
     locked_check = sqlalchemy_store.run_write_transaction
     interleaved = []
 
-    def detach_and_fill_first(session_maker, operation, callback, **kwargs):
+    def change_first(session_maker, operation, callback, **kwargs):
         if operation == "check_sibling_room" and not interleaved:
             interleaved.append(operation)
-            store.set_session_nest(source, None, user_id="alice")
-            for _ in range(2):
-                store.add_new_sibling(root.id, store.create_conversation().id, user_id="alice")
+            if change == "detach":
+                store.set_session_nest(source, None, user_id="alice")
+                for _ in range(2):
+                    store.add_new_sibling(root.id, store.create_conversation().id, user_id="alice")
+            else:
+                store.update_conversation(source, archived=True)
             assert len(store.get_session_family(root.id)) == MAX_SESSION_FAMILY_MEMBERS
         return locked_check(session_maker, operation, callback, **kwargs)
 
-    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", detach_and_fill_first)
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", change_first)
     store.check_sibling_room(source)
     assert interleaved
     monkeypatch.undo()
     joined = store.create_conversation()
-    store.add_new_sibling(source, joined.id, user_id="alice")
-    assert {member.id for member in store.get_session_family(source)} == {source, joined.id}
+    if change == "detach":
+        store.add_new_sibling(source, joined.id, user_id="alice")
+        assert {member.id for member in store.get_session_family(source)} == {source, joined.id}
+    else:
+        with pytest.raises(OmnigentError, match="no longer available") as refused:
+            store.add_new_sibling(source, joined.id, user_id="alice")
+        assert refused.value.code == ErrorCode.CONFLICT
 
 
 @pytest.mark.parametrize("collision", [False, True], ids=["key-member", "fresh-key"])

@@ -2476,13 +2476,33 @@ class SqlAlchemyConversationStore(ConversationStore):
             return
 
         def full(session: Session) -> bool:
-            # Admission's own reads, under its lock; its errors (a non-owner) propagate.
+            # Admission's own checks, under its lock and in its order. Any that fails
+            # leaves the outcome to admission; its errors (a non-owner) propagate.
             try:
                 self._lock_session_family(session, family_id)
+                source_meta = session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), source_id),
+                    with_for_update=True,
+                )
+                if source_meta is None or source_meta.family_id != family_id:
+                    return False
+                with self._profile_label_session(
+                    session, read_only=True, operation="check_sibling_room"
+                ) as labels_session:
+                    source_row = labels_session.get(
+                        SqlConversation,
+                        (current_workspace_id(), source_id),
+                        with_for_update=True,
+                    )
+                    if (
+                        source_row is None
+                        or source_row.archived
+                        or source_row.parent_conversation_id is not None
+                    ):
+                        return False
                 members = self._family_member_ids(session, family_id)
                 if source_id not in members:
-                    # The source left this family after the read above; admission
-                    # decides from its current state.
                     return False
                 overflow = len(set(members) | {source_id}) + 1 - MAX_SESSION_FAMILY_MEMBERS
                 if overflow <= 0:
