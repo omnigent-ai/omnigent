@@ -8578,6 +8578,10 @@ async def _claude_prompt_in_history(
     """
     Report whether *prompt* is a user turn anywhere in the session's history.
 
+    Message pages are read alternately from the oldest and the newest end, each
+    bounded by the other's cursor, so a prompt stored on create or on a recent
+    resume is found within a page or two and a missing one reads each item once.
+
     :param server_client: Runner→server client.
     :param session_id: Session id, e.g. ``"conv_abc123"``.
     :param prompt: Exact user-turn text to find, e.g. ``"hello"``.
@@ -8586,8 +8590,14 @@ async def _claude_prompt_in_history(
     from omnigent.runner.turn_routing import _user_message_texts
 
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/items"
-    params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
+    cursors: dict[str, str | None] = {"asc": None, "desc": None}
+    order, opposite = "asc", "desc"
     while True:
+        params: dict[str, str | int] = {"limit": 1000, "order": order, "type": "message"}
+        if (after := cursors[order]) is not None:
+            params["after"] = after
+        if (before := cursors[opposite]) is not None:
+            params["before"] = before
         try:
             response = await server_client.get(path, params=params, timeout=30.0)
             response.raise_for_status()
@@ -8601,9 +8611,10 @@ async def _claude_prompt_in_history(
         if not page.get("has_more"):
             return False
         last_id = page.get("last_id")
-        if not isinstance(last_id, str) or last_id == params.get("after"):
+        if not isinstance(last_id, str) or last_id == cursors[order]:
             return None
-        params["after"] = last_id
+        cursors[order] = last_id
+        order, opposite = opposite, order
 
 
 async def _claude_legacy_prompt_consumed(

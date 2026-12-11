@@ -2171,6 +2171,11 @@ def test_list_items_before_cursor(
     # asc order: [0, 1, 2, 3, 4]; before item[3] should give [0, 1, 2]
     page = conversation_store.list_items(conv.id, before=items[3].id, order="asc")
     assert [it.id for it in page.data] == [items[i].id for i in range(3)]
+    # desc order: after item[4] and before item[0] bound the window [3, 2, 1]
+    window = conversation_store.list_items(
+        conv.id, after=items[4].id, before=items[0].id, order="desc"
+    )
+    assert [it.id for it in window.data] == [items[i].id for i in (3, 2, 1)]
 
 
 def test_list_items_cursor_scoped_to_conversation(

@@ -291,30 +291,58 @@ def test_build_claude_native_base_args_resume_prefix(
     )
 
 
+def _user_turns(texts: list[str]) -> list[dict[str, object]]:
+    return [
+        {
+            "id": f"item_{index:06d}",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+        for index, text in enumerate(texts)
+    ]
+
+
 @pytest.mark.parametrize(
-    ("terminal_launch_args", "items_status", "pages", "has_prior_history", "expected", "requests"),
+    (
+        "terminal_launch_args",
+        "items_status",
+        "user_texts",
+        "has_prior_history",
+        "expected",
+        "requests",
+    ),
     [
-        (["--verbose"], 200, [["--verbose"]], True, False, 0),
+        (["--verbose"], 200, ["--verbose"], True, False, 0),
         (
             ["old prompt\nsecond line", "--verbose"],
             200,
-            [["old prompt\nsecond line"]],
+            ["old prompt\nsecond line"],
             False,
             True,
             1,
         ),
-        (["new prompt", "--verbose"], 200, [["old prompt"]], True, False, 1),
-        (["resume prompt"], 200, [["old prompt"], ["resume prompt"], ["later"]], True, True, 2),
-        (["resume prompt"], 200, [["old prompt"], ["later"]], True, False, 2),
-        (["old prompt"], 500, [[]], True, True, 1),
-        (["old prompt"], 500, [[]], False, False, 1),
-        (["old prompt"], None, [[]], True, True, 0),
+        (["new prompt", "--verbose"], 200, ["old prompt"], True, False, 1),
+        (["resume prompt"], 200, ["old"] * 2500 + ["resume prompt"], True, True, 2),
+        (
+            ["resume prompt"],
+            200,
+            ["old"] * 1000 + ["resume prompt"] + ["later"] * 1500,
+            True,
+            True,
+            3,
+        ),
+        (["resume prompt"], 200, ["old"] * 2500, True, False, 3),
+        (["old prompt"], 500, [], True, True, 1),
+        (["old prompt"], 500, [], False, False, 1),
+        (["old prompt"], None, [], True, True, 0),
     ],
     ids=[
         "no-legacy-prompt",
         "recorded-prompt-consumed",
         "explicit-resume-prompt-kept",
-        "prompt-recorded-past-first-page",
+        "prompt-recorded-on-newest-page",
+        "prompt-recorded-between-end-pages",
         "prompt-on-no-page-kept",
         "unreadable-history-with-prior-session",
         "unreadable-history-fresh-session",
@@ -324,7 +352,7 @@ def test_build_claude_native_base_args_resume_prefix(
 async def test_claude_legacy_prompt_consumed(
     terminal_launch_args: list[str],
     items_status: int | None,
-    pages: list[list[str]],
+    user_texts: list[str],
     has_prior_history: bool,
     expected: bool,
     requests: int,
@@ -334,29 +362,17 @@ async def test_claude_legacy_prompt_consumed(
 
     from omnigent.runner.native.orchestration import _claude_legacy_prompt_consumed
 
-    requested_cursors: list[str | None] = []
+    requested: list[httpx.Request] = []
+    served_ids: list[object] = []
+    endpoint = _items_endpoint(_user_turns(user_texts), requested)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/v1/sessions/conv_legacy/items"
         assert items_status is not None
-        cursor = request.url.params.get("after")
-        requested_cursors.append(cursor)
-        index = 0 if cursor is None else int(cursor.removeprefix("item_")) + 1
-        return httpx.Response(
-            items_status,
-            json={
-                "data": [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": text}],
-                    }
-                    for text in pages[index]
-                ],
-                "has_more": index < len(pages) - 1,
-                "last_id": f"item_{index}",
-            },
-        )
+        response = endpoint(request)
+        if items_status != 200:
+            return httpx.Response(items_status)
+        served_ids.extend(item["id"] for item in response.json()["data"])
+        return response
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://runner"
@@ -369,22 +385,36 @@ async def test_claude_legacy_prompt_consumed(
         )
 
     assert consumed is expected
-    assert requested_cursors == [None, "item_0"][:requests]
+    assert len(requested) == requests
+    assert all(request.url.params.get("type") == "message" for request in requested)
+    assert len(served_ids) == len(set(served_ids))
+    if items_status == 200 and requests and not expected:
+        assert len(served_ids) == len(user_texts)
 
 
-@pytest.mark.parametrize(("last_id", "requests"), [(None, 1), ("item_0", 2)])
+@pytest.mark.parametrize(
+    ("last_id", "requested_cursors"),
+    [
+        (None, [("asc", None, None)]),
+        (
+            "item_0",
+            [("asc", None, None), ("desc", None, "item_0"), ("asc", "item_0", "item_0")],
+        ),
+    ],
+)
 async def test_claude_prompt_in_history_stops_on_a_stalled_cursor(
-    last_id: str | None, requests: int
+    last_id: str | None, requested_cursors: list[tuple[str, str | None, str | None]]
 ) -> None:
     """A page that claims more items without a new cursor makes history unknown."""
     import httpx
 
     from omnigent.runner.native.orchestration import _claude_prompt_in_history
 
-    requested_cursors: list[str | None] = []
+    requested: list[tuple[str | None, str | None, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        requested_cursors.append(request.url.params.get("after"))
+        params = request.url.params
+        requested.append((params.get("order"), params.get("after"), params.get("before")))
         return httpx.Response(200, json={"data": [], "has_more": True, "last_id": last_id})
 
     async with httpx.AsyncClient(
@@ -392,7 +422,86 @@ async def test_claude_prompt_in_history_stops_on_a_stalled_cursor(
     ) as client:
         assert await _claude_prompt_in_history(client, "conv_legacy", "old prompt") is None
 
-    assert requested_cursors == [None, "item_0"][:requests]
+    assert requested == requested_cursors
+
+
+def _compacted_history(count: int, prompt: str) -> list[dict[str, object]]:
+    compaction_at = count - 200
+    items: list[dict[str, object]] = []
+    for index in range(count):
+        item_id = f"item_{index:06d}"
+        if index == compaction_at:
+            items.append({"id": item_id, "type": "compaction", "summary": "Earlier work."})
+            continue
+        role = "user" if index % 2 == 0 else "assistant"
+        text = prompt if index == compaction_at - 100 else f"step {index}"
+        content_type = "input_text" if role == "user" else "output_text"
+        items.append(
+            {
+                "id": item_id,
+                "type": "message",
+                "role": role,
+                "content": [{"type": content_type, "text": text}],
+            }
+        )
+    return items
+
+
+def _items_endpoint(items: list[dict[str, object]], requests: list[object]):
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_legacy/items"
+        requests.append(request)
+        params = request.url.params
+        listed = [item for item in items if params.get("type") in (None, item["type"])]
+        if params.get("order", "asc") == "desc":
+            listed.reverse()
+        listed_ids = [item["id"] for item in listed]
+        if before := params.get("before"):
+            listed = listed[: listed_ids.index(before)]
+        if after := params.get("after"):
+            listed = listed[listed_ids.index(after) + 1 :]
+        limit = int(params.get("limit", 100))
+        page = listed[:limit]
+        return httpx.Response(
+            200,
+            json={
+                "data": page,
+                "first_id": page[0]["id"] if page else None,
+                "last_id": page[-1]["id"] if page else None,
+                "has_more": len(listed) > limit,
+            },
+        )
+
+    return handler
+
+
+async def test_claude_legacy_prompt_check_reads_do_not_grow_with_history() -> None:
+    """Confirming a late stored prompt ran costs the same history reads at any size."""
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_legacy_prompt_consumed
+
+    prompt = "finish the migration"
+    request_counts: dict[int, int] = {}
+    for count in (10_000, 30_000):
+        requests: list[object] = []
+        handler = _items_endpoint(_compacted_history(count, prompt), requests)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://runner"
+        ) as client:
+            consumed = await _claude_legacy_prompt_consumed(
+                server_client=client,
+                session_id="conv_legacy",
+                terminal_launch_args=[prompt, "--permission-mode", "auto"],
+                has_prior_history=True,
+            )
+
+        assert consumed is True
+        request_counts[count] = len(requests)
+
+    assert request_counts[30_000] == request_counts[10_000]
 
 
 def test_build_claude_native_base_args_carries_pinned_permission_mode_into_resume() -> None:
