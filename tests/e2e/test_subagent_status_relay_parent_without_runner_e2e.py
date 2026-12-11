@@ -1,17 +1,10 @@
-"""A sub-agent of a parent that never ran finishes without a false 503.
+"""A sub-agent's terminal status is accepted once when its parent never ran.
 
-A script creates a parent session through the sessions API and never runs it,
-then creates a native sub-agent session under it and runs that child on a
-runner. When the child's turn ends, its forwarder posts the terminal status.
-The server stores it and relays it to the child's runner, which holds no inbox
-for the parent, because no runner ever ran the parent. The server answered that
-relay 503, so the forwarder resent a status that was already stored until its
-retry budget ran out, and every resend was another 5xx on the events route.
-
-A parent bound to a runner is the control: its inbox may still appear, so its
-child's relay keeps the 503 and the forwarder keeps its bounded retries. A
-parent that starts later still finds its child's result in its inbox. Real
-server, two real runners and real Codex CLIs; only the model API is scripted::
+A parent created over the API that never runs has no runner, so no runner holds
+its inbox. Its sub-agent's stored terminal status is accepted without a retry;
+a parent bound to a runner keeps the 503, and a parent that starts later still
+gets the result in its inbox. Real server, two real runners and real Codex CLIs;
+only the model API is scripted::
 
     uv run --no-sync pytest -o addopts='' \
         tests/e2e/test_subagent_status_relay_parent_without_runner_e2e.py -v

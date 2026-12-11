@@ -512,8 +512,9 @@ async def _parent_has_no_runner_to_notify(
         or child.parent_conversation_id is None
     ):
         return False
+    # Only the binding is needed, so skip the parent's labels.
     parent = await asyncio.to_thread(
-        conversation_store.get_conversation, child.parent_conversation_id
+        conversation_store.get_conversation, child.parent_conversation_id, label_keys=()
     )
     return parent is not None and parent.runner_id is None
 
