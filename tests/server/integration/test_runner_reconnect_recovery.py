@@ -486,7 +486,9 @@ async def test_unreadable_bundle_does_not_block_other_sessions_on_old_runner(
     monkeypatch.setattr(
         store,
         "list_conversations_by_runner_id",
-        lambda rid: sorted(list_bound(rid), key=lambda row: row.id != failed.id),
+        lambda rid, **kwargs: sorted(
+            list_bound(rid, **kwargs), key=lambda row: row.id != failed.id
+        ),
     )
     requested: list[str] = []
     controls: list[str] = []
@@ -623,8 +625,8 @@ async def test_failed_binding_batch_does_not_strand_later_roots(
     list_bound = store.list_conversations_by_runner_id
     failure = OperationalError("binding lookup", {}, RuntimeError("database unavailable"))
 
-    def failed_batch_first(runner_id: str) -> list[Conversation]:
-        return sorted(list_bound(runner_id), key=lambda row: row.id != failed.id)
+    def failed_batch_first(runner_id: str, **kwargs: Any) -> list[Conversation]:
+        return sorted(list_bound(runner_id, **kwargs), key=lambda row: row.id != failed.id)
 
     def read_bindings(ids: list[str]) -> dict[str, Conversation]:
         if failed.id in ids:
@@ -686,7 +688,7 @@ async def test_reconnect_skips_root_rebound_before_initialization(
         result = await asyncio.to_thread(call, *args, **kwargs)
         if (
             phase == "listing"
-            and call == store.list_conversations_by_runner_id
+            and call == store.list_all_conversations_by_runner_id
             and any(row.id == moved.id for row in result)
         ):
             await asyncio.to_thread(rebind_subtree)

@@ -37,6 +37,7 @@ from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
     IMPORT_SOURCE_LABEL_KEY,
 )
+from omnigent.stores import conversation_store as conversation_store_module
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -44,6 +45,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     ConversationUpdateResult,
 )
+from omnigent.stores.conversation_store import sqlalchemy_store as sqlalchemy_store_module
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
@@ -694,6 +696,54 @@ def test_get_conversations_bulk(
         assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
 
 
+def test_bulk_id_reads_split_long_id_lists_without_changing_results(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every bulk by-id read binds at most the batch size of ids per statement
+    and returns exactly what one unbatched statement returned."""
+    conversations = [
+        conversation_store.create_conversation(title=f"bulk {index}") for index in range(5)
+    ]
+    ids = [conversation.id for conversation in conversations]
+    for index, conversation_id in enumerate(ids):
+        conversation_store.set_runner_id(conversation_id, f"runner_bulk_{index}")
+        conversation_store.set_labels(
+            conversation_id,
+            {"omnigent.ui": "terminal", SCHEDULED_TASK_RUN_LABEL_KEY: f"run_{index}"},
+        )
+    requested = [*ids, ids[0], "5eca720dc2bc6cdc3a99028d7bd0f917"]
+
+    def read_all() -> tuple[Any, ...]:
+        conversations_by_id = conversation_store.get_conversations(requested)
+        return (
+            {key: (row.title, row.labels) for key, row in conversations_by_id.items()},
+            conversation_store.get_runner_ids(requested),
+            conversation_store.get_session_connectivity(requested),
+            conversation_store.get_session_activity(requested),
+            conversation_store.get_profile_labels(requested),
+        )
+
+    unbatched = read_all()
+    monkeypatch.setattr(sqlalchemy_store_module, "_ID_READ_BATCH_SIZE", 2)
+    with recorded_statements(
+        engines=[conversation_store._engine, conversation_store._conv_engine]
+    ) as statements:
+        batched_reads = read_all()
+
+    assert batched_reads == unbatched
+    assert set(batched_reads[1]) == set(ids)
+    # 6 unique ids at 2 per statement: 3 statements for each by-id read.
+    runner_reads = [
+        statement
+        for statement in statements
+        if "runner_id" in statement
+        and "host_id" not in statement
+        and "live_status" not in statement
+    ]
+    assert len(runner_reads) == 3, runner_reads
+
+
 def test_get_conversations_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -982,38 +1032,57 @@ def test_list_latest_message_items_matches_per_conversation_list_items(
     assert result[unknown_id] == []
 
 
-def test_latest_message_ranking_reads_only_the_covering_index(
+def test_latest_message_reads_each_conversations_newest_index_range(
     conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ranking messages per conversation must scan only the covering
-    ``(workspace_id, conversation_id, type, position)`` index, so item payloads
-    are read for the top-N rows alone rather than every message row."""
+    """Each conversation reads only its newest N entries of the covering
+    ``(workspace_id, conversation_id, type, position)`` index, with no window
+    over its whole history, and long id lists split into bounded statements."""
     engine = conversation_store._conv_engine
-    if engine.dialect.name != "sqlite":
-        pytest.skip("asserts the SQLite query plan")
-    conversation = conversation_store.create_conversation(title="chatty")
-    conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
+    chatty = conversation_store.create_conversation(title="chatty")
+    quiet = conversation_store.create_conversation(title="quiet")
+    conversation_store.append(chatty.id, [_message(f"m {index}") for index in range(5)])
+    conversation_store.append(quiet.id, [_message("only")])
+    monkeypatch.setattr(sqlalchemy_store_module, "_MAX_ARMS_PER_STATEMENT", 1)
     executed: list[tuple[str, Any]] = []
 
     def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
-        if "row_number()" in statement:
+        if "conversation_items" in statement and statement.lstrip().upper().startswith("SELECT"):
             executed.append((statement, parameters))
 
     event.listen(engine, "before_cursor_execute", _record)
     try:
-        conversation_store.list_latest_message_items_for_conversations([conversation.id], 2)
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [chatty.id, quiet.id], 2
+        )
     finally:
         event.remove(engine, "before_cursor_execute", _record)
-    [(statement, parameters)] = executed
-    with engine.connect() as connection:
-        plan = [
-            row[-1]
-            for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+
+    def texts(conversation_id: str) -> list[str]:
+        return [
+            item.data.content[0]["text"]  # type: ignore[union-attr]
+            for item in result[conversation_id]
         ]
 
-    assert any(
-        "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
-    ), plan
+    assert texts(chatty.id) == ["m 4", "m 3"]
+    assert texts(quiet.id) == ["only"]
+    # One statement per conversation once each statement holds a single arm.
+    assert len(executed) == 2
+    assert all("row_number" not in statement.lower() for statement, _ in executed)
+    if engine.dialect.name != "sqlite":
+        return
+    for statement, parameters in executed:
+        with engine.connect() as connection:
+            plan = [
+                row[-1]
+                for row in connection.exec_driver_sql(
+                    f"EXPLAIN QUERY PLAN {statement}", parameters
+                )
+            ]
+        assert any(
+            "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
+        ), plan
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
@@ -4061,6 +4130,63 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     ]
 
 
+def test_child_conversation_ids_by_parent_reads_newest_children_per_parent(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each parent reads only its newest children from its own index range, and
+    the full read pages a parent that fills the per-parent limit."""
+    busy = conversation_store.create_conversation()
+    quiet = conversation_store.create_conversation()
+    children = [
+        conversation_store.create_conversation(
+            kind="sub_agent", title=f"coder:{index}", parent_conversation_id=busy.id
+        )
+        for index in range(5)
+    ]
+    only_child = conversation_store.create_conversation(
+        kind="sub_agent", title="coder:only", parent_conversation_id=quiet.id
+    )
+    newest_first = [
+        child.id for child in sorted(children, key=lambda c: (c.created_at, c.id), reverse=True)
+    ]
+    monkeypatch.setattr(sqlalchemy_store_module, "_MAX_ARMS_PER_STATEMENT", 1)
+    engine = conversation_store._conv_engine
+    reads: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "parent_conversation_id" in statement:
+            reads.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        result = conversation_store.list_child_conversation_ids_by_parent(
+            [busy.id, quiet.id], limit_per_parent=2
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert result == {busy.id: newest_first[:2], quiet.id: [only_child.id]}
+    # One bounded statement per parent once each statement holds a single arm.
+    assert len(reads) == 2
+    if engine.dialect.name == "sqlite":
+        for statement, parameters in reads:
+            with engine.connect() as connection:
+                plan = str(
+                    connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+                )
+            assert "idx_conversations_parent" in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+
+    monkeypatch.setattr(conversation_store_module, "CHILD_IDS_PER_PARENT_LIMIT", 2)
+    monkeypatch.setattr(conversation_store_module, "_CHILD_IDS_WALK_PAGE_SIZE", 2)
+    assert conversation_store.list_all_child_conversation_ids_by_parent(
+        [busy.id, quiet.id, busy.id]
+    ) == {busy.id: newest_first, quiet.id: [only_child.id]}
+    with pytest.raises(ValueError, match="limit_per_parent"):
+        conversation_store.list_child_conversation_ids_by_parent([busy.id], limit_per_parent=0)
+
+
 def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -4754,6 +4880,35 @@ def test_list_conversations_by_runner_id_filters(
         conversation_store.list_conversations_by_runner_id("runner_token_a", limit=1, after=ids[1])
         == []
     )
+
+
+def test_runner_conversations_read_in_bounded_pages(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every by-runner read is capped, and the full walk pages on the id cursor."""
+    bound_ids = sorted(
+        conversation_store.create_conversation(runner_id="runner_paged").id for _ in range(5)
+    )
+    conversation_store.create_conversation(runner_id="runner_other")
+    monkeypatch.setattr(conversation_store_module, "RUNNER_CONVERSATIONS_PAGE_LIMIT", 2)
+    page_reads: list[tuple[int, str | None]] = []
+    list_page = conversation_store.list_conversations_by_runner_id
+
+    def recorded_page(runner_id: str, **kwargs: Any) -> list[Any]:
+        page_reads.append((kwargs["limit"], kwargs["after"]))
+        return list_page(runner_id, **kwargs)
+
+    monkeypatch.setattr(conversation_store, "list_conversations_by_runner_id", recorded_page)
+
+    walked = [
+        row.id for row in conversation_store.list_all_conversations_by_runner_id("runner_paged")
+    ]
+
+    assert walked == bound_ids
+    assert page_reads == [(2, None), (2, bound_ids[1]), (2, bound_ids[3])]
+    with pytest.raises(ValueError, match="limit"):
+        list_page("runner_paged", limit=0)
 
 
 def test_list_conversations_by_runner_id_hydrates_labels(

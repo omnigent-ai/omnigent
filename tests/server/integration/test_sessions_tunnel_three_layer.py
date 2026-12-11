@@ -1716,8 +1716,8 @@ async def test_runner_disconnect_rechecks_tunnel_after_session_lookup(
     release_lookup = threading.Event()
     real_lookup = store.list_conversations_by_runner_id
 
-    def delayed_lookup(lookup_runner_id: str):  # type: ignore[no-untyped-def]
-        rows = real_lookup(lookup_runner_id)
+    def delayed_lookup(lookup_runner_id: str, **kwargs: Any):  # type: ignore[no-untyped-def]
+        rows = real_lookup(lookup_runner_id, **kwargs)
         # Hold only the disconnect read; the real reconnect hook may read too.
         if lookup_runner_id == runner_id and not lookup_started.is_set():
             lookup_started.set()
@@ -1930,12 +1930,12 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
     release_lookup = threading.Event()
     real_lookup = store.list_conversations_by_runner_id
 
-    def lookup_after_liveness_write(lookup_runner_id: str):  # type: ignore[no-untyped-def]
+    def lookup_after_liveness_write(lookup_runner_id: str, **kwargs: Any):  # type: ignore[no-untyped-def]
         if lookup_runner_id == runner_id:
             lookup_started.set()
             if not release_lookup.wait(timeout=budget(10.0)):
                 raise TimeoutError("disconnect lookup was never released")
-        return real_lookup(lookup_runner_id)
+        return real_lookup(lookup_runner_id, **kwargs)
 
     monkeypatch.setattr(store, "list_conversations_by_runner_id", lookup_after_liveness_write)
     try:
@@ -2421,7 +2421,9 @@ async def test_parent_reconnect_restores_interrupted_child_on_old_runner(
     monkeypatch.setattr(
         store,
         "list_conversations_by_runner_id",
-        lambda runner: sorted(list_bound(runner), key=lambda row: row.id == parent_id),
+        lambda runner, **kwargs: sorted(
+            list_bound(runner, **kwargs), key=lambda row: row.id == parent_id
+        ),
     )
     initializer = ap_app.state.runner_session_initializer
     initialize = initializer.initialize

@@ -5339,7 +5339,7 @@ async def test_runner_exited_lookup_failure_logs_event_and_keeps_tunnel(
     """
     app, conv_store = _runner_exited_app(db_uri, tmp_path)
 
-    def _raise(_runner_id: str) -> list[Conversation]:
+    def _raise(_runner_id: str, **_kwargs: Any) -> list[Conversation]:
         raise RuntimeError("db unavailable")
 
     monkeypatch.setattr(conv_store, "list_conversations_by_runner_id", _raise)

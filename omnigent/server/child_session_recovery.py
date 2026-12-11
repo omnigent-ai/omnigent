@@ -160,7 +160,7 @@ async def restore_active_children(
     tree: dict[str, Conversation] = {parent.id: parent}
     frontier = [parent.id]
     while frontier:
-        children = await store_call(store.list_child_conversation_ids_by_parent, frontier)
+        children = await store_call(store.list_all_child_conversation_ids_by_parent, frontier)
         rows = await store_call(
             store.get_conversations, [child for ids in children.values() for child in ids]
         )
