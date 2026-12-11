@@ -197,11 +197,11 @@ def _factory_tables(statements: list[str]) -> set[str]:
     }
 
 
-def test_watchers_saved_before_sender_facts_keep_their_exact_text() -> None:
-    """A saved watcher still matches its link, so its previous prompt must not drift."""
-    from omnigent.factory.beta.slack_manager import previous_manager_prompt
+def test_the_saved_manager_prompt_keeps_its_exact_bytes() -> None:
+    """Saved watchers must match every release, so the stored prompt text must not drift."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
 
-    prompt = previous_manager_prompt("1" * 32, "2" * 32, "C0FORWARD")
+    prompt = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
     assert hashlib.sha256(prompt.encode()).hexdigest() == (
         "b6ae09f4ff23272691a369381b8a35c3666483b3c8ba95780ff2a27c1530c10c"
     )
