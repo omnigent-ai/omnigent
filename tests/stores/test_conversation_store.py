@@ -9037,33 +9037,6 @@ def test_runner_reassignment_and_its_rollback_reset_the_background_flag(
     assert flag() is False
 
 
-def test_touch_runner_liveness_stale_before_rewrites_only_stale_rows(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """A refresh with ``stale_before`` leaves fresh rows and stamps stale or unset ones."""
-    stamps = {"runner_fresh": 1_060, "runner_boundary": 1_050, "runner_stale": 1_000}
-    conv_ids: dict[str, str] = {}
-    for runner_id in (*stamps, "runner_unset"):
-        conv = conversation_store.create_conversation(title=runner_id)
-        assert conversation_store.set_runner_id(conv.id, runner_id)
-        conv_ids[runner_id] = conv.id
-    for runner_id, stamp in stamps.items():
-        conversation_store.touch_runner_liveness([runner_id], now=stamp)
-
-    conversation_store.touch_runner_liveness(list(conv_ids), now=1_100, stale_before=1_050)
-
-    connectivity = conversation_store.get_session_connectivity(list(conv_ids.values()))
-    last_seen = {
-        runner_id: connectivity[conv_ids[runner_id]].runner_last_seen for runner_id in conv_ids
-    }
-    assert last_seen == {
-        "runner_fresh": 1_060,
-        "runner_boundary": 1_050,
-        "runner_stale": 1_100,
-        "runner_unset": 1_100,
-    }
-
-
 def test_clear_runner_liveness_not_after_spares_a_newer_stamp(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

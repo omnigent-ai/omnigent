@@ -107,9 +107,6 @@ _last_liveness_stamp: dict[str, int] = {}
 # A ping loop re-stamps a runner at most this often: every other 30 s ping, so a
 # live runner's stamp stays about two pings old, well inside the TTL.
 RUNNER_LIVENESS_REFRESH_S = RUNNER_LIVENESS_TTL_S // 2
-# A refresh leaves rows stamped this recently (e.g. by another replica) alone; short
-# enough that they stay fresh until this replica's next refresh.
-_RUNNER_LIVENESS_REWRITE_AGE_S = RUNNER_LIVENESS_TTL_S // 6
 # Monotonic time of this process's last queued liveness write per runner; a failed
 # write is evicted so the next ping retries it.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
@@ -745,7 +742,7 @@ def touch_runner_liveness(runner_ids: list[str]) -> None:
 
     :param runner_ids: Runner ids with a live tunnel. Empty = no-op.
     """
-    _queue_liveness_stamp(runner_ids, stale_before=None)
+    _queue_liveness_stamp(runner_ids)
 
 
 def refresh_runner_liveness(runner_id: str) -> None:
@@ -753,9 +750,8 @@ def refresh_runner_liveness(runner_id: str) -> None:
     Re-stamp a live runner from its tunnel's ping loop, skipping redundant writes.
 
     Skips the write when this process queued one for *runner_id* within
-    :data:`RUNNER_LIVENESS_REFRESH_S`, and leaves rows stamped within
-    :data:`_RUNNER_LIVENESS_REWRITE_AGE_S` (for example by another replica) as
-    they are. Connect, handoff and shutdown stamps use
+    :data:`RUNNER_LIVENESS_REFRESH_S`. A failed write re-opens the gate, so the
+    next call retries it. Connect, handoff and shutdown stamps use
     :func:`touch_runner_liveness`, which always writes.
 
     :param runner_id: Runner id with a live tunnel, e.g. ``"runner_abc123"``.
@@ -763,12 +759,10 @@ def refresh_runner_liveness(runner_id: str) -> None:
     written_at = _last_liveness_write_at.get(runner_id)
     if written_at is not None and time.monotonic() - written_at < RUNNER_LIVENESS_REFRESH_S:
         return
-    _queue_liveness_stamp(
-        [runner_id], stale_before=int(time.time()) - _RUNNER_LIVENESS_REWRITE_AGE_S
-    )
+    _queue_liveness_stamp([runner_id])
 
 
-def _queue_liveness_stamp(runner_ids: list[str], *, stale_before: int | None) -> None:
+def _queue_liveness_stamp(runner_ids: list[str]) -> None:
     """Queue one ``runner_last_seen`` write and record it for the refresh gate."""
     if _store is None or not runner_ids:
         return
@@ -783,10 +777,9 @@ def _queue_liveness_stamp(runner_ids: list[str], *, stale_before: int | None) ->
             if _last_liveness_write_at.get(runner_id) == written_at:
                 _last_liveness_write_at.pop(runner_id, None)
 
-    write = _store.touch_runner_liveness
-    if stale_before is not None:
-        write = functools.partial(write, stale_before=stale_before)
-    submit("runner_liveness", write, list(runner_ids), now, on_failure=_evict)
+    submit(
+        "runner_liveness", _store.touch_runner_liveness, list(runner_ids), now, on_failure=_evict
+    )
 
 
 async def stamp_runner_liveness(runner_id: str) -> None:

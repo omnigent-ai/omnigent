@@ -1077,6 +1077,11 @@ def _touch_keepalive(runner_id: str) -> bool:
         return False
 
 
+def liveness_retry_delay_s() -> float:
+    """Delay after a ping before the ping loop retries a failed liveness refresh."""
+    return PING_INTERVAL_S / 3
+
+
 async def _ping_loop(
     ws: WebSocket,
     session: RunnerSession,
@@ -1093,7 +1098,9 @@ async def _ping_loop(
     ``runner_last_seen`` (``session_live_state.refresh_runner_liveness``,
     which skips ticks inside its refresh interval) so replicas that don't
     hold this tunnel keep deriving ``runner_online`` from a fresh row
-    instead of their own empty registry. This runs from the per-connection ping loop — inside the
+    instead of their own empty registry. A second, in-memory check a third
+    of the way into each interval retries a refresh whose write failed.
+    This runs from the per-connection ping loop — inside the
     tunnel handler's ``workspace_scope`` — rather than a central lifespan
     sweep, which would run context-free (default workspace) over a
     workspace-blind registry and stamp no rows on a multi-tenant replica.
@@ -1164,4 +1171,11 @@ async def _ping_loop(
             )
         except Exception:  # noqa: BLE001 -- any send failure ends the ping loop cleanly.
             return
-        await asyncio.sleep(PING_INTERVAL_S)
+        # A failed refresh re-opens its gate; retrying well before the next ping
+        # keeps one failed write from aging a live runner's stamp past the TTL.
+        retry_delay_s = liveness_retry_delay_s()
+        await asyncio.sleep(retry_delay_s)
+        if registry.seconds_since_last_frame(session) is None:
+            return
+        session_live_state.refresh_runner_liveness(runner_id)
+        await asyncio.sleep(PING_INTERVAL_S - retry_delay_s)

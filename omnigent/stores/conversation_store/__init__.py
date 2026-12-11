@@ -2102,9 +2102,7 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def touch_runner_liveness(
-        self, runner_ids: list[str], now: int, *, stale_before: int | None = None
-    ) -> None:
+    def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
         """
         Stamp ``runner_last_seen`` for every session bound to these runners.
 
@@ -2116,8 +2114,6 @@ class ConversationStore(ABC):
         :param runner_ids: Runner ids with a live tunnel,
             e.g. ``["runner_token_abc123"]``. Empty is a no-op.
         :param now: Epoch seconds to stamp.
-        :param stale_before: When given, only rewrite a row whose stamp is
-            missing or older than this epoch second; fresher rows are left alone.
         """
         ...
 

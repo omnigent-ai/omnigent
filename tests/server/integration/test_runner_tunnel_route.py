@@ -2295,14 +2295,20 @@ async def test_ping_loop_restamps_runner_liveness(
     monkeypatch.setattr(session_live_state, "RUNNER_LIVENESS_REFRESH_S", 0)
 
     touches: list[list[str]] = []
+    refreshes: list[str] = []
+    real_refresh = session_live_state.refresh_runner_liveness
+
+    def record_refresh(runner_id: str) -> None:
+        # Count only writes queued by the ping loop, not the connect stamp.
+        refreshes.append(runner_id)
+        real_refresh(runner_id)
+
+    monkeypatch.setattr(session_live_state, "refresh_runner_liveness", record_refresh)
 
     class _RecordingStore:
-        def touch_runner_liveness(
-            self, runner_ids: list[str], now: int, *, stale_before: int | None = None
-        ) -> None:
+        def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
             del now
-            # Only ping-loop refreshes pass a cutoff; the connect stamp does not.
-            if stale_before is not None:
+            if refreshes:
                 touches.append(runner_ids)
 
     session_live_state.configure(_RecordingStore())  # type: ignore[arg-type]

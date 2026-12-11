@@ -1782,12 +1782,18 @@ async def test_managed_token_authenticates_as_record_owner(
 
 
 @pytest.mark.parametrize("ping_delay_s", [0.0, 2.0], ids=["on-time", "late-pings"])
+@pytest.mark.parametrize("fail_from_ping", [None, 1, 5], ids=["no-failure", "fail-1", "fail-5"])
 async def test_heartbeat_coalesces_routine_writes_but_keeps_a_live_host_fresh(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, ping_delay_s: float
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    ping_delay_s: float,
+    fail_from_ping: int | None,
 ) -> None:
-    """Pings inside the refresh interval skip the write; the row never ages past the TTL.
+    """Coalesced heartbeats keep a live host fresh, even after one failed write.
 
-    A failed write is retried on the next ping rather than waiting out the interval.
+    Requests follow the ping loop's schedule: one a third of the way into each
+    interval and one on each ping. With ``fail_from_ping`` set, the first write at
+    or after that ping fails and the next request must retry it.
     """
     import omnigent.server.routes.host_tunnel as tunnel_mod
     from omnigent.stores.host_store import HOST_LIVENESS_TTL_S
@@ -1800,15 +1806,18 @@ async def test_heartbeat_coalesces_routine_writes_but_keeps_a_live_host_fresh(
     ) -> object:
         return func(*args, **kwargs)
 
-    # Inline writes let each ping's outcome settle before the clock moves on.
+    # Inline writes let each request's outcome settle before the clock moves on.
     monkeypatch.setattr(tunnel_mod.asyncio, "to_thread", run_inline)
     writes: list[float] = []
-    failing_pings = {5}
-    ping = 0
+    failures: list[float] = []
+    fail_next = False
 
     def heartbeat(host_id: str) -> None:
+        nonlocal fail_next
         assert host_id == _HOST_ID
-        if ping in failing_pings:
+        if fail_next:
+            fail_next = False
+            failures.append(clock)
             raise RuntimeError("temporary heartbeat failure")
         writes.append(clock)
 
@@ -1818,23 +1827,26 @@ async def test_heartbeat_coalesces_routine_writes_but_keeps_a_live_host_fresh(
     task = asyncio.create_task(
         tunnel_mod._heartbeat_loop(requested, host_id=_HOST_ID, host_store=store)
     )
+    interval = tunnel_mod.PING_INTERVAL_S + ping_delay_s
+    retry_delay = tunnel_mod.PING_INTERVAL_S / 3
     try:
         for ping in range(1, 21):
-            clock = ping * (tunnel_mod.PING_INTERVAL_S + ping_delay_s)
-            requested.set()
-            while requested.is_set():
+            for request_at in (interval * (ping - 1) + retry_delay, interval * ping):
+                clock = request_at
+                if writes:
+                    # The last persisted heartbeat must still read live at this request.
+                    assert clock - writes[-1] < HOST_LIVENESS_TTL_S, (ping, writes, failures)
+                if request_at == interval * ping and ping == fail_from_ping:
+                    fail_next = True
+                requested.set()
+                for _ in range(100):
+                    if not requested.is_set():
+                        break
+                    await asyncio.sleep(0)
+                assert not requested.is_set(), "heartbeat loop stopped consuming requests"
                 await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            assert writes, "the first heartbeat must be written"
-            if ping in failing_pings:
-                continue
-            # Until the next ping lands, the last persisted heartbeat must read live.
-            next_ping = clock + tunnel_mod.PING_INTERVAL_S + ping_delay_s
-            assert next_ping - writes[-1] < HOST_LIVENESS_TTL_S, (ping, writes)
         assert len(writes) < 15, "routine heartbeats were not coalesced"
-        # The ping after the failed write retries at once.
-        failed_at = 5 * (tunnel_mod.PING_INTERVAL_S + ping_delay_s)
-        assert failed_at + tunnel_mod.PING_INTERVAL_S + ping_delay_s in writes
+        assert len(failures) == (0 if fail_from_ping is None else 1)
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

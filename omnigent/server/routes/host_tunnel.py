@@ -1490,7 +1490,8 @@ async def _heartbeat_loop(
     """Persist liveness off the ping loop; renew tokens halfway through their TTL.
 
     A routine heartbeat within :data:`HOST_HEARTBEAT_REFRESH_S` of the last
-    successful one is skipped; a due token renewal always writes.
+    successful one is skipped, so a failed one is retried on the next request;
+    a due token renewal always writes.
     """
     failure_count = 0
     last_failure_log_at = 0.0
@@ -1586,7 +1587,9 @@ async def _ping_loop(
     Heartbeat persistence is signalled to a separate connection-owned worker,
     so a slow or failing store cannot delay application pings or tear down the
     socket route. The host's last-seen timestamp remains the liveness gate:
-    when a dead host stops responding, the ping timeout still closes it.
+    when a dead host stops responding, the ping timeout still closes it. A
+    second request a third of the way into each interval lets the worker retry
+    a failed heartbeat; it writes nothing when the last heartbeat succeeded.
 
     :param ws: Accepted Starlette WebSocket.
     :param conn: Host connection for timing checks.
@@ -1594,7 +1597,12 @@ async def _ping_loop(
     :param heartbeat_requested: Event consumed by the heartbeat writer.
     """
     while True:
-        await asyncio.sleep(PING_INTERVAL_S)
+        retry_delay_s = PING_INTERVAL_S / 3
+        await asyncio.sleep(retry_delay_s)
+        # Retry a failed heartbeat well before the next ping, so one failed write
+        # cannot age a live host past the TTL.
+        heartbeat_requested.set()
+        await asyncio.sleep(PING_INTERVAL_S - retry_delay_s)
         elapsed = time.monotonic() - conn.last_frame_monotonic
         if elapsed > PING_INTERVAL_S * PING_MISS_THRESHOLD:
             conn.close_requested_code = 4003

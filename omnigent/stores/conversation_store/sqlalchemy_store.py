@@ -5950,9 +5950,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "set_runner_id", write)
 
-    def touch_runner_liveness(
-        self, runner_ids: list[str], now: int, *, stale_before: int | None = None
-    ) -> None:
+    def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
         """
         Stamp ``runner_last_seen`` for sessions bound to live runners.
 
@@ -5962,25 +5960,20 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param runner_ids: Runner ids with a live tunnel. Empty = no-op.
         :param now: Epoch seconds to stamp.
-        :param stale_before: When given, skip rows stamped at or after this epoch second.
         """
         if not runner_ids:
             return
         from sqlalchemy import update
 
         def write(session: Session) -> None:
-            statement = update(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.runner_id.in_(runner_ids),
-            )
-            if stale_before is not None:
-                statement = statement.where(
-                    or_(
-                        SqlConversationMetadata.runner_last_seen.is_(None),
-                        SqlConversationMetadata.runner_last_seen < stale_before,
-                    )
+            session.execute(
+                update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.runner_id.in_(runner_ids),
                 )
-            session.execute(statement.values(runner_last_seen=now))
+                .values(runner_last_seen=now)
+            )
 
         run_write_transaction(self._session_immediate, "touch_runner_liveness", write)
 
