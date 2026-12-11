@@ -16,6 +16,7 @@ export interface ProjectFileScope {
   onReadDenied: (refusedAt?: number) => void;
   onReadRefusal: (refused: boolean) => void;
   onOpenLink?: (href: string, newTab?: boolean) => boolean;
+  commentActivation?: number;
   pendingComment?: { current: ((targetFileId: string) => boolean) | null };
 }
 

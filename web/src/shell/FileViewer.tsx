@@ -684,7 +684,7 @@ function FileViewerBody({
     initialCommentIdRef.current = linkedCommentId ?? null;
     linkedCommentAppliedRef.current = false;
     setLinkedCommentStatus(null);
-  }, [projectDocument, linkedCommentId]);
+  }, [projectDocument, linkedCommentId, project?.commentActivation]);
   const viewModeInitializedRef = useRef(false);
   const prevOpenRef = useRef(open);
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
@@ -1240,7 +1240,7 @@ function FileViewerBody({
     [filePosition, openComments, project],
   );
 
-  // Apply the linked comment (from ?comment= URL param) once per lifecycle.
+  // Apply the linked comment from the URL once per explicit activation.
   // Waits for fileQuery.data so classifyAndRemapComments has run with real content,
   // ensuring activeSelection uses remapped indices that match open comments.
   useEffect(() => {
@@ -1283,6 +1283,7 @@ function FileViewerBody({
     openComments,
     addressedComments,
     linkedCommentId,
+    project?.commentActivation,
     open,
     projectPaging?.loading,
     projectPaging?.error,
