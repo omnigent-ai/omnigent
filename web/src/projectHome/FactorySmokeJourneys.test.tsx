@@ -791,6 +791,17 @@ it.each([
     expect(taskReads()).toEqual([]);
     expect(screen.queryByRole("button", { name: "Manage channel links" })).toBeNull();
     expect(connectionReads()).toHaveLength(1);
+    if (mode === "shared") {
+      server.connections.source_scan_complete = false;
+      server.connections.configured_count_more = true;
+      await act(() =>
+        view.client.invalidateQueries({ queryKey: factoryKeys.connections(PROJECT_ID) }),
+      );
+      expect(await screen.findByText("1+ configured · active")).toBeVisible();
+      expect(screen.getAllByText("Unknown")).toHaveLength(3);
+      expect(screen.queryByText("Not configured")).toBeNull();
+      expect(connectionReads()).toHaveLength(2);
+    }
     if (mode === "shared-capabilities-off-no-slack") {
       expect(screen.getByRole("button", { name: "View" })).toBeDisabled();
       expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
