@@ -555,6 +555,50 @@ async def test_only_the_bound_runner_can_record_the_turn_actor(
     assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
 
 
+async def test_the_runner_pin_is_one_label_write(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Starting a queued turn costs the runner's pin one label write, no more."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests._helpers.statements import is_write_statement, recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("First"),
+    )
+    store.set_session_live_status(lead_id, "running")
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Queued"),
+    )
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+    with recorded_statements(db_uri) as statements:
+        started = await client.patch(
+            f"/v1/sessions/{lead_id}",
+            headers=runner_headers,
+            json={"labels": {_TURN_ACTOR_LABEL: captured["body"]["turn_input_id"]}},
+        )
+    assert started.status_code == 200, started.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    assert sum(is_write_statement(statement) for statement in statements) == 1
+    # The generic session update reads the access set, snapshot and usage: about 89
+    # statements here. The pin is a few point lookups plus one write, about 25.
+    assert len(statements) <= 40
+
+
 @pytest.mark.parametrize(
     "creator",
     ["capped-lead", "forwarded-lead", "capped-lead-factory-off", "uncapped-lead", "person"],

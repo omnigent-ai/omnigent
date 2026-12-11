@@ -27,7 +27,7 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
@@ -4485,6 +4485,36 @@ def register_core_routes(
         )
         return ResetSessionModelOverrideResponse(reset=reset)
 
+    async def _pin_queued_turn_sender(
+        request: Request, session_id: str, input_id: str
+    ) -> JSONResponse | None:
+        """Record a queued turn's sender from its stored input, for the session's runner.
+
+        :returns: ``None`` when the caller is not the session's bound runner, so the
+            generic PATCH refuses it; otherwise the response, with the label set only
+            when the input exists in this session and has a sender.
+        """
+        from omnigent.server.mcp_identity import runner_authorized
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+        from omnigent.util.uuid import parse_uuid
+
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None or not runner_authorized(request, conv):
+            return None
+        input_key = parse_uuid(input_id)
+        stored = (
+            await asyncio.to_thread(conversation_store.get_item, session_id, input_key)
+            if input_key is not None
+            else None
+        )
+        if stored is not None and stored.created_by:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {_TURN_ACTOR_LABEL: stored.created_by},
+            )
+        return JSONResponse({"id": session_id})
+
     @router.patch(
         "/sessions/{session_id}",
         response_model=None,
@@ -4495,7 +4525,7 @@ def register_core_routes(
         session_id: str,
         body: UpdateSessionRequest,
         include_usage: bool = Query(default=True),
-    ) -> SessionResponse:
+    ) -> SessionResponse | JSONResponse:
         """
         Update a session's mutable fields. When ``runner_id`` is
         provided, this is the mutable affinity primitive for the Alpha
@@ -4519,6 +4549,19 @@ def register_core_routes(
         :raises OmnigentError: 400 if the runner is not
             registered; 404 if no session exists.
         """
+        # The runner's queued-turn pin is a label-only write; serve it without the generic update.
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+        if (
+            body.model_fields_set == {"labels"}
+            and body.labels is not None
+            and set(body.labels) == {_TURN_ACTOR_LABEL}
+        ):
+            pinned = await _pin_queued_turn_sender(
+                request, session_id, body.labels[_TURN_ACTOR_LABEL]
+            )
+            if pinned is not None:
+                return pinned
         # A live effort/model change must read the settings its predecessor confirmed
         # or restored; otherwise a refusal can restore a value Codex never applied.
         if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:

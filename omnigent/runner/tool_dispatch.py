@@ -1830,7 +1830,6 @@ async def _patch_session_label(
         resp = await server_client.patch(
             f"{_session_url(session_id)}",
             json={"labels": {key: value}},
-            params={"include_usage": "false"},
             timeout=30.0,
         )
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:

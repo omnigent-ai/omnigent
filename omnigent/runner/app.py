@@ -6592,11 +6592,9 @@ def create_runner_app(
                         server_client, conv, _TURN_ACTOR_LABEL, turn_input_id
                     )
                     if turn_actor_failure is not None:
-                        _logger.warning(
-                            "Turn actor label write failed for session=%s: %s",
-                            conv,
-                            turn_actor_failure,
-                            extra={"session_id": conv},
+                        # Fail closed: a queued turn must not run under the previous sender.
+                        raise RuntimeError(
+                            f"turn actor could not be recorded: {turn_actor_failure}"
                         )
                 await _run_turn_bg_setup_and_stream(msg_body, conv, handed_off)
             except _ContextWindowOverflow:

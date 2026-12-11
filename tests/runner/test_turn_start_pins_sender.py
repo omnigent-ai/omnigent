@@ -201,3 +201,75 @@ async def test_queued_turn_names_its_own_input() -> None:
         await poll_until_async(lambda: len(pinned_inputs()) == 1)
 
     assert pinned_inputs() == ["item-carol"]
+
+
+class _FailingLabelServerClient(_RecordingServerClient):
+    """Server fake that refuses every label PATCH, as a server without the pin would."""
+
+    async def patch(self, url: str, **kwargs: object) -> object:
+        self.patches.append((url, kwargs.get("json")))  # type: ignore[arg-type]
+
+        class _Refused:
+            status_code = 500
+            text = "label write refused"
+
+        return _Refused()
+
+
+@pytest.mark.asyncio
+async def test_queued_turn_does_not_start_when_its_pin_fails() -> None:
+    """A queued turn whose sender cannot be recorded never runs under the previous sender."""
+    gate = asyncio.Event()
+    harness = _GatedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp-turn"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp-turn"}}),
+        ],
+        gate,
+    )
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="plain-agent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "runner-test-default"}),
+        )
+
+    server_client = _FailingLabelServerClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+
+    def message(text: str, input_id: str | None) -> dict[str, object]:
+        body: dict[str, object] = {
+            "type": "message",
+            "role": "user",
+            "agent_id": _AGENT_ID,
+            "model": "plain-agent",
+            "content": [{"type": "input_text", "text": text}],
+            "harness": "runner-test-default",
+        }
+        if input_id is not None:
+            body["turn_input_id"] = input_id
+        return body
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": _SESSION_ID, "agent_id": _AGENT_ID}
+        )
+        assert created.status_code == 201
+        first = await client.post(
+            f"/v1/sessions/{_SESSION_ID}/events", json=message("first", None)
+        )
+        assert first.status_code == 202
+        queued = await client.post(
+            f"/v1/sessions/{_SESSION_ID}/events", json=message("second", "item-bob")
+        )
+        assert queued.status_code == 202
+        gate.set()
+        await poll_until_async(lambda: len(server_client.patches) == 1)
+        await asyncio.sleep(0.2)
+
+    assert len(harness.posted_bodies) == 1
