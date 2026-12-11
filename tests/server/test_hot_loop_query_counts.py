@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections import Counter
 from types import SimpleNamespace
 from typing import Any
@@ -25,7 +26,7 @@ from omnigent.server import startup_inputs
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import FeatureFlags
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.routes.sessions import create_sessions_router
+from omnigent.server.routes.sessions import create_sessions_router, routes_core
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -42,6 +43,8 @@ QUERY_COUNTS = {
     "conversation_append": 6,
 }
 _SESSIONS = 3
+# A rescan interval the tick test recognises, so it can release ticks one at a time.
+_TICK_INTERVAL_S = 3600.0
 
 
 @pytest.fixture
@@ -157,16 +160,29 @@ def test_idle_session_updates_tick(
         ),
         prefix="/v1",
     )
-    # A heartbeat ends every tick, marking where one tick's reads stop.
-    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 0.05)
+    # Each tick waits for the test to release it, and ends by sending a heartbeat.
+    released_ticks = threading.Semaphore(0)
+    real_sleep = asyncio.sleep
+
+    async def sleep_until_released(delay: float, *args: Any, **kwargs: Any) -> Any:
+        if delay != _TICK_INTERVAL_S:
+            return await real_sleep(delay, *args, **kwargs)
+        while not released_ticks.acquire(blocking=False):
+            await real_sleep(0.01)
+        return None
+
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", _TICK_INTERVAL_S)
     monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 0)
+    monkeypatch.setattr(
+        routes_core, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep_until_released})
+    )
     with TestClient(app).websocket_connect(
         "/v1/sessions/updates", headers={"X-Forwarded-Email": owner}
     ) as socket:
         socket.send_text(json.dumps({"type": "watch", "session_ids": session_ids}))
         assert socket.receive_json()["type"] == "snapshot"
-        assert socket.receive_json()["type"] == "heartbeat"
         with recorded_queries(db_uri) as queries:
+            released_ticks.release()
             assert socket.receive_json()["type"] == "heartbeat"
     _assert_count("session_updates_tick", queries)
 
