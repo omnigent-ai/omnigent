@@ -274,9 +274,11 @@ only in places where a wrong "no" would be covered:
 Every older server writes the startup label after it saves an input, and
 keeps it until settlement finds no rows left. Taking the union with
 label-bearing sessions therefore keeps each worker's coverage at least what it
-is today, even while older servers write items without index rows. The index
-adds the crash window between item and label, a single-partition probe, and
-the status filter.
+is today, even while older servers write items without index rows. For
+inputs saved by dual-writing servers, the index adds:
+- coverage of the crash window between item and label
+- a single-partition probe
+- the status filter
 
 These stay item reads, because a missing row there would drop an input:
 
@@ -501,10 +503,11 @@ Build the table if, after those land, either of these holds:
 
 - On a partitioned deployment, pending-input reads still examine rows across
   many partitions per call and remain a significant share of database load.
-  PostgreSQL and SQLite could use a partial index on `response_id =
-  'pending_input'` instead. MySQL has no partial indexes, and a partitioned
-  table's secondary indexes are per partition, so only a separate table helps
-  there.
+  A partial index on `response_id = 'pending_input'` (PostgreSQL, SQLite)
+  would shrink each partition's index. It wouldn't remove the fan-out, since
+  partitioned indexes are still per partition and the query omits
+  `created_at`. MySQL has no partial indexes. Only a separate table makes
+  discovery independent of partitioning.
 - A missed or stuck input is traced to the pending rows and the startup state
   disagreeing.
 
