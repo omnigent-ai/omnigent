@@ -2157,6 +2157,9 @@ class SqlScheduledTask(OmnigentBase):
     :param overlap_mode: What a due occurrence does while the task's previous
         run is still going: start anyway (1, the default), be skipped (2) or
         wait in a queue (3).
+    :param idle_archive_minutes: How long a session the task's runs started
+        may go without activity before the task's next run archives it.
+        ``None`` (the default) never archives.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
@@ -2255,6 +2258,7 @@ class SqlScheduledTask(OmnigentBase):
     max_retries: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
     # Stable int code: allow=1, skip=2, queue=3.
     overlap_mode: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
+    idle_archive_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
@@ -2268,6 +2272,13 @@ class SqlScheduledTask(OmnigentBase):
         # SQLite stores any value in a SMALLINT column, so it could hold a long string.
         CheckConstraint(
             "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
+        ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint(
+            "idle_archive_minutes > 0", name="ck_scheduled_tasks_idle_archive_minutes_positive"
+        ),
+        CheckConstraint(
+            "typeof(idle_archive_minutes) IN ('integer', 'null')",
+            name="ck_scheduled_tasks_idle_archive_minutes_integer",
         ).ddl_if(callable_=_on_sqlite_family),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
