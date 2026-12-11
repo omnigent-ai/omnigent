@@ -125,6 +125,8 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         permissions: SqlAlchemyPermissionStore | None = None,
         plane: str = "all",
         authenticated: bool = True,
+        auth_provider: UnifiedAuthProvider | None = None,
+        account_store: Any = None,
     ) -> httpx.AsyncClient:
         """A server with *features*. Without *authenticated*, it has no sign-in, like a
         local server for one person."""
@@ -150,7 +152,10 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             ),
             project_store=SqlAlchemyProjectStore(db_uri),
             host_store=HostStore(db_uri),
-            auth_provider=UnifiedAuthProvider(source="header") if authenticated else None,
+            auth_provider=(auth_provider or UnifiedAuthProvider(source="header"))
+            if authenticated
+            else None,
+            account_store=account_store,
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
         )
