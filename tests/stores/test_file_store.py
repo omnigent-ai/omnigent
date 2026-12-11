@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, update
 
+from omnigent.db.db_models import SqlFile
 from omnigent.db.utils import run_write_transaction
 from omnigent.entities import StoredFile
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
@@ -265,6 +266,91 @@ def test_list_include_unscoped_false_excludes_global_files(
     assert "global.txt" not in filenames
 
 
+def _capture_selects(file_store: SqlAlchemyFileStore) -> tuple[list[tuple[str, Any]], Any]:
+    """Start recording the store's SELECT statements with their parameters."""
+    selects: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append((statement, parameters))
+
+    event.listen(file_store._engine, "before_cursor_execute", capture)
+    return selects, capture
+
+
+def _sqlite_plan(file_store: SqlAlchemyFileStore, statement: str, parameters: Any) -> str:
+    with file_store._engine.connect() as connection:
+        return str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_include_unscoped_pages_follow_one_merged_order(
+    file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    """Session and global files page in one (created_at, id) order, each leg index-ordered."""
+    other_session = "1dacb16c401901ed250049177f59e84e"
+    # Shared timestamps across the legs force the id tie-break in the merge.
+    timestamps = iter([100, 100, 100, 200, 200, 300, 300, 300, 400, 500, 500, 600])
+    monkeypatch.setattr(
+        "omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: next(timestamps)
+    )
+    owners = [_SID, None, other_session, None, _SID, None, _SID, _SID, None, other_session]
+    owners += [None, _SID]
+    created = [
+        file_store.create(f"f{i}.txt", 1, session_id=owner) for i, owner in enumerate(owners)
+    ]
+    expected = [
+        f.id
+        for f in sorted(
+            (f for f in created if f.session_id in (_SID, None)),
+            key=lambda f: (f.created_at, f.id),
+            reverse=order == "desc",
+        )
+    ]
+    assert len(expected) == 10
+
+    walked: list[str] = []
+    after: str | None = None
+    while True:
+        page = file_store.list(_SID, limit=3, after=after, order=order, include_unscoped=True)
+        walked.extend(f.id for f in page.data)
+        assert page.has_more is (len(walked) < len(expected))
+        if not page.has_more:
+            break
+        after = page.last_id
+    assert walked == expected
+
+    before_page = file_store.list(
+        _SID, limit=3, before=expected[5], order=order, include_unscoped=True
+    )
+    assert [f.id for f in before_page.data] == expected[:3]
+    assert before_page.has_more is True
+    before_all = file_store.list(
+        _SID, limit=10, before=expected[5], order=order, include_unscoped=True
+    )
+    assert [f.id for f in before_all.data] == expected[:5]
+    assert before_all.has_more is False
+
+    selects, capture = _capture_selects(file_store)
+    try:
+        page = file_store.list(
+            _SID, limit=3, after=expected[2], order=order, include_unscoped=True
+        )
+    finally:
+        event.remove(file_store._engine, "before_cursor_execute", capture)
+    assert [f.id for f in page.data] == expected[3:6]
+    listing_selects = [(sql, params) for sql, params in selects if "ORDER BY" in sql]
+    assert len(listing_selects) == 2
+    for statement, parameters in listing_selects:
+        # Each leg returns at most limit + 1 rows.
+        with file_store._engine.connect() as connection:
+            assert len(connection.exec_driver_sql(statement, parameters).all()) <= 4
+        if file_store._engine.dialect.name == "sqlite":
+            plan = _sqlite_plan(file_store, statement, parameters)
+            assert "ix_files_session_id_created_at" in plan
+            assert "TEMP B-TREE" not in plan
+
+
 # ── list edge cases ───────────────────────────────────────────────
 
 
@@ -390,6 +476,65 @@ def test_delete_session_files_batch_bounds_each_transaction(
     assert all(file_store.is_blob_key_orphaned(f.id) for f in solo)
     with pytest.raises(ValueError):
         file_store.delete_session_files_batch(src_session, limit=0)
+
+
+def _clear_blob_key(file_store: SqlAlchemyFileStore, file_id: str) -> None:
+    """Make *file_id* look like a pre-``blob_key`` row, whose blob is under its id."""
+    with file_store._engine.begin() as connection:
+        connection.execute(update(SqlFile).where(SqlFile.id == file_id).values(blob_key=None))
+
+
+def test_is_blob_key_orphaned_counts_legacy_rows_by_id(file_store: SqlAlchemyFileStore) -> None:
+    """A row with NULL blob_key references its own id, probed without COALESCE."""
+    legacy = file_store.create("legacy.png", 8, session_id=_SID)
+    _clear_blob_key(file_store, legacy.id)
+
+    selects, capture = _capture_selects(file_store)
+    try:
+        assert file_store.is_blob_key_orphaned(legacy.id) is False
+    finally:
+        event.remove(file_store._engine, "before_cursor_execute", capture)
+    assert len(selects) == 1
+    statement, parameters = selects[0]
+    assert "coalesce" not in statement.lower()
+    if file_store._engine.dialect.name == "sqlite":
+        plan = _sqlite_plan(file_store, statement, parameters)
+        assert "SEARCH files USING INDEX sqlite_autoindex_files_1" in plan
+
+    assert file_store.delete(legacy.id) is True
+    assert file_store.is_blob_key_orphaned(legacy.id) is True
+
+
+def test_delete_all_for_session_deletes_in_bounded_batches(
+    file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A large session is deleted in bounded transactions with the same orphan result."""
+    fork_session = "aef8aa8b6e9cf6eda406cb88cf33708c"
+    files = [file_store.create(f"f{i}.txt", 1, session_id=_SID) for i in range(250)]
+    legacy = file_store.create("legacy.txt", 1, session_id=_SID)
+    _clear_blob_key(file_store, legacy.id)
+    shared = files[0]
+    file_store.create("fork.txt", 1, session_id=fork_session, blob_key=shared.blob_key)
+    unscoped = file_store.create("global.txt", 1)
+
+    batch_sizes: list[int] = []
+    original_batch = file_store.delete_session_files_batch
+
+    def recording_batch(session_id: str, *, limit: int) -> tuple[int, list[str]]:
+        assert limit <= 100
+        deleted, blob_keys = original_batch(session_id, limit=limit)
+        batch_sizes.append(deleted)
+        return deleted, blob_keys
+
+    monkeypatch.setattr(file_store, "delete_session_files_batch", recording_batch)
+    orphaned = file_store.delete_all_for_session(_SID)
+
+    assert batch_sizes == [100, 100, 51]
+    assert sorted(orphaned) == sorted([*(f.id for f in files[1:]), legacy.id])
+    assert file_store.list(_SID).data == []
+    assert len(file_store.list(fork_session).data) == 1
+    assert file_store.get(unscoped.id) is not None
+    assert file_store.delete_all_for_session(fork_session) == [shared.blob_key]
 
 
 def _merge(file_store: SqlAlchemyFileStore, *args: Any, **kwargs: Any) -> StoredFile | None:
