@@ -516,15 +516,16 @@ def run_combination(
                 )
                 checks.append(
                     Check(
-                        "fetch is blocked by the frame's CSP",
-                        probe["fetch"].startswith("rejected"),
+                        # The CSP or the request guard refuses it; both reject with TypeError.
+                        "fetch is refused with a TypeError",
+                        probe["fetch"] == "rejected:TypeError",
                         probe["fetch"],
                     )
                 )
                 checks.append(
                     Check(
-                        "localStorage throws in the sandbox",
-                        probe["localStorage"].startswith("threw"),
+                        "localStorage throws a SecurityError in the sandbox",
+                        probe["localStorage"] == "threw:SecurityError",
                         probe["localStorage"],
                     )
                 )

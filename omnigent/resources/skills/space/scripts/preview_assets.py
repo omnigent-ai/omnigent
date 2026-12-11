@@ -3,8 +3,8 @@
 The preview needs three files that the app's TypeScript defines: the ``window.omnigent`` runtime,
 the design-kit stylesheet, and the frame's contract (Content Security Policy, sandbox, and the
 bootstrap config with the protocol limits and method capabilities). They are not committed.
-``setup.py`` writes them into the wheel at build time, and ``preview.py`` writes them to a scratch
-directory when it runs from a checkout.
+``setup.py`` writes them into the wheel at build time. ``preview.py`` renders them in memory from a
+checkout and writes nothing into the tree.
 
 This module has no third-party dependencies and is loaded by file path from ``setup.py`` as well
 as imported by ``preview.py``, so it must stay importable from either place.

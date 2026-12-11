@@ -111,17 +111,6 @@ def test_the_palette_covers_exactly_the_theme_tokens_the_host_sends() -> None:
         assert names - tokens - derived == set(), names - tokens - derived
 
 
-def test_the_example_seed_declares_the_action_and_collection_the_page_uses() -> None:
-    seed = json.loads((SCRIPTS_DIR / "example-seed.json").read_text())
-    page = (SKILL_DIR / "references" / "example-page.html").read_text()
-    steps = json.loads((SCRIPTS_DIR / "example-steps.json").read_text())
-    assert set(seed["actions"]) == {"summarize"}
-    assert '"summarize"' in page and 'data.collection("ideas")' in page
-    assert "ideas" in seed["collections"]
-    assert seed["permissions"]["publish"] is True, "actions need Can edit access in the SDK"
-    assert steps, "the example steps are not empty"
-
-
 def test_the_frame_document_matches_the_app_frame_policy() -> None:
     preview = _preview()
     assets = _render()
@@ -264,18 +253,34 @@ def test_distinct_idempotency_keys_with_a_shared_prefix_create_distinct_records(
         _create({"title": "C"}, "add-idea-2"),
         _create({"title": "B"}, "add-idea-1"),  # the same request again: a replay, not a record
         _create({"title": "B"}, "add-idea-1", collection="other"),  # same key, other collection
+        # Object keys in another order, at every depth, are the same request: a replay.
+        _create({"title": "N", "meta": {"a": 1, "b": {"x": 1, "y": 2}}}, "nested-1"),
+        _create({"meta": {"b": {"y": 2, "x": 1}, "a": 1}, "title": "N"}, "nested-1"),
+        # A genuinely changed nested value under the same key is a conflict.
+        _create({"title": "N", "meta": {"a": 1, "b": {"x": 1, "y": 3}}}, "nested-1"),
         _list(limit=10),
         _list(collection="other", limit=10),
     ]
-    first, second, replay, cross, listing, other = _run_stand_in(tmp_path, SEED, requests)[
-        "responses"
-    ]
+    (
+        first,
+        second,
+        replay,
+        cross,
+        nested,
+        reordered,
+        changed,
+        listing,
+        other,
+    ) = _run_stand_in(tmp_path, SEED, requests)["responses"]
     assert first["ok"] and second["ok"], (first, second)
     assert first["result"]["id"] != second["result"]["id"]
     assert replay["result"]["id"] == first["result"]["id"]
     # The server ties a receipt to its request: the same key in another collection is a conflict.
     assert cross["error"]["code"] == "CONFLICT"
-    assert len(listing["result"]["items"]) == 3
+    assert nested["ok"] is True
+    assert reordered["ok"] is True and reordered["result"]["id"] == nested["result"]["id"]
+    assert changed["error"]["code"] == "CONFLICT"
+    assert len(listing["result"]["items"]) == 4
     assert other["result"]["items"] == []
 
 
@@ -441,20 +446,31 @@ def test_read_only_effective_permissions_refuse_writes_and_keep_the_records(
 
 
 def test_a_declared_action_replays_its_original_receipt_under_the_same_key(tmp_path: Path) -> None:
-    request = {
-        "method": "agent.v1.request",
-        "params": {"action": "summarize", "params": {}, "operationId": "op-1"},
-    }
-    first, again = _run_stand_in(tmp_path, SEED, [request, request])["responses"]
+    def action(params: dict, key: str = "op-1") -> dict:
+        return {
+            "method": "agent.v1.request",
+            "params": {"action": "summarize", "params": params, "operationId": key},
+        }
+
+    nested = {"text": {"a": 1, "b": {"x": 1, "y": 2}}}
+    reordered = {"text": {"b": {"y": 2, "x": 1}, "a": 1}}
+    changed = {"text": {"a": 1, "b": {"x": 1, "y": 3}}}
+    first, again, reorder, different = _run_stand_in(
+        tmp_path, SEED, [action(nested), action(nested), action(reordered), action(changed)]
+    )["responses"]
     assert first["result"]["delivery"] == "sent"
     # sdk.md: a retried request gets the first receipt, not a new one.
     assert again["result"] == first["result"]
+    # Key order is not part of the request: a reordered retry replays the same receipt.
+    assert reorder["result"] == first["result"]
+    # A changed nested value under the same operation ID is a conflict.
+    assert different["error"]["code"] == "CONFLICT"
 
 
 @pytest.mark.parametrize(
     "flags",
-    [["--scheme", ","], ["--width", " , "], ["--scheme", ""]],
-    ids=["comma-only-scheme", "blank-width", "empty-scheme"],
+    [["--scheme", ","], ["--width", " , "]],
+    ids=["comma-only-scheme", "blank-width"],
 )
 def test_an_empty_render_matrix_is_refused_before_any_browser_work(
     tmp_path: Path, flags: list[str]

@@ -193,8 +193,18 @@
     return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
   }
 
+  // One canonical form for both digests: object keys sorted at every depth, array order kept, so
+  // a retry whose object keys arrive in another order is the same request (as on the server).
+  function canonical(value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value === undefined ? null : value);
+    if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
+    return '{' + Object.keys(value).sort().map(function (key) {
+      return JSON.stringify(key) + ':' + canonical(value[key]);
+    }).join(',') + '}';
+  }
+
   function requestDigest(method, params) {
-    return JSON.stringify([
+    return canonical([
       method,
       params.collection === undefined ? null : params.collection,
       params.id === undefined ? null : params.id,
@@ -204,7 +214,7 @@
   }
 
   function actionDigest(params) {
-    return JSON.stringify([params.action, params.params === undefined ? null : params.params]);
+    return canonical([params.action, params.params === undefined ? null : params.params]);
   }
 
   function writeDocument(method, params) {

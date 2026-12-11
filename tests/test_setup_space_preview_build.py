@@ -110,17 +110,15 @@ def _bundler(module, build_lib: Path):
 def test_the_skipped_ui_build_run_writes_the_three_assets_and_no_checkout_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Drives ``_GenerateBuildInfo.run`` with OMNIGENT_SKIP_WEB_UI=true. Only the external tool
-    boundaries are stubbed: the web build, the build-info writer (which writes into the source
-    tree) and setuptools' own build_py ``run``. The example and script copies and the preview step
-    are real."""
+    """Drives ``_GenerateBuildInfo.run`` with OMNIGENT_SKIP_WEB_UI=true. The web build takes its
+    early return on that flag, so it is not stubbed. The build-info writer (it writes into the
+    source tree) and setuptools' base ``run`` are. The example and script copies are real."""
     module = _load_setup_module()
     if not (Path(module._REPO_ROOT) / "web" / "src" / "spaces").is_dir():
         pytest.skip("web/src/spaces is not in this checkout")
     monkeypatch.setenv("OMNIGENT_SKIP_WEB_UI", "true")
     base = module._GenerateBuildInfo.__mro__[1]
     monkeypatch.setattr(base, "run", lambda self: None, raising=False)
-    monkeypatch.setattr(module._GenerateBuildInfo, "_build_web_ui", lambda self: None)
     monkeypatch.setattr(module._GenerateBuildInfo, "_write_build_info", lambda self: None)
     build = module._GenerateBuildInfo.__new__(module._GenerateBuildInfo)
     build.build_lib = str(tmp_path)
