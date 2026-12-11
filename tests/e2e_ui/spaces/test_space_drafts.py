@@ -39,6 +39,9 @@ def test_an_unbuilt_space_survives_leaving_and_reloading_until_it_is_discarded(
     [space] = _spaces(base)
     name = space["name"]
     row = page.get_by_test_id("spaces-list").get_by_test_id("space-row")
+    # Build opens New session only after its create returns, which can be after the
+    # server already lists the draft; leaving earlier is undone by that navigation.
+    expect(page.get_by_test_id("space-new-session-panel")).to_be_visible(timeout=_UI_MS)
 
     # Leaving New session in the app keeps the space: it is still there, as a draft.
     page.get_by_test_id("spaces-nav").click()

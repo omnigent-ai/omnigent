@@ -4850,6 +4850,25 @@ describe("chatStore — submitApproval", () => {
     });
   });
 
+  it("keeps a verdict the server didn't take, with why, so its card can retry it", async () => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_retry")] });
+
+    fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")));
+    await useChatStore.getState().submitApproval("elic_retry", "accept");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      response: null,
+      sendFailure: { reason: "offline", action: "accept" },
+    });
+
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 403 }));
+    await useChatStore.getState().submitApproval("elic_retry", "decline");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "forbidden", action: "decline" },
+    });
+  });
+
   it("keeps an AskUserQuestion draft until the server accepts the verdict", async () => {
     useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_ask")] });
     saveRegionDraft("elic_ask");

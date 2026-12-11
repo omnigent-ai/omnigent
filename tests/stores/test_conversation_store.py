@@ -10652,7 +10652,7 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_failed", [False, True])
-async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creation(
+async def test_live_family_limit_cleans_up_rejected_creation(
     conversation_store, monkeypatch, cleanup_failed, caplog
 ):
     from omnigent.errors import OmnigentError
@@ -10664,7 +10664,6 @@ async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creat
     for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
         member = store.create_conversation()
         store.add_new_sibling(source.id, member.id, user_id="alice")
-        store.update_conversation(member.id, archived=True)
     retained = {member.id for member in store.get_session_family(source.id)}
     assert len(retained) == MAX_SESSION_FAMILY_MEMBERS
     rejected = store.create_conversation()
@@ -10675,7 +10674,7 @@ async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creat
             raise RuntimeError("cleanup database unavailable")
 
         monkeypatch.setattr(store, "delete_conversation", fail_cleanup)
-    with pytest.raises(OmnigentError, match=f"up to {MAX_SESSION_FAMILY_MEMBERS}"):
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
         await complete_sibling_creation(store, source.id, rejected.id, user_id="alice")
     if cleanup_failed:
         assert "Failed to discard rejected sibling" in caplog.text
@@ -10685,11 +10684,61 @@ async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creat
     assert {member.id for member in store.get_session_family(source.id)} == retained
 
 
+@pytest.mark.parametrize("collision", [False, True], ids=["key-member", "fresh-key"])
+def test_full_family_protects_its_key_member_and_source(conversation_store, collision):
+    # A fresh family key does not identify its starter, so archive order must decide.
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+    )
+
+    store = conversation_store
+    root = store.create_conversation()
+    if collision:
+        old_peer = store.create_conversation()
+        store.add_new_sibling(root.id, old_peer.id, user_id="alice")
+        store.set_session_nest(root.id, None, user_id="alice")
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation()
+        store.add_new_sibling(root.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    live_source, archived_worker = workers[:2]
+    for session_id, stamp in ((root.id, "100"), (archived_worker, "200")):
+        store.update_conversation(session_id, archived=True)
+        store.set_labels(session_id, {ARCHIVED_AT_LABEL_KEY: stamp})
+
+    admitted = store.create_conversation()
+    store.add_new_sibling(live_source, admitted.id, user_id="alice")
+
+    members = {member.id for member in store.get_session_family(live_source)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert live_source in members and admitted.id in members
+    if collision:
+        family_key = store.get_conversation(live_source).family_id
+        assert family_key != root.id
+        assert root.id not in members and archived_worker in members
+        assert store.get_conversation(root.id).family_id is None
+        next_member = store.create_conversation()
+        store.add_new_sibling(live_source, next_member.id, user_id="alice")
+        members = {member.id for member in store.get_session_family(live_source)}
+        assert live_source in members and next_member.id in members
+        assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    else:
+        assert root.id in members
+    assert archived_worker not in members
+    assert store.get_conversation(root.id).archived
+    departed = store.get_conversation(archived_worker)
+    assert departed.archived and departed.family_id is None
+
+
 @pytest.mark.parametrize(
-    "split_database,retry_from_member", [(False, False), (True, False), (True, True)]
+    "split_database,retry_from_member,failure_boundary",
+    [(False, False, None), (True, False, None), (True, True, None)]
+    + [(True, False, boundary) for boundary in ("pin-clear", "membership", "labels", "marker")],
 )
 def test_failed_family_membership_preserves_source_pin(
-    tmp_path, monkeypatch, split_database, retry_from_member
+    tmp_path, monkeypatch, split_database, retry_from_member, failure_boundary
 ):
     import asyncio
 
@@ -10707,6 +10756,85 @@ def test_failed_family_membership_preserves_source_pin(
     source = store.create_conversation()
     target = store.create_conversation()
     store.set_labels(source.id, {pinned_label_key("alice"): "123"})
+    if failure_boundary is not None:
+        # Faults at real commit boundaries must never strand a detached worker's actor pin.
+        from sqlalchemy import select
+
+        from omnigent.db import current_query_name
+        from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+        from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+        workers = []
+        for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+            worker = store.create_conversation()
+            store.add_new_sibling(source.id, worker.id, user_id="alice")
+            workers.append(worker.id)
+        archived_id = workers[-1]
+        store.update_conversation(archived_id, archived=True)
+        key = family_pinned_label_key("alice")
+        pin_before_metadata = []
+        ap_commits = 0
+        failed = False
+
+        def fail_commit(connection):
+            nonlocal ap_commits, failed
+            if failed:
+                return
+            name = current_query_name() or ""
+            boundary = None
+            if connection.engine is store._conv_engine and name.endswith(
+                ".accept_sandbox_profile"
+            ):
+                ap_commits += 1
+                boundary = "pin-clear" if ap_commits == 1 else "labels"
+                if ap_commits == 1:
+                    pin_before_metadata.append(
+                        connection.scalar(
+                            select(SqlConversationLabel.value).where(
+                                SqlConversationLabel.workspace_id == current_workspace_id(),
+                                SqlConversationLabel.conversation_id == archived_id,
+                                SqlConversationLabel.key == key,
+                            )
+                        )
+                    )
+            elif connection.engine is store._engine:
+                if name.endswith(".create_sibling_membership"):
+                    boundary = "membership"
+                elif name.endswith(".copy_sibling_labels"):
+                    boundary = "marker"
+            if boundary == failure_boundary:
+                failed = True
+                raise RuntimeError("injected commit failure")
+
+        for engine in (store._engine, store._conv_engine):
+            event.listen(engine, "commit", fail_commit)
+        try:
+            with pytest.raises(RuntimeError, match="injected commit failure"):
+                asyncio.run(
+                    complete_sibling_creation(store, source.id, target.id, user_id="alice")
+                )
+        finally:
+            for engine in (store._engine, store._conv_engine):
+                event.remove(engine, "commit", fail_commit)
+        assert pin_before_metadata == [None]
+        saved = store.get_conversation(archived_id)
+        assert saved.archived
+        assert saved.family_id == (
+            source.id if failure_boundary in ("pin-clear", "membership") else None
+        )
+        assert (key in saved.labels) == (failure_boundary == "pin-clear")
+        assert store.get_conversation(target.id) is None
+        retry = store.create_conversation()
+        store.add_new_sibling(source.id, retry.id, user_id="alice")
+        saved = store.get_conversation(archived_id)
+        assert saved.family_id is None and key not in saved.labels
+        assert store.get_conversation(retry.id).family_id == source.id
+        store.update_conversation(archived_id, archived=False)
+        assert archived_id not in {
+            row.id for row in store.list_conversations(pinned=True, pinned_owner="alice").data
+        }
+        return
+
     original = store._session_immediate
 
     @contextmanager

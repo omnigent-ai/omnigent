@@ -23,6 +23,8 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
+    HostDiskVolume,
     HostFsRequestFrame,
     HostFsResultFrame,
     HostFsWriteFrame,
@@ -3238,3 +3240,93 @@ def test_recovery_request_round_trip_and_legacy_hello_default() -> None:
     assert hello.recover_interrupted_sessions is False
     hello.recover_interrupted_sessions = True
     assert decode_host_frame(encode_host_frame(hello)).recover_interrupted_sessions is True
+
+
+@pytest.mark.parametrize(
+    ("free_bytes", "total_bytes"),
+    [
+        (0, 2**63),
+        (2**63, 2**63),
+        (0, 10**400),
+        (10**400, 10**400),
+        (True, 100),
+        (0, True),
+        (1.0, 100),
+        (0, 100.0),
+    ],
+)
+def test_disk_status_rejects_out_of_range_byte_counts(free_bytes, total_bytes) -> None:
+    # This regression grid guards malformed sizes that can break the owner's host API reads.
+    payload = {
+        "kind": "host.disk_status",
+        "volumes": [{"path": "/workspace", "free_bytes": free_bytes, "total_bytes": total_bytes}],
+    }
+    with pytest.raises(ValueError):
+        decode_host_frame(json.dumps(payload))
+
+
+def test_disk_status_accepts_maximum_int64_byte_counts() -> None:
+    # The valid upper boundary must remain accepted alongside the rejection grid.
+    valid = HostDiskStatusFrame(
+        volumes=[HostDiskVolume(path="/workspace", free_bytes=2**63 - 1, total_bytes=2**63 - 1)]
+    )
+    assert decode_host_frame(encode_host_frame(valid)) == valid
+
+
+def test_chrome_profile_setup_settings_frame_round_trips() -> None:
+    from omnigent.host.frames import (
+        CAP_CHROME_PROFILE_SETUP,
+        HOST_CAPABILITIES,
+        HostChromeProfileSetupSettingsFrame,
+    )
+
+    frame = HostChromeProfileSetupSettingsFrame(
+        profile_setup={
+            "setup_start_url": "https://sso.example.com/start",
+            "needs_setup_patterns": [r"https://sso\.example\.com/signin.*"],
+        }
+    )
+
+    assert CAP_CHROME_PROFILE_SETUP in HOST_CAPABILITIES
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    with pytest.raises(ValueError, match="profile_setup"):
+        decode_host_frame(json.dumps({"kind": "host.chrome_profile_setup_settings"}))
+
+
+@pytest.mark.parametrize(
+    "frame_factory",
+    [
+        lambda frames: frames.HostChromeProfileSetupFrame(
+            request_id="r1", setup_id="s1", session_id="conv_abc123"
+        ),
+        lambda frames: frames.HostChromeProfileSetupResultFrame(
+            request_id="r1", status="already_running", setup_id="s0"
+        ),
+        lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1", setup_id="s1"),
+        lambda frames: frames.HostChromeProfileSetupCancelResultFrame(
+            request_id="r1", status="not_found", error="no such setup"
+        ),
+        lambda frames: frames.HostChromeProfileSetupCompletedFrame(
+            setup_id="s1", success=False, reason="abandoned", message="Browser setup stopped."
+        ),
+        lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupStatusFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupStatusResultFrame(
+            request_id="r1",
+            status="ok",
+            state="setup_failed",
+            started_by_session="conv_1",
+            message="Browser setup was cancelled.",
+            setup_completed_at="2026-01-01T00:00:00+00:00",
+        ),
+        lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
+        lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),
+    ],
+)
+def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., object]) -> None:
+    from omnigent.host import frames
+
+    frame = frame_factory(frames)
+
+    assert frames.CAP_CHROME_PROFILE_SETUP_FLOW in frames.HOST_CAPABILITIES
+    assert frames.decode_host_frame(frames.encode_host_frame(frame)) == frame  # type: ignore[arg-type]

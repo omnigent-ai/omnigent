@@ -25,7 +25,6 @@ from omnigent.runner.session_prs import PullRequestRef
 MAX_REVIEWERS = 20
 MAX_COMPLETIONS = 10
 _SEARCH_OPERATORS = frozenset({"AND", "OR", "NOT"})
-_UNKNOWN_HOST = "Sign in to this GitHub host with gh before searching it"
 _UNREADABLE = "GitHub couldn't answer this search. Try again."
 MAX_BRANCH_PULL_REQUESTS = 20
 # GitHub's owner and repository names; anything else would change the REST path.
@@ -43,7 +42,7 @@ def _searching(root: str, reference: PullRequestRef) -> Iterator[str | None]:
     search runs as gh's active account, as the reviewer picker's read does.
     """
     if not github._known_github_host(reference.host):
-        raise PullRequestError(_UNKNOWN_HOST)
+        raise PullRequestError(github.unknown_github_host_message(reference.host))
     with github._gh_deadline_scope(time.monotonic() + github._PR_EDIT_REQUEST_SECONDS):
         yield github._pr_token(root, reference)
 

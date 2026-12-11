@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import FormParserError
 from starlette.datastructures import FormData, UploadFile
+from starlette.responses import JSONResponse
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files
@@ -30,7 +31,7 @@ from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.helpers import (
-    FILE_CONTENT_CACHE_CONTROL,
+    FACTORY_FILE_CONTENT_CACHE_CONTROL,
     _attachment_disposition,
     _file_content_etag,
     _if_none_match_matches,
@@ -61,6 +62,7 @@ class LinkEdit(BaseModel):
 
 
 class LinkCreate(LinkEdit):
+    replace_id: str | None = Field(default=None, max_length=64)
     ticket_id: str | None = Field(default=None, max_length=64)
     folder: str | None = Field(default=None, max_length=file_folders.FOLDER_PATH_MAX_CHARS)
 
@@ -128,7 +130,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         # Multipart bodies are CORS-safelisted, so a cross-site page could post one.
         require_trusted_origin(request)
         try:
-            async with request.form(max_files=1, max_fields=3) as form:
+            async with request.form(max_files=1, max_fields=4) as form:
                 sent = form.get("file")
                 if not isinstance(sent, UploadFile) or not sent.filename:
                     raise OmnigentError(
@@ -147,6 +149,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 new = files.Upload(sent.filename, sent.content_type, content)
                 title, description = _form_text(form, "title"), _form_text(form, "description")
                 folder = _form_text(form, "folder")
+                replace_id = _form_text(form, "replace_id")
         except FormParserError as exc:
             raise OmnigentError(
                 "Malformed multipart upload", code=ErrorCode.INVALID_INPUT
@@ -160,6 +163,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
             description=description,
             ticket_id=ticket_id,
             folder=folder,
+            replace_id=replace_id,
         )
 
     @router.post(files_path, status_code=201)
@@ -240,11 +244,23 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 "A saved link has no downloadable content", code=ErrorCode.INVALID_INPUT
             )
         etag = _file_content_etag(stored.blob_key or stored.id)
-        cached = {"ETag": etag, "Cache-Control": FILE_CONTENT_CACHE_CONTROL}
+        cached = {"ETag": etag, "Cache-Control": FACTORY_FILE_CONTENT_CACHE_CONTROL}
         if _if_none_match_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=cached)
-        factory = factory_for(request, caller.project.user_id)
-        content = await asyncio.to_thread(files.file_bytes, factory, stored)
+        try:
+            stored, content = await run(request, caller, files.read_file, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.STORAGE_UNAVAILABLE:
+                raise
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"code": exc.code, "message": exc.message}},
+                headers={"Retry-After": "1"},
+            )
+        etag = _file_content_etag(stored.blob_key or stored.id)
+        cached["ETag"] = etag
+        if _if_none_match_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=cached)
         return Response(
             content=content,
             media_type=stored.content_type or "application/octet-stream",

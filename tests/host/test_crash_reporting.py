@@ -75,6 +75,17 @@ def test_exit_events_never_carry_url_credentials(
         assert "synthetic-password" not in json.dumps(record_to_row(record, "host"))
 
 
+def test_host_started_reports_how_long_the_process_took_to_start(
+    fresh_hooks: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=cr.__name__)
+
+    cr.log_host_started()
+
+    (started,) = _events(caplog, cr.HOST_STARTED_EVENT)
+    assert started.attributes["process_age_ms"] >= 0  # type: ignore[attr-defined]
+
+
 _CREDENTIAL_URL = "https://synthetic-user:synthetic-password@example.invalid/login"
 
 
@@ -262,9 +273,11 @@ def _exit_rows(rows_path: Path) -> list[dict[str, object]]:
 def test_stop_signal_reaches_sink_then_dies_by_signal(tmp_path: Path, signum: int) -> None:
     rows_path = tmp_path / "rows.jsonl"
     marker = tmp_path / "hangup"
+    stopped = tmp_path / "stopped"
     proc = _run_child(
         f"""
         cr.set_hangup_callback(lambda: open({str(marker)!r}, "w").close())
+        cr.set_signal_exit_callback(lambda: open({str(stopped)!r}, "w").close())
         cr.install_host_signal_handlers()
         print("ready", flush=True)
         while True:
@@ -285,6 +298,8 @@ def test_stop_signal_reaches_sink_then_dies_by_signal(tmp_path: Path, signum: in
     assert proc.returncode == -signum
     # A terminal hangup lets runners finish their turns first; a stop does not.
     assert marker.exists() is (signum == signal.SIGHUP)
+    # Either signal stops what the host owns, such as its Chrome.
+    assert stopped.exists()
     (row,) = _exit_rows(rows_path)
     attrs = row["attributes"]
     assert isinstance(attrs, dict)

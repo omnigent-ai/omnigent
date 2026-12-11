@@ -88,5 +88,6 @@ Viewers can read, while Editors can explicitly rebuild recorded PR lists and spe
 - Saving definitions requires the saved base revision. Conflicts and failed
   reloads keep the draft; copy changes before **Discard draft and reload**.
   Unreadable saved definitions are preserved and cannot be replaced by the UI.
-  Spend retains its existing toolbar action. Highlights and spend read refusals
-  persist across window changes; a build-only 403 does not revoke readable snapshots.
+  Spend opens from the project title row on desktop and the board controls row
+  on phones. Highlights and spend read refusals persist across window changes;
+  a build-only 403 does not revoke readable snapshots.

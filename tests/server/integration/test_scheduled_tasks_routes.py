@@ -1947,6 +1947,22 @@ async def test_create_files_runs_into_an_owned_project(
             "/v1/scheduled-tasks", json=_create_body(project_id=project_id), headers=_headers()
         )
         assert resp.status_code == 404, resp.text
+    # Sharing a Factory board does not authorize attaching the owner's source automation.
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        bobs, actor_user_id="bob@example.com", changes={"enabled": True}
+    )
+    project = SqlAlchemyProjectStore(db_uri).get(bobs, user_id="bob@example.com")
+    assert project is not None
+    shares = SqlProjectShareProvider(db_uri)
+    shares.grant(project, "alice@example.com", LEVEL_MANAGE, actor="bob@example.com")
+    assert shares.level(project, "alice@example.com") == LEVEL_MANAGE
+    shared = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(project_id=bobs), headers=_headers()
+    )
+    assert shared.status_code == 404, shared.text
     # Names are resolved by the client through the projects API, not here.
     by_name = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(project_name="mine"), headers=_headers()

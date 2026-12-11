@@ -9,6 +9,7 @@ import {
   screen,
   within,
 } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENTER_KEY, ESC_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
@@ -2885,6 +2886,170 @@ describe("question custom selection and editing", () => {
       });
     },
   );
+});
+
+describe("ApprovalCard — answers that didn't reach the server", () => {
+  const framework = {
+    id: "framework",
+    question: "Which framework?",
+    multiSelect: false,
+    options: [{ label: "React" }, { label: "Vue" }],
+  };
+  const approvalCard = (props: Partial<ComponentProps<typeof ApprovalCard>> = {}) => (
+    <ApprovalCard
+      elicitationId="elic_x"
+      message="Approve running rm -rf /tmp/cache?"
+      phase="tool_call"
+      policyName="approve_shell_commands"
+      contentPreview="rm -rf /tmp/cache"
+      requestedSchema={{}}
+      status="pending"
+      response={null}
+      {...props}
+    />
+  );
+
+  it("gives a read-only viewer no answer controls, and keeps the request readable", () => {
+    render(approvalCard({ answerable: false }));
+
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
+    expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
+  });
+
+  it("shows a read-only viewer a question and its options without inputs or Submit", () => {
+    render(
+      approvalCard({
+        elicitationId: "elic_ro_q",
+        message: "Pick one",
+        answerable: false,
+        askUserQuestion: { questions: [framework] },
+      }),
+    );
+
+    const questions = screen.getByTestId("approval-card-questions");
+    expect(within(questions).getByText("Which framework?")).toBeInTheDocument();
+    expect(within(questions).getByText("React")).toBeInTheDocument();
+    expect(within(questions).getByText("Vue")).toBeInTheDocument();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByRole("button", { name: /submit|cancel/i })).toBeNull();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+  });
+
+  it("says a send failed offline and resends the same verdict on Retry", () => {
+    const onSubmit = vi.fn();
+    render(approvalCard({ onSubmit, sendFailure: { reason: "offline", action: "accept" } }));
+
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. You're offline.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("elic_x", "accept", undefined, undefined);
+  });
+
+  it("says a send failed for another reason, and offers Retry", () => {
+    render(
+      approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "failed", action: "decline" } }),
+    );
+
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. Couldn't send.",
+    );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("treats a refused send as read-only, with no Retry, and keeps the request readable", () => {
+    render(
+      approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
+    );
+
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
+    expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
+  });
+
+  it("keeps the chosen answer in the question form when its send fails", () => {
+    const onSubmit = vi.fn();
+    const question = (sendFailure: ComponentProps<typeof ApprovalCard>["sendFailure"]) =>
+      approvalCard({
+        elicitationId: "elic_q",
+        message: "Pick one",
+        askUserQuestion: { questions: [framework] },
+        onSubmit,
+        sendFailure,
+      });
+    const { rerender } = render(question(null));
+    fireEvent.click(screen.getByLabelText("Vue"));
+
+    rerender(question({ reason: "offline", action: "accept", content: { framework: "Vue" } }));
+    expect(screen.getByLabelText("Vue")).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(
+      "elic_q",
+      "accept",
+      { framework: "Vue" },
+      undefined,
+    );
+  });
+});
+
+describe("ApprovalCard — unconfirmed native delivery and answers that didn't reach the server", () => {
+  const unconfirmed = {
+    state: "unconfirmed" as const,
+    attempt: "retry-1",
+    action: "accept" as const,
+  };
+  const nativeCard = (props: Partial<ComponentProps<typeof ApprovalCard>> = {}) => (
+    <ApprovalCard
+      elicitationId="elic_native"
+      message="Approve running rm -rf /tmp/cache?"
+      phase="tool_call"
+      policyName="approve_shell_commands"
+      contentPreview="rm -rf /tmp/cache"
+      requestedSchema={{}}
+      status="pending"
+      response={null}
+      nativeDelivery={unconfirmed}
+      {...props}
+    />
+  );
+
+  it("gives a read-only viewer no retry for an unconfirmed native delivery, and keeps the request readable", () => {
+    render(nativeCard({ answerable: false }));
+
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /retry sending/i })).toBeNull();
+  });
+
+  it("treats a forbidden retry of an unconfirmed native delivery as read-only", () => {
+    render(
+      nativeCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
+    );
+
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+  });
+
+  it("shows the offline notice on an unconfirmed native delivery, with one Retry that resends the verdict", () => {
+    const onSubmit = vi.fn();
+    render(nativeCard({ onSubmit, sendFailure: { reason: "offline", action: "accept" } }));
+
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. You're offline.",
+    );
+    // The native retry is the only retry control, so the notice adds no second one.
+    expect(screen.getAllByRole("button", { name: /retry/i })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Retry sending approval" }));
+    // The native retry carries the delivery attempt, as every native verdict does.
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("elic_native", "accept", undefined, {
+      native_delivery_attempt: "retry-1",
+    });
+  });
 });
 
 describe("ApprovalCard — shell command and working directory", () => {

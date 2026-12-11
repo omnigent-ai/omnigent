@@ -557,6 +557,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         NOTIFICATION_BATCH_PENDING,
         NOTIFICATION_PENDING,
         NOTIFICATION_QUEUED,
+        NOTIFICATION_ROUTER_PENDING,
         EventActor,
         notification_batch,
     )
@@ -689,9 +690,11 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         )
         assert through_interface is not None
         await worker.run_pass()
+        unanswered = delivered[-1]
+        # An unanswered router delivery retains its retryable claim, excluding a new pair.
         assert (
             factory.tickets.notification_event(through_interface).notification_state
-            == NOTIFICATION_PENDING
+            == NOTIFICATION_ROUTER_PENDING
         )
         outcome[0] = True
         retry_interface = FactoryNotifications(
@@ -702,6 +705,10 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             factory.tickets.notification_event(through_interface).notification_state
             == NOTIFICATION_QUEUED
         )
+        assert delivered[-1] == unanswered
+        accepted = list(delivered)
+        await retry_interface.run_pass()
+        assert delivered == accepted
 
         # Keep the adapter's retry contract here; real capacity is tested at the service layer.
         app.state.turn_delivery = default_delivery

@@ -2635,7 +2635,10 @@ export interface ProjectSummary {
  * dual-reads first-class projects (with id, incl. empty ones) and legacy
  * label-projects (id=null), unioned by name and sorted.
  */
-export function useProjects({ enabled = true }: { enabled?: boolean } = {}) {
+export function useProjects({
+  enabled = true,
+  subscribed = true,
+}: { enabled?: boolean; subscribed?: boolean } = {}) {
   return useQuery<ProjectSummary[]>({
     queryKey: ["projects"],
     queryFn: async ({ signal }) => {
@@ -2648,6 +2651,7 @@ export function useProjects({ enabled = true }: { enabled?: boolean } = {}) {
     // that handled the write, so this poll picks up projects made elsewhere.
     refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
     enabled,
+    subscribed,
   });
 }
 
@@ -3397,8 +3401,15 @@ export function useDeleteProject() {
 export function useCreateProject() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ name, config }: { name: string; config?: ProjectConfig }) =>
-      apiCreateProject(name, config),
+    mutationFn: ({
+      name,
+      config,
+      factoryEnabled = false,
+    }: {
+      name: string;
+      config?: ProjectConfig;
+      factoryEnabled?: boolean;
+    }) => apiCreateProject(name, config, factoryEnabled),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },

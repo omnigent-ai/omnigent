@@ -23,6 +23,8 @@ from omnigent.planes.api import (
     SessionEventsRequest,
     TurnDeliveryReply,
     TurnDeliveryRequest,
+    WithdrawForwardsReply,
+    WithdrawForwardsRequest,
 )
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
@@ -115,7 +117,9 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if inputs is None:
                 return _error(503, "retry", "Turn delivery is unavailable")
             try:
-                conv = await asyncio.to_thread(inputs.conversations.get_conversation, session_id)
+                conv = await asyncio.to_thread(
+                    inputs.conversations.get_conversation, session_id, label_keys=body.label_keys
+                )
                 if (
                     conv is None
                     or conv.archived
@@ -137,6 +141,8 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     user_id=body.user_id,
                     stable_id=body.stable_id,
                     automatic=body.automatic,
+                    label_keys=body.label_keys,
+                    delivery_claim=body.delivery_claim,
                 )
             except OmnigentError as exc:
                 if exc.code == ErrorCode.CONFLICT:
@@ -147,6 +153,23 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if result is False:
                 return _error(404, "gone", "Session cannot accept this turn")
             return TurnDeliveryReply(result=result)
+
+    @app.post("/internal/v1/turns/withdraw-forwards")
+    async def withdraw_forwards(body: WithdrawForwardsRequest) -> Any:
+        from omnigent.planes.inprocess import withdraw_link_forwards
+
+        with workspace_scope(body.workspace_id):
+            if not factory_may_be_enabled(session_app.state.feature_flags):
+                return _error(404, "gone", "Factory delivery is disabled")
+            inputs = session_inputs(session_app)
+            if inputs is None:
+                return _error(503, "retry", "Turn delivery is unavailable")
+            dropped = await withdraw_link_forwards(
+                inputs, body.session_id, body.project_id, body.binding_id
+            )
+            if dropped is None:
+                return _error(404, "gone", "Session is not in this project")
+            return WithdrawForwardsReply(dropped=dropped)
 
     @app.post("/internal/v1/role-sessions")
     async def role_session(request: Request, body: RoleSessionRequest) -> Any:

@@ -20,6 +20,7 @@ const WORKSPACE_PANEL_TABS: readonly DefaultWorkspaceTab[] = [
 const RAIL_TABS: readonly RightRailTab[] = [
   ...WORKSPACE_PANEL_TABS,
   "browser",
+  "chrome-browser",
   "sidechat",
   "content-search",
   "space",
@@ -44,6 +45,8 @@ export interface SessionWorkspaceState {
   selectedTerminalKey?: string | null;
   openBrowsers?: string[];
   selectedBrowserId?: string | null;
+  /** Whether the Chrome browser tab is open in the rail's tab strip. */
+  chromeBrowserOpen?: boolean;
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
   browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
@@ -219,6 +222,9 @@ function sanitize(entry: unknown): SessionWorkspaceState {
     state.selectedTerminalKey = record.selectedTerminalKey;
   }
   if (Array.isArray(record.openBrowsers)) state.openBrowsers = uniqueIds(record.openBrowsers);
+  if (typeof record.chromeBrowserOpen === "boolean") {
+    state.chromeBrowserOpen = record.chromeBrowserOpen;
+  }
   if (record.selectedBrowserId === null || typeof record.selectedBrowserId === "string") {
     state.selectedBrowserId = record.selectedBrowserId;
   }

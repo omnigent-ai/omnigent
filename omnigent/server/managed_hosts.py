@@ -213,7 +213,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -4933,16 +4933,29 @@ async def _wait_for_host_online(
     :raises HTTPException: 502 when the host does not come online
         within :data:`MANAGED_HOST_ONLINE_TIMEOUT_S`.
     """
+    from omnigent.server.routes._sessions.common import get_server_host_registry
+
+    registry = get_server_host_registry()
     deadline = time.monotonic() + MANAGED_HOST_ONLINE_TIMEOUT_S
     while time.monotonic() < deadline:
-        if observed_after is None:
-            if await asyncio.to_thread(host_store.is_online, host_id):
-                return
-        else:
-            host = await asyncio.to_thread(host_store.get_host, host_id)
-            if host is not None and host_is_live(host) and host.updated_at > observed_after:
-                return
-        await asyncio.sleep(_ONLINE_POLL_INTERVAL_S)
+        # A tunnel landing on this replica wakes the wait at once; the DB poll
+        # still covers tunnels that land on another replica.
+        with (
+            registry.registration_signal(host_id) if registry is not None else nullcontext()
+        ) as registered:
+            if observed_after is None:
+                if await asyncio.to_thread(host_store.is_online, host_id):
+                    return
+            else:
+                host = await asyncio.to_thread(host_store.get_host, host_id)
+                if host is not None and host_is_live(host) and host.updated_at > observed_after:
+                    return
+            if registered is None:
+                await asyncio.sleep(_ONLINE_POLL_INTERVAL_S)
+            else:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(_ONLINE_POLL_INTERVAL_S):
+                        await registered.wait()
     raise HTTPException(
         status_code=502,
         detail=(

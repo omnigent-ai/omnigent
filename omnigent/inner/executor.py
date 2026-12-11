@@ -124,7 +124,8 @@ class ExecutorWait(ExecutorEvent):
 
     Yield after each successful prerequisite check to refresh only the idle
     watchdog. This is neither model progress nor user-visible output, and must
-    not extend the absolute turn limit or acknowledge delivery.
+    not extend the absolute turn limit or acknowledge delivery. The next turn
+    heartbeat reports the input held, so the server's receipt deadline waits.
     """
 
 

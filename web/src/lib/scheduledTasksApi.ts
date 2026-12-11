@@ -787,6 +787,27 @@ export async function reportLocalTimezone(): Promise<void> {
   }
 }
 
+/** Read the stored Factory marker even if the editable template body has changed. */
+export function factoryWatcherTarget(
+  prompt: string | undefined,
+): { projectId: string; bindingId: string } | null {
+  const header = /^<!-- omnigent-trigger v1 ([^\n]*) -->\n/.exec(prompt ?? "");
+  if (!header) return null;
+  try {
+    const config = JSON.parse(header[1]);
+    const target = config?.factoryTarget;
+    return config?.source === "slack" &&
+      typeof target?.projectId === "string" &&
+      /^[0-9a-f]{32}$/.test(target.projectId) &&
+      typeof target?.bindingId === "string" &&
+      /^[0-9a-f]{32}$/.test(target.bindingId)
+      ? { projectId: target.projectId, bindingId: target.bindingId }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Update mutable fields of a task (pause/reactivate/rename/reschedule). Only
  * the keys present in `input` are sent, matching the server's

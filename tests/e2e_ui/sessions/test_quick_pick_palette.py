@@ -556,7 +556,7 @@ def test_quick_pick_deletes_the_project_a_new_session_starts_in(
 def test_quick_pick_switches_the_session_lists_display(
     request: pytest.FixtureRequest, seeded_session_pair: tuple[str, str, str]
 ) -> None:
-    """⌘K's Session List: Display lists archived sessions, as the filter menu's choice does."""
+    """⌘K's Session List: Archived lists archived sessions, as the filter menu's choice does."""
     base_url, open_id, archived_id = seeded_session_pair
     patch_session(base_url, archived_id, title="Heron archive", archived=True)
     page: Page = request.getfixturevalue("page")
@@ -568,8 +568,8 @@ def test_quick_pick_switches_the_session_lists_display(
     )
     expect(archived_row).to_have_count(0)
 
-    run_palette_command(page, "session list display", "Session List: Display")
-    page.get_by_role("dialog").get_by_role("option", name="Archived sessions").click()
+    run_palette_command(page, "session list archived", "Session List: Archived")
+    page.get_by_role("dialog").get_by_role("option", name="On", exact=True).click()
     expect(archived_row.first).to_be_visible(timeout=10_000)
 
 

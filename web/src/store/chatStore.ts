@@ -56,6 +56,7 @@ import type {
   UserMessageBlock,
 } from "@/lib/blocks";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
+import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
   itemIdsShownBy,
@@ -4188,8 +4189,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...b,
                 nativeDelivery: { ...b.nativeDelivery, state: "sending", action },
                 response: responseValue,
+                sendFailure: null,
               }
-            : { ...b, status: "responded", response: responseValue }
+            : { ...b, status: "responded", response: responseValue, sendFailure: null }
           : b,
       ),
     }));
@@ -4224,16 +4226,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
-    } catch {
+    } catch (error) {
       cancelLocalElicitationResolution(elicitationId, holdToken);
-      // Roll back to pending so the user can retry. Surfacing the
-      // error is a future affordance — for now, the buttons
-      // reappear and the user can try again.
+      // Back to pending with the verdict kept, so the card can say it wasn't sent and offer Retry.
       //
       // Targets the conversation whose card this is: the approval POST can
       // outlive a switch away, and rolling back the VISIBLE conversation would
       // reopen an unrelated chat's card while leaving this one wrongly
       // answered.
+      const sendFailure: ApprovalSendFailure = {
+        reason: approvalSendFailureReason(error),
+        action,
+        ...(content === undefined ? {} : { content }),
+        ...(meta === undefined ? {} : { meta }),
+      };
       write((s) => ({
         blocks: s.blocks.map((b) =>
           b.type === "elicitation" &&
@@ -4243,6 +4249,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...b,
                 status: "pending",
                 response: null,
+                sendFailure,
                 ...(b.nativeDelivery ? { nativeDelivery: originalBlock?.nativeDelivery } : {}),
               }
             : b,

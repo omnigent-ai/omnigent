@@ -181,10 +181,14 @@ function startKeeper({
   const requests: { action: string; params: unknown; writesBefore: number }[] = [];
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
+      pendingInput.listener?.(
+        sessionIds.map((sessionId) => ({ sessionId })),
+        { answeredSessionIds },
+      ),
   };
   const client = {
     context: {
@@ -201,7 +205,12 @@ function startKeeper({
     navigation: { openSession: () => Promise.resolve({ opened: true }) },
     sessions: {
       canList: true,
-      onPendingInputChange: (listener: (items: { sessionId: string }[]) => void) => {
+      onPendingInputChange: (
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
+      ) => {
         pendingInput.listener = listener;
         return () => undefined;
       },

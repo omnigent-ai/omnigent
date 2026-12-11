@@ -25,6 +25,8 @@ from omnigent.planes.api import (
     SessionEventsUnsupported,
     TurnDeliveryReply,
     TurnDeliveryRequest,
+    WithdrawForwardsReply,
+    WithdrawForwardsRequest,
 )
 from omnigent.runtime.telemetry import telemetry_guarded
 
@@ -135,6 +137,44 @@ class HttpTurnDelivery(_HttpPlaneClient):
         except TimeoutError:
             return None
         return None
+
+    async def withdraw_forwards(
+        self, session_id: str, workspace_id: int, project_id: str, binding_id: str
+    ) -> int:
+        """Ask the session plane to drop queued forwards; ``0`` from one that predates it.
+
+        :raises RuntimeError: When the session plane refuses or can't be reached.
+        """
+        if self._clock() < self._auth_retry_at:
+            raise RuntimeError("Plane requests are paused after authentication failed")
+        request = WithdrawForwardsRequest(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            session_id=session_id,
+            binding_id=binding_id,
+        )
+        async with asyncio.timeout(5):
+            response = await self._client.post(
+                "/internal/v1/turns/withdraw-forwards", json=request.model_dump()
+            )
+        if response.status_code in (401, 403):
+            self._auth_retry_at = self._clock() + 60.0
+            _logger.error("Plane authentication failed; turn delivery paused for 60 seconds")
+            raise RuntimeError("Plane authentication failed")
+        if response.status_code == 200:
+            try:
+                return WithdrawForwardsReply.model_validate(response.json()).dropped
+            except (ValueError, ValidationError) as exc:
+                raise RuntimeError("Invalid reply to withdrawing queued forwards") from exc
+        if response.status_code in (404, 405) and response.headers.get(PLANE_API_HEADER):
+            try:
+                code = PlaneError.model_validate(response.json()).code
+            except (ValueError, ValidationError):
+                code = None
+            if response.status_code == 405 or code != "gone":
+                _logger.warning("The session plane can't withdraw queued forwards; skipped")
+            return 0
+        raise RuntimeError(f"Withdrawing queued forwards was refused ({response.status_code})")
 
 
 class HttpRoleSessions(_HttpPlaneClient):

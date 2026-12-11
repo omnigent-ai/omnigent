@@ -1,15 +1,22 @@
 /**
- * A space's link (`/space/:spaceId`). It replaces itself with the space filling the screen
- * where it opens (`?space=`), keeping the sidebar for an open from inside Omnigent and closing it
- * for a link opened fresh.
+ * A space's link (`/space/:spaceId`). Opening it fresh in a new tab fills the screen and collapses
+ * the sidebar; opening it from inside Omnigent restores its last full-screen mode (default full
+ * screen) and leaves the sidebar as it is.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
-import { beginSpaceOpening, endSpaceOpening, withSpaceFullScreen } from "@/lib/spaceRailTabs";
+import {
+  beginSpaceOpening,
+  endSpaceOpening,
+  rememberSpaceFullScreen,
+  spaceOpensFullScreen,
+  withSpaceFullScreen,
+} from "@/lib/spaceRailTabs";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
@@ -19,6 +26,13 @@ export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
   const keepSidebar = spaceOpenKeepsSidebar(location);
+  const isMobile = useIsMobileViewport();
+  const fullScreen = useMemo(
+    () => (!keepSidebar || isMobile ? true : spaceOpensFullScreen(spaceId)),
+    // Capture once per navigation so updating the remembered mode during open does not re-trigger it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [keepSidebar, isMobile, spaceId, location.key],
+  );
   const space = useSpace(spaceId);
   // Showing the space here links it to the session it opens; that session's panel must list it
   // before the page moves there, so the link's answer is kept in the cache.
@@ -26,13 +40,15 @@ export function SpaceOpenPage() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const go = useCallback(
-    (url: string) =>
-      navigate(withSpaceFullScreen(appPathFromUrl(url), spaceId), {
+    (url: string) => {
+      const path = appPathFromUrl(url);
+      navigate(fullScreen ? withSpaceFullScreen(path, spaceId) : path, {
         replace: true,
         // The session's URL is a new entry, so its state carries the decision made here.
         state: { keepSidebar },
-      }),
-    [navigate, spaceId, keepSidebar],
+      });
+    },
+    [navigate, spaceId, keepSidebar, fullScreen],
   );
   const [openError, setOpenError] = useState<unknown>(undefined);
   const [attempt, setAttempt] = useState(0);
@@ -59,16 +75,17 @@ export function SpaceOpenPage() {
     if (data === undefined) return undefined;
     let cancelled = false;
     setOpenError(undefined);
+    if (!keepSidebar && !isMobile) rememberSpaceFullScreen(spaceId, true);
     const open = (url: string) => {
       if (!cancelled) go(url);
     };
-    openSpaceFullScreen(data, open, { keepSidebar }).catch((failure: unknown) => {
+    openSpaceFullScreen(data, open, { keepSidebar, fullScreen }).catch((failure: unknown) => {
       if (!cancelled) setOpenError(failure);
     });
     return () => {
       cancelled = true;
     };
-  }, [data, go, keepSidebar, attempt]);
+  }, [data, go, keepSidebar, isMobile, fullScreen, spaceId, attempt]);
 
   if (error === undefined) {
     return (

@@ -167,4 +167,22 @@ describe.each<FrameFocusReport>(["focusin", "window blur"])("space gesture gate 
     expect(gate.frameFocused()).toBe(false);
     gate.dispose();
   });
+
+  it("refuses calls when host answer confirmation returns focus to frameHost until a fresh in-space gesture", () => {
+    const { gate, frameHost, clickHost, gestureInFrame, advance } = setUp();
+
+    // Host Submit in an answer sheet activates the page, then unmount focuses the frame container.
+    clickHost();
+    advance(1_000);
+    frameHost.focus();
+
+    expect(document.activeElement).toBe(frameHost);
+    expect(gate.frameFocused()).toBe(false);
+    expect(gate.claim()).toBe(false);
+
+    // A fresh click or Tab into the space's frame authorizes the next call.
+    gestureInFrame();
+    expect(gate.claim()).toBe(true);
+    gate.dispose();
+  });
 });

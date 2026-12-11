@@ -687,6 +687,70 @@ describe("SpaceFrame", () => {
         "noopener,noreferrer",
       );
     });
+
+    it("opens an external https URL in a new tab on a click inside the space, and refuses without a gesture or in preview", () => {
+      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const { call, port } = connectAndClick();
+
+      // With a fresh gesture: opens in a new tab with noopener,noreferrer.
+      call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
+      expect(opened).toHaveBeenCalledWith(
+        "https://example.com/docs?page=2",
+        "_blank",
+        "noopener,noreferrer",
+      );
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        ok: true,
+        result: { opened: true },
+      });
+
+      // Without a fresh gesture: refused and nothing opens.
+      opened.mockClear();
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(opened).not.toHaveBeenCalled();
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
+    });
+
+    it("refuses navigation.v1.openUrl in template preview mode", () => {
+      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} preview onRevisionChanged={() => {}} />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      // Establish a focused-frame gesture so denial proves preview disables navigation itself.
+      frame.focus();
+      fireEvent.blur(window);
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r-preview",
+              method: "navigation.v1.openUrl",
+              params: { url: "https://example.com/preview" },
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+      expect(opened).not.toHaveBeenCalled();
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        id: "r-preview",
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
+    });
   });
 
   describe("the viewer's sessions", () => {
@@ -812,9 +876,84 @@ describe("SpaceFrame", () => {
           error: { code: "PERMISSION_DENIED" },
         }),
       );
-      list("r2");
-      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: false }));
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps "Don\'t allow" for the page load: a repeated ask is refused without the dialog', async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      await waitFor(() => expect(responseFor("r1")).toMatchObject({ ok: false }));
+
+      list("r2");
+      await waitFor(() =>
+        expect(responseFor("r2")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+      expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("treats the close button as not now: the call is refused, and the next call asks again", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Not now" }));
+      await waitFor(() =>
+        expect(responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+
+      list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
+    });
+
+    it("treats Escape as not now: the call is refused, and the next call asks again", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const { list, responseFor } = connectWithSessions();
+
+      list("r1");
+      await screen.findByText("Let this space see your sessions?");
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      await waitFor(() =>
+        expect(responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+
+      list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
     });
   });
 
@@ -966,10 +1105,94 @@ describe("SpaceFrame", () => {
       // Answered elsewhere: the server stops counting it, the card closes, the frame hears both.
       setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
       await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-        expect.objectContaining({ token, answered: true }),
+      await waitFor(() => {
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]);
+      });
+      // The sidebar still lists the session with nothing waiting, so the frame hears it was answered.
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: ["sess_1"] }),
       ]);
-      expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
+    });
+
+    it("asks the frame to return focus when the viewer closes the sheet with Escape", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      // The sheet takes focus when it opens, so Escape reaches it.
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
+    });
+
+    it("doesn't ask for focus back when focus moves out of the space during the settling delay", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      act(() => elsewhere.focus());
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
+    });
+
+    it("doesn't ask for focus back when the viewer's focus is elsewhere as the sheet closes", async () => {
+      const { eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      act(() => elsewhere.focus());
+
+      // Answered elsewhere while the viewer types somewhere else: the frame is not asked for focus.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      await waitFor(() => {
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]);
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
     });
 
     it("doesn't call a session answered when it only left the loaded rows", async () => {
@@ -987,6 +1210,9 @@ describe("SpaceFrame", () => {
       await waitFor(() => expect(eventsOf("sessions.pendingInputClosed")).toHaveLength(1));
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: [] }),
       ]);
     });
 
@@ -1069,6 +1295,30 @@ describe("SpaceFrame", () => {
         expect(eventsOf("sessions.pendingInputClosed")).toEqual([
           expect.objectContaining({ token, answered: true }),
         ]),
+      );
+
+      // A mirrored child answered directly in its session or Inbox (without opening the space's
+      // popover) is still reported as answered when its parent row clears.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child_2" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ sessionId: "child_2" })]),
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 0 }, server: { parent: 0 }, serverUpdatedAt: 1_700_000_600 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: expect.arrayContaining(["child_2"]),
+        }),
       );
     });
 
@@ -1247,18 +1497,23 @@ describe("SpaceFrame", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      // The card stays on screen, showing the prompt rather than Loading.
+      // The card stays on screen, showing the prompt rather than Loading, and the frame is not
+      // told the session was answered while submission is still in flight.
       const inFlightPopover = screen.getByTestId("space-pending-input-popover");
       expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
       expect(inFlightPopover).not.toHaveTextContent("Loading…");
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [],
+        answered: [],
+      });
 
       await act(async () => {
         rejectAnswer(new Error("offline"));
         await Promise.resolve();
       });
       setCounts({ local: { sess_1: 1 }, server: { sess_1: 1 } });
-      // The card comes back to be answered again, and the frame heard nothing closed.
+      // The card comes back to be answered again, and the frame heard nothing closed or answered.
       await waitFor(() =>
         expect(
           within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
@@ -1267,15 +1522,43 @@ describe("SpaceFrame", () => {
         ).toBeEnabled(),
       );
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [expect.objectContaining({ sessionId: "sess_1" })],
+        answered: [],
+      });
 
       // Closed by the viewer before any answer landed: not answered.
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-        expect.objectContaining({ token, answered: false }),
-      ]);
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
+
+      // A later in-flight answer whose local list is already empty delivers answered once the
+      // server confirms it.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 1 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: [],
+        }),
+      );
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: ["sess_1"],
+        }),
+      );
     });
 
-    it("opens nothing for a call that ran out of time while the viewer decided to allow it", async () => {
+    it("keeps a call waiting with no deadline while the viewer decides, then answers it", async () => {
       const { frame, call, responseFor } = connectWithPendingInput({
         local: { sess_1: 1 },
         server: { sess_1: 1 },
@@ -1288,7 +1571,7 @@ describe("SpaceFrame", () => {
         100,
       );
       const allowButton = await screen.findByRole("button", { name: "Allow" });
-      // The call's deadline (as short as the protocol allows here) passes before Allow.
+      // Longer than the call's deadline (as short as the protocol allows here): the dialog holds it.
       await act(async () => {
         await new Promise((resolve) => {
           setTimeout(resolve, 250);
@@ -1296,10 +1579,8 @@ describe("SpaceFrame", () => {
       });
 
       fireEvent.click(allowButton);
-      await waitFor(() =>
-        expect(responseFor("s1")).toMatchObject({ ok: false, error: { code: "CANCELLED" } }),
-      );
-      expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
+      await waitFor(() => expect(responseFor("s1")).toMatchObject({ ok: true }));
+      expect(await screen.findByTestId("space-pending-input-popover")).toBeVisible();
     });
 
     it("answers a second read at once when the kinds already loaded", async () => {

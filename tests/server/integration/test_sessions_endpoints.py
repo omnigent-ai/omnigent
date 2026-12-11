@@ -8027,6 +8027,33 @@ async def test_external_session_usage_cost_is_monotonic(
     assert usage.get("policy_cost_usd") == 0.95
 
 
+async def test_policy_cost_seed_advances_with_spend_after_a_lower_policy_report(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """New displayed spend still raises a continue fire's seed once a fresh forwarder
+    reports a policy cost below the stored peak, e.g. after a Claude cold resume."""
+    from omnigent.runtime.policies.builder import _policy_usage_seed
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+
+    seeds = []
+    for display_cost, policy_cost in ((30.0, 90.0), (45.0, 45.0), (60.0, 60.0)):
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "external_session_usage",
+                "data": {"cumulative_cost_usd": display_cost, "policy_cost_usd": policy_cost},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        seeds.append(_policy_usage_seed(session["id"], store)["total_cost_usd"])
+
+    assert seeds == [90.0, 105.0, 120.0]
+
+
 async def test_external_session_usage_codex_tokens_priced(
     client: httpx.AsyncClient,
     db_uri: str,

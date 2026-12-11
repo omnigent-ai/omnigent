@@ -5,7 +5,9 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-PLANE_API_VERSION = "1.1"
+from omnigent.stores.conversation_store import DeliveryClaim
+
+PLANE_API_VERSION = "1.2"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 
@@ -29,6 +31,8 @@ class TurnDeliveryRequest(BaseModel):
     text: str
     user_id: str | None
     automatic: str | None = None
+    label_keys: tuple[str, ...] | None = None
+    delivery_claim: DeliveryClaim | None = None
 
 
 class TurnDeliveryReply(BaseModel):
@@ -39,11 +43,39 @@ class TurnDeliveryReply(BaseModel):
     result: Literal["delivering", "saved"]
 
 
+class WithdrawForwardsRequest(BaseModel):
+    """Drop a session's queued forwards that came through one removed Slack link."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    project_id: str
+    session_id: str
+    binding_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class WithdrawForwardsReply(BaseModel):
+    """How many queued forwards the session plane dropped."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    dropped: int = Field(ge=0)
+
+
 class TurnDelivery(Protocol):
     """Accept a turn without exposing session storage to its caller."""
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         """Return True for delivered or saved, False to drop, or None to retry later."""
+        ...
+
+    async def withdraw_forwards(
+        self, session_id: str, workspace_id: int, project_id: str, binding_id: str
+    ) -> int:
+        """Drop the session's unclaimed forwards through a removed link; how many.
+
+        A session plane that predates this request drops nothing, which is logged.
+        """
         ...
 
 

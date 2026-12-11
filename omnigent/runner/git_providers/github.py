@@ -201,11 +201,11 @@ class GitHubPullRequests:
 
         return github_resource._pr_status_before(root, reference, deadline)
 
-    def verify_accessible(self, root: str, reference: PullRequestRef) -> None:
-        """Raise unless ``gh`` on the host can read the PR."""
+    def verify_accessible(self, root: str, reference: PullRequestRef) -> PullRequestStatus:
+        """Raise unless ``gh`` on the host can read the PR; return its title and state."""
         from omnigent.runner import github_resource
 
-        github_resource._verify_pr_access(root, reference)
+        return github_resource._verify_pr_access(root, reference)
 
     def on_inferred_pr(self, root: str, reference: PullRequestRef) -> None:
         """Give a branch-inferred PR the workspace's account preference."""

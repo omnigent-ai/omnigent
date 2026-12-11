@@ -1128,6 +1128,14 @@ export declare type ListWorkingCopyChangesRequest = Message<"omnigent.api.worksp
    * @generated from field: bool from_snapshot = 3;
    */
   fromSnapshot: boolean;
+
+  /**
+   * With `from_snapshot`: how to answer when the snapshot holds an untracked
+   * repository under the folder.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.NestedRepositoryHandling nested_repositories = 4;
+   */
+  nestedRepositories: NestedRepositoryHandling;
 };
 
 /**
@@ -4446,6 +4454,40 @@ export enum ChangedFileProblem {
  * Describes the enum omnigent.api.workspace.v1alpha1.ChangedFileProblem.
  */
 export declare const ChangedFileProblemSchema: GenEnum<ChangedFileProblem>;
+
+/**
+ * How a snapshot listing answers for an untracked repository under the folder.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.NestedRepositoryHandling
+ */
+export enum NestedRepositoryHandling {
+  /**
+   * As NESTED_REPOSITORY_HANDLING_AS_GITLINK.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * List the snapshot, with the repository as one changed entry.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_AS_GITLINK = 1;
+   */
+  AS_GITLINK = 1,
+
+  /**
+   * Answer MULTIPLE_REPOSITORIES, as the working-tree listing does, for a
+   * client that lists such a workspace another way.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES = 2;
+   */
+  AS_MULTIPLE_REPOSITORIES = 2,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.NestedRepositoryHandling.
+ */
+export declare const NestedRepositoryHandlingSchema: GenEnum<NestedRepositoryHandling>;
 
 /**
  * @generated from enum omnigent.api.workspace.v1alpha1.RepositoryContextProblem

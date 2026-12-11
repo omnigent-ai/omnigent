@@ -62,6 +62,11 @@ let refreshing: Promise<void> | undefined;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let refreshFailing = false;
 
+// The CLI profile tokens are minted from; undefined means the CLI matches by host.
+function cliProfile(host: string): string | undefined {
+  return DATABRICKS_PROFILE ?? (ORG_ID ? databricksProfileForWorkspace(host, ORG_ID) : undefined);
+}
+
 function reportRefreshFailure(message: string) {
   if (!refreshFailing) console.warn(`[dev-proxy] could not get a Databricks token: ${message}`);
   refreshFailing = true;
@@ -80,8 +85,7 @@ function refreshToken(host: string): Promise<void> {
     return Promise.resolve();
   }
   refreshing ??= new Promise((resolve) => {
-    const profile =
-      DATABRICKS_PROFILE ?? (ORG_ID ? databricksProfileForWorkspace(host, ORG_ID) : undefined);
+    const profile = cliProfile(host);
     const selector = profile ? ["--profile", profile] : ["--host", host];
     const args = ["auth", "token", ...selector, "--output", "json"];
     // The CLI's own timeout allows for a browser login; the dev server shouldn't wait that long.
@@ -259,9 +263,8 @@ function devProxyAuth(): Plugin {
         );
         return;
       }
-      const login = DATABRICKS_PROFILE
-        ? `--profile ${DATABRICKS_PROFILE}`
-        : `--host ${parsed.origin}`;
+      const profile = cliProfile(parsed.origin);
+      const login = profile ? `--profile ${profile}` : `--host ${parsed.origin}`;
       console.error(
         `\n[dev-proxy] ERROR: No auth token for ${parsed.origin}.\n` +
           `  Set OMNIGENT_AUTH_TOKEN or OMNIGENT_DATABRICKS_PROFILE, or run:  databricks auth login ${login}\n`,

@@ -46,7 +46,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
-from omnigent.debug_logging import debug_event
+from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.claude_model_access import ClaudeModelAccess
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
@@ -323,6 +323,7 @@ class TerminalRegistry:
         # registry lock across them would serialize all conversations'
         # terminal spawns globally. Instead we re-check after the
         # spawn completes.
+        timings = StageTimings()
         environment_spec = build_terminal_os_env_spec(
             spec,
             parent_os_env_spec=parent_os_env,
@@ -343,6 +344,7 @@ class TerminalRegistry:
             spec = replace(spec, os_env=environment_spec)
             # The effective environment already contains the cwd override.
             cwd_override = None
+        timings.mark("model_access")
         parent_environment = None
         if environment_spec.sandbox is not None and any(
             p.copy_on_write for p in environment_spec.sandbox.write_path_specs
@@ -362,6 +364,7 @@ class TerminalRegistry:
                 with contextlib.suppress(BaseException):
                     await await_cleanup_task(environment_task)
                 raise
+        timings.mark("environment")
         shared_environment_args = (
             {"parent_environment": parent_environment} if parent_environment else {}
         )
@@ -387,6 +390,7 @@ class TerminalRegistry:
             if build_task.done() and not build_task.cancelled() and build_task.exception() is None:
                 await _close_unregistered_instance(build_task.result().instance)
             raise
+        timings.mark("create")
         stage = "terminal_model_access"
         try:
             created.instance.program_status_app = program_status_app
@@ -409,15 +413,19 @@ class TerminalRegistry:
                             raise
                     except ValueError as exc:
                         raise RuntimeError(f"terminal model access rejected: {exc}") from exc
+            timings.mark("protect_sources")
             if prepare_terminal is not None:
                 stage = "terminal_prepare"
                 await prepare_terminal(created.instance)
+                timings.mark("prepare")
             stage = "terminal_spawn"
             await created.instance.launch(cwd=created.cwd)
+            timings.mark("spawn")
             stage = "terminal_liveness"
             if not await created.instance.is_alive():
                 created.instance.lifecycle_trace.note_exit()
                 raise TerminalExitedDuringLaunch(created.instance)
+            timings.mark("liveness")
         except (Exception, asyncio.CancelledError) as exc:
             # Until registration, no shutdown sweep can discover this instance.
             cleanup = await _close_unregistered_instance(created.instance)
@@ -448,6 +456,19 @@ class TerminalRegistry:
                 raise asyncio.CancelledError() from exc
             raise
 
+        # Stage split of this launch, to find which step a slow one spends its time in.
+        logger.info(
+            "Terminal launched",
+            extra=debug_event(
+                "terminal_launched",
+                session_id=conversation_id,
+                terminal_name=terminal_name,
+                terminal_key=session_key,
+                terminal_instance_id=created.instance.diagnostic_id,
+                tmux_exec_ms=created.instance.tmux_exec_ms,
+                **timings.attributes(),
+            ),
+        )
         with self._lock:
             slot = self._by_conversation.setdefault(conversation_id, {})
             # Re-check: another concurrent launch for the same key may

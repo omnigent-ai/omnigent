@@ -65,8 +65,15 @@ def create_board_read_router(access: FactoryAccess) -> APIRouter:
                 )
                 if source is None:
                     raise not_found()
-                board_reads.core_project(factory, source.project_id)
+                own_project = board_reads.core_project(factory, source.project_id)
                 actor = mcp_policy_actor(request, source, user_id)
+                from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+
+                if enabled(request.app, own_project.user_id):
+                    cap = effective_level_cap(source.labels, forwarded=True, actor=actor)
+                    if cap is not None:
+                        actor = {**(actor or {}), "level_cap": str(cap)}
+
                 acting_user = (actor or {}).get("run_as") or None
             caller = project_access(factory, target.id, acting_user)
             return BoardReadCaller(caller, source, actor)

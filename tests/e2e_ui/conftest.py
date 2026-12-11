@@ -1132,6 +1132,11 @@ def live_server(
         compat_server_python() is None or meets_min_server_version(compat_version, "0.23.0")
     ):
         features = ",".join(filter(None, (features, "workflows")))
+    # Files sent to terminals are taken only by a server with the flag, new in 0.25.0.
+    if "terminal_file_upload" not in features and (
+        compat_server_python() is None or meets_min_server_version(compat_version, "0.25.0")
+    ):
+        features = ",".join(filter(None, (features, "terminal_file_upload")))
     env["OMNIGENT_FEATURES"] = features
     if "automations_v2" not in features and (
         compat_server_python() is None or meets_min_server_version(compat_version, "0.22.0")

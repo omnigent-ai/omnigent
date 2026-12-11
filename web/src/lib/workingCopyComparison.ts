@@ -7,6 +7,7 @@
 
 import { Code, ConnectError } from "@connectrpc/connect";
 
+import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import type { WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
 import { type RevisionField, type RevisionSpec, sameRevisions } from "@/lib/customComparison";
 import { workspacePathInRepository } from "@/lib/repositoryFolder";
@@ -407,12 +408,15 @@ export async function fetchBranchPointListing(
     signal,
     spec = null,
     repository = "",
+    nestedRepositories,
   }: {
     refresh?: boolean;
     signal?: AbortSignal;
     spec?: RevisionSpec | null;
     /** A folder relative to the workspace, such as a worktree; empty lists the workspace. */
     repository?: string;
+    /** How a snapshot holding a nested repository answers; as one entry by default. */
+    nestedRepositories?: NestedRepositoryHandling;
   } = {},
 ): Promise<BranchPointListing> {
   let response: ListWorkingCopyChangesResponse;
@@ -422,6 +426,7 @@ export async function fetchBranchPointListing(
       comparisonRequest(spec),
       signal,
       repository,
+      nestedRepositories,
     );
   } catch (error) {
     const problem = repository && !signal?.aborted ? folderProblemFrom(error) : null;

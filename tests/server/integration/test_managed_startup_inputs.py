@@ -2026,6 +2026,56 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
     assert conv is not None and woken == [conv.host_id]
 
 
+async def test_runner_held_native_submission_waits_out_its_hold_before_failing(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The receipt deadline waits while the runner reports the input held before handoff."""
+    from omnigent.server.routes._sessions.orchestration import _record_native_input_lifecycle
+
+    env = startup_env
+    window = 1.0
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", window)
+    session_id = await _create(env, name=CODEX_NATIVE_CODING_AGENT.agent_name)
+    entry = _bind(env, session_id)
+    startup = env.app.state.startup_inputs
+    pending_id = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": _TEXT}], stable_id=entry.id
+    )
+
+    async def dispatch(context: StartupInputContext, session_id: str, _: SessionEventInput):
+        assert await context.claim(env.conv_store, session_id)
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    await startup._deliver(env.app, session_id, entry)
+    [watch] = startup._receipt_watches.values()
+    heartbeat = {
+        "type": "response.heartbeat",
+        "input_stable_id": entry.id,
+        "pending_id": pending_id,
+    }
+
+    async def send_heartbeats(event: dict[str, object], seconds: float) -> None:
+        loop = asyncio.get_running_loop()
+        until = loop.time() + seconds
+        while loop.time() < until:
+            _record_native_input_lifecycle(session_id, event)
+            await asyncio.sleep(window / 10)
+
+    await send_heartbeats({**heartbeat, "input_held": True}, 2 * window)
+    assert not watch.done()
+    [held] = env.conv_store.list_pending_inputs(session_id)
+    assert held.status == "incomplete"
+
+    await send_heartbeats(heartbeat, window / 2)
+    assert not watch.done()
+    await send_heartbeats(heartbeat, window)
+    await asyncio.wait_for(watch, timeout=10)
+    [failed] = env.conv_store.list_pending_inputs(session_id)
+    assert failed.status == "failed"
+    assert pending_inputs.pending_id_for_stable_id(session_id, entry.id) is None
+
+
 async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

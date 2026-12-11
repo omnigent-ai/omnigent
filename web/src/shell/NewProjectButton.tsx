@@ -43,6 +43,11 @@ import {
 } from "@/lib/hostPreferences";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { setFactoryEnabled } from "@/lib/factoryApi";
+import {
+  factoryRuntimeConfigErrorMessage,
+  factoryRuntimeConfigIssue,
+  type FactoryRuntimeConfigIssue,
+} from "@/lib/factoryRuntimeConfig";
 import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
@@ -127,7 +132,8 @@ function friendlyDirectoryError(error: unknown): string {
 }
 
 function friendlyProjectError(error: unknown): string {
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  const originalMessage = error instanceof Error ? error.message : "";
+  const message = originalMessage.toLowerCase();
   if (message.includes("already exists")) {
     return "A project with this name already exists. Use a different name.";
   }
@@ -144,6 +150,8 @@ function friendlyProjectError(error: unknown): string {
   ) {
     return "The project couldn’t be created. Check your connection and try again.";
   }
+  const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
+  if (runtimeGuidance) return runtimeGuidance;
   return "The project couldn’t be created. Try again.";
 }
 
@@ -239,6 +247,7 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [checkout, setCheckout] = useState<{ key: string; path: string } | null>(null);
   const [repositorySubmitting, setRepositorySubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryEnabledChoice, setFactoryEnabledChoice] = useState<boolean | null>(null);
   const [factoryProject, setFactoryProject] = useState<Project | null>(null);
   const [factorySubmitting, setFactorySubmitting] = useState(false);
@@ -315,6 +324,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     setCheckout(null);
     setRepositorySubmitting(false);
     setSubmitError(null);
+    setRuntimeIssue(null);
     onCreated(project.name);
     setFactoryProject(null);
     setFactoryEnabledChoice(null);
@@ -332,10 +342,12 @@ export const NewProjectButton = memo(function NewProjectButton({
       queryClient.setQueryData(["factory", project.id, "opt-in"], confirmed);
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
       finishCreation(project);
-    } catch {
+    } catch (error) {
       if (submission !== submissionGeneration.current) return;
+      const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
+      const detail = runtimeGuidance ? ` ${runtimeGuidance}` : "";
       setSubmitError(
-        "The project was created, but Factory setup could not be confirmed. Try again to turn Factory on for this project.",
+        `The project was created, but Factory setup could not be confirmed.${detail} Retry, or close this dialog and edit the created project's settings.`,
       );
       setRepositorySubmitting(false);
     } finally {
@@ -458,14 +470,29 @@ export const NewProjectButton = memo(function NewProjectButton({
       } else if (selectedWorkspace) {
         config.host_id = selectedWorkspace.hostId;
         config.workspace = selectedWorkspace.path;
-      } else if (runOnPicked.current || repositoryMode) {
+      } else if (runOnPicked.current || repositoryMode || (factoryAvailable && factoryEnabled)) {
         config.host_id = hostTarget;
       }
     }
     if (locking) config.repository = branch ? { url, branch } : { url };
+    const issue = factoryAvailable && factoryEnabled ? factoryRuntimeConfigIssue(config) : null;
+    setRuntimeIssue(issue);
+    if (issue) {
+      setRepositorySubmitting(false);
+      return;
+    }
 
     createProject.mutate(
-      { name: trimmed, config: Object.keys(config).length > 0 ? config : undefined },
+      {
+        name: trimmed,
+        config: Object.keys(config).length > 0 ? config : undefined,
+        ...(factoryAvailable &&
+        factoryEnabled &&
+        serverInfo !== "loading" &&
+        serverInfo.factory_project_runtime_validation === true
+          ? { factoryEnabled: true }
+          : {}),
+      },
       {
         onSuccess: (project) => {
           if (submission !== submissionGeneration.current) return;
@@ -519,6 +546,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     setCheckout(null);
     setRepositorySubmitting(false);
     setSubmitError(null);
+    setRuntimeIssue(null);
     setOpen(true);
   };
   const openDialogRef = useRef(openDialog);
@@ -683,6 +711,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   }
                   setRunOn(next);
                   setSubmitError(null);
+                  setRuntimeIssue(null);
                 }}
               >
                 <SelectTrigger id="new-project-run-on" className="w-full data-[size=default]:h-10">
@@ -850,6 +879,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                     onCheckedChange={(checked) => {
                       setCreateWorkspaceFolder(checked === true);
                       setSubmitError(null);
+                      setRuntimeIssue(null);
                     }}
                     disabled={folderCreationDisabled}
                   />
@@ -886,6 +916,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   onConfirm={(path) => {
                     if (hostTarget !== null) {
                       setWorkspace({ hostId: hostTarget, path });
+                      setRuntimeIssue(null);
                     }
                   }}
                   description="Choose a default working directory for sessions in this project."
@@ -898,9 +929,17 @@ export const NewProjectButton = memo(function NewProjectButton({
               owner
               checked={factoryEnabled}
               disabled={isPending || configurationDisabled}
-              onCheckedChange={setFactoryEnabledChoice}
+              onCheckedChange={(enabled) => {
+                setFactoryEnabledChoice(enabled);
+                setRuntimeIssue(null);
+              }}
               saveImmediately={false}
             />
+          )}
+          {runtimeIssue && (
+            <p className="text-ui text-destructive" role="alert">
+              {runtimeIssue.message}
+            </p>
           )}
           {(submitError || createProject.isError) && (
             <p className="text-ui text-destructive" role="alert">
