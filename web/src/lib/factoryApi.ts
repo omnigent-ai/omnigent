@@ -1169,6 +1169,16 @@ export function getTicket(projectId: string, ticketId: string): Promise<Ticket> 
   return request(ticketPath(projectId, ticketId));
 }
 
+export function getTicketByNumber(
+  projectId: string,
+  ticketRef: string,
+  signal?: AbortSignal,
+): Promise<{ id: string; project_id: string; number: number }> {
+  return request(projectPath(projectId, `/tickets/numbers/${encodeURIComponent(ticketRef)}`), {
+    signal,
+  });
+}
+
 /** One page of activity in the requested direction; after continues that direction. */
 export function listTicketEvents(
   projectId: string,

@@ -542,7 +542,11 @@ export function FactoryTicketPanel({
       }
       heading={
         <div className="flex w-full min-w-0 flex-col gap-2">
-          <FactoryTicketNumberCopy number={ticket.number} ticketId={ticketId} />
+          <FactoryTicketNumberCopy
+            number={ticket.number}
+            ticketId={ticketId}
+            projectId={projectId}
+          />
           <FactoryTicketTitle
             title={ticket.title}
             value={title}
@@ -606,7 +610,9 @@ export function FactoryTicketPanel({
         activityPaused ? undefined : JSON.stringify(["factory-ticket", projectId, ticketId])
       }
       restoreScroll={parseEventPosition(search.get("event")) === null}
-      actions={<CopyTicketLinkButton ticketId={ticketId} />}
+      actions={
+        <CopyTicketLinkButton ticketId={ticketId} projectId={projectId} number={ticket.number} />
+      }
       footer={
         canEdit && (
           <TicketComment
