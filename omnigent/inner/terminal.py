@@ -89,6 +89,12 @@ TerminalResult: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 logger = logging.getLogger(__name__)
 
 _TMUX_CONFIG_PATH = os.devnull
+# Opt-in ``terminal-features`` entry for the private tmux, e.g.
+# ``xterm*:extkeys``. tmux only asks the attached terminal for extended keys
+# (Shift+Enter) when it believes that terminal supports them, and it cannot
+# probe through a multiplexer or SSH hop. Unset by default so support stays
+# negotiated with the real terminal.
+_TMUX_TERMINAL_FEATURES_ENV_VAR = "OMNIGENT_TMUX_TERMINAL_FEATURES"
 _TMUX_CONVERSATION_LINK_OPTION = "@omnigent-conversation-link"
 
 _TMUX_START_ON_ATTACH_CHANNEL = "omnigent-start-on-attach"
@@ -217,10 +223,16 @@ def _tmux_input_option_commands(scrollback: int) -> list[list[str]]:
     0`` prevents pasted ANSI escape bytes from accumulating tmux's
     default delay.
 
+    tmux requests extended keys from the attached terminal only when it
+    detects support, which it cannot do behind a multiplexer or SSH hop.
+    ``OMNIGENT_TMUX_TERMINAL_FEATURES`` appends a user-chosen
+    ``terminal-features`` entry (e.g. ``xterm*:extkeys``) for that case;
+    it is never set by default.
+
     :param scrollback: Tmux history limit, e.g. ``10000``.
     :returns: Tmux commands configuring pane input and scrollback.
     """
-    return [
+    commands = [
         ["set-option", "-g", "history-limit", str(scrollback)],
         ["set-option", "-sq", "extended-keys", "on"],
         ["set-option", "-sq", "extended-keys-format", "csi-u"],
@@ -231,6 +243,10 @@ def _tmux_input_option_commands(scrollback: int) -> list[list[str]]:
         ["set-option", "-g", "focus-events", "on"],
         ["set-option", "-g", "escape-time", "0"],
     ]
+    terminal_features = os.environ.get(_TMUX_TERMINAL_FEATURES_ENV_VAR, "").strip()
+    if terminal_features:
+        commands.append(["set-option", "-sa", "terminal-features", terminal_features])
+    return commands
 
 
 def _tmux_scrollback_key_commands() -> list[list[str]]:

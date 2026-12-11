@@ -3303,6 +3303,47 @@ async def test_launch_does_not_force_terminal_feature_patterns(
     assert "terminal-features" not in captured[0]
 
 
+def test_tmux_input_options_append_terminal_features_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A user may opt in to a ``terminal-features`` entry for the private tmux.
+
+    Behind a terminal that tmux cannot probe, such as a multiplexer or an
+    SSH hop, tmux never learns the outer terminal can send extended keys.
+    ``OMNIGENT_TMUX_TERMINAL_FEATURES`` lets the user assert it, e.g.
+    ``xterm*:extkeys``, without changing the default.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    monkeypatch.setenv("OMNIGENT_TMUX_TERMINAL_FEATURES", "xterm*:extkeys")
+
+    commands = terminal_mod._tmux_input_option_commands(10000)
+
+    assert ["set-option", "-sa", "terminal-features", "xterm*:extkeys"] in commands
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_tmux_input_options_skip_terminal_features_when_env_unset_or_blank(
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | None,
+) -> None:
+    """
+    Without a value, no ``terminal-features`` command is issued.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param value: Env var value under test; ``None`` leaves it unset.
+    """
+    if value is None:
+        monkeypatch.delenv("OMNIGENT_TMUX_TERMINAL_FEATURES", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_TMUX_TERMINAL_FEATURES", value)
+
+    commands = terminal_mod._tmux_input_option_commands(10000)
+
+    assert not any("terminal-features" in command for command in commands)
+
+
 @pytest.mark.asyncio
 async def test_launch_disables_tmux_pane_and_window_creation_controls(
     tmp_path: Path,
