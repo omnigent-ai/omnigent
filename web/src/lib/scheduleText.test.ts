@@ -627,13 +627,6 @@ describe("describeRunFailure", () => {
     });
   });
 
-  it("says an automation paused after runs in a row failed", () => {
-    expect(describeRunFailure("consecutive_failures", "skipped")).toEqual({
-      stage: "Schedule",
-      reason: "The last 3 runs failed, so the automation paused. Fix the cause, then resume it.",
-    });
-  });
-
   it("points settings failures at editing the automation", () => {
     const missing = describeRunFailure("missing_host_id", "failed");
     expect(missing.stage).toBe("Settings");

@@ -21,6 +21,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLeaseLost,
 )
 from omnigent.server.scheduled.schedule import (
+    MAX_CONSECUTIVE_FAILED_RUNS,
     next_scheduled_time,
     occurrence_host_id,
     sandbox_host_id,
@@ -29,6 +30,7 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.server.scheduled.test_scheduler import FakeClock
 
 _SCHEDULER_LOGGER = "omnigent.server.scheduled.dispatch_scheduler"
@@ -2415,6 +2417,68 @@ async def test_a_task_whose_runs_keep_failing_pauses_itself(store, monkeypatch) 
 
     assert fire.await_count == 3
     assert store.get(task.id).state == "paused"
+
+
+_STREAK_READ = (
+    "SELECT scheduled_task_runs.status, scheduled_task_runs.trigger_kind, "
+    "scheduled_task_runs.error_code"
+)
+
+
+async def test_failing_automations_pause_only_while_the_feature_is_on(
+    store, db_uri, monkeypatch
+) -> None:
+    from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    _create_tasks_half_past_the_hour(monkeypatch)
+    task = _task(store, overlap_mode="allow")
+    proactive = store.create(
+        uuid.uuid4().hex, "proactive", "prompt", "FREQ=HOURLY", None, PROACTIVE_AGENT_ID, "UTC"
+    )
+    clock = FakeClock(task.next_run_at)
+    pausing = False
+
+    async def fail(snapshot, lease):
+        await lease.finish("failed", error_code="runner_start_failed")
+
+    scheduler = PersistentTaskScheduler(
+        store, fail, AsyncMock(), pause_failing_automations=lambda: pausing, now=clock.now
+    )
+
+    async def run_occurrences(count: int) -> None:
+        for _ in range(count):
+            await scheduler.poll_once()
+            await _drain(scheduler)
+            clock.advance(3600)
+
+    def streak_reads(statements: list[str]) -> list[str]:
+        return [statement for statement in statements if statement.startswith(_STREAK_READ)]
+
+    with recorded_statements(db_uri) as statements:
+        await run_occurrences(MAX_CONSECUTIVE_FAILED_RUNS + 1)
+    assert streak_reads(statements) == []
+    assert store.get(task.id).state == "active"
+
+    pausing = True
+    with recorded_statements(db_uri) as statements:
+        await run_occurrences(1)
+    assert streak_reads(statements) != []
+    assert store.get(task.id).state == "paused"
+    # The proactive agent's hidden task keeps its schedule.
+    assert store.get(proactive.id).state == "active"
+    assert len(store.list_runs(proactive.id, limit=100)[0]) == MAX_CONSECUTIVE_FAILED_RUNS + 2
+
+    pausing = False
+    # Resumed with its next occurrence due at once.
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock.now()) - 60)
+    store.update(task.id, state="active")
+    with recorded_statements(db_uri) as statements:
+        await run_occurrences(MAX_CONSECUTIVE_FAILED_RUNS + 1)
+    assert streak_reads(statements) == []
+    runs = store.list_runs(task.id, limit=100)[0]
+    assert [run.status for run in runs].count("failed") == 2 * (MAX_CONSECUTIVE_FAILED_RUNS + 1)
+    assert store.get(task.id).state == "active"
 
 
 async def test_stale_runs_do_not_keep_a_skip_automation_from_running(store, monkeypatch) -> None:

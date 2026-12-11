@@ -2392,11 +2392,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         host_id: str | None,
         lease_seconds: int,
         running_since: int | None = None,
+        pause_after_failures: bool = False,
     ) -> ScheduledTaskRun | None:
         """Record the due occurrence as ``starting`` under a lease; see the protocol.
 
-        A timer's claim waits for its previous run to finish, then deletes it. An
-        automation whose runs keep failing is paused instead of starting another.
+        A timer's claim waits for its previous run to finish, then deletes it. With
+        *pause_after_failures*, an automation whose runs keep failing is paused instead
+        of starting another.
         """
         if lease_seconds <= 0:
             raise ValueError(
@@ -2418,7 +2420,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     return None
             # The last occurrence still runs, since pausing would leave the task nothing to resume.
             if (
-                next_run_at is not None
+                pause_after_failures
+                and next_run_at is not None
                 and row.kind == _AUTOMATION_KIND
                 and _failure_streak_reached(session, row)
             ):

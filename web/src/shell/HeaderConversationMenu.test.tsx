@@ -8,7 +8,7 @@ import type * as UnseenConversationsModule from "@/hooks/useUnseenConversations"
 import type * as UseFileContentModule from "@/hooks/useFileContent";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type * as ScheduledTasksApiModule from "@/lib/scheduledTasksApi";
-import { deleteScheduledTask } from "@/lib/scheduledTasksApi";
+import { deleteScheduledTask, getScheduledTask } from "@/lib/scheduledTasksApi";
 import type { ServerInfo } from "@/lib/capabilities";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -1204,6 +1204,23 @@ describe("automations started from this session", () => {
     openMenu();
 
     await waitFor(() => expect(document.querySelector('a[href="/tasks/st_1"]')).not.toBeNull());
+  });
+
+  it("offers no automation link when its owner can't open the automation", async () => {
+    vi.mocked(getScheduledTask).mockRejectedValueOnce(new Error("Not found"));
+    renderWithInfo(
+      {
+        automations_enabled: true,
+        features: { ...FALLBACK_SERVER_INFO.features, automations_v2: true },
+      },
+      { ...AGENT_SESSION, labels: { "omnigent.scheduled_task_origin": "st_hidden" } },
+    );
+    openMenu();
+
+    await waitFor(() => expect(getScheduledTask).toHaveBeenCalledWith("st_hidden"));
+    await act(async () => {});
+    expect(screen.getByTestId("header-fork-conversation")).toBeInTheDocument();
+    expect(screen.queryByTestId("header-open-automation")).toBeNull();
   });
 
   it("deletes the automation that runs from a session before the session", async () => {

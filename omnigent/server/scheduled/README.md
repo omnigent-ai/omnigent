@@ -338,16 +338,19 @@ until the task has none left before the older scheduler starts.
 
 ## Pausing after failures in a row
 
-`claim_scheduled_run` reads an automation's 20 newest runs, under the task
-lock, before it records an occurrence as `starting`. When
+With `pause_after_failures`, `claim_scheduled_run` reads an automation's 20
+newest runs, under the task lock, before it records an occurrence as
+`starting`. When
 `MAX_CONSECUTIVE_FAILED_RUNS` of them failed with no success or earlier pause in
 between, it pauses the task as its owner's pause would, records the occurrence
 as `skipped` with `consecutive_failures`, and returns that run, which the
 scheduler doesn't start. The skipped run ends the streak, so a resumed task
 starts its next occurrence. Retries, unfinished and skipped runs, and
 `HOST_UNAVAILABLE_ERROR_CODES` failures are passed over. The last occurrence,
-Run now, retries, queued runs and timers are not checked. A scheduler from
-before this release doesn't read the streak.
+Run now, retries, queued runs and timers are not checked. The scheduler passes
+it on each claim while the `automation_failure_pause` feature is on, except for
+the proactive agent's hidden task. A scheduler from before this release, or one
+with the feature off, doesn't read the streak.
 
 ## Startup leases
 

@@ -261,7 +261,7 @@ to customize.
   `automation_overlap_mode` release feature, Advanced has an Overlapping runs
   row for a schedule. It sets what a scheduled run does while the previous run
   is still going (its session busy or waiting on an approval): **Start it
-  anyway**, the default, **Skip it**, or **Queue it**, which starts the run once
+  anyway**, **Skip it**, where a new automation starts, or **Queue it**, which starts the run once
   the previous one finishes and keeps at most one waiting. **Queue it** is
   offered only when the list includes `queue`, which also needs the
   `automation_overlap_queue` release feature. A skipped run appears

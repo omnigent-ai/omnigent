@@ -66,6 +66,7 @@ import {
   useAutomationsEnabled,
 } from "@/hooks/useConversations";
 import { CreateAutomationFromSessionDialog } from "@/components/scheduled/CreateAutomationFromSessionDialog";
+import { useScheduledTask } from "@/hooks/useScheduledTasks";
 import { AutomationSourceDeleteNotice } from "@/components/scheduled/AutomationSourceDeleteNotice";
 import {
   canCreateAutomationFromSession,
@@ -482,15 +483,7 @@ export function HeaderConversationMenu({
         </DropdownMenuItem>
       )}
       {originAutomationId !== null && (
-        <DropdownMenuItem asChild className={itemClass}>
-          <Link
-            to={automationPagePath(info, { id: originAutomationId })}
-            data-testid="header-open-automation"
-          >
-            <ClockIcon className="size-3.5" />
-            Open automation
-          </Link>
-        </DropdownMenuItem>
+        <OpenAutomationItem taskId={originAutomationId} className={itemClass} />
       )}
       {canCreateAutomation && (
         <DropdownMenuItem
@@ -719,5 +712,20 @@ export function HeaderConversationMenu({
         </DialogContent>
       </Dialog>
     </>
+  );
+}
+
+/** Links to the automation whose run started this session, once its owner can open it. */
+function OpenAutomationItem({ taskId, className }: { taskId: string; className: string }) {
+  const info = useServerInfo();
+  const { data: task } = useScheduledTask(taskId);
+  if (task === undefined) return null;
+  return (
+    <DropdownMenuItem asChild className={className}>
+      <Link to={automationPagePath(info, task)} data-testid="header-open-automation">
+        <ClockIcon className="size-3.5" />
+        Open automation
+      </Link>
+    </DropdownMenuItem>
   );
 }

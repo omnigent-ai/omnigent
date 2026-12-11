@@ -17,6 +17,8 @@ from cachetools import LRUCache
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.server.feature_flags import deployment_gate_enabled
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
@@ -488,6 +490,7 @@ class PersistentTaskScheduler:
         *,
         owned_hosts: OwnedHosts = _owns_every_host,
         dispatch_enabled: DispatchEnabled = _always_enabled,
+        pause_failing_automations: Callable[[], bool] = _always_enabled,
         poll_interval: PollInterval | None = None,
         fire_stagger: FireStagger | None = None,
         busy_until: BusyUntil | None = None,
@@ -516,6 +519,7 @@ class PersistentTaskScheduler:
         self._on_expired = on_expired
         self._owned_hosts = owned_hosts
         self._dispatch_enabled = dispatch_enabled
+        self._pause_failing_automations = pause_failing_automations
         self._poll_interval = poll_interval
         self._fire_stagger = fire_stagger
         self._busy_until = busy_until
@@ -615,6 +619,10 @@ class PersistentTaskScheduler:
                 extra=debug_event("scheduled_task_operation_failed", operation="dispatch_check"),
             )
             return False
+
+    def _pausing_failing_automations(self) -> bool:
+        """Whether claims pause an automation whose runs keep failing; a failing check is off."""
+        return deployment_gate_enabled(self._pause_failing_automations, "automation_failure_pause")
 
     async def poll_once(self) -> None:
         """Serialize due-task polling and start recovery in the background if idle."""
@@ -1148,6 +1156,8 @@ class PersistentTaskScheduler:
     async def _claim_due(self) -> None:
         cutoff = int(self._now())
         stagger_seconds = self._fire_stagger_seconds()
+        # A deployment's flag may be read from a remote service, so it's read off the loop.
+        pausing = await asyncio.to_thread(self._pausing_failing_automations)
         cursor: DispatchCursor | None = None
         while not self._stopped and len(self._startups) < self._max_startups:
             tasks = await asyncio.to_thread(
@@ -1259,6 +1269,9 @@ class PersistentTaskScheduler:
                             next_run_at=next_run,
                             host_id=host_id,
                             lease_seconds=self._lease_seconds,
+                            # The proactive agent's hidden task has no pause its owner can see.
+                            pause_after_failures=pausing
+                            and task.agent_id not in PROACTIVE_AGENT_IDS,
                             **recheck,
                         )
                     if run is None:

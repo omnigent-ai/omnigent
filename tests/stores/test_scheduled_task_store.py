@@ -3116,6 +3116,7 @@ def _claim_due(store: SqlAlchemyScheduledTaskStore, task, *, last: bool = False)
         next_run_at=None if last else now + 3600,
         host_id=task.host_id,
         lease_seconds=120,
+        pause_after_failures=True,
     )
 
 
