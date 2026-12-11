@@ -127,7 +127,7 @@ export function usePullRequestStatePillProgress(pr: LifecyclePullRequest): State
  * The state pill, opening a menu of the state changes that apply; a plain pill otherwise. While
  * one of them is on its way the badge shimmers (its owner asks
  * {@link usePullRequestStatePillProgress}), and one that failed leaves an alert beside it; the
- * notice under the header says why and offers Try Again.
+ * notice under the header says why and offers Try again.
  */
 export function PullRequestStateMenu({
   pr,
@@ -570,7 +570,7 @@ export function ConvertToDraftDialog({
           <Button ref={cancelRef} variant="outline" onClick={onCancel}>
             Cancel
           </Button>
-          <Button onClick={onConfirm}>Convert to Draft</Button>
+          <Button onClick={onConfirm}>Convert to draft</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

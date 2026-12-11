@@ -7,7 +7,6 @@ one mid-session, and the reader must then see the new mode. The reader runs a
 harness without permission modes, so its own mode reads as null.
 """
 
-import ast
 import json
 import os
 import shutil
@@ -147,8 +146,8 @@ def test_session_info_reports_the_mode_each_session_is_in(tmp_path, isolated_moc
                         )
                     ]
                     assert outputs, f"no output for {call_id}"
-                    # The agent loop hands the model the tool's result as a Python repr.
-                    return ast.literal_eval(outputs[-1])
+                    # The openai-agents harness sends each tool result as JSON text.
+                    return json.loads(outputs[-1])
 
                 def read_modes(marker, targets):
                     done = f"{marker}_DONE"

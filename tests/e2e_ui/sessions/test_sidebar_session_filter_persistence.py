@@ -9,15 +9,11 @@ re-pick it after each refresh. The pick is now persisted per-device
 These drive the real chain the ``Sidebar`` unit tests mock out, end-to-end
 against a live server: seed an owned session and a shared one over the REST
 API, pick a filter through the live funnel, reload the browser, and assert
-the list is still scoped and the radio item still reads checked.
+the list is still scoped and the owner checkbox still reads checked.
 
-Also covered is the read-side guard. "Shared with me" is dropped from the
-menu on a loopback-only server (one user, so the slice is meaningless), so a
-value stored against a multi-user server must not be honored there — it would
-scope the list to a slice with no menu entry to leave it by. That half runs
-against the single-user ``live_server``; the persistence halves need the
-multi-user server, since the shared filter is what makes a reload's scoping
-observable (rows drop *out*, rather than merely staying put).
+A saved Others-only choice remains available on a localhost frontend: browser
+origin does not describe the backend's sharing capability. Its normal Owner
+menu can return to Me even when the selected scope is empty.
 """
 
 from __future__ import annotations
@@ -77,13 +73,16 @@ def _set_filter(page: Page, value: str) -> None:
 
 
 def _expect_checked_filter(page: Page, value: str) -> None:
-    """Open the funnel and assert *value* is the checked radio item."""
+    """Assert the selected owner checkbox, then close both menu levels."""
     open_session_filters(page)
-    expect(page.locator(f'[data-testid="session-filter-{value}"]')).to_have_attribute(
-        "aria-checked", "true", timeout=15_000
-    )
+    owners = ("mine", "shared") if value == "all" else (value,)
+    for owner in owners:
+        expect(page.get_by_test_id(f"session-owner-{owner}")).to_have_attribute(
+            "aria-checked", "true", timeout=15_000
+        )
     # Close the menu so a follow-up assertion isn't blocked by Radix's
     # aria-hidden on the rest of the tree.
+    page.keyboard.press("Escape")
     page.keyboard.press("Escape")
 
 
@@ -103,17 +102,17 @@ def test_all_sessions_filter_survives_a_reload(
     browser: Browser,
     multi_user_server: MultiUserServer,
 ) -> None:
-    """Picking "All sessions" still scopes the list after a full page reload.
+    """Picking "Me and Others" still scopes the list after a full page reload.
 
-    The default filter is "My sessions", which hides sessions shared to the
+    The default filter is "Me", which hides sessions shared to the
     viewer by others. Seeds a session the viewer owns and one the admin shared
-    with them, picks "All sessions" (bringing the shared row in), then reloads.
-    Without persistence the filter would snap back to the "My sessions" default
+    with them, picks "Me and Others" (bringing the shared row in), then reloads.
+    Without persistence the filter would snap back to the "Me" default
     on load, dropping the shared row again.
 
     "All" is a non-default slice, so this genuinely exercises persistence: a
     reload that landed on the default would fail here. Asserts both the visible
-    effect (shared row returns and stays) and the menu state (the radio item
+    effect (shared row returns and stays) and the menu state (the owner checkbox
     reads checked), so a list that happened to look right for another reason
     can't pass.
     """
@@ -129,7 +128,7 @@ def test_all_sessions_filter_survives_a_reload(
         page.goto(f"{server.public_url}/c/{owned}")
         expect(page.locator(_FILTER)).to_be_visible(timeout=30_000)
 
-        # Default "My sessions": the owned row shows and the shared one is
+        # Default "Me": the owned row shows and the shared one is
         # hidden, so picking "All" below is a real change rather than a no-op.
         expect(_row(page, owned)).to_be_visible(timeout=30_000)
         expect(_row(page, shared)).to_have_count(0, timeout=30_000)
@@ -139,7 +138,7 @@ def test_all_sessions_filter_survives_a_reload(
         expect(_row(page, owned)).to_be_visible()
 
         # The reload the fix is about: a fresh document, so the sidebar must
-        # re-seed the filter from storage rather than snap back to "My sessions".
+        # re-seed the filter from storage rather than snap back to "Me".
         page.reload()
         expect(page.locator(_FILTER)).to_be_visible(timeout=30_000)
         expect(_row(page, owned)).to_be_visible(timeout=30_000)
@@ -169,7 +168,7 @@ def test_shared_sessions_filter_survives_a_reload(
     with user_page(browser, headers={"X-Forwarded-Email": viewer_email}) as page:
         page.goto(f"{server.public_url}/c/{owned}")
         expect(page.locator(_FILTER)).to_be_visible(timeout=30_000)
-        # Default "My sessions" hides the shared row; picking "Shared" brings it
+        # Default "Me" hides the shared row; picking "Shared" brings it
         # in and drops the owned one.
         _set_filter(page, "shared")
         expect(_row(page, shared)).to_be_visible(timeout=15_000)
@@ -183,35 +182,25 @@ def test_shared_sessions_filter_survives_a_reload(
 
 
 @pytest.mark.flaky(reruns=2, reruns_delay=5)
-def test_stored_shared_filter_is_dropped_on_a_single_user_server(
+def test_stored_shared_filter_remains_reachable_on_a_local_frontend(
     page: Page,
     live_server: str,
     seeded_session: tuple[str, str],
 ) -> None:
-    """A persisted "shared" doesn't strand the viewer on a single-user server.
-
-    ``live_server`` is loopback-only, so the funnel drops "Shared with me" —
-    there's one user and the slice is meaningless. Seeding the stored value
-    that a multi-user server would have written (or a hand-edited entry) must
-    therefore fall back to the "My sessions" default: honoring it would scope
-    the list to a slice with no menu entry to leave it by, i.e. an empty list
-    the viewer can't escape.
-
-    Uses ``add_init_script`` so the value is in storage *before* any app script
-    runs, which is what a returning viewer's first paint actually sees.
-    """
+    """A local frontend keeps Others reachable and lets the viewer return to Me."""
     _base_url, session_id = seeded_session
     page.add_init_script(f"localStorage.setItem({_STORAGE_KEY!r}, 'shared');")
 
     page.goto(f"{live_server}/c/{session_id}")
     expect(page.locator(_FILTER)).to_be_visible(timeout=30_000)
 
-    # The viewer's own session renders (an honored "shared" would hide it), and
-    # the menu falls back to the "My sessions" default with no Shared option to
-    # have selected.
-    expect(_row(page, session_id)).to_be_visible(timeout=30_000)
+    expect(_row(page, session_id)).to_have_count(0)
     open_session_filters(page)
-    expect(page.locator('[data-testid="session-filter-mine"]')).to_have_attribute(
+    expect(page.get_by_test_id("session-owner-shared")).to_have_attribute(
         "aria-checked", "true", timeout=15_000
     )
-    expect(page.locator('[data-testid="session-filter-shared"]')).to_have_count(0)
+    page.get_by_test_id("session-owner-mine").click()
+    page.get_by_test_id("session-owner-shared").click()
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    expect(_row(page, session_id)).to_be_visible(timeout=30_000)

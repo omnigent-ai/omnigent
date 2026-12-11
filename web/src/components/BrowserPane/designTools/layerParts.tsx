@@ -189,6 +189,12 @@ export function PickHint({ rect, onClose }: { rect: LayerRect; onClose?: () => v
   );
 }
 
+/** A hit's tag: the React component it's in, when the page said, then the element. */
+export function hitTag(hit: Hit): string {
+  const component = hit.react?.components[0];
+  return component ? `${component} · ${elementTag(hit.element)}` : elementTag(hit.element);
+}
+
 /** The outline round a hovered or picked element, with its tag. */
 export function ElementOutline({ hit, picked }: { hit: Hit; picked: boolean }) {
   return (
@@ -205,7 +211,7 @@ export function ElementOutline({ hit, picked }: { hit: Hit; picked: boolean }) {
           hit.rect.y >= 28 ? "-top-7" : "top-1",
         )}
       >
-        {elementTag(hit.element)}
+        {hitTag(hit)}
       </span>
     </div>
   );
@@ -219,6 +225,7 @@ export function RequestCard({
   cardRef,
   style,
   field,
+  actions,
   sendDisabled,
   onCancel,
   onSubmit,
@@ -226,6 +233,8 @@ export function RequestCard({
   cardRef?: Ref<HTMLFormElement>;
   style: CSSProperties;
   field: ReactNode;
+  /** More controls, before Cancel (Annotate's Parent component). */
+  actions?: ReactNode;
   sendDisabled: boolean;
   onCancel?: () => void;
   onSubmit?: () => void;
@@ -246,6 +255,7 @@ export function RequestCard({
     >
       {field}
       <div className="flex items-center gap-2">
+        {actions}
         <Button
           componentId="browserDesignTools.annotate.cancel"
           type="button"

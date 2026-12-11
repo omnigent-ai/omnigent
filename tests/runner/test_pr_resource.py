@@ -540,7 +540,7 @@ def test_reads_and_preferences_for_an_ssh_alias_origin_reach_github(
     assert pr_resource.pr_diff(str(repo))["patch"] == "alias-patch"
     assert pr_resource.pr_file_diff(str(repo), "", "a.txt")["after"] == "a"
     pr_resource.set_pr_preference(str(repo), remote="upstream")
-    assert ("repo", "set-default", "upstream") in calls
+    assert ("repo", "set-default", "--", "upstream") in calls
 
 
 @pytest.mark.parametrize("url", ["ssh://git@github.com:22/o/r.git", "https://github.com:443/o/r"])

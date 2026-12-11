@@ -15,6 +15,7 @@ from omnigent.debug_logging import (
     set_current_runner_id,
     set_current_session_id,
 )
+from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.session_metadata_logging import harness_attributes
 
 _logger = logging.getLogger("omnigent.server.creation")
@@ -25,6 +26,24 @@ CreationStageAttribute = Literal[
     "create_acl_ms",
     "create_host_launch_ms",
 ]
+
+RunnerConnectWaitOutcome = Literal["connected", "not_connected", "cancelled", "error"]
+
+
+@telemetry_guarded
+def record_runner_connect_wait(duration_s: float, outcome: RunnerConnectWaitOutcome) -> None:
+    """Record one tunnel wait, including recovery waits and already-connected runners.
+
+    This is time spent waiting at the caller, not time since launch. Multiple
+    callers may wait for the same runner; refusals before a wait are excluded.
+    """
+    from opentelemetry import metrics
+
+    metrics.get_meter("omnigent.server").create_histogram(
+        "omnigent.server.runner.connect_wait.duration",
+        unit="s",
+        description="Time spent waiting for a runner tunnel, by wait outcome.",
+    ).record(duration_s, {"outcome": outcome})
 
 
 @contextlib.contextmanager

@@ -153,20 +153,20 @@ describe("the list's states on the new page", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("titles a failed read and offers Try Again", () => {
+  it("titles a failed read and offers Try again", () => {
     renderTab({
       status: { kind: "failed", message: "GitHub is unavailable.", error: new Error("x") } as never,
     });
     expect(screen.getByRole("alert")).toHaveTextContent("Commits Unavailable");
     expect(screen.getByRole("alert")).toHaveTextContent("GitHub is unavailable.");
-    expect(screen.getByRole("button", { name: "Try Again" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 
   it("says a slow read is still loading, without an alert", () => {
     renderTab({ status: { kind: "slow" } as never });
     expect(screen.getByRole("status")).toHaveTextContent("Still Loading Commits");
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByRole("button", { name: "Try Again" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
   });
 });
 
@@ -288,7 +288,7 @@ describe("the open commit's header on the new page", () => {
 });
 
 describe("the open commit's states on the new page", () => {
-  it("loads in one line, then titles a failure with Try Again", () => {
+  it("loads in one line, then titles a failure with Try again", () => {
     diff.current = { isPending: true, error: null, data: undefined };
     const view = renderTab({ selectedSha: COMMITS[0]!.sha });
     expect(screen.getByRole("status")).toHaveTextContent("Loading commit changes…");
@@ -299,7 +299,7 @@ describe("the open commit's states on the new page", () => {
     };
     view.rerenderWith({ timeline: true });
     expect(screen.getByRole("alert")).toHaveTextContent("Commit Changes Unavailable");
-    expect(screen.getByRole("button", { name: "Try Again" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
     // Off the new page, the same failure keeps the classic message.
     view.rerenderWith({ timeline: false });
     expect(screen.getByRole("alert")).toHaveTextContent("GitHub is unavailable.");

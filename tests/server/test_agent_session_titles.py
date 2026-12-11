@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -125,19 +125,30 @@ async def test_no_policy_uses_proposal_without_inference(
     generator.assert_not_awaited()
 
 
-@pytest.mark.parametrize("failure", [None, "", "?", RuntimeError("offline"), TimeoutError()])
+# Module-level exception instances retain finished test apps through their tracebacks.
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "",
+        "?",
+        pytest.param(lambda: RuntimeError("offline"), id="failure3"),
+        pytest.param(TimeoutError, id="failure4"),
+    ],
+)
 async def test_failed_generation_preserves_existing_title(
     title_app: FastAPI,
     title_client: httpx.AsyncClient,
     title_session: Conversation,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    failure: str | Exception | None,
+    failure: str | Callable[[], Exception] | None,
 ) -> None:
+    result = failure() if callable(failure) else failure
     generator = (
-        AsyncMock(side_effect=failure)
-        if isinstance(failure, Exception)
-        else AsyncMock(return_value=failure)
+        AsyncMock(side_effect=result)
+        if isinstance(result, Exception)
+        else AsyncMock(return_value=result)
     )
     monkeypatch.setattr(title_app.state.background_title_coordinator, "_generator", generator)
     response = await title_client.post(

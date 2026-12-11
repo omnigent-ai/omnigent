@@ -219,6 +219,9 @@ def test_configuration_changes_keep_full_coverage(scope_module, path, before, af
         "omnigent/connections/github/__init__.py",
         "omnigent/server/accounts_store.py",
         "omnigent/server/device_grant_store.py",
+        "omnigent/factory/file_folders.py",
+        "omnigent/factory/file_lifecycle.py",
+        "tests/_helpers/factory_files.py",
         "omnigent/server/host_session_recovery.py",
         "omnigent/server/journal_markers.py",
         "omnigent/server/routes/_sessions/helpers.py",
@@ -232,6 +235,7 @@ def test_configuration_changes_keep_full_coverage(scope_module, path, before, af
         "omnigent/db/utils.py",
         "tests/stores/test_host_store.py",
         "tests/db/test_utils.py",
+        "tests/factory/test_ticket_journeys.py",
         "tests/conftest.py",
         "deploy/cockroachdb/docker-compose.yml",
         ".github/workflows/ci.yml",
@@ -252,7 +256,38 @@ def test_database_paths_run_dialect_lanes(scope_module, path):
 @pytest.mark.parametrize(
     "path",
     [
+        "omnigent/factory/beta/store.py",
+        "tests/factory/test_beta_store.py",
+        "tests/factory/test_beta_kpis.py",
+        "tests/factory/conftest.py",
+        "tests/factory/_beta_helpers.py",
+        "tests/factory/test_mysql_index_hints.py",
+    ],
+)
+def test_beta_paths_run_only_postgres_and_mysql(scope_module, path):
+    selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
+    assert selection["database"] == "false"
+    assert selection["beta_database"] == "true"
+
+
+@pytest.mark.parametrize(
+    "files,reason",
+    [
+        ([], ""),
+        ([], "Full run"),
+        ([{"filename": "README.md", "status": "modified"}], "Unknown checkout"),
+    ],
+)
+def test_full_runs_include_beta_database(scope_module, files, reason):
+    selection = scope_module.select_scope(files, reason=reason)
+    assert selection["database"] == selection["beta_database"] == "true"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
         "omnigent/server/app.py",
+        "tests/factory/test_ticket_store.py",
         "omnigent/server/auth.py",
         "omnigent/server/scheduled/schedule.py",
         "omnigent/entities/agent.py",
@@ -265,7 +300,7 @@ def test_database_paths_run_dialect_lanes(scope_module, path):
 )
 def test_unrelated_changes_skip_dialect_lanes(scope_module, path):
     selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
-    assert selection["database"] == "false"
+    assert selection["database"] == selection["beta_database"] == "false"
     assert selection["backend"] == "true"
 
 
@@ -280,7 +315,7 @@ def test_added_unrelated_file_skips_dialect_lanes(scope_module):
     selection = scope_module.select_scope(
         [{"filename": "omnigent/server/new_route.py", "status": "A"}]
     )
-    assert selection["database"] == "false"
+    assert selection["database"] == selection["beta_database"] == "false"
     assert selection["backend"] == "true"
 
 
@@ -794,7 +829,11 @@ def test_unknown_or_non_pr_input_keeps_full_coverage(tmp_path, merged_repo, faul
     )
     assert scope["backend"] == scope["e2e"] == scope["omnidev"] == scope["sidecar"] == "true"
     assert scope["ui"] == "full"
-    assert scope["database"] == str(fault not in {"deleted", "renamed"}).lower()
+    assert (
+        scope["database"]
+        == scope["beta_database"]
+        == str(fault not in {"deleted", "renamed"}).lower()
+    )
     if fault in {"push", "schedule", "workflow_dispatch"}:
         assert scope["reason"] == "Push, scheduled and manual runs use full CI"
 
@@ -817,6 +856,15 @@ def test_workflows_connect_selection_to_jobs():
         # Job conditions run before GitHub expands (and rejects) an empty matrix.
         assert job.get("if") == "needs.setup.outputs.matrix != '{\"include\":[]}'"
         assert job["strategy"]["matrix"] == "${{ fromJSON(needs.setup.outputs.matrix) }}"
+    for name in ("stores-postgres", "stores-mysql"):
+        commands = [
+            step["run"]
+            for step in workflows["ci"]["jobs"][name]["steps"]
+            if "pytest" in step.get("run", "")
+        ]
+        assert len(commands) == 1
+        for path in ("tests/factory/test_beta_*.py", "tests/factory/test_mysql_index_hints.py"):
+            assert path in commands[0].split(), (name, path)
     assert workflows["ci"]["jobs"]["scope"]["name"] == "CI coverage scope"
     assert workflows["e2e"]["jobs"]["setup"]["name"] == "E2E coverage scope"
     assert workflows["e2e-ui"]["jobs"]["setup"]["name"] == "UI coverage scope"
@@ -841,21 +889,62 @@ def test_workflows_connect_selection_to_jobs():
         step = next(step for step in web_steps if step.get("name") == name)
         assert "if" not in step
     assert workflows["web-tests"]["jobs"]["web-test"]["name"] == "web test"
-    coverage = next(step for step in web_steps if step.get("name") == "Run tests with coverage")
-    assert coverage["if"] == "github.event_name == 'push'"
-    assert "test:coverage" in coverage["run"]
-    for name in ("Summarize coverage", "Upload UI coverage summary"):
-        step = next(step for step in web_steps if step.get("name") == name)
-        assert step["if"] == "always() && github.event_name == 'push'"
     vitest = workflows["web-tests"]["jobs"]["web-vitest"]
     assert vitest["needs"] == "scope"
     assert vitest["if"] == (
-        "${{ github.event_name == 'pull_request' && !github.event.pull_request.draft "
-        "&& needs.scope.outputs.web == 'true' }}"
+        "${{ !github.event.pull_request.draft && needs.scope.outputs.web == 'true' }}"
     )
+    coverage = next(
+        step for step in vitest["steps"] if step.get("name") == "Run tests with coverage"
+    )
+    assert coverage["if"] == "github.event_name == 'push'"
+    assert coverage["run"] == (
+        "pnpm --filter web exec vitest run "
+        "--shard=${{ matrix.shard }}/${{ strategy.job-total }} "
+        "--coverage --reporter=blob "
+        "--outputFile=vitest-reports/blob-${{ matrix.shard }}.json"
+    )
+    blob_upload = next(
+        step for step in vitest["steps"] if step.get("name") == "Upload coverage blob"
+    )
+    assert blob_upload["if"] == "always() && github.event_name == 'push'"
+    assert blob_upload["with"]["name"] == (
+        "ui-coverage-blob-${{ github.run_id }}-${{ matrix.shard }}"
+    )
+    assert blob_upload["with"]["path"] == "web/vitest-reports/"
+    merge = workflows["web-tests"]["jobs"]["web-coverage"]
+    assert merge["needs"] == ["scope", "web-vitest"]
+    assert merge["if"] == (
+        "${{ always() && github.event_name == 'push' && needs.scope.outputs.web == 'true' }}"
+    )
+    merge_steps = merge["steps"]
+    download = next(step for step in merge_steps if step.get("name") == "Download coverage blobs")
+    assert download["with"]["pattern"] == "ui-coverage-blob-${{ github.run_id }}-*"
+    assert download["with"]["path"] == blob_upload["with"]["path"]
+    assert download["with"]["merge-multiple"] is True
+    blob_guard = next(step for step in merge_steps if step.get("id") == "coverage-blobs")
+    assert "if" not in blob_guard
+    assert "-ne 4" in blob_guard["run"]
+    merge_run = next(step for step in merge_steps if step.get("name") == "Merge coverage reports")
+    assert "if" not in merge_run
+    assert merge_run["run"] == (
+        "pnpm --filter web exec vitest --merge-reports=vitest-reports --coverage"
+    )
+    assert (
+        merge_steps.index(download) < merge_steps.index(blob_guard) < merge_steps.index(merge_run)
+    )
+    for name in ("Summarize coverage", "Upload UI coverage summary"):
+        step = next(step for step in merge_steps if step.get("name") == name)
+        assert step["if"] == (
+            "always() && github.event_name == 'push' && steps.coverage-blobs.outcome == 'success'"
+        )
+        assert merge_steps.index(merge_run) < merge_steps.index(step)
+    assert "web-coverage" in workflows["web-tests"]["jobs"]["result"]["needs"]
     assert vitest["strategy"]["fail-fast"] is False
     assert vitest["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
-    vitest_run = next(step["run"] for step in vitest["steps"] if step.get("name") == "Run tests")
+    vitest_step = next(step for step in vitest["steps"] if step.get("name") == "Run tests")
+    assert vitest_step["if"] == "github.event_name == 'pull_request'"
+    vitest_run = vitest_step["run"]
     # pnpm's `--` is forwarded to Vitest and disables --shard. exec must pass it.
     assert vitest_run == (
         "pnpm --filter web exec vitest run --shard=${{ matrix.shard }}/${{ strategy.job-total }}"
@@ -961,6 +1050,20 @@ def test_workflows_connect_selection_to_jobs():
         assert jobs[name]["needs"] == "scope"
         output = "backend" if name == "pytest" else "database"
         assert f"needs.scope.outputs.{output} == 'true'" in jobs[name]["if"]
+    action = yaml.safe_load((ROOT / ".github/actions/dependency-ci-scope/action.yml").read_text())
+    assert (
+        action["outputs"]["beta_database"]["value"] == "${{ steps.scope.outputs.beta_database }}"
+    )
+    assert jobs["scope"]["outputs"]["beta_database"] == "${{ steps.scope.outputs.beta_database }}"
+    for name in ("stores-postgres", "stores-mysql"):
+        assert jobs[name]["if"] == (
+            "${{ !github.event.pull_request.draft && "
+            "(needs.scope.outputs.database == 'true' || "
+            "needs.scope.outputs.beta_database == 'true') }}"
+        )
+    assert jobs["stores-cockroachdb"]["if"] == (
+        "${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}"
+    )
     for name, output in (("omnidev", "omnidev"), ("codex-parity", "sidecar")):
         assert f"needs.scope.outputs.{output} == 'true'" in jobs[name]["if"]
     for name, output in (("e2e", "e2e"), ("integration", "integration")):
@@ -999,11 +1102,39 @@ def test_workflows_connect_selection_to_jobs():
             )
             assert (process.returncode == 0) == (status == "success")
         assert "checkout@" in result["steps"][1]["uses"]
-        validate = result["steps"][-1]
+        validate = next(
+            step
+            for step in result["steps"]
+            if step.get("name") == "Require selected consumer results"
+        )
         assert validate["env"]["NEEDS"] == "${{ toJSON(needs) }}"
         assert validate["run"] == f"python3 .github/scripts/ci/require_results.py {suite}"
         if suite == "web":
             assert validate["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+
+
+@pytest.mark.parametrize("blob_count", [0, 3, 4, 5])
+def test_web_coverage_requires_all_blobs(tmp_path: Path, blob_count: int):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/web-tests.yml").read_text())
+    guard = next(
+        step
+        for step in workflow["jobs"]["web-coverage"]["steps"]
+        if step.get("id") == "coverage-blobs"
+    )
+    blobs = tmp_path / "web/vitest-reports"
+    blobs.mkdir(parents=True)
+    for shard in range(1, blob_count + 1):
+        (blobs / f"blob-{shard}.json").write_text("{}")
+    process = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", guard["run"]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (process.returncode == 0) == (blob_count == 4)
+    if blob_count != 4:
+        assert f"Expected 4 coverage blobs, found {blob_count}" in process.stdout
 
 
 def _run_merge_gate(

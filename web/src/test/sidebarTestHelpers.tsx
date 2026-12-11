@@ -20,6 +20,7 @@ export function renderSidebar(
   props: {
     open?: boolean;
     onClose?: () => void;
+    onOpen?: () => void;
     route?: string;
     browserHistory?: boolean;
     routing?: RoutingApi;
@@ -30,9 +31,11 @@ export function renderSidebar(
     info?: ServerInfo;
     /** Rendered inside the router after the sidebar, e.g. a location probe. */
     children?: ReactNode;
+    queryClient?: QueryClient;
   } = {},
 ) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const qc =
+    props.queryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const info =
     props.info ??
     (props.features ? { ...FALLBACK_SERVER_INFO, features: props.features } : "loading");
@@ -52,12 +55,22 @@ export function renderSidebar(
                   <Route
                     path={props.routePattern}
                     element={
-                      <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
+                      <Sidebar
+                        open={open}
+                        onClose={onClose}
+                        onOpen={props.onOpen}
+                        dragProgress={props.dragProgress}
+                      />
                     }
                   />
                 </Routes>
               ) : (
-                <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
+                <Sidebar
+                  open={open}
+                  onClose={onClose}
+                  onOpen={props.onOpen}
+                  dragProgress={props.dragProgress}
+                />
               )}
               {props.children}
             </Router>

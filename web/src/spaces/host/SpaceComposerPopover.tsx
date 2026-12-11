@@ -236,7 +236,7 @@ function PopoverFrame({
       className={cn(
         "z-30 flex flex-col rounded-xl border border-border bg-background shadow-lg",
         isMobile
-          ? "fixed inset-x-0 bottom-0 rounded-b-none border-x-0 border-b-0"
+          ? "fixed inset-x-0 bottom-0 rounded-b-none border-x-0 border-b-0 pb-[var(--omnigent-safe-bottom)]"
           : // No overflow clipping: the composer's slash and "@" menus open above it.
             "absolute",
       )}

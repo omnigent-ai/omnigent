@@ -18,11 +18,13 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import encode_agent_kind
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_conversation_engine,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import StaleCursorError
@@ -47,7 +49,11 @@ class SqlAlchemyAgentStore(AgentStore):
     """
 
     def __init__(
-        self, storage_location: str, conversation_storage_location: str | None = None
+        self,
+        storage_location: str,
+        conversation_storage_location: str | None = None,
+        *,
+        schema_policy: SchemaPolicy = "create",
     ) -> None:
         """
         Initialize the SQLAlchemy agent store.
@@ -66,7 +72,7 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         super().__init__(storage_location)
         self.conversation_storage_location = conversation_storage_location
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.agent_store",
@@ -80,7 +86,7 @@ class SqlAlchemyAgentStore(AgentStore):
         self._conv_engine = (
             self._engine
             if conv_uri == storage_location
-            else get_or_create_conversation_engine(conv_uri)
+            else get_or_create_conversation_engine(conv_uri, **schema_options(schema_policy))
         )
         self._conv_session = make_named_managed_session_maker(
             self._conv_engine,

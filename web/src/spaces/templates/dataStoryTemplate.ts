@@ -200,7 +200,7 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .idea .question { margin: 0; }
 .idea .why { margin: 0; color: var(--muted); font-size: 13px; }
 .idea .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--faint); color: var(--muted); }
+.chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--faint); color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip[data-effort='quick'] { background: var(--done-soft); color: var(--done); }
 .chip[data-effort='deep'] { background: var(--waiting-soft); color: var(--waiting); }
 .idea .cited { font-size: 12.5px; color: var(--muted); }
@@ -208,6 +208,8 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .custom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
 .custom label { font-weight: 600; font-size: 13px; }
 .custom input { flex: 1; min-width: 200px; }
+.empty-custom { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.empty-custom label { flex-basis: 100%; }
 
 /* Building */
 .building { display: grid; grid-template-columns: minmax(0, 1fr) 180px; gap: 18px; align-items: center; padding: 18px 20px; background: var(--surface); border: 1px solid var(--accent); border-radius: 14px; }
@@ -226,12 +228,16 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .headline-card .delta[data-tone='good'] { color: var(--up); }
 .headline-card .delta[data-tone='bad'] { color: var(--down); }
 .headline-card .context { color: var(--muted); font-size: 13px; }
-.summary-text { font-size: 16px; line-height: 1.6; max-width: 720px; margin: 0; }
-.section { display: grid; gap: 10px; }
+.summary-text { font-size: 16px; line-height: 1.6; max-width: var(--story-column); margin: 0; }
+.section { display: grid; gap: 10px; max-width: var(--story-column); }
+/* One reading column: the text, charts, cards and sources share it. A narrower page fills its width. */
+main { --story-column: 720px; }
+.headline-card, .about, .building { max-width: var(--story-column); }
+.column { height: 0; max-width: var(--story-column); }
 .section h2 { font-size: 18px; margin: 0; }
-.section .body { margin: 0; max-width: 720px; line-height: 1.6; }
-.takeaway { margin: 0; padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 8px 8px 0; max-width: 720px; }
-.chart-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px 8px; }
+.section .body { margin: 0; max-width: var(--story-column); line-height: 1.6; }
+.takeaway { margin: 0; padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 8px 8px 0; max-width: var(--story-column); }
+.chart-box { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px 8px; max-width: var(--story-column); }
 .chart-box h3 { font-size: 13px; margin: 0 0 6px; color: var(--muted); font-weight: 600; }
 .chart.chart { width: 100%; height: auto; display: block; overflow: visible; }
 .chart .grid { stroke: var(--faint); stroke-width: 1; }
@@ -343,6 +349,7 @@ ${SPACE_KIT_HELPERS}
   var seriesDocs = dict();
   var loaded = { ideas: false, story: false };
   var actionItems = [];
+  var actionsKnown = true;
   var seen = {};
   var pending = dict();
   var openSince = dict();
@@ -466,9 +473,11 @@ ${SPACE_KIT_HELPERS}
 
   function onActions(snapshot) {
     if (snapshot.status === 'loading') return;
+    var wasUnknown = !actionsKnown;
+    actionsKnown = true;
     var items = snapshot.items || [];
     var key = items.map(function (item) { return [item.id, item.status, item.summary || ''].join(':'); }).join('|');
-    if (key === seen.actions) return;
+    if (key === seen.actions && !wasUnknown) return;
     seen.actions = key;
     actionItems = items;
     schedule();
@@ -574,14 +583,23 @@ ${SPACE_KIT_HELPERS}
     return node;
   }
 
+  // The width a chart's drawing is laid out at: the story column less the chart box's own padding and
+  // border, so the SVG is drawn at its CSS size and its labels keep their size.
+  var CHART_BOX_CHROME = 30;
+  function chartWidth(options) {
+    if (options && options.width) return Math.max(280, Math.min(900, options.width));
+    var column = $('column').clientWidth || $('view').clientWidth || 640;
+    return Math.max(280, column - CHART_BOX_CHROME);
+  }
+
   // A chart for one series record: line, area, bar or column, with annotations, a legend that
   // hides and shows series, and each point's value on hover or focus.
   function chart(chartId, options) {
     var data = seriesById()[chartId];
     if (!data) return el('p', { class: 'muted', text: 'No data for this chart yet.' });
-    var width = Math.max(280, Math.min(900, (options && options.width) || $('view').clientWidth || 640));
+    var width = chartWidth(options);
     var height = (options && options.height) || Math.round(Math.max(180, Math.min(300, width * 0.42)));
-    var pad = { l: 46, r: 16, t: 16, b: 28 };
+    var unit = data.unit || '';
     var visible = data.series.filter(function (entry) { return !hiddenSeries[chartId + '/' + entry.name]; });
     var xs = [];
     data.series.forEach(function (entry) { entry.points.forEach(function (point) { if (xs.indexOf(point.x) === -1) xs.push(point.x); }); });
@@ -594,21 +612,48 @@ ${SPACE_KIT_HELPERS}
     if (bars || (lo > 0 && lo < hi * 0.35)) lo = Math.min(0, lo);
     if (bars) hi = Math.max(0, hi);
     if (hi === lo) hi = lo + 1;
+    // The axes carry the unit on every value tick, and the chart's own axis labels when it has them.
+    // Tick labels get at most 40% of the width, so the plot keeps room whatever the values are.
+    var ticks = [0, 0.5, 1].map(function (step) { return lo + (hi - lo) * step; });
+    var tickRoom = Math.floor(width * 0.4);
+    var maxChars = Math.max(7, Math.floor((tickRoom - (data.y_label ? 30 : 12)) / 6.5));
+    // A tick keeps its magnitude: the unit goes first, then the number's compact or exponent form.
+    // When the unit does not fit on a tick, it moves to the axis title.
+    var fullTexts = ticks.map(function (value) { return format(value, unit); });
+    var unitOnTicks = fullTexts.every(function (text) { return text.length <= maxChars; });
+    var tickText = unitOnTicks ? fullTexts : ticks.map(function (value) {
+      var bare = format(value);
+      return bare.length <= maxChars ? bare : value.toExponential(1).replace('+', '');
+    });
+    var widest = Math.max.apply(null, tickText.map(function (text) { return text.length; }));
+    // The axis title is the y label plus the unit when the unit is off the ticks. A title too long for
+    // the plot's height keeps the unit and drops the label, since the unit is what reads the numbers.
+    var titleRoom = Math.floor((height - 16 - (data.x_label ? 42 : 28)) / 5.5);
+    var unitTitle = !unitOnTicks && unit ? '(' + unit + ')' : '';
+    var fullTitle = [data.y_label || '', unitTitle].filter(Boolean).join(' ');
+    var axisTitle = fullTitle.length <= titleRoom || !unitTitle ? fullTitle : unitTitle;
+    var pad = { l: Math.min(tickRoom, Math.max(40, Math.ceil(widest * 6.5) + 8) + (axisTitle ? 24 : 6)), r: 16, t: 16, b: data.x_label ? 42 : 28 };
     var y = scale(lo, hi, height - pad.b, pad.t);
     var band = (width - pad.l - pad.r) / Math.max(1, xs.length);
     var x = function (key) { return pad.l + band * xs.indexOf(key) + band / 2; };
     var node = svg('svg', { class: 'chart', viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': data.title || 'Chart' });
-    [0, 0.5, 1].forEach(function (step) {
-      var value = lo + (hi - lo) * step;
+    ticks.forEach(function (value, index) {
       node.appendChild(svg('line', { class: 'grid', x1: pad.l, x2: width - pad.r, y1: y(value), y2: y(value) }));
-      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: format(value) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: pad.l - 6, y: y(value) + 4, 'text-anchor': 'end', text: tickText[index] }));
     });
+    if (axisTitle) {
+      var titleText = axisTitle.length > titleRoom ? axisTitle.slice(0, titleRoom - 1) + '…' : axisTitle;
+      node.appendChild(svg('text', { class: 'axis-label', transform: 'translate(12 ' + ((pad.t + height - pad.b) / 2) + ') rotate(-90)', 'text-anchor': 'middle', text: titleText }));
+    }
     var every = Math.max(1, Math.ceil(xs.length / Math.max(2, Math.floor(width / 90))));
+    var keyY = height - (data.x_label ? 22 : 8);
     xs.forEach(function (key, index) {
       if (index % every) return;
-      node.appendChild(svg('text', { class: 'axis-label', x: x(key), y: height - 8, 'text-anchor': 'middle', text: String(key).slice(0, 12) }));
+      node.appendChild(svg('text', { class: 'axis-label', x: x(key), y: keyY, 'text-anchor': 'middle', text: String(key).slice(0, 12) }));
     });
-    var unit = data.unit || '';
+    if (data.x_label) {
+      node.appendChild(svg('text', { class: 'axis-label', x: (pad.l + width - pad.r) / 2, y: height - 4, 'text-anchor': 'middle', text: String(data.x_label).slice(0, 60) }));
+    }
     visible.forEach(function (entry) {
       var stroke = color(data.series.indexOf(entry));
       if (bars) {
@@ -742,11 +787,12 @@ ${SPACE_KIT_HELPERS}
     var empty = ready && !value && !found && !(build.open || build.undelivered);
     $('empty').hidden = !empty;
     $('content').hidden = !value;
-    // A built story is the whole page; the guide is for choosing and making one.
-    $('guide').hidden = Boolean(value) && !value.example;
+    // A built story is the whole page; the guide is for choosing and making one, so it waits for the
+    // records to say there is no story yet.
+    $('guide').hidden = !ready || (Boolean(value) && !value.example);
     $('guide').open = $('guide').open || empty;
     renderHeader(value, refresh);
-    renderFindStatus(found, find, empty);
+    renderFindStatus(found, find, empty, build);
     renderBuilding(build, value);
     renderRun(refresh, build);
     if (!viewDirty) return;
@@ -772,9 +818,9 @@ ${SPACE_KIT_HELPERS}
     var button = $('refresh');
     button.hidden = !value || !canAct || Boolean(value.example);
     var refreshStarting = refresh.undelivered && sessionStarting();
-    button.disabled = (refresh.open && !refresh.undelivered) || refreshStarting;
-    button.toggleAttribute('aria-busy', refreshStarting);
-    button.textContent = refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
+    button.disabled = !actionsKnown || (refresh.open && !refresh.undelivered) || refreshStarting;
+    button.toggleAttribute('aria-busy', !actionsKnown || refreshStarting);
+    button.textContent = !actionsKnown ? 'Checking…' : refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
   }
 
   function stages(listId, now) {
@@ -785,17 +831,21 @@ ${SPACE_KIT_HELPERS}
   }
 
   // Finding ideas: under the empty state's button before there are any, on the ideas box after.
-  function renderFindStatus(found, find, empty) {
+  function renderFindStatus(found, find, empty, build) {
     [$('find-empty'), $('find')].forEach(function (button) {
       var findStarting = find.undelivered && sessionStarting();
-      button.disabled = !canAct || (find.open && !find.undelivered) || findStarting;
-      button.toggleAttribute('aria-busy', findStarting);
-      button.textContent = find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
+      button.disabled = !canAct || !actionsKnown || (find.open && !find.undelivered) || findStarting;
+      button.toggleAttribute('aria-busy', !actionsKnown || findStarting);
+      button.textContent = !actionsKnown ? 'Checking…' : find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
     });
+    var buildBusy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    $('empty-custom').hidden = !canAct;
+    $('empty-custom-go').disabled = !canAct || buildBusy;
     // Once a story is built the page is that story: another story is a new space.
     var built = Boolean(story() && !story().example);
-    $('find').hidden = !canAct || !found || built;
-    $('window-label').hidden = !canAct || built;
+    var unread = !(loaded.ideas && loaded.story);
+    $('find').hidden = !canAct || !found || built || unread;
+    $('window-label').hidden = !canAct || built || unread;
     var line = find.text ? find.text + (find.working && find.since ? ' ' + elapsed(find.since) + ' · usually 1 to 3 minutes' : '') : '';
     $('empty-run').textContent = empty ? line : '';
     $('progress').hidden = !(empty && find.working);
@@ -877,7 +927,7 @@ ${SPACE_KIT_HELPERS}
   }
 
   function ideaCard(idea, picked, disabled) {
-    var chips = (idea.sources || []).slice(0, 3).map(function (source) { return el('span', { class: 'chip', title: source.detail || null, text: source.name }); });
+    var chips = (idea.sources || []).slice(0, 3).map(function (source) { return el('span', { class: 'chip', title: source.detail ? source.name + ': ' + source.detail : source.name, text: source.name }); });
     if (idea.effort) chips.unshift(el('span', { class: 'chip', 'data-effort': idea.effort, text: idea.effort === 'quick' ? 'Quick' : idea.effort === 'deep' ? 'Deep dive' : 'A few minutes' }));
     return el('article', { class: 'idea', 'data-picked': picked ? 'true' : null, 'data-omnigent-ref': 'ideas/current#' + idea.id, 'data-omnigent-label': idea.title }, [
       el('h3', { text: idea.title }),
@@ -895,11 +945,12 @@ ${SPACE_KIT_HELPERS}
   function renderIdeas(found, value, build) {
     var box = $('ideas');
     var wasHidden = box.hidden;
-    box.hidden = !found || Boolean(value && !value.example);
+    // Until the story record is read, the ideas may belong to a story already built.
+    box.hidden = !(loaded.ideas && loaded.story) || !found || Boolean(value && !value.example);
     if (box.hidden) return;
     if (wasHidden) box.open = !value;
     var list = ideaList();
-    var busy = (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    var busy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
     var note = [];
     if (found.example) note.push('Example ideas.');
     else if (found.scanned_at) note.push('From ' + (found.sessions_read || 0) + ' sessions in the last ' + found.window_days + ' days, ' + ago(found.scanned_at) + '.');
@@ -985,6 +1036,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load the story: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!loaded[name] && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var key = stamp(snapshot.items);
     if (loaded[name] && key === seen[name]) return;
     seen[name] = key;
@@ -1020,17 +1073,21 @@ ${SPACE_KIT_HELPERS}
     // Not a form: the sandboxed frame may not submit forms, so Chrome would drop the submission.
     // The text stays until the request is sent, so a failed one can be sent again; text typed
     // since then is kept.
-    function submitCustom() {
-      if ($('custom-go').disabled) return;
-      var submitted = $('custom-text').value;
-      buildCustom(submitted).then(function (sent) {
-        if (sent && $('custom-text').value === submitted) $('custom-text').value = '';
+    function bindCustomInput(inputId, buttonId) {
+      function submit() {
+        if ($(buttonId).disabled) return;
+        var submitted = $(inputId).value;
+        buildCustom(submitted).then(function (sent) {
+          if (sent && $(inputId).value === submitted) $(inputId).value = '';
+        });
+      }
+      $(buttonId).addEventListener('click', submit);
+      $(inputId).addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submit(); }
       });
     }
-    $('custom-go').addEventListener('click', submitCustom);
-    $('custom-text').addEventListener('keydown', function (event) {
-      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitCustom(); }
-    });
+    bindCustomInput('empty-custom-text', 'empty-custom-go');
+    bindCustomInput('custom-text', 'custom-go');
     if (window.ResizeObserver) {
       new ResizeObserver(function () {
         var width = Math.round($('view').clientWidth || 0);
@@ -1054,7 +1111,10 @@ ${SPACE_KIT_HELPERS}
       collections.story.watch(function (snapshot) { onSnapshot('story', snapshot); }, { intervalMs: 4000, limit: 5 });
       watchEveryPage(collections.series, onSeries, { intervalMs: 6000, limit: 50 });
       collections.layout.watch(function (snapshot) { onSnapshot('layout', snapshot); }, { intervalMs: 8000, limit: 5 });
-      if (canAct && typeof client.agent.watch === 'function') client.agent.watch(onActions, { intervalMs: 3000 });
+      if (canAct && typeof client.agent.watch === 'function') {
+        actionsKnown = false;
+        client.agent.watch(onActions, { intervalMs: 3000 });
+      }
       schedule();
     }, function (error) {
       $('loading').hidden = true;
@@ -1099,7 +1159,7 @@ const KIT_BODY = `
       <div class="meta" id="meta" hidden></div>
     </div>
     <div class="toolbar">
-      <label class="window" id="window-label">Look back
+      <label class="window" id="window-label" hidden>Look back
         <select id="window" aria-label="Days of sessions to read">
           <option value="3">3 days</option>
           <option value="7" selected>7 days</option>
@@ -1120,14 +1180,19 @@ const KIT_BODY = `
   <section id="empty" class="empty" hidden>
     <div>
       <h2>Find the story in your data work</h2>
-      <p>Your space session reads the sessions you worked in recently for data work: the tables you queried, the metrics you checked, the analyses you ran. Then it suggests a few stories worth telling.</p>
-      <p>Pick one, or describe your own. It gathers the data, writes the story with annotated charts, and designs this page for it, so your story looks like no one else’s.</p>
+      <p>Your space session can read the sessions you worked in recently for data work and suggest stories worth telling, or you can describe the story you already have in mind.</p>
+      <p>Either way, it gathers the data, writes the story with annotated charts, and designs this page for it, so your story looks like no one else’s.</p>
       <button type="button" id="find-empty" class="primary" data-omnigent-requires="action">Find stories in my work</button>
       <ol id="progress" class="progress" hidden>
         <li>Reading your recent sessions for data work</li>
         <li>Writing story ideas</li>
       </ol>
       <p id="empty-run" class="status"></p>
+      <div id="empty-custom" class="custom empty-custom" hidden>
+        <label for="empty-custom-text">Already know your story? Describe it directly</label>
+        <input type="text" id="empty-custom-text" maxlength="500" placeholder="For example: weekly active users by plan since September">
+        <button type="button" id="empty-custom-go" class="quiet" data-omnigent-requires="action">Build story</button>
+      </div>
     </div>
     ${STORY_ART}
   </section>
@@ -1147,6 +1212,7 @@ const KIT_BODY = `
   </section>
 
   <div id="content" hidden>
+    <div id="column" class="column" aria-hidden="true"></div>
     <div id="view" class="view"></div>
     <section id="about" class="about" hidden></section>
   </div>
@@ -1166,7 +1232,7 @@ const KIT_BODY = `
   </section>
 
   <section>
-    <details id="guide" class="guide">
+    <details id="guide" class="guide" hidden>
       <summary>How this works, and how to make it yours</summary>
       <div class="guide-grid">
         <div>
@@ -1221,6 +1287,10 @@ scale(d0, d1, r0, r1) is a linear scale; color(index) is a series color; tip(nod
 hover and focus tooltip; openSession(id); ref(path) for data-omnigent-ref; ago(iso);
 wrap(text, maxChars, maxLines) splits text for SVG; plain(text) drops Markdown marks; calm is
 true when the viewer prefers reduced motion; canAct, canWrite.
+
+The story has one reading column, 720px wide at most (the full width in a narrow page): its text,
+charts and cards use it. Size any wide element of your own, such as a table, to var(--story-column)
+so it lines up with them.
 
 Colors: var(name) with name one of text, muted, line, faint, surface, bg, accent, accent-soft,
 s1 to s6 (series), up, down, and done, waiting, blocked with their -soft forms; the kit switches
@@ -1280,7 +1350,7 @@ export const DATA_STORY_GUIDE = [
   "",
   "## Building a story",
   "",
-  "Build this story requests `build_story` with `idea_id` (and `title`); Something else sends `request`, the viewer's own words, instead. A build takes several minutes; the page shows its stages meanwhile.",
+  "Build this story requests `build_story` with `idea_id` (and `title`); describing a story directly from the empty state or Something else sends `request`, the viewer's own words, instead (without needing an `ideas` scan first). A build takes several minutes; the page shows its stages meanwhile.",
   "",
   "1. Gather the data with your own tools: run the queries the sessions ran, or read the files and tables they used. The page's CSP blocks network requests, so everything it shows comes from records. Every number must come from data you read or a result a session shows; never invent or extrapolate data. When you cannot reach the data, say so in the session and in `caveats`, and stop rather than guess.",
   '2. Write each chart\'s `series` record: `{title, kind: line|area|bar|column, unit, x_label, y_label, series: [{name, points: [{x, y}]}], annotations: [{x, series, label}]}`. `x` is a string (a date like "2026-11-02" or a category), `y` a number. Annotate the moments that matter (a launch, a spike, a change).',

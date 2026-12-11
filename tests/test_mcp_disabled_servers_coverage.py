@@ -1,4 +1,4 @@
-"""Require exactly one hook per supported executor; adapters assert launch consumption."""
+"""Require launch policy hooks and the caller-settings reapplication boundary."""
 
 import ast
 import contextlib
@@ -26,6 +26,7 @@ def test_every_supported_executor_has_exactly_one_launch_hook():
     }
     assert listed == supported
     calls = Counter()
+    settings_reapplications = 0
     root = Path(__file__).resolve().parents[1] / "omnigent"
     for path in root.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
@@ -44,8 +45,20 @@ def test_every_supported_executor_has_exactly_one_launch_hook():
                 (keyword.value for keyword in node.keywords if keyword.arg == "executor"), None
             )
             assert isinstance(executor, ast.Constant), str(path)
-            calls[executor.value] += 1
+            if path == root / "harnesses/claude_native/caller_settings.py":
+                assert executor.value == "claude-native"
+                assert name == "apply_claude_settings"
+                discovery = next(
+                    keyword.value
+                    for keyword in node.keywords
+                    if keyword.arg == "discover_inherited"
+                )
+                assert isinstance(discovery, ast.Constant) and discovery.value is False
+                settings_reapplications += 1
+            else:
+                calls[executor.value] += 1
     assert calls == Counter(dict.fromkeys(listed, 1))
+    assert settings_reapplications == 1
 
 
 @pytest.mark.parametrize(

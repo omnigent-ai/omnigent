@@ -50,9 +50,11 @@ from omnigent.db.enum_codecs import (
 )
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Account, AccountToken
 from omnigent.errors import ErrorCode, OmnigentError
@@ -246,9 +248,9 @@ class SqlAlchemyAccountStore:
     # Owned resources deleted per transaction, and tasks read per page.
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         self.storage_location = storage_location
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.account_store",

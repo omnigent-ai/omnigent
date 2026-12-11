@@ -850,7 +850,10 @@ describe("authenticatedFetch", () => {
       // These writes publish projects_changed / session_added on their replica,
       // which only the updates stream keyed by the same modal host receives.
       await authenticatedFetch("/v1/sessions/projects");
-      await authenticatedFetch("/v1/projects/proj_1", { method: "PATCH", body: "{}" });
+      await authenticatedFetch("/v1/projects/proj_1", {
+        method: "PATCH",
+        body: JSON.stringify({ config: { host_id: "host_project", icon: "folder" } }),
+      });
       await authenticatedFetch("/v1/scheduled-tasks/task_1/run", { method: "POST" });
       await authenticatedFetch("/v1/scheduled-tasks", { method: "POST", body: "{}" });
       // A task edit or create naming a connected host is validated on that host's replica.

@@ -77,7 +77,7 @@ export function stackDiffStatusText(diff: PullRequestStackDiff): string {
 
 /**
  * What Changes compare with, beside the file count: the parent where only this PR's changes
- * show, else the base branch, with the choices, Reload and Try Again in its menu.
+ * show, else the base branch, with the choices, Reload and Try again in its menu.
  */
 export function stackDiffReviewBase(diff: PullRequestStackDiff): DiffReviewBase {
   const actions = [reloadStackStatusCommand(diff), retryStackComparisonCommand(diff)].flatMap(
@@ -139,7 +139,7 @@ export function reloadStackStatusCommand(diff: PullRequestStackDiff | null): Pal
 }
 
 /**
- * Try Again, after a chosen "This PR only" couldn't be compared: it compares with the parent
+ * Try again, after a chosen "This PR only" couldn't be compared: it compares with the parent
  * again. The toolbar's menu and ⌘K run this one; null unless the comparison failed.
  */
 export function retryStackComparisonCommand(

@@ -1,181 +1,61 @@
-import { useId, useRef, useState, type FormEvent } from "react";
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ChevronDownIcon, MessageCirclePlusIcon, PlusIcon } from "lucide-react";
-import { Button, buttonVariants } from "@/components/ui/button";
-import { ButtonGroup } from "@/components/ui/button-group";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
-import { createTicket, factoryKeys, writeErrorMessage } from "@/lib/factoryApi";
+import { PlusIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import { PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
+import {
+  FACTORY_NEW_TICKET,
+  PROJECT_PANEL_CHAT_PARAM,
+  PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_PANEL_TICKET_PARAM,
+} from "./projectHomeNavigation";
+
+let lastNewTicketTrigger: HTMLButtonElement | null = null;
+export function focusNewTicketTrigger() {
+  if (lastNewTicketTrigger?.isConnected) lastNewTicketTrigger.focus();
+}
+
+/** Every creation entry point opens the same inline panel and draft. */
+export function FactoryNewTicketTrigger({
+  appearance = "primary",
+  compact = false,
+  onOpen,
+}: {
+  appearance?: "primary" | "lane";
+  compact?: boolean;
+  onOpen?: () => void;
+}) {
+  const [search] = useSearchParams();
+  const replace = useReplaceSearchParams();
+  return (
+    <Button
+      onClick={(event) => {
+        lastNewTicketTrigger = event.currentTarget;
+        const next = new URLSearchParams(search);
+        next.set(PROJECT_PANEL_TICKET_PARAM, FACTORY_NEW_TICKET);
+        next.delete(PROJECT_PANEL_SESSION_PARAM);
+        next.delete(PROJECT_PANEL_CHAT_PARAM);
+        onOpen?.();
+        replace(next);
+      }}
+      variant={appearance === "lane" ? "ghost" : "default"}
+      size={compact ? "icon" : appearance === "lane" ? "sm" : "default"}
+      className={cn(
+        appearance === "lane" && "justify-start text-muted-foreground",
+        compact && "justify-center",
+      )}
+    >
+      <PlusIcon /> <span className={compact ? "sr-only" : undefined}>New ticket</span>
+    </Button>
+  );
+}
 
 export function FactoryProjectActions({
-  projectId,
-  onNewSession,
+  onNewTicket,
+  compact = false,
 }: {
   projectId: string;
-  onNewSession?: () => void;
+  onNewTicket?: () => void;
+  compact?: boolean;
 }) {
-  const openingSession = useRef(false);
-  const formId = useId();
-  const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState({ title: "", description: "" });
-  const { title, description } = draft;
-  const mutationKey = [...factoryKeys.board(projectId), "create"];
-  const creating = useIsMutating({ mutationKey }) > 0;
-  const queryClient = useQueryClient();
-  const [searchParams] = useSearchParams();
-  const replaceSearchParams = useReplaceSearchParams();
-  const file = useMutation({
-    mutationKey,
-    mutationFn: (submitted: { title: string; description: string }) =>
-      createTicket(projectId, {
-        title: submitted.title.trim(),
-        description: submitted.description,
-      }),
-    onSuccess: (_ticket, submitted) => {
-      void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
-      setDraft((current) =>
-        current.title === submitted.title && current.description === submitted.description
-          ? { title: "", description: "" }
-          : current,
-      );
-    },
-  });
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!title.trim() || queryClient.isMutating({ mutationKey }) > 0) return;
-    file.mutate(
-      { title, description },
-      {
-        onSuccess: (ticket) => {
-          setOpen(false);
-          const next = new URLSearchParams(searchParams);
-          next.set(PROJECT_PANEL_TICKET_PARAM, ticket.id);
-          replaceSearchParams(next);
-        },
-      },
-    );
-  }
-
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (!next) file.reset();
-      }}
-    >
-      <DropdownMenu>
-        <ButtonGroup aria-label="Create in this project">
-          <DialogTrigger asChild>
-            <Button>
-              <PlusIcon /> New ticket
-            </Button>
-          </DialogTrigger>
-          {onNewSession && (
-            <DropdownMenuTrigger asChild>
-              <Button
-                size="icon"
-                aria-label="More create options"
-                className="w-8 border-l! border-primary-cta-foreground/25!"
-              >
-                <ChevronDownIcon />
-              </Button>
-            </DropdownMenuTrigger>
-          )}
-        </ButtonGroup>
-        {onNewSession && (
-          <DropdownMenuContent
-            align="end"
-            className="min-w-0 rounded-lg border-0! bg-transparent! p-0 shadow-none"
-            onCloseAutoFocus={(event) => {
-              if (openingSession.current) {
-                event.preventDefault();
-                openingSession.current = false;
-                onNewSession();
-              }
-            }}
-          >
-            <DropdownMenuItem
-              className={cn(
-                buttonVariants(),
-                "w-full justify-start text-primary-cta-foreground hover:bg-primary-cta/80 focus:bg-primary-cta/80 focus:text-primary-cta-foreground dark:focus:bg-primary-cta/80 [&_svg]:text-current",
-              )}
-              onSelect={() => {
-                openingSession.current = true;
-              }}
-            >
-              <MessageCirclePlusIcon /> New session
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        )}
-      </DropdownMenu>
-      <DialogContent>
-        <form onSubmit={submit} className="flex flex-col gap-3">
-          <DialogHeader>
-            <DialogTitle>New ticket</DialogTitle>
-          </DialogHeader>
-          <label className="text-sm font-medium" htmlFor={`${formId}-title`}>
-            Title
-          </label>
-          <Input
-            id={`${formId}-title`}
-            placeholder="Title"
-            value={title}
-            maxLength={160}
-            onChange={(event) => setDraft((current) => ({ ...current, title: event.target.value }))}
-          />
-          <label className="text-sm font-medium" htmlFor={`${formId}-description`}>
-            Description
-          </label>
-          <Textarea
-            id={`${formId}-description`}
-            placeholder="Description"
-            value={description}
-            maxLength={3000}
-            rows={6}
-            onChange={(event) =>
-              setDraft((current) => ({ ...current, description: event.target.value }))
-            }
-          />
-          {file.isError && (
-            <p role="alert" className="text-sm text-destructive">
-              {writeErrorMessage(file.error)}
-            </p>
-          )}
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                setOpen(false);
-                file.reset();
-              }}
-            >
-              Cancel
-            </Button>
-            <Button type="submit" disabled={!title.trim() || creating}>
-              {creating ? "Creating…" : "Create ticket"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  );
+  return <FactoryNewTicketTrigger onOpen={onNewTicket} compact={compact} />;
 }

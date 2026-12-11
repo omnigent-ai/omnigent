@@ -75,6 +75,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import Host, HostStore
@@ -415,8 +416,8 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     """
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
-    and env-passthrough names, with the daytona token TTL (no platform
-    lifetime cap; 7-day policy bound).
+    and env-passthrough names, sizing, auto-delete and named secrets,
+    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
     """
     cfg = parse_sandbox_config(
         {
@@ -428,7 +429,9 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
                 "cpu": 4,
                 "memory": 8,
                 "disk": 20,
+                "auto_stop_minutes": 60,
                 "auto_delete_interval": 60,
+                "secrets": {"MY_API_KEY": "my-secret-name"},
             },
         }
     )
@@ -444,6 +447,23 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.env == ["OPENAI_API_KEY", "GIT_TOKEN"]
     assert (fake.cpu, fake.memory, fake.disk) == (4, 8, 20)
     assert fake.auto_delete_interval == 60
+    assert fake.auto_stop_minutes == 60
+    assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("image", "example.com/host:latest"), ("cpu", 2), ("memory", 4), ("disk", 10)],
+)
+def test_daytona_snapshot_conflicts_with_image_settings(field: str, value: object) -> None:
+    with pytest.raises(ValueError, match=rf"sandbox\.daytona\.snapshot.*{field}"):
+        parse_sandbox_config(
+            {
+                "provider": "daytona",
+                "server_url": "https://server.example.com",
+                "daytona": {"snapshot": "host-release", field: value},
+            }
+        )
 
 
 def test_parse_daytona_without_section_defaults(
@@ -451,8 +471,8 @@ def test_parse_daytona_without_section_defaults(
 ) -> None:
     """
     `provider: daytona` + `server_url` is a complete config: image,
-    env and sizing are optional and reach the launcher as None (its own
-    env-var fallbacks / official-image and size defaults apply).
+    env, sizing and secrets are optional and reach the launcher as None
+    (its own env-var fallbacks / official-image and size defaults apply).
     """
     cfg = parse_sandbox_config({"provider": "daytona", "server_url": "https://s.example.com"})
     assert cfg is not None
@@ -461,8 +481,32 @@ def test_parse_daytona_without_section_defaults(
     install_fake_daytona_launcher(monkeypatch, fake)
     assert cfg.launcher_factory() is fake
     assert fake.image is None
+    assert fake.snapshot is None
     assert fake.env is None
     assert (fake.cpu, fake.memory, fake.disk, fake.auto_delete_interval) == (None,) * 4
+    assert fake.auto_stop_minutes is None
+    assert fake.daytona_secrets is None
+
+
+@pytest.mark.parametrize(("minutes", "ok"), [(19, False), (20, True), (0, True)])
+def test_daytona_auto_stop_must_outlast_the_keepalive(
+    monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
+) -> None:
+    """
+    A positive idle auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    """
+    monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
+    raw = {
+        "provider": "daytona",
+        "server_url": "https://s.example.com",
+        "daytona": {"auto_stop_minutes": minutes},
+    }
+    if ok:
+        assert parse_sandbox_config(raw) is not None
+    else:
+        with pytest.raises(ValueError, match="twice the keepalive interval"):
+            parse_sandbox_config(raw)
 
 
 def test_parse_valid_blaxel_config_builds_parameterized_factory(
@@ -1881,6 +1925,10 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
         # daytona section present but malformed.
         ({"provider": "daytona", "server_url": "https://s", "daytona": "x"}, "sandbox.daytona"),
         (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"snapshot": " "}},
+            "sandbox.daytona.snapshot",
+        ),
+        (
             {"provider": "daytona", "server_url": "https://s", "daytona": {"image": "  "}},
             "sandbox.daytona.image",
         ),
@@ -1907,6 +1955,10 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
                 "daytona": {"auto_delete_interval": -1},
             },
             "sandbox.daytona.auto_delete_interval",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"secrets": ["X"]}},
+            "sandbox.daytona.secrets",
         ),
         # A typo would otherwise be ignored and silently keep the default size.
         (
@@ -2824,7 +2876,7 @@ async def test_launch_success_registers_host_and_returns_workspace(
         assert config_writes == [render_host_config_write_command(slice_key)]
     # The workspace was created in the sandbox's home and returned.
     assert result.workspace == "/root/workspace"
-    assert any("mkdir -p /root/workspace" in cmd for cmd in fake.commands)
+    assert any('mkdir -p "$HOME/workspace"' in cmd for cmd in fake.commands)
     # The start command dials back to the configured server URL.
     start = fake.host_starts[0]
     assert "--server https://srv.example.com" in start.command
@@ -6740,7 +6792,13 @@ async def test_recreated_sandbox_records_and_publishes_workspace_reset_notice(
                 terminal_launch_args=None,
             )
 
-        def append(self, session_id: str, items: list[object]) -> list[object]:
+        def append(
+            self,
+            session_id: str,
+            items: list[object],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[object]:
             assert session_id == "conv_1"
             appended.extend(items)
             return items
@@ -7559,3 +7617,181 @@ async def test_recovery_bookkeeping_errors_preserve_launch_outcome(db_uri, monke
     else:
         assert await request == expected
     assert updates[0] is False and updates[-1] is True
+
+
+async def test_wait_for_host_online_wakes_on_local_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host registering on this replica, even mid DB check, ends the wait early."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 30.0)
+    loop = asyncio.get_running_loop()
+    registry = HostRegistry()
+    online = threading.Event()
+
+    def _register() -> None:
+        registry.register(
+            "host_sandbox",
+            SimpleNamespace(),  # type: ignore[arg-type]
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox"),
+            owner=_OWNER,
+        )
+
+    def _is_online(_host_id: str) -> bool:
+        # The host registers between this check and the wait that follows it.
+        if online.is_set():
+            return True
+        online.set()
+        loop.call_soon_threadsafe(_register)
+        return False
+
+    set_server_host_registry(registry)
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_sandbox"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
+    finally:
+        set_server_host_registry(None)
+
+
+@pytest.mark.parametrize(
+    ("registered_age_ms", "expected_process_started_ms", "expected_hello_ms"),
+    [
+        pytest.param(1500, 1500, 3000, id="first-hello-on-this-replica"),
+        pytest.param(None, None, 3000, id="older-host-reports-no-age"),
+        pytest.param("elsewhere", None, None, id="hello-on-another-replica"),
+    ],
+)
+async def test_host_startup_timer_logs_the_split_of_the_starting_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    registered_age_ms: int | str | None,
+    expected_process_started_ms: int | None,
+    expected_hello_ms: int | None,
+) -> None:
+    """One server log line places the start command, host process start, hello and online."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _HostStartupTimer
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    now = [1000.0]
+    monkeypatch.setattr("omnigent.server.managed_hosts.time.time", lambda: now[0])
+    monkeypatch.setattr("omnigent.server.host_registry.time.time", lambda: now[0])
+    stages: list[tuple[str, str | None]] = []
+    registry = HostRegistry()
+    set_server_host_registry(registry)
+    caplog.set_level(logging.INFO, logger="omnigent.server.managed_hosts")
+    try:
+        timer = _HostStartupTimer(lambda stage, details=None: stages.append((stage, details)))
+        assert timer.on_stage is not None
+        now[0] += 7.0  # cloning is not part of the starting stage
+        timer.on_stage("starting")
+        now[0] += 2.0
+        timer.command_returned()
+        now[0] += 1.0
+        if registered_age_ms != "elsewhere":
+            registry.register(
+                "host_sandbox",
+                SimpleNamespace(),  # type: ignore[arg-type]
+                HostHelloFrame(
+                    version="0.1.0",
+                    frame_protocol_version=1,
+                    name="sandbox",
+                    process_age_ms=registered_age_ms,  # type: ignore[arg-type]
+                ),
+                owner=_OWNER,
+            )
+        now[0] += 0.5
+        timer.log_online("host_sandbox")
+    finally:
+        set_server_host_registry(None)
+
+    assert stages == [("starting", None)]
+    (row,) = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "managed_host_startup"
+    ]
+    assert row.attributes == {
+        "host_id": "host_sandbox",
+        "start_command_ms": 2000,
+        "host_process_started_ms": expected_process_started_ms,
+        "host_hello_ms": expected_hello_ms,
+        "host_online_ms": 3500,
+    }
+    # The plain line carries the same split, for deployments without structured logs.
+    assert row.getMessage() == (
+        "Managed host host_sandbox startup, ms after the starting stage: "
+        f"start command returned 2000, host process started {expected_process_started_ms}, "
+        f"host hello {expected_hello_ms}, launch saw host online 3500"
+    )
+    # Launchers that predate the observer keep receiving none.
+    assert _HostStartupTimer(None).on_stage is None
+
+
+async def test_host_startup_timer_never_changes_the_outcome_of_a_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stages reach the observer as the launcher called it, and timing errors are swallowed."""
+    from omnigent.server.managed_hosts import _HostStartupTimer
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    timer = _HostStartupTimer(lambda *args, **kwargs: calls.append((args, kwargs)))
+    assert timer.on_stage is not None
+    timer.on_stage("starting")
+    timer.on_stage("action_required", "Sign in on your laptop.")
+    timer.on_stage("action_required", details="Sign in on your laptop.")
+    assert calls == [
+        (("starting",), {}),
+        (("action_required", "Sign in on your laptop."), {}),
+        (("action_required",), {"details": "Sign in on your laptop."}),
+    ]
+
+    # The observer's own failure is the launch's failure, as before the timer existed.
+    def _refuse(stage: str) -> None:
+        raise RuntimeError(f"observer refused {stage}")
+
+    refusing = _HostStartupTimer(_refuse).on_stage
+    assert refusing is not None
+    with pytest.raises(RuntimeError, match="observer refused starting"):
+        refusing("starting")
+
+    # A failure while reading the registry for the log line stays inside the timer.
+    def _broken_registry() -> None:
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.common.get_server_host_registry", _broken_registry
+    )
+    timer.command_returned()
+    timer.log_online("host_sandbox")
+
+
+async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no local registration, the wait still ends once the DB reports the host online."""
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 0.01)
+    checks: list[str] = []
+
+    def _is_online(host_id: str) -> bool:
+        checks.append(host_id)
+        return len(checks) >= 3
+
+    set_server_host_registry(HostRegistry())
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_remote"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
+    finally:
+        set_server_host_registry(None)
+    assert checks == ["host_remote"] * 3

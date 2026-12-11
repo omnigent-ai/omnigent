@@ -70,10 +70,10 @@ for _name in _PROVIDER_METHODS:
 
 
 def _app(
-    db_uri: str, tmp_path: Path, features: str | FeatureFlags
+    db_uri: str, tmp_path: Path, features: str | FeatureFlags, *, plane: str | None = None
 ) -> tuple[FastAPI, _RecordingShares]:
     provider = _RecordingShares(db_uri)
-    return _build_app(db_uri, tmp_path, provider, features), provider
+    return _build_app(db_uri, tmp_path, provider, features, plane=plane), provider
 
 
 def _client(app: FastAPI) -> httpx.AsyncClient:
@@ -215,6 +215,9 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
             kind="sub_agent", parent_conversation_id=session_id, agent_id=AGENT_ID
         )
 
+        info = await client.get("/v1/info", headers=AS_BOB)
+        assert info.json()["factory_ticket_events_newest_first"] is True
+        assert info.json()["features"]["factory"] is visitor_enabled
         assert await _level(client, session_id) == expected
         factory_url = f"/v1/projects/{project_id}/factory"
         settings = await client.get(factory_url, headers=AS_BOB)
