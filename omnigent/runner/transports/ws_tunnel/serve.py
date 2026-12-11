@@ -147,6 +147,9 @@ _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
 # Longest server hint honored, so a bad header can't park a runner for hours.
 _RATE_LIMIT_MAX_HINT_S = 120.0
+# While a turn is in flight and the server gives a hint, the backoff stops doubling here:
+# the server holds a turn for its lost runner only through a 90 s grace.
+_IN_TURN_RATE_LIMIT_CAP_S = 10.0
 _RUNNER_TUNNEL_CLOSE_TIMEOUT_S = 0.25
 _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
 # In-flight requests can own inference; preserve their existing keepalive tolerance.
@@ -418,6 +421,7 @@ async def serve_tunnel(
     direct_attach_port: int | None = None,
     direct_attach_token: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    turn_in_flight: Callable[[], bool] | None = None,
 ) -> None:
     """Keep a runner WebSocket tunnel connected to a server.
 
@@ -470,6 +474,11 @@ async def serve_tunnel(
         active connection, just before the graceful drain begins. Used to
         enqueue the ``[DONE]`` sentinel onto every session stream so the
         awaited dispatch tasks actually complete.
+    :param turn_in_flight: Optional sync callback that reports whether a turn
+        is running on this runner. While one is, or *event_dispatcher* still
+        holds events for the server, a rate-limited redial that carries a
+        server hint backs off to at most ``_IN_TURN_RATE_LIMIT_CAP_S`` so the
+        runner is back before the server gives up on the turn.
     :returns: Returns when *shutdown_event* triggers a graceful shutdown;
         otherwise never returns during normal operation.
     """
@@ -912,13 +921,22 @@ async def serve_tunnel(
             tunnel_auth_retry_delay_s(http_auth_rejection_streak) if auth_refused else None
         )
         rate_limited, hint_s = websocket_rate_limit_hint(disconnect_error)
+        backoff_s = rate_limit_delay_s
         if rate_limited:
             rate_limit_delay_s = min(
                 max(rate_limit_delay_s * 2, _RATE_LIMIT_BACKOFF_BASE_S),
                 _RATE_LIMIT_BACKOFF_CAP_S,
             )
             retry_reason = f"rate limited by the server ({retry_reason})"
-            jittered = rate_limit_delay_s * (1.0 + random.random()) / 2
+            in_turn = (turn_in_flight is not None and turn_in_flight()) or (
+                event_dispatcher is not None and event_dispatcher.has_pending
+            )
+            backoff_s = (
+                min(rate_limit_delay_s, _IN_TURN_RATE_LIMIT_CAP_S)
+                if in_turn and hint_s is not None
+                else rate_limit_delay_s
+            )
+            jittered = backoff_s * (1.0 + random.random()) / 2
             if hint_s is not None:
                 # The hint is a floor: a repeated short hint still backs off.
                 jittered = max(
@@ -952,7 +970,7 @@ async def serve_tunnel(
             "runner tunnel disconnected: %s; retrying in %.2fs (jittered from %.2fs)",
             retry_reason,
             jittered,
-            max(hint_s or 0.0, rate_limit_delay_s) if rate_limited else delay_s,
+            max(hint_s or 0.0, backoff_s) if rate_limited else delay_s,
             extra=debug_event(
                 "runner_tunnel_disconnected",
                 session_id=runner_primary_session_id(),
