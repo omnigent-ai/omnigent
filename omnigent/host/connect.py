@@ -605,6 +605,9 @@ _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
 # Longest server hint honored, so a bad header can't park a host for hours.
 _RATE_LIMIT_MAX_HINT_S = 120.0
+# A rate-limited session bundle read for skills is retried this long, so the host
+# still answers inside the server's 15 s skills relay wait.
+_SKILL_BUNDLE_RATE_LIMIT_BUDGET_S = 10.0
 # A refused connection means nothing is listening yet (a restarting server) and
 # costs neither side anything, so it is retried on a short cadence instead of
 # the backoff ladder. The window covers a restart; past it the ladder applies.
@@ -4798,6 +4801,13 @@ class HostProcess:
                     errno=exc.errno if isinstance(exc, OSError) else None,
                 ),
             )
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                return HostSkillsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error_code="rate_limited",
+                    error="the server is rate limiting this host; try again shortly",
+                )
             return HostSkillsResultFrame(
                 request_id=frame.request_id,
                 status="failed",
@@ -4928,20 +4938,40 @@ class HostProcess:
             ACCEPTED_TOOL_GROUPS_HEADER,
             NEGOTIATED_TOOL_GROUPS,
         )
+        from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
 
         path = quote(frame.session_id or "", safe="")
-        return httpx.get(
-            f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            # This host parses every tool group, so it reads the bundle as written.
-            headers={
-                **self._build_connect_headers(),
-                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
-            },
-            timeout=10.0,
-            # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
-            # deleted bundle; verify like the host tunnel does instead.
-            verify=client_ssl_context(),
-        )
+
+        def read() -> httpx.Response:
+            return httpx.get(
+                f"{self._server_url}/v1/sessions/{path}/agent/contents",
+                # This host parses every tool group, so it reads the bundle as written.
+                headers={
+                    **self._build_connect_headers(),
+                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                },
+                timeout=10.0,
+                # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
+                # deleted bundle; verify like the host tunnel does instead.
+                verify=client_ssl_context(),
+            )
+
+        # A rate limiter refuses before the server reads anything, so wait a short
+        # limit out, Retry-After first, and read again within the server's relay wait.
+        deadline = time.monotonic() + _SKILL_BUNDLE_RATE_LIMIT_BUDGET_S
+        backoff = _RATE_LIMIT_BACKOFF_BASE_S
+        while (response := read()).status_code == 429:
+            remaining = deadline - time.monotonic()
+            if (
+                remaining <= 0
+                or (parse_retry_after(response.headers.get("retry-after")) or 0.0) > remaining
+            ):
+                break
+            time.sleep(
+                min(retry_wait_seconds(response, backoff=backoff, max_hint=remaining), remaining)
+            )
+            backoff *= 2
+        return response
 
     async def _prewarm_model_options(self) -> bool:
         """

@@ -324,6 +324,11 @@ async def test_list_filesystem_survives_idle_mock_host(
             502,
             {"detail": "discovery failed"},
         ),
+        (
+            {"status": "failed", "error_code": "rate_limited", "error": "try again shortly"},
+            503,
+            {"detail": "try again shortly"},
+        ),
     ],
 )
 async def test_host_skills_round_trip_without_session(
