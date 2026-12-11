@@ -1896,6 +1896,61 @@ async def test_create_terminal_bootstrap_markers_do_not_bypass_gate_for_other_sh
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("runner_hint", "retry_after"),
+    [
+        pytest.param(1, "1", id="short-hint"),
+        pytest.param(None, "60", id="no-hint"),
+    ],
+)
+async def test_create_terminal_passes_a_rate_limited_launchs_wait_on(
+    client: httpx.AsyncClient,
+    bash_terminal_spec: None,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_hint: float | None,
+    retry_after: str,
+) -> None:
+    """A runner's rate-limited launch becomes a 429 carrying the limit's own wait.
+
+    This module's app has a stand-in error handler, so the test checks the error the
+    route raises and what the server's own handler makes of it.
+
+    :param runner_hint: The ``retry_after_s`` in the runner's error, if any.
+    :param retry_after: The ``Retry-After`` the server's handler should send.
+    :returns: None.
+    """
+    from omnigent.errors import RateLimitedError
+    from omnigent.server.app import _rate_limited_retry_after_s
+    from omnigent.server.routes.sessions import routes_resources
+
+    raised: list[RateLimitedError] = []
+
+    class _Recorded(RateLimitedError):
+        def __init__(self, message: str, **kwargs: Any) -> None:
+            super().__init__(message, **kwargs)
+            raised.append(self)
+
+    monkeypatch.setattr(routes_resources, "RateLimitedError", _Recorded)
+    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"
+    error: dict[str, Any] = {
+        "code": ErrorCode.RATE_LIMITED,
+        "message": "Native Codex terminal couldn't start: rate limited by the server.",
+    }
+    if runner_hint is not None:
+        error["retry_after_s"] = runner_hint
+    fake_runner = _FakeRunnerClient(responses={path: (429, {"error": error})})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.post(path, json={"terminal": "bash", "session_key": "s1"})
+
+    assert resp.status_code == 429
+    assert resp.json()["error"]["code"] == ErrorCode.RATE_LIMITED
+    (exc,) = raised
+    assert exc.retry_after_s == runner_hint
+    assert str(_rate_limited_retry_after_s(exc)) == retry_after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "runner_status,runner_payload,expected_status,expected_code,expected_message",
     [
         # Runner returns its own error body (the common case: tunnel

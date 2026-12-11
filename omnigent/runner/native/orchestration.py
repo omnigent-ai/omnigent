@@ -31,7 +31,11 @@ from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
     without_claude_session_id_arg,
 )
-from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
+from omnigent.util.http_retry import (
+    jittered_retry_delay,
+    parse_retry_after,
+    wait_out_rate_limits,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -71,6 +75,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    RateLimitedError,
 )
 from omnigent.harness_plugins import native_provider_for_key
 from omnigent.host.harness_startup import (
@@ -1324,10 +1329,10 @@ async def _fetch_native_launch_snapshot(
             if resp.status_code == 200:
                 break
             if resp.status_code == 429:
-                raise OmnigentError(
+                raise RateLimitedError(
                     f"Could not fetch {runtime_label} launch config for {session_id!r}: "
                     "rate limited by the server.",
-                    code=ErrorCode.RATE_LIMITED,
+                    retry_after_s=parse_retry_after(resp.headers.get("retry-after")),
                     phase=ErrorPhase.HARNESS_SETUP,
                 )
             retryable_status = (
@@ -9330,10 +9335,14 @@ def _native_terminal_start_error_response(
     ):
         status_code = exc.http_status
     error = _native_terminal_start_error_payload(exc, runtime_name, session_id=session_id)
+    body: dict[str, object] = dict(error)
+    if isinstance(exc, RateLimitedError) and exc.retry_after_s is not None:
+        # The server answers with the limit's own Retry-After.
+        body["retry_after_s"] = exc.retry_after_s
     return JSONResponse(
         status_code=status_code,
         content={
-            "error": error,
+            "error": body,
             "failure_context": _native_terminal_start_failure_context(exc, error["error_id"]),
         },
     )

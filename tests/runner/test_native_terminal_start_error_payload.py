@@ -319,9 +319,11 @@ def test_host_setup_error_surfaces_its_remedy(
 
 def test_rate_limited_start_says_so_with_a_429(caplog: pytest.LogCaptureFixture) -> None:
     """A launch-config read rate limited past its wait names the limit, not the log."""
-    exc = OmnigentError(
+    from omnigent.errors import RateLimitedError
+
+    exc = RateLimitedError(
         "Could not fetch Codex launch config for 'conv_1': rate limited by the server.",
-        code=ErrorCode.RATE_LIMITED,
+        retry_after_s=3.0,
     )
 
     response = _native_terminal_start_error_response(exc, "Codex", session_id="conv_1")
@@ -334,6 +336,8 @@ def test_rate_limited_start_says_so_with_a_429(caplog: pytest.LogCaptureFixture)
     )
     assert "runner log" not in error["message"]
     assert _ERROR_ID_RE.search(error["message"]) is not None
+    # The limit's own wait goes to the server, which sends it as Retry-After.
+    assert error["retry_after_s"] == 3.0
     assert not any(record.exc_info for record in caplog.records)
 
 

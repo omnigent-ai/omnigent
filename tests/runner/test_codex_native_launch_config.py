@@ -774,15 +774,19 @@ async def test_rate_limit_wait_is_shared_across_5xx_retries(retry_sleeps: list[f
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("headers", "reads", "delays"),
+    ("headers", "reads", "delays", "hint"),
     [
-        pytest.param({}, 5, [0.5, 1.0, 2.0, 1.5], id="no-hint-spends-the-wait"),
-        pytest.param({"Retry-After": "3"}, 2, [3.0], id="hint-past-what-is-left"),
-        pytest.param({"Retry-After": "3600"}, 1, [], id="hint-past-the-wait"),
+        pytest.param({}, 5, [0.5, 1.0, 2.0, 1.5], None, id="no-hint-spends-the-wait"),
+        pytest.param({"Retry-After": "3"}, 2, [3.0], 3.0, id="hint-past-what-is-left"),
+        pytest.param({"Retry-After": "3600"}, 1, [], 3600.0, id="hint-past-the-wait"),
     ],
 )
 async def test_rate_limit_past_the_wait_is_named(
-    retry_sleeps: list[float], headers: dict[str, str], reads: int, delays: list[float]
+    retry_sleeps: list[float],
+    headers: dict[str, str],
+    reads: int,
+    delays: list[float],
+    hint: float | None,
 ) -> None:
     client = _Client(_Resp(429, None, headers=headers))
 
@@ -790,6 +794,8 @@ async def test_rate_limit_past_the_wait_is_named(
         await _codex_native_launch_config(session_id="conv_1", server_client=client)
 
     assert info.value.code == ErrorCode.RATE_LIMITED
+    # The last 429's own wait rides on the error, for the server's Retry-After.
+    assert getattr(info.value, "retry_after_s", None) == hint
     assert len(client.urls) == reads
     assert retry_sleeps == delays
     assert sum(delays) <= _orchestration._LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S

@@ -5,6 +5,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import mimetypes
 import os
 import posixpath
@@ -63,6 +64,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    RateLimitedError,
     WrongReplicaError,
     is_cancelled_rpc_error,
     is_permission_denied_rpc_error,
@@ -275,9 +277,25 @@ _logger = logging.getLogger(__name__)
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
-# The ``Retry-After`` a ``RATE_LIMITED`` error sends, matching its "try again in a
-# minute".
+# The ``Retry-After`` a ``RATE_LIMITED`` error sends when the limit gave no hint, and
+# the most it sends: 60 s, matching its "try again in a minute".
 _RATE_LIMITED_RETRY_AFTER_S = 60
+
+
+def _rate_limited_retry_after_s(exc: OmnigentError) -> int:
+    """
+    Return the ``Retry-After`` a ``RATE_LIMITED`` error sends.
+
+    The limit's own hint, rounded up and kept to 1-60 s, so a caller like the CLI's
+    retry transport waits out a short limit instead of reporting it.
+
+    :param exc: The ``RATE_LIMITED`` error.
+    :returns: Whole seconds, e.g. ``2`` for a 1.2 s hint; 60 when it gave none.
+    """
+    hint = exc.retry_after_s if isinstance(exc, RateLimitedError) else None
+    if hint is None:
+        return _RATE_LIMITED_RETRY_AFTER_S
+    return max(1, min(_RATE_LIMITED_RETRY_AFTER_S, math.ceil(hint)))
 
 
 @dataclass(frozen=True)
@@ -3993,7 +4011,7 @@ def create_app(
         # limit that work for this request hit, not a server budget, so it names no
         # ``error.limit``.
         headers = (
-            {"Retry-After": str(_RATE_LIMITED_RETRY_AFTER_S)}
+            {"Retry-After": str(_rate_limited_retry_after_s(exc))}
             if exc.code == ErrorCode.RATE_LIMITED
             else None
         )

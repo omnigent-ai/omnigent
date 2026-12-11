@@ -684,6 +684,27 @@ class WrongReplicaError(OmnigentError):
         self.replay_safe = replay_safe
 
 
+class RateLimitedError(OmnigentError):
+    """Work for a request was rate limited for longer than it could wait (HTTP 429).
+
+    :param message: What was limited, e.g. ``"Native Codex terminal couldn't start:
+        rate limited by the server."``.
+    :param retry_after_s: Seconds the limit's own ``Retry-After`` asked for, e.g.
+        ``1.0``; ``None`` when it gave none. The HTTP error handler passes it on.
+    :param phase: Lifecycle-phase override, as for :class:`OmnigentError`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_s: float | None = None,
+        phase: ErrorPhase | None = None,
+    ) -> None:
+        super().__init__(message, code=ErrorCode.RATE_LIMITED, phase=phase)
+        self.retry_after_s = retry_after_s
+
+
 # Full-enumeration attempts before a persistently stale cursor propagates.
 _STALE_CURSOR_ATTEMPTS = 3
 

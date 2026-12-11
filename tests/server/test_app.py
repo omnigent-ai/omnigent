@@ -2751,20 +2751,8 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
     assert internal.exc_info is not None
 
 
-@pytest.mark.asyncio
-async def test_rate_limited_error_says_when_to_retry(app: FastAPI) -> None:
-    """
-    A ``RATE_LIMITED`` 429 carries ``Retry-After``; other codes don't.
-
-    :param app: The real application, for its registered handlers.
-    :returns: None.
-    """
-    import json
-
-    from omnigent.errors import ErrorCode, OmnigentError
-
-    handler = app.exception_handlers[OmnigentError]
-    request = Request(
+def _terminal_request() -> Request:
+    return Request(
         {
             "type": "http",
             "method": "POST",
@@ -2775,19 +2763,96 @@ async def test_rate_limited_error_says_when_to_retry(app: FastAPI) -> None:
         }
     )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_after_s", "header"),
+    [
+        pytest.param(1.2, "2", id="short-hint-rounded-up"),
+        pytest.param(0.2, "1", id="sub-second-hint"),
+        pytest.param(None, "60", id="no-hint"),
+        pytest.param(900.0, "60", id="long-hint-capped"),
+    ],
+)
+async def test_rate_limited_error_says_when_to_retry(
+    app: FastAPI, retry_after_s: float | None, header: str
+) -> None:
+    """
+    A ``RATE_LIMITED`` 429 carries the limit's own hint as ``Retry-After``; others don't.
+
+    :param app: The real application, for its registered handlers.
+    :param retry_after_s: The limit's hint on the error.
+    :param header: The ``Retry-After`` the response should carry.
+    :returns: None.
+    """
+    import json
+
+    from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError
+
+    handler = app.exception_handlers[OmnigentError]
     limited = await handler(
-        request, OmnigentError("Rate limited by the server.", code=ErrorCode.RATE_LIMITED)
+        _terminal_request(),
+        RateLimitedError("Rate limited by the server.", retry_after_s=retry_after_s),
     )
-    missing = await handler(request, OmnigentError("No such terminal.", code=ErrorCode.NOT_FOUND))
+    missing = await handler(
+        _terminal_request(), OmnigentError("No such terminal.", code=ErrorCode.NOT_FOUND)
+    )
 
     assert limited.status_code == 429
-    assert limited.headers["retry-after"] == "60"
+    assert limited.headers["retry-after"] == header
     assert json.loads(limited.body)["error"] == {
         "code": "rate_limited",
         "message": "Rate limited by the server.",
     }
     assert missing.status_code == 404
     assert "retry-after" not in missing.headers
+
+
+@pytest.mark.asyncio
+async def test_the_cli_waits_out_a_short_hint_on_a_rate_limited_error(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The CLI's retry transport waits out this 429's short hint and re-sends.
+
+    A fixed 60 s hint would reach the transport's 60 s budget, so it would give up at
+    once instead.
+
+    :param app: The real application, for its registered handlers.
+    :param monkeypatch: Pytest attribute patcher, for the transport's clock and sleep.
+    :returns: None.
+    """
+    from omnigent import sdk_rate_limit
+    from omnigent.errors import OmnigentError, RateLimitedError
+
+    limited = await app.exception_handlers[OmnigentError](
+        _terminal_request(),
+        RateLimitedError("Rate limited by the server.", retry_after_s=1.0),
+    )
+    replies = [
+        httpx.Response(limited.status_code, headers=limited.headers.items(), content=limited.body),
+        httpx.Response(200, json={"id": "terminal_codex_main"}),
+    ]
+    now = [1000.0]
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(sdk_rate_limit, "_sleep", sleep)
+    monkeypatch.setattr(sdk_rate_limit, "_clock", lambda: now[0])
+    transport = sdk_rate_limit.RateLimitRetryTransport(
+        httpx.MockTransport(lambda request: replies.pop(0))
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        response = await client.post(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
+        )
+
+    assert response.status_code == 200
+    assert len(waits) == 1 and 1.0 <= waits[0] < 2.0
 
 
 @pytest.mark.asyncio
