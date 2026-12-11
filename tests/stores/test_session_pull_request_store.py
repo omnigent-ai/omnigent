@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from dataclasses import replace
 
@@ -629,7 +630,10 @@ def test_compact_summaries_never_load_a_summarized_document(
     with recorded_statements(db_uri) as statements:
         summaries = summarizing_store.summaries([SESSION, OTHER])
 
-    assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) == 1
+    selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+    assert len(selects) == 1
+    # The database returns the document only for a session without a summary.
+    assert re.search(r"CASE\s+WHEN\s+\S*pull_request_summary IS NULL", selects[0])
     assert summaries[SESSION].primary is not None
     assert (summaries[SESSION].primary.url, summaries[SESSION].synced) == (A, True)
     # The unsummarized session still reads its document in the same query.
@@ -669,7 +673,8 @@ def test_an_oversized_summary_drops_the_title_then_defers_to_the_document(
 @pytest.mark.parametrize(
     "stored",
     [
-        compression.encode('{"primary": 5}'),
+        # Fails both schemas: neither a summary's ``primary`` nor a document's ``prs``.
+        compression.encode('{"primary": 5, "prs": 5}'),
         b"\x00",
         b"\x00\x01not a zstd frame",
         b"\x00\x00\xff\xfe",
