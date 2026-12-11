@@ -32,14 +32,21 @@ pytestmark = pytest.mark.asyncio
 
 
 def _jsonable_encoder_bytes(body: bytes) -> bytes:
-    """Render a child-session page as the ``jsonable_encoder`` path did.
+    """Render a child-session page as the ``jsonable_encoder`` path did, ``_sa`` keys kept.
+
+    FastAPI's encoder dropped every dict key starting with ``_sa`` by default (its
+    SQLAlchemy-state guard), so a label such as ``_sample`` was missing from the
+    listing even though the ``session.child_session.updated`` events carry it. The
+    listing now keeps it, so the comparison does too.
 
     :param body: A ``child_sessions`` response body.
-    :returns: What ``JSONResponse(jsonable_encoder(page))`` renders for the same page.
+    :returns: What ``JSONResponse(jsonable_encoder(page, sqlalchemy_safe=False))``
+        renders for the same page.
     """
     page = json.loads(body)
     rows = [ChildSessionSummary.model_validate(row) for row in page.pop("data")]
-    return bytes(JSONResponse(content=jsonable_encoder(PaginatedList(data=rows, **page))).body)
+    encoded = jsonable_encoder(PaginatedList(data=rows, **page), sqlalchemy_safe=False)
+    return bytes(JSONResponse(content=encoded).body)
 
 
 async def _parent_with_mixed_children(client: httpx.AsyncClient, db_uri: str) -> str:
@@ -80,7 +87,11 @@ async def _parent_with_mixed_children(client: httpx.AsyncClient, db_uri: str) ->
     labelled = child("planner:déjà-vu")
     store.set_labels(
         labelled,
-        {"note": 'tab\there, "quoted" \\ back sep', "omnigent.pinned.someone": "1"},
+        {
+            "note": 'tab\there, "quoted" \\ back sep',
+            "omnigent.pinned.someone": "1",
+            "_sample": "kept",
+        },
     )
     failed = child("builder:ci")
     store.set_labels(
@@ -133,6 +144,8 @@ async def test_child_session_pages_match_the_jsonable_encoder_bytes(
             assert any(row["busy"] for row in rows)
             assert any(row["last_task_error"] for row in rows)
             assert any(row["last_message_preview"] for row in rows)
+            # The child-session events carry this label, and now the listing does too.
+            assert any(row["labels"].get("_sample") == "kept" for row in rows)
     finally:
         sessions_module._session_status_cache.clear()
 
