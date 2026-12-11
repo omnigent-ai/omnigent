@@ -3,7 +3,7 @@
 Verifies the migrations create the task tables and the ``scheduled_task_shares``
 table with the expected shape, that none carries a database-level foreign key
 (schema Rule R032 — the ``agent_id`` / ``conversation_id`` / ``scheduled_task_id``
-relationships are application-owned), that ``scheduled_tasks.rrule`` is nullable for event triggers
+relationships are application-owned), that ``scheduled_tasks.rrule`` is NOT NULL
 and the ``scheduled_task_runs.status`` CHECK is enforced, and that a downgrade
 drops the task tables cleanly. Dispatch coverage includes occurrence deduplication,
 legacy writers, history preservation, and guarded rollback.
@@ -36,7 +36,6 @@ from omnigent.db.db_models import (
     ConversationBase,
     OmnigentBase,
     SqlScheduledTask,
-    SqlScheduledTaskEventReceipt,
     SqlScheduledTaskRun,
     SqlScheduledTaskShare,
 )
@@ -94,7 +93,6 @@ def db_engine(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Engine
         engine = sa.create_engine(uri)
         SqlScheduledTask.__table__.create(engine)
         SqlScheduledTaskRun.__table__.create(engine)
-        SqlScheduledTaskEventReceipt.__table__.create(engine)
         SqlScheduledTaskShare.__table__.create(engine)
     else:
         engine = get_or_create_engine(uri)
@@ -128,8 +126,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["mcp_services"]["nullable"] is True
     assert columns["trigger_config"]["nullable"] is True
     assert columns["trigger_provider"]["nullable"] is True
-    assert columns["pending_event_run_id"]["nullable"] is True
-    assert columns["rrule"]["nullable"] is True
     assert columns["kind"]["nullable"] is False
     assert columns["smart_routing"]["nullable"] is True
     assert columns["notifications"]["nullable"] is False
@@ -168,7 +164,6 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "source_session_id",
         "trigger_config",
         "trigger_provider",
-        "pending_event_run_id",
         "workflow_id",
         "kind",
         "smart_routing",
@@ -206,7 +201,6 @@ def test_scheduled_task_runs_columns(db_engine: Engine) -> None:
         "lease_expires_at",
         "trigger_kind",
         "prompt_dispatch",
-        "event",
     }
 
 
@@ -348,10 +342,9 @@ def test_expected_indexes(db_engine: Engine) -> None:
         "id",
     ]
     assert scheduled_tasks_idx_cols["ix_scheduled_tasks_trigger"] == [
-        "state",
-        "trigger_provider",
-        "next_run_at",
         "workspace_id",
+        "trigger_provider",
+        "state",
         "id",
     ]
     assert "ix_scheduled_tasks_agent_id" not in scheduled_tasks_idx
@@ -632,6 +625,21 @@ def test_rrule_accepts_recurring_row(db_engine: Engine) -> None:
                 "'FREQ=DAILY;BYHOUR=9;BYMINUTE=0', 'u', 'ag', 'UTC', 1)"
             )
         )
+
+
+def test_rrule_is_not_null(db_engine: Engine) -> None:
+    """A row omitting ``rrule`` fails the NOT NULL constraint."""
+    with pytest.raises(IntegrityError):
+        with db_engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO scheduled_tasks "
+                    "(id, name, prompt, user_id, agent_id, timezone, "
+                    " created_at) "
+                    "VALUES (X'000000000000000000000000000000e0', 'n', 'p', "
+                    "'u', 'ag', 'UTC', 1)"
+                )
+            )
 
 
 def test_state_stored_as_smallint(db_engine: Engine) -> None:
@@ -1252,25 +1260,14 @@ def test_dispatch_downgrade_refuses_out_of_range_timestamps(
 
 
 @pytest.mark.parametrize("dialect", ["sqlite", "postgresql", "mysql", "cockroachdb"])
-@pytest.mark.parametrize(
-    ("revision", "previous"),
-    [
-        (_DISPATCH_REVISION, _DISPATCH_PREVIOUS),
-        (_TRIGGER_CONFIG_REVISION, _TRIGGER_CONFIG_PREVIOUS),
-    ],
-    ids=["dispatch", "trigger_config"],
-)
-def test_downgrade_requires_live_connection(dialect: str, revision: str, previous: str) -> None:
-    """Offline SQL can't run the data preflight, so the downgrade refuses before any DDL."""
+def test_dispatch_downgrade_requires_live_connection(dialect: str) -> None:
     if dialect == "cockroachdb":
         pytest.importorskip("sqlalchemy_cockroachdb")
     config = _build_alembic_config(f"{dialect}://")
     config.output_buffer = StringIO()
     with pytest.raises(RuntimeError, match="Downgrade requires a live connection"):
-        command.downgrade(config, f"{revision}:{previous}", sql=True)
-    sql = config.output_buffer.getvalue()
-    assert "ALTER TABLE" not in sql
-    assert "DROP TABLE" not in sql
+        command.downgrade(config, f"{_DISPATCH_REVISION}:{_DISPATCH_PREVIOUS}", sql=True)
+    assert "ALTER TABLE" not in config.output_buffer.getvalue()
 
 
 def test_dispatch_downgrade_refuses_starting_runs(dispatch_migration_engine: Engine) -> None:
@@ -1776,461 +1773,6 @@ def test_timer_kind_downgrade_finds_timers_through_the_kind_index(
     assert "ix_scheduled_tasks_kind_scope" in plan and "SEARCH" in plan, plan
 
 
-@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
-def test_event_receipts_table(db_engine: Engine) -> None:
-    """One receipt per task occurrence, led by the workspace, with an age index."""
-    insp = sa.inspect(db_engine)
-    columns = {c["name"]: c for c in insp.get_columns("scheduled_task_event_receipts")}
-    assert set(columns) == {
-        "workspace_id",
-        "id",
-        "scheduled_task_id",
-        "trigger_key",
-        "run_id",
-        "created_at",
-    }
-    assert [name for name, c in columns.items() if c["nullable"]] == []
-    # A new table: writers supply the workspace, so the database has no default.
-    assert columns["workspace_id"]["default"] is None
-    assert insp.get_pk_constraint("scheduled_task_event_receipts")["constrained_columns"] == [
-        "workspace_id",
-        "id",
-    ]
-    assert insp.get_foreign_keys("scheduled_task_event_receipts") == []
-    unique = {
-        key["name"]: key["column_names"]
-        for key in insp.get_unique_constraints("scheduled_task_event_receipts")
-    }
-    assert unique["uq_scheduled_task_event_receipts_occurrence"] == [
-        "workspace_id",
-        "scheduled_task_id",
-        "trigger_key",
-    ]
-    indexes = {
-        i["name"]: list(i["column_names"])
-        for i in insp.get_indexes("scheduled_task_event_receipts")
-    }
-    assert indexes["ix_scheduled_task_event_receipts_age"] == [
-        "workspace_id",
-        "scheduled_task_id",
-        "created_at",
-        "id",
-    ]
-
-
-@pytest.mark.parametrize("db_engine", ["migration", "metadata"], indirect=True)
-@pytest.mark.parametrize("invalid_column", ["trigger_key", "workspace_id", "created_at"])
-def test_receipt_keys_are_bounded_on_sqlite(db_engine: Engine, invalid_column: str) -> None:
-    """Receipt values retain bounded string and integer storage on SQLite."""
-    receipts = sa.Table("scheduled_task_event_receipts", sa.MetaData(), autoload_with=db_engine)
-    values = {
-        "workspace_id": 0,
-        "scheduled_task_id": b"t" * 16,
-        "run_id": b"r" * 16,
-        "created_at": 1,
-    }
-    with db_engine.begin() as conn:
-        # 256 four-byte characters fit exactly.
-        conn.execute(
-            receipts.insert().values(id=b"a" * 16, trigger_key="\U0001f600" * 256, **values)
-        )
-        assert conn.execute(sa.select(receipts.c.workspace_id, receipts.c.created_at)).one() == (
-            0,
-            1,
-        )
-    invalid = {"id": b"b" * 16, "trigger_key": "safe", **values}
-    invalid[invalid_column] = (
-        "\U0001f600" * 257 if invalid_column == "trigger_key" else "x" * 16_384
-    )
-    with pytest.raises(IntegrityError):
-        with db_engine.begin() as conn:
-            conn.execute(receipts.insert().values(**invalid))
-
-
-def test_downgrade_guard_seeks_to_its_cursor_on_sqlite(db_engine: Engine) -> None:
-    """Each later page of the guard is a seek, so the whole check reads each task once."""
-    migration = import_module(
-        "omnigent.db.migrations.versions.bdd2c8a6005c_add_scheduled_task_trigger_config"
-    )
-    tasks = sa.table(
-        "scheduled_tasks", sa.column("workspace_id"), sa.column("id"), sa.column("rrule")
-    )
-    page = migration._guard_page(tasks, (0, b"a" * 16), "sqlite")
-    compiled = page.compile(dialect=db_engine.dialect, compile_kwargs={"literal_binds": False})
-    with db_engine.connect() as conn:
-        plan = conn.exec_driver_sql(
-            f"EXPLAIN QUERY PLAN {compiled}", tuple(compiled.params.values())
-        ).all()
-    detail = " ".join(str(row[-1]) for row in plan)
-    assert "SEARCH" in detail and "SCAN" not in detail, detail
-    # Inspect WHERE itself: ORDER BY also contains the letters "OR".
-    from sqlalchemy.dialects import mysql
-
-    predicate = str(
-        migration._guard_page(tasks, (0, b"a" * 16), "mysql").whereclause.compile(
-            dialect=mysql.dialect(),
-        )
-    )
-    assert "scheduled_tasks.workspace_id > %s" in predicate
-    assert "scheduled_tasks.workspace_id = %s" in predicate
-    assert "scheduled_tasks.id > %s" in predicate
-    assert " OR " in predicate and " AND " in predicate
-    stored_tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
-    values = {
-        "name": "n",
-        "prompt": b"p",
-        "agent_id": b"g" * 16,
-        "timezone": "UTC",
-        "created_at": 1,
-    }
-    with db_engine.begin() as conn:
-        conn.execute(
-            stored_tasks.insert(),
-            [
-                {"workspace_id": 0, "id": b"a" * 16, "rrule": "FREQ=DAILY", **values},
-                {"workspace_id": 0, "id": b"b" * 16, "rrule": "FREQ=DAILY", **values},
-                {"workspace_id": 1, "id": bytes(16), "rrule": None, **values},
-            ],
-        )
-        assert conn.execute(migration._guard_page(tasks, (0, b"a" * 16), "mysql")).all() == [
-            (0, b"b" * 16, "FREQ=DAILY"),
-            (1, bytes(16), None),
-        ]
-
-
-@pytest.mark.parametrize("db_engine", ["migration", "metadata"], indirect=True)
-def test_trigger_provider_and_envelope_columns_are_bounded_on_sqlite(db_engine: Engine) -> None:
-    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
-    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=db_engine)
-    values = {
-        "name": "n",
-        "prompt": b"p",
-        "agent_id": b"g" * 16,
-        "timezone": "UTC",
-        "created_at": 1,
-    }
-    with db_engine.begin() as conn:
-        conn.execute(
-            tasks.insert().values(
-                id=b"a" * 16,
-                trigger_provider="\U0001f600" * 32,
-                trigger_config=b"x" * 16_383,
-                **values,
-            )
-        )
-        conn.execute(
-            runs.insert().values(
-                id=b"r" * 16,
-                scheduled_task_id=b"a" * 16,
-                status=1,
-                scheduled_at=1,
-                event=b"y" * 16_383,
-            )
-        )
-    with pytest.raises(IntegrityError):
-        with db_engine.begin() as conn:
-            conn.execute(
-                tasks.insert().values(id=b"b" * 16, trigger_provider="\U0001f600" * 33, **values)
-            )
-    with pytest.raises(IntegrityError):
-        with db_engine.begin() as conn:
-            conn.execute(
-                tasks.insert().values(id=b"c" * 16, trigger_config=b"x" * 16_384, **values)
-            )
-    with pytest.raises(IntegrityError):
-        with db_engine.begin() as conn:
-            conn.execute(
-                runs.insert().values(
-                    id=b"s" * 16,
-                    scheduled_task_id=b"a" * 16,
-                    status=1,
-                    scheduled_at=1,
-                    event=b"y" * 16_384,
-                )
-            )
-
-
-def test_trigger_config_and_event_round_trip_through_enveloped_json(db_engine: Engine) -> None:
-    """ORM reads and writes trigger_config and event as EnvelopedJSON mappings."""
-    from sqlalchemy.orm import Session
-
-    task_id = uuid4().hex
-    run_id = uuid4().hex
-    agent_id = uuid4().hex
-    config_payload = {"provider": "omnigent", "events": ["turn.completed"]}
-    event_payload = {"events": [{"type": "turn.completed", "session_id": uuid4().hex}]}
-    with Session(db_engine) as session:
-        session.add(
-            SqlScheduledTask(
-                workspace_id=0,
-                id=task_id,
-                name="watcher",
-                prompt="watch",
-                rrule=None,
-                trigger_config=config_payload,
-                trigger_provider="omnigent",
-                agent_id=agent_id,
-                timezone="UTC",
-                created_at=1,
-            )
-        )
-        session.add(
-            SqlScheduledTaskRun(
-                workspace_id=0,
-                id=run_id,
-                scheduled_task_id=task_id,
-                status=1,
-                scheduled_at=1,
-                event=event_payload,
-            )
-        )
-        session.commit()
-    with Session(db_engine) as session:
-        stored_task = session.get(SqlScheduledTask, (0, task_id))
-        stored_run = session.get(SqlScheduledTaskRun, (0, run_id))
-        assert stored_task is not None and stored_task.trigger_config == config_payload
-        assert stored_run is not None and stored_run.event == event_payload
-
-
-def test_json_columns_are_bounded_varbinary_on_mysql() -> None:
-    """MySQL declares both JSON columns VARBINARY(16383), through migration and metadata."""
-    from sqlalchemy.dialects import mysql
-    from sqlalchemy.schema import CreateTable
-
-    for table, column in (
-        (SqlScheduledTask.__table__, "trigger_config"),
-        (SqlScheduledTaskRun.__table__, "event"),
-    ):
-        assert table.c[column].type.max_stored_bytes == 16_383
-        ddl = str(CreateTable(table).compile(dialect=mysql.dialect()))
-        assert f"{column} VARBINARY(16383)" in ddl
-    config = _build_alembic_config("mysql://")
-    config.output_buffer = StringIO()
-    command.upgrade(config, f"{_TRIGGER_CONFIG_PREVIOUS}:{_TRIGGER_CONFIG_REVISION}", sql=True)
-    sql = config.output_buffer.getvalue()
-    assert "ADD COLUMN trigger_config VARBINARY(16383)" in sql
-    assert "ADD COLUMN event VARBINARY(16383)" in sql
-    assert "BLOB" not in sql
-
-
-@pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
-def test_trigger_config_migration_keeps_tasks_and_refuses_ruleless_downgrade(
-    dispatch_migration_engine: Engine,
-) -> None:
-    """Existing tasks keep their rule; re-upgrade is safe; downgrade guards NULL rules."""
-    engine = dispatch_migration_engine
-    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    values = {
-        "name": "nightly",
-        "prompt": b"p",
-        "agent_id": b"g" * 16,
-        "timezone": "UTC",
-        "created_at": 1,
-    }
-    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
-    before_runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
-    with engine.begin() as conn:
-        conn.execute(before.insert().values(id=b"a" * 16, rrule="FREQ=DAILY", **values))
-        conn.execute(
-            before_runs.insert().values(
-                id=b"k" * 16, scheduled_task_id=b"a" * 16, status=4, scheduled_at=1
-            )
-        )
-    command.upgrade(config, _TRIGGER_CONFIG_REVISION)
-    # Re-running upgrade after a lost version stamp is a no-op.
-    command.stamp(config, _TRIGGER_CONFIG_PREVIOUS)
-    command.upgrade(config, _TRIGGER_CONFIG_REVISION)
-    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
-    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
-    receipts = sa.Table("scheduled_task_event_receipts", sa.MetaData(), autoload_with=engine)
-    with engine.begin() as conn:
-        assert conn.execute(sa.select(tasks.c.rrule, tasks.c.trigger_config)).one() == (
-            "FREQ=DAILY",
-            None,
-        )
-        assert (
-            conn.execute(sa.select(runs.c.status).where(runs.c.id == b"k" * 16)).scalar_one() == 4
-        )
-        # The ORM type seals on write; a raw insert only needs a non-NULL value.
-        conn.execute(
-            tasks.insert().values(id=b"b" * 16, rrule=None, trigger_config=b"{}", **values)
-        )
-        assert (
-            conn.execute(sa.select(tasks.c.rrule).where(tasks.c.id == b"b" * 16)).scalar_one()
-            is None
-        )
-        conn.execute(
-            runs.insert().values(
-                id=b"r" * 16, scheduled_task_id=b"b" * 16, status=1, scheduled_at=1, event=b"{}"
-            )
-        )
-        receipt = {
-            "workspace_id": 0,
-            "scheduled_task_id": b"b" * 16,
-            "trigger_key": "event:x:1",
-            "run_id": b"r" * 16,
-            "created_at": 1,
-        }
-        conn.execute(receipts.insert().values(id=b"c" * 16, **receipt))
-    with pytest.raises(IntegrityError):
-        with engine.begin() as conn:
-            conn.execute(receipts.insert().values(id=b"d" * 16, **receipt))
-    with engine.begin() as conn:
-        # The same occurrence is its own receipt for another task or workspace.
-        conn.execute(
-            receipts.insert().values(id=b"e" * 16, **{**receipt, "scheduled_task_id": b"a" * 16})
-        )
-        conn.execute(receipts.insert().values(id=b"f" * 16, **{**receipt, "workspace_id": 7}))
-        conn.execute(
-            receipts.insert().values(id=b"g" * 16, **{**receipt, "trigger_key": "event:X:1"})
-        )
-        assert (
-            conn.execute(
-                sa.select(sa.func.count())
-                .select_from(receipts)
-                .where(
-                    receipts.c.workspace_id == 0,
-                    receipts.c.scheduled_task_id == b"b" * 16,
-                )
-            ).scalar_one()
-            == 2
-        )
-    with pytest.raises(RuntimeError, match="NULL rrule"):
-        command.downgrade(config, _TRIGGER_CONFIG_PREVIOUS)
-    with engine.begin() as conn:
-        conn.execute(tasks.delete().where(tasks.c.id == b"b" * 16))
-        # A task with no rule beyond the guard's first page of 500 is still found.
-        conn.execute(
-            tasks.insert(),
-            [
-                {"id": index.to_bytes(16, "big"), "rrule": "FREQ=DAILY", **values}
-                for index in range(1, 501)
-            ]
-            + [{"id": (10**6).to_bytes(16, "big"), "rrule": None, **values}],
-        )
-        # Retained deleted tasks also prevent restoring the NOT NULL constraint.
-        conn.execute(tasks.update().where(tasks.c.rrule.is_(None)).values(state=3))
-    boundaries: dict[sa.Connection, int] = {}
-    pages: list[tuple[sa.Connection, int]] = []
-    ddl_statements: list[str] = []
-
-    def boundary(connection: sa.Connection) -> None:
-        boundaries[connection] = boundaries.get(connection, 0) + 1
-
-    def observe(connection, _cursor, statement, _parameters, _context, _many) -> None:
-        if _context.isddl:
-            ddl_statements.append(statement)
-        if (
-            "scheduled_tasks.rrule" in statement
-            and "ORDER BY scheduled_tasks.workspace_id, scheduled_tasks.id" in statement
-        ):
-            pages.append((connection, boundaries.get(connection, 0)))
-
-    sa.event.listen(sa.engine.Engine, "commit", boundary)
-    sa.event.listen(sa.engine.Engine, "rollback", boundary)
-    sa.event.listen(sa.engine.Engine, "before_cursor_execute", observe)
-    try:
-        with pytest.raises(RuntimeError, match="NULL rrule"):
-            command.downgrade(config, _TRIGGER_CONFIG_PREVIOUS)
-        assert len(pages) == 2
-        assert len(set(pages)) == 2, "The guard accumulated pages in one transaction"
-        with engine.begin() as conn:
-            conn.execute(tasks.update().where(tasks.c.rrule.is_(None)).values(rrule="FREQ=DAILY"))
-            conn.execute(tasks.insert().values(workspace_id=7, id=bytes(16), rrule=None, **values))
-        pages.clear()
-        with pytest.raises(RuntimeError, match="NULL rrule"):
-            command.downgrade(config, _TRIGGER_CONFIG_PREVIOUS)
-        assert len(pages) == 2
-        assert len(set(pages)) == 2, "The guard accumulated pages in one transaction"
-        assert not ddl_statements, "The guard changed the schema before finding a ruleless task"
-        with engine.begin() as conn:
-            conn.execute(tasks.delete().where(tasks.c.rrule.is_(None)))
-        pages.clear()
-        command.downgrade(config, _TRIGGER_CONFIG_PREVIOUS)
-        assert len(pages) == 2
-        assert len(set(pages)) == 2, "The guard accumulated pages in one transaction"
-    finally:
-        sa.event.remove(sa.engine.Engine, "commit", boundary)
-        sa.event.remove(sa.engine.Engine, "rollback", boundary)
-        sa.event.remove(sa.engine.Engine, "before_cursor_execute", observe)
-    inspector = sa.inspect(engine)
-    task_columns = {c["name"]: c for c in inspector.get_columns("scheduled_tasks")}
-    assert "trigger_config" not in task_columns
-    assert task_columns["rrule"]["nullable"] is False
-    assert "event" not in {c["name"] for c in inspector.get_columns("scheduled_task_runs")}
-    assert "trigger_provider" not in task_columns
-    assert "ix_scheduled_tasks_trigger" not in {
-        i["name"] for i in inspector.get_indexes("scheduled_tasks")
-    }
-    assert "scheduled_task_event_receipts" not in inspector.get_table_names()
-    # The rebuilt tables keep every valid task, including deleted tasks, and both runs.
-    with engine.connect() as conn:
-        assert conn.execute(
-            sa.select(before.c.id, before.c.rrule).order_by(before.c.id)
-        ).all() == [(index.to_bytes(16, "big"), "FREQ=DAILY") for index in range(1, 501)] + [
-            ((10**6).to_bytes(16, "big"), "FREQ=DAILY"),
-            (b"a" * 16, "FREQ=DAILY"),
-        ]
-        assert (
-            conn.execute(
-                sa.select(before.c.state).where(before.c.id == (10**6).to_bytes(16, "big"))
-            ).scalar_one()
-            == 3
-        )
-        old_runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
-        assert sorted(conn.execute(sa.select(old_runs.c.id)).scalars()) == [b"k" * 16, b"r" * 16]
-
-
-@pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
-@pytest.mark.parametrize(
-    "stopped_before", ["run_event_column", "receipts_table", "receipts_index"]
-)
-def test_trigger_config_upgrade_completes_a_partially_applied_schema(
-    dispatch_migration_engine: Engine, stopped_before: str
-) -> None:
-    """A retry after an interrupted upgrade adds only what is missing and keeps every row."""
-    from alembic.operations import Operations
-
-    engine = dispatch_migration_engine
-    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    command.upgrade(config, _TRIGGER_CONFIG_REVISION)
-    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
-    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
-    values = {"name": "n", "prompt": b"p", "agent_id": b"g" * 16, "timezone": "UTC"}
-    with engine.begin() as conn:
-        conn.execute(tasks.insert().values(id=b"a" * 16, rrule=None, created_at=1, **values))
-        conn.execute(
-            runs.insert().values(
-                id=b"r" * 16, scheduled_task_id=b"a" * 16, status=4, scheduled_at=1
-            )
-        )
-        # Undo the upgrade's later steps, newest first, to reproduce the interruption.
-        receipts = sa.Table("scheduled_task_event_receipts", sa.MetaData(), autoload_with=conn)
-        [age_index] = [
-            i for i in receipts.indexes if i.name == "ix_scheduled_task_event_receipts_age"
-        ]
-        age_index.drop(conn)
-        if stopped_before in ("receipts_table", "run_event_column"):
-            receipts.drop(conn)
-        if stopped_before == "run_event_column":
-            with Operations(MigrationContext.configure(conn)).batch_alter_table(
-                "scheduled_task_runs"
-            ) as batch:
-                if conn.dialect.name == "sqlite":
-                    batch.drop_constraint("ck_scheduled_task_runs_event_bytes", type_="check")
-                batch.drop_column("event")
-    command.stamp(config, _TRIGGER_CONFIG_PREVIOUS)
-    command.upgrade(config, _TRIGGER_CONFIG_REVISION)
-    inspector = sa.inspect(engine)
-    assert "event" in {c["name"] for c in inspector.get_columns("scheduled_task_runs")}
-    assert "ix_scheduled_task_event_receipts_age" in {
-        index["name"] for index in inspector.get_indexes("scheduled_task_event_receipts")
-    }
-    with engine.connect() as conn:
-        assert conn.execute(sa.select(tasks.c.id, tasks.c.rrule)).all() == [(b"a" * 16, None)]
-        assert conn.execute(sa.select(runs.c.id)).scalars().all() == [b"r" * 16]
-
-
 @pytest.mark.parametrize("dispatch_migration_engine", [_WORKFLOW_ID_REVISION], indirect=True)
 def test_notifications_migration_keeps_existing_tasks_notifying_and_round_trips(
     dispatch_migration_engine: Engine,
@@ -2263,3 +1805,154 @@ def test_notifications_migration_keeps_existing_tasks_notifying_and_round_trips(
     _migrate_on_one_connection(engine, _NOTIFICATIONS_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.notifications)).scalars().all() == [True] * 3
+
+
+_TRIGGER_TASK_VALUES = {
+    "name": "watcher",
+    "prompt": b"p",
+    "rrule": "FREQ=WEEKLY",
+    "agent_id": b"g" * 16,
+    "timezone": "UTC",
+    "created_at": 1,
+}
+
+
+@pytest.mark.parametrize("db_engine", ["migration", "metadata"], indirect=True)
+def test_trigger_columns_are_bounded_on_sqlite(db_engine: Engine) -> None:
+    """SQLite enforces the provider's 32 characters and the envelope's 16,383 bytes."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    with db_engine.begin() as conn:
+        conn.execute(
+            tasks.insert().values(
+                id=b"a" * 16,
+                trigger_provider="\U0001f600" * 32,
+                trigger_config=b"x" * 16_383,
+                **_TRIGGER_TASK_VALUES,
+            )
+        )
+    for oversized in ({"trigger_provider": "\U0001f600" * 33}, {"trigger_config": b"x" * 16_384}):
+        with pytest.raises(IntegrityError):
+            with db_engine.begin() as conn:
+                conn.execute(
+                    tasks.insert().values(id=b"b" * 16, **oversized, **_TRIGGER_TASK_VALUES)
+                )
+
+
+def test_trigger_config_round_trips_through_enveloped_json(db_engine: Engine) -> None:
+    """The ORM writes and reads trigger_config as a mapping."""
+    from sqlalchemy.orm import Session
+
+    task_id = uuid4().hex
+    config_payload = {"provider": "omnigent", "events": ["turn.completed"]}
+    with Session(db_engine) as session:
+        session.add(
+            SqlScheduledTask(
+                workspace_id=0,
+                id=task_id,
+                name="watcher",
+                prompt="watch",
+                rrule="FREQ=WEEKLY",
+                trigger_config=config_payload,
+                trigger_provider="omnigent",
+                agent_id=uuid4().hex,
+                timezone="UTC",
+                created_at=1,
+            )
+        )
+        session.commit()
+    with Session(db_engine) as session:
+        stored = session.get(SqlScheduledTask, (0, task_id))
+        assert stored is not None
+        assert (stored.trigger_config, stored.trigger_provider) == (config_payload, "omnigent")
+
+
+def test_trigger_config_is_bounded_varbinary_on_mysql() -> None:
+    """MySQL declares trigger_config VARBINARY(16383), through migration and metadata."""
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy.schema import CreateTable
+
+    table = SqlScheduledTask.__table__
+    assert table.c["trigger_config"].type.max_stored_bytes == 16_383
+    assert "trigger_config VARBINARY(16383)" in str(
+        CreateTable(table).compile(dialect=mysql.dialect())
+    )
+    config = _build_alembic_config("mysql://")
+    config.output_buffer = StringIO()
+    command.upgrade(config, f"{_TRIGGER_CONFIG_PREVIOUS}:{_TRIGGER_CONFIG_REVISION}", sql=True)
+    sql = config.output_buffer.getvalue()
+    assert "ADD COLUMN trigger_config VARBINARY(16383)" in sql
+    assert "BLOB" not in sql
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
+def test_trigger_config_migration_keeps_tasks_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    """Existing tasks are unchanged; a repeated upgrade is a no-op; downgrade keeps every task."""
+    engine = dispatch_migration_engine
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **_TRIGGER_TASK_VALUES))
+    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
+    # Re-running the upgrade after a lost version stamp adds nothing twice.
+    command.stamp(
+        _build_alembic_config(engine.url.render_as_string(hide_password=False)),
+        _TRIGGER_CONFIG_PREVIOUS,
+    )
+    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        assert conn.execute(
+            sa.select(tasks.c.rrule, tasks.c.trigger_config, tasks.c.trigger_provider)
+        ).one() == ("FREQ=WEEKLY", None, None)
+        # The ORM type seals on write; a raw insert only needs a non-NULL value.
+        conn.execute(
+            tasks.insert().values(
+                id=b"b" * 16,
+                trigger_config=b"{}",
+                trigger_provider="omnigent",
+                **_TRIGGER_TASK_VALUES,
+            )
+        )
+    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_PREVIOUS, downgrade=True)
+    inspector = sa.inspect(engine)
+    columns = {c["name"] for c in inspector.get_columns("scheduled_tasks")}
+    assert not {"trigger_config", "trigger_provider"} & columns
+    assert "ix_scheduled_tasks_trigger" not in {
+        i["name"] for i in inspector.get_indexes("scheduled_tasks")
+    }
+    with engine.connect() as conn:
+        assert conn.execute(
+            sa.select(before.c.id, before.c.rrule).order_by(before.c.id)
+        ).all() == [
+            (b"a" * 16, "FREQ=WEEKLY"),
+            (b"b" * 16, "FREQ=WEEKLY"),
+        ]
+    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
+    assert "ix_scheduled_tasks_trigger" in {
+        i["name"] for i in sa.inspect(engine).get_indexes("scheduled_tasks")
+    }
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
+def test_trigger_config_upgrade_completes_a_partially_applied_schema(
+    dispatch_migration_engine: Engine,
+) -> None:
+    """A retry after the upgrade stopped before its index adds only the index."""
+    engine = dispatch_migration_engine
+    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
+    with engine.begin() as conn:
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=conn)
+        conn.execute(tasks.insert().values(id=b"a" * 16, **_TRIGGER_TASK_VALUES))
+        [trigger_index] = [i for i in tasks.indexes if i.name == "ix_scheduled_tasks_trigger"]
+        trigger_index.drop(conn)
+    command.stamp(
+        _build_alembic_config(engine.url.render_as_string(hide_password=False)),
+        _TRIGGER_CONFIG_PREVIOUS,
+    )
+    _migrate_on_one_connection(engine, _TRIGGER_CONFIG_REVISION)
+    assert "ix_scheduled_tasks_trigger" in {
+        i["name"] for i in sa.inspect(engine).get_indexes("scheduled_tasks")
+    }
+    with engine.connect() as conn:
+        assert conn.execute(sa.select(tasks.c.id)).scalars().all() == [b"a" * 16]
