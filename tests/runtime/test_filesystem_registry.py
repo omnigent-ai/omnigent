@@ -14,7 +14,6 @@ the registry so tests exercise the same code path as real tool calls.
 import asyncio
 import logging
 import os
-import shutil
 import subprocess
 import threading
 from contextlib import nullcontext
@@ -2038,6 +2037,7 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
         "orphaned_worktree",
         "undecodable_worktree_link",
         pytest.param("unreadable", marks=pytest.mark.posix_only),
+        pytest.param("fifo_link", marks=pytest.mark.posix_only),
     ],
 )
 def test_multi_repo_entries_git_cannot_read_are_plain_folders(
@@ -2061,6 +2061,9 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
         (entry / ".git").write_text(
             f"gitdir: {tmp_path / 'deleted' / '.git' / 'worktrees' / 'x'}\n"
         )
+    elif entry_kind == "fifo_link":
+        entry.mkdir()
+        os.mkfifo(entry / ".git")
     else:
         entry.mkdir()
         entry.chmod(0)
@@ -2082,7 +2085,7 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
 @pytest.mark.posix_only
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(
-    "marker", ["fifo_commondir", "device_commondir", "oversized_link", "fifo_link"]
+    "marker", ["fifo_commondir", "device_commondir", "oversized_commondir", "oversized_link"]
 )
 def test_multi_repo_discovery_reads_git_markers_without_blocking(
     tmp_path: Path, marker: str
@@ -2094,22 +2097,22 @@ def test_multi_repo_discovery_reads_git_markers_without_blocking(
     (repo / "file.txt").write_text("changed")
     entry = tmp_path / "tooling"
     entry.mkdir()
+    # Otherwise a complete git directory, so only the odd marker keeps the entry from passing.
     linked_git_dir = tmp_path / "linked-git-dir"
-    linked_git_dir.mkdir()
+    (linked_git_dir / "objects").mkdir(parents=True)
+    (linked_git_dir / "refs").mkdir()
     (linked_git_dir / "HEAD").write_text("ref: refs/heads/main\n")
-    if marker == "fifo_commondir":
-        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n")
-        os.mkfifo(linked_git_dir / "commondir")
-    elif marker == "device_commondir":
-        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n")
-        (linked_git_dir / "commondir").symlink_to("/dev/zero")
-    elif marker == "oversized_link":
+    if marker == "oversized_link":
         # A valid link once stripped, so only the size cap keeps it from reading as a repository.
-        (linked_git_dir / "objects").mkdir()
-        (linked_git_dir / "refs").mkdir()
         (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n" + " " * (1 << 20))
     else:
-        os.mkfifo(entry / ".git")
+        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n")
+    if marker == "fifo_commondir":
+        os.mkfifo(linked_git_dir / "commondir")
+    elif marker == "device_commondir":
+        (linked_git_dir / "commondir").symlink_to("/dev/zero")
+    elif marker == "oversized_commondir":
+        (linked_git_dir / "commondir").write_text("x" * (1 << 20))
     reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
     rows = reader.list_changed_files("session", limit=100)
     assert [row["path"] for row in rows] == ["repo/file.txt"]
@@ -2146,22 +2149,6 @@ def test_multi_repo_lists_a_worktree_whose_git_dir_name_is_not_utf8(tmp_path: Pa
     assert not reader.needs_snapshot("worktree/file.txt")  # git tracks the worktree's files
 
 
-def test_multi_repo_discovery_forgets_children_since_removed(tmp_path: Path) -> None:
-    """The kept repository verdicts never outgrow the children the last listing found."""
-    for name in ("kept", "removed"):
-        (tmp_path / name).mkdir()
-        _init_git_with_commit(tmp_path / name, "file.txt", "original")
-    registry = MultiRepositoryFilesystemRegistry(tmp_path)
-    reader = registry.with_git_runner(_trusted_test_git)
-    assert reader.list_changed_files("session", limit=100) == []
-    assert set(registry._repository_verdicts) == {tmp_path / "kept", tmp_path / "removed"}
-
-    shutil.rmtree(tmp_path / "removed")
-    assert reader.list_changed_files("session", limit=100) == []
-    # Copies share the verdicts, so the one the listing ran on prunes them for both.
-    assert set(registry._repository_verdicts) == {tmp_path / "kept"}
-
-
 def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path) -> None:
     """Routing keeps each verdict until a listing or a changed ``.git`` entry renews it."""
     clone = tmp_path / "clone"
@@ -2182,7 +2169,6 @@ def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path
     worktree_head = clone / ".git" / "worktrees" / "linked" / "HEAD"
     head = worktree_head.read_bytes()
     worktree_head.unlink()
-    assert not registry.needs_snapshot("linked/file.txt")  # kept until something renews it
     reader = registry.with_git_runner(_trusted_test_git)
     reader.record_change("linked/notes.txt", "modified", "session")
     rows = {

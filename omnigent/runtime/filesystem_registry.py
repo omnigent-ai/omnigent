@@ -428,6 +428,10 @@ def _is_git_repo(git_root: Path) -> bool:
         return False
     if not (git_dir / "HEAD").exists():
         return False
+    # Git reads a present ``commondir`` first, so one this can't read makes no repository.
+    commondir = git_dir / "commondir"
+    if os.path.lexists(commondir) and _read_git_marker(commondir) is None:
+        return False
     common_dir = _git_common_dir(git_root)
     return (common_dir / "objects").is_dir() and (common_dir / "refs").is_dir()
 
