@@ -3451,14 +3451,14 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         inputs.dispatch = dispatch
         monkeypatch.setattr(app.state, "tunnel_registry", {"race-runner": object()})
         scanned = threading.Event()
-        list_bound = conversations.list_conversations_by_runner_id
+        list_bound = conversations.list_runner_session_hosts
 
         def observe_scan(*args, **kwargs):
             rows = list_bound(*args, **kwargs)
             scanned.set()
             return rows
 
-        monkeypatch.setattr(conversations, "list_conversations_by_runner_id", observe_scan)
+        monkeypatch.setattr(conversations, "list_runner_session_hosts", observe_scan)
         try:
             inputs.runner_changed(app, "race-runner")
             assert await asyncio.to_thread(scanned.wait, 5)

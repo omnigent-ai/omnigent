@@ -642,9 +642,16 @@ class ConversationStore(ABC):
     """
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
-        """Find saved inputs among at most 200 sessions in the current workspace."""
-        del session_ids
-        return []
+        """Find undelivered saved inputs among at most 200 sessions in the current workspace."""
+        # Callers skip sessions this omits, so the default reads each session's queue.
+        return [
+            session_id
+            for session_id in session_ids
+            if any(
+                item.status in ("in_progress", "incomplete")
+                for item in self.list_pending_inputs(session_id)
+            )
+        ]
 
     def list_pending_inputs_page(
         self,
@@ -754,6 +761,25 @@ class ConversationStore(ABC):
     ) -> list[str]:
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
+
+    def list_runner_session_hosts(
+        self, runner_id: str, *, after: str | None = None, limit: int = 32
+    ) -> list[tuple[str, str | None]]:
+        """Page ``(session_id, host_id)`` for a runner's sessions in id order, unhydrated."""
+        return [
+            (conversation.id, conversation.host_id)
+            for conversation in self.list_conversations_by_runner_id(
+                runner_id, limit=limit, after=after, label_keys=()
+            )
+        ]
+
+    def get_automatic_expiries(self, session_ids: list[str]) -> dict[str, str]:
+        """Read several sessions' catch-up ledgers; sessions without one are absent."""
+        ledgers: dict[str, str] = {}
+        for session_id in session_ids:
+            if (raw := self.get_automatic_expiry(session_id)) is not None:
+                ledgers[session_id] = raw
+        return ledgers
 
     def __init__(
         self, storage_location: str, conversation_storage_location: str | None = None

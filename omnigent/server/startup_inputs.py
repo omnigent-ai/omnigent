@@ -159,9 +159,20 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
     return data.get("content", [])
 
 
-async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
-    """Restore native receipt matching after an AP restart, without submitting again."""
-    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
+def _has_undelivered(items: list[ConversationItem]) -> bool:
+    return any(item.status in ("in_progress", "incomplete") for item in items)
+
+
+async def restore_pending_inputs(
+    store: ConversationStore, session_id: str, items: list[ConversationItem] | None = None
+) -> None:
+    """Restore native receipt matching after an AP restart, without submitting again.
+
+    :param items: The session's saved inputs, when the caller has just read them.
+    """
+    if items is None:
+        items = await asyncio.to_thread(store.list_pending_inputs, session_id)
+    for item in items:
         if (
             item.status == "incomplete"
             and pending_inputs.pending_id_for_stable_id(session_id, item.id) is None
@@ -895,9 +906,8 @@ class ManagedStartupInputs:
 
     async def has_undelivered(self, session_id: str) -> bool:
         """Whether a saved input is still to be delivered (or confirmed) here."""
-        return any(
-            item.status in ("in_progress", "incomplete")
-            for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        return _has_undelivered(
+            await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         )
 
     async def snapshot(self, session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1041,26 +1051,32 @@ class ManagedStartupInputs:
                 app, Feature.SAVED_MESSAGE_DELIVERY
             ):
                 try:
-                    conversations = await asyncio.to_thread(
-                        self.conversations.list_conversations_by_runner_id,
+                    page = await asyncio.to_thread(
+                        self.conversations.list_runner_session_hosts,
                         runner_id,
                         limit=32,
                         after=after,
                     )
-                    for conv in conversations:
+                    for session_id in await self._runner_sessions_to_recover(page):
                         if tunnels.get(runner_id) is not connection:
                             return
-                        if not self.drains_here(app, conv):
+                        conv = await asyncio.to_thread(
+                            self.conversations.get_conversation, session_id, label_keys=()
+                        )
+                        if conv is None or not self.drains_here(app, conv):
                             continue
-                        await restore_pending_inputs(self.conversations, conv.id)
-                        undelivered = await self.has_undelivered(conv.id)
+                        items = await asyncio.to_thread(
+                            self.conversations.list_pending_inputs, session_id
+                        )
+                        await restore_pending_inputs(self.conversations, session_id, items)
+                        undelivered = _has_undelivered(items)
                         if not undelivered and await self._housekeeping(
-                            app, conv.id, probe_count=True
+                            app, session_id, probe_count=True
                         ):
-                            undelivered = await self.has_undelivered(conv.id)
+                            undelivered = await self.has_undelivered(session_id)
                         if undelivered:
-                            scan_busy |= await self.deliver_pending(app, conv.id, conv)
-                    after = conversations[-1].id if len(conversations) == 32 else None
+                            scan_busy |= await self.deliver_pending(app, session_id, conv)
+                    after = page[-1][0] if len(page) == 32 else None
                 except Exception:
                     _logger.exception("Unable to recover saved inputs on runner %s", runner_id)
                     after = None
@@ -1078,6 +1094,36 @@ class ManagedStartupInputs:
                 self._runner_workers.pop(key, None)
 
         task.add_done_callback(remove_worker)
+
+    async def _runner_sessions_to_recover(self, page: list[tuple[str, str | None]]) -> list[str]:
+        """The page's sessions with saved input or a catch-up count, in page order.
+
+        A session bound to a host whose worker runs here is left to that worker.
+        """
+        session_ids = [
+            session_id
+            for session_id, host_id in page
+            if host_id is None or not self._host_worker_runs_here(host_id)
+        ]
+        if not session_ids:
+            return []
+        pending = set(
+            await asyncio.to_thread(self.conversations.sessions_with_pending_inputs, session_ids)
+        )
+        ledgers = await asyncio.to_thread(self.conversations.get_automatic_expiries, session_ids)
+        return [
+            session_id
+            for session_id in session_ids
+            if session_id in pending or parse_automatic_expiry(ledgers.get(session_id)).count
+        ]
+
+    def _host_worker_runs_here(self, host_id: str) -> bool:
+        existing = self._workers.get((current_workspace_id(), host_id))
+        return (
+            existing is not None
+            and existing[0] is self.hosts.get(host_id)
+            and not existing[1].done()
+        )
 
     def drains_here(self, app: Any, conv: Conversation) -> bool:
         """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
@@ -1241,6 +1287,8 @@ class ManagedStartupInputs:
         if state != "cancelled":
             await self._housekeeping(app, session_id, enabled=housekeeping_enabled)
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        # The runner scan leaves this session to us, so restore receipt matching here.
+        await restore_pending_inputs(self.conversations, session_id, items)
         if state == "cancelled":
             interrupted = [item for item in items if item.status == "incomplete"]
             if interrupted:
@@ -1507,8 +1555,7 @@ class ManagedStartupInputs:
                 ).count
             ):
                 return False
-            await self._catch_up(app, session_id)
-            return True
+            return await self._catch_up(app, session_id)
         except Exception:
             _logger.exception("Unable to prepare catch-up for session %s", session_id)
             return False
@@ -1532,8 +1579,11 @@ class ManagedStartupInputs:
             pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
         return dropped
 
-    async def _catch_up(self, app: Any, session_id: str) -> None:
-        """Save a trigger-derived note and reset its count in one append transaction."""
+    async def _catch_up(self, app: Any, session_id: str) -> bool:
+        """Save a trigger-derived note and reset its count in one append transaction.
+
+        :returns: Whether the session now holds the note, saved here or already.
+        """
         from omnigent.server.routes._auth_helpers import get_session_owner_id
 
         key = (current_workspace_id(), session_id)
@@ -1545,15 +1595,15 @@ class ManagedStartupInputs:
             )
             if conv is None or conv.archived or _settled_startup(conv) is not None:
                 self._catch_up_refusals.pop(key, None)
-                return
+                return False
             raw = await asyncio.to_thread(self.conversations.get_automatic_expiry, session_id)
             if raw is None:
                 self._catch_up_refusals.pop(key, None)
-                return
+                return False
             ledger = parse_automatic_expiry(raw)
             if not ledger.count:
                 self._catch_up_refusals.pop(key, None)
-                return
+                return False
             if ledger.previous:
                 previous = await asyncio.to_thread(
                     self.conversations.get_item, session_id, ledger.previous
@@ -1563,7 +1613,7 @@ class ManagedStartupInputs:
                     and previous.response_id == PENDING_INPUT_RESPONSE_ID
                     and previous.status != "failed"
                 ):
-                    return
+                    return False
             input_id = uuid5(NAMESPACE_URL, f"catch-up:{session_id}:{ledger.trigger}").hex
             text = catch_up_message(
                 since=ledger.since,
@@ -1606,7 +1656,7 @@ class ManagedStartupInputs:
                         is not None
                     ):
                         self._catch_up_refusals.pop(key, None)
-                        return
+                        return True
                     if current != raw:
                         continue
                 if (
@@ -1617,9 +1667,9 @@ class ManagedStartupInputs:
                         "Admission refused catch-up for session %s: %s", session_id, exc
                     )
                     self._catch_up_refusals[key] = ledger.previous
-                return
+                return False
             self._catch_up_refusals.pop(key, None)
-            return
+            return True
 
     async def _waits_out_session_move(self, session_id: str, exc: Exception) -> bool:
         """Whether *exc* refused delivery only while ``/clear`` moves the session.

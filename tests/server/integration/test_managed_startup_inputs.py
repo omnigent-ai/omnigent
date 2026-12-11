@@ -2602,11 +2602,15 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
         monkeypatch.setattr(
             startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": idle_sleep})
         )
+        pending_reads = Mock(wraps=env.conv_store.list_pending_inputs)
+        monkeypatch.setattr(env.conv_store, "list_pending_inputs", pending_reads)
         with recorded_statements(db_uri) as runner_statements:
             startup.runner_changed(env.app, runner_id)
             if failed_reads != "housekeeping_off":
                 [(_, worker)] = startup._runner_workers.values()
                 await asyncio.wait_for(worker, timeout=10)
+        # A refused catch-up saves no note, so each scan reads the queue once.
+        assert pending_reads.call_count == len(blocked_delays)
         if failed_reads == "housekeeping_off":
             record_property("runner_scan_sql", json.dumps(runner_statements))
             assert runner_statements == []
@@ -2630,7 +2634,7 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     tunnels.get.return_value = object()
     monkeypatch.setattr(env.app.state, "tunnel_registry", tunnels)
     delays: list[float] = []
-    first_page = [replace(conversation, id=f"{index:032x}") for index in range(1, 33)]
+    first_page = [(f"{index:032x}", None) for index in range(1, 33)]
     completed_scans = 0
 
     def read_page(*_: Any, after: str | None, limit: int) -> list[Any]:
@@ -2641,9 +2645,9 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
             raise RuntimeError("temporarily unavailable")
         if after is None:
             return first_page
-        assert after == first_page[-1].id
+        assert after == first_page[-1][0]
         completed_scans += 1
-        return [conversation]
+        return [(conversation.id, None)]
 
     async def sleep(delay: float) -> None:
         delays.append(delay)
@@ -2653,16 +2657,30 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
 
     reads = Mock(side_effect=read_page)
     deliver = AsyncMock(return_value=True)
-    monkeypatch.setattr(env.conv_store, "list_conversations_by_runner_id", reads)
-    monkeypatch.setattr(startup, "drains_here", Mock(return_value=True))
-    monkeypatch.setattr(startup_inputs, "restore_pending_inputs", AsyncMock())
+    monkeypatch.setattr(env.conv_store, "list_runner_session_hosts", reads)
     monkeypatch.setattr(
-        startup,
-        "has_undelivered",
-        AsyncMock(
-            side_effect=lambda session_id: completed_scans == 8 and session_id == first_page[0].id
+        env.conv_store,
+        "sessions_with_pending_inputs",
+        Mock(
+            side_effect=lambda session_ids: (
+                [first_page[0][0]]
+                if completed_scans == 8 and first_page[0][0] in session_ids
+                else []
+            )
         ),
     )
+    monkeypatch.setattr(
+        env.conv_store,
+        "get_conversation",
+        Mock(side_effect=lambda session_id, **_: replace(conversation, id=session_id)),
+    )
+    monkeypatch.setattr(
+        env.conv_store,
+        "list_pending_inputs",
+        Mock(return_value=[SimpleNamespace(status="in_progress")]),
+    )
+    monkeypatch.setattr(startup, "drains_here", Mock(return_value=True))
+    monkeypatch.setattr(startup_inputs, "restore_pending_inputs", AsyncMock())
     monkeypatch.setattr(startup, "deliver_pending", deliver)
     monkeypatch.setattr(
         startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
@@ -2677,7 +2695,9 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     )
     assert delays == [*expected_idle, 0.25, 0.25, 0.25, 0.5]
     assert reads.call_count == len(delays)
-    deliver.assert_awaited_once_with(env.app, first_page[0].id, first_page[0])
+    deliver.assert_awaited_once_with(
+        env.app, first_page[0][0], replace(conversation, id=first_page[0][0])
+    )
     assert not startup._runner_workers
 
 
@@ -2959,6 +2979,169 @@ async def test_saved_input_scans_obey_live_load_gates(
             assert not inputs._runner_workers and not inputs._workers
     finally:
         sa.event.remove(store._conv_engine, "before_cursor_execute", flip)
+        await inputs.shutdown()
+
+
+async def _scan_runner_once(
+    inputs: ManagedStartupInputs, app: Any, runner_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run the runner worker until its first idle back-off, then disconnect the runner."""
+    from types import SimpleNamespace
+
+    from omnigent.server import startup_inputs
+
+    async def sleep(delay: float) -> None:
+        if delay != 0.25:
+            app.state.tunnel_registry.pop(runner_id, None)
+
+    monkeypatch.setattr(
+        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+    )
+    inputs.runner_changed(app, runner_id)
+    [(_, worker)] = inputs._runner_workers.values()
+    await asyncio.wait_for(worker, timeout=5)
+
+
+@pytest.mark.parametrize("host_worker_here", [False, True], ids=["runner-only", "host-worker"])
+async def test_idle_runner_scan_reads_each_page_in_bounded_statements(
+    db_uri: str, host_worker_here: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle page costs a fixed statement count, and a local host worker's sessions none."""
+    from types import SimpleNamespace
+
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_host_registry import FakeWebSocket, _make_hello
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id, runner_id = uuid4().hex, uuid4().hex
+    for _ in range(40):
+        store.create_conversation(
+            agent_id=uuid4().hex, runner_id=runner_id, host_id=host_id, workspace="/repo"
+        )
+    hosts = HostRegistry()
+    connection = hosts.register(
+        host_id, FakeWebSocket(), _make_hello(), owner=None, registered_with_managed_token=True
+    )
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=FeatureFlags(enabled_features=frozenset({"saved_message_delivery"})),
+            tunnel_registry={runner_id: object()},
+        )
+    )
+    inputs = ManagedStartupInputs(store, hosts)
+    host_worker = asyncio.create_task(asyncio.Event().wait())
+    if host_worker_here:
+        inputs._workers[(current_workspace_id(), host_id)] = (
+            connection,
+            host_worker,
+            asyncio.Event(),
+        )
+    try:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            await _scan_runner_once(inputs, app, runner_id, monkeypatch)
+        selects = [statement for statement in statements if statement.startswith("SELECT")]
+        # Each of the two pages reads its ids, then (unless a host worker covers them)
+        # one batched saved-input probe and one batched catch-up ledger probe.
+        assert len(selects) == (2 if host_worker_here else 6), selects
+        assert not any("FROM conversations " in statement for statement in selects)
+    finally:
+        host_worker.cancel()
+        await inputs.shutdown()
+
+
+async def test_runner_scan_restores_and_delivers_from_one_pending_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Receipt restoration and the delivery decision share the session's single pending read."""
+    from types import SimpleNamespace
+
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+
+    store = SqlAlchemyConversationStore(db_uri)
+    runner_id = uuid4().hex
+    idle = store.create_conversation(agent_id=uuid4().hex, runner_id=runner_id)
+    waiting = store.create_conversation(agent_id=uuid4().hex, runner_id=runner_id)
+    [submitted] = store.append(
+        waiting.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Hi"}]),
+                status="incomplete",
+            )
+        ],
+    )
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=FeatureFlags(enabled_features=frozenset({"saved_message_delivery"})),
+            tunnel_registry={runner_id: object()},
+        )
+    )
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    pending_reads = Mock(wraps=store.list_pending_inputs)
+    monkeypatch.setattr(store, "list_pending_inputs", pending_reads)
+    deliver = AsyncMock(return_value=False)
+    monkeypatch.setattr(inputs, "deliver_pending", deliver)
+    try:
+        await _scan_runner_once(inputs, app, runner_id, monkeypatch)
+        assert [call.args for call in pending_reads.call_args_list] == [(waiting.id,)]
+        assert pending_inputs.pending_id_for_stable_id(waiting.id, submitted.id) is not None
+        [(_, delivered_id, delivered)] = [call.args for call in deliver.await_args_list]
+        assert delivered_id == waiting.id != idle.id
+        assert delivered.id == waiting.id
+    finally:
+        pending_inputs.resolve(
+            waiting.id, pending_inputs.pending_id_for_stable_id(waiting.id, submitted.id)
+        )
+        await inputs.shutdown()
+
+
+async def test_host_recovery_restores_receipt_matching_the_runner_scan_leaves_to_it(
+    db_uri: str,
+) -> None:
+    """After a restart, the host worker rebuilds receipt matching from its own pending read."""
+    from types import SimpleNamespace
+
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.host_registry import HostRegistry
+    from tests.server.test_host_registry import FakeWebSocket, _make_hello
+
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid4().hex
+    session = store.create_conversation(
+        agent_id=uuid4().hex, runner_id=uuid4().hex, host_id=host_id, workspace="/repo"
+    )
+    [submitted] = store.append(
+        session.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Hi"}]),
+                status="incomplete",
+            )
+        ],
+    )
+    hosts = HostRegistry()
+    connection = hosts.register(
+        host_id, FakeWebSocket(), _make_hello(), owner=None, registered_with_managed_token=True
+    )
+    app = SimpleNamespace(state=SimpleNamespace(feature_flags=FeatureFlags()))
+    inputs = ManagedStartupInputs(store, hosts)
+    try:
+        assert not await inputs._recover_session(
+            app, session.id, connection, housekeeping_enabled=False
+        )
+        pending_id = pending_inputs.pending_id_for_stable_id(session.id, submitted.id)
+        assert pending_id is not None
+    finally:
+        pending_inputs.resolve(
+            session.id, pending_inputs.pending_id_for_stable_id(session.id, submitted.id)
+        )
         await inputs.shutdown()
 
 

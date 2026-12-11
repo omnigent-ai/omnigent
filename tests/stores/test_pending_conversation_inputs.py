@@ -203,6 +203,31 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
     assert "ix_conversation_items_response_id" in str(plan)
 
 
+def test_runner_recovery_reads_match_their_unbatched_forms(db_uri):
+    from omnigent.stores.automatic_updates import record_expired_automatic
+    from omnigent.stores.conversation_store import ConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    runner_id, host_id = uuid4().hex, uuid4().hex
+    ids = sorted(store.create_conversation(runner_id=runner_id).id for _ in range(3))
+    store.set_host_id(ids[1], host_id, "/tmp/workspace")
+    record_expired_automatic(store, ids[2], trigger=uuid4().hex, since=1)
+    store.append(ids[0], [_input()])
+    store.append(ids[1], [_input().model_copy(update={"status": "failed"})])
+    expected_page = [(ids[0], None), (ids[1], host_id)]
+    for read in (SqlAlchemyConversationStore, ConversationStore):
+        # A failed-only queue has nothing to deliver, so neither form reports it.
+        assert read.sessions_with_pending_inputs(store, ids) == [ids[0]]
+        assert read.list_runner_session_hosts(store, runner_id, limit=2) == expected_page
+        assert read.list_runner_session_hosts(store, runner_id, after=ids[1]) == [(ids[2], None)]
+        assert read.get_automatic_expiries(store, ids) == {
+            ids[2]: store.get_automatic_expiry(ids[2])
+        }
+    with workspace_scope(17):
+        assert store.list_runner_session_hosts(runner_id) == []
+        assert store.get_automatic_expiries(ids) == {}
+
+
 def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()

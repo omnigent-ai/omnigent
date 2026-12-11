@@ -3620,6 +3620,38 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
+    def list_runner_session_hosts(
+        self, runner_id: str, *, after: str | None = None, limit: int = 32
+    ) -> list[tuple[str, str | None]]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        query = select(SqlConversationMetadata.id, SqlConversationMetadata.host_id).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.runner_id == runner_id,
+        )
+        if after is not None:
+            query = query.where(SqlConversationMetadata.id > after)
+        with self._session("list_runner_session_hosts") as session:
+            rows = session.execute(query.order_by(SqlConversationMetadata.id).limit(limit)).all()
+        return [(session_id, host_id) for session_id, host_id in rows]
+
+    def get_automatic_expiries(self, session_ids: list[str]) -> dict[str, str]:
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        if not session_ids:
+            return {}
+        if len(session_ids) > 200:
+            raise ValueError("at most 200 session ids are allowed")
+        with self._conv_session("get_automatic_expiries") as session:
+            rows = session.execute(
+                select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(session_ids),
+                    SqlConversationLabel.key == EXPIRED_AUTOMATIC_LABEL,
+                )
+            )
+            return dict(rows.tuples().all())
+
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         if not session_ids:
             return []
