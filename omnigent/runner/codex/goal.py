@@ -47,15 +47,18 @@ _CODEX_NOT_RUNNING_READ_DETAIL = (
 )
 
 
-def codex_bridge_not_loaded(bridge_dir: Path) -> bool:
+def codex_bridge_not_loaded(bridge_dir: Path, conv_id: str) -> bool:
     """
     Return whether Codex has no thread in *bridge_dir* without a recorded failure.
 
     True before a launch's thread starts (or while it is recorded as still
-    starting) and after an idle stop removed the state. False for a recorded
-    startup failure or a state file that exists but can't be used.
+    starting), after an idle stop removed the state, and when *conv_id*'s state
+    was published just after the caller looked. False for a recorded startup
+    failure, another session's state, or a state file that can't be used. An
+    unreadable startup record counts as no record, as for chat turns.
 
     :param bridge_dir: The session's native Codex bridge directory.
+    :param conv_id: The session reading its goal, e.g. ``"conv_abc123"``.
     :returns: Whether a goal read should report the goal as unavailable.
     """
     from omnigent.harnesses.codex_native.bridge import (
@@ -64,7 +67,11 @@ def codex_bridge_not_loaded(bridge_dir: Path) -> bool:
         read_bridge_state_result,
     )
 
-    if read_bridge_state_result(bridge_dir).status != "missing":
+    state_read = read_bridge_state_result(bridge_dir)
+    if state_read.status == "ready":
+        # Codex published its thread after the caller's read: it has just started.
+        return state_read.state is not None and state_read.state.session_id == conv_id
+    if state_read.status != "missing":
         return False
     failure = read_bridge_startup_failure(bridge_dir)
     return failure is None or failure.code == CODEX_STARTUP_PENDING_CODE
@@ -184,7 +191,7 @@ class CodexGoalRunner:
             missing_state_log_level=logging.DEBUG if reading else logging.WARNING,
         )
         if state is None:
-            if reading and await asyncio.to_thread(codex_bridge_not_loaded, bridge_dir):
+            if reading and await asyncio.to_thread(codex_bridge_not_loaded, bridge_dir, conv_id):
                 # No thread yet, or none since an idle stop: there is no goal to read.
                 if require_live:
                     return JSONResponse(

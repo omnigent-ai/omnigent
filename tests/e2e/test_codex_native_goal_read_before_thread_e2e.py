@@ -148,7 +148,7 @@ def _bridge_dir(stack: ServerRunner, session_id: str) -> Path:
 def _codex_stack(
     tmp_path: Path, mock_url: str, *, codex_command: str | None = None
 ) -> Iterator[tuple[ServerRunner, httpx.Client, str]]:
-    """Yield a real server and host, a client, and the online host's id."""
+    """Yield a real server and an online host, a client, and the host's id."""
     config = tmp_path / "config"
     write_model_config(config, mock_url, "claude-sonnet-4-20250514", _MODEL)
     if codex_command is not None:
@@ -190,15 +190,7 @@ def _codex_stack(
         ) as client,
     ):
         stack.start_host(env=native_env, cwd=_REPO)
-        host = _wait(
-            lambda: next(
-                (h for h in client.get("/v1/hosts").json()["hosts"] if h["status"] == "online"),
-                None,
-            ),
-            "isolated host registration",
-            timeout=90,
-        )
-        yield stack, client, host["host_id"]
+        yield stack, client, stack.host_id
 
 
 def _open_codex_session(
@@ -245,11 +237,37 @@ def test_goal_reads_before_codex_starts_report_the_goal_unavailable(
     tmp_path: Path, isolated_mock_llm_server_url: str
 ) -> None:
     """Startup-window reads answer available:false; once Codex runs, goals work."""
-    with _codex_stack(tmp_path, isolated_mock_llm_server_url) as (stack, client, host_id):
+    # A launcher wrapper holds real Codex until both kinds of read have sampled startup.
+    release = tmp_path / "release-codex"
+    launcher = tmp_path / "codex-launcher"
+    launcher.write_text(
+        f'#!/bin/sh\nwhile [ ! -e "{release}" ]; do sleep 0.05; done\nexec codex "$@"\n'
+    )
+    launcher.chmod(0o755)
+    with _codex_stack(tmp_path, isolated_mock_llm_server_url, codex_command=str(launcher)) as (
+        stack,
+        client,
+        host_id,
+    ):
         session_id, bridge_dir = _open_codex_session(stack, client, host_id)
         with _GoalPoller(client, session_id, bridge_dir) as poller:
-            ensured = _ensure_codex_terminal(client, session_id)
-            assert ensured.is_success, f"{ensured.text}\n{stack.log_tail()}"
+            ensured: list[httpx.Response] = []
+            opener = threading.Thread(
+                target=lambda: ensured.append(_ensure_codex_terminal(client, session_id))
+            )
+            opener.start()
+            _wait(
+                lambda: (
+                    sum(read.launching and not read.strict for read in list(poller.reads)) >= 3
+                    and any(read.launching and read.strict for read in list(poller.reads))
+                ),
+                "goal reads while Codex is starting",
+                _LAUNCH_TIMEOUT_S,
+                stack,
+            )
+            release.touch()
+            opener.join(timeout=_LAUNCH_TIMEOUT_S)
+            assert ensured and ensured[0].is_success, f"{ensured}\n{stack.log_tail()}"
             _wait(
                 lambda: read_bridge_state(bridge_dir), "the Codex thread", _LAUNCH_TIMEOUT_S, stack
             )

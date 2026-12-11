@@ -17,7 +17,9 @@ from fastapi.responses import JSONResponse
 from omnigent.harness_plugins import CODEX_NATIVE_CODING_AGENT
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_STARTUP_PENDING_CODE,
+    CodexNativeBridgeState,
     write_bridge_startup_error,
+    write_bridge_state,
 )
 from omnigent.runner.codex.goal import CodexGoalRunner
 
@@ -180,23 +182,47 @@ async def test_read_without_bridge_state_reports_the_goal_unavailable(
     }
 
 
+def _bridge_state_for(session_id: str) -> CodexNativeBridgeState:
+    return CodexNativeBridgeState(
+        session_id=session_id,
+        socket_path="ws://127.0.0.1:1",
+        thread_id="thread_1",
+        codex_home="/tmp/codex-home",
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bridge", ["startup_failure", "unusable_state"])
-@pytest.mark.parametrize("method", ["thread/goal/get", "thread/goal/set", "thread/goal/clear"])
-async def test_request_keeps_the_bridge_error_for_a_failed_or_unusable_bridge(
-    tmp_path: Path, bridge: str, method: str
+async def test_read_reports_unavailable_when_codex_publishes_just_after_the_lookup(
+    tmp_path: Path,
+) -> None:
+    """The resolver saw no state, then Codex published this session's thread."""
+    write_bridge_state(tmp_path, _bridge_state_for("conv_1"))
+    runner = _make_runner(None, bridge_dir=tmp_path)
+
+    response = await runner.get("conv_1")
+
+    assert response.status_code == 200
+    assert _json_response(response) == {"goal": None, "available": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", ["startup_failure", "unusable_state", "other_session_state"])
+async def test_read_keeps_the_bridge_error_for_a_failed_or_unusable_bridge(
+    tmp_path: Path, bridge: str
 ) -> None:
     if bridge == "startup_failure":
         write_bridge_startup_error(
             tmp_path, "Codex stopped before it could start.", code="codex_thread_not_started"
         )
-    else:
+    elif bridge == "unusable_state":
         (tmp_path / "state.json").write_text("{not json", encoding="utf-8")
+    else:
+        write_bridge_state(tmp_path, _bridge_state_for("conv_other"))
     runner = _make_runner(None, bridge_dir=tmp_path)
 
     for require_live in (False, True):
         result = await runner._request(
-            "conv_1", action="read", method=method, params={}, require_live=require_live
+            "conv_1", action="read", method="thread/goal/get", params={}, require_live=require_live
         )
 
         assert isinstance(result, JSONResponse)
