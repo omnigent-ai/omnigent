@@ -562,15 +562,15 @@ async def test_historical_summary_without_pending_is_skipped(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_boundary_post_is_retried_because_it_carries_a_source_id(
+async def test_ambiguous_boundary_post_marks_persisted_without_a_resend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    An ambiguous boundary POST is retried, not marked persisted.
+    A boundary whose response was lost after the send is not resent.
 
-    The boundary carries a source id the server keeps one copy per, so a
-    re-post after a dropped response cannot duplicate it. The sequence stays
-    pending and the record is not advanced until a retry succeeds.
+    An older server does not dedupe compaction boundaries by source id, so a
+    resend after a lost response could store a second boundary. The sequence is
+    marked persisted and the record advances, as before the source id existed.
     """
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
@@ -586,7 +586,9 @@ async def test_ambiguous_boundary_post_is_retried_because_it_carries_a_source_id
     gate.record_rate_limit(httpx.Response(429))
     gate.record_rate_limit(httpx.Response(429))
     now[0] += 10.0
-    ambiguous = AsyncMock(side_effect=httpx.ReadError("connection dropped mid-response"))
+    # A bound request means the POST was sent: the response was lost after the send.
+    request = httpx.Request("POST", "http://test/v1/sessions/conv_ambiguous/events")
+    ambiguous = AsyncMock(side_effect=httpx.ReadTimeout("response lost", request=request))
 
     with patch(
         "omnigent.harnesses.claude_native.forwarder._persist_native_compaction_item", ambiguous
@@ -599,14 +601,12 @@ async def test_ambiguous_boundary_post_is_retried_because_it_carries_a_source_id
             retry_tracker=forwarder._PostRetryTracker(rate_limit_gate=gate),
         )
 
-    assert handled is False
+    assert handled is True
     state = forwarder._read_compaction_state(bridge_dir)
-    assert state.persisted_seqs == ()
-    assert state.pending is not None
-    assert (
-        ambiguous.await_args.kwargs["boundary_source_id"]
-        == f"claude-compaction:{state.pending.boundary_id}"
-    )
+    assert 1 in state.persisted_seqs
+    assert state.pending is None
+    # An unacknowledged post isn't a success: the shared rate-limit backoff keeps its strikes.
+    assert gate.record_rate_limit(httpx.Response(429)) == 4.0
 
 
 @pytest.mark.asyncio

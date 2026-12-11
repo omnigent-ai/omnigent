@@ -67,7 +67,7 @@ async def _post_claude_compaction(
     """Persist a claude compaction boundary whose id comes from pending-state recovery.
 
     The pending token is written as an old bridge would have it, without a
-    boundary id, so the first attempt mints and saves one and every retry reuses it.
+    boundary id, so the boundary keeps its sequence id and every retry names it.
     """
     state_file = tmp_path / claude_forwarder._COMPACTION_STATE_FILE
     if not state_file.exists():

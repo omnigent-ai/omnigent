@@ -76,6 +76,7 @@ from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native._native_post_delivery import (
     append_dead_letter,
     post_external_session_status,
+    post_may_have_been_delivered,
 )
 from omnigent.native._native_supersession import (
     clear_replacement_create_body,
@@ -5022,40 +5023,55 @@ async def _forward_available_status_events(
                             )
                             return durable
                         except httpx.HTTPError as exc:
-                            http_exc = (
-                                exc.cause if isinstance(exc, _CompactionItemsReadError) else exc
-                            )
-                            decision = retry_tracker.record_failure(
-                                retry_key, http_exc, session_id=session_id
-                            )
-                            if decision.exhausted:
-                                _logger.error(
-                                    "Dropping compaction boundary (hook path) after "
-                                    "permanent HTTP failures; session=%s seq=%s "
-                                    "attempts=%s http_status=%s; leaving pending "
-                                    "token for a possible transcript-path retry",
-                                    session_id,
-                                    seq,
-                                    decision.attempts,
-                                    _http_status_for_log(http_exc),
-                                    extra={"session_id": session_id},
-                                )
-                                # Fall through to advance the cursor.
-                            else:
+                            items_read_error = isinstance(exc, _CompactionItemsReadError)
+                            http_exc = exc.cause if items_read_error else exc
+                            if not items_read_error and post_may_have_been_delivered(http_exc):
+                                # Ambiguous delivery: the boundary may already
+                                # be committed. Mark persisted and advance
+                                # rather than risk a duplicate on retry.
                                 _logger.warning(
-                                    "Failed to persist compaction boundary (hook path); "
-                                    "session=%s seq=%s attempt=%s "
-                                    "permanent=%s next_retry_s=%.3f http_status=%s",
+                                    "Ambiguous compaction boundary POST (hook path) for %s "
+                                    "(may be committed); marking persisted to avoid a "
+                                    "duplicate boundary; seq=%s",
                                     session_id,
                                     seq,
-                                    decision.attempts,
-                                    decision.permanent,
-                                    decision.delay_s,
-                                    _http_status_for_log(http_exc),
                                     exc_info=True,
-                                    extra={"session_id": session_id},
                                 )
-                                return durable
+                                retry_tracker.clear(retry_key, delivered=False)
+                                compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
+                                await _mark_compaction_persisted(bridge_dir, seq)
+                            else:
+                                decision = retry_tracker.record_failure(
+                                    retry_key, http_exc, session_id=session_id
+                                )
+                                if decision.exhausted:
+                                    _logger.error(
+                                        "Dropping compaction boundary (hook path) after "
+                                        "permanent HTTP failures; session=%s seq=%s "
+                                        "attempts=%s http_status=%s; leaving pending "
+                                        "token for a possible transcript-path retry",
+                                        session_id,
+                                        seq,
+                                        decision.attempts,
+                                        _http_status_for_log(http_exc),
+                                        extra={"session_id": session_id},
+                                    )
+                                    # Fall through to advance the cursor.
+                                else:
+                                    _logger.warning(
+                                        "Failed to persist compaction boundary (hook path); "
+                                        "session=%s seq=%s attempt=%s "
+                                        "permanent=%s next_retry_s=%.3f http_status=%s",
+                                        session_id,
+                                        seq,
+                                        decision.attempts,
+                                        decision.permanent,
+                                        decision.delay_s,
+                                        _http_status_for_log(http_exc),
+                                        exc_info=True,
+                                        extra={"session_id": session_id},
+                                    )
+                                    return durable
                         except Exception:
                             # Non-HTTP failure (e.g. reading Claude session
                             # messages). Hold the cursor and retry next poll.
@@ -5630,6 +5646,21 @@ async def _handle_compact_summary_item(
         )
         return False
     except httpx.HTTPError as exc:
+        if post_may_have_been_delivered(exc):
+            # Ambiguous delivery: the boundary may already be committed.
+            # Mark persisted and advance rather than risk a duplicate
+            # boundary — mirrors the item-forwarding ambiguous-failure rule.
+            _logger.warning(
+                "Ambiguous compaction boundary POST for %s (may be committed); "
+                "marking persisted to avoid a duplicate boundary; seq=%s",
+                session_id,
+                seq,
+                exc_info=True,
+            )
+            retry_tracker.clear(retry_key, delivered=False)
+            compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
+            await _mark_compaction_persisted(bridge_dir, seq, expect_completion_ack=True)
+            return True
         decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
         _logger.warning(
             "Failed to persist compaction boundary (transcript path); "
@@ -8317,8 +8348,8 @@ async def _boundary_source_id(bridge_dir: Path, seq: int) -> str:
 
     A token minted by this version carries a random boundary id, so a fresh
     bridge folder that restarts ``seq`` still writes a distinct boundary. A token
-    from before boundary ids keeps the ``seq`` id its boundary was already
-    stored under, so a re-send dedupes against it instead of duplicating it.
+    from before boundary ids keeps the ``seq`` id, which its boundary was already
+    stored under, so a retry names the same boundary.
 
     :param bridge_dir: Native Claude bridge directory.
     :param seq: The pending compaction sequence number being persisted.
