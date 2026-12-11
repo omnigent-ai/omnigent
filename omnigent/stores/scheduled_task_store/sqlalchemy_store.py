@@ -975,14 +975,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         after: tuple[int, str] | None = None,
         limit: int = 100,
         kinds: Collection[str] | None = None,
-    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None]:
-        """Page one owner's live tasks through the owner-scope index."""
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
+        """Page physical owner candidates, charging deleted rows to the scan budget."""
         if not 1 <= limit <= 500:
             raise ValueError("limit must be between 1 and 500")
         stmt = select(SqlScheduledTask).where(
             SqlScheduledTask.workspace_id == current_workspace_id(),
             SqlScheduledTask.user_id == owner_user_id,
-            SqlScheduledTask.state != encode_scheduled_task_state("deleted"),
         )
         if kinds is not None:
             stmt = stmt.where(
@@ -991,15 +990,17 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 )
             )
         if after is not None:
-            stmt = stmt.where(tuple_(SqlScheduledTask.created_at, SqlScheduledTask.id) > after)
+            stmt = stmt.where(
+                self._cursor_after((SqlScheduledTask.created_at, SqlScheduledTask.id), after)
+            )
         stmt = stmt.order_by(asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id)).limit(
-            limit + 1
+            limit
         )
         with self._session("list_owner_tasks_page") as session:
             rows = session.execute(stmt).scalars().all()
-        page = rows[:limit]
-        cursor = (page[-1].created_at, page[-1].id) if len(rows) > limit else None
-        return [_to_entity(row) for row in page], cursor
+        cursor = (rows[-1].created_at, rows[-1].id) if len(rows) == limit else None
+        deleted = encode_scheduled_task_state("deleted")
+        return [_to_entity(row) for row in rows if row.state != deleted], cursor, len(rows)
 
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100

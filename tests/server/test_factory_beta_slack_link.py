@@ -331,6 +331,17 @@ async def test_project_members_read_only_sanitized_connection_details(
         session_mode="continue",
         project_id=project,
     )
+    store.create(
+        uuid.uuid4().hex,
+        "Other project intake",
+        private_prompt,
+        "FREQ=MINUTELY",
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        project_id=await _project(client, db_uri),
+    )
     entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
     assert entity is not None
     SqlProjectShareProvider(db_uri).grant(entity, BOB, level, actor=ALICE)
@@ -394,6 +405,46 @@ async def test_project_members_read_only_sanitized_connection_details(
     assert (
         await client.get(f"/v1/projects/{project}/factory/connections", headers=stranger)
     ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_connection_summary_budgets_deleted_rows_for_a_local_owner(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory import module
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    app, client, project, _ = await make("factory", opted_in=True, local_owner=True)
+    assert app.state.factory.project(project).user_id == RESERVED_USER_LOCAL
+    for index in range(4):
+        app.state.scheduled_task_store.create(
+            uuid.uuid4().hex,
+            "Source intake",
+            "This automation watches Jira and starts one Omnigent session per matching issue.",
+            "FREQ=MINUTELY",
+            None,
+            uuid.uuid4().hex,
+            "UTC",
+            session_mode="continue",
+            project_id=project,
+            schedule_anchor=index + 1,
+            state="deleted" if index < 3 else "active",
+        )
+    monkeypatch.setattr(module, "CONNECTION_TASK_PAGE", 2)
+    monkeypatch.setattr(module, "CONNECTION_TASK_SCAN_MAX", 3)
+    response = await client.get(f"/v1/projects/{project}/factory/connections")
+    assert response.status_code == 200
+    summary = response.json()
+    assert summary["sources"] == [] and summary["configured_count"] == 0
+    assert summary["configured_count_more"] and not summary["source_scan_complete"]
+
+    monkeypatch.setattr(module, "CONNECTION_TASK_SCAN_MAX", 5)
+    summary = (await client.get(f"/v1/projects/{project}/factory/connections")).json()
+    assert summary["sources"] == [
+        {"provider": "jira", "automation_count": 1, "states": ["active"]}
+    ]
+    assert summary["configured_count"] == 1
+    assert summary["source_scan_complete"] and not summary["configured_count_more"]
 
 
 @pytest.mark.asyncio

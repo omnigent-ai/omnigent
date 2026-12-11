@@ -930,8 +930,13 @@ export async function getFactoryOptInSettings(projectId: string): Promise<Factor
 }
 
 /** Sanitized provider and Slack counts for any project reader. */
-export function getProjectConnections(projectId: string): Promise<ProjectConnections> {
-  return request(projectPath(projectId, "/factory/connections"));
+export async function getProjectConnections(projectId: string): Promise<ProjectConnections | null> {
+  try {
+    return await request(projectPath(projectId, "/factory/connections"));
+  } catch (error) {
+    if (factoryFilesUnsupported(error)) return null;
+    throw error;
+  }
 }
 
 /** One page of Slack channels; watcher internals are returned only to the project owner. */

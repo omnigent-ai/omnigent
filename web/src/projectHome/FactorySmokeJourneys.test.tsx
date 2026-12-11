@@ -171,6 +171,8 @@ function serve({
     taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
     refuseLinks: false,
+    missingLinks: false,
+    connectionsError: null as "unsupported" | "resource" | null,
     refuseSettings: false,
     claimedChannel: false,
     repairFails,
@@ -283,7 +285,12 @@ function serve({
         return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       return json(settings());
     }
-    if (path === CONNECTIONS) return json(state.connections);
+    if (path === CONNECTIONS) {
+      if (state.connectionsError === "unsupported") return json({ detail: "Not Found" }, 404);
+      if (state.connectionsError === "resource")
+        return json({ error: { code: "not_found", message: "Project not found" } }, 404);
+      return json(state.connections);
+    }
     if (path === `${PROJECT}/factory/stages` && method === "PUT") {
       state.stages = body.stages;
       return json({ stages: state.stages });
@@ -416,6 +423,8 @@ function serve({
       return json(share);
     }
     if (path === `${PROJECT}/slack/links`) {
+      if (state.missingLinks)
+        return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       if (state.refuseLinks)
         return json({ error: { message: "Linked channels unavailable" } }, 503);
       if (method === "POST") {
@@ -681,14 +690,17 @@ it.each([
   "projects-off",
   "orchestration-off",
   "modes-off",
-  "shared-automations-off",
-  "shared-projects-off",
-  "shared-orchestration-off",
-  "shared-modes-off",
+  "shared-capabilities-off",
+  "shared-capabilities-off-no-slack",
+  "shared-factory-off",
+  "shared-details-unavailable",
+  "shared-unsupported",
+  "shared-resource-missing",
   "unavailable",
   "no-stages",
 ])("gates Connections requests for %s and leaves a closed menu idle", async (mode) => {
   const server = serve();
+  const sharedCapabilitiesOff = mode.startsWith("shared-capabilities-off");
   if (mode.startsWith("shared")) {
     server.connections = {
       object: "project.connections",
@@ -714,6 +726,9 @@ it.each([
     ];
   }
   server.refuseTasks = mode === "unavailable";
+  server.missingLinks = mode === "shared-details-unavailable";
+  if (mode === "shared-unsupported") server.connectionsError = "unsupported";
+  if (mode === "shared-resource-missing") server.connectionsError = "resource";
   if (mode === "no-stages") {
     server.taskRows = [{ ...sourceAutomation(), id: "existing-intake", name: "Existing intake" }];
   }
@@ -721,12 +736,12 @@ it.each([
     ...CONNECTIONS_INFO,
     features: {
       ...CONNECTIONS_INFO.features,
-      factory: mode !== "factory-off",
-      session_orchestration: !mode.endsWith("orchestration-off"),
+      factory: !["factory-off", "shared-factory-off"].includes(mode),
+      session_orchestration: !mode.endsWith("orchestration-off") && !sharedCapabilitiesOff,
     },
-    automations_enabled: !mode.endsWith("automations-off"),
-    scheduled_task_projects: !mode.endsWith("projects-off"),
-    scheduled_task_session_modes: !mode.endsWith("modes-off"),
+    automations_enabled: !mode.endsWith("automations-off") && !sharedCapabilitiesOff,
+    scheduled_task_projects: !mode.endsWith("projects-off") && !sharedCapabilitiesOff,
+    scheduled_task_session_modes: !mode.endsWith("modes-off") && !sharedCapabilitiesOff,
   };
   const view = mount(
     <FactoryConnectionsMenu
@@ -734,7 +749,10 @@ it.each([
       projectName="Payments"
       initialStage={mode === "no-stages" ? undefined : STAGES[0]}
       owner={!mode.startsWith("shared")}
-      slackAvailable={mode.endsWith("off") || mode === "shared"}
+      slackAvailable={
+        (mode.endsWith("off") || mode.startsWith("shared")) &&
+        mode !== "shared-capabilities-off-no-slack"
+      }
     />,
     undefined,
     info,
@@ -750,6 +768,20 @@ it.each([
     return;
   }
   fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  if (mode === "shared-unsupported") {
+    expect(
+      await screen.findByText(/Connection details aren’t available from this server yet/),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    return;
+  }
+  if (mode === "shared-resource-missing") {
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t load project connections.",
+    );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    return;
+  }
   if (mode.startsWith("shared")) {
     expect(await screen.findByText("1 configured · active")).toBeVisible();
     expect(screen.getByRole("button", { name: "Connections" })).toBeVisible();
@@ -759,8 +791,18 @@ it.each([
     expect(taskReads()).toEqual([]);
     expect(screen.queryByRole("button", { name: "Manage channel links" })).toBeNull();
     expect(connectionReads()).toHaveLength(1);
+    if (mode === "shared-capabilities-off-no-slack") {
+      expect(screen.getByRole("button", { name: "View" })).toBeDisabled();
+      expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
+      return;
+    }
     fireEvent.click(screen.getByRole("button", { name: "View" }));
     const details = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
+    if (mode === "shared-details-unavailable") {
+      expect(await within(details).findByRole("alert")).toHaveTextContent("Project not found");
+      server.missingLinks = false;
+      fireEvent.click(within(details).getByRole("button", { name: "Try again" }));
+    }
     expect(await within(details).findByText("#project-updates")).toBeVisible();
     expect(within(details).getByText(/answered by its Lead/)).toBeVisible();
     expect(within(details).getByText("Active")).toBeVisible();

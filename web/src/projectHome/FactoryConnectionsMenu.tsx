@@ -6,6 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Spinner } from "@/components/ui/spinner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
+import { useFactoryFeature } from "./useFactoryProject";
 import {
   decodeTriggerPrompt,
   factoryIntakePreset,
@@ -65,7 +66,8 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     info.scheduled_task_projects === true &&
     info.scheduled_task_session_modes === true &&
     isFeatureEnabled(info, "session_orchestration");
-  const factoryOn = isFeatureEnabled(info, "factory");
+  const sharedFactoryOn = useFactoryFeature();
+  const factoryOn = props.owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   const connections = useQuery({
     queryKey: factoryKeys.connections(props.projectId),
     queryFn: () => getProjectConnections(props.projectId),
@@ -74,7 +76,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     staleTime: 30_000,
   });
   if (slackOpen && (!factoryOn || !props.slackAvailable)) setSlackOpen(false);
-  if (!factoryOn || (!sourcesAvailable && !props.slackAvailable)) return null;
+  if (!factoryOn || (props.owner && !sourcesAvailable && !props.slackAvailable)) return null;
   return (
     <>
       <Popover open={open} onOpenChange={setOpen}>
@@ -181,7 +183,7 @@ function ReaderConnections({
   slackAvailable,
   onOpenSlackSettings,
 }: {
-  connections: ProjectConnections | undefined;
+  connections: ProjectConnections | null | undefined;
   pending: boolean;
   error: boolean;
   retry: () => void;
@@ -195,7 +197,7 @@ function ReaderConnections({
       </p>
     );
   }
-  if (error || !connections) {
+  if (error || connections === undefined) {
     return (
       <div className="space-y-2 text-sm">
         <p role="alert">Couldn’t load project connections.</p>
@@ -204,6 +206,9 @@ function ReaderConnections({
         </Button>
       </div>
     );
+  }
+  if (connections === null) {
+    return <p role="status">Connection details aren’t available from this server yet.</p>;
   }
   return (
     <div className="space-y-1 pt-2 text-sm">

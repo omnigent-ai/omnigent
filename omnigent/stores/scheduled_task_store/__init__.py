@@ -282,8 +282,11 @@ class ScheduledTaskStore(ABC):
         after: tuple[int, str] | None = None,
         limit: int = 100,
         kinds: Collection[str] | None = None,
-    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None]:
-        """Page one owner's live tasks by creation time through a bounded store query."""
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
+        """Return live tasks, a raw-page cursor, and examined rows (including deleted).
+
+        A full raw page may have a continuation even when no more rows remain.
+        """
         ...
 
     def list_inbox_failures(

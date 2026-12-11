@@ -27,6 +27,7 @@ import {
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
+import { useFactoryFeature } from "./useFactoryProject";
 
 function slackChannelInput(value: string, teamInferred: boolean) {
   const link = value.trim();
@@ -59,7 +60,9 @@ export function FactorySlackLinksSettings({
   projectId: string;
   canManage: boolean;
 }) {
-  const featureOn = isFeatureEnabled(useServerInfo(), "factory");
+  const info = useServerInfo();
+  const sharedFactoryOn = useFactoryFeature();
+  const featureOn = canManage ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   return featureOn ? (
     <ProjectSlackLinksSettings projectId={projectId} canManage={canManage} />
   ) : null;
@@ -205,7 +208,7 @@ function EnabledSlackLinksSettings({
     submit();
   };
 
-  if (links.error instanceof ApiError && links.error.status === 404) return null;
+  if (canManage && links.error instanceof ApiError && links.error.status === 404) return null;
 
   return (
     <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby={titleId}>

@@ -45,6 +45,7 @@ from omnigent.server.routes._session_create_validation import (
     validate_factory_project_runtime_config,
 )
 from omnigent.server.routes.projects import shared_project_response
+from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
@@ -204,14 +205,14 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         examined = 0
         if tasks is not None:
             while examined < CONNECTION_TASK_SCAN_MAX:
-                page, cursor = await asyncio.to_thread(
+                page, cursor, page_examined = await asyncio.to_thread(
                     tasks.list_owner_page,
-                    caller.project.user_id,
+                    scheduled_task_owner_id(caller.project.user_id),
                     after=cursor,
                     limit=min(CONNECTION_TASK_PAGE, CONNECTION_TASK_SCAN_MAX - examined),
                     kinds=("automation",),
                 )
-                examined += len(page)
+                examined += page_examined
                 for task in page:
                     service = trigger_service_name(task.prompt)
                     if (
