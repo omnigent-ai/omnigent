@@ -1,10 +1,18 @@
-"""Unit tests for the byte-cap request-size overflow parser."""
+"""Unit tests for the request-size and Gemini token-limit overflow parsers."""
 
 from __future__ import annotations
 
 import time
 
-from omnigent.llms.errors import detect_request_size_overflow, is_request_size_rejection
+import pytest
+
+from omnigent.llms.errors import (
+    TokenLimitOverflow,
+    detect_gemini_token_overflow,
+    detect_request_size_overflow,
+    is_context_length_exceeded,
+    is_request_size_rejection,
+)
 
 # Enough repeated request fields that a backtracking parser takes many seconds;
 # the linear scanner needs milliseconds. The budget is deliberately generous so
@@ -116,3 +124,50 @@ def test_detect_request_size_overflow_overlong_limit_field_is_none() -> None:
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            "The input token count exceeds the maximum number of tokens allowed (1048576); "
+            "input token count: 1051200.",
+            TokenLimitOverflow(limit_tokens=1048576, request_tokens=1051200),
+            id="limit-first",
+        ),
+        pytest.param(
+            "input token count (1100000) exceeds the maximum number of tokens allowed (1048576)",
+            TokenLimitOverflow(limit_tokens=1048576, request_tokens=1100000),
+            id="count-first",
+        ),
+        # Without the measured count there is nothing to compact against.
+        pytest.param(
+            "The input token count exceeds the maximum number of tokens allowed (1048576).",
+            None,
+            id="limit-without-count",
+        ),
+        pytest.param("input token count: 5", None, id="count-without-limit"),
+        # Python caps int(str) at 4300 digits; the parser must not raise.
+        pytest.param(
+            "input token count (" + "9" * 5000 + ") exceeds the maximum number of tokens "
+            "allowed (1048576)",
+            None,
+            id="oversized-digits",
+        ),
+    ],
+)
+def test_detect_gemini_token_overflow(message: str, expected: TokenLimitOverflow | None) -> None:
+    assert detect_gemini_token_overflow(message) == expected
+
+
+def test_gemini_overflow_wrapped_in_another_error_is_context_length_exceeded() -> None:
+    """The SDK can wrap the provider error, so the cause chain is checked too."""
+    provider_error = ValueError(
+        "The input token count exceeds the maximum number of tokens allowed (1048576); "
+        "input token count: 1051200."
+    )
+    wrapper = RuntimeError("model call failed")
+    wrapper.__cause__ = provider_error
+
+    assert is_context_length_exceeded(wrapper)
+    assert not is_context_length_exceeded(RuntimeError("input token count: 5"))

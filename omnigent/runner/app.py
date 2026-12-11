@@ -77,7 +77,7 @@ from omnigent.harness_plugins import (
 )
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
-from omnigent.llms.errors import detect_request_size_overflow
+from omnigent.llms.errors import detect_gemini_token_overflow, detect_request_size_overflow
 from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
@@ -1108,6 +1108,9 @@ def _is_context_overflow_error(
             size_overflow.approx_request_tokens,
             raw,
         )
+    token_overflow = detect_gemini_token_overflow(msg)
+    if token_overflow is not None:
+        return token_overflow.limit_tokens, token_overflow.request_tokens, None
     if not any(pat in msg for pat in _CONTEXT_OVERFLOW_PATTERNS):
         return None
     actual_gt_max = re.search(r"(\d{4,})\D*>\D*(\d{4,})", msg)

@@ -23,6 +23,7 @@ from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory
 from omnigent.llms.errors import (
     REQUEST_SIZE_OVERFLOW_GUIDANCE,
+    detect_gemini_token_overflow,
     detect_request_size_overflow,
     is_request_size_rejection,
 )
@@ -441,7 +442,7 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return "client_update_required"
     if _CONTENT_POLICY_REFUSAL.search(message):
         return "content_policy_refusal"
-    if is_request_size_rejection(message):
+    if is_request_size_rejection(message) or detect_gemini_token_overflow(message) is not None:
         return "context_length_exceeded"
     if _OUTPUT_LIMIT_ERROR.search(message):
         return "output_limit_exceeded"
