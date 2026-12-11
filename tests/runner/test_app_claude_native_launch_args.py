@@ -21,6 +21,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
@@ -337,6 +338,9 @@ async def test_claude_legacy_prompt_consumed(
     requested_cursors: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            # A server without the session_rewind capability: items are read unfiltered.
+            return httpx.Response(200, json={})
         assert request.url.path == "/v1/sessions/conv_legacy/items"
         assert items_status is not None
         cursor = request.url.params.get("after")
@@ -384,6 +388,8 @@ async def test_claude_prompt_in_history_stops_on_a_stalled_cursor(
     requested_cursors: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={})
         requested_cursors.append(request.url.params.get("after"))
         return httpx.Response(200, json={"data": [], "has_more": True, "last_id": last_id})
 
@@ -393,6 +399,143 @@ async def test_claude_prompt_in_history_stops_on_a_stalled_cursor(
         assert await _claude_prompt_in_history(client, "conv_legacy", "old prompt") is None
 
     assert requested_cursors == [None, "item_0"][:requests]
+
+
+def _session_items_transport(
+    history: list[dict[str, object]],
+    *,
+    info_status: int,
+    info_body: dict[str, object],
+    page_requests: list[dict[str, str]],
+) -> httpx.MockTransport:
+    """
+    Serve ``/v1/info`` and a session's items with the server's type, cursor and page semantics.
+
+    :param history: Items in chronological order, each with a unique ``id``.
+    :param info_status: Status of the ``/v1/info`` read.
+    :param info_body: Body of the ``/v1/info`` read.
+    :param page_requests: Receives the query parameters of every items request.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(info_status, json=info_body)
+        assert request.url.path == "/v1/sessions/conv_long/items"
+        page_requests.append(dict(request.url.params))
+        wanted_type = request.url.params.get("type")
+        rows = [row for row in history if wanted_type is None or row["type"] == wanted_type]
+        after = request.url.params.get("after")
+        start = (
+            0
+            if after is None
+            else next(index for index, row in enumerate(rows) if row["id"] == after) + 1
+        )
+        limit = int(request.url.params["limit"])
+        page = rows[start : start + limit]
+        return httpx.Response(
+            200,
+            json={
+                "data": page,
+                "has_more": start + limit < len(rows),
+                "last_id": page[-1]["id"] if page else None,
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _tool_call_item(index: int) -> dict[str, object]:
+    return {"id": f"item_{index}", "type": "function_call", "name": "Bash", "arguments": "{}"}
+
+
+def _user_message_item(index: int, text: str) -> dict[str, object]:
+    return {
+        "id": f"item_{index}",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("info_status", "info_body", "expected_type"),
+    [
+        (200, {"session_rewind": True}, "message"),
+        (200, {}, None),
+        (500, {}, None),
+    ],
+    ids=["capable-server", "legacy-server", "info-unavailable"],
+)
+async def test_claude_prompt_in_history_filters_only_when_server_advertises_it(
+    info_status: int, info_body: dict[str, object], expected_type: str | None
+) -> None:
+    """The ``type=message`` filter is sent only to a server that advertises session_rewind."""
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_prompt_in_history
+
+    page_requests: list[dict[str, str]] = []
+    history = [_tool_call_item(0), _user_message_item(1, "old prompt"), _tool_call_item(2)]
+    transport = _session_items_transport(
+        history, info_status=info_status, info_body=info_body, page_requests=page_requests
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        assert await _claude_prompt_in_history(client, "conv_long", "old prompt") is True
+
+    assert len(page_requests) == 1
+    assert page_requests[0].get("type") == expected_type
+    assert page_requests[0]["order"] == "asc"
+
+
+@pytest.mark.parametrize(
+    ("info_body", "prompt", "expected", "expected_requests", "expected_type"),
+    [
+        ({"session_rewind": True}, "turn 7497", True, 3, "message"),
+        ({"session_rewind": True}, "never sent", False, 3, "message"),
+        ({}, "turn 7497", True, 8, None),
+        ({}, "never sent", False, 8, None),
+    ],
+    ids=[
+        "capable-server-found-on-last-message-page",
+        "capable-server-absent",
+        "legacy-server-found-on-last-page",
+        "legacy-server-absent",
+    ],
+)
+async def test_claude_prompt_in_history_pages_a_long_tool_call_history(
+    info_body: dict[str, object],
+    prompt: str,
+    expected: bool,
+    expected_requests: int,
+    expected_type: str | None,
+) -> None:
+    """
+    A 7,500-item history of which 2,500 are user messages.
+
+    A capable server pages only the messages (three pages); a legacy server pages every
+    item (eight pages). The prompt is the last user message, so both reach it.
+    """
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_prompt_in_history
+
+    history: list[dict[str, object]] = []
+    for index in range(7500):
+        if index % 3 == 0:
+            history.append(_user_message_item(index, f"turn {index}"))
+        else:
+            history.append(_tool_call_item(index))
+    page_requests: list[dict[str, str]] = []
+    transport = _session_items_transport(
+        history, info_status=200, info_body=info_body, page_requests=page_requests
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        assert await _claude_prompt_in_history(client, "conv_long", prompt) is expected
+
+    assert len(page_requests) == expected_requests
+    assert all(request.get("type") == expected_type for request in page_requests)
 
 
 def test_build_claude_native_base_args_carries_pinned_permission_mode_into_resume() -> None:
