@@ -11553,7 +11553,7 @@
         "title": "SessionItem"
       },
       "SessionItemCatchUpRequest": {
-        "description": "A batch of session cursors for the runner's catch-up read, at most 33 sessions.",
+        "description": "A batch of session cursors for the runner's catch-up read, at most 33 sessions.\n\n`runner_id` names the caller when its binding token is on the server's allow-list,\nwhere the token does not imply the runner's id. Otherwise it is ignored.",
         "properties": {
           "limit": {
             "default": 100,
@@ -11562,6 +11562,17 @@
             "minimum": 1.0,
             "title": "Limit",
             "type": "integer"
+          },
+          "runner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runner Id"
           },
           "sessions": {
             "items": {

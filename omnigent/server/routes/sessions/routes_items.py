@@ -107,6 +107,21 @@ _CATCH_UP_NO_BINDING = "A runner binding token is required for catch-up reads."
 # Items a catch-up request may return across all of its sessions.
 
 
+def _catch_up_runner_id(request: Request, claimed: str | None) -> str | None:
+    """The runner a catch-up caller speaks for, resolved as the tunnel route resolves it.
+
+    Without an allow-list the binding token names the runner. With one, a listed token
+    authorizes the runner id the caller claims, as the tunnel route does with the path id.
+    """
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    if not token:
+        return None
+    allowed = getattr(request.app.state, "runner_tunnel_tokens", None)
+    if allowed is None:
+        return token_bound_runner_id(token)
+    return claimed if token in allowed else None
+
+
 async def _add_sender_context(
     app: Any,
     conv: Conversation,
@@ -303,47 +318,53 @@ def register_items_routes(
     )
     async def catch_up_session_items(
         request: Request, body: SessionItemCatchUpRequest
-    ) -> dict[str, list[dict[str, object]]]:
+    ) -> dict[str, object]:
         """
         New items for up to 33 sessions bound to the calling runner, by binding token.
 
         Sessions unknown or bound elsewhere are skipped, and sessions without new items
         are absent. Raises 403 when the binding token is missing.
         """
-        token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-        if not token:
+        runner_id = _catch_up_runner_id(request, body.runner_id)
+        if runner_id is None:
             raise OmnigentError(_CATCH_UP_NO_BINDING, code=ErrorCode.FORBIDDEN)
-        runner_id = token_bound_runner_id(token)
         session_ids = [cursor.session_id for cursor in body.sessions]
         runner_ids = await asyncio.to_thread(conversation_store.get_runner_ids, session_ids)
+        served = [
+            cursor for cursor in body.sessions if runner_ids.get(cursor.session_id) == runner_id
+        ]
         pages = await asyncio.to_thread(
             conversation_store.list_items_after_cursors,
-            [
-                (cursor.session_id, cursor.after)
-                for cursor in body.sessions
-                if runner_ids.get(cursor.session_id) == runner_id
-            ],
+            [(cursor.session_id, cursor.after) for cursor in served],
             body.limit,
         )
-        if not pages:
-            return {"sessions": []}
         conversations = await asyncio.to_thread(
             conversation_store.get_conversations, list(pages), label_keys=()
         )
         gate_by_project: dict[str | None, bool] = {}
         result: list[dict[str, object]] = []
-        for session_id, page in pages.items():
-            data = [item.to_api_dict() for item in page.data]
-            await _add_sender_context(
-                request.app,
-                conversations[session_id],
-                data,
-                agent_store=agent_store,
-                agent_cache=agent_cache,
-                gate_by_project=gate_by_project,
+        for cursor in served:
+            page = pages.get(cursor.session_id)
+            data = [item.to_api_dict() for item in page.data] if page else []
+            if page:
+                await _add_sender_context(
+                    request.app,
+                    conversations[cursor.session_id],
+                    data,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    gate_by_project=gate_by_project,
+                )
+            result.append(
+                {
+                    "session_id": cursor.session_id,
+                    "data": data,
+                    "has_more": bool(page and page.has_more),
+                }
             )
-            result.append({"session_id": session_id, "data": data, "has_more": page.has_more})
-        return {"sessions": result}
+        served_ids = {cursor.session_id for cursor in served}
+        skipped = [sid for sid in session_ids if sid not in served_ids]
+        return {"sessions": result, "skipped": skipped}
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
 

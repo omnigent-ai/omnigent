@@ -4340,10 +4340,15 @@ class SessionItemCursor(BaseModel):
 
 
 class SessionItemCatchUpRequest(BaseModel):
-    """A batch of session cursors for the runner's catch-up read, at most 33 sessions."""
+    """A batch of session cursors for the runner's catch-up read, at most 33 sessions.
+
+    ``runner_id`` names the caller when its binding token is on the server's allow-list,
+    where the token does not imply the runner's id. Otherwise it is ignored.
+    """
 
     sessions: list[SessionItemCursor] = Field(default_factory=list, max_length=33)
     limit: int = Field(default=100, ge=1, le=200)
+    runner_id: str | None = None
 
 
 class SideChatSummary(BaseModel):
