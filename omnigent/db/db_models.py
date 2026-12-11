@@ -1628,6 +1628,7 @@ class SqlConversationItem(ConversationBase):
             "response_id",
             "position",
             "id",
+            "created_at",
         ),
         # Latest-message previews scan one type per conversation ordered by
         # position DESC (list_latest_message_items_for_conversations). Ordering
