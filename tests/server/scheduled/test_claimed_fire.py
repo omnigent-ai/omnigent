@@ -1137,16 +1137,27 @@ async def test_a_throttle_while_the_sandbox_relaunch_backs_off_is_not_deferred(s
     assert (run.status, run.error_code) == ("failed", "launch_failed")
 
 
-@pytest.mark.parametrize("throttled", ["grant", "adopt_session"])
-async def test_a_throttled_start_whose_session_cannot_be_deleted_is_not_deferred(
-    store, throttled
+@pytest.mark.parametrize("delete_fails", [False, True])
+@pytest.mark.parametrize(
+    ("throttled", "code"),
+    [
+        ("update_conversation", "session_create_failed"),
+        ("grant", "owner_grant_failed"),
+        ("adopt_session", "session_record_failed"),
+    ],
+)
+async def test_a_throttled_start_is_deferred_only_once_its_session_is_deleted(
+    store, throttled, code, delete_fails
 ) -> None:
-    claimed = _claim(store, session_mode="continue")
+    # A model override makes session creation update the session it just created.
+    claimed = _claim(store, session_mode="continue", model_override="gpt-test")
     conversations = _ConversationStore()
     permissions = FakePermissionStore()
-    _throttle_once(permissions if throttled == "grant" else store, throttled)
-    # The delete that would discard the session the throttled try made fails too.
-    _throttle_once(conversations, "delete_conversation")
+    target = {"grant": permissions, "adopt_session": store}.get(throttled, conversations)
+    _throttle_once(target, throttled)
+    if delete_fails:
+        # The delete that would discard the session the throttled try made fails too.
+        _throttle_once(conversations, "delete_conversation")
     executor = ClaimedRunExecutor(
         _deps(
             store,
@@ -1158,13 +1169,31 @@ async def test_a_throttled_start_whose_session_cannot_be_deleted_is_not_deferred
     )
     await executor.fire(claimed.task, claimed.lease)
 
-    # A deferred try would leave another session each time, so it fails as before.
-    [run] = _runs(store, claimed.task)
-    assert (run.status, run.error_code) == (
-        "failed",
-        "owner_grant_failed" if throttled == "grant" else "session_record_failed",
+    runs = [(run.status, run.error_code) for run in _runs(store, claimed.task)]
+    assert len(conversations.ids) == 1
+    if delete_fails:
+        # A deferred try would leave another session each time, so it fails as before.
+        assert runs == [("failed", code)] and conversations.deleted == []
+    else:
+        assert runs == [("scheduled", None), ("failed", "rate_limited")]
+        assert conversations.deleted == conversations.ids
+
+
+async def test_a_throttle_after_a_new_session_was_kept_is_not_deferred(store) -> None:
+    claimed = _claim(store)
+    conversations = _ConversationStore()
+    # The write that attaches the run's new session to the run.
+    _throttle_once(store, "transition_starting_run")
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        launch_dispatch=AsyncMock(),
     )
-    assert len(conversations.ids) == 1 and conversations.deleted == []
+    with pytest.raises(_Throttled):
+        await executor.fire(claimed.task, claimed.lease)
+
+    # A deferred try would make a second session; recovery settles this run instead.
+    [run] = _runs(store, claimed.task)
+    assert run.status == "starting" and len(conversations.ids) == 1
 
 
 def test_a_throttle_on_either_exception_link_is_found() -> None:
