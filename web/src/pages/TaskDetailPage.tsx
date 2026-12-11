@@ -37,6 +37,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AutomationPaletteCommands } from "@/components/scheduled/AutomationPaletteCommands";
 import { OVERLAP_MODE_LABELS } from "@/components/scheduled/AutomationOverlapField";
@@ -452,10 +453,13 @@ function TaskDetailContent({
 
   function handlePauseToggle() {
     if (watcher.restricted) return;
-    updateMutation.mutate({
-      id: task!.id,
-      input: { state: paused ? "active" : "paused" },
-    });
+    updateMutation.mutate(
+      { id: task!.id, input: { state: paused ? "active" : "paused" } },
+      {
+        onError: (err) =>
+          showActionFailed(paused ? "resume the automation" : "pause the automation", err),
+      },
+    );
   }
 
   function handleRunNow() {
@@ -515,6 +519,7 @@ function TaskDetailContent({
     // gone from the invalidated list cache).
     deleteMutation.mutate(task!.id, {
       onSuccess: () => navigate("/tasks"),
+      onError: (err) => showActionFailed("delete the automation", err),
     });
   }
 

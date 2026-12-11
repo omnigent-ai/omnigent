@@ -37,6 +37,7 @@ from omnigent.factory import file_comments, file_folders, files, identities, tic
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
@@ -308,6 +309,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         "project_id": project.id,
         "name": project.name,
         "mandate": mandate if isinstance(mandate, str) else "",
+        MAX_CONCURRENT_HELPERS_SETTING: max_concurrent_helpers(settings),
         "stages": project_stages(settings).view(),
         "identity": (
             {
@@ -481,8 +483,8 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "project_get",
         "Read this project's mandate, its ordered stages with the end stages (done or "
-        "cancelled) last, and the identity this session works as with its "
-        "project-specific instructions. Re-read it when they may have "
+        "cancelled) last, its max_concurrent_helpers limit, and the identity this session "
+        "works as with its project-specific instructions. Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,
@@ -554,8 +556,8 @@ TOOLS: tuple[_Tool, ...] = (
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or one of the project's reviewers. Returns the ticket with completed_at, as "
-        "ticket_get does." + _SCOPE,
+        "owner or one of the project's reviewers acting for an owner or Manager. Returns "
+        "the ticket with completed_at, as ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
     ),
@@ -570,7 +572,7 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "ticket_link_session",
         "Link a session, this one unless named, to a ticket, or change what it did there "
-        "(Editor)." + _SCOPE,
+        "(Editor). This records involvement, not delivery or work starting." + _SCOPE,
         _SessionLink,
         _link,
     ),
@@ -611,7 +613,9 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "identity_session",
         "Start an identity's session, or get its live one, to hand it a workstream; then "
-        "message that session. The session runs with the identity's own settings. Only "
+        "message that session and verify ticket-specific uptake. A returned session_id "
+        "or created flag is not a delivery or work-start receipt. "
+        "The session runs with the identity's own settings. Only "
         "the owner's sessions may, and never for the Lead." + _SCOPE,
         _IdentityStart,
         _start,

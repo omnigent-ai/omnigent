@@ -11,6 +11,8 @@ together in Comments.
   a list with navigation back from details. The list header's
   **Filter pull requests by status** menu narrows it to Open, Draft, Merged or
   Closed with per-status counts; the choice survives opening a PR and returning.
+  Its **Show fields** menu picks the Number, Repository and Status each row shows
+  after the always-visible title, remembered per device across launches.
 - `commit-history`: Comments interleave commit and force-push entries by time,
   with short commit links and exact timestamps on hover. Missing history is
   marked incomplete; the Comments badge counts only comments.
@@ -72,11 +74,19 @@ together in Comments.
   their own tabs), **Open on GitHub**, **Copy GitHub link** and **Copy pull
   request number**, plus **Copy title** once the session's PR list, its overview
   or the link's card has read the PR and **Copy branch name** for the session's
-  own PR. Link is greyed out with its reason when the session already links the
-  PR, is full, or its host can't check the link. While the link has keyboard
-  focus, ⌘K offers the same actions. A side chat's link goes to the side
+  own PR. Link is greyed out with its reason when the session is full or its host
+  can't check the link. Once the session links the PR, those who may change the
+  session's PRs (its owner on a shared session) get **Remove from this session**
+  in its place, last after a separator, host offline included; it's greyed out
+  while another removal or a link of the PR is under way. Others still see Link,
+  greyed out as already linked. While the
+  link has keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
   chat's own session. A GitHub Enterprise link gets the menu only where the
-  session already has a PR on that host.
+  session already has a PR on that host. While its reply is still streaming in,
+  a PR link stays as it was written: a click opens GitHub, and it has no menu,
+  ⌘K actions, card, status or lookup. It gets them as the same element once the
+  reply finishes, so a link focused meanwhile keeps its focus and ⌘K then acts
+  on it.
 - `chat-link-card`: With `pull_requests_v2`, where the session's host can look
   PRs up, a GitHub PR link in chat, a side chat's included, takes the PR's state
   color and icon once it's read, and hovering or focusing it opens a card with
@@ -104,6 +114,16 @@ together in Comments.
   **Open on GitHub**, or **Open in sidebar** while GitHub is chosen. Elsewhere,
   and with Shift, ⌘/Ctrl, Alt or middle clicks, the link opens its code host as
   before.
+- `comment-time-link`: A comment's time ("2h ago") links to the comment on its
+  code host, in Activity, the side panel and review threads. A plain click or
+  ⌘/Ctrl-click opens it like the comment's **Open in browser**. Right-click
+  opens the browser's own menu, whose **Copy Link Address** copies the link,
+  and Shift or middle clicks keep the browser's own handling. A
+  comment with no link of its own, such as a review's body, shows plain text.
+- `sidebar-flyout-link-click`: With `pull_requests_v2`, a plain click on the PR
+  number in a sidebar row's hover card follows the same setting for the session
+  on screen, even when its chat shows no PR link or its host is offline. Another
+  row's PR opens its code host, without switching sessions.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -153,6 +173,11 @@ covers single-PR details through `rail` and `canvas`.
 covers single and multiple PRs through the desktop and mobile composers.
 `tests/e2e_ui/github/test_session_pr_selection.py::test_session_pr_selection_and_unlink`
 covers linking and unlinking across multiple, single and empty PR states.
+Row fields have component coverage in `web/src/shell/PullRequestPanel.test.tsx`
+(`row fields`). Manually, link PRs from a long non-github.com host such as
+`git.example.com`: each row shows its title first. Under **Show fields**, turn on
+Repository and turn off Status, relaunch the app and confirm the rows keep that
+choice, while hovering a row still shows its full identity and title.
 
 Run `tests/e2e_ui/github/test_github_tab.py::test_reply_to_inline_review_conversation`
 through the instance with recording enabled. Its four variants cover `rail`,
@@ -172,7 +197,8 @@ cover side/range selection, partial patches and historical coordinates.
 The existing
 `tests/e2e_ui/github/test_github_tab.py::test_post_top_level_pr_comment`
 covers the separate Comments composer and interleaved commit/force-push history
-through all four entry points. Component and runner tests carry the
+through `rail`, `composer-mobile` and `canvas`; on desktop the composer link
+opens the same panel as `rail`. Component and runner tests carry the
 pagination, old-side placement, revision, permission and failure matrices.
 
 Render recovery has component coverage in
@@ -235,8 +261,9 @@ it and the Pull Requests tab shows the PR.
 
 `chat-link-card`: `web/src/shell/pullRequestReferences/ChatPullRequestReferenceScope.test.tsx`
 covers the read through the session's host, side chats, session switches, the flag, a
-host that can't look PRs up, the card's action and a PR the session already knows,
-`web/src/lib/pullRequestReferences/sessionLookups.test.ts` covers those seeds, and
+host that can't look PRs up, the card's action, a PR the session already knows and a
+link whose reply is still streaming, `web/src/lib/pullRequestReferences/sessionLookups.test.ts`
+covers those seeds, and
 `tests/e2e_ui/github/test_new_pull_request_page.py::test_a_chat_pull_request_link_shows_its_hover_card`
 hovers an agent's PR link on a real host, checks the card and its Open on GitHub action,
 and checks a PR link in a table keeps its column. Manually, with

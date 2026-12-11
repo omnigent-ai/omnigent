@@ -35,6 +35,10 @@ const ws = vi.hoisted(() => ({
 }));
 // Harness ids the server declares ``workspace_file_mentions`` for.
 const declaredMentions = vi.hoisted(() => ({ harnesses: new Set<string>() }));
+const mentionBinding = vi.hoisted(() => ({
+  hostId: null as string | null,
+  harness: null as string | null,
+}));
 const ROOT_ENTRIES: WorkspaceFile[] = [
   { path: "src", name: "src", type: "directory", bytes: null, modified_at: null },
   { path: "readme.md", name: "readme.md", type: "file", bytes: 10, modified_at: null },
@@ -133,7 +137,10 @@ vi.mock("@/hooks/useSessionLiveMcpServers", async (importOriginal) => ({
 // so bare Composer renders don't need a QueryClientProvider.
 vi.mock("@/hooks/useAgents", async (importOriginal) => ({
   ...(await importOriginal<typeof UseAgentsModule>()),
-  useSessionAgent: () => ({ data: undefined, isError: false }),
+  useSessionAgent: (id: string | null) => ({
+    data: id && mentionBinding.harness ? { harness: mentionBinding.harness } : undefined,
+    isError: false,
+  }),
 }));
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   ...(await importOriginal<typeof UseChildSessionsModule>()),
@@ -144,11 +151,13 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 // (no host bound) in the isolated composer scenarios.
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
   ...(await importOriginal<typeof UseSessionModule>()),
-  useSession: () => ({ session: { hostId: null }, isLoading: false, error: null }),
+  useSession: () => ({ session: { hostId: mentionBinding.hostId }, isLoading: false, error: null }),
 }));
 vi.mock("@/hooks/useHosts", async (importOriginal) => ({
   ...(await importOriginal<typeof UseHostsModule>()),
   useHosts: () => ({ data: [] }),
+  useHostFileMentions: (id: string | null) =>
+    id === "host-opted-in" ? { "acp:demo": true } : null,
 }));
 vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
   ...(await importOriginal<typeof RunnerHealthProviderModule>()),
@@ -455,6 +464,23 @@ describe("Composer @-file-mention browser (native sessions)", () => {
     fireEvent.submit(textarea().closest("form")!);
     expect(onSend).toHaveBeenCalledWith("check [Attached: src/server.ts] now", undefined);
   });
+
+  it.each(["host-opted-in", "host-without-metadata"])(
+    "gates restored ACP file mentions on %s",
+    (hostId) => {
+      mentionBinding.hostId = hostId;
+      mentionBinding.harness = "acp:demo";
+      onTestFinished(() => {
+        mentionBinding.hostId = null;
+        mentionBinding.harness = null;
+      });
+      declaredMentions.harnesses = new Set(["acp:demo"]);
+      useChatStore.setState({ sessionHarness: "acp" });
+      renderWithTooltips(<Composer {...composerProps()} />);
+      type("@src");
+      expect(screen.queryByTitle("Open src") !== null).toBe(hostId === "host-opted-in");
+    },
+  );
 
   it("opens the menu on an aliased native harness (native-pi → pi-native)", () => {
     // WHY (H6): the composer's "@" gate and the file viewer's attach gate must
@@ -1355,7 +1381,7 @@ describe.each(["textarea", "codemirror"] as const)(
     );
 
     it.runIf(engine === "codemirror")(
-      "adds no space beside a pill in reply-quote mode, where the editor paints no pills",
+      "keeps a pill in reply-quote mode, spacing text typed right after it as elsewhere",
       async () => {
         const ref = createRef<ComponentRef<typeof Composer>>();
         render(
@@ -1370,10 +1396,12 @@ describe.each(["textarea", "codemirror"] as const)(
         fireEvent.click(screen.getByTitle("Attach readme.md"));
         act(() => ref.current?.appendReplyQuote("Quoted text"));
 
-        // The text before the card is the first line of the one editor.
+        // The text before the card is the first line of the one editor, its pill still painted.
         expect(valueOf().split("\n")[0]).toBe("Read @readme.md ");
+        expect(tokens()).toEqual(["@readme.md"]);
         typeAt("x", "Read @readme.md".length);
-        expect(valueOf().split("\n")[0]).toBe("Read @readme.mdx ");
+        expect(valueOf().split("\n")[0]).toBe("Read @readme.md x ");
+        expect(tokens()).toEqual(["@readme.md"]);
       },
     );
 
@@ -1546,6 +1574,44 @@ describe("Composer pasted chips", () => {
   const sentFiles = (onSend: ReturnType<typeof vi.fn>) =>
     onSend.mock.calls[0]![1] as File[] | undefined;
 
+  /** The composer with a Reply quote, as selecting chat text and clicking Reply leaves it. */
+  async function renderReplyComposer(onSend = vi.fn()) {
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <TooltipProvider>
+          <Composer {...composerProps({ onSend })} ref={ref} />
+        </TooltipProvider>
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() => expect(composerInput()).toHaveClass("cm-content"));
+    act(() => ref.current?.appendReplyQuote("Signups climbed"));
+    await waitFor(() => expect(screen.getByTestId("composer-reply-quote")).toBeInTheDocument());
+    return onSend;
+  }
+
+  it("shows a session tagged after a Reply as a chip, and sends it as a session mention", async () => {
+    sessions.loaded = [sessionRow("s_plan", "Plan")];
+    const onSend = await renderReplyComposer();
+    typeAt("Ask @Pl");
+    fireEvent.click(screen.getByTitle("Tag session Plan"));
+
+    expect(tokens()).toEqual(["@Plan"]);
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(onSend.mock.calls[0]![0]).toContain('Ask [Session: "Plan" id=s_plan subagent=no]');
+  });
+
+  it("shows an image pasted after a Reply as a chip, and sends its file", async () => {
+    const onSend = await renderReplyComposer();
+    const shot = new File(["a"], "shot.png", { type: "image/png" });
+    typeAt("Compare ");
+    paste({ files: [shot] });
+
+    expect(tokens()).toEqual(["@shot.png"]);
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(sentFiles(onSend)).toEqual([shot]);
+  });
+
   it("inserts one named chip per pasted image at its caret, and sends both files", async () => {
     const onSend = await renderCodeMirrorComposer();
     const shot = new File(["a"], "shot.png", { type: "image/png" });
@@ -1690,7 +1756,7 @@ describe("Composer pasted chips", () => {
   });
 
   it("keeps a pasted file in the tray when the composer refuses the chip's insert", async () => {
-    await renderCodeMirrorComposer(undefined, { disabled: true });
+    await renderCodeMirrorComposer(undefined, { readOnlyReason: "Read-only session" });
     paste({ files: [new File(["s"], "shot.png", { type: "image/png" })] });
     // The paste's default was cancelled, so the file must not be lost: it lands in the tray.
     expect(tokens()).toEqual([]);

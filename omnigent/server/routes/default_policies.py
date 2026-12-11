@@ -171,6 +171,7 @@ def create_default_policies_router(
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
+    # Store reads run in a worker so a slow database doesn't stall the event loop.
 
     @router.post("/policies")
     async def create_policy(
@@ -285,7 +286,7 @@ def create_default_policies_router(
                 "Not permitted to list default policies",
                 code=ErrorCode.FORBIDDEN,
             )
-        policies = store.list_defaults()
+        policies = await asyncio.to_thread(store.list_defaults)
         data = [_entity_to_response(p) for p in policies]
         data.extend(_config_policies_to_response())
         return {"object": "list", "data": data}
@@ -313,7 +314,7 @@ def create_default_policies_router(
                 "Authentication required",
                 code=ErrorCode.UNAUTHORIZED,
             )
-        policy = store.get_default(policy_id)
+        policy = await asyncio.to_thread(store.get_default, policy_id)
         if policy is None:
             raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
         return _entity_to_response(policy)
@@ -342,7 +343,7 @@ def create_default_policies_router(
         user_id = await _require_admin(request, auth_provider, permission_store)
         # Validate handler against the existing policy's type.
         if body.handler is not None:
-            existing = store.get_default(policy_id)
+            existing = await asyncio.to_thread(store.get_default, policy_id)
             if existing is None:
                 raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
             if existing.type == "url" and not body.handler.startswith("https://"):

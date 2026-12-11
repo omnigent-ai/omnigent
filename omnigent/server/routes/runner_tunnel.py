@@ -529,6 +529,7 @@ def create_runner_tunnel_router(
         # across concurrent runners.
         set_current_user_id(tunnel_owner)
         await ws.accept()
+        accepted_at = time.monotonic()
         session: RunnerSession | None = None
         ended_by: str | None = None
         peer_close_code: int | None = None
@@ -574,6 +575,7 @@ def create_runner_tunnel_router(
             raw = await receive_tunnel_hello(ws, peer_kind="runner", peer_id=runner_id)
             if raw is None:
                 return
+            hello_received_at = time.monotonic()
             frame = decode_frame(raw)
             if not isinstance(frame, HelloFrame):
                 await ws.close(code=4001, reason="expected hello frame")
@@ -614,16 +616,26 @@ def create_runner_tunnel_router(
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             session.diagnostics.frame_received()
+            # Splits the time since accept: waiting on the runner, then registering it here.
+            hello_wait_ms = round((hello_received_at - accepted_at) * 1000)
+            registration_ms = round((time.monotonic() - hello_received_at) * 1000)
             _logger.info(
-                "Runner %s connected (version=%s, harnesses=%s)",
+                "Runner %s connected (version=%s, harnesses=%s, process_age_ms=%s, "
+                "hello_wait_ms=%s, registration_ms=%s)",
                 runner_id,
                 frame.runner_version,
                 frame.harnesses,
+                frame.process_age_ms,
+                hello_wait_ms,
+                registration_ms,
                 extra=debug_event(
                     "runner_tunnel",
                     phase="connected",
                     runner_id=runner_id,
                     version=frame.runner_version,
+                    process_age_ms=frame.process_age_ms,
+                    hello_wait_ms=hello_wait_ms,
+                    registration_ms=registration_ms,
                     connection_id=frame.connection_id,
                     **session.diagnostics.snapshot(),
                 ),

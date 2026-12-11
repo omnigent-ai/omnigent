@@ -46,11 +46,14 @@ runs in its own thread via :func:`asyncio.run`.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Request, Route, async_playwright, expect
 
 from tests._helpers.async_thread import run_in_fresh_loop as _run_in_fresh_loop
@@ -78,6 +81,37 @@ _FILESYSTEM_RE = re.compile(r"/v1/hosts/[^/]+/filesystem")
 # The worktree-list endpoint the branch combobox queries for the picked repo.
 # Distinct ``/worktrees`` segment, so it never collides with ``/filesystem``.
 _WORKTREES_RE = re.compile(r"/v1/hosts/[^/]+/worktrees")
+
+_OFFLINE_HOST_MENU_STATE = """expectedNames => {
+    const label = element => (element?.getAttribute('aria-label') ||
+        element?.textContent || '').replace(/\\s+/g, ' ').trim() || null;
+    const menu = document.querySelector('[data-testid="new-chat-landing-host-menu"]');
+    const group = menu?.querySelector('[role="group"][aria-label="Offline hosts"]');
+    const items = Array.from(menu?.querySelectorAll('[role="menuitem"]') || []);
+    const shownNames = items
+        .map(item => item.getAttribute('title'))
+        .filter(title => title?.endsWith(' — offline'))
+        .map(title => title.slice(0, -' — offline'.length));
+    const active = document.activeElement;
+    return {
+        group_item_labels: Array.from(group?.querySelectorAll('[role="menuitem"]') || [])
+            .map(label),
+        show_more: items.flatMap(item => {
+            const text = label(item);
+            const match = text?.match(/^Show more \\((\\d+) remaining\\)$/);
+            return match ? [{label: text, remaining: Number(match[1])}] : [];
+        }),
+        menu: {present: Boolean(menu), state: menu?.getAttribute('data-state') || null},
+        active_element: {
+            tag: active?.tagName || null,
+            role: active?.getAttribute('role') || null,
+            label: label(active),
+        },
+        rendered_offline_host_names: shownNames,
+        expected_offline_host_names: expectedNames,
+        missing_offline_host_names: expectedNames.filter(name => !shownNames.includes(name)),
+    };
+}"""
 
 
 def _agents_body() -> str:
@@ -1231,21 +1265,29 @@ async def _drive_remembers_last_picked_host(base_url: str, session_id: str) -> N
 
 @pytest.mark.parametrize("managed", [False, True], ids=["connected-host", "managed-sandbox"])
 def test_start_session_keeps_offline_host_selected(
-    seeded_session: tuple[str, str], managed: bool
+    seeded_session: tuple[str, str],
+    managed: bool,
+    output_path: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     """An offline last pick blocks sending; other offline hosts expand in a bounded list."""
     base_url, session_id = seeded_session
-    _run_in_fresh_loop(_drive_keeps_offline_host_selected(base_url, session_id, managed))
+    artifact_dir = Path(output_path) if request.config.getoption("--tracing") != "off" else None
+    _run_in_fresh_loop(
+        _drive_keeps_offline_host_selected(base_url, session_id, managed, artifact_dir)
+    )
 
 
 async def _drive_keeps_offline_host_selected(
-    base_url: str, session_id: str, managed: bool
+    base_url: str, session_id: str, managed: bool, artifact_dir: Path | None
 ) -> None:
     alpha_id, _alpha_name = _HOST_ALPHA
     beta_id, beta_name = _HOST_BETA
     async with async_playwright() as pw:
         browser = await pw.chromium.launch()
         page = await browser.new_page()
+        if artifact_dir is not None:
+            await page.context.tracing.start(screenshots=True, snapshots=True, sources=True)
         hosts = json.loads(_two_hosts_body())
         # API order represents most recent activity, independent of the host name.
         offline_names = [
@@ -1314,7 +1356,15 @@ async def _drive_keeps_offline_host_selected(
             more = page.get_by_role("menuitem", name="Show more (2 remaining)")
             await more.focus()
             await more.press("Enter")
-            await expect(offline.get_by_role("menuitem")).to_have_count(7)
+            try:
+                await expect(offline.get_by_role("menuitem")).to_have_count(7)
+            except AssertionError as error:
+                try:
+                    state = await page.evaluate(_OFFLINE_HOST_MENU_STATE, offline_names)
+                except PlaywrightError as snapshot_error:
+                    state = {"snapshot_error": str(snapshot_error)}
+                error.add_note(f"Offline host menu state:\n{json.dumps(state, indent=2)}")
+                raise
             await expect(more).to_have_count(0)
             assert await offline.evaluate("el => el.scrollHeight > el.clientHeight")
             await offline.evaluate("el => { el.scrollTop = el.scrollHeight; }")
@@ -1370,6 +1420,15 @@ async def _drive_keeps_offline_host_selected(
                 assert "host_id" not in create_bodies[0]
             else:
                 assert create_bodies[0]["host_id"] == alpha_id
+        except BaseException:
+            if artifact_dir is not None:
+                with contextlib.suppress(OSError):
+                    artifact_dir.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(PlaywrightError, OSError):
+                    await page.screenshot(path=str(artifact_dir / "test-failed-1.png"))
+                with contextlib.suppress(PlaywrightError, OSError):
+                    await page.context.tracing.stop(path=str(artifact_dir / "trace.zip"))
+            raise
         finally:
             await browser.close()
 
@@ -2671,6 +2730,11 @@ async def _drive_create_folder(base_url: str, session_id: str) -> None:
             # The picker POSTs the joined path and drops into the new folder.
             await poll_until_async(lambda: len(create_dir_bodies) == 1)
             assert create_dir_bodies[0]["path"] == "/home/e2e/projects/new-app", create_dir_bodies
+            # Recording the request does not mean the picker has navigated yet.
+            await expect(page.get_by_test_id("workspace-picker-breadcrumbs")).to_contain_text(
+                "new-app"
+            )
+            await expect(page.get_by_test_id("workspace-picker-select")).to_be_enabled()
             await commit_landing_workspace_picker(page)
 
             # The explicit Select action commits the folder we just created.

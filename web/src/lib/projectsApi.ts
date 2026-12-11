@@ -85,6 +85,8 @@ export interface Project {
   updated_at?: number | null;
   /** Stored default session settings; `{}` when the project has none. */
   config?: ProjectConfig;
+  /** True when another user owns this Factory project and has shared it with the caller. */
+  shared?: boolean;
 }
 
 interface ProjectListResponse {
@@ -114,6 +116,9 @@ export async function listProjects(): Promise<Project[]> {
   return body.data;
 }
 
+/** Stable cache identity for an authorized project lookup by ID. */
+export const projectByIdKey = (id: string | null | undefined) => ["projects", "by-id", id] as const;
+
 /** Fetch a single project (including its `config`) by id. 404s if not owned. */
 export async function getProject(id: string): Promise<Project> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`);
@@ -124,14 +129,21 @@ export async function getProject(id: string): Promise<Project> {
 /**
  * Create a project, optionally with initial `config` defaults. Rejects with the
  * server's message on a duplicate name (409) so callers can surface it inline.
+ *
+ * Only the New project button retries a create the rate limiter refused. A
+ * create made on demand inside another action, like a move to a new project,
+ * fails at once as before, so its delayed retry can't land that action after
+ * a newer one.
  */
 export async function createProject(
   name: string,
   config?: ProjectConfig,
   factoryEnabled = false,
+  { retryRateLimited = false }: { retryRateLimited?: boolean } = {},
 ): Promise<Project> {
   const res = await authenticatedFetch("/v1/projects", {
     method: "POST",
+    retryRateLimited,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       name,
@@ -147,6 +159,9 @@ export async function createProject(
 export async function renameProject(id: string, name: string): Promise<Project> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    retryRateLimited: true,
+    // A newer rename supersedes this one's rate-limited retry, which would undo it.
+    replaces: `project:${id}:name`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name }),
   });
@@ -178,6 +193,7 @@ export async function updateProjectConfig(id: string, config: ProjectConfig): Pr
 export async function deleteProject(id: string): Promise<void> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   if (!res.ok) throw new Error(await readError(res));
 }

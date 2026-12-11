@@ -42,6 +42,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
     SysSessionCloseTool,
+    SysSessionCompactTool,
     SysSessionCreateTool,
     SysSessionGetHistoryTool,
     SysSessionGetInfoTool,
@@ -581,6 +582,7 @@ class ToolManager:
         """Register framework-owned tools for the current session."""
         from omnigent.tools.builtins.ui import UiOpenFileTool
 
+        self._tools[SysSessionCompactTool.name()] = SysSessionCompactTool()
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
         self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
 
