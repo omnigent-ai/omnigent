@@ -62,6 +62,11 @@ import pytest
 from playwright.sync_api import Browser, Page, expect
 
 from omnigent.entities import MessageData, NewConversationItem
+from tests._helpers.compat import (
+    COMPAT_SERVER_VERSION_ENV,
+    compat_server_python,
+    meets_min_server_version,
+)
 from tests._helpers.cpu_budget import process_tree_cpu_s, requires_cpu_budgets
 from tests._helpers.instruction_count import count_process, instruction_counting_unavailable
 from tests._helpers.live_server import find_free_port
@@ -69,7 +74,11 @@ from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle, seed_committed_items
 
+# Servers before 0.26.0 send no stream positions (SSE `id:`), so no recycle can be proven.
+_MIN_SERVER_VERSION = "0.26.0"
+
 pytestmark = [
+    pytest.mark.min_server_version(_MIN_SERVER_VERSION),
     pytest.mark.skipif(
         not sys.platform.startswith("linux"),
         reason="counts the server's instructions and reads /proc for CPU time",
@@ -322,6 +331,13 @@ def _create_session(stack: ServerRunner, title: str) -> str:
 
 @pytest.fixture(scope="module")
 def recycle_stack(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Stack]:
+    # Module fixtures set up before the marker's per-test check, and `measured` runs every
+    # round, so skip here before booting anything against an older pinned server.
+    compat_version = os.environ.get(COMPAT_SERVER_VERSION_ENV) or "0"
+    if compat_server_python() is not None and not meets_min_server_version(
+        compat_version, _MIN_SERVER_VERSION
+    ):
+        pytest.skip(f"requires server >= {_MIN_SERVER_VERSION}; running {compat_version}")
     tag = uuid.uuid4().hex[:6]
     with server_runner(
         tmp_path_factory.mktemp("planned-recycle"), server_bootstrap=_BOOTSTRAP
