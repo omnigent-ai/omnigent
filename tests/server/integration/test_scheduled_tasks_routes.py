@@ -7433,6 +7433,49 @@ async def test_a_manager_agents_event_trigger_stays_in_its_project(auth_app, aut
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_manager_agent_cannot_widen_its_subscription_past_its_project(
+    auth_app, auth_client, db_uri
+):
+    """Clearing the project filter through the subscription route is refused too."""
+    project_id = await _make_project(auth_client, "Manager project")
+    _turn_factory_on(db_uri, project_id)
+    # The agent's own session, on its runner, which its trigger continues.
+    token = "scheduled-approval-token"
+    source = _owned_session(db_uri, project_id=project_id)
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    headers = {
+        **_headers(),
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2,session_triggers"}
+    )
+    auth_app.state.scheduled_task_dispatch_enabled = True
+    body = _create_body(
+        session_mode="continue",
+        session_id=source,
+        project_id=project_id,
+        host_id=None,
+        workspace=None,
+        trigger_config={
+            "provider": "omnigent",
+            "events": ["turn.failed"],
+            "project_ids": [project_id],
+        },
+    )
+    body.pop("rrule")
+    created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=headers)
+    assert created.status_code == 200, created.text
+    url = f"/v1/scheduled-tasks/{created.json()['id']}/trigger-subscription"
+    muted = await auth_client.patch(url, json={"mute_session_ids": ["a" * 32]}, headers=headers)
+    assert muted.status_code == 200, muted.text
+    widened = await auth_client.patch(url, json={"project_ids": None}, headers=headers)
+    assert widened.status_code == 403, widened.text
+    assert "its own projects" in widened.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
 async def test_a_manager_agent_edits_a_recurring_automation_in_its_project(
     auth_app, auth_client, db_uri
 ):
