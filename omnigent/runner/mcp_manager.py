@@ -35,13 +35,22 @@ _logger = logging.getLogger(__name__)
 _MCP_CONNECTION_MODULE = "omnigent.tools.mcp"
 
 
+# Set once an import of that module has returned in this process. Its presence
+# in ``sys.modules`` is not enough: a module is listed there while it still runs.
+_mcp_connection_module_ready = False
+
+
 async def _server_connection_class() -> type[McpServerConnection]:
     """Return :class:`McpServerConnection`, importing the MCP SDK off the loop if needed."""
-    if _MCP_CONNECTION_MODULE not in sys.modules:
+    global _mcp_connection_module_ready
+    if not _mcp_connection_module_ready:
+        # Overlapping first connections each wait here, on a worker thread.
         await asyncio.to_thread(importlib.import_module, _MCP_CONNECTION_MODULE)
-    from omnigent.tools.mcp import McpServerConnection
-
-    return McpServerConnection
+        _mcp_connection_module_ready = True
+    connection_class: type[McpServerConnection] = sys.modules[
+        _MCP_CONNECTION_MODULE
+    ].McpServerConnection
+    return connection_class
 
 
 def _schema_requires_fields(params: ElicitRequestParams) -> bool:
