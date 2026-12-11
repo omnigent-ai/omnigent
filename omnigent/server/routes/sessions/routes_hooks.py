@@ -1050,8 +1050,11 @@ def register_hooks_routes(
                 media_type="application/json",
             )
 
+        # A deployment's connection factory may fetch credentials over the network.
         _host_conn = (
-            _caps.policy_llm_connection_factory() if _caps.policy_llm_connection_factory else None
+            await asyncio.to_thread(_caps.policy_llm_connection_factory)
+            if _caps.policy_llm_connection_factory
+            else None
         )
 
         def _build_engine(preloaded_conv: Conversation | None = None) -> PolicyEngine:
