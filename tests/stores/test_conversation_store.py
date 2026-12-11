@@ -4307,13 +4307,18 @@ def test_list_host_ids_for_runner_reads_metadata_only(
     from omnigent.db.db_models import workspace_scope
     from omnigent.stores.conversation_store import sqlalchemy_store
 
-    for host_id in ["a" * 32, "a" * 32, "b" * 32, None, "b" * 32]:
-        conv = conversation_store.create_conversation(runner_id="runner-target")
-        conversation_store.set_labels(conv.id, {"note": "loaded only by full reads"})
+    session_ids = sorted(
+        conversation_store.create_conversation(runner_id="runner-target").id for _ in range(5)
+    )
+    # Assign in id order so host "c" sits alone on the last page.
+    for session_id, host_id in zip(
+        session_ids, ["a" * 32, "a" * 32, None, "b" * 32, "c" * 32], strict=True
+    ):
+        conversation_store.set_labels(session_id, {"note": "loaded only by full reads"})
         if host_id is not None:
-            conversation_store.set_host_id(conv.id, host_id, "/workspace")
+            conversation_store.set_host_id(session_id, host_id, "/workspace")
     other = conversation_store.create_conversation(runner_id="runner-other")
-    conversation_store.set_host_id(other.id, "c" * 32, "/workspace")
+    conversation_store.set_host_id(other.id, "e" * 32, "/workspace")
     with workspace_scope(424242):
         foreign = conversation_store.create_conversation(runner_id="runner-target")
         conversation_store.set_host_id(foreign.id, "d" * 32, "/workspace")
@@ -4322,7 +4327,7 @@ def test_list_host_ids_for_runner_reads_metadata_only(
         for conv in conversation_store.list_conversations_by_runner_id("runner-target")
         if conv.host_id
     }
-    # Five sessions in pages of two: the last host only appears on the third page.
+    # Five sessions in pages of two, so host "c" is read only on the third page.
     monkeypatch.setattr(sqlalchemy_store, "_RUNNER_HOST_PAGE_SIZE", 2)
     queries = []
 
@@ -4338,7 +4343,7 @@ def test_list_host_ids_for_runner_reads_metadata_only(
     finally:
         for engine in engines:
             event.remove(engine, "before_cursor_execute", capture)
-    assert host_ids == full_read_host_ids == {"a" * 32, "b" * 32}
+    assert host_ids == full_read_host_ids == {"a" * 32, "b" * 32, "c" * 32}
     assert conversation_store.list_host_ids_for_runner("runner-missing") == set()
     assert len(queries) == 3, queries
     for statement, _ in queries:
