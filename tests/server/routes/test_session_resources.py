@@ -12749,6 +12749,58 @@ async def test_environment_id_is_one_runner_url_segment(
         assert forwarded.fragment == ""
 
 
+def _changes_listing_payload(count: int) -> dict[str, object]:
+    """A runner's changes listing, with non-ASCII paths and null line counts."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "object": "session.environment.filesystem.entry",
+                "path": f"build/générés/module_{i // 100:03d}/artifact_{i:05d}.json",
+                "name": f"artifact_{i:05d}.json",
+                "status": "untracked",
+                "bytes": 18,
+                "modified_at": 1765432100.25 + i,
+                "lines_added": None,
+                "lines_removed": None,
+                "untracked_lines": 1,
+            }
+            for i in range(count)
+        ],
+        "has_more": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_changes_listing_is_forwarded_unparsed_as_the_same_response(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The changes listing reaches the client unparsed, as the server's own JSON response.
+
+    Guards against parsing and re-rendering changes listings on the event loop.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Refuses to parse the runner's reply.
+    :returns: None.
+    """
+    payload = _changes_listing_payload(2000)
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    def refuse_to_parse(self: httpx.Response, **kwargs: object) -> object:
+        raise AssertionError("the runner's listing was parsed")
+
+    with monkeypatch.context() as parsing_refused:
+        parsing_refused.setattr(httpx.Response, "json", refuse_to_parse)
+        forwarded = await client.get(f"{_FS_BASE}/changes")
+    expected = JSONResponse(payload)
+
+    assert forwarded.status_code == 200
+    assert forwarded.content == expected.body
+    assert forwarded.headers["content-type"] == expected.headers["content-type"]
+    assert forwarded.headers["content-length"] == expected.headers["content-length"]
+    assert "content-encoding" not in forwarded.headers
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "resource", ["comments", "review-threads", "review-threads/thread-1/replies"]
