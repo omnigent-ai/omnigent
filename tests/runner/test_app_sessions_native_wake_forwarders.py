@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from dataclasses import dataclass
@@ -529,6 +530,70 @@ async def test_teardown_stops_mcp_servers_first_only_without_a_running_turn(
     finally:
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_closing_teardown_still_cancels_the_forwarder(tmp_path: Path) -> None:
+    """A delete cancelled mid-teardown still stops the forwarder, which closes codex."""
+    from omnigent.runner.native import orchestration
+
+    session_id = "5eed5eed000000000000000000000002"
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    codex_native_bridge.write_bridge_state(
+        bridge_dir,
+        codex_native_bridge.CodexNativeBridgeState(
+            session_id=session_id,
+            socket_path="ws://127.0.0.1:1",
+            thread_id="thread_codex",
+            codex_home=str(tmp_path / "codex-home"),
+        ),
+    )
+    run = _ForwarderRun()
+    closed: list[bool] = []
+
+    class _FakeAppServer:
+        stop_mcp_servers_on_close = False
+
+        async def close(self) -> None:
+            closed.append(self.stop_mcp_servers_on_close)
+
+    app_server = _FakeAppServer()
+
+    async def _forwarder() -> None:
+        run.task = asyncio.current_task()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            run.cancelled = True
+            # Like the real forwarder's finally: closing the backend stops codex.
+            await app_server.close()
+            raise
+
+    try:
+        runner_app_mod._register_auto_forwarder_task(session_id, asyncio.create_task(_forwarder()))
+        runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] = app_server
+        orchestration._AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
+        await asyncio.sleep(0)
+        teardown = asyncio.create_task(
+            runner_app_mod.teardown_codex_native_app_server(
+                session_id, stop_mcp_servers_first=True
+            )
+        )
+        # Cancel at the teardown's first suspension, as a dropped delete request would.
+        await asyncio.sleep(0)
+        teardown.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await teardown
+        assert run.task is not None
+        await asyncio.wait({run.task}, timeout=5)
+        assert run.cancelled, "the owned forwarder must be cancelled"
+        assert closed == [True], "the forwarder must close codex, pre-stop opted in"
+    finally:
+        runner_app_mod._AUTO_FORWARDER_TASKS.pop(session_id, None)
+        runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
+        await _drain_forwarder_runs([run])
 
 
 @pytest.mark.asyncio

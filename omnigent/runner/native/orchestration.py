@@ -354,7 +354,9 @@ async def teardown_codex_native_app_server(
     if app_server is None:
         _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
         return
-    if stop_mcp_servers_first and not await asyncio.to_thread(_codex_turn_in_flight, bridge_dir):
+    # Read synchronously, as the interrupt path does: an await here would let a
+    # cancelled delete skip the forwarder cancel below and leave codex running.
+    if stop_mcp_servers_first and not _codex_turn_in_flight(bridge_dir):
         app_server.stop_mcp_servers_on_close = True
     await _cancel_auto_forwarder_task(session_id)
     registered_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
