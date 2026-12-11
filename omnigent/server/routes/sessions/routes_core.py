@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import re
 import secrets
@@ -12,7 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from fastapi import (
@@ -55,7 +56,7 @@ from omnigent.entities import (
     StoredFile,
     synthesize_conversation_title,
 )
-from omnigent.entities.conversation import MessageData
+from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN, MessageData
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import (
@@ -123,6 +124,7 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
+from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import check_session_access, project_session_levels
 from omnigent.server.proactive_agent import (
@@ -389,6 +391,8 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+# How many exact label keys one labels read may ask for.
+_MAX_LABEL_KEYS = 16
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -985,6 +989,21 @@ def register_core_routes(
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
             return
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            event.data.get("origin") == RUNTIME_MESSAGE_ORIGIN
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
+            # Only runners carry it where sender context is on, as on the events route.
+            # The cheap deployment gate comes first, so Factory off reads nothing.
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is not None and await session_sender_context(request.app, conv):
+                raise OmnigentError(
+                    f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated "
+                    "messages",
+                    code=ErrorCode.FORBIDDEN,
+                )
         startup = request.app.state.startup_inputs
         form = (
             await request.form()
@@ -2163,6 +2182,18 @@ def register_core_routes(
                 conversation_store=conversation_store,
                 scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
             )
+        # With Factory on, an agent's new session starts with its source's cap.
+        # With Factory off, nothing here changes.
+        source_level_cap = None
+        factory = getattr(request.app.state, "factory", None)
+        if source is not None and factory is not None and factory.enabled_for(user_id):
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            forwarded = FORWARDED_INPUT_CAP_LABEL in source.labels and enabled(
+                request.app, user_id
+            )
+            source_level_cap = effective_level_cap(source.labels, forwarded=forwarded)
         create = _create_validated_session(
             request,
             user_id,
@@ -2172,6 +2203,7 @@ def register_core_routes(
             launching_task=launching_task,
             running_task=running_task,
             continuation=continuation,
+            level_cap=source_level_cap,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so
@@ -3263,6 +3295,7 @@ def register_core_routes(
         request: Request,
         response: Response,
         session_id: str,
+        key: Annotated[list[str] | None, Query()] = None,
     ) -> SessionLabelsResponse:
         """
         Return only the labels for a session.
@@ -3276,25 +3309,39 @@ def register_core_routes(
         :param response: The FastAPI response (for cache headers).
         :param session_id: Session/conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param key: Exact label keys to read, e.g. ``["omnigent.browser_agent_tools"]``;
+            only those are read and returned. Omitted, every label is.
         :returns: The session id and labels.
-        :raises OmnigentError: 404 if no session exists.
+        :raises OmnigentError: 404 if no session exists; ``INVALID_INPUT`` for more
+            than :data:`_MAX_LABEL_KEYS` keys.
         """
         response.headers["Cache-Control"] = "no-store"
+        keys = tuple(dict.fromkeys(key)) if key else None
+        if keys is not None and len(keys) > _MAX_LABEL_KEYS:
+            raise OmnigentError(
+                f"at most {_MAX_LABEL_KEYS} label keys can be read at once",
+                code=ErrorCode.INVALID_INPUT,
+            )
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            user_id, session_id, LEVEL_READ, permission_store, conversation_store, label_keys=keys
         )
         conv = access.conversation
         if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            read = (
+                conversation_store.get_conversation
+                if keys is None
+                else functools.partial(conversation_store.get_conversation, label_keys=keys)
+            )
+            conv = await asyncio.to_thread(read, session_id)
         if conv is None:
             raise _session_not_found()
-        return SessionLabelsResponse(
-            id=conv.id,
-            # Collapse per-user pin keys for this caller (never leak another
-            # user's pin key to a native harness bridge).
-            labels=labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title),
-        )
+        # Collapse per-user pin keys for this caller (never leak another
+        # user's pin key to a native harness bridge).
+        labels = labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title)
+        if keys is not None:
+            labels = {name: value for name, value in labels.items() if name in keys}
+        return SessionLabelsResponse(id=conv.id, labels=labels)
 
     # ── GET /sessions ───────────────────────────────────────────
 

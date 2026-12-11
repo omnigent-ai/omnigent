@@ -785,6 +785,7 @@ async def test_older_duplicate_host_cannot_replace_live_newer_host(
         ("diagnostics_failure", "scope"),
         ("diagnostics_blocked", "scope"),
         ("callback_blocked", "scope"),
+        ("cleanup_blocked", "scope"),
     ],
 )
 async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
@@ -801,6 +802,7 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
     app = FastAPI()
     entered = asyncio.Event()
     cleanup_completed = asyncio.Event()
+    receive_cancelled = asyncio.Event()
     real_monitoring = TunnelDiagnostics.monitoring
 
     @contextlib.asynccontextmanager
@@ -841,7 +843,7 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
 
         # Hold only the persistence boundary; registration and reads remain real.
         monkeypatch.setattr(store, "set_offline", interrupted_offline)
-    if offline_result in {"blocked", "diagnostics_blocked", "callback_blocked"}:
+    if offline_result in {"blocked", "diagnostics_blocked", "callback_blocked", "cleanup_blocked"}:
         monkeypatch.setattr(
             host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", budget(0.5), raising=False
         )
@@ -874,9 +876,19 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
     cancel_scopes: list[anyio.CancelScope] = []
 
     async def cancellable_app(scope, receive, send):
+        async def slow_receive():
+            try:
+                return await receive()
+            except asyncio.CancelledError:
+                receive_cancelled.set()
+                await asyncio.Event().wait()
+                raise
+
         with anyio.CancelScope() as cancel_scope:
             cancel_scopes.append(cancel_scope)
-            await app(scope, receive, send)
+            await app(
+                scope, slow_receive if offline_result == "cleanup_blocked" else receive, send
+            )
 
     comm = await _connect_route(cancellable_app, _TUNNEL_PATH)
     await _send_hello_and_wait(comm, registry)
@@ -913,6 +925,9 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         assert disconnected == [_HOST_ID]
         assert all(task.done() for task in helpers)
         assert registry.get(_HOST_ID) is None
+        if offline_result == "cleanup_blocked":
+            assert receive_cancelled.is_set()
+            assert "Timed out cleaning up host" in caplog.text
         persisted = HostStore(db_uri).get_host(_HOST_ID)
         assert persisted is not None
         assert persisted.status == (

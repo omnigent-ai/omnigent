@@ -91,7 +91,9 @@ vi.mock("@/hooks/useSandboxModelOptions", async (original) => ({
 // The "Starts from" field reads the source session's snapshot for its title
 // and launch settings.
 const sourceSnapshot = vi.hoisted(() => ({ current: null as unknown }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({ session: sourceSnapshot.current, isLoading: false, error: null }),
 }));
 vi.mock("@/hooks/useScheduledTasks", () => ({

@@ -256,6 +256,11 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
+# Server-owned: epoch seconds when a host or runner disconnect interrupted this
+# session's turn, ``""`` once the run continues. It survives the runner's passive
+# reconnect so the Inbox can ask the user to resume a turn that never did.
+RUN_INTERRUPTED_AT_LABEL_KEY = "omnigent.run_interrupted_at"
+
 # Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
 # labels describe a stuck call only while the stored session is running.
 STUCK_LABEL_KEY = "omnigent.stuck"
@@ -366,6 +371,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # A truncated fork's newest item differs; its next append recomputes it.
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
+    # The fork's run was never interrupted.
+    RUN_INTERRUPTED_AT_LABEL_KEY,
 }
 
 
