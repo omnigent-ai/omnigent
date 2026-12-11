@@ -1,6 +1,11 @@
 """Build coverage for the space preview's generated assets: the sdist, a wheel built from that
 sdist, and the bundler step in ``setup.py``. The sdist-to-wheel check is the artifact guarantee;
-the bundler tests state what the build step does with web/ present and absent."""
+the bundler tests state what the build step does with web/ present and absent.
+
+The sdist and wheel builds use the test interpreter's setuptools when it has one: the build then
+runs offline (``--no-build-isolation``). Without setuptools there, uv's default isolated build
+fetches the build backend from the package index, which CI has. Nothing is skipped for a network
+failure."""
 
 from __future__ import annotations
 
@@ -22,6 +27,17 @@ GENERATED = ("sdk_runtime.js", "design_kit.css", "frame_contract.json")
 UV = shutil.which("uv")
 
 
+def _build_flags() -> list[str]:
+    """``--no-build-isolation`` against the test interpreter when it has setuptools, else nothing:
+    uv then builds in an isolated environment and fetches setuptools from the index."""
+    probe = subprocess.run(
+        [sys.executable, "-c", "import setuptools"], capture_output=True, timeout=60
+    )
+    if probe.returncode == 0:
+        return ["--no-build-isolation", "--python", sys.executable]
+    return []
+
+
 def _skill_files_in_checkout() -> set[str]:
     skill = REPO_ROOT / "omnigent" / "resources" / "skills" / "space"
     return {
@@ -40,9 +56,7 @@ def test_a_wheel_built_from_the_sdist_carries_every_preview_file(tmp_path: Path)
         [
             UV,
             "build",
-            "--no-build-isolation",
-            "--python",
-            sys.executable,
+            *_build_flags(),
             "--sdist",
             "--out-dir",
             str(tmp_path / "sdist"),
@@ -62,9 +76,7 @@ def test_a_wheel_built_from_the_sdist_carries_every_preview_file(tmp_path: Path)
         [
             UV,
             "build",
-            "--no-build-isolation",
-            "--python",
-            sys.executable,
+            *_build_flags(),
             "--wheel",
             "--out-dir",
             str(tmp_path / "wheel"),
