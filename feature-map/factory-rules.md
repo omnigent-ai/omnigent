@@ -23,7 +23,12 @@ identity/share pages; edits remain in the existing dialogs.
   instructions; Stages shows the stages/review stage; Who approves what shows
   configured ticket kinds, start guidance, landing profiles and team routing.
   Ownership & access shows the caller's access and permitted sharing details;
-  Advanced holds Session defaults. Rules does not infer effective sign-off policy
+  Advanced holds Session defaults: Managers pick Default model and Default effort
+  from dropdowns filled from the project agent's model list and its supported
+  levels, or every level when those aren't known. A saved value the lists lack
+  still shows. With no model list available to the viewer, the model dropdown
+  says so and offers only Agent default and the saved model.
+  Rules does not infer effective sign-off policy
   or product approvers; unsupported fields are explicitly unavailable.
   Invalid stored work rules are shown as needing owner repair, separately from an
   older server that does not return work rules.

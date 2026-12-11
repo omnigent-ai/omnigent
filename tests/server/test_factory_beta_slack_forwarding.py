@@ -856,10 +856,25 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
         env.conversations.set_runner_id(env.router, runner_id)
         register_test_runner(env.app, runner_id)
         assert await inputs.deliver_pending(env.app, env.router)
-        await poll_until_async(
-            lambda: any("Other channel request" in json.dumps(body) for body in sent),
-            timeout_s=5,
-        )
+        if switch_at_unlink == "off":
+            # Caps are off, so the still-linked forward's cap can't be kept: it fails at claim.
+            # The row turns failed before its note is written, so wait for both.
+            def refused_with_note() -> bool:
+                notes = [
+                    item.data.message
+                    for item in env.conversations.list_items(env.router, type="error").data
+                ]
+                return queued().get(still_linked) == "failed" and any(
+                    "cap cannot be preserved" in note for note in notes
+                )
+
+            await poll_until_async(refused_with_note, timeout_s=5)
+            assert not any("Other channel request" in json.dumps(body) for body in sent)
+        else:
+            await poll_until_async(
+                lambda: any("Other channel request" in json.dumps(body) for body in sent),
+                timeout_s=5,
+            )
         assert not any("Second request" in json.dumps(body) for body in sent)
     finally:
         await runner.aclose()

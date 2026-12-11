@@ -176,6 +176,7 @@ class McpPolicyAdapter:
             )
             if not await asyncio.to_thread(factory.session_active, conv, owner):
                 raise HTTPException(403, "Factory isn't on for this session")
+            request.state.factory_credential_owner = owner
             from omnigent.errors import OmnigentError
             from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
@@ -221,11 +222,22 @@ class McpPolicyAdapter:
         rpc_id: int | str | None,
         params: dict[str, Any],
     ) -> Response:
-        if context.tool_error is not None:
+        tool_error = context.tool_error
+        if (
+            tool_error is None
+            and context.service is None
+            and params["name"] == "session_interrupt"
+        ):
+            from omnigent.factory.tools import FactoryTools
+
+            tool_error = await FactoryTools(request.app.state.factory).preflight_interrupt(
+                context.conversation, params.get("arguments", {}), context.policy_actor, request
+            )
+        if tool_error is not None:
             return _mcp_ok_response(
                 rpc_id,
                 {
-                    "content": [{"type": "text", "text": context.tool_error}],
+                    "content": [{"type": "text", "text": tool_error}],
                     "isError": True,
                 },
             )
