@@ -64,13 +64,11 @@ def _name_taken_query(
 ) -> Select[tuple[str]]:
     """Select one policy id holding ``name`` in a session, or among defaults when no session.
 
-    Pinned to ix_policies_scope_session on MySQL so rows examined stay bounded by
-    the session's (or the defaults') policies. ix_policies_name_cksum would instead
-    walk every same-named copy across sessions.
+    Naming the scope lets the planner seek ix_policies_scope_session as well as
+    ix_policies_name_cksum and take whichever range is smaller.
     """
     query = (
         select(SqlPolicy.id)
-        .with_hint(SqlPolicy, "FORCE INDEX (ix_policies_scope_session)", dialect_name="mysql")
         .where(SqlPolicy.workspace_id == current_workspace_id())
         .where(SqlPolicy.name_cksum == policy_name_cksum(name))
     )

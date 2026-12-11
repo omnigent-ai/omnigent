@@ -60,17 +60,15 @@ def other_session_id(db_uri: str) -> str:
 
 
 @contextmanager
-def _name_checks(db_uri: str) -> Iterator[list[tuple[str, str]]]:
-    """Record each policy-id SELECT as (MySQL SQL, SQLite query plan)."""
+def _name_checks(db_uri: str) -> Iterator[list[str]]:
+    """Record each policy-id SELECT the store runs, compiled for MySQL."""
     engine = get_or_create_engine(db_uri)
-    checks: list[tuple[str, str]] = []
+    checks: list[str] = []
 
-    def record(connection, _cursor, statement, parameters, context, _many) -> None:
+    def record(_connection, _cursor, _statement, _parameters, context, _many) -> None:
         query = context.compiled.statement if context.compiled is not None else None
-        if not isinstance(query, sa.Select) or "SELECT policies.id \nFROM" not in statement:
-            return
-        plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
-        checks.append((str(query.compile(dialect=mysql.dialect())), str(plan)))
+        if isinstance(query, sa.Select) and [c.name for c in query.selected_columns] == ["id"]:
+            checks.append(str(query.compile(dialect=mysql.dialect())))
 
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
@@ -79,12 +77,12 @@ def _name_checks(db_uri: str) -> Iterator[list[tuple[str, str]]]:
         sa.event.remove(engine, "before_cursor_execute", record)
 
 
-def test_name_checks_seek_scope_index_past_same_named_copies(
+def test_name_checks_select_one_id_by_scope_past_same_named_copies(
     db_uri: str,
     store: SqlAlchemyPolicyStore,
     session_id: str,
 ) -> None:
-    """Name checks pin ix_policies_scope_session, so other sessions' copies cost nothing."""
+    """Every name check names its scope and stops at one id; other sessions' copies never conflict."""
     conversations = SqlAlchemyConversationStore(db_uri)
     for _ in range(20):
         other = conversations.create_conversation().id
@@ -109,10 +107,9 @@ def test_name_checks_seek_scope_index_past_same_named_copies(
             store.update_default(local_default.id, name="shared")
 
     assert len(checks) == 9
-    for mysql_sql, sqlite_plan in checks:
-        assert "FROM policies FORCE INDEX (ix_policies_scope_session)" in mysql_sql
-        assert "policies.scope = %s" in mysql_sql and "LIMIT %s" in mysql_sql
-        assert "USING INDEX ix_policies_scope_session (workspace_id=? AND scope=?" in sqlite_plan
+    for mysql_sql in checks:
+        assert mysql_sql.startswith("SELECT policies.id \nFROM policies \nWHERE")
+        assert "policies.scope = %s" in mysql_sql and mysql_sql.endswith("LIMIT %s")
 
 
 # ── create_session_policy ───────────────────────────────────────────────────
