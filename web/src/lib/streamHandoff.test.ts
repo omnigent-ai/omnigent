@@ -203,8 +203,8 @@ describe("SpliceableSseBody", () => {
     await expect(
       splice.switchAt({ token: "t", seq: 1 }, next, 5_000, new AbortController().signal),
     ).resolves.toBe(true);
-    // The old connection's later frames are never read.
-    old.push(frame("e", { n: 2 }, "t-2"));
+    // The switch closed the old connection's body, so nothing more is read from it.
+    expect(() => old.push(frame("e", { n: 2 }, "t-2"))).toThrow();
     sendJoinedStream(replacement, 1);
     expect(await readRest(reader)).toEqual([
       frame("session.resource.created", { snapshot: true }),

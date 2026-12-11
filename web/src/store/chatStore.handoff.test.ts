@@ -1,12 +1,13 @@
 // The planned stream handoff in the store: proven handoffs, the reconnect a failed proof
-// becomes, the connect snapshot at the switch, presence, rate-limit windows, the queue
-// deadline and stream-slot use.
+// becomes, the connect snapshot at the switch, presence, a pending stop, rate-limit windows,
+// the queue deadline and stream-slot use.
 import type * as IdentityModule from "@/lib/identity";
 
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
 import { type TerminalInfo, terminalsQueryKey } from "@/lib/terminals";
 import { RATE_LIMIT_BASE_MS, resetRateLimitWindowForTests } from "@/lib/throttleWindow";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HANDOFF_CATCHUP_TIMEOUT_MS,
@@ -216,14 +217,14 @@ describe("chatStore — planned stream handoff", () => {
     next.push(
       sse("session.changed_files.invalidated", { session_id: id, environment_id: "default" }),
     );
-    // Both connections carry the next event; the old one delivers it first.
-    old.push(delta("B", 3));
+    await settle();
+    // The old stream stood at 2, so the pump switched there; the turn goes on from the replacement.
+    expect(opens[0]!.signal?.aborted).toBe(true);
     next.push(delta("B", 3));
     next.push(delta("C", 4));
     next.push(delta("D", 5));
     await settle(100);
 
-    expect(opens[0]!.signal?.aborted).toBe(true);
     expect(opens[1]!.signal?.aborted).toBe(false);
     expect(markers()).toEqual(["A", "B", "C", "D"]);
     expect(useChatStore.getState().activeResponse).toMatchObject({
@@ -818,6 +819,108 @@ describe("chatStore — planned stream handoff", () => {
       await stop();
     },
   );
+
+  // A stop waits for its Interrupt to land, tied to the binding's controller, which a
+  // handoff keeps; a stream that drops can't confirm it.
+  const UNCONFIRMED_STOP =
+    "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.";
+
+  /** A viewed turn streaming at its age cap, with a stop whose Interrupt is unanswered. */
+  async function stopPendingAtAgeCap(id: string) {
+    const opens = routeStreams();
+    const routed = fetchMock.getMockImplementation()!;
+    const interrupts: { signal: AbortSignal | undefined; answer: (response: Response) => void }[] =
+      [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!url.endsWith(`/v1/sessions/${id}/events`) || !String(init?.body).includes('"interrupt"'))
+        return routed(input, init);
+      return new Promise<Response>((resolve) => {
+        interrupts.push({ signal: init?.signal ?? undefined, answer: resolve });
+      });
+    });
+    const noticed = vi.spyOn(toast, "info");
+    const { stop } = await startViewed(id, opens);
+    await advanceWithHeartbeats(opens[0]!.sink!, SSE_MAX_STREAM_AGE_MS - 1_000);
+    opens[0]!.sink!.push(
+      positioned("response.created", { id: "resp_1", status: "in_progress", output: [] }, 1),
+    );
+    opens[0]!.sink!.push(
+      positioned(
+        "session.status",
+        { conversation_id: id, status: "running", response_id: "resp_1" },
+        2,
+      ),
+    );
+    await settle();
+    useChatStore.getState().stop();
+    await settle();
+    expect(interrupts).toHaveLength(1);
+    expect(useChatStore.getState().stopRequested).toBe(true);
+    // The age cap: the handoff opens the replacement.
+    await settle(1_000);
+    expect(opens).toHaveLength(2);
+    return { opens, interrupts, noticed, stop };
+  }
+
+  type EndStop = (id: string, opens: StreamOpen[], answer: (response: Response) => void) => void;
+  const stopEnds: [string, EndStop][] = [
+    [
+      "a turn-ending event on the replacement",
+      (id, opens) =>
+        opens[1]!.sink!.push(
+          positioned(
+            "session.status",
+            { conversation_id: id, status: "idle", response_id: "resp_1" },
+            3,
+          ),
+        ),
+    ],
+    ["the Interrupt's 2xx", (_id, _opens, answer) => answer(mockResponse({ queued: false }))],
+  ];
+
+  it.each(stopEnds)(
+    "keeps a stop pending through a proven handoff, with no notice, until %s settles it",
+    async (name, end) => {
+      const id = `conv_handoff_stop_${name.replace(/\W+/g, "_")}`;
+      const { opens, interrupts, noticed, stop } = await stopPendingAtAgeCap(id);
+      try {
+        // The replacement joined where the old stream stands: proven.
+        opens[1]!.sink!.push(ready(2));
+        await settle();
+        expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+        expect(useChatStore.getState().stopRequested).toBe(true);
+        expect(interrupts[0]!.signal?.aborted).toBe(false);
+        end(id, opens, interrupts[0]!.answer);
+        await settle();
+        expect(useChatStore.getState()).toMatchObject({
+          stopRequested: false,
+          sessionStatus: "idle",
+        });
+        expect(noticed).not.toHaveBeenCalledWith(UNCONFIRMED_STOP);
+        await stop();
+      } finally {
+        noticed.mockRestore();
+      }
+    },
+  );
+
+  it("drops a pending stop, saying so, when the handoff can't prove continuity, as a reconnect does", async () => {
+    const id = "conv_handoff_stop_unproven";
+    const { opens, interrupts, noticed, stop } = await stopPendingAtAgeCap(id);
+    try {
+      // The replacement joined another topic: it becomes the reconnect's stream.
+      opens[1]!.sink!.push(ready(0, "other"));
+      await settle(200);
+      expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(interrupts[0]!.signal?.aborted).toBe(true);
+      expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+      await stop();
+    } finally {
+      noticed.mockRestore();
+    }
+  });
 
   it("leaves one stream and one slot when a lift recovery rebinds during a deferred recycle", async () => {
     const slots = makeFakeSlotManager();
