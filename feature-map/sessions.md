@@ -1306,20 +1306,19 @@ toast while the dot keeps spinning on the server's stage.
 Reloading during the wake keeps it spinning, with the stage (for example
 "Provisioning sandbox") in the chip's tooltip and in the chat. Reconnect host
 stays in the menu then, in case that stage never finishes.
-Opening such a session presses Reconnect host for the user once the session
-has stayed open for a second in a visible tab, and so does picking Files,
-Changes or Pull Requests in the Workspace rail. This only happens for editors,
-on an idle session whose launch isn't already running, and does exactly what
-pressing Reconnect host does. Each opening checks once, so a session that sleeps again
-while it stays open waits for Reconnect host, a Files, Changes or Pull
-Requests pick, or a message. Reconnect host, opening the session, a Files,
-Changes or Pull Requests pick, the terminal's Resume and a tabs-sidebar shell
-tab's Resume session join one wake per session, including after switching to
-another session and back. The Resume sandbox notices (the Changes view, the
-tabs sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume
-of their own, so the two groups show their own progress until the server
-reports the launch, which every surface then shows. The Files and Pull Requests
-views say the sandbox is starting while it runs or the server reports its launch.
+Merely opening such a session leaves the sandbox asleep; picking Files,
+Changes, or Pull Requests (in the Workspace rail or the mobile session menu)
+presses Reconnect host for the user. This only happens for editors, on an idle
+session whose launch isn't already running, and does exactly what pressing
+Reconnect host does (a pick made while session liveness is still loading wakes
+once eligibility resolves for that session). Reconnect host, a Files, Changes,
+or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
+Resume session join one wake per session, including after switching to another
+session and back. The Resume sandbox notices (the Changes view, the tabs
+sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume of
+their own, so the two groups show their own progress until the server reports
+the launch, which every surface then shows. The Files and Pull Requests views
+say the sandbox is starting while it runs or the server reports its launch.
 
 **Message recovery:** send the first prompt while a runner is starting, or send
 another message after its runner restarts. Also open a sub-agent's conversation
@@ -1994,9 +1993,12 @@ feature overrides cannot enable unavailable ticket routes.
   green once `/health` reports the host online. Sibling tests cover a failed
   wake's error toast and Reconnect host retry, a session opened mid-wake, and a
   wake whose stage outlasts its limit. No passive open wake, Files/Changes/Pull
-  Requests picks, and the one-wake-per-session sharing are covered by
-  `web/src/hooks/useSandboxAutoWake.test.ts` and
-  `web/src/hooks/useSessionReconnect.test.ts`. None of them resume a live
+  Requests picks (including loading-time deferred picks and mobile menu
+  drawers), and the one-wake-per-session sharing are covered by
+  `web/src/hooks/useSandboxAutoWake.test.ts`,
+  `web/src/hooks/useSessionReconnect.test.ts`,
+  `web/src/shell/WorkspacePanel.test.tsx`, and
+  `web/src/shell/AppShell.test.tsx`. None of them resume a live
   sandbox.
 - **`host-recovery`, host request, store ordering, and runner initialization:**
   `tests/server/test_host_session_recovery.py`,

@@ -36,15 +36,59 @@ describe("useSandboxAutoWake", () => {
     expect(wake).not.toHaveBeenCalled();
   });
 
-  it.each<[string, string, boolean | null, number]>([
+  it.each<[string, string, boolean, number]>([
     ["the open session that can wake", "a", true, 1],
     ["another session", "b", true, 0],
     ["a session that can't wake", "a", false, 0],
-    ["a session still loading", "a", null, 0],
   ])("wakes on a view's request for %s", (_label, requested, canWake, wakes) => {
-    const { wake } = renderAutoWake({ id: "a", canWake });
+    const { wake, rerender } = renderAutoWake({ id: "a", canWake });
     act(() => requestSandboxWake(requested));
     expect(wake).toHaveBeenCalledTimes(wakes);
+    // Becoming eligible later must not turn a rejected or foreign request into a passive wake.
+    if (wakes === 0) {
+      rerender({ id: "a", canWake: true });
+      expect(wake).not.toHaveBeenCalled();
+    }
+  });
+
+  it("wakes on a view's request for a session still loading once eligibility resolves", () => {
+    const { wake, rerender } = renderAutoWake({ id: "a", canWake: null });
+    act(() => requestSandboxWake("a"));
+    expect(wake).not.toHaveBeenCalled();
+
+    rerender({ id: "a", canWake: true });
+    expect(wake).toHaveBeenCalledTimes(1);
+
+    // Consumed intent must not fire again if the sandbox sleeps later.
+    rerender({ id: "a", canWake: false });
+    rerender({ id: "a", canWake: true });
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a loading-time view request when eligibility resolves false", () => {
+    const { wake, rerender } = renderAutoWake({ id: "a", canWake: null });
+    act(() => requestSandboxWake("a"));
+    expect(wake).not.toHaveBeenCalled();
+
+    rerender({ id: "a", canWake: false });
+    expect(wake).not.toHaveBeenCalled();
+
+    rerender({ id: "a", canWake: true });
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it("isolates a loading-time view request to its session across navigation", () => {
+    const { wake, rerender } = renderAutoWake({ id: "a", canWake: null });
+    act(() => requestSandboxWake("a"));
+    expect(wake).not.toHaveBeenCalled();
+
+    // Navigating away discards pending intent for "a" and must not wake "b".
+    rerender({ id: "b", canWake: true });
+    expect(wake).not.toHaveBeenCalled();
+
+    // Returning to "a" does not replay the discarded intent passively.
+    rerender({ id: "a", canWake: true });
+    expect(wake).not.toHaveBeenCalled();
   });
 });
 

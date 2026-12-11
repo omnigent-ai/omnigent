@@ -7,6 +7,7 @@ import {
   useLoadedConversations,
   useLoadedConversationsSelector,
 } from "@/hooks/useSidebarData";
+import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneLoading } from "@/components/PageLoading";
 import { GridSessionsProvider, useGridSessions } from "@/grid/GridSessionsContext";
@@ -3081,6 +3082,7 @@ function AppShellImpl() {
   // desktop rail's two tabs); the entry picks the scope the drawer opens in.
   const openFilesDrawer = useCallback(
     (flatView: boolean) => {
+      if (conversationId) requestSandboxWake(conversationId);
       setSelectedFilePath(null); // close file viewer
       clearFileViewerUrl();
       setPanelInitialKey(null); // close terminals panel
@@ -3094,7 +3096,7 @@ function AppShellImpl() {
       setFilesDrawerFlatView(flatView);
       setFilesPanelOpen(true);
     },
-    [clearFileViewerUrl, setPanelInitialKey],
+    [clearFileViewerUrl, conversationId, setPanelInitialKey],
   );
   const openFilesPanel = () => openFilesDrawer(false);
   const openChangesPanel = () => openFilesDrawer(true);
@@ -3137,6 +3139,7 @@ function AppShellImpl() {
   // drawer (matches the desktop rail's Pull Requests tab; the panel handles all
   // states — not-a-git-repo, no provider CLI, unauthenticated, no PR — itself).
   const openGithubPanel = useCallback(() => {
+    if (conversationId) requestSandboxWake(conversationId);
     setSelectedFilePath(null); // close file viewer
     clearFileViewerUrl();
     setPanelInitialKey(null); // close terminals panel
@@ -3148,7 +3151,7 @@ function AppShellImpl() {
     setSideChatsPanelOpen(false); // close mobile side-chats drawer
     setContentSearchPanelOpen(false); // close mobile content-search drawer
     setGithubPanelOpen(true);
-  }, [clearFileViewerUrl, setPanelInitialKey]);
+  }, [clearFileViewerUrl, conversationId, setPanelInitialKey]);
 
   // Mobile FAB → "Tasks" opens the desktop rail's Tasks tab as a
   // full-screen drawer.
@@ -3186,6 +3189,9 @@ function AppShellImpl() {
   function showTabsPage(
     page: "files" | "changes" | "github" | "subagents" | "tasks" | "content-search",
   ) {
+    if ((page === "files" || page === "changes" || page === "github") && conversationId) {
+      requestSandboxWake(conversationId);
+    }
     selectRightRailTab(page);
     revealTabsSidebar();
   }
@@ -3207,6 +3213,7 @@ function AppShellImpl() {
         openGithubPanel();
         return;
       }
+      if (conversationId) requestSandboxWake(conversationId);
       if (tabsModeRef.current) {
         const tabsSession = tabsSessionRef.current;
         if (tabsSession === null) return;
@@ -3255,6 +3262,7 @@ function AppShellImpl() {
         tabs.showWorkspacePullRequests(tabsSession, target, { background: options.background }),
       );
       if (options.background) return;
+      requestSandboxWake(tabsSession);
       revealTabsSidebar();
       writeSessionWorkspaceState(tabsSession, { open: true });
     },
@@ -3277,6 +3285,7 @@ function AppShellImpl() {
           openFilesDrawer(false);
           return;
         }
+        requestSandboxWake(conversationId);
         showScopeView();
         setSelectedTerminalKey(null);
         if (!terminalFirst) setPanelInitialKey(null);

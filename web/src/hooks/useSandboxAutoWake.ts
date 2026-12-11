@@ -34,7 +34,8 @@ export function requestSandboxWake(sessionId: string): void {
  * the sandbox asleep.
  *
  * @param canWake Whether waking is allowed now; `null` while the session or
- *   its liveness is still loading.
+ *   its liveness is still loading, in which case an explicit request waits
+ *   until eligibility resolves for this session.
  * @param wake Starts the wake; joins one already running.
  */
 export function useSandboxAutoWake(
@@ -44,16 +45,35 @@ export function useSandboxAutoWake(
 ): void {
   const latest = useRef({ canWake, wake });
   latest.current = { canWake, wake };
+  // Session-scoped explicit intent recorded while eligibility is still loading.
+  const pendingSessionId = useRef<string | null>(null);
+  if (pendingSessionId.current !== null && pendingSessionId.current !== sessionId) {
+    pendingSessionId.current = null;
+  }
 
   useEffect(() => {
     if (!sessionId) return;
     const onRequest = (requested: string) => {
-      if (requested !== sessionId || !latest.current.canWake) return;
-      latest.current.wake();
+      if (requested !== sessionId) return;
+      if (latest.current.canWake === null) {
+        pendingSessionId.current = sessionId;
+        return;
+      }
+      pendingSessionId.current = null;
+      if (latest.current.canWake) latest.current.wake();
     };
     wakeRequests.add(onRequest);
     return () => {
       wakeRequests.delete(onRequest);
+      if (pendingSessionId.current === sessionId) {
+        pendingSessionId.current = null;
+      }
     };
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!sessionId || pendingSessionId.current !== sessionId || canWake === null) return;
+    pendingSessionId.current = null;
+    if (canWake) latest.current.wake();
+  }, [sessionId, canWake]);
 }
