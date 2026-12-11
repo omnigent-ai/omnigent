@@ -346,8 +346,11 @@ def register_items_routes(
             # The item read refuses a request with no user identity before any session check.
             raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
         served: list[SessionItemCursor] = []
+        scope = request.app.state.agent_session_scope
         for cursor in candidates:
             try:
+                # The same agent-scope check the item read's path dependency runs for its session.
+                await asyncio.to_thread(scope.require, request, cursor.session_id, "read")
                 await _require_access_and_level(
                     user_id, cursor.session_id, LEVEL_READ, permission_store, conversation_store
                 )
