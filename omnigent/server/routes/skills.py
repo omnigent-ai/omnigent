@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_ORCHESTRATOR_SKILL,
     CAP_WORKFLOWS,
     HostSkillsFrame,
     HostSkillsResultFrame,
@@ -150,8 +151,10 @@ def create_skills_router(
         workflows_enabled = CAP_WORKFLOWS in conn.hello.capabilities and flags.enabled(
             Feature.WORKFLOWS
         )
+        # An older host's runner has neither the skill nor its subscription tool.
         session_triggers_enabled = bool(
-            getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
+            CAP_ORCHESTRATOR_SKILL in conn.hello.capabilities
+            and getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
             and flags.enabled(Feature.AUTOMATIONS)
             and flags.enabled(Feature.SESSION_TRIGGERS)
         )

@@ -197,8 +197,19 @@ async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> b
     return await server_feature_enabled(server_client, "workflows")
 
 
+# How long a session-triggers answer is kept before the next check reads it again.
+_SESSION_TRIGGERS_RECHECK_S = 60.0
+
+
 async def server_session_triggers_enabled(server_client: httpx.AsyncClient | None) -> bool:
-    """Whether the server accepts omnigent event triggers; see :func:`server_feature_enabled`."""
+    """Whether the server accepts omnigent event triggers; see :func:`server_feature_enabled`.
+
+    The flag can change while the runner stays connected, so an answer older than a
+    minute, on or off, is read again when it is next asked for.
+    """
+    cached = _server_features.get(server_client) if server_client is not None else None
+    if cached is not None and time.monotonic() - cached.fetched_at >= _SESSION_TRIGGERS_RECHECK_S:
+        cached.stale = True
     return await server_feature_enabled(server_client, "session_triggers")
 
 

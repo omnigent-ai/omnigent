@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_ORCHESTRATOR_SKILL,
     CAP_WORKFLOWS,
     HostHelloFrame,
     HostSkillsFrame,
@@ -461,3 +462,50 @@ async def test_managed_host_bundle_token_is_bound_to_session_host(
         assert response.headers["X-Agent-Id"] == agent.id
         assert response.headers["X-Agent-Version"] == str(agent.version)
         assert response.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize("host_ships_orchestrator", [True, False], ids=["host", "older-host"])
+async def test_the_orchestrator_skill_is_listed_only_for_a_host_that_ships_it(
+    presession_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_ships_orchestrator: bool
+) -> None:
+    app, _, conn, _, agent, _ = presession_app
+    # An older host's runner has neither the skill nor its subscription tool.
+    conn.hello.capabilities = [CAP_ORCHESTRATOR_SKILL] if host_ships_orchestrator else []
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations,automations_v2,session_triggers"}
+    )
+    app.state.scheduled_task_dispatch_enabled = True
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    discovery = HostSkillDiscovery(lambda _: pytest.fail("Pre-session discovery needs no bundle"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task = asyncio.create_task(
+            client.get(
+                "/v1/skills",
+                params={
+                    "host_id": conn.host_id,
+                    "path": str(tmp_path),
+                    "harness": "omnigent",
+                    "agent_id": agent.id,
+                },
+                headers={"x-test-user": "owner"},
+            )
+        )
+        frame = decode_host_frame(
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+        )
+        assert isinstance(frame, HostSkillsFrame)
+        assert frame.session_triggers_enabled is host_ships_orchestrator
+        conn.pending_skills[frame.request_id].set_result(
+            HostSkillsResultFrame(
+                frame.request_id,
+                "ok",
+                skills=discovery.discover(frame, tmp_path),
+                agent_id=frame.agent_id,
+            )
+        )
+        response = await task
+    assert response.status_code == 200
+    names = {skill["name"] for skill in response.json()["skills"]}
+    assert ("orchestrator" in names) is host_ships_orchestrator

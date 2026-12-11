@@ -131,6 +131,32 @@ async def test_workflow_tool_advertisement_follows_the_server_not_the_host(
         ({"features": {"session_triggers": True}}, True),
     ],
 )
+async def test_the_session_triggers_answer_follows_a_live_flag_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner import journal_tools
+
+    clock = [1_000.0]
+    monkeypatch.setattr(journal_tools.time, "monotonic", lambda: clock[0])
+    answers = iter([False, True, False])
+    reads: list[bool] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        reads.append(True)
+        return httpx.Response(200, json={"features": {"session_triggers": next(answers)}})
+
+    async with _client(respond) as client:
+        assert await server_session_triggers_enabled(client) is False
+        # Within a minute the answer is reused, on or off.
+        clock[0] += 30
+        assert await server_session_triggers_enabled(client) is False
+        clock[0] += 31
+        assert await server_session_triggers_enabled(client) is True
+        clock[0] += 61
+        assert await server_session_triggers_enabled(client) is False
+    assert len(reads) == 3
+
+
 async def test_the_orchestrator_skill_follows_the_servers_session_triggers(
     info: dict, enabled: bool
 ) -> None:

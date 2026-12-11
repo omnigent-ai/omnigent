@@ -60,8 +60,10 @@ Before creating anything, check whether this session already has an active
    - `prompt`: a short instruction to triage the incoming
      `<omnigent-trigger-events>` event using the `orchestrator` skill rules.
 
-   Creating the trigger asks the user to approve it once. Do not start a
-   background shell polling script or a periodic backstop schedule alongside it.
+   Creating the trigger asks the user to approve it once. Record its `id` in your
+   journal with `sys_journal_write_note`: muting and filter changes need it. Do not
+   start a background shell polling script or a periodic backstop schedule
+   alongside it.
 
 4. After setup, run `sys_session_list` to take an initial baseline of active
    sessions (open questions/approvals, failures, running sessions), record that
@@ -108,11 +110,13 @@ Before creating anything, check whether this session already has an active
 
 - You decide which noisy sessions to mute and when to unmute them — do not ask
   the user to maintain a mute list by hand.
-- Mute a session with `sys_trigger_subscription_update(mute_session_ids=["<id>"])`
+- Mute a session with
+  `sys_trigger_subscription_update(scheduled_task_id="<trigger id>", mute_session_ids=["<id>"])`
   when it produces repetitive low-signal wakes (for example, recurring pollers,
   monitoring loops, or background status checkers whose routine turn completions
   you do not need to report).
-- Unmute a session with `sys_trigger_subscription_update(unmute_session_ids=["<id>"])`
+- Unmute a session with
+  `sys_trigger_subscription_update(scheduled_task_id="<trigger id>", unmute_session_ids=["<id>"])`
   when it transitions back to active work the user cares about.
 - Safety invariant: the server never mutes `input.requested`, `turn.failed`, or
   `ticket.ask`. Muting suppresses only routine events (`turn.completed`,
