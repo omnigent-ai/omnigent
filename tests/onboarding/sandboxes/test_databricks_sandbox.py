@@ -8,6 +8,7 @@ the SDK sends for the launcher and how it maps responses and errors.
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -380,7 +381,8 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
     prepare, _launch = calls
     script = prepare["body"]["args"][1]
     steps = [
-        "pkill -f '[o]mnigent host' >/dev/null 2>&1 && sleep 1",
+        "pgrep -f '[o]mnigent host'",
+        '[ -z "$stopped" ] || sleep 1',
         'mv -f "$HOME/.omnigent/proxy-bearer.tmp" "$HOME/.omnigent/proxy-bearer"',
         "unset OMNIGENT_PROXY_BEARER_VALUE; echo bootstrap",
         render_host_config_write_command({}),
@@ -437,12 +439,21 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
 
 
 def test_prepare_exec_runs_its_steps_in_order_and_stops_at_a_failure(tmp_path: Path) -> None:
-    """In a real shell: each step runs alone, in order, and a failed one ends the exec."""
+    """In a real shell: each step runs alone, in order, and a failed one ends the exec.
+
+    The exec's script mentions a host, so a process search finds its own shells
+    beside the previous host; only the previous host may be stopped.
+    """
     home = tmp_path / "home"
     home.mkdir()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "pkill").write_text("#!/bin/sh\nexit 1\n")  # no previous host to stop
+    previous_host = subprocess.Popen(["sleep", "60"])
+    # Reports the step's own subshell, the wrapper around the exec, and the previous host.
+    (bin_dir / "pgrep").write_text(
+        '#!/bin/sh\nps -o ppid= -p "$PPID"; '
+        f"cat {tmp_path}/wrapper.pid; echo {previous_host.pid}\n"
+    )
     (bin_dir / "python3").write_text(f"#!/bin/sh\necho config >> {home}/steps\n")
     for stub in bin_dir.iterdir():
         stub.chmod(0o755)
@@ -458,8 +469,9 @@ def test_prepare_exec_runs_its_steps_in_order_and_stops_at_a_failure(tmp_path: P
             server_url="https://omnigent.example.com",
         )
         body = api.exec_calls()[0]["body"]
+        wrapper = f'echo $$ > {tmp_path}/wrapper.pid; bash -c "$1"; exit $?'
         return subprocess.run(
-            ["bash", "-c", body["args"][1]],
+            ["sh", "-c", wrapper, "sh", body["args"][1]],
             capture_output=True,
             text=True,
             env={"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin", **body["envs"]},
@@ -467,10 +479,14 @@ def test_prepare_exec_runs_its_steps_in_order_and_stops_at_a_failure(tmp_path: P
         )
 
     # The bootstrap sees no bearer, and its own `cd`, output and `exit 0` stay its own.
-    done = _prepare(
-        'echo "bootstrap:${OMNIGENT_PROXY_BEARER_VALUE:-unset}" >> "$HOME/steps"; '
-        "cd /; echo noise; exit 0"
-    )
+    try:
+        done = _prepare(
+            'echo "bootstrap:${OMNIGENT_PROXY_BEARER_VALUE:-unset}" >> "$HOME/steps"; '
+            "cd /; echo noise; : omnigent host; exit 0"
+        )
+        assert previous_host.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        previous_host.kill()
     assert (done.returncode, done.stdout) == (0, str(home))
     assert (home / "steps").read_text() == "bootstrap:unset\nconfig\n"
     assert (home / ".omnigent" / "proxy-bearer").read_text() == "launcher-token"
