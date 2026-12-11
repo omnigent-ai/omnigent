@@ -465,6 +465,42 @@ def test_a_declared_action_replays_its_original_receipt_under_the_same_key(tmp_p
     assert different["error"]["code"] == "CONFLICT"
 
 
+def test_a_setup_error_is_one_clear_message_with_exit_2(tmp_path: Path) -> None:
+    """A missing file, malformed JSON or a non-numeric width exits 2 with one message, with no
+    traceback and no output directory. A failed check exits 1."""
+    page = SKILL_DIR / "references" / "example-page.html"
+    bad_json = tmp_path / "seed.json"
+    bad_json.write_text("{not json")
+    cases = [
+        (
+            [str(tmp_path / "missing.html")],
+            "cannot read the page file",
+        ),
+        ([str(page), "--seed", str(bad_json)], "is not valid JSON"),
+        ([str(page), "--width", "abc"], "whole numbers"),
+    ]
+    for arguments, message in cases:
+        out = tmp_path / "out"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(SCRIPTS_DIR / "preview.py"),
+                *arguments,
+                "--out",
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert completed.returncode == 2, (arguments, completed.stderr)
+        assert message in completed.stderr, (arguments, completed.stderr)
+        assert "Traceback" not in completed.stderr
+        assert not out.exists()
+
+
 def test_a_malformed_failure_rule_is_refused_before_any_browser_work(tmp_path: Path) -> None:
     preview = _preview()
     out = tmp_path / "out"
@@ -762,13 +798,75 @@ def test_count_expectations_pass_once_a_watch_has_filled_the_list() -> None:
     assert waits == [250, 250]
 
 
+class _Clock:
+    """A clock the waits advance, so a bound is checked without real time passing."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.waits: list[int] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def wait(self, milliseconds: int) -> None:
+        self.waits.append(milliseconds)
+        self.now += milliseconds / 1000
+
+
 def test_text_expectations_time_out_with_the_last_text() -> None:
     preview = _preview()
-    reads = iter(["Queued", "Running"])
-    assert (
-        preview.wait_for_text(lambda: next(reads), lambda _ms: None, 1000, 1000, "Done")
-        == "Running"
-    )
+    clock = _Clock()
+    reads = iter(["Queued", "Running", "Running", "Running", "Running", "Running"])
+    text = preview.wait_for_text(lambda: next(reads), clock.wait, 1000, 250, "Done", clock=clock)
+    assert text == "Running"
+    # Four waits of 250 ms make the 1000 ms bound, however many reads there were.
+    assert clock.waits == [250, 250, 250, 250]
+
+
+def test_text_expectations_with_a_zero_interval_are_refused_before_any_read() -> None:
+    preview = _preview()
+    reads: list[str] = []
+    step = {"expect_text": {"selector": "#status", "contains": "Done", "interval_ms": 0}}
+
+    class Frame:
+        def evaluate(self, _script: str, _argument: str) -> str:
+            reads.append("read")
+            return "Running"
+
+    with pytest.raises(preview.PreviewError, match="interval_ms must be a positive"):
+        preview.run_step(
+            step, 0, type("P", (), {"wait_for_timeout": lambda _ms: None})(), Frame(), {}
+        )
+    assert reads == []
+
+
+def test_count_expectations_refuse_a_zero_interval_and_bound_an_unsatisfied_wait() -> None:
+    preview = _preview()
+    clock = _Clock()
+
+    class EmptyFrame:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def evaluate(self, _script: str, _argument: str) -> int:
+            self.reads += 1
+            return 0
+
+    page = type("P", (), {"wait_for_timeout": clock.wait})()
+    frame = EmptyFrame()
+    # An unsatisfied count with a bounded timeout ends, and its check fails with the last count.
+    step = {
+        "expect_count": {"selector": "#list li", "min": 2, "timeout_ms": 500, "interval_ms": 100}
+    }
+    (check,) = preview.run_step(step, 0, page, frame, {"clock": clock})
+    assert check.ok is False and check.detail == "0"
+    assert clock.waits == [100, 100, 100, 100, 100]
+    # A zero interval is refused, and the frame is never read.
+    frame = EmptyFrame()
+    zero = {"expect_count": {"selector": "#list li", "min": 2, "interval_ms": 0}}
+    with pytest.raises(preview.PreviewError, match="interval_ms must be a positive"):
+        preview.run_step(zero, 0, page, frame, {"clock": clock})
+    assert frame.reads == 0
 
 
 def test_console_errors_after_the_probe_boundary_count_unless_expected() -> None:

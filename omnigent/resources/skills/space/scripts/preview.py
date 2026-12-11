@@ -302,31 +302,55 @@ class Check:
         return {"name": self.name, "ok": self.ok, "detail": self.detail}
 
 
-def wait_until(read: Any, satisfied: Any, wait: Any, timeout_ms: int, interval_ms: int) -> Any:
-    """Reads until ``satisfied`` holds or ``timeout_ms`` has passed; returns the last reading."""
-    waited = 0
+def poll_bounds(value: dict[str, Any], default_interval_ms: int) -> tuple[int, int]:
+    """The timeout and interval of a polling step; each must be a positive whole number."""
+    timeout_ms = value.get("timeout_ms", 6000)
+    interval_ms = value.get("interval_ms", default_interval_ms)
+    for name, number in (("timeout_ms", timeout_ms), ("interval_ms", interval_ms)):
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise PreviewError(
+                f"{name} must be a positive whole number of milliseconds, got {number!r}"
+            )
+    return timeout_ms, interval_ms
+
+
+def wait_until(
+    read: Any,
+    satisfied: Any,
+    wait: Any,
+    timeout_ms: int,
+    interval_ms: int,
+    clock: Any = time.monotonic,
+) -> Any:
+    """Reads until ``satisfied`` holds or the deadline passes; returns the last reading.
+
+    The deadline is on ``clock``, so it bounds the wait however long each read takes.
+    """
+    if interval_ms < 1:
+        raise PreviewError(f"interval_ms must be a positive whole number, got {interval_ms!r}")
+    deadline = clock() + timeout_ms / 1000
     while True:
         value = read()
-        if satisfied(value) or waited >= timeout_ms:
+        if satisfied(value) or clock() >= deadline:
             return value
         wait(interval_ms)
-        waited += interval_ms
 
 
-def wait_for_text(read: Any, wait: Any, timeout_ms: int, interval_ms: int, contains: str) -> str:
+def wait_for_text(
+    read: Any,
+    wait: Any,
+    timeout_ms: int,
+    interval_ms: int,
+    contains: str,
+    clock: Any = time.monotonic,
+) -> str:
     """Returns the first text that contains ``contains``, or the last text read at timeout.
 
     Reads are spaced out: back-to-back evaluations in the frame stalled its own timers, so a watch
     never saw the action finish. Returning on the first match lets a transient state (such as
     "Pending") satisfy the expectation even when a later state replaces it.
     """
-    waited = 0
-    while True:
-        text = read()
-        if contains in text or waited >= timeout_ms:
-            return text
-        wait(interval_ms)
-        waited += interval_ms
+    return wait_until(read, lambda text: contains in text, wait, timeout_ms, interval_ms, clock)
 
 
 def read_text(frame: Any, selector: str) -> str:
@@ -352,26 +376,30 @@ def run_step(step: dict[str, Any], index: int, page: Any, frame: Any, ctx: dict)
     elif kind == "wait_ms":
         page.wait_for_timeout(int(value))
     elif kind == "expect_text":
+        timeout_ms, interval_ms = poll_bounds(value, 1000)
         text = wait_for_text(
             lambda: read_text(frame, value["selector"]),
             page.wait_for_timeout,
-            value.get("timeout_ms", 6000),
-            value.get("interval_ms", 1000),
+            timeout_ms,
+            interval_ms,
             value["contains"],
+            clock=ctx.get("clock", time.monotonic),
         )
         ok = value["contains"] in text
         checks.append(Check(f"step {index}: text in {value['selector']}", ok, text[:200]))
     elif kind == "expect_count":
         # Polls like expect_text: a list that a watch fills after the first read passes once full.
         low, high = value.get("min", 0), value.get("max", 10**9)
+        timeout_ms, interval_ms = poll_bounds(value, 250)
         count = wait_until(
             lambda: frame.evaluate(
                 "selector => document.querySelectorAll(selector).length", value["selector"]
             ),
             lambda current: low <= current <= high,
             page.wait_for_timeout,
-            value.get("timeout_ms", 6000),
-            value.get("interval_ms", 250),
+            timeout_ms,
+            interval_ms,
+            clock=ctx.get("clock", time.monotonic),
         )
         ok = low <= count <= high
         checks.append(Check(f"step {index}: count of {value['selector']}", ok, str(count)))
@@ -710,6 +738,23 @@ def run_combination(
         browser.close()
 
 
+def read_input(path: Path, label: str) -> str:
+    """A text input; a missing or unreadable file is a setup error with its path named."""
+    try:
+        return path.read_text()
+    except OSError as error:
+        raise PreviewError(
+            f"cannot read the {label} file {path}: {error.strerror or error}"
+        ) from error
+
+
+def read_json_input(path: Path, label: str) -> Any:
+    try:
+        return json.loads(read_input(path, label))
+    except json.JSONDecodeError as error:
+        raise PreviewError(f"the {label} file {path} is not valid JSON: {error}") from error
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -747,9 +792,9 @@ def main(argv: list[str]) -> int:
         )
         return 2
 
-    html = args.page.read_text()
-    seed = json.loads(args.seed.read_text()) if args.seed else {}
-    steps = json.loads(args.steps.read_text()) if args.steps else []
+    html = read_input(args.page, "page")
+    seed = read_json_input(args.seed, "seed") if args.seed else {}
+    steps = read_json_input(args.steps, "steps") if args.steps else []
     palette = json.loads((PREVIEW_DIR / "palette.json").read_text())
     palette.pop("_note", None)
     try:
@@ -758,7 +803,12 @@ def main(argv: list[str]) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     schemes = [item.strip() for item in args.scheme.split(",") if item.strip()]
-    widths = [int(item) for item in args.width.split(",") if item.strip()]
+    try:
+        widths = [int(item) for item in args.width.split(",") if item.strip()]
+    except ValueError as error:
+        raise PreviewError(
+            f"--width takes comma-separated whole numbers, got {args.width!r}"
+        ) from error
     for scheme in schemes:
         if scheme not in ("light", "dark"):
             raise PreviewError(f"--scheme takes light or dark, got {scheme!r}")

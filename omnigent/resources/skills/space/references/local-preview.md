@@ -2,9 +2,13 @@
 
 `scripts/preview.py` (beside this skill's `SKILL.md`) renders a revision's HTML the way the app
 renders it, in headless Chromium, and checks it. Use it before `sys_space_publish`, and whenever a
-space's page changes. It needs no server, and the page cannot reach the network: the host document
-carries the app's parent policy (`frame-src 'none'`), and the driver aborts every request that is not
-local, so a space that navigates to an outside address fails the run. Records live in memory.
+space's page changes. It needs no server and sends no requests of its own. It limits what a space
+can reach in three ways: the host document carries the app's parent policy (`frame-src 'none'`),
+which stops the space from navigating its frame; the frame's Content Security Policy blocks its
+network requests (`connect-src 'none'`); and the driver's request guard aborts, and records, every
+request that is not local. Together these cover HTTP(S) and fetch-style traffic and navigation. They
+do not cover WebRTC or UDP: request interception does not see them, and the runtime only removes the
+WebRTC constructors on a best-effort basis. Records live in memory.
 
 ## What it proves, and what it does not
 
