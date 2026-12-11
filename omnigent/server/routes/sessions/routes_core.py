@@ -665,6 +665,7 @@ async def _wake_runner_for_model_change(
         initializer=getattr(request.app.state, "runner_session_initializer", None),
         suppress_recovery_turn=True,
         require_success=True,
+        host_registry=getattr(request.app.state, "host_registry", None),
     )
     if not terminal_ready:
         outcome = await _ensure_native_terminal_ready(

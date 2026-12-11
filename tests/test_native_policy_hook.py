@@ -6,12 +6,13 @@ import asyncio
 import contextlib
 import io
 import json
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -550,6 +551,47 @@ def test_fail_ask_post_tool_use_fails_open(hook_event: str) -> None:
 def test_fail_ask_unknown_event_fails_open() -> None:
     """Unknown events fail open under fail-ask."""
     assert fail_ask_hook_output("SomeNewEvent") is None
+
+
+# The reported host had 20 MB left on a 1.6 TB disk when credential refresh began failing.
+@pytest.mark.parametrize(
+    "build,hook_event,base_reason",
+    [
+        (
+            fail_closed_hook_output,
+            "UserPromptSubmit",
+            native_policy_hook._EVAL_UNAVAILABLE_REQUEST_REASON,
+        ),
+        (fail_closed_hook_output, "PreToolUse", native_policy_hook._EVAL_UNAVAILABLE_REASON),
+        (fail_ask_hook_output, "PreToolUse", native_policy_hook._EVAL_UNAVAILABLE_ASK_REASON),
+    ],
+)
+@pytest.mark.parametrize("free_bytes,disk_full", [(20 * 1024**2, True), (500 * 1024**3, False)])
+def test_unavailable_reason_names_an_almost_full_host_disk(
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[str, str], dict[str, object] | None],
+    hook_event: str,
+    base_reason: str,
+    free_bytes: int,
+    disk_full: bool,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", raising=False)
+    total_bytes = 1650 * 1024**3
+    usage = shutil._ntuple_diskusage(total_bytes, total_bytes - free_bytes, free_bytes)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: usage)
+    output = build(hook_event, "policy credential sources unavailable")
+    assert output is not None
+    reason = (
+        output["hookSpecificOutput"]["permissionDecisionReason"]
+        if hook_event == "PreToolUse"
+        else output["reason"]
+    )
+    detail = " Detail: policy credential sources unavailable"
+    if disk_full:
+        assert reason.startswith(f"{base_reason} The host's disk is almost full (20 MB free on ")
+        assert reason.endswith(f"Free up disk space on the host, then try again.{detail}")
+    else:
+        assert reason == f"{base_reason}{detail}"
 
 
 def _resp(status: int, location: str | None = None) -> httpx.Response:
