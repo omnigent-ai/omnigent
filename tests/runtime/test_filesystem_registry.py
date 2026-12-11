@@ -2030,7 +2030,14 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
         registry.with_git_runner(_trusted_test_git).list_changed_files("session", limit=100)
 
 
-@pytest.mark.parametrize("entry_kind", ["stray_git_directory", "orphaned_worktree", "unreadable"])
+@pytest.mark.parametrize(
+    "entry_kind",
+    [
+        "stray_git_directory",
+        "orphaned_worktree",
+        pytest.param("unreadable", marks=pytest.mark.posix_only),
+    ],
+)
 def test_multi_repo_entries_git_cannot_read_are_plain_folders(
     tmp_path: Path, entry_kind: str
 ) -> None:

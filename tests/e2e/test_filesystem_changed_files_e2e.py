@@ -883,31 +883,18 @@ def _leave_stray_git_directory(entry: Path) -> None:
     (entry / "cache.bin").write_bytes(b"cache")
 
 
-def _leave_orphaned_worktree(entry: Path) -> None:
-    """A linked worktree whose main repository has since been deleted."""
-    entry.mkdir(parents=True)
-    missing_git_dir = entry.parent / "deleted-clone" / ".git" / "worktrees" / entry.name
-    (entry / ".git").write_text(f"gitdir: {missing_git_dir}\n")
-    (entry / "notes.md").write_text("left behind\n")
-
-
-# Entries a home-directory workspace holds beside its repositories that git
-# cannot read as one. In production they answer ``fatal: not a git repository
-# (or any parent up to mount point /)`` and ``fatal: not a git repository: (null)``.
-_ENTRIES_GIT_CANNOT_READ = {
-    "stray-git-directory": _leave_stray_git_directory,
-    "orphaned-worktree": _leave_orphaned_worktree,
-}
-
-
-@pytest.mark.parametrize("entry_kind", sorted(_ENTRIES_GIT_CANNOT_READ))
-def test_parent_workspace_changes_skip_entries_git_cannot_read(
-    tmp_path: Path, mock_llm_server_url: str, entry_kind: str
+@pytest.mark.min_runner_version("0.26.0")
+def test_parent_workspace_changes_skip_a_folder_git_cannot_read(
+    tmp_path: Path, mock_llm_server_url: str
 ) -> None:
-    """One entry git cannot read must not hide every sibling repository's changes."""
+    """A stray ``.git`` folder beside the repositories must not hide their changes.
+
+    Git answers ``fatal: not a git repository`` for such a folder. Other entry
+    kinds git can't read are covered at the registry layer.
+    """
     workspace = tmp_path / "workspace"
     repositories = _seed_sibling_repositories(workspace, ("api", "web"))
-    _ENTRIES_GIT_CANNOT_READ[entry_kind](workspace / "tooling")
+    _leave_stray_git_directory(workspace / "tooling")
     env = _mock_stack_env(mock_llm_server_url)
     with (
         server_runner(tmp_path / "stack", workspace=workspace, server_env=env) as stack,
