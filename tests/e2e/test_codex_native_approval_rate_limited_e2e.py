@@ -62,6 +62,7 @@ _LIMIT_S = 20.0
 _CONNECTION_HEADERS = re.compile(
     rb"^(connection|keep-alive):[^\r\n]*\r\n", re.IGNORECASE | re.MULTILINE
 )
+_CONTENT_LENGTH = re.compile(rb"^content-length:\s*(\d+)", re.IGNORECASE | re.MULTILINE)
 
 
 def _rate_limited_response(retry_after_s: int) -> bytes:
@@ -135,7 +136,15 @@ class _HookDoor:
                 self.hook_posts.append((now, refused))
             if refused:
                 with contextlib.suppress(OSError):
+                    # Read the rest of the body first: closing with unread bytes sends a
+                    # reset, and the runner would see a transport error, not the 429.
+                    _, _, body = head.partition(b"\r\n\r\n")
+                    length = _CONTENT_LENGTH.search(head)
+                    remaining = int(length.group(1)) - len(body) if length else 0
+                    while remaining > 0 and (chunk := client.recv(min(65536, remaining))):
+                        remaining -= len(chunk)
                     client.sendall(_rate_limited_response(retry_after_s))
+                    client.shutdown(socket.SHUT_WR)
                 client.close()
                 return
         if b"upgrade: websocket" not in head.lower():
