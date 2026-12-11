@@ -10,6 +10,11 @@ from typing import Any, cast
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.codex_native.elicitation import is_codex_request_id
+from omnigent.policies.shell_approval import (
+    SHELL_APPROVAL_PARAM,
+    shell_approval_details,
+    shell_call_too_long_to_review,
+)
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 _CODEX_MCP_ELICITATION_REQUEST_METHOD = "mcpServer/elicitation/request"
@@ -19,6 +24,11 @@ _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD = "item/fileChange/requestApproval"
 _CODEX_PERMISSIONS_REQUEST_APPROVAL_METHOD = "item/permissions/requestApproval"
 _CODEX_EXEC_COMMAND_APPROVAL_METHOD = "execCommandApproval"
 _CODEX_APPLY_PATCH_APPROVAL_METHOD = "applyPatchApproval"
+_CODEX_COMMAND_APPROVAL_METHODS = frozenset(
+    {_CODEX_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, _CODEX_EXEC_COMMAND_APPROVAL_METHOD}
+)
+# The shell tool name Codex command approvals are described under; ``SHELL_TOOLS`` lists it.
+_CODEX_SHELL_TOOL = "Bash"
 
 _CodexParamsBuilder = Callable[[Any, str, dict[str, Any]], ElicitationRequestParams]
 _CodexResponseBuilder = Callable[[ElicitationResult, str, dict[str, Any]], dict[str, Any]]
@@ -79,6 +89,21 @@ class CodexElicitationRequest:
         :returns: ``False`` when the request sets ``isBlocking: false``.
         """
         return self.codex_params.get("isBlocking") is not False
+
+    @property
+    def too_long_to_review(self) -> bool:
+        """
+        Return whether this is a command approval too long to show in full.
+
+        :returns: ``True`` for a command approval whose command or other arguments are past
+            the ``shell_command`` bounds; it is declined rather than shown cut.
+        """
+        if self.method not in _CODEX_COMMAND_APPROVAL_METHODS:
+            return False
+        arguments = _codex_shell_arguments(self.codex_params)
+        return arguments is not None and shell_call_too_long_to_review(
+            _CODEX_SHELL_TOOL, arguments
+        )
 
 
 def parse_codex_elicitation_request(payload: dict[str, Any]) -> CodexElicitationRequest:
@@ -649,6 +674,9 @@ def _codex_command_approval_params(
         extras["approval_id"] = approval_id
     if execpolicy_amendment is not None:
         extras["execpolicy_amendment"] = execpolicy_amendment
+    shell_command = _codex_shell_command(params)
+    if shell_command is not None:
+        extras[SHELL_APPROVAL_PARAM] = shell_command
     message = "Codex wants to run a command"
     if command:
         message = f"Codex wants to run **{command}**"
@@ -803,6 +831,47 @@ def _codex_apply_patch_approval_params(
         content_preview=_json_preview(params),
         **extras,
     )
+
+
+def _codex_shell_arguments(params: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Describe a Codex command approval as the arguments of a shell call.
+
+    ``kind`` and ``networkApprovalContext`` change what an approval grants, so they are sent as
+    other arguments; Codex documents a missing kind as ``command``, so it is always sent and a
+    missing network context means there is none. Codex's ``reason`` is the call's purpose.
+
+    :param params: Codex command approval params.
+    :returns: e.g. ``{"command": "ls", "kind": "command"}``; ``None`` when there is no command.
+    """
+    command = _codex_command_preview(params)
+    if command is None:
+        return None
+    kind = params.get("kind")
+    arguments: dict[str, Any] = {
+        "command": command,
+        "kind": kind if isinstance(kind, str) and kind else "command",
+    }
+    network_context = params.get("networkApprovalContext")
+    if isinstance(network_context, dict):
+        arguments["networkApprovalContext"] = network_context
+    reason = params.get("reason")
+    if reason is not None:
+        arguments["description"] = reason
+    return arguments
+
+
+def _codex_shell_command(params: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Build the ``shell_command`` extra for a Codex command approval.
+
+    :param params: Codex command approval params.
+    :returns: The extra, or ``None`` when there is no command or it is too long to show in full.
+    """
+    arguments = _codex_shell_arguments(params)
+    if arguments is None or shell_call_too_long_to_review(_CODEX_SHELL_TOOL, arguments):
+        return None
+    return shell_approval_details(_CODEX_SHELL_TOOL, arguments, cwd=params.get("cwd"))
 
 
 def _codex_command_preview(params: dict[str, Any]) -> str | None:

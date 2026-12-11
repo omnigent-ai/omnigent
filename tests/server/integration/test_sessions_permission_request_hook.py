@@ -2013,6 +2013,67 @@ async def test_permission_request_hook_omits_structured_extras_for_other_tools(
     await hook_task
 
 
+async def test_permission_request_hook_sends_a_long_commands_whole_shell_command(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A Claude shell prompt carries its whole command in ``shell_command``, so
+    a client can show a command longer than the 1024-character
+    ``content_preview`` in full.
+    """
+    agent = await create_test_agent(client, "test-permission-full-shell-command")
+    session_id = await _create_session(client, agent["id"])
+    payload = await _claude_permission_payload()
+    payload["tool_input"] = {"command": "echo " + "x" * 2000, "description": "Print a long line"}
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request",
+            json=payload,
+        )
+    )
+
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+    assert verdict.status_code == 202
+    await hook_task
+
+    params = event["params"]
+    assert payload["tool_input"]["command"] not in params["content_preview"]
+    assert params["shell_command"] == {
+        "command": payload["tool_input"]["command"],
+        "command_truncated": False,
+        "purpose": "Print a long line",
+        "cwd": "/tmp/cwd",
+        "other_arguments": {},
+    }, params
+
+
+async def test_permission_request_hook_denies_a_command_too_long_to_show(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A Claude shell prompt too long to show in full on the approval card is
+    denied with a reason Claude can act on, rather than shown cut.
+    """
+    agent = await create_test_agent(client, "test-permission-too-long-command")
+    session_id = await _create_session(client, agent["id"])
+    payload = await _claude_permission_payload()
+    payload["tool_input"] = {"command": "echo " + "x" * 16_000}
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/hooks/permission-request",
+        json=payload,
+    )
+
+    assert resp.status_code == 200, resp.text
+    decision = resp.json()["hookSpecificOutput"]["decision"]
+    assert decision["behavior"] == "deny"
+    assert "too long to show in full" in decision["message"]
+
+
 async def test_permission_request_hook_timeout_returns_empty_body(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

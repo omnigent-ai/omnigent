@@ -12,6 +12,7 @@ parameterization produces additional collected cases.
 | [test_delivery_limits.py](test_delivery_limits.py) | Upload limits and completion after oversized events | 3 |
 | [test_deltas.py](test_deltas.py) | Deltas | 14 |
 | [test_elicitation.py](test_elicitation.py) | Elicitation | 5 |
+| [test_file_change_approval.py](test_file_change_approval.py) | File change approvals and user-message recovery | 8 |
 | [test_health.py](test_health.py) | Health | 4 |
 | [test_instructions.py](test_instructions.py) | Instructions | 20 |
 | [test_mcp_startup.py](test_mcp_startup.py) | Mcp startup | 14 |
