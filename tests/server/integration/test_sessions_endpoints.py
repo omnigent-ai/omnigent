@@ -1484,41 +1484,60 @@ async def test_external_background_work_sets_sidebar_flag_without_status_edge(
     assert (await listed_item())["status"] == status_before
 
 
+_BACKGROUND_WORK = {"type": "external_background_work", "data": {"running": True}}
+_TERMINAL_BLOCK = {
+    "type": "external_session_status",
+    "data": {"status": "running", "blocked_on": "permission prompt"},
+}
+
+
+@pytest.mark.parametrize(
+    ("events", "runner_offline", "expected"),
+    [
+        ([_BACKGROUND_WORK, _TERMINAL_BLOCK], False, (True, "permission prompt")),
+        ([_BACKGROUND_WORK], True, (False, None)),
+        ([_TERMINAL_BLOCK], True, (False, None)),
+    ],
+    ids=["online", "offline-stale-background-work", "offline-stale-terminal-block"],
+)
 async def test_session_read_reports_attention_fields_like_the_list(
     client: httpx.AsyncClient,
+    db_uri: str,
+    events: list[dict[str, Any]],
+    runner_offline: bool,
+    expected: tuple[bool, str | None],
 ) -> None:
     """A single-session read carries ``blocked_on`` and ``background_work_running``.
 
     Status readers that open one session, such as the Factory Team panel, need the
-    same attention fields the session list reports.
+    the attention fields the session list reports. Like the live session updates,
+    it clears them when the session's runner is known to be offline.
     """
     from omnigent.server.routes import sessions as sessions_module
 
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
-    events = f"/v1/sessions/{session['id']}/events"
     try:
-        for event in (
-            {"type": "external_background_work", "data": {"running": True}},
-            {
-                "type": "external_session_status",
-                "data": {"status": "running", "blocked_on": "permission prompt"},
-            },
-        ):
-            resp = await client.post(events, json=event)
+        for event in events:
+            resp = await client.post(f"/v1/sessions/{session['id']}/events", json=event)
             assert resp.status_code in (200, 202), resp.text
-        listed = next(
-            s
-            for s in (await client.get("/v1/sessions")).json()["data"]
-            if s["id"] == session["id"]
-        )
+        if runner_offline:
+            # A runner with no tunnel that stored its report before it died. Binding it
+            # resets the stored flag, so the stale report is written afterwards.
+            store = SqlAlchemyConversationStore(db_uri)
+            store.set_runner_id(session["id"], "runner-gone")
+            if _BACKGROUND_WORK in events:
+                store.set_background_work_running(session["id"], True)
         read = (await client.get(f"/v1/sessions/{session['id']}")).json()
-        fields = ("background_work_running", "blocked_on")
-        assert {key: read[key] for key in fields} == {
-            "background_work_running": True,
-            "blocked_on": "permission prompt",
-        }
-        assert {key: read[key] for key in fields} == {key: listed[key] for key in fields}
+        assert read["runner_online"] is not runner_offline
+        assert (read["background_work_running"], read["blocked_on"]) == expected
+        if not runner_offline:
+            listed = next(
+                s
+                for s in (await client.get("/v1/sessions")).json()["data"]
+                if s["id"] == session["id"]
+            )
+            assert (listed["background_work_running"], listed.get("blocked_on")) == expected
     finally:
         sessions_module._session_status_cache.pop(session["id"], None)
         sessions_module._session_blocked_on_cache.pop(session["id"], None)

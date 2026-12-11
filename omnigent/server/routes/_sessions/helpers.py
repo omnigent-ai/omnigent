@@ -1862,10 +1862,28 @@ async def _apply_liveness_to_items(
         # runner reconnects (see ``_on_runner_connect``'s pending resync).
         if not result.runner_online:
             item.pending_elicitations_count = 0
-            # Background shells end with their runner, which may die without
-            # reporting it; the runner re-reports on reconnect.
-            item.background_work_running = False
-            item.blocked_on = None
+        item.background_work_running, item.blocked_on = _attention_for_runner(
+            not result.runner_online, item.background_work_running, item.blocked_on
+        )
+
+
+def _attention_for_runner(
+    runner_offline: bool, background_work_running: bool, blocked_on: str | None
+) -> tuple[bool, str | None]:
+    """
+    Return a session's background-work flag and terminal block, given its runner.
+
+    Background shells and terminal prompts end with their runner, which may die
+    without reporting it; the runner re-reports both on reconnect.
+
+    :param runner_offline: Whether the session's runner is known to be offline.
+    :param background_work_running: The stored background-work flag.
+    :param blocked_on: The stored terminal-block reason, e.g. ``"permission prompt"``.
+    :returns: ``(False, None)`` for an offline runner, otherwise the stored values.
+    """
+    if runner_offline:
+        return False, None
+    return background_work_running, blocked_on
 
 
 def _targeted_elicitation_event(
@@ -13897,6 +13915,7 @@ __all__ = [
     "_apply_liveness_to_items",
     "_apply_pending_policy_ask_writes",
     "_attachment_disposition",
+    "_attention_for_runner",
     "_authorize_bundled_parent_and_inherit_runner",
     "_await_settled_managed_launch",
     "_background_task_delivery_status",
