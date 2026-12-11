@@ -124,6 +124,8 @@ from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
+# The prompt that context belongs to, so a prompt Claude queued earlier can't take it.
+CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
 
@@ -11545,6 +11547,23 @@ def _escape_unsupported_slash_command(content: str) -> str:
         # Unknown name: likely a skill; let Claude Code handle it.
         return content
     return _escape_slash_command_text(content)
+
+
+def is_passthrough_slash_command(content: str) -> bool:
+    """
+    Return whether the bridge hands *content* to Claude Code as a slash command.
+
+    That's an allowed built-in, or an unknown name that may be a skill (``/btw``
+    included). Known-dropped commands are escaped to plain text instead.
+
+    :param content: User text from the Omnigent web UI.
+    :returns: ``True`` when :func:`_escape_unsupported_slash_command` keeps it verbatim.
+    """
+    name = _first_slash_command_name(content)
+    return name is not None and (
+        name in _CLAUDE_NATIVE_ALLOWED_USER_SLASH_COMMANDS
+        or name not in _CLAUDE_CLI_DROPPED_COMMANDS
+    )
 
 
 def is_auth_slash_command(content: str) -> bool:
