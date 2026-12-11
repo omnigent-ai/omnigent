@@ -52,6 +52,11 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
+from omnigent.stores.project_store.factory_seal import (
+    SEALED_SETTINGS_KEY,
+    open_factory_settings,
+    stored_factory_settings,
+)
 
 # Max serialized length of a project's config blob. The value is persisted
 # verbatim and reflected back on every read, so an unbounded blob is a mild
@@ -327,6 +332,9 @@ def encode_config(config: dict[str, Any] | None) -> str | None:
     An empty or ``None`` config stores SQL ``NULL`` rather than ``"{}"``, so
     "no defaults" is one canonical representation.
 
+    The limit applies to the plain config and to the stored form. A Factory cipher
+    seals the ``factory`` namespace, see :mod:`~omnigent.stores.project_store.factory_seal`.
+
     :param config: The config object, or ``None``.
     :returns: Compact JSON object string, or ``None`` when empty.
     :raises OmnigentError: ``INVALID_INPUT`` if the serialized config exceeds
@@ -335,12 +343,35 @@ def encode_config(config: dict[str, Any] | None) -> str | None:
     if not config:
         return None
     blob = json.dumps(config, separators=(",", ":"))
+    _check_config_size(blob)
+    factory = config.get(FACTORY_CONFIG_KEY)
+    if isinstance(factory, dict):
+        stored = stored_factory_settings(factory)
+        if stored is not factory:
+            blob = json.dumps({**config, FACTORY_CONFIG_KEY: stored}, separators=(",", ":"))
+            # Sealing can grow the stored form past the limit that the plain form met.
+            _check_config_size(blob)
+    return blob
+
+
+def _check_config_size(blob: str) -> None:
     if len(blob) > _CONFIG_MAX_SERIALIZED_LEN:
         raise OmnigentError(
             f"project config too large ({len(blob)} bytes; max {_CONFIG_MAX_SERIALIZED_LEN})",
             code=ErrorCode.INVALID_INPUT,
         )
-    return blob
+
+
+def check_plain_config_size(config: dict[str, Any]) -> None:
+    """Apply the limit to *config* as plain text, opening a sealed Factory part to measure it.
+
+    Use before writing a config whose Factory part is kept sealed, since the sealed
+    form alone would understate the plain size.
+    """
+    factory = config.get(FACTORY_CONFIG_KEY)
+    if isinstance(factory, dict) and SEALED_SETTINGS_KEY in factory:
+        config = {**config, FACTORY_CONFIG_KEY: open_factory_settings(factory)}
+    _check_config_size(json.dumps(config, separators=(",", ":")))
 
 
 def decode_config(raw: str | None) -> dict[str, Any]:
@@ -350,6 +381,9 @@ def decode_config(raw: str | None) -> dict[str, Any]:
     objects, but a future writer or a manual DB edit could store a scalar/array,
     which would otherwise flow back as a non-dict. Coerce anything that isn't a
     dict to ``{}`` so callers can always treat config as a mapping.
+
+    A sealed ``factory`` value is returned as stored. Read its settings with
+    ``factory_settings`` so that only callers that need them open the seal.
 
     :param raw: The stored JSON blob, or ``None``.
     :returns: The decoded object, or an empty dict when ``NULL`` / empty / non-object.
@@ -784,11 +818,13 @@ class SqlAlchemyProjectStore(ProjectStore):
                 changed = True
             if client_config is not None:
                 stored_factory = stored_config.get(FACTORY_CONFIG_KEY)
-                encoded_config = encode_config(
+                full_config = (
                     client_config
                     if stored_factory is None
                     else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
                 )
+                check_plain_config_size(full_config)
+                encoded_config = encode_config(full_config)
                 if row.config != encoded_config:
                     row.config = encoded_config
                     changed = True
