@@ -1072,6 +1072,19 @@ describe("Factory files", () => {
       fireEvent.click(await screen.findByText("Relative notes"));
       expect(paths).toEqual([]);
       expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
+      // Repeating an explicit destination must override a later panel selection without remounting.
+      if (!prefix && !deploymentBase && !bounded) {
+        const card = (body: string) => screen.getByText(body).closest(".rounded-lg")!;
+        const reactivate = () =>
+          fireEvent.click(screen.getByRole("link", { name: "Same-file review" }));
+        reactivate();
+        await waitFor(() => expect(card("Target review")).toHaveClass("border-primary"));
+        fireEvent.click(screen.getByText("Linked review"));
+        expect(card("Linked review")).toHaveClass("border-primary");
+        expect(screen.getByTestId("url")).toHaveTextContent("comment=target");
+        reactivate();
+        await waitFor(() => expect(card("Target review")).toHaveClass("border-primary"));
+      }
       await select(1, 9);
       fill("File comment", "Keep the original link excerpt");
       await mode("Preview");

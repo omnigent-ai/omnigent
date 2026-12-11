@@ -243,12 +243,14 @@ function ProjectFileDialog({
   hostAccessLost = false,
   onOpenLink,
   pendingComment,
+  commentActivation,
 }: ProjectFileViewerProps & {
   navigationGuard?: { current: (() => Promise<boolean>) | null };
   projectReadRefusal?: ProjectReadRefusal;
   hostAccessLost?: boolean;
   onOpenLink?: (href: string, newTab?: boolean) => boolean;
   pendingComment?: { current: ((targetFileId: string) => boolean) | null };
+  commentActivation?: number;
 }) {
   const hostReadError = useMemo(() => new Error("Project access is unavailable."), []);
   const previousHostAccessLost = useRef(hostAccessLost);
@@ -521,6 +523,7 @@ function ProjectFileDialog({
                 }
                 onOpenLink={onOpenLink}
                 pendingComment={pendingComment}
+                commentActivation={commentActivation}
                 onRetryRead={retryRead}
                 readRecoveryPending={recovery.isPending}
                 readRecoveryRevision={
@@ -562,6 +565,7 @@ function ProjectDocumentBody({
   projectReadError,
   onOpenLink,
   pendingComment,
+  commentActivation,
   onRetryRead,
   readRecoveryPending,
   readRecoveryRevision,
@@ -579,6 +583,7 @@ function ProjectDocumentBody({
   projectReadError?: Error;
   onOpenLink?: (href: string, newTab?: boolean) => boolean;
   pendingComment?: { current: ((targetFileId: string) => boolean) | null };
+  commentActivation?: number;
   onRetryRead: () => void;
   readRecoveryPending: boolean;
   readRecoveryRevision?: number;
@@ -630,6 +635,7 @@ function ProjectDocumentBody({
       readRecoveryRevision,
       onOpenLink,
       pendingComment,
+      commentActivation,
     }),
     [
       projectId,
@@ -646,6 +652,7 @@ function ProjectDocumentBody({
       readRecoveryRevision,
       onOpenLink,
       pendingComment,
+      commentActivation,
     ],
   );
   const [search] = useSearchParams();
@@ -919,6 +926,7 @@ export function ProjectFileViewerHost({
   const opener = useRef<ProjectFileViewerProps | null>(null);
   const navigationGuard = useRef<(() => Promise<boolean>) | null>(null);
   const pendingComment = useRef<((targetFileId: string) => boolean) | null>(null);
+  const [commentActivation, setCommentActivation] = useState(0);
   useEffect(() => {
     if (closingId.current !== null) {
       if (id === closingId.current) return;
@@ -987,6 +995,12 @@ export function ProjectFileViewerHost({
       }
       if (opener.current !== request) opener.current?.onClose();
       opener.current = request;
+      if (
+        comment &&
+        fileId === displayedIdRef.current &&
+        acceptedSearch.current.get("comment") === comment
+      )
+        setCommentActivation((activation) => activation + 1);
       setSearch((current) => {
         const next = new URLSearchParams(current);
         next.set("artifact", fileId);
@@ -1097,6 +1111,7 @@ export function ProjectFileViewerHost({
       hostAccessLost={hostAccessLost}
       onOpenLink={onOpenLink}
       pendingComment={pendingComment}
+      commentActivation={commentActivation}
       initialAction={opener.current?.fileId === displayedId ? opener.current.initialAction : "view"}
       navigationGuard={navigationGuard}
       onClose={close}
