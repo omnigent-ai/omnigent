@@ -248,7 +248,11 @@ def discover_pi_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 
     from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
-    if resolve_feature_flags().enabled(Feature.PI_CLAUDE_PLUGINS):
+    # Claude plugin skills are bridged only into a managed Pi agent dir. A native
+    # session may run on Pi's own login or explicit provider args, which skip that
+    # preparation, and a native menu selection is typed into Pi as plain text. So
+    # native catalogs list only what Pi loads from the user's own agent dir.
+    if not ctx.is_native and resolve_feature_flags().enabled(Feature.PI_CLAUDE_PLUGINS):
         try:
             with tempfile.TemporaryDirectory(prefix="omnigent-pi-skills-") as tmp_dir:
                 composed_dir = _compose_claude_plugin_agent_dir(

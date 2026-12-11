@@ -271,7 +271,64 @@ def test_pi_discovery_errors_emit_warnings_without_leaking_stderr(
 def test_pi_discovery_bridges_claude_plugins_without_mutating_user_agent_dir_or_mcp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When ``pi_claude_plugins`` is enabled, discovery passes a temporary composed agent dir."""
+    """With ``pi_claude_plugins`` enabled, RPC Pi discovery composes a temporary agent dir."""
+    from omnigent.spec import pi_skill_sources
+
+    cli = _make_fake_pi_install(tmp_path / "pi-pkg")
+    home = tmp_path / "home"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    pi_agent = home / ".pi" / "agent"
+    pi_agent.mkdir(parents=True)
+    (pi_agent / "settings.json").write_text(
+        json.dumps({"skills": ["./extra-skills"]}), encoding="utf-8"
+    )
+    claude_dir = home / ".claude"
+    plugin_root = claude_dir / "plugins" / "cache" / "market" / "toolkit" / "1.0.0"
+    _write_pi_skill(plugin_root / "skills" / "review" / "SKILL.md", name="review")
+    (claude_dir / "plugins").mkdir(parents=True, exist_ok=True)
+    (claude_dir / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"plugins": {"toolkit@market": [{"installPath": str(plugin_root)}]}}),
+        encoding="utf-8",
+    )
+    (claude_dir / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"toolkit@market": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+    monkeypatch.setenv(FEATURES_ENV_VAR, "pi_claude_plugins")
+    monkeypatch.setattr(pi_skill_sources, "resolve_cli_binary", lambda _: str(cli))
+    monkeypatch.setattr(pi_skill_sources.shutil, "which", lambda _: "/usr/bin/node")
+
+    observed: dict[str, object] = {}
+
+    def fake_run(_cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        req = json.loads(str(kwargs["input"]))
+        temp_agent = Path(req["agentDir"])
+        observed["agent_dir"] = temp_agent
+        observed["settings"] = json.loads((temp_agent / "settings.json").read_text())
+        observed["has_mcp_json"] = (temp_agent / "mcp.json").exists()
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"skills": []}), stderr="")
+
+    monkeypatch.setattr(pi_skill_sources.subprocess, "run", fake_run)
+
+    resolve_harness_skills(_ctx(workspace, home, pi_agent_dir=pi_agent), "pi")
+
+    assert observed["agent_dir"] != pi_agent
+    assert not Path(observed["agent_dir"]).exists()  # temp dir cleaned up
+    assert observed["has_mcp_json"] is False
+    settings = observed["settings"]
+    assert isinstance(settings, dict)
+    assert str((plugin_root / "skills" / "review").resolve()) in settings["skills"]
+    # Original user settings.json was never modified.
+    assert json.loads((pi_agent / "settings.json").read_text()) == {"skills": ["./extra-skills"]}
+
+
+def test_pi_native_discovery_does_not_bridge_claude_plugins_into_unmanaged_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Native Pi may run unmanaged, so plugin skills it never loads are not advertised."""
     from omnigent.spec import pi_skill_sources
 
     cli = _make_fake_pi_install(tmp_path / "pi-pkg")
@@ -315,14 +372,9 @@ def test_pi_discovery_bridges_claude_plugins_without_mutating_user_agent_dir_or_
 
     resolve_harness_skills(_ctx(workspace, home, pi_agent_dir=pi_agent), "pi-native")
 
-    assert observed["agent_dir"] != pi_agent
-    assert not Path(observed["agent_dir"]).exists()  # temp dir cleaned up
-    assert observed["has_mcp_json"] is False
-    settings = observed["settings"]
-    assert isinstance(settings, dict)
-    assert str((plugin_root / "skills" / "review").resolve()) in settings["skills"]
-    # Original user settings.json was never modified.
-    assert json.loads((pi_agent / "settings.json").read_text()) == {"skills": ["./extra-skills"]}
+    assert observed["agent_dir"] == pi_agent
+    assert observed["settings"] == {"skills": ["./extra-skills"]}
+    assert not (pi_agent / "mcp.json").exists()
 
 
 @pytest.mark.skipif(not _PI_AVAILABLE, reason="requires installed Pi CLI and Node")
