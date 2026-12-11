@@ -52,18 +52,8 @@ export interface SessionWorkspaceState {
   chromeBrowserTabs?: SavedChromeBrowserTab[];
   /** The Chrome tab the host showed last. */
   shownChromeBrowserTab?: string | null;
-  /** The host's name for this generation of the session's Chrome tabs, which a Stop or restart changes. */
-  chromeBrowserTabsGeneration?: string;
   /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
   closingChromeBrowserTabs?: string[];
-  /** Pages the rail is reopening because the host lost the session's tabs, until each reopens. */
-  restoringChromeBrowserTabs?: RestoringChromeBrowserTab[];
-  /** Which of those was shown, to show again. */
-  restoringShownChromeBrowserTab?: string | null;
-  /** The host's blank tabs standing in for those pages, closed once one has reopened. */
-  replacingChromeBrowserTabs?: string[];
-  /** New tabs taken off the rail before the host answered, by request: their tabs close. */
-  cancelledChromeBrowserRequests?: string[];
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
   browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
@@ -82,23 +72,6 @@ export interface SessionWorkspaceState {
 
 /** One of the session's Chrome tabs, as the host listed it. */
 export type SavedChromeBrowserTab = ChromeBrowserTab;
-
-/** A page being reopened, with the request asking the host for it, which a reload asks again. */
-export interface RestoringChromeBrowserTab extends SavedChromeBrowserTab {
-  requestId?: string;
-}
-
-// Bounds the new tabs taken off the rail that a reload still remembers.
-const MAX_CANCELLED_CHROME_REQUESTS = 20;
-
-function cancelledRequestIds(value: unknown[]): string[] {
-  return [...new Set(value.filter(isChromeTabRequestId))].slice(-MAX_CANCELLED_CHROME_REQUESTS);
-}
-
-/** What a host accepts as a new-tab request id. */
-export function isChromeTabRequestId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
-}
 
 // Bounds what a stored Chrome tab list may hold; addresses and titles share Browser pages' limits.
 const MAX_SAVED_CHROME_TABS = 100;
@@ -121,30 +94,23 @@ function savedChromeTabTitle(title: string): string {
   return title.slice(0, MAX_BROWSER_TITLE_LENGTH);
 }
 
-function sanitizeSavedChromeBrowserTabs(value: unknown): RestoringChromeBrowserTab[] | undefined {
+function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  const tabs: RestoringChromeBrowserTab[] = [];
+  const tabs: SavedChromeBrowserTab[] = [];
   for (const raw of value.slice(0, MAX_SAVED_CHROME_TABS)) {
     if (typeof raw !== "object" || raw === null) continue;
-    const { id, title, url, requestId } = raw as Record<string, unknown>;
+    const { id, title, url } = raw as Record<string, unknown>;
     if (typeof id !== "string" || id === "" || tabs.some((tab) => tab.id === id)) continue;
     // Like Browser pages, an address that may carry a credential isn't kept, nor the title of
     // its page, which Chrome may have made from the address.
     const keepUrl = isPersistableBrowserUrl(url);
-    const tab: RestoringChromeBrowserTab = {
+    tabs.push({
       id,
       title: keepUrl && typeof title === "string" ? savedChromeTabTitle(title) : "",
       url: keepUrl ? url : "",
-    };
-    if (isChromeTabRequestId(requestId)) tab.requestId = requestId;
-    tabs.push(tab);
+    });
   }
   return tabs;
-}
-
-/** The host's tabs as saved, which carry no request. */
-function sanitizeListedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
-  return sanitizeSavedChromeBrowserTabs(value)?.map(({ id, title, url }) => ({ id, title, url }));
 }
 
 /** A browser tab's last http(s) page. */
@@ -309,32 +275,13 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (typeof record.chromeBrowserOpen === "boolean") {
     state.chromeBrowserOpen = record.chromeBrowserOpen;
   }
-  const chromeBrowserTabs = sanitizeListedChromeBrowserTabs(record.chromeBrowserTabs);
+  const chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(record.chromeBrowserTabs);
   if (chromeBrowserTabs) state.chromeBrowserTabs = chromeBrowserTabs;
   if (record.shownChromeBrowserTab === null || typeof record.shownChromeBrowserTab === "string") {
     state.shownChromeBrowserTab = record.shownChromeBrowserTab;
   }
-  if (typeof record.chromeBrowserTabsGeneration === "string") {
-    state.chromeBrowserTabsGeneration = record.chromeBrowserTabsGeneration;
-  }
   if (Array.isArray(record.closingChromeBrowserTabs)) {
     state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);
-  }
-  if (Array.isArray(record.replacingChromeBrowserTabs)) {
-    state.replacingChromeBrowserTabs = uniqueIds(record.replacingChromeBrowserTabs);
-  }
-  if (Array.isArray(record.cancelledChromeBrowserRequests)) {
-    state.cancelledChromeBrowserRequests = cancelledRequestIds(
-      record.cancelledChromeBrowserRequests,
-    );
-  }
-  const restoring = sanitizeSavedChromeBrowserTabs(record.restoringChromeBrowserTabs);
-  if (restoring) state.restoringChromeBrowserTabs = restoring;
-  if (
-    record.restoringShownChromeBrowserTab === null ||
-    typeof record.restoringShownChromeBrowserTab === "string"
-  ) {
-    state.restoringShownChromeBrowserTab = record.restoringShownChromeBrowserTab;
   }
   if (record.selectedBrowserId === null || typeof record.selectedBrowserId === "string") {
     state.selectedBrowserId = record.selectedBrowserId;
@@ -387,10 +334,7 @@ function writeStore(store: Store): boolean {
     if (
       !(error instanceof DOMException) ||
       error.name !== "QuotaExceededError" ||
-      !store.some(
-        ({ state }) =>
-          state.browserPages || state.chromeBrowserTabs || state.restoringChromeBrowserTabs,
-      )
+      !store.some(({ state }) => state.browserPages || state.chromeBrowserTabs)
     ) {
       return false;
     }
@@ -399,7 +343,6 @@ function writeStore(store: Store): boolean {
   for (const { state } of store) {
     delete state.browserPages;
     delete state.chromeBrowserTabs;
-    delete state.restoringChromeBrowserTabs;
   }
   try {
     window.localStorage.setItem(SESSION_WORKSPACE_STATE_KEY, JSON.stringify(store));
@@ -426,15 +369,7 @@ export function saveSessionWorkspaceState(
   const next = { ...prev, ...patch };
   // What the host reported goes through the same checks a read applies.
   if (patch.chromeBrowserTabs) {
-    next.chromeBrowserTabs = sanitizeListedChromeBrowserTabs(patch.chromeBrowserTabs);
-  }
-  if (patch.restoringChromeBrowserTabs) {
-    next.restoringChromeBrowserTabs = sanitizeSavedChromeBrowserTabs(
-      patch.restoringChromeBrowserTabs,
-    );
-  }
-  if (patch.cancelledChromeBrowserRequests) {
-    next.cancelledChromeBrowserRequests = cancelledRequestIds(patch.cancelledChromeBrowserRequests);
+    next.chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(patch.chromeBrowserTabs);
   }
   if (patch.closingChromeBrowserTabs) {
     next.closingChromeBrowserTabs = uniqueIds(patch.closingChromeBrowserTabs).slice(

@@ -108,22 +108,9 @@ describe("parseServerMessage", () => {
     });
     expect(
       parseServerMessage(
-        '{"type":"ready","read_only":false,"tab_controls":true,"tab_requests":true,"tabs_generation":"g1"}',
+        '{"type":"ready","read_only":false,"tab_controls":true,"tab_requests":true}',
       ),
-    ).toEqual({
-      type: "ready",
-      readOnly: false,
-      tabControls: true,
-      tabRequests: true,
-      tabsGeneration: "g1",
-    });
-    // A generation that isn't a string is no word on whether the tabs were lost.
-    expect(parseServerMessage('{"type":"ready","read_only":false,"tabs_generation":7}')).toEqual({
-      type: "ready",
-      readOnly: false,
-      tabControls: false,
-      tabRequests: false,
-    });
+    ).toEqual({ type: "ready", readOnly: false, tabControls: true, tabRequests: true });
     expect(parseServerMessage('{"type":"notice","message":"hi"}')).toEqual({
       type: "notice",
       message: "hi",

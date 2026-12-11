@@ -14,11 +14,6 @@ export interface ChromeBrowserNewTab {
   url?: string;
   /** Names the request to the host, which opens one tab for it however often it is sent. */
   requestId: string;
-  /**
-   * The user's own request, not one sent again after a reconnect: only then does a blank tab's
-   * address bar take the first keystrokes.
-   */
-  userAsked?: true;
 }
 
 const newTabs = createSessionQueue<ChromeBrowserNewTab>();
@@ -37,13 +32,8 @@ export function queueChromeBrowserNewTab(
   conversationId: string,
   url: string | undefined,
   requestId: string,
-  options: { userAsked?: boolean } = {},
 ): void {
-  newTabs.push(conversationId, {
-    ...(url !== undefined && { url }),
-    requestId,
-    ...(options.userAsked === true && { userAsked: true as const }),
-  });
+  newTabs.push(conversationId, { ...(url !== undefined && { url }), requestId });
 }
 
 /** The new tabs waiting for the session's pane, oldest first, removed from the queue. */
@@ -84,13 +74,8 @@ export interface ChromeBrowserTabsReport {
    * leaves the rail one Chrome browser tab.
    */
   tabControls: boolean;
-  /** The first report of a connection, when the host may have lost the session's tabs. */
+  /** The first report of a connection, which can't answer what an earlier one was asked. */
   firstOfConnection: boolean;
-  /**
-   * The host's name for this generation of the session's tabs, the same on every connection until it
-   * loses them, as on a Stop or a Chrome restart; tabs gone under the same name were closed.
-   */
-  tabsGeneration?: string;
   /** How the session's new-tab requests ended, the only word the rail takes on them. */
   requests: TabRequestAnswers;
   /** A tab action the host couldn't carry out. */

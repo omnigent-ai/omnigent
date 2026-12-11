@@ -257,8 +257,6 @@ interface RailConnection {
    * by its request id. An older host gets one rail tab, and the pane's dropdown.
    */
   railTabs: boolean;
-  /** The host's name for this generation of the session's tabs. */
-  tabsGeneration?: string;
   /**
    * Whether this connection has sent the session's state. Until then the pane's state is the
    * last connection's, which may list tabs the host has since lost.
@@ -411,7 +409,6 @@ export function ChromeBrowserPane({
       shownTabId: state.tabId,
       tabControls: rail.railTabs,
       firstOfConnection,
-      ...(rail.tabsGeneration !== undefined && { tabsGeneration: rail.tabsGeneration }),
       requests: state.requests ?? { opened: {}, failed: [] },
       ...(failed && { failed }),
     });
@@ -449,13 +446,12 @@ export function ChromeBrowserPane({
       rail.pickSent = picked;
       send({ type: "select_tab", id: picked });
     }
-    for (const { url, requestId, userAsked } of takeChromeBrowserNewTabs(sessionRef.current)) {
+    for (const { url, requestId } of takeChromeBrowserNewTabs(sessionRef.current)) {
       userActionsRef.current += 1;
       send({ type: "new_tab", ...(url !== undefined && { url }), request_id: requestId });
       onNewTabSentRef.current?.(requestId);
-      // As in a new browser tab, the address bar takes the first keystrokes; a request sent
-      // again after a reconnect leaves focus, and any address being typed, where they are.
-      if (url === undefined && userAsked === true && activeRef.current) {
+      // As in a new browser tab, the address bar takes the first keystrokes.
+      if (url === undefined && activeRef.current) {
         setAddress("");
         addressBarRef.current?.focus();
       }
@@ -672,7 +668,6 @@ export function ChromeBrowserPane({
           setTabControls(railTabs);
           railRef.current.ready = true;
           railRef.current.railTabs = railTabs;
-          railRef.current.tabsGeneration = message.tabsGeneration;
           // The profile was reset on connect; the runner may have reported it before ready.
           sendViewport();
           liveRef.current = !message.readOnly;

@@ -45,13 +45,10 @@ from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserState,
-    ChromeTabRequestsFile,
     chrome_browser_dir,
-    forget_tab_requests,
     read_state,
     state_file_path,
     update_state,
-    update_tab_requests,
 )
 
 _logger = logging.getLogger(__name__)
@@ -661,7 +658,8 @@ class ChromeBrowserHost:
         runner that last showed its tabs, such as one ``/clear`` continued it on.
         Pop-ups an ended session's tabs opened while nobody watched close too.
         Each tab stays unclaimable until Chrome confirms its close; one that
-        fails stays queued and is retried on the next stop.
+        fails stays queued and is retried on the next stop. The tabs close even
+        when the state file can't be written: nothing would close them later.
 
         :param runner_id: The stopped runner.
         :param launches: Session id -> the runner launched for it last, among the
@@ -670,23 +668,9 @@ class ChromeBrowserHost:
         pages = await self._list_pages()
         closing: list[str] = []
 
-        def ended(state: ChromeBrowserState) -> list[str]:
-            current = {**state.session_runners, **launches}
-            return [session for session, runner in current.items() if runner == runner_id]
-
-        # Their requests' answers go first, with their tabs to follow, so a request asked again
-        # opens a tab again. The other order could fail between the two, leaving tabs marked
-        # closing, which no session may claim, while answers still name them.
-        stopping = ended(await asyncio.to_thread(read_state, self._state_file))
-
-        def forget_requests(requests: ChromeTabRequestsFile) -> None:
-            for session in stopping:
-                requests.sessions.pop(session, None)
-
-        await asyncio.to_thread(update_tab_requests, self._state_file, forget_requests)
-
         def mark(state: ChromeBrowserState) -> None:
-            for session in ended(state):
+            current = {**state.session_runners, **launches}
+            for session in [s for s, runner in current.items() if runner == runner_id]:
                 state.session_runners.pop(session, None)
                 for target_id in state.tabs.pop(session, []):
                     if target_id not in state.closing_tabs:
@@ -706,7 +690,15 @@ class ChromeBrowserHost:
                         progressed = True
             closing.extend(state.closing_tabs)
 
-        await asyncio.to_thread(update_state, self._state_file, mark)
+        try:
+            await asyncio.to_thread(update_state, self._state_file, mark)
+        except Exception:  # The tabs still close, from the file as it reads now.
+            _logger.warning(
+                "Could not record the stopped session's Chrome tabs; closing them anyway",
+                exc_info=True,
+            )
+            closing.clear()
+            mark(await asyncio.to_thread(read_state, self._state_file))
         if not closing or self._port is None:
             return
         closed = await self._close_targets(closing)
@@ -714,7 +706,10 @@ class ChromeBrowserHost:
         def forget(state: ChromeBrowserState) -> None:
             state.closing_tabs = [tab for tab in state.closing_tabs if tab not in closed]
 
-        await asyncio.to_thread(update_state, self._state_file, forget)
+        try:
+            await asyncio.to_thread(update_state, self._state_file, forget)
+        except Exception:  # A session's next claim drops tabs Chrome no longer has.
+            _logger.warning("Could not record the closed Chrome tabs", exc_info=True)
 
     async def _list_pages(self) -> list[Mapping[str, object]]:
         """Chrome's pages with their openers; empty when Chrome doesn't answer."""
@@ -899,8 +894,6 @@ class ChromeBrowserHost:
             state.tabs = {}
             state.closing_tabs = []
 
-        # The requests' answers name the old tabs too.
-        forget_tab_requests(self._state_file)
         return update_state(self._state_file, forget)
 
     def _record_launched(self) -> None:

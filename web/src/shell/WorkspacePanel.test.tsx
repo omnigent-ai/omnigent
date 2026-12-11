@@ -1497,9 +1497,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     // Asked again, twice, before the host has listed its tabs: one new tab, shown meanwhile.
     await openNewChromeBrowser();
     await openNewChromeBrowser();
-    expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
-      { requestId: expect.any(String), userAsked: true },
-    ]);
+    expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
     expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(1);
   });
 
@@ -1717,7 +1715,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
 
       // Asked twice before the host answered: one new tab.
       const asked = takeChromeBrowserNewTabs("conv_ws");
-      expect(asked).toEqual([{ requestId: expect.any(String), userAsked: true }]);
+      expect(asked).toEqual([{ requestId: expect.any(String) }]);
       const tabs = screen.getAllByRole("tab", { name: "New tab" });
       expect(tabs).toHaveLength(2);
       expect(tabs[1]).toHaveAttribute("aria-selected", "true");
@@ -1786,6 +1784,48 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
       expect(await screen.findByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
       expect(takeChromeBrowserLink("conv_ws")).toBe("https://wiki.example.com/page");
+    });
+
+    it.each([
+      ["opens it", true],
+      ["can't open it", false],
+    ])("opens a link as a new Chrome tab when the host lists its tabs, and %s", (_case, opens) => {
+      const docs = [{ id: "t1", title: "Docs", url: "https://docs.example.org/" }];
+      writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true, chromeBrowserTabs: docs });
+      renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+
+      act(() => {
+        openLinkInChromeBrowser("conv_ws", "https://wiki.example.com/page");
+      });
+
+      // Asked of the host as a tab of its own, so no switch between tabs can hide the page.
+      const [asked] = takeChromeBrowserNewTabs("conv_ws");
+      expect(asked).toEqual({
+        url: "https://wiki.example.com/page",
+        requestId: expect.any(String),
+      });
+      expect(takeChromeBrowserLink("conv_ws")).toBeNull();
+      const wiki = { id: "w1", title: "Wiki", url: "https://wiki.example.com/page" };
+      act(() => {
+        chromePane.props?.onTabsChange?.({
+          tabs: opens ? [...docs, wiki] : docs,
+          shownTabId: "t1",
+          tabControls: true,
+          firstOfConnection: false,
+          requests: opens
+            ? { opened: { [asked.requestId]: "w1" }, failed: [] }
+            : { opened: {}, failed: [asked.requestId] },
+        });
+      });
+
+      if (opens) {
+        expect(chromePane.props?.pickedTabId).toBe("w1");
+        expect(screen.getByRole("tab", { name: "Wiki" })).toHaveAttribute("aria-selected", "true");
+        expect(takeChromeBrowserLink("conv_ws")).toBeNull();
+      } else {
+        // The pane takes it instead: the tab on screen, or another browser.
+        expect(takeChromeBrowserLink("conv_ws")).toBe("https://wiki.example.com/page");
+      }
     });
 
     it("leaves a link to another browser where the viewer can't have the tab", () => {
@@ -3366,9 +3406,7 @@ describe("WorkspacePanel desktop menu commands", () => {
 
       // Pressed again, it asks for a new tab, shown in the rail meanwhile.
       act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
-      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
-        { requestId: expect.any(String), userAsked: true },
-      ]);
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
     } finally {
       cachedInfo.value = null;
@@ -3755,7 +3793,7 @@ describe("WorkspacePanel desktop menu commands", () => {
         act(() => closeTool(chromeBrowserDesignTabId("conv_ws")));
         act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
         expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
-          { url: "https://example.org/guide", requestId: expect.any(String), userAsked: true },
+          { url: "https://example.org/guide", requestId: expect.any(String) },
         ]);
       });
     });
@@ -3785,7 +3823,7 @@ describe("WorkspacePanel desktop menu commands", () => {
       fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
       act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
       expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
-        { url: "https://example.org/guide", requestId: expect.any(String), userAsked: true },
+        { url: "https://example.org/guide", requestId: expect.any(String) },
       ]);
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
     });
@@ -3803,9 +3841,7 @@ describe("WorkspacePanel desktop menu commands", () => {
       fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
       act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
       const asked = takeChromeBrowserNewTabs("conv_switch");
-      expect(asked).toEqual([
-        { url: "https://example.org/guide", requestId: expect.any(String), userAsked: true },
-      ]);
+      expect(asked).toEqual([{ url: "https://example.org/guide", requestId: expect.any(String) }]);
 
       rerender({ conversationId: "conv_other" });
       rerender({ conversationId: "conv_switch" });
@@ -3884,9 +3920,7 @@ describe("WorkspacePanel desktop menu commands", () => {
       takeChromeBrowserNewTabs("conv_reopen");
       reopen();
       const asked = takeChromeBrowserNewTabs("conv_reopen");
-      expect(asked).toEqual([
-        { url: "https://example.org/guide", requestId: expect.any(String), userAsked: true },
-      ]);
+      expect(asked).toEqual([{ url: "https://example.org/guide", requestId: expect.any(String) }]);
       const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
       // The pane sends it, and the host then says it opened it.
       act(() => chromePane.props?.onNewTabSent?.(asked[0].requestId));

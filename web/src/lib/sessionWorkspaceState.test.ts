@@ -84,124 +84,85 @@ describe("sessionWorkspaceState", () => {
     });
   });
 
-  it("keeps a bounded list of well-formed cancelled Chrome tab requests", () => {
-    writeSessionWorkspaceState("conv_chrome_cancelled", {
-      cancelledChromeBrowserRequests: [
-        ...Array.from({ length: 30 }, (_, index) => `x${index}`),
-        "not an id!",
-        "x29",
-        "r1",
+  it("keeps no Chrome tab address that may carry a credential, on write as on read", () => {
+    const field = "chromeBrowserTabs";
+    writeSessionWorkspaceState("conv_chrome_write", {
+      [field]: [
+        { id: "t1", title: "Docs", url: "https://example.com/docs" },
+        { id: "t2", title: "Signed in", url: "https://example.com/callback?access_token=x" },
+        { id: "t3", title: "Session", url: "https://example.com/app;jsessionid=abc" },
+        {
+          id: "t5",
+          title: "https://example.com/callback?code=synthetic",
+          url: "https://example.com/callback?code=synthetic",
+        },
+        { id: "t6", title: "https://example.org/plain", url: "https://example.org/plain" },
+        // An ordinary title with a colon, and a credential-bearing address as the title of a
+        // page whose own address is kept.
+        { id: "t8", title: "Re: meeting notes", url: "https://example.org/mail" },
+        { id: "t9", title: "example.com/cb?access_token=x", url: "https://example.org/safe" },
+        // A scheme-less address as the title of a page whose address isn't kept.
+        {
+          id: "t7",
+          title: "example.com/cb?access_token=x",
+          url: "https://example.com/cb?access_token=x",
+        },
+        { id: "t4", title: "about:blank", url: "about:blank" },
+        // A web address with spaces, as Chrome shows a query's, is checked all the same.
+        {
+          id: "t10",
+          title: "https://example.com/cb?q=a b&access_token=x",
+          url: "https://example.org/safe",
+        },
+        ...Array.from({ length: 120 }, (_, index) => ({
+          id: `extra-${index}`,
+          title: "",
+          url: "https://example.org/",
+        })),
       ],
     });
 
-    const kept = readSessionWorkspaceState("conv_chrome_cancelled").cancelledChromeBrowserRequests;
-    // The most recent ones, without repeats or ids no host takes.
-    expect(kept).toEqual([...Array.from({ length: 19 }, (_, index) => `x${index + 11}`), "r1"]);
-  });
-
-  it("keeps the request of a Chrome page being reopened, and only a well-formed one", () => {
-    writeSessionWorkspaceState("conv_chrome_requests", {
-      chromeBrowserTabs: [
-        { id: "t1", title: "Docs", url: "https://example.com/", requestId: "r1" } as never,
-      ],
-      restoringChromeBrowserTabs: [
-        { id: "t1", title: "Docs", url: "https://example.com/", requestId: "r1" },
-        { id: "t2", title: "Guide", url: "https://example.org/", requestId: "not an id!" },
-      ],
-    });
-
-    const state = readSessionWorkspaceState("conv_chrome_requests");
-    expect(state.restoringChromeBrowserTabs).toEqual([
-      { id: "t1", title: "Docs", url: "https://example.com/", requestId: "r1" },
-      { id: "t2", title: "Guide", url: "https://example.org/" },
+    const tabs = readSessionWorkspaceState("conv_chrome_write")[field] ?? [];
+    const saved = (id: string) => {
+      const tab = tabs.find((each) => each.id === id);
+      return tab && [tab.title, tab.url];
+    };
+    expect(["t1", "t2", "t3", "t5", "t6", "t7", "t4"].map(saved)).toEqual([
+      ["Docs", "https://example.com/docs"],
+      ["", ""],
+      ["", ""],
+      // Chrome titles an untitled page with its address; such a title is kept only if safe.
+      ["", ""],
+      ["https://example.org/plain", "https://example.org/plain"],
+      ["", ""],
+      ["", ""],
     ]);
-    // The host's own list carries none.
-    expect(state.chromeBrowserTabs).toEqual([
-      { id: "t1", title: "Docs", url: "https://example.com/" },
+    expect(saved("t8")).toEqual(["Re: meeting notes", "https://example.org/mail"]);
+    expect(saved("t9")).toEqual(["", "https://example.org/safe"]);
+    expect(saved("t10")).toEqual(["", "https://example.org/safe"]);
+    expect(tabs).toHaveLength(100);
+    const stored = localStorage.getItem(STORAGE_KEY) ?? "";
+    // An unsafe address already in storage is dropped on read too.
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: "conv_chrome_seeded",
+          state: {
+            [field]: [
+              { id: "s1", title: "Callback", url: "https://example.com/cb?access_token=x" },
+            ],
+          },
+        },
+      ]),
+    );
+    expect(readSessionWorkspaceState("conv_chrome_seeded")[field]).toEqual([
+      { id: "s1", title: "", url: "" },
     ]);
+    expect(stored).not.toContain("access_token");
+    expect(stored).not.toContain("jsessionid");
+    expect(stored).not.toContain("code=synthetic");
   });
-
-  it.each(["chromeBrowserTabs", "restoringChromeBrowserTabs"] as const)(
-    "keeps no Chrome tab address that may carry a credential in %s, on write as on read",
-    (field) => {
-      writeSessionWorkspaceState("conv_chrome_write", {
-        [field]: [
-          { id: "t1", title: "Docs", url: "https://example.com/docs" },
-          { id: "t2", title: "Signed in", url: "https://example.com/callback?access_token=x" },
-          { id: "t3", title: "Session", url: "https://example.com/app;jsessionid=abc" },
-          {
-            id: "t5",
-            title: "https://example.com/callback?code=synthetic",
-            url: "https://example.com/callback?code=synthetic",
-          },
-          { id: "t6", title: "https://example.org/plain", url: "https://example.org/plain" },
-          // An ordinary title with a colon, and a credential-bearing address as the title of a
-          // page whose own address is kept.
-          { id: "t8", title: "Re: meeting notes", url: "https://example.org/mail" },
-          { id: "t9", title: "example.com/cb?access_token=x", url: "https://example.org/safe" },
-          // A scheme-less address as the title of a page whose address isn't kept.
-          {
-            id: "t7",
-            title: "example.com/cb?access_token=x",
-            url: "https://example.com/cb?access_token=x",
-          },
-          { id: "t4", title: "about:blank", url: "about:blank" },
-          // A web address with spaces, as Chrome shows a query's, is checked all the same.
-          {
-            id: "t10",
-            title: "https://example.com/cb?q=a b&access_token=x",
-            url: "https://example.org/safe",
-          },
-          ...Array.from({ length: 120 }, (_, index) => ({
-            id: `extra-${index}`,
-            title: "",
-            url: "https://example.org/",
-          })),
-        ],
-      });
-
-      const tabs = readSessionWorkspaceState("conv_chrome_write")[field] ?? [];
-      const saved = (id: string) => {
-        const tab = tabs.find((each) => each.id === id);
-        return tab && [tab.title, tab.url];
-      };
-      expect(["t1", "t2", "t3", "t5", "t6", "t7", "t4"].map(saved)).toEqual([
-        ["Docs", "https://example.com/docs"],
-        ["", ""],
-        ["", ""],
-        // Chrome titles an untitled page with its address; such a title is kept only if safe.
-        ["", ""],
-        ["https://example.org/plain", "https://example.org/plain"],
-        ["", ""],
-        ["", ""],
-      ]);
-      expect(saved("t8")).toEqual(["Re: meeting notes", "https://example.org/mail"]);
-      expect(saved("t9")).toEqual(["", "https://example.org/safe"]);
-      expect(saved("t10")).toEqual(["", "https://example.org/safe"]);
-      expect(tabs).toHaveLength(100);
-      const stored = localStorage.getItem(STORAGE_KEY) ?? "";
-      // An unsafe address already in storage is dropped on read too.
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify([
-          {
-            id: "conv_chrome_seeded",
-            state: {
-              [field]: [
-                { id: "s1", title: "Callback", url: "https://example.com/cb?access_token=x" },
-              ],
-            },
-          },
-        ]),
-      );
-      expect(readSessionWorkspaceState("conv_chrome_seeded")[field]).toEqual([
-        { id: "s1", title: "", url: "" },
-      ]);
-      expect(stored).not.toContain("access_token");
-      expect(stored).not.toContain("jsessionid");
-      expect(stored).not.toContain("code=synthetic");
-    },
-  );
 
   it("remembers a selected GitHub tab", () => {
     writeSessionWorkspaceState("conv_github", { rightRailTab: "github" });
@@ -357,7 +318,6 @@ describe("sessionWorkspaceState", () => {
     writeSessionWorkspaceState("conv_c", {
       open: true,
       chromeBrowserTabs: [chromePage],
-      restoringChromeBrowserTabs: [chromePage],
     });
     const setItem = Storage.prototype.setItem;
     // Simulate a quota that fits the workspace settings, but not the page metadata.
@@ -381,7 +341,6 @@ describe("sessionWorkspaceState", () => {
     writeSessionWorkspaceState("conv_c", {
       open: true,
       chromeBrowserTabs: [chromePage],
-      restoringChromeBrowserTabs: [chromePage],
     });
     const setItem = Storage.prototype.setItem;
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
@@ -401,7 +360,6 @@ describe("sessionWorkspaceState", () => {
         open: true,
         browserPages: { tab: { url: "https://docs.example/", owner: "user-a" } },
         chromeBrowserTabs: [chromePage],
-        restoringChromeBrowserTabs: [chromePage],
       };
       writeSessionWorkspaceState("conv_a", state);
       vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {

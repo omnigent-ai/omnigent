@@ -24,10 +24,10 @@ import psutil
 import pytest
 import yaml
 from click.testing import CliRunner
-from filelock import FileLock
 
 from omnigent.cli import cli as cli_group
 from omnigent.cli_diagnostics import suppresses_recovery_hint
+from omnigent.host import chrome_browser_host as chrome_browser_host_module
 from omnigent.host.chrome_browser_host import (
     ChromeBrowserHost,
     ChromeBrowserInUseError,
@@ -41,7 +41,6 @@ from omnigent.host.chrome_browser_host import (
 )
 from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
 from omnigent.process_logging import DATA_DIR_ENV_VAR
-from omnigent.runner import chrome_browser_state
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
     WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
@@ -54,12 +53,9 @@ from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserSetup,
     ChromeBrowserState,
-    ChromeTabRequests,
     read_state,
-    read_tab_requests,
     state_file_path,
     update_state,
-    update_tab_requests,
 )
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
@@ -145,8 +141,6 @@ async def test_a_crashed_chrome_restarts_on_the_same_address_and_the_runner_reat
     bridge = await _bridge(viewer, host, "session-a")
     await poll_until_async(lambda: viewer.of_type("state"))
     first_tab = viewer.of_type("state")[-1]["tab_id"]
-    viewer.say(type="new_tab", request_id="r1")
-    await poll_until_async(lambda: read_tab_requests(host.state_file).sessions)
 
     os.kill(first_pid, signal.SIGKILL)
 
@@ -155,10 +149,8 @@ async def test_a_crashed_chrome_restarts_on_the_same_address_and_the_runner_reat
     await poll_until_async(lambda: host.pid not in {None, first_pid}, timeout_s=15)
     assert host.cdp_url == address
     assert await _answers(address)
-    # The old Chrome's tab ids are dropped, with the requests they answered, and the session
-    # gets a tab in the new one.
+    # The old Chrome's tab ids are dropped, and the session gets a tab in the new one.
     assert read_state(host.state_file).tabs == {}
-    assert read_tab_requests(host.state_file).sessions == {}
     viewer = _FakeViewer()
     bridge = await _bridge(viewer, host, "session-a")
     await poll_until_async(lambda: viewer.of_type("state"))
@@ -403,39 +395,6 @@ async def test_holding_for_setup_stops_chrome_until_it_is_released(
     assert await _answers(host.cdp_url)
 
 
-async def test_stopping_drops_a_sessions_answers_before_giving_up_its_tabs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    host = _new_host(tmp_path)
-    update_state(
-        host.state_file,
-        lambda state: (
-            state.tabs.update({"session-a": ["TAB1"]}),
-            state.session_runners.update({"session-a": "runner-a"}),
-        ),
-    )
-    update_tab_requests(
-        host.state_file,
-        lambda requests: requests.sessions.update(
-            {"session-a": ChromeTabRequests().with_answer("r1", "TAB1")}
-        ),
-    )
-
-    # Another writer holds the state file's lock past the wait; the request file is free.
-    monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 0.1)
-    held = FileLock(str(host.state_file) + ".lock")
-    held.acquire()
-    try:
-        with pytest.raises(TimeoutError):
-            await host.close_runner_tabs("runner-a", {"session-a": "runner-a"})
-    finally:
-        held.release()
-
-    # The tabs stay the session's, to claim and close later; no answer names them any more.
-    assert read_state(host.state_file).tabs == {"session-a": ["TAB1"]}
-    assert read_tab_requests(host.state_file).sessions == {}
-
-
 async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -> None:
     await host.start()
     assert await host.wait_until_launched(timeout=15)
@@ -446,22 +405,10 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
         await poll_until_async(lambda viewer=viewer: viewer.of_type("state"))
     tabs = read_state(host.state_file).tabs
     assert set(tabs) == {"session-a", "session-b"}
-    for viewer in viewers.values():
-        viewer.say(type="new_tab", request_id="r1")
-    await poll_until_async(
-        lambda: all(
-            read_tab_requests(host.state_file)
-            .sessions.get(name, ChromeTabRequests())
-            .answered("r1")
-            for name in viewers
-        )
-    )
 
     await host.close_runner_tabs("runner-a", {"session-a": "runner-a", "session-b": "runner-b"})
 
     assert set(read_state(host.state_file).tabs) == {"session-b"}
-    # Its requests went with its tabs, so one asked again opens a tab again.
-    assert set(read_tab_requests(host.state_file).sessions) == {"session-b"}
     assert read_state(host.state_file).closing_tabs == []
     async with httpx.AsyncClient(trust_env=False) as client:
         listed = (
@@ -475,6 +422,39 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
     async with httpx.AsyncClient(trust_env=False) as client:
         kept = (await client.get(f"{host.cdp_url}/json/close/{tabs['session-b'][0]}")).status_code
     assert kept == 200, "session-b's tab should still be open"
+
+
+async def test_stopping_closes_a_sessions_tabs_though_the_state_file_cant_be_written(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    viewers = {name: _FakeViewer() for name in ("session-a", "session-b")}
+    bridges = []
+    for name, viewer in viewers.items():
+        bridges.append(await _bridge(viewer, host, name))
+        await poll_until_async(lambda viewer=viewer: viewer.of_type("state"))
+    tabs = read_state(host.state_file).tabs
+
+    def locked(*_args: object, **_kwargs: object) -> None:
+        raise TimeoutError("another writer holds the state file")
+
+    # Every write the host tries, as with another writer holding the file's lock.
+    monkeypatch.setattr(chrome_browser_host_module, "update_state", locked)
+    await host.close_runner_tabs("runner-a", {"session-a": "runner-a", "session-b": "runner-b"})
+
+    async with httpx.AsyncClient(trust_env=False) as client:
+        stopped = (
+            await client.get(f"{host.cdp_url}/json/close/{tabs['session-a'][0]}")
+        ).status_code
+    assert stopped == 404, "the stopped session's tab should already be closed"
+    for viewer in viewers.values():
+        viewer.disconnect()
+    for bridge in bridges:
+        await asyncio.wait_for(bridge, timeout=5)
+    async with httpx.AsyncClient(trust_env=False) as client:
+        kept = (await client.get(f"{host.cdp_url}/json/close/{tabs['session-b'][0]}")).status_code
+    assert kept == 200, "the other session's tab should still be open"
 
 
 async def test_a_closing_tab_stays_unclaimable_until_chrome_closes_it(

@@ -20,12 +20,11 @@ Wire protocol, viewer side:
 ``ready`` carries ``tab_controls: true`` so a viewer knows this runner opens and
 closes tabs; an older runner omits it and ignores those messages.
 
-A ``new_tab`` may carry a ``request_id``. The runner records how each such request
-ended, for the session, and lists them in ``ready`` and every ``state``:
-``opened_requests`` maps a request id to the tab it opened, ``failed_requests``
-lists the ones no tab opened for. A request asked again with the same id opens no
-second tab, so a viewer that lost its connection before hearing the answer just
-asks again. ``ready`` carries ``tab_requests: true`` once a runner does this.
+A ``new_tab`` may carry a ``request_id``. The runner says how each such request
+ended in every later ``state`` of the same connection: ``opened_requests`` maps a
+request id to the tab it opened, ``failed_requests`` lists the ones no tab opened
+for. A request asked again on the connection opens no second tab. ``ready``
+carries ``tab_requests: true`` once a runner does this.
 
 A read-only viewer gets frames and state. Of what it sends, only ``frame_ack``
 and ``resize`` are used, and its ``resize`` only caps its own frames, never the
@@ -75,14 +74,9 @@ from omnigent.runner.chrome_browser_state import (
     CLOSING_TAB_OWNER,
     SETUP_RUNNING,
     ChromeBrowserState,
-    ChromeTabRequests,
-    ChromeTabRequestsFile,
     host_chrome_turned_off,
     read_state,
-    read_tab_requests,
-    tab_requests_path,
     update_state,
-    update_tab_requests,
 )
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 
@@ -151,7 +145,9 @@ _WEB_ADDRESSES_ONLY: Final[str] = "Only http and https addresses can be opened."
 # Viewer messages whose failure notice names the action, so a viewer can tell it apart.
 _TAB_ACTIONS: Final[frozenset[str]] = frozenset({"select_tab", "new_tab", "close_tab"})
 _REQUEST_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,64}")
-# Sessions whose new-tab answers this runner keeps when the host doesn't own Chrome.
+# New-tab answers a connection keeps; its viewer asks for a handful at a time.
+_MAX_REQUEST_ANSWERS: Final[int] = 100
+# Sessions whose last shown tab this runner keeps for their next connection.
 _MAX_REMEMBERED_SESSIONS: Final[int] = 200
 # Viewer input an agent action would interleave with; resize and tab picks still go through.
 _AGENT_EXCLUSIVE_CONTROLS: Final[frozenset[str]] = frozenset(
@@ -162,6 +158,9 @@ _AGENT_BUSY_NOTICE_INTERVAL_S: Final[float] = 3.0
 
 # Per session, the tab its viewer shows now, so the agent acts where the user looks.
 _shown_tabs: dict[str, str] = {}
+# Per session, the tab a viewer showed last, kept once its viewers leave: the next connection
+# shows it again, rather than whichever tab Chrome lists first.
+_last_shown_tabs: dict[str, str] = {}
 # Tabs an agent action is driving right now, and how many actions are driving each.
 _agent_busy_tabs: dict[str, int] = {}
 
@@ -197,6 +196,10 @@ def _show_tab(session_id: str, viewer: ChromeBrowserSession, target_id: str) -> 
         viewers.remove(viewer)
     viewers.append(viewer)
     _shown_tabs[session_id] = target_id
+    _last_shown_tabs.pop(session_id, None)
+    _last_shown_tabs[session_id] = target_id
+    while len(_last_shown_tabs) > _MAX_REMEMBERED_SESSIONS:
+        del _last_shown_tabs[next(iter(_last_shown_tabs))]
 
 
 def _leave_session(session_id: str, viewer: ChromeBrowserSession) -> None:
@@ -264,74 +267,6 @@ def _request_id(value: object) -> str | None:
     return value if isinstance(value, str) and _REQUEST_ID.fullmatch(value) else None
 
 
-class TabRequestLedger(Protocol):
-    """Where a session's answered new-tab requests are kept, across its viewers' connections."""
-
-    @property
-    def scope(self) -> str:
-        """The session, and Chrome, the requests are for."""
-        ...
-
-    async def read(self) -> ChromeTabRequests: ...
-
-    async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
-        """Record that *request_id* opened *tab_id*, or failed when it is None."""
-        ...
-
-    async def generation(self) -> str | None:
-        """The session's tabs' generation, named (and so written) now if it has none; see
-        ChromeTabRequests."""
-        ...
-
-
-class MemoryTabRequests:
-    """Answered requests kept by this runner, when the host doesn't own Chrome."""
-
-    def __init__(self, scope: str = "") -> None:
-        self._scope = scope
-        self._requests = ChromeTabRequests()
-
-    @property
-    def scope(self) -> str:
-        return self._scope
-
-    async def read(self) -> ChromeTabRequests:
-        return self._requests
-
-    async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
-        self._requests = self._requests.with_answer(request_id, tab_id)
-        return self._requests
-
-    async def generation(self) -> str | None:
-        self._requests = self._requests.with_generation()
-        return self._requests.generation
-
-
-# Kept across a session's connections, as a viewer asks again after a lost one.
-_remembered_tab_requests: dict[str, MemoryTabRequests] = {}
-# Requests being carried out by this runner, by ledger scope, each set once it ends: one asked
-# again meanwhile, as on a reconnect, waits for it, then answers or opens it itself.
-_tab_requests_in_flight: dict[tuple[str, str], asyncio.Event] = {}
-# Answers this runner couldn't record, by ledger scope, kept and tried again so a retry of the
-# request still finds them.
-_unrecorded_tab_requests: dict[str, ChromeTabRequests] = {}
-
-
-def remembered_tab_requests(session_id: str | None, browser_url: str) -> MemoryTabRequests:
-    """The answered requests this runner keeps for *session_id* in the Chrome at *browser_url*.
-
-    The browser endpoint names one run of Chrome, so a restarted Chrome, whose tabs are all new,
-    starts with no answers, as host-owned Chrome's do.
-    """
-    scope = f"{browser_url}\n{session_id or ''}"
-    ledger = _remembered_tab_requests.pop(scope, None) or MemoryTabRequests(scope)
-    # Most recently used last, so the oldest session is the one forgotten.
-    _remembered_tab_requests[scope] = ledger
-    while len(_remembered_tab_requests) > _MAX_REMEMBERED_SESSIONS:
-        del _remembered_tab_requests[next(iter(_remembered_tab_requests))]
-    return ledger
-
-
 class ViewerSocket(Protocol):
     """The part of a FastAPI ``WebSocket`` the bridge uses."""
 
@@ -374,9 +309,6 @@ class TabOwnership:
     state_file: Path
     # The runner showing the tabs, so the host can close them when it stops.
     runner_id: str | None = None
-    # The request file as last read, with its signature: viewers reread it every couple of
-    # seconds, and it changes far less often.
-    _requests_seen: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     async def recorded(self) -> set[str]:
         """The tabs recorded for this session right now."""
@@ -477,83 +409,6 @@ class TabOwnership:
                 del state.tabs[self.session_id]
 
         await asyncio.to_thread(update_state, self.state_file, change)
-
-    @property
-    def scope(self) -> str:
-        return self.session_id
-
-    async def read(self) -> ChromeTabRequests:
-        """This session's answered new-tab requests, as recorded beside the state file."""
-        requests = await asyncio.to_thread(self._read_requests_file)
-        return requests.sessions.get(self.session_id, ChromeTabRequests())
-
-    def _read_requests_file(self) -> ChromeTabRequestsFile:
-        path = tab_requests_path(self.state_file)
-        try:
-            stat = path.stat()
-            # Writes replace the file, so a new one has a new inode as well as a new time.
-            signature: tuple[int, int, int] | None = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
-        except FileNotFoundError:
-            signature = None
-        except OSError as error:
-            return self._last_good_requests(error)
-        seen = self._requests_seen
-        if "file" in seen and seen.get("signature") == signature:
-            return seen["file"]
-        try:
-            requests = read_tab_requests(self.state_file)
-        except OSError as error:
-            # Not kept under this signature, so the next read tries the file again.
-            return self._last_good_requests(error)
-        seen.update(signature=signature, file=requests)
-        return requests
-
-    def _last_good_requests(self, error: OSError) -> ChromeTabRequestsFile:
-        """The request file as last read, while a passing filesystem *error* hides it.
-
-        Never none in its place, which would open a request's tab a second time.
-
-        :raises OSError: *error*, when nothing has been read yet.
-        """
-        if "file" in self._requests_seen:
-            return self._requests_seen["file"]
-        raise error
-
-    async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
-        """Record how *request_id* ended; returns the session's requests."""
-        recorded = ChromeTabRequests()
-
-        def change(requests: ChromeTabRequestsFile) -> None:
-            nonlocal recorded
-            previous = requests.sessions.get(self.session_id, ChromeTabRequests())
-            recorded = previous.with_answer(request_id, tab_id)
-            requests.sessions[self.session_id] = recorded
-            requests.keep_recent_sessions()
-
-        self._wrote(await asyncio.to_thread(update_tab_requests, self.state_file, change))
-        return recorded
-
-    async def generation(self) -> str | None:
-        """This session's tabs' generation, as recorded beside the state file."""
-        # Named once per generation and read on every connection, so read without the lock.
-        known = (await self.read()).generation
-        if known is not None:
-            return known
-
-        def change(requests: ChromeTabRequestsFile) -> None:
-            # Another connection may have named it since the read.
-            previous = requests.sessions.get(self.session_id, ChromeTabRequests())
-            requests.sessions[self.session_id] = previous.with_generation()
-            requests.keep_recent_sessions()
-
-        written = await asyncio.to_thread(update_tab_requests, self.state_file, change)
-        self._wrote(written)
-        return written.sessions.get(self.session_id, ChromeTabRequests()).generation
-
-    def _wrote(self, requests: ChromeTabRequestsFile) -> None:
-        """Keep what was just written as the request file last read, should the file then be
-        hidden; its signature is left unknown, so the next read still looks at the file."""
-        self._requests_seen.update(signature=object(), file=requests)
 
     async def launch_error(self) -> str | None:
         """Why the host couldn't start Chrome, if it said."""
@@ -928,7 +783,6 @@ class ChromeBrowserSession:
         ownership: TabOwnership | None = None,
         profile_setup: ChromeBrowserProfileSetup | None = None,
         profile_state: ProfileStateReader | None = None,
-        tab_requests: TabRequestLedger | None = None,
     ) -> None:
         self._viewer = viewer
         self._cdp = cdp
@@ -945,8 +799,6 @@ class ChromeBrowserSession:
         self._tabs: dict[str, dict[str, Any]] = {}
         # Tabs Chrome refused to attach to, with the URL they showed then.
         self._refused: dict[str, str] = {}
-        # Tabs open in Chrome that no viewer is shown, such as DevTools or an extension's page.
-        self._hidden: set[str] = set()
         # Tabs this viewer asked Chrome to close; gone from the viewer's list at once.
         self._closing: set[str] = set()
         self._target_id: str | None = None
@@ -971,9 +823,9 @@ class ChromeBrowserSession:
         # replying to the next start, so frames count once the latest start's marker arrives.
         self._screencast_starts = 0
         self._measured_start = 0
-        # The host's record when it owns Chrome, as other viewers and runners share it.
-        self._tab_requests: TabRequestLedger = tab_requests or ownership or MemoryTabRequests()
-        self._request_answers = ChromeTabRequests()
+        # How this connection's new-tab requests ended: the tab each opened, or None. Oldest
+        # first, so the oldest go once there are too many.
+        self._request_answers: dict[str, str | None] = {}
         # A state report failed and none went out since, so the viewer's view is stale.
         self._state_unsent = False
         # A close of the shown tab is underway. One showing the next tab without it would read
@@ -982,8 +834,6 @@ class ChromeBrowserSession:
         # Held for a viewer's tab action and for leaving a tab closed elsewhere, which run on
         # different tasks: two switches at once could load a requested page into the wrong tab.
         self._tab_switch_lock = asyncio.Lock()
-        # Requests waiting for another connection's open of them to end.
-        self._waiting_requests: set[asyncio.Task[None]] = set()
         self._agent_notice_at = float("-inf")
         # Keys and buttons the viewer pressed and hasn't released, with each one's release.
         self._viewer_held: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -998,8 +848,6 @@ class ChromeBrowserSession:
             self._note_tab(target)
         if self._ownership is not None:
             self._owned = await self._ownership.claim(targets, recorded_before=recorded)
-        self._request_answers = await self._read_answers()
-        generation = await self._tabs_generation()
         await self._attach_first_usable()
         # Only once a page is shown, so a viewer can't mistake a failing attach for a stream.
         await self._send_json(
@@ -1008,7 +856,6 @@ class ChromeBrowserSession:
                 "read_only": self._read_only,
                 "tab_controls": True,
                 "tab_requests": True,
-                **({"tabs_generation": generation} if generation is not None else {}),
                 **self._request_answers_message(),
             }
         )
@@ -1030,24 +877,10 @@ class ChromeBrowserSession:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
-            # Last, as the viewer's input could still start one while the others were ending.
-            for task in list(self._waiting_requests):
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
             if self._target_id is not None:
                 _leave_tab(self._target_id, self)
             if self._ownership is not None:
                 _leave_session(self._ownership.session_id, self)
-
-    async def _tabs_generation(self) -> str | None:
-        """The session's tabs' generation, which a viewer tells a Stop or restart by; None when
-        it can't be read, which a viewer takes as no such loss."""
-        try:
-            return await self._tab_requests.generation()
-        except Exception as exc:  # noqa: BLE001 - the stream still works without it
-            _logger.warning("Couldn't read the Chrome browser tabs' generation: %s", exc)
-            return None
 
     @property
     def shown_target(self) -> str | None:
@@ -1068,11 +901,8 @@ class ChromeBrowserSession:
                 "title": str(target.get("title", "")),
                 "url": str(target.get("url", "")),
             }
-            self._hidden.discard(target_id)
         else:
             self._tabs.pop(target_id, None)
-            if target_id not in self._refused:
-                self._hidden.add(target_id)
 
     async def _sync_owned(self) -> bool:
         """Take in tabs other viewers of this session recorded; True if one is shown."""
@@ -1097,8 +927,11 @@ class ChromeBrowserSession:
         return tab_id if isinstance(tab_id, str) and tab_id in self._shown_tab_ids() else None
 
     async def _attach_first_usable(self) -> None:
-        """Show the first tab Chrome lets the bridge attach to, or a new blank one."""
-        for target_id in self._shown_tab_ids():
+        """Show the session's tab shown last, else the first Chrome lets the bridge attach to,
+        else a new blank one."""
+        shown = self._shown_tab_ids()
+        last = _last_shown_tabs.get(self._ownership.session_id) if self._ownership else None
+        for target_id in sorted(shown, key=lambda each: each != last):
             if await self._attach(target_id):
                 return
         created_id = await self._create_own_tab()
@@ -1322,26 +1155,12 @@ class ChromeBrowserSession:
         async with self._send_lock:
             await self._viewer.send_text(json.dumps(payload, separators=(",", ":")))
 
-    def _live_answers(self) -> ChromeTabRequests:
-        """The answers that still hold: a request's tab must still be open.
-
-        An answer can outlive its tab, as when a host too old to know of the answers stops the
-        session or restarts Chrome; such a request is opened again when asked again.
-        """
-        return ChromeTabRequests(
-            answers=[
-                answer
-                for answer in self._request_answers.answers
-                if answer.tab_id is None
-                or answer.tab_id in self._tabs
-                or answer.tab_id in self._refused
-                or answer.tab_id in self._hidden
-            ]
-        )
-
     def _request_answers_message(self) -> dict[str, Any]:
-        answers = self._live_answers()
-        return {"opened_requests": answers.opened, "failed_requests": answers.failed}
+        answers = self._request_answers
+        return {
+            "opened_requests": {key: tab for key, tab in answers.items() if tab is not None},
+            "failed_requests": [key for key, tab in answers.items() if tab is None],
+        }
 
     async def _send_state(self) -> bool:
         """Send the shown tab's state; False when it couldn't be read, for a later try."""
@@ -1411,16 +1230,9 @@ class ChromeBrowserSession:
             await asyncio.sleep(_OWNERSHIP_SYNC_S)
             try:
                 unpublished = await self._sync_owned() or unpublished
-                # Another viewer of the session may have answered a request this one made.
-                answers = await self._read_answers()
-                # By the answers alone: an answer kept unrecorded is stamped afresh on each read.
-                if answers.answers != self._request_answers.answers:
-                    self._request_answers = answers
-                    unpublished = True
                 if unpublished or self._state_unsent:
                     unpublished = not await self._send_state()
-            # OSError: the host's files, as the request file, can't be read for now.
-            except (CdpCommandError, TimeoutError, OSError) as exc:
+            except (CdpCommandError, TimeoutError) as exc:
                 _logger.debug("Chrome browser tab sync failed: %s", exc)
 
     async def _pump_events(self) -> None:
@@ -1455,7 +1267,6 @@ class ChromeBrowserSession:
             order = self._shown_tab_ids()
             self._tabs.pop(target_id, None)
             self._refused.pop(target_id, None)
-            self._hidden.discard(target_id)
             self._closing.discard(target_id)
             if self._ownership is not None and target_id in self._owned:
                 self._owned.discard(target_id)
@@ -1690,127 +1501,20 @@ class ChromeBrowserSession:
 
     async def _open_requested_tab(self, raw_url: object, request_id: str | None) -> None:
         """Open the tab a viewer asked for, once per *request_id*, and say how it went."""
-        if request_id is None:
-            await self._open_new_tab(raw_url, None)
+        if request_id is not None and request_id in self._request_answers:
+            # Asked again on this connection: its answer goes out again, and no second tab.
+            await self._send_state()
             return
-        key = (self._tab_requests.scope, request_id)
-        opening = _tab_requests_in_flight.get(key)
-        if opening is not None:
-            # Another connection of the session is opening it, and its answer is shared. Cut
-            # short before showing a tab, it leaves none, so this one asks again once it ends,
-            # without holding up its viewer's input meanwhile.
-            task = asyncio.create_task(self._ask_again_once_ended(opening, raw_url, request_id))
-            self._waiting_requests.add(task)
-            task.add_done_callback(self._waiting_requests.discard)
-            return
-        # Reserved before reading, so another connection can't finish it in between.
-        done = _tab_requests_in_flight[key] = asyncio.Event()
-        try:
-            self._request_answers = await self._read_answers()
-            if await self._still_answered(request_id):
-                # Asked again after a lost connection: the answer goes out again.
-                await self._send_state()
-                return
-            await self._open_new_tab(raw_url, request_id)
-        finally:
-            del _tab_requests_in_flight[key]
-            done.set()
+        await self._open_new_tab(raw_url, request_id)
 
-    async def _ask_again_once_ended(
-        self, opening: asyncio.Event, raw_url: object, request_id: str
-    ) -> None:
-        """Take *request_id* up again once another connection's open of it ends, either way."""
-        await opening.wait()
-        try:
-            # As the viewer's message, so it takes the tab-switch lock and failures send notices.
-            await self._handle_viewer_message(
-                {"type": "new_tab", "url": raw_url, "request_id": request_id}
-            )
-        except Exception as exc:  # noqa: BLE001 - its viewer's next connection asks again
-            # A viewer leaving cancels this task, so what reaches here failed otherwise.
-            _logger.warning("Chrome browser couldn't take up a new-tab request again: %s", exc)
-
-    async def _answer_request(self, request_id: str | None, tab_id: str | None) -> None:
-        """Record how *request_id* ended; kept and recorded later if the record fails now."""
+    def _answer_request(self, request_id: str | None, tab_id: str | None) -> None:
+        """Keep how *request_id* ended, for this connection's states."""
         if request_id is None:
             return
-        self._request_answers = self._request_answers.with_answer(request_id, tab_id)
-        # Kept for every connection before the write, which the viewer leaving can cut short:
-        # a retry on another connection then still finds it, rather than opening a second tab.
-        scope = self._tab_requests.scope
-        unrecorded = _unrecorded_tab_requests.get(scope, ChromeTabRequests())
-        _unrecorded_tab_requests[scope] = unrecorded.with_answer(request_id, tab_id)
-        try:
-            self._request_answers = await self._tab_requests.record(request_id, tab_id)
-        except Exception as exc:  # noqa: BLE001 - kept above, and recorded on a later read
-            _logger.warning("Couldn't record a Chrome browser tab request yet: %s", exc)
-            return
-        current = _unrecorded_tab_requests.get(scope)
-        if current is None:
-            return
-        still = [answer for answer in current.answers if answer.request_id != request_id]
-        if still:
-            _unrecorded_tab_requests[scope] = ChromeTabRequests(
-                answers=still, answered_at=current.answered_at
-            )
-        else:
-            del _unrecorded_tab_requests[scope]
-
-    async def _read_answers(self) -> ChromeTabRequests:
-        """The session's answers: those recorded, and any not recorded yet, tried again now."""
-        scope = self._tab_requests.scope
-        answers = await self._tab_requests.read()
-        unrecorded = _unrecorded_tab_requests.get(scope)
-        if unrecorded is None:
-            return answers
-        # Left in place while recording, so another connection reading meanwhile still has them.
-        recorded: set[str] = set()
-        for answer in unrecorded.answers:
-            if answers.answered(answer.request_id):
-                recorded.add(answer.request_id)
-                continue
-            try:
-                answers = await self._tab_requests.record(answer.request_id, answer.tab_id)
-            except Exception:  # noqa: BLE001 - tried again on the next read
-                continue
-            recorded.add(answer.request_id)
-        # Answers kept while this read recorded others stay too.
-        current = _unrecorded_tab_requests.get(scope, ChromeTabRequests())
-        still = [answer for answer in current.answers if answer.request_id not in recorded]
-        if still:
-            _unrecorded_tab_requests[scope] = ChromeTabRequests(
-                answers=still, answered_at=current.answered_at
-            )
-        else:
-            _unrecorded_tab_requests.pop(scope, None)
-        for answer in still:
-            if not answers.answered(answer.request_id):
-                answers = answers.with_answer(answer.request_id, answer.tab_id)
-        return answers
-
-    async def _still_answered(self, request_id: str) -> bool:
-        """Whether *request_id*'s answer holds: failed, or its tab still open in Chrome.
-
-        A tab this connection hasn't heard of yet, as one another connection opened just now,
-        is looked up in Chrome rather than taken as gone.
-        """
-        if not self._request_answers.answered(request_id):
-            return False
-        tab_id = self._request_answers.opened.get(request_id)
-        if (
-            tab_id is None
-            or tab_id in self._tabs
-            or tab_id in self._refused
-            or tab_id in self._hidden
-        ):
-            return True
-        targets = (await self._cdp.command("Target.getTargets")).get("targetInfos", [])
-        found = next((t for t in targets if str(t.get("targetId", "")) == tab_id), None)
-        if found is None:
-            return False
-        self._note_tab(found)
-        await self._sync_owned()
-        return True
+        self._request_answers.pop(request_id, None)
+        self._request_answers[request_id] = tab_id
+        while len(self._request_answers) > _MAX_REQUEST_ANSWERS:
+            del self._request_answers[next(iter(self._request_answers))]
 
     async def _open_new_tab(self, raw_url: object, request_id: str | None) -> None:
         """Open a tab of this session's, blank or at *raw_url*, and show it."""
@@ -1818,39 +1522,25 @@ class ChromeBrowserSession:
         if raw_url is not None:
             url = navigable_url(raw_url)
             if url is None:
-                await self._answer_request(request_id, None)
+                self._answer_request(request_id, None)
                 await self._send_notice(_WEB_ADDRESSES_ONLY, _FailedTabAction("new_tab"))
                 await self._send_state()
                 return
-        shown_before = self._target_id
         try:
             shown = await self._show_new_tab()
-        except BaseException as exc:
-            # Shown already when only reporting its state failed, or when the open was cut short,
-            # as when the viewer just left: it still gets its page, then its answer, so asking
-            # again opens no second tab.
-            opened = self._target_id if self._target_id != shown_before else None
-            if opened is None and not isinstance(exc, Exception):
-                # Cut short before any tab was shown: left unanswered, so asking again opens it.
-                raise
-            if opened is not None:
-                with contextlib.suppress(Exception):
-                    await self._load_page_in_new_tab(url)
-            await self._answer_request(request_id, opened)
-            # The answer goes out with the next state, even if no event comes to send one.
+        except Exception:
+            # No tab opened. The answer goes out with the next state, even if no event comes to
+            # send one.
+            self._answer_request(request_id, None)
             self._state_unsent = True
             raise
         if not shown:
-            await self._answer_request(request_id, None)
+            self._answer_request(request_id, None)
             await self._send_refused_notice(_FailedTabAction("new_tab"))
             return
         # Nothing else switches tabs meanwhile (the switch lock), so the shown tab is the new one.
-        created = self._target_id
-        # Loaded before the answer, so a tab answered as opened has its page or a notice.
-        try:
-            problem = await self._load_page_in_new_tab(url)
-        finally:
-            await self._answer_request(request_id, created)
+        self._answer_request(request_id, self._target_id)
+        problem = await self._load_page_in_new_tab(url)
         if problem is not None:
             # The tab is open and shown; only loading its page failed.
             await self._send_notice(problem)
@@ -2115,7 +1805,6 @@ async def bridge_chrome_browser_to_websocket(
             ownership=ownership,
             profile_setup=profile_setup,
             profile_state=ProfileStateReader(state_path),
-            tab_requests=ownership or remembered_tab_requests(session_id, websocket_url),
         ).run()
     except ChromeBrowserError as exc:
         if exc.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE and ownership is not None:

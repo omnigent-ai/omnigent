@@ -91,7 +91,8 @@ Each session works in its own tabs of that one Chrome:
   it.
 - When the server stops a runner, the tabs of each session it was the current
   runner for are closed, including a session `/clear` continued on it and any
-  pop-ups those tabs opened while nobody watched. A session's current runner is
+  pop-ups those tabs opened while nobody watched. They close even when the host
+  can't record it in its state file. A session's current runner is
   the one launched for it last, else the one that last showed its tabs. Relaunching a session keeps its tabs. A runner that exits by itself, or a
   session deleted without stopping its runner, leaves its tabs open until
   Chrome restarts. When Chrome restarts, every session gets a fresh tab.
@@ -582,13 +583,14 @@ warning. Page addresses are never logged above debug level.
   a blank one.
 - Each Chrome tab is a tab in the workspace rail; the pane shows the one picked
   there. The rail refreshes the list while the Chrome browser is on screen, so
-  tabs opened meanwhile appear the next time it is. The rail remembers the tabs'
-  pages on this device, except addresses that may carry a credential: when the
-  host lost them, as after the session was stopped or Chrome restarted, they
-  reopen there, and the blank tab the host opened meanwhile closes once one is
-  back, unless you have used it. Tabs closed from another window stay closed,
-  unless the session is stopped or Chrome restarts before this window shows
-  them again. When the same Chrome is open in several windows, the last
-  one resized sets the page size for all of them.
+  tabs opened meanwhile appear the next time it is. When it is shown again, the
+  host shows the tab it showed last, and the rail follows. A chat link opens in
+  a new Chrome tab.
+- Tabs aren't restored. After the session is stopped or Chrome restarts, the
+  session starts again with a single blank tab, as before Chrome tabs were
+  rail tabs; the rail's remembered list is only what it shows until the host
+  reports. Reopening the pages left open could come back as a change of its own.
+- When the same Chrome is open in several windows, the last one resized sets
+  the page size for all of them.
 - The picture is a stream of JPEG frames relayed through the server, so expect
   more delay than a local browser, growing with the distance to the host.
