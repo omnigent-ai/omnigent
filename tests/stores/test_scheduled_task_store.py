@@ -3837,11 +3837,11 @@ def test_deleted_task_purge_pages_are_bounded_and_leave_other_claims_free(store,
     original = store._purge_deleted_task_page
     claimed = []
 
-    def claim_between_pages(task_id, *, after=None):
+    def claim_between_pages(task_id, **kwargs):
         # Runs after a page commits, inside the draining delete below.
-        if after is not None and not claimed:
+        if kwargs.get("after") is not None and not claimed:
             claimed.append(store.claim_scheduled_run(other, now=other.next_run_at, **claim))
-        return original(task_id, after=after)
+        return original(task_id, **kwargs)
 
     monkeypatch.setattr(store, "_purge_deleted_task_page", claim_between_pages)
     assert not store.delete(deleted.id)
@@ -3906,12 +3906,12 @@ def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, mo
         original = store._purge_deleted_task_page
         pages = 0
 
-        def fail_second_page(task_id, *, after=None):
+        def fail_second_page(task_id, **kwargs):
             nonlocal pages
             pages += 1
             if pages == 2:
                 raise RuntimeError("cleanup interrupted")
-            return original(task_id, after=after)
+            return original(task_id, **kwargs)
 
         monkeypatch.setattr(store, "_purge_deleted_task_page", fail_second_page)
         assert not store.delete(task.id)
@@ -4050,12 +4050,12 @@ def test_deleted_cleanup_passes_failing_task_and_retries_on_next_scan(
     failing = True
     attempted = []
 
-    def purge(task_id, *, after=None):
+    def purge(task_id, **kwargs):
         workspace = current_workspace_id()
         attempted.append(workspace)
         if workspace == 31 and failing:
             raise RuntimeError("cleanup unavailable for this task")
-        return original(task_id, after=after)
+        return original(task_id, **kwargs)
 
     monkeypatch.setattr(store, "_purge_deleted_task_page", purge)
     for _ in range(3):
