@@ -120,6 +120,7 @@ from omnigent.server.scheduled.schedule import (
     is_trigger_automation,
     is_trigger_prompt,
     joins_session_sandbox,
+    reserves_event_trigger_header,
     retry_attempt,
     timer_origin,
     timer_rule,
@@ -262,6 +263,10 @@ class ScheduledTaskRunStats(BaseModel):
 
 # 9999-12-31T23:59:59Z, the last second ``datetime`` can format.
 _MAX_FIRST_RUN_AT = 253402300799
+_RESERVED_PROMPT_MSG = (
+    "prompt can't start with '<!-- omnigent-event-trigger'; that line is reserved for "
+    "trigger_config"
+)
 _RRULE_OR_TRIGGER_MSG = "An automation needs an rrule (a schedule) or a trigger_config (events)"
 _TRIGGER_WITH_RRULE_MSG = (
     "An event-triggered automation takes no rrule; the server keeps its own rule for "
@@ -332,6 +337,8 @@ class CreateScheduledTaskRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_create(self) -> CreateScheduledTaskRequest:
+        if self.prompt is not None and reserves_event_trigger_header(self.prompt):
+            raise ValueError(_RESERVED_PROMPT_MSG)
         if self.trigger_config is not None:
             if self.rrule is not None and self.rrule != EVENT_TRIGGER_RULE:
                 raise ValueError(_TRIGGER_WITH_RRULE_MSG)
@@ -430,6 +437,8 @@ class UpdateScheduledTaskRequest(BaseModel):
             raise ValueError(_MANAGED_SANDBOX_WITH_HOST_MSG)
         if "agent_id" in self.model_fields_set and self.agent_id is None:
             raise ValueError("agent_id cannot be null")
+        if self.prompt is not None and reserves_event_trigger_header(self.prompt):
+            raise ValueError(_RESERVED_PROMPT_MSG)
         return self
 
 
@@ -3261,6 +3270,8 @@ def create_scheduled_tasks_router(
             raise OmnigentError(
                 "a loop needs a note: the prompt it repeats", code=ErrorCode.INVALID_INPUT
             )
+        if origin is not None and note and reserves_event_trigger_header(note):
+            raise OmnigentError(_RESERVED_PROMPT_MSG, code=ErrorCode.INVALID_INPUT)
         if origin is not None and not repeat:
             raise OmnigentError(
                 "a loop repeats: repeat must be true", code=ErrorCode.INVALID_INPUT
