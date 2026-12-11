@@ -189,17 +189,20 @@ pending_inputs
   conversation_id  UUID16    NOT NULL  PK
   item_id          UUID16    NOT NULL  PK   -- conversation_items.id
   item_created_at  INTEGER   NOT NULL       -- completes the item's primary key
-  position         INTEGER   NOT NULL       -- the item's position (submission order)
   status           SMALLINT  NOT NULL       -- ITEM_STATUS: 2, 3 or 4
   updated_at       INTEGER   NOT NULL
 
   CHECK (status IN (2, 3, 4))
-  INDEX ix_pending_inputs_conversation_position (workspace_id, conversation_id, position)
-  INDEX ix_pending_inputs_status_conversation   (workspace_id, status, conversation_id)
+  INDEX ix_pending_inputs_status_conversation (workspace_id, status, conversation_id, item_id)
 ```
 
 Design choices:
 
+- **One secondary index.** The status index serves the discovery probe and
+  ends with the full primary key, as `docs/DATABASE_BEST_PRACTICES.md`
+  requires. There is no per-conversation ordered index, because ordered
+  reads of a conversation's inputs stay on `conversation_items` (see "Reads
+  after cutover"). The primary key already serves per-conversation lookups.
 - **The table is an index, not a copy of the payload.** The payload, position
   and transcript placement stay on the item row. Undelivered bubbles are
   placed by neighbouring items (`_neighbor_item_ids` pages `list_items` around
@@ -245,7 +248,11 @@ change to follow it:
   index writes on, deletion first locks the subtree's conversation rows,
   sorted by id. It then deletes items, index rows, labels and conversations,
   in that order. Every other writer locks a single conversation, so sorted
-  locking can't form a cycle with them.
+  locking can't form a cycle with them. The transaction already deletes
+  those same conversation rows today, so it touches no extra conversations.
+  The added index rows are at most `MAX_PENDING_INPUTS` per conversation.
+  Bounding a large subtree delete in batches is an existing concern of
+  `delete_conversation`, outside this proposal.
 - The reconcile job (below) locks the conversation before it touches either
   table.
 
@@ -360,21 +367,21 @@ Schema and code ship separately, in this order:
    against the item, then upserts the index row from the result, which also
    covers inputs saved before writes were on. While the flag is off, the
    store adds no statements.
-3. **Reconcile.** A resumable job pages the union of two sets of
-   conversation ids:
-   - conversations with pending items, found by `conversation_id IN (...)
-     AND response_id = "pending_input"` through the response-id index
-   - conversations with index rows
-
-   For each conversation it takes the conversation lock, reads `id`,
-   `status`, `created_at` and `position` of its pending items, and makes the
-   index match:
-   - insert missing rows
-   - overwrite rows whose status, `item_created_at` or position differs
-   - delete orphans whose item is gone
-
-   An index row whose conversation no longer exists is deleted without a
-   lock, since no writer can reach it.
+3. **Reconcile.** A resumable job with two keyset-paginated passes, each
+   committing one batch at a time and saving its cursor:
+   - **Conversation pass.** Page `conversations` by `(workspace_id, id)`,
+     for example 100 ids per page. For each page, find the ids with pending
+     items (`conversation_id IN (...) AND response_id = "pending_input"`,
+     through the response-id index) or with index rows (`pending_inputs`
+     primary key). For each such conversation, take the conversation lock
+     and read the `id`, `status` and `created_at` of its pending items, at
+     most `MAX_PENDING_INPUTS`. Then make the index match:
+     - insert missing rows
+     - overwrite rows whose status or `item_created_at` differs
+     - delete orphans whose item is gone
+   - **Orphan pass.** Page `pending_inputs` by its primary key and delete
+     rows whose conversation no longer exists. No lock is needed, since no
+     writer can reach them.
 
    Because it runs under the same lock as every writer, it can't race a
    claim or a receipt. It is idempotent and safe to rerun at any time. Run it
