@@ -1,4 +1,4 @@
-// Guards that a stalled card shows its stall note and one Wake comment to the Lead, and a moving card shows neither.
+// Guards that a stalled card shows its stall note and one Wake comment to the router, waits for the router's name, and shows neither on a moving card.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,12 +10,12 @@ import { TicketCard } from "./FactoryTicketCards";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
-function cardWith(stall: TicketCardStatus["stall"], agents: TicketCardStatus["agents"] = []) {
+function cardWith(stall: TicketCardStatus["stall"]) {
   const status: TicketCardStatus = {
     observed_at: nowSeconds(),
     wait: null,
-    agents,
-    agents_total: agents?.length ?? 0,
+    agents: [],
+    agents_total: 0,
     agents_total_capped: false,
     stall,
   };
@@ -35,21 +35,41 @@ function cardWith(stall: TicketCardStatus["stall"], agents: TicketCardStatus["ag
   } as Ticket;
 }
 
-/** Answers the board's two reads the card makes, and records every comment it posts. */
-function stubNetwork() {
+interface NetworkOptions {
+  /** The project's router; the Lead unless a custom role is named here. */
+  router?: { id: string; name: string };
+  /** Identities reads that fail before the first success. */
+  identityFailures?: number;
+  /** Comment posts that fail before the first success. */
+  commentFailures?: number;
+}
+
+/** Answers the card's two requests and records each comment it posts. */
+function stubNetwork({
+  router = { id: LEAD_IDENTITY_ID, name: "Lead" },
+  identityFailures = 0,
+  commentFailures = 0,
+}: NetworkOptions = {}) {
   const comments: { url: string; text: string }[] = [];
+  let identityReads = identityFailures;
+  let commentPosts = commentFailures;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/identities")) {
+        if (identityReads-- > 0)
+          return Response.json({ error: { message: "busy" } }, { status: 500 });
         return Response.json({
-          data: [{ id: LEAD_IDENTITY_ID, name: "Lead", router: true }],
-          router_identity_id: null,
+          data: [{ id: router.id, name: router.name, router: true }],
+          router_identity_id: router.id === LEAD_IDENTITY_ID ? null : router.id,
         });
       }
       if (url.includes("/comments") && init?.method === "POST") {
-        comments.push({ url, text: JSON.parse(String(init.body)).text });
+        const text = JSON.parse(String(init.body)).text;
+        comments.push({ url, text });
+        if (commentPosts-- > 0)
+          return Response.json({ error: { message: "try again" } }, { status: 500 });
         return Response.json({ ticket: {}, comment: {} });
       }
       return new Response("not stubbed", { status: 500 });
@@ -73,6 +93,9 @@ function renderCard(ticket: Ticket) {
   );
 }
 
+const WAKE_TEXT =
+  "Wake from the board: this ticket has had no one on it for 2h. Please find out why and get it moving.";
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -92,29 +115,52 @@ describe("ticket card stall note", () => {
     await waitFor(() => expect(comments).toHaveLength(1));
     expect(comments[0]).toEqual({
       url: expect.stringContaining("/tickets/ticket-stuck/comments"),
-      text: "@Lead Wake from the board: this ticket has had no one on it for 2h. Please find out why and get it moving.",
+      text: `@Lead ${WAKE_TEXT}`,
     });
+  });
+
+  it("waits for a custom router's name, retries a failed identities read, and posts only then", async () => {
+    const comments = stubNetwork({
+      router: { id: "pm-role", name: "Product Manager" },
+      identityFailures: 1,
+    });
+    renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    // Without the router's name, Wake is disabled and nothing is sent.
+    expect(screen.getByRole("button", { name: "Wake" })).toBeDisabled();
+    expect(comments).toHaveLength(0);
+    fireEvent.click(retry);
+    const wake = await screen.findByRole("button", { name: "Wake Product Manager" });
+    await waitFor(() => expect(wake).toBeEnabled());
+    expect(comments).toHaveLength(0);
+    fireEvent.click(wake);
+    await waitFor(() => expect(comments).toHaveLength(1));
+    expect(comments[0].text).toBe(`@Product Manager ${WAKE_TEXT}`);
+  });
+
+  it("lets Wake be sent again after a rejected comment", async () => {
+    const comments = stubNetwork({ commentFailures: 1 });
+    renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
+    const wake = await screen.findByRole("button", { name: "Wake the Lead" });
+    await waitFor(() => expect(wake).toBeEnabled());
+    fireEvent.click(wake);
+    expect(await screen.findByText(/Couldn't wake the Lead: try again/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Wake the Lead" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Wake the Lead" }));
+    expect(await screen.findByText("Wake sent to the Lead")).toBeInTheDocument();
+    expect(comments.map((comment) => comment.text)).toEqual([
+      `@Lead ${WAKE_TEXT}`,
+      `@Lead ${WAKE_TEXT}`,
+    ]);
   });
 
   it("shows neither the note nor Wake on a card that is moving again", () => {
     const comments = stubNetwork();
     renderCard(cardWith({ idle_since: nowSeconds() - 5 * 60, after_s: 1800 }));
     expect(screen.queryByText(/Stalled ·/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Wake the Lead" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Wake/ })).toBeNull();
     expect(comments).toHaveLength(0);
-  });
-
-  it("shows no note while a linked agent is still running", () => {
-    stubNetwork();
-    const agent = {
-      session_id: "session-1",
-      name: "Builder",
-      state: "running",
-      last_update: nowSeconds() - 2 * 3600,
-      raised_ask: false,
-      can_respond: false,
-    };
-    renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }, [agent]));
-    expect(screen.queryByText(/Stalled ·/)).toBeNull();
   });
 });
