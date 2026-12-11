@@ -1043,17 +1043,22 @@ class FactoryRuntime:
         return self.live_identity_session(project, router, read_only=True)
 
     def live_identity_session(
-        self, project: Project, identity: ProjectIdentity, *, read_only: bool = False
+        self,
+        project: Project,
+        identity: ProjectIdentity,
+        *,
+        read_only: bool = False,
+        conversation: Conversation | None = None,
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
         deleted, archived or closed, and still in the project under its label.
 
-        Only the labels these checks need are read, so the returned session carries no
-        others. A caller that needs other labels must read them separately.
+        A supplied conversation must include all its labels. Otherwise, read only
+        the labels these checks need; other labels need a separate read.
         """
         if identity.active_session_id is None or self._sessions is None:
             return None
-        session = self._sessions.get_conversation(
+        session = conversation or self._sessions.get_conversation(
             identity.active_session_id,
             label_keys=(
                 PROJECT_IDENTITY_LABEL_KEY,
@@ -1061,7 +1066,7 @@ class FactoryRuntime:
                 CLOSED_LABEL_KEY,
             ),
         )
-        if session is None:
+        if session is None or session.id != identity.active_session_id:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if (

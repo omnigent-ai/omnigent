@@ -831,4 +831,5 @@ class FactoryTools:
             conversation.id,
             turn.user_id,
             turn.level_cap,
+            conversation=conversation,
         )

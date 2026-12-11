@@ -741,16 +741,25 @@ async def _factory_message_peers(
     return client, source_id, target_id, headers
 
 
-@pytest.mark.parametrize("factory_scope", ["deployment-off", "project-off"])
+@pytest.mark.parametrize(
+    "factory_scope",
+    ["deployment-off", "project-off", "deployment-turns-off", "batch-turns-off"],
+)
 @pytest.mark.parametrize("direct_share", [False, True])
+@pytest.mark.parametrize("actor", [None, "alice@example.com", "outsider@example.com"])
 async def test_factory_off_peer_messages_add_no_factory_reads(
     factory_client_for,  # noqa: F811
     db_uri,
     factory_scope,
     direct_share,
+    actor,
 ):
-    """Guard flags-off behavior and count statements at the actual HTTP boundary."""
+    """Guard static and in-flight gate changes without losing main's actor checks."""
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
     from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
     from tests._helpers.statements import recorded_statements
     from tests.server.routes.test_factory_identity_sessions import (
@@ -760,10 +769,10 @@ async def test_factory_off_peer_messages_add_no_factory_reads(
     )
 
     client = factory_client_for(
-        "peer_session_messaging" + (",factory" if factory_scope == "project-off" else "")
+        "peer_session_messaging" + (",factory" if factory_scope != "deployment-off" else "")
     )
     project_id, _ = await _project_with_identity(
-        client, db_uri, factory_on=factory_scope == "deployment-off"
+        client, db_uri, factory_on=factory_scope != "project-off"
     )
     app = client._transport.app
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
@@ -771,21 +780,60 @@ async def test_factory_off_peer_messages_add_no_factory_reads(
     SqlProjectShareProvider(db_uri).grant(project, "bob@example.com", LEVEL_EDIT, actor=ALICE)
     headers = _agent_in(db_uri, project_id)
     source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    if actor is not None:
+        app.state.factory.conversation_store.set_labels(source_id, {_TURN_ACTOR_LABEL: actor})
     target_headers = _agent_in(db_uri, project_id)
     target_id = target_headers[ORCHESTRATION_SOURCE_HEADER]
     app.state.factory.conversation_store.set_labels(target_id, {"omnigent.startup": "pending"})
     if direct_share:
         app.state.permission_store.grant("bob@example.com", source_id, LEVEL_EDIT)
+    off_after = 0
+    batch = factory_scope == "batch-turns-off"
+    live_toggle = factory_scope.endswith("turns-off")
+
+    def disable_factory(_conn, _cursor, statement, *_args):
+        nonlocal off_after
+        trigger = "insert into conversation_items" if batch else "from project_shares"
+        if not off_after and trigger in statement.lower():
+            app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "peer_session_messaging"}
+            )
+            off_after = len(statements)
+
+    engine = get_or_create_engine(db_uri)
     with recorded_statements(db_uri) as statements:
-        response = await client.post(
-            f"/v1/sessions/{target_id}/events",
-            headers=headers,
-            json={"type": "session_message", "data": {"message": "Keep existing behavior"}},
-        )
-    assert response.status_code == (403 if direct_share else 202), response.text
+        if live_toggle:
+            event.listen(engine, "after_cursor_execute", disable_factory)
+        try:
+            message = {"type": "session_message", "data": {"message": "Keep existing behavior"}}
+            response = await client.post(
+                f"/v1/sessions/{target_id}/events",
+                headers=headers,
+                json=[message, message] if batch else message,
+            )
+        finally:
+            if live_toggle:
+                event.remove(engine, "after_cursor_execute", disable_factory)
+    expected = 403 if direct_share else 202
+    if live_toggle and not direct_share:
+        assert off_after
+        if actor is None:
+            expected = 202 if batch else 403
+        elif actor != ALICE:
+            expected = 404
+    assert response.status_code == expected, response.text
+    if live_toggle and not direct_share:
+        if actor is None and not batch:
+            assert "initiating author is required" in response.text
+        elif actor is not None and actor != ALICE:
+            assert "Conversation not found" in response.text
+    if expected == 202:
+        pending = app.state.factory.conversation_store.list_pending_inputs(target_id)
+        assert len(pending) == (2 if batch else 1)
+        assert all(item.created_by == ALICE for item in pending)
     factory_reads = [
         statement
-        for statement in statements
+        for statement in statements[off_after:]
         if any(table in statement.lower() for table in ("factory_", *FACTORY_TABLES))
     ]
     print("FACTORY_OFF_STATEMENTS", factory_scope, direct_share, len(statements), factory_reads)

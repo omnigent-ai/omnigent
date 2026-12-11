@@ -1210,6 +1210,11 @@ def register_events_routes(
                 if target is not None and target.project_id:
                     project = await asyncio.to_thread(factory.project, target.project_id)
             if factory is not None and project is not None and factory.project_active(project):
+                source = await asyncio.to_thread(
+                    conversation_store.get_conversation, request.factory_source_session_id
+                )
+                if source is None or source.project_id != project.id:
+                    raise _session_not_found()
                 caller = await asyncio.to_thread(
                     agent_caller,
                     factory,
@@ -1218,12 +1223,8 @@ def register_events_routes(
                     user_id,
                     request.factory_level_cap,
                     require_current_role=True,
+                    conversation=source,
                 )
-                source = await asyncio.to_thread(
-                    conversation_store.get_conversation, request.factory_source_session_id
-                )
-                if source is None or source.project_id != project.id:
-                    raise _session_not_found()
                 caps_enabled = enabled(request.app, project.user_id)
                 cap = effective_level_cap(source.labels, forwarded=caps_enabled)
                 if (cap is not None or request.factory_level_cap is not None) and not caps_enabled:
@@ -1786,6 +1787,16 @@ def register_events_routes(
                 manager_alias=manager_alias,
             )
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
+            if factory_message_actor is not None and not getattr(
+                request.state, "factory_message_project_active", False
+            ):
+                await _require_access_and_level(
+                    factory_message_actor,
+                    session_id,
+                    LEVEL_EDIT,
+                    permission_store,
+                    conversation_store,
+                )
             from omnigent.server.session_orchestration import (
                 orchestration_message,
             )

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from fastapi import Request
 from sqlalchemy.orm import Session
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
@@ -88,6 +88,7 @@ def agent_caller(
     *,
     session: Session | None = None,
     require_current_role: bool = False,
+    conversation: Conversation | None = None,
 ) -> FactoryCaller:
     """Resolve the verified session's own project authority, retaining the audit asker.
 
@@ -95,7 +96,11 @@ def agent_caller(
     credential owner supplies project grants; its turn author never supplies authority.
     """
     store = factory.conversation_store
-    source = store.get_conversation(source_session_id) if store is not None else None
+    if conversation is not None and conversation.id != source_session_id:
+        raise not_found()
+    source = conversation or (
+        store.get_conversation(source_session_id) if store is not None else None
+    )
     if source is None or source.archived:
         raise not_found()
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -104,7 +109,9 @@ def agent_caller(
     if identity_id and require_current_role:
         identity = factory.identities.get_identity(project.id, identity_id)
         live = (
-            factory.live_identity_session(project, identity, read_only=True) if identity else None
+            factory.live_identity_session(project, identity, read_only=True, conversation=source)
+            if identity
+            else None
         )
         if live is None or live.id != source.id:
             raise OmnigentError(

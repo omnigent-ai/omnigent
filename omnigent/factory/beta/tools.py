@@ -250,7 +250,14 @@ class BetaToolProvider:
         if project is None or not runtime.project_active(project):
             return _result("Factory is off for this session's project", error=True)
         try:
-            caller = agent_caller(runtime, project, conversation.id, turn.user_id, turn.level_cap)
+            caller = agent_caller(
+                runtime,
+                project,
+                conversation.id,
+                turn.user_id,
+                turn.level_cap,
+                conversation=conversation,
+            )
         except OmnigentError as exc:
             return _result(exc.message, error=True)
         if caller.level < tool.min_level:
