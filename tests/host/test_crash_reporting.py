@@ -412,6 +412,7 @@ def test_wedged_flush_still_dies_by_signal_after_the_deadline(tmp_path: Path) ->
 
 
 _STARTUP_CHILD = """
+import faulthandler
 import functools, json, signal, sys, time
 from pathlib import Path
 import omnigent.git_credential_github as git_credential_github
@@ -419,6 +420,8 @@ import omnigent.host.connect as connect
 import omnigent.process_logging as process_logging
 
 rows_path = sys.argv[1]
+stacks_file = open(sys.argv[3], "w")
+faulthandler.register(signal.SIGUSR2, file=stacks_file, all_threads=True)
 # An inherited SIG_IGN would make the host skip its stop-signal handler.
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
@@ -442,12 +445,55 @@ connect.run_host_process(
 """
 
 
+def _startup_timeout_diagnostics(proc: subprocess.Popen[str], stacks_path: Path) -> str:
+    """Capture the stuck child's signal state and stacks before reaping it."""
+    process_path = Path(f"/proc/{proc.pid}")
+    details = []
+    try:
+        status = (process_path / "status").read_text()
+        details.extend(
+            line
+            for line in status.splitlines()
+            if line.startswith(("State:", "SigBlk:", "SigPnd:", "ShdPnd:", "SigIgn:", "SigCgt:"))
+        )
+    except OSError as exc:
+        details.append(f"Child status unavailable: {exc}")
+    proc.send_signal(signal.SIGUSR2)
+    for path in sorted((process_path / "task").glob("*/wchan")):
+        try:
+            details.append(f"Thread {path.parent.name}: {path.read_text().strip()}")
+        except OSError as exc:
+            details.append(f"Thread {path.parent.name} wait channel unavailable: {exc}")
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    try:
+        with stacks_path.open("rb") as stacks_file:
+            stack_bytes = stacks_file.read(64 * 1024)
+            total_bytes = os.fstat(stacks_file.fileno()).st_size
+        stacks = stack_bytes.decode("utf-8", errors="replace") or "No stack dump received."
+        if total_bytes > len(stack_bytes):
+            stacks += f"\n[truncated, {total_bytes} bytes total]"
+        details.append("Child stacks:\n" + stacks)
+    except OSError as exc:
+        details.append(f"Child stack dump unavailable: {exc}")
+    return "\n".join(details)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
     """A stop signal before the host loop starts still reports and drains."""
     rows_path = tmp_path / "rows.jsonl"
+    stacks_path = tmp_path / "child-stacks.txt"
     proc = subprocess.Popen(
-        [sys.executable, "-c", _STARTUP_CHILD, str(rows_path), str(tmp_path / "config.yaml")],
+        [
+            sys.executable,
+            "-c",
+            _STARTUP_CHILD,
+            str(rows_path),
+            str(tmp_path / "config.yaml"),
+            str(stacks_path),
+        ],
         stdout=subprocess.PIPE,
         # The test never reads stderr, so discard it before a full pipe can block the child.
         stderr=subprocess.DEVNULL,
@@ -460,10 +506,18 @@ def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
             line = proc.stdout.readline()
         assert line.strip() == "ready"
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=budget(10))
+        try:
+            proc.wait(timeout=budget(10))
+        except subprocess.TimeoutExpired as exc:
+            try:
+                exc.add_note(_startup_timeout_diagnostics(proc, stacks_path))
+            except OSError as diagnostic_error:
+                exc.add_note(f"Child diagnostics unavailable: {diagnostic_error}")
+            raise
     finally:
         if proc.poll() is None:
             proc.kill()
+        proc.wait()
 
     assert proc.returncode == -signal.SIGTERM
     (row,) = _exit_rows(rows_path)
