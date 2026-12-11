@@ -198,8 +198,9 @@ export function CommentsPanel({
 
   const submitComment = () => {
     const clear = () => {
+      // Project writes acknowledge their submitted draft revision in the viewer.
+      if (projectComment) return;
       setBody("");
-      projectOptions?.onDraftChange("");
       if (pendingBodyRef) pendingBodyRef.current = "";
     };
     if (

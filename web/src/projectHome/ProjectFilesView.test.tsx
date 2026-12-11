@@ -1058,9 +1058,14 @@ describe("project comment draft lifetimes", () => {
     async (lifetime) => {
       const draftBody = lifetime === "new-body" ? "Newer" : "First";
       const state = await serve();
+      if (lifetime === "panel") state.comments = [{ ...comment }];
       state.writeStatus = lifetime === "refused" ? 403 : 200;
       const finish = holdRequest(state, "POST", "/comments");
       const client = mount();
+      if (lifetime === "panel") {
+        fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+        fill("Edit file comment", "Keep edit after posting");
+      }
       await select(0, 7);
       fill("File comment", "First");
       click("Post comment");
@@ -1083,6 +1088,16 @@ describe("project comment draft lifetimes", () => {
       expect(await screen.findByLabelText("File comment")).toHaveValue(
         lifetime.startsWith("new") || lifetime === "refused" ? draftBody : "",
       );
+      if (lifetime === "panel") {
+        // A retained edit keeps the draft record alive after the new comment is posted.
+        cleanup();
+        mount(undefined, client);
+        expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
+          "Keep edit after posting",
+        );
+        expect(screen.getByLabelText("File comment")).toHaveValue("");
+        expect(screen.queryByRole("button", { name: "Clear selection" })).toBeNull();
+      }
     },
   );
   it.each(["hidden", "reopened", "newer", "ABA"])(
