@@ -66,6 +66,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
 )
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.conftest import ControllableMockClient
@@ -809,6 +810,47 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
         ("update", False, 200),
     ],
 )
+def _factory_project_agent(
+    auth_app: FastAPI, db_uri: str, project_id: str
+) -> tuple[str, dict[str, str]]:
+    """A session in *project_id* that an agent may continue, with its agent headers."""
+    source = _owned_session(db_uri, project_id=project_id)
+    token = "scheduled-agent-skip-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    from tests.server.routes.test_factory_identity_sessions import HEADERS
+
+    return source, {
+        **HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+
+
+def _continuing_one_time_automation(session_id: str) -> dict[str, object]:
+    """A one-time automation that continues *session_id* with the session's own agent."""
+    rule, _ = _one_time_rule_in(hours=2)
+    return {
+        "name": "Check CI",
+        "prompt": "Check CI",
+        "rrule": rule,
+        "timezone": "UTC",
+        "agent_id": builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        "session_mode": "continue",
+        "session_id": session_id,
+        "kind": "reminder",
+    }
+
+
+@pytest.mark.parametrize(
+    ("operation", "factory_on", "expected_status"),
+    [
+        ("create", True, 400),
+        ("update", True, 400),
+        # Outside a Factory project an agent's skip-mode automation is accepted, as on main.
+        ("create", False, 200),
+        ("update", False, 200),
+    ],
+)
 async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
@@ -827,26 +869,8 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
     project_id, _ = await _project_with_identity(auth_client, db_uri, factory_on=factory_on)
     factory = auth_app.state.factory
     assert factory.project_active(factory.project(project_id)) is factory_on
-    # The session an agent in a project may continue, with a one-time automation for it.
-    source = _owned_session(db_uri, project_id=project_id)
-    token = "scheduled-agent-skip-token"
-    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
-    agent_headers = {
-        **HEADERS,
-        ORCHESTRATION_SOURCE_HEADER: source,
-        RUNNER_TUNNEL_TOKEN_HEADER: token,
-    }
-    rule, _ = _one_time_rule_in(hours=2)
-    automation = {
-        "name": "Check CI",
-        "prompt": "Check CI",
-        "rrule": rule,
-        "timezone": "UTC",
-        "agent_id": builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
-        "session_mode": "continue",
-        "session_id": source,
-        "kind": "reminder",
-    }
+    source, agent_headers = _factory_project_agent(auth_app, db_uri, project_id)
+    automation = _continuing_one_time_automation(source)
     transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
         if operation == "create":
@@ -868,6 +892,77 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
     assert response.status_code == expected_status, response.text
     if expected_status == 400:
         assert "An agent can't set an automation to a mode that skips approval" in response.text
+
+
+async def test_agent_pauses_a_persons_skip_mode_automation_by_resending_its_mode(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Resending the stored skip mode changes nothing, so an agent can still pause the task."""
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _project_with_identity
+
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2,factory"}
+    )
+    auth_app.state.one_time_automations_enabled = True
+    project_id, _ = await _project_with_identity(auth_client, db_uri, factory_on=True)
+    source, agent_headers = _factory_project_agent(auth_app, db_uri, project_id)
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={**_continuing_one_time_automation(source), "permission_mode": "bypassPermissions"},
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+        paused = await agent.patch(
+            f"/v1/scheduled-tasks/{created.json()['id']}",
+            json={"permission_mode": "bypassPermissions", "state": "paused"},
+            headers=agent_headers,
+        )
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["state"] == "paused"
+    assert paused.json()["permission_mode"] == "bypassPermissions"
+
+
+async def test_factory_off_agent_skip_mode_check_makes_no_project_read(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """With Factory off on the deployment, an agent's skip-mode change reads no project."""
+    from tests.server.routes.test_factory_identity_sessions import HEADERS
+
+    auth_app.state.one_time_automations_enabled = True
+    source = _owned_session(db_uri)
+    token = "scheduled-agent-skip-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    agent_headers = {
+        **HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_continuing_one_time_automation(source), headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+        with recorded_statements(db_uri) as statements:
+            response = await agent.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}",
+                json={"permission_mode": "bypassPermissions"},
+                headers=agent_headers,
+            )
+    assert response.status_code == 200, response.text
+    assert statements, "the recorder must see the request's statements"
+    project_reads = [
+        statement
+        for statement in statements
+        if statement.lstrip().upper().startswith("SELECT") and "FROM projects" in statement
+    ]
+    assert project_reads == []
 
 
 async def test_automations_gate_is_checked_per_request(

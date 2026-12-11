@@ -762,7 +762,8 @@ def _refuse_agent_approval_skip(
         return
     if factory is None or not factory.may_be_enabled():
         return
-    source = conversation_store.get_conversation(agent_source_id)
+    # Only the project is needed, so no labels are read.
+    source = conversation_store.get_conversation(agent_source_id, label_keys=())
     project_id = source.project_id if source is not None else None
     if project_id is None:
         return
@@ -2664,13 +2665,15 @@ def create_scheduled_tasks_router(
                 fields["reasoning_effort"] = reasoning_effort
         if "permission_mode" in fields:
             new_mode = validate_scheduled_permission_mode(fields["permission_mode"])
-            await asyncio.to_thread(
-                _refuse_agent_approval_skip,
-                getattr(request.app.state, "factory", None),
-                conversation_store,
-                agent_source_id,
-                new_mode,
-            )
+            # Resending the stored mode, e.g. to pause the task, changes nothing.
+            if new_mode != existing.permission_mode:
+                await asyncio.to_thread(
+                    _refuse_agent_approval_skip,
+                    getattr(request.app.state, "factory", None),
+                    conversation_store,
+                    agent_source_id,
+                    new_mode,
+                )
             fields["permission_mode"] = new_mode
             # Gate the mode on the agent's harness. Clearing to null falls back to the
             # agent's own default, which must not skip approval unless the task continues
