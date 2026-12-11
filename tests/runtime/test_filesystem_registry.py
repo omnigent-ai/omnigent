@@ -14,6 +14,7 @@ the registry so tests exercise the same code path as real tool calls.
 import asyncio
 import logging
 import os
+import shutil
 import subprocess
 import threading
 from contextlib import nullcontext
@@ -2143,6 +2144,22 @@ def test_multi_repo_lists_a_worktree_whose_git_dir_name_is_not_utf8(tmp_path: Pa
     assert rows == {"worktree/file.txt": "worktree"}
     assert reader.get_baseline("worktree/file.txt") == "original"
     assert not reader.needs_snapshot("worktree/file.txt")  # git tracks the worktree's files
+
+
+def test_multi_repo_discovery_forgets_children_since_removed(tmp_path: Path) -> None:
+    """The kept repository verdicts never outgrow the children the last listing found."""
+    for name in ("kept", "removed"):
+        (tmp_path / name).mkdir()
+        _init_git_with_commit(tmp_path / name, "file.txt", "original")
+    registry = MultiRepositoryFilesystemRegistry(tmp_path)
+    reader = registry.with_git_runner(_trusted_test_git)
+    assert reader.list_changed_files("session", limit=100) == []
+    assert set(registry._repository_verdicts) == {tmp_path / "kept", tmp_path / "removed"}
+
+    shutil.rmtree(tmp_path / "removed")
+    assert reader.list_changed_files("session", limit=100) == []
+    # Copies share the verdicts, so the one the listing ran on prunes them for both.
+    assert set(registry._repository_verdicts) == {tmp_path / "kept"}
 
 
 def test_multi_repo_routing_follows_what_the_latest_listing_found(tmp_path: Path) -> None:

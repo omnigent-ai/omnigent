@@ -1774,6 +1774,7 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         if (self._cwd / ".git").exists() and _is_git_repo(self._cwd):
             return {"": self._cwd}
         roots = {}
+        checked: set[Path] = set()
         deadline = time.monotonic() + 0.25
         try:
             with os.scandir(self._cwd) as entries:
@@ -1783,12 +1784,17 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
                     if entry.name in _SKIP_DIRS or not entry.is_dir(follow_symlinks=False):
                         continue
                     root = Path(entry.path)
+                    checked.add(root)
                     if self._is_repository(root, revalidate=True):
                         roots[entry.name] = root
                         if len(roots) > 32:
                             raise GitStatusUnavailable("Workspace exceeds 32 repositories")
         except OSError as exc:
             raise GitStatusUnavailable("Repository discovery could not complete") from exc
+        # A completed scan saw every child, so verdicts for children since removed are dropped.
+        for root in list(self._repository_verdicts):
+            if root not in checked:
+                self._repository_verdicts.pop(root, None)
         return roots
 
     def _owner(self, path: str) -> tuple[str, Path] | None:
