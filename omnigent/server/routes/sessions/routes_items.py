@@ -342,13 +342,18 @@ def register_items_routes(
                 if runner_ids.get(cursor.session_id) == narrowing
             ]
         # The item read's own access check, once per session: the batch grants no more than it.
+        if user_id is None and permission_store is not None:
+            # The item read refuses a request with no user identity before any session check.
+            raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
         served: list[SessionItemCursor] = []
         for cursor in candidates:
             try:
                 await _require_access_and_level(
                     user_id, cursor.session_id, LEVEL_READ, permission_store, conversation_store
                 )
-            except OmnigentError:
+            except OmnigentError as error:
+                if error.code == ErrorCode.UNAUTHORIZED:
+                    raise
                 continue
             served.append(cursor)
         # A stale cursor names one session's item: that session is skipped, and the rest are read.

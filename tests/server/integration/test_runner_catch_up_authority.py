@@ -6,6 +6,7 @@ import uuid
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
@@ -98,3 +99,37 @@ def test_authenticated_batch_statements_grow_only_with_its_sessions(
     print(f"AUTHENTICATED BATCH STATEMENTS: {counts}")
     # About eight statements per added session; per-session work, never a per-history read.
     assert counts[33] - counts[3] <= 30 * 9
+
+
+def test_an_anonymous_runner_token_gets_the_item_reads_refusal(setup_app: Any) -> None:
+    # With auth on, a runner token alone is not a user: the batch refuses as the item read does.
+    admin, alice, stores, _ = setup_app
+    created = create_session(alice)
+    assert created.status_code == 201, created.text
+    session_id = created.json()["session_id"]
+    binding = "anonymous-catch-up-binding"
+    stores["conversation_store"].replace_runner_id(session_id, token_bound_runner_id(binding))
+    stores["conversation_store"].append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_anonymous",
+                data=MessageData(
+                    role="assistant",
+                    content=[{"type": "output_text", "text": "transcript-0"}],
+                    agent="worker",
+                ),
+            )
+        ],
+    )
+    anonymous = TestClient(admin.app)
+    item_read = anonymous.get(f"/v1/sessions/{session_id}/items")
+    batch = anonymous.post(
+        _CATCH_UP_PATH,
+        json={"sessions": [{"session_id": session_id}], "limit": 100},
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: binding},
+    )
+    assert item_read.status_code == 401
+    assert batch.status_code == item_read.status_code
+    assert "transcript-0" not in batch.text
