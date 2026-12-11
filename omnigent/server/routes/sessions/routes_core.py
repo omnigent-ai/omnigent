@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import re
 import secrets
@@ -12,7 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
 from fastapi import (
@@ -393,6 +394,8 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+# How many exact label keys one labels read may ask for.
+_MAX_LABEL_KEYS = 16
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -3302,6 +3305,7 @@ def register_core_routes(
         request: Request,
         response: Response,
         session_id: str,
+        key: Annotated[list[str] | None, Query()] = None,
     ) -> SessionLabelsResponse:
         """
         Return only the labels for a session.
@@ -3315,25 +3319,39 @@ def register_core_routes(
         :param response: The FastAPI response (for cache headers).
         :param session_id: Session/conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param key: Exact label keys to read, e.g. ``["omnigent.browser_agent_tools"]``;
+            only those are read and returned. Omitted, every label is.
         :returns: The session id and labels.
-        :raises OmnigentError: 404 if no session exists.
+        :raises OmnigentError: 404 if no session exists; ``INVALID_INPUT`` for more
+            than :data:`_MAX_LABEL_KEYS` keys.
         """
         response.headers["Cache-Control"] = "no-store"
+        keys = tuple(dict.fromkeys(key)) if key else None
+        if keys is not None and len(keys) > _MAX_LABEL_KEYS:
+            raise OmnigentError(
+                f"at most {_MAX_LABEL_KEYS} label keys can be read at once",
+                code=ErrorCode.INVALID_INPUT,
+            )
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            user_id, session_id, LEVEL_READ, permission_store, conversation_store, label_keys=keys
         )
         conv = access.conversation
         if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            read = (
+                conversation_store.get_conversation
+                if keys is None
+                else functools.partial(conversation_store.get_conversation, label_keys=keys)
+            )
+            conv = await asyncio.to_thread(read, session_id)
         if conv is None:
             raise _session_not_found()
-        return SessionLabelsResponse(
-            id=conv.id,
-            # Collapse per-user pin keys for this caller (never leak another
-            # user's pin key to a native harness bridge).
-            labels=labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title),
-        )
+        # Collapse per-user pin keys for this caller (never leak another
+        # user's pin key to a native harness bridge).
+        labels = labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title)
+        if keys is not None:
+            labels = {name: value for name, value in labels.items() if name in keys}
+        return SessionLabelsResponse(id=conv.id, labels=labels)
 
     # ── GET /sessions ───────────────────────────────────────────
 

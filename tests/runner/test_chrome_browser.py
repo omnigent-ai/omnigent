@@ -50,6 +50,12 @@ from tests._helpers.chrome_browser import decode_viewer_frame
 from tests._helpers.polling import poll_until_async
 
 _PAGE = {"targetId": "page-1", "type": "page", "title": "Home", "url": "https://example.com/"}
+_SECOND_PAGE = {
+    "targetId": "page-2",
+    "type": "page",
+    "title": "Docs",
+    "url": "https://example.org/",
+}
 _HISTORY = {
     "currentIndex": 1,
     "entries": [
@@ -1305,6 +1311,82 @@ async def test_viewer_input_and_navigation_reach_chrome() -> None:
     assert chrome.sent("Page.navigateToHistoryEntry") == [{"entryId": 7}]
     assert len(chrome.sent("Page.reload")) == 1
     await _finish(viewer, task)
+
+
+async def test_viewer_input_waits_out_an_agent_action_in_its_tab() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    with chrome_browser.agent_driving_tab("page-1"):
+        viewer.say(type="mouse", event="move", x=5, y=6)
+        viewer.say(type="mouse", event="down", x=5, y=6, button="left")
+        viewer.say(type="text", text="pasted")
+        viewer.say(type="navigate", url="https://example.org/docs")
+        viewer.say(type="resize", width=900, height=600)
+        await _settle()
+    viewer.say(type="text", text="after")
+    await _settle()
+
+    assert chrome.sent("Input.dispatchMouseEvent") == []
+    assert chrome.sent("Page.navigate") == []
+    assert chrome.sent("Input.insertText") == [{"text": "after"}]
+    # Resizing the pane isn't input to the page.
+    assert len(chrome.sent("Emulation.setDeviceMetricsOverride")) == 1
+    # One notice, however much input was dropped.
+    assert [n["message"] for n in viewer.of_type("notice")] == [
+        "The agent is using this tab; your input was ignored."
+    ]
+    await _finish(viewer, task)
+
+
+async def test_an_agent_action_releases_what_the_viewer_holds_in_its_tab(
+    tmp_path: Path,
+) -> None:
+    chrome = _FakeChrome(targets=[_PAGE])
+    viewer, task = await _start_owned(chrome, tmp_path / "state.json", "session-a")
+    viewer.say(type="key", event="down", key="Shift", code="ShiftLeft", key_code=16)
+    viewer.say(type="mouse", event="down", x=5, y=6, button="left", buttons=1)
+    await _settle()
+
+    with chrome_browser.agent_driving_tab("page-1"):
+        await chrome_browser.release_viewer_input("page-1")
+        # The user's own release arrives while the agent drives: already released.
+        viewer.say(type="key", event="up", key="Shift", code="ShiftLeft", key_code=16)
+        await _settle()
+
+    keys = [(k["type"], k["key"]) for k in chrome.sent("Input.dispatchKeyEvent")]
+    assert keys == [("rawKeyDown", "Shift"), ("keyUp", "Shift")]
+    mice = [(m["type"], m["button"]) for m in chrome.sent("Input.dispatchMouseEvent")]
+    assert mice == [("mousePressed", "left"), ("mouseReleased", "left")]
+    # Released once: a second takeover has nothing left to release.
+    await chrome_browser.release_viewer_input("page-1")
+    assert len(chrome.sent("Input.dispatchKeyEvent")) == 2
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize("first_to_leave", ["a", "b"])
+async def test_with_two_viewers_the_shown_tab_follows_the_one_that_remains(
+    tmp_path: Path, first_to_leave: str
+) -> None:
+    state_file = tmp_path / "state.json"
+    write_state(state_file, ChromeBrowserState(tabs={"session-a": ["page-1", "page-2"]}))
+    first, first_task = await _start_owned(
+        _FakeChrome(targets=[_PAGE, _SECOND_PAGE]), state_file, "session-a"
+    )
+    second_chrome = _FakeChrome(targets=[_PAGE, _SECOND_PAGE])
+    second, second_task = await _start_owned(second_chrome, state_file, "session-a")
+    second.say(type="select_tab", id="page-2")
+    await poll_until_async(lambda: chrome_browser.shown_tab("session-a") == "page-2", timeout_s=5)
+
+    leaving, staying = (first, second) if first_to_leave == "a" else (second, first)
+    tasks = {first: first_task, second: second_task}
+    await _finish(leaving, tasks[leaving])
+
+    # The agent goes on following the viewer that remains.
+    expected = "page-2" if staying is second else "page-1"
+    assert chrome_browser.shown_tab("session-a") == expected
+    await _finish(staying, tasks[staying])
+    assert chrome_browser.shown_tab("session-a") is None
 
 
 async def test_navigation_to_a_non_web_address_is_refused_with_a_notice() -> None:
