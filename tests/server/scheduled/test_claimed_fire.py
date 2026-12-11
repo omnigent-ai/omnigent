@@ -995,8 +995,18 @@ async def test_an_uncertain_first_session_record_is_not_deferred(store) -> None:
     assert conversations.ids != [] and conversations.deleted == []
 
 
+# Where the failure hits once the launched runner has connected, and whether it defers.
+@pytest.mark.parametrize(
+    ("where", "deferred"),
+    [
+        ("client_lookup", True),
+        ("session_reread", True),
+        ("prompt_prepare", True),
+        ("not_a_throttle", False),
+    ],
+)
 async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
-    store, monkeypatch: pytest.MonkeyPatch
+    store, monkeypatch: pytest.MonkeyPatch, where: str, deferred: bool
 ) -> None:
     """The deferred try launches its own runner, so the one that never got the prompt stops."""
     import omnigent.server.routes._host_launch as host_launch
@@ -1005,6 +1015,7 @@ async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
     claimed = _claim(store)
     conversations = _ConversationStore()
     host = SimpleNamespace(launched=[], live=set(), prompted=[])
+    throttle = _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
 
     def resolve(**kwargs: Any) -> Any:
         conv = kwargs["conversation_store"].get_conversation(kwargs["session_id"])
@@ -1018,8 +1029,15 @@ async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
 
     async def wait_for_runner(*_: Any, runner_id: str, **__: Any) -> Any:
         if runner_id == "runner_1":
-            # Connected; the re-read of the session that follows is throttled once.
-            _throttle_once(conversations, "get_conversation")
+            # Connected; resolving its client, or the session re-read after it, fails once.
+            if where == "client_lookup":
+                raise throttle
+            if where in ("session_reread", "not_a_throttle"):
+                _throttle_once(
+                    conversations,
+                    "get_conversation",
+                    throttle if where == "session_reread" else RuntimeError("read failed"),
+                )
         return SimpleNamespace(runner_id=runner_id)
 
     async def stop(session_id: str, host_id: str, runner_id: str, *_: Any, **__: Any) -> bool:
@@ -1039,7 +1057,15 @@ async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
     monkeypatch.setattr(sessions_routes, "_stop_session_host_runner", stop)
     monkeypatch.setattr(sessions_routes, "_ensure_runner_session_initialized", initialize)
     monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", send)
-    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    revisions: list[str] = []
+
+    async def revision(*_: Any, **__: Any) -> None:
+        # A pre-send step of the prompt send, before it marks the send as begun.
+        revisions.append(where)
+        if where == "prompt_prepare" and len(revisions) == 1:
+            raise throttle
+
+    monkeypatch.setattr(fire_mod, "_agent_revision", revision)
     deps = replace(
         _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
         host_registry=SimpleNamespace(get=lambda host_id: object()),
@@ -1052,22 +1078,30 @@ async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
 
     runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
     first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
-    [deferred] = runs.values()
-    assert (first.status, first.error_code, deferred.status) == (
+    if not deferred:
+        # A failure that isn't deferred leaves its runner alone, as before.
+        assert (first.status, first.error_code, list(runs)) == ("failed", "launch_failed", [])
+        assert host.live == {"runner_1"} and host.prompted == []
+        return
+    [deferred_try] = runs.values()
+    assert (first.status, first.error_code, deferred_try.status) == (
         "failed",
         "rate_limited",
         "scheduled",
     )
     assert host.launched == ["runner_1"] and host.live == set() and host.prompted == []
 
-    retry = store.claim_pending_run(deferred, now=deferred.scheduled_at, lease_seconds=60)
+    retry = store.claim_pending_run(deferred_try, now=deferred_try.scheduled_at, lease_seconds=60)
     assert retry is not None
     lease = StartupLease(
-        store, retry[1], now=FakeClock(deferred.scheduled_at).now, lease_seconds=_LEASE_SECONDS
+        store,
+        retry[1],
+        now=FakeClock(deferred_try.scheduled_at).now,
+        lease_seconds=_LEASE_SECONDS,
     )
     await executor.fire(store.get(claimed.task.id), lease)
 
-    ran = {run.trigger_key: run for run in _runs(store, claimed.task)}[deferred.trigger_key]
+    ran = {run.trigger_key: run for run in _runs(store, claimed.task)}[deferred_try.trigger_key]
     assert ran.status == "running"
     # Only the deferred try's runner is left, and only its session got the prompt, once.
     assert host.launched == ["runner_1", "runner_2"] and host.live == {"runner_2"}

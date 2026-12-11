@@ -3272,26 +3272,27 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
             if attempt.error is not None:
                 raise RuntimeError(f"host launch failed: {attempt.error}")
 
-            runner_client = await _wait_for_runner_client(
-                conv.id,
-                deps.runner_router,
-                deps.tunnel_registry,
-                runner_id=attempt.runner_id,
-                timeout_s=_RUNNER_CONNECT_TIMEOUT_S,
-            )
-            if runner_client is None:
-                try:
-                    await _raise_if_runner_alive(deps, target.conn, attempt.runner_id)
-                except RunnerConnectRateLimited:
-                    # A deferred try launches its own runner, so stop this one, which never
-                    # got the prompt, rather than leave it redialing through the limit.
-                    await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
-                    raise
-                raise RuntimeError("runner did not connect before timeout")
-
-            # Re-read the row: the launch wrote runner_id, and the session-init
-            # handshake wants the current agent binding.
+            # From here on the runner exists: a throttle that defers the start stops it.
             try:
+                runner_client = await _wait_for_runner_client(
+                    conv.id,
+                    deps.runner_router,
+                    deps.tunnel_registry,
+                    runner_id=attempt.runner_id,
+                    timeout_s=_RUNNER_CONNECT_TIMEOUT_S,
+                )
+                if runner_client is None:
+                    try:
+                        await _raise_if_runner_alive(deps, target.conn, attempt.runner_id)
+                    except RunnerConnectRateLimited:
+                        # A deferred try launches its own runner, so stop this one, which never
+                        # got the prompt, rather than leave it redialing through the limit.
+                        await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
+                        raise
+                    raise RuntimeError("runner did not connect before timeout")
+
+                # Re-read the row: the launch wrote runner_id, and the session-init
+                # handshake wants the current agent binding.
                 fresh = await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
             except Exception as exc:
                 await _stop_runner_if_deferred(deps, exc, conv.id, host_id, attempt.runner_id)
