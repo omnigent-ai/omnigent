@@ -444,6 +444,8 @@ describe("an SSH alias the page suggests", { skip: !unix && "needs Unix sockets"
       [200, 200],
     );
     assert.deepEqual(paths, [PROBE, METHOD, METHOD]);
+    // Settles, so asking again fails here instead of hanging on the spent question.
+    userAnswer = async () => false;
     assert.equal((await suggest({ hostId: "host-2", socketPath: GONE })).status, 200);
     assert.deepEqual(paths.slice(3), [PROBE, METHOD], "the other host still proves itself first");
     assert.deepEqual(asked, [["host-1", "my-box"]], "the server's Allow covers its other host");

@@ -1,9 +1,8 @@
 "use strict";
 
-// SSH aliases a page suggests for a host this desktop has no record for. Main
-// asks the user once per server, before SSH first runs with one of its
-// suggestions, and records an alias only after a call the host checks a token
-// for succeeds over it.
+// SSH aliases a page suggests for a host this desktop has no record for. Main asks
+// once per server before SSH runs with its suggestions, and records an alias only
+// after a call the host checks a token for succeeds over it.
 
 const { canonicalHostId } = require("./sshHosts");
 const { validateDestination } = require("./ssh_connect");
