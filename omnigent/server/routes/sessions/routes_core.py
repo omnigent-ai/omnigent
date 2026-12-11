@@ -2319,12 +2319,18 @@ def register_core_routes(
                     # still read the top-level id fields.
                     # A session not yet bound to an agent keeps the id-only body: the
                     # envelope builder requires an agent_id.
+                    initializer = getattr(request.app.state, "runner_session_initializer", None)
+                    tracked = (
+                        initializer is not None
+                        and conv.agent_id is not None
+                        and conv.runner_id is not None
+                    )
                     init_body: dict[str, Any] = {
                         "session_id": resp.id,
                         "agent_id": conv.agent_id,
                         "sub_agent_name": conv.sub_agent_name,
                     }
-                    if conv.agent_id is not None:
+                    if conv.agent_id is not None and not tracked:
                         try:
                             # ``initial_items`` are already persisted and forwarded by
                             # now, so suppress the runner's recovery turn or they run
@@ -2352,8 +2358,20 @@ def register_core_routes(
                                 exc_info=True,
                             )
                     try:
-                        await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
-                    except (httpx.HTTPError, ConnectionError):
+                        if tracked:
+                            # The coordinator records this setup for the runner's tunnel, so
+                            # recovering the parent's tree joins it instead of resuming the
+                            # session's first turn a second time.
+                            await initializer.initialize(
+                                conv,
+                                _rc,
+                                timeout=10.0,
+                                suppress_recovery_turn=True,
+                                trigger="session_create",
+                            )
+                        else:
+                            await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
+                    except (httpx.HTTPError, ConnectionError, OmnigentError, ValueError):
                         _logger.warning(
                             "Failed to notify runner about session %s",
                             resp.id,

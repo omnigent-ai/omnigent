@@ -181,6 +181,42 @@ class RunnerSessionInitializer:
                 return True
         return False
 
+    async def initialized_on(self, conversation: Conversation, generation: int) -> bool:
+        """Whether *generation* initialized this session, waiting for an attempt in flight.
+
+        The runner keeps live state for a session it set up on its current tunnel, so a
+        turn running there is live, not interrupted.
+        """
+        runner_id, agent_id = conversation.runner_id, conversation.agent_id
+        if runner_id is None or agent_id is None:
+            return False
+        for recovery in (False, True):
+            task = self._tasks.get(
+                (
+                    runner_id,
+                    generation,
+                    conversation.id,
+                    agent_id,
+                    conversation.sub_agent_name,
+                    recovery,
+                )
+            )
+            if task is None:
+                continue
+            try:
+                response = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
+                continue
+            except Exception:  # noqa: BLE001 - a failed attempt initialized nothing.
+                continue
+            if 200 <= response.status_code < 300 and runner_inference_verified(
+                conversation, response
+            ):
+                return True
+        return False
+
     async def initialize(
         self,
         conversation: Conversation,

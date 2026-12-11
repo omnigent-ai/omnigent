@@ -1029,3 +1029,92 @@ async def test_rebinding_joins_old_initialization_without_blocking_siblings(
             await asyncio.gather(old, return_exceptions=True)
             if destination is not None:
                 await asyncio.gather(destination, return_exceptions=True)
+
+
+def _running_child_on_parents_runner(store: Any, parent: Conversation) -> Conversation:
+    row = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        agent_id=parent.agent_id,
+        runner_id=parent.runner_id,
+    )
+    store.set_session_live_status(row.id, "running")
+    return store.get_conversation(row.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setup", ["finished", "in_flight"])
+async def test_restore_leaves_a_child_its_current_tunnel_set_up(
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch, setup: str
+) -> None:
+    # A sub-agent created on the parent's current tunnel is live there: its running turn
+    # was not interrupted, so recovering the parent must not set it up again to resume it.
+    store, parent, _, relay, _, _ = recovery_tree
+    tunnel = SimpleNamespace(generation=1)
+    initializer = RunnerSessionInitializer(Mock(get=lambda _: tunnel), server_version="test")
+    row = _running_child_on_parents_runner(store, parent)
+    sent, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    bodies = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        sent.set()
+        await release.wait()
+        return httpx.Response(201)
+
+    join = initializer.initialized_on
+
+    async def joining(conversation: Conversation, generation: int) -> bool:
+        joined.set()
+        return await join(conversation, generation)
+
+    monkeypatch.setattr(initializer, "initialized_on", joining)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://runner"
+    ) as client:
+        created = asyncio.create_task(
+            initializer.initialize(
+                row, client, timeout=10.0, suppress_recovery_turn=True, trigger="session_create"
+            )
+        )
+        await asyncio.wait_for(sent.wait(), 5)
+        if setup == "finished":
+            release.set()
+            await created
+        restore = asyncio.create_task(restore_active_children(parent, client, store, initializer))
+        await asyncio.wait_for(joined.wait(), 5)
+        if setup == "in_flight":
+            assert not restore.done()
+            release.set()
+        await asyncio.wait_for(restore, 5)
+        await created
+
+    assert [body["session_init"]["resume_interrupted_turn"] for body in bodies] == [False]
+    assert relay.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_restore_resumes_a_child_an_earlier_tunnel_set_up(recovery_tree: Any) -> None:
+    # The runner reconnected mid-turn: the new tunnel holds none of the child's state, so
+    # its running turn was interrupted and resumes.
+    store, parent, _, relay, _, _ = recovery_tree
+    tunnel = SimpleNamespace(generation=1)
+    initializer = RunnerSessionInitializer(Mock(get=lambda _: tunnel), server_version="test")
+    row = _running_child_on_parents_runner(store, parent)
+    bodies = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(201)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://runner"
+    ) as client:
+        await initializer.initialize(
+            row, client, timeout=10.0, suppress_recovery_turn=True, trigger="session_create"
+        )
+        tunnel.generation = 2
+        await restore_active_children(parent, client, store, initializer)
+
+    assert [body["session_init"]["resume_interrupted_turn"] for body in bodies] == [False, True]
+    assert relay.call_count == 1

@@ -285,7 +285,8 @@ async def restore_active_children(
                         return_exceptions=True,
                     )
                 mirrored = is_parent_owned_subagent(child)
-                if not mirrored:
+                # A child this tunnel already set up is live there; resuming would rerun its turn.
+                if not mirrored and not await initializer.initialized_on(child, generation):
                     response = await initializer.initialize(
                         child,
                         client,
