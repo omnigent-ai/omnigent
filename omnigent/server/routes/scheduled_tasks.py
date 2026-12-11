@@ -751,13 +751,26 @@ def _align_stored_workflow(existing: ScheduledTask, fields: dict[str, Any]) -> b
 _AGENT_AUTOMATION_ACTION = "Agent automation changes"
 
 
-def _refuse_agent_approval_skip(agent_source_id: str | None, permission_mode: str | None) -> None:
-    """Refuse a mode that skips approval when an agent, not a person, sets the automation."""
-    if agent_source_id is not None and permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
-        raise OmnigentError(
-            "An agent can't set an automation to a mode that skips approval",
-            code=ErrorCode.INVALID_INPUT,
-        )
+def _refuse_agent_approval_skip(
+    factory: Any,
+    conversation_store: ConversationStore,
+    agent_source_id: str | None,
+    permission_mode: str | None,
+) -> None:
+    """Refuse a skip mode an agent in a Factory project sets on an automation."""
+    if agent_source_id is None or permission_mode not in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return
+    source = conversation_store.get_conversation(agent_source_id)
+    project_id = source.project_id if source is not None else None
+    if factory is None or project_id is None or not factory.may_be_enabled():
+        return
+    project = factory.project(project_id)
+    if project is None or not factory.project_active(project):
+        return
+    raise OmnigentError(
+        "An agent can't set an automation to a mode that skips approval",
+        code=ErrorCode.INVALID_INPUT,
+    )
 
 
 def _inbox_cursor_task_id(task_id: str) -> str:
@@ -1744,7 +1757,13 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         timezone = await asyncio.to_thread(_resolve_create_timezone, body, store, owner_id)
         permission_mode = validate_scheduled_permission_mode(body.permission_mode)
-        _refuse_agent_approval_skip(agent_source_id, permission_mode)
+        await asyncio.to_thread(
+            _refuse_agent_approval_skip,
+            getattr(request.app.state, "factory", None),
+            conversation_store,
+            agent_source_id,
+            permission_mode,
+        )
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
         execution_target = "managed_sandbox" if joined_sandbox else body.execution_target
@@ -2643,7 +2662,13 @@ def create_scheduled_tasks_router(
                 fields["reasoning_effort"] = reasoning_effort
         if "permission_mode" in fields:
             new_mode = validate_scheduled_permission_mode(fields["permission_mode"])
-            _refuse_agent_approval_skip(agent_source_id, new_mode)
+            await asyncio.to_thread(
+                _refuse_agent_approval_skip,
+                getattr(request.app.state, "factory", None),
+                conversation_store,
+                agent_source_id,
+                new_mode,
+            )
             fields["permission_mode"] = new_mode
             # Gate the mode on the agent's harness. Clearing to null falls back to the
             # agent's own default, which must not skip approval unless the task continues
