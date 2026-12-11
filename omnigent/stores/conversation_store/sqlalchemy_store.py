@@ -1924,7 +1924,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).scalars()
             )
         matches = sorted(
-            (c for c in (self.get_conversation(cid) for cid in ids) if c is not None),
+            self.get_conversations(ids).values(),
             key=lambda c: (c.created_at, c.id),
         )
         return matches[0] if matches else None
@@ -3723,7 +3723,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected: str,
         status: str | None,
+        expired_since: int | None = None,
     ) -> bool:
+        from omnigent.stores.automatic_updates import (
+            EXPIRED_AUTOMATIC_LABEL,
+            advance_expired_automatic,
+        )
+
+        if expired_since is not None and status is not None:
+            raise ValueError("Only a discard can count an expired input")
         match = (
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
@@ -3744,11 +3752,54 @@ class SqlAlchemyConversationStore(ConversationStore):
             # transition must not slip between its read and its deletes.
             self._lock_conversation(session, conversation_id)
             result = cast("CursorResult[Any]", session.execute(statement))
-            return result.rowcount > 0
+            dropped = result.rowcount > 0
+            if dropped and expired_since is not None:
+                # The count shares this transaction, so a failed ledger write rolls
+                # back the discard instead of deleting an input that is never counted.
+                label = session.get(
+                    SqlConversationLabel,
+                    (current_workspace_id(), conversation_id, EXPIRED_AUTOMATIC_LABEL),
+                )
+                value = advance_expired_automatic(
+                    label.value if label is not None else None,
+                    trigger=item_id,
+                    since=expired_since,
+                )
+                self._write_automatic_expiry(session, conversation_id, label, value)
+            return dropped
 
         return run_write_transaction(
             self._conv_session_immediate, "transition_pending_input", write
         )
+
+    def _write_automatic_expiry(
+        self,
+        session: Session,
+        conversation_id: str,
+        label: SqlConversationLabel | None,
+        value: str | None,
+    ) -> None:
+        """Set, create or clear the expiry ledger; *label* is the row read under the lock."""
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
+            raise ValueError("Automatic update count exceeds label storage limit")
+        if value is None:
+            if label is not None:
+                session.delete(label)
+        elif label is None:
+            session.add(
+                SqlConversationLabel(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=conversation_id,
+                    key=EXPIRED_AUTOMATIC_LABEL,
+                    value=value,
+                    updated_at=now_epoch(),
+                )
+            )
+        else:
+            label.value = value
+            label.updated_at = now_epoch()
 
     def replace_automatic_expiry(
         self, conversation_id: str, *, expected: str | None, value: str | None
@@ -3763,24 +3814,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if (label.value if label is not None else None) != expected:
                 return False
-            if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
-                raise ValueError("Automatic update count exceeds label storage limit")
-            if value is None:
-                if label is not None:
-                    session.delete(label)
-            elif label is None:
-                session.add(
-                    SqlConversationLabel(
-                        workspace_id=current_workspace_id(),
-                        conversation_id=conversation_id,
-                        key=EXPIRED_AUTOMATIC_LABEL,
-                        value=value,
-                        updated_at=now_epoch(),
-                    )
-                )
-            else:
-                label.value = value
-                label.updated_at = now_epoch()
+            self._write_automatic_expiry(session, conversation_id, label, value)
             return True
 
         return run_write_transaction(

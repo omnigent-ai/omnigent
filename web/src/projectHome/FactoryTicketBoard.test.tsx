@@ -3085,6 +3085,33 @@ describe("Factory Summary navigation", () => {
     expect(reads()).toHaveLength(5);
   });
 
+  it("counts waiting mandate proposals on Rules' Edit mandate for a Manager", async () => {
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
+          ? [
+              200,
+              {
+                items: [{ id: "p1", text: "Ship daily.", source_session_id: null, updated_at: 1 }],
+                next_cursor: null,
+              },
+            ]
+          : roster(method, path),
+    });
+    renderHome(true, "/projects/Payments?tab=rules&rules_section=mandate", {
+      factoryAvailable: true,
+    });
+    const content = await screen.findByTestId("factory-rules-content");
+    const edit = await within(content).findByRole("button", {
+      name: "Edit mandate, 1 proposal waiting",
+    });
+    expect(within(edit).getByTestId("attention-count")).toHaveTextContent("1");
+  });
+
   it("keeps ticket drafts and scroll through Rules navigation", async () => {
     // The Summary window must survive the Rules and history round trip.
     const recorded = serveNavigation(true);

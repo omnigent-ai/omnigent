@@ -1,6 +1,7 @@
 """Routes the Chrome browser tab calls to set up or reset its host's Chrome profile.
 
-Only the session's owner who also owns its host may call them. The server forwards
+Only the session's owner who also owns its host may call them, and only while the
+server enables the Chrome browser, which every route checks on each request. The server forwards
 each call to the session's host as a ``host.chrome_profile_setup*`` or
 ``host.chrome_profile_reset`` frame; the host runs the setup and its runners show
 progress from the host's state file. A host too old to advertise
@@ -23,7 +24,7 @@ import asyncio
 import secrets
 from typing import Any, Final
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
@@ -50,7 +51,7 @@ from omnigent.runner.chrome_browser_profile import (
     profile_setup_error,
 )
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
@@ -118,6 +119,19 @@ class ChromeBrowserProfileSetupSaveRequest(BaseModel):
     """The ``ChromeBrowserProfileSetup`` fields, or ``null`` to remove the saved setting."""
 
 
+CHROME_BROWSER_TURNED_OFF: Final[str] = "The Chrome browser is turned off on this server."
+
+
+def require_chrome_browser(request: Request) -> None:
+    """Answer 404 unless the server enables the Chrome browser, read on each request.
+
+    Runs before any route's own work, so a flag turned off live costs no host lookup or RPC.
+    """
+    flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+    if not flags.enabled(Feature.CHROME_BROWSER):
+        raise OmnigentError(CHROME_BROWSER_TURNED_OFF, code=ErrorCode.NOT_FOUND)
+
+
 def _response(status: str, http_status: int | None = None, **fields: Any) -> JSONResponse:
     content = {"status": status, **{key: value for key, value in fields.items() if value}}
     return JSONResponse(status_code=http_status or _STATUS_CODES.get(status, 502), content=content)
@@ -149,7 +163,7 @@ def create_chrome_browser_setup_router(
         hosts, which wins over a host's own; ``None`` when it sends none.
     :returns: An :class:`APIRouter` carrying the routes.
     """
-    router = APIRouter()
+    router = APIRouter(dependencies=[Depends(require_chrome_browser)])
     deployment = (
         deployment_profile_setup.to_json_object() if deployment_profile_setup is not None else None
     )
@@ -491,10 +505,6 @@ def create_chrome_browser_setup_router(
     async def request_host_chrome(
         request: Request, host_id: str, *, save: bool = False, enabled: bool = False
     ) -> JSONResponse:
-        # Read per request: a live flag provider can turn the feature off after startup,
-        # and the Chrome browser tab asks this route on its own.
-        if not request.app.state.feature_flags.enabled(Feature.CHROME_BROWSER):
-            raise OmnigentError("The Chrome browser is turned off", code=ErrorCode.NOT_FOUND)
         conn = await owned_host_by_id(
             request,
             host_id,
@@ -523,7 +533,7 @@ def create_chrome_browser_setup_router(
         }
         if result.get("error"):
             content["error"] = result["error"]
-        # "failed" here is the host's config write failing.
+        # "failed": a host write failed (the off marker or config.yaml), not a setup state.
         http_status = 502 if status == "failed" else _STATUS_CODES.get(status, 502)
         return JSONResponse(status_code=http_status, content=content)
 
