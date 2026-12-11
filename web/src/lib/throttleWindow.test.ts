@@ -39,6 +39,18 @@ describe("the page's rate-limit window", () => {
     expect(rateLimitWaitMs()).toBe(0);
   });
 
+  it("draws the first backoff from half to one and a half times its base", () => {
+    const random = vi.mocked(Math.random);
+    random.mockReturnValue(0);
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBe(RATE_LIMIT_BASE_MS / 2);
+
+    resetRateLimitWindowForTests();
+    random.mockReturnValue(0.999);
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBeCloseTo(1.5 * RATE_LIMIT_BASE_MS, -1);
+  });
+
   it("waits out a Retry-After, capped, and then opens", () => {
     noteRateLimited(10_000);
     expect(rateLimitWaitMs()).toBe(stretched(10_000));
