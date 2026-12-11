@@ -4332,6 +4332,20 @@ class SessionItemList(BaseModel):
     has_more: bool = False
 
 
+class SessionItemCursor(BaseModel):
+    """One session and the item id to read after; ``None`` reads from its start."""
+
+    session_id: str
+    after: str | None = None
+
+
+class SessionItemCatchUpRequest(BaseModel):
+    """A batch of session cursors for the runner's catch-up read, at most 33 sessions."""
+
+    sessions: list[SessionItemCursor] = Field(default_factory=list, max_length=33)
+    limit: int = Field(default=100, ge=1, le=200)
+
+
 class SideChatSummary(BaseModel):
     """
     A side chat listed in its parent session's Workspace rail.

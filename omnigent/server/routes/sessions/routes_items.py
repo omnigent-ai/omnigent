@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -14,8 +15,9 @@ from fastapi import (
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
-from omnigent.errors import StaleCursorError
+from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
@@ -66,6 +68,7 @@ from omnigent.server.schemas import (
     AgentCostList,
     ChildSessionList,
     PaginatedList,
+    SessionItemCatchUpRequest,
     SessionItemList,
     SideChatList,
     SideChatSummary,
@@ -73,6 +76,7 @@ from omnigent.server.schemas import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 # ``?descendants=true`` depth: the default matches the CLI tree and the web
 # Agents rail; the cap bounds the in-memory walk.
@@ -98,6 +102,55 @@ def _is_settle_candidate(conv: Conversation) -> bool:
         and _session_status_cache.get(conv.id) is None
         and not runner_seen_is_fresh(conv.runner_last_seen)
     )
+
+
+_CATCH_UP_NO_BINDING = "A runner binding token is required for catch-up reads."
+# Items a catch-up request may return across all of its sessions.
+
+
+def _catch_up_narrowing_runner(request: Request) -> str | None:
+    """The runner a token-bound caller is limited to, or ``None`` when not narrowed.
+
+    Without an allow-list the binding token names the runner. An allow-listed token does
+    not imply a runner id, so such a caller is not narrowed by binding; its reads are
+    authorized by the item read's access check alone.
+    """
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    if not token or getattr(request.app.state, "runner_tunnel_tokens", None) is not None:
+        return None
+    return token_bound_runner_id(token)
+
+
+async def _add_sender_context(
+    app: Any,
+    conv: Conversation,
+    data: list[dict[str, Any]],
+    *,
+    agent_store: AgentStore | None,
+    agent_cache: AgentCache | None,
+    gate_by_project: dict[str | None, bool],
+) -> None:
+    """Add each typed user message's sender notice, as the item read and catch-up both do."""
+    if conv.project_id not in gate_by_project:
+        gate_by_project[conv.project_id] = await session_sender_context(app, conv)
+    if not gate_by_project[conv.project_id]:
+        return
+    harness = canonicalize_harness(
+        await asyncio.to_thread(
+            _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+        )
+    )
+    # Only SDK replay reads this; native transcripts replay what was typed.
+    if harness in {None, "auto"} or is_native_harness(harness):
+        return
+    for item in data:
+        content = item.get("content", [])
+        if item.get("type") != "message" or item.get("role") != "user":
+            continue
+        # The same rendering as live delivery: the sender beside the text.
+        rendered = runner_message_content(content, item.get("created_by"), harness)
+        if rendered != content:
+            item["agent_content"] = rendered
 
 
 def register_items_routes(
@@ -240,28 +293,125 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
-        if await session_sender_context(request.app, conv):
-            harness = canonicalize_harness(
-                await asyncio.to_thread(
-                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-                )
-            )
-            # Only SDK replay reads this; native transcripts replay what was typed.
-            if harness not in {None, "auto"} and not is_native_harness(harness):
-                for item in data:
-                    content = item.get("content", [])
-                    if item.get("type") != "message" or item.get("role") != "user":
-                        continue
-                    # The same rendering as live delivery: the sender beside the text.
-                    rendered = runner_message_content(content, item.get("created_by"), harness)
-                    if rendered != content:
-                        item["agent_content"] = rendered
+        await _add_sender_context(
+            request.app,
+            conv,
+            data,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            gate_by_project={},
+        )
         return PaginatedList(
             data=data,
             first_id=page.first_id,
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    # ── POST /session-items/catch-up ─────────────────────────────
+
+    @router.post(
+        "/session-items/catch-up",
+        response_model=None,
+        responses={**STALE_CURSOR_RESPONSE},
+    )
+    async def catch_up_session_items(
+        request: Request, body: SessionItemCatchUpRequest
+    ) -> dict[str, object]:
+        """
+        New items for up to 33 sessions, for the runner presenting a binding token.
+
+        Each session passes the same read check as the per-session item read. Each served
+        session gets an entry, with empty data when nothing is new. Sessions that check
+        refuses, or that are bound to another runner when the token names one, are listed
+        in ``skipped``. Raises 403 when the binding token is missing, and the item read's
+        own error when the request has no identity.
+        """
+        token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+        if not token:
+            raise OmnigentError(_CATCH_UP_NO_BINDING, code=ErrorCode.FORBIDDEN)
+        user_id = _get_user_id(request, auth_provider)
+        session_ids = [cursor.session_id for cursor in body.sessions]
+        # Checks and reads use canonical ids; the caller's spelling is kept for the response.
+        # A session or cursor that cannot be normalized is skipped, never acknowledged.
+        prepared: list[tuple[str, str, str | None]] = []
+        for cursor in body.sessions:
+            canonical = parse_uuid(cursor.session_id)
+            # An empty cursor means no cursor, as the item read treats it.
+            after = parse_uuid(cursor.after) if cursor.after else None
+            if canonical is not None and (not cursor.after or after is not None):
+                prepared.append((cursor.session_id, canonical, after))
+        candidates = prepared
+        narrowing = _catch_up_narrowing_runner(request)
+        if narrowing is not None:
+            runner_ids = await asyncio.to_thread(
+                conversation_store.get_runner_ids, [canonical for _, canonical, _ in prepared]
+            )
+            candidates = [entry for entry in prepared if runner_ids.get(entry[1]) == narrowing]
+        # The item read's own access check, once per session: the batch grants no more than it.
+        if user_id is None and permission_store is not None:
+            # The item read refuses a request with no user identity before any session check.
+            raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
+        served: list[tuple[str, str, str | None]] = []
+        scope = request.app.state.agent_session_scope
+        for entry in candidates:
+            _, canonical, _ = entry
+            try:
+                # The same agent-scope check the item read's path dependency runs for its session.
+                await asyncio.to_thread(scope.require, request, canonical, "read")
+                await _require_access_and_level(
+                    user_id, canonical, LEVEL_READ, permission_store, conversation_store
+                )
+            except OmnigentError as error:
+                if error.code == ErrorCode.UNAUTHORIZED:
+                    raise
+                continue
+            served.append(entry)
+        # A stale cursor names one session's item: that session is skipped, and the rest are read.
+        stale: set[str] = set()
+        while True:
+            served = [entry for entry in served if entry[1] not in stale]
+            try:
+                pages = await asyncio.to_thread(
+                    conversation_store.list_items_after_cursors,
+                    [(canonical, after) for _, canonical, after in served],
+                    body.limit,
+                )
+                break
+            except StaleCursorError as error:
+                culprits = {
+                    canonical for _, canonical, after in served if after == error.cursor_id
+                }
+                if not culprits:
+                    raise
+                stale |= culprits
+        conversations = await asyncio.to_thread(
+            conversation_store.get_conversations, list(pages), label_keys=()
+        )
+        gate_by_project: dict[str | None, bool] = {}
+        result: list[dict[str, object]] = []
+        for original, canonical, _ in served:
+            page = pages.get(canonical)
+            data = [item.to_api_dict() for item in page.data] if page else []
+            if page:
+                await _add_sender_context(
+                    request.app,
+                    conversations[canonical],
+                    data,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    gate_by_project=gate_by_project,
+                )
+            result.append(
+                {
+                    "session_id": original,
+                    "data": data,
+                    "has_more": bool(page and page.has_more),
+                }
+            )
+        served_ids = {original for original, _, _ in served}
+        skipped = [sid for sid in session_ids if sid not in served_ids]
+        return {"sessions": result, "skipped": skipped}
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
 

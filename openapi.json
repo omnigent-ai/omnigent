@@ -11552,6 +11552,54 @@
         ],
         "title": "SessionItem"
       },
+      "SessionItemCatchUpRequest": {
+        "description": "A batch of session cursors for the runner's catch-up read, at most 33 sessions.",
+        "properties": {
+          "limit": {
+            "default": 100,
+            "format": "int64",
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/SessionItemCursor"
+            },
+            "maxItems": 33,
+            "title": "Sessions",
+            "type": "array"
+          }
+        },
+        "title": "SessionItemCatchUpRequest",
+        "type": "object"
+      },
+      "SessionItemCursor": {
+        "description": "One session and the item id to read after; `None` reads from its start.",
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionItemCursor",
+        "type": "object"
+      },
       "SessionItemList": {
         "description": "Paginated list of session items; `data` is a page of `SessionItem`.",
         "properties": {
@@ -23766,6 +23814,56 @@
         "summary": "List Scheduled Task Runs",
         "tags": [
           "scheduled_tasks"
+        ]
+      }
+    },
+    "/v1/session-items/catch-up": {
+      "post": {
+        "description": "New items for up to 33 sessions, for the runner presenting a binding token.\n\nEach session passes the same read check as the per-session item read. Each served\nsession gets an entry, with empty data when nothing is new. Sessions that check\nrefuses, or that are bound to another runner when the token names one, are listed\nin `skipped`. Raises 403 when the binding token is missing, and the item read's\nown error when the request has no identity.",
+        "operationId": "catch_up_session_items_v1_session_items_catch_up_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionItemCatchUpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The `after`/`before` cursor names an item that no longer exists (it was deleted, or archived out of the filtered set) so the keyset bound cannot be resolved. The `error.code` is `stale_cursor`. Enumeration cannot continue from this cursor: restart from the first page, without a cursor."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Catch Up Session Items",
+        "tags": [
+          "sessions"
         ]
       }
     },

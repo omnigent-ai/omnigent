@@ -1189,6 +1189,25 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    def list_items_after_cursors(
+        self,
+        cursors: Sequence[tuple[str, str | None]],
+        limit: int = 100,
+    ) -> dict[str, PagedList[ConversationItem]]:
+        """
+        Return the items after each session's cursor, for up to 33 sessions at once.
+
+        A session without new items is left out. ``None`` as a cursor reads from
+        the session's start; a full page of ``limit`` items reports ``has_more``.
+
+        :returns: Mapping ``{session_id: PagedList}`` in input order.
+        :raises ValueError: If more than 33 sessions are given.
+        :raises omnigent.errors.StaleCursorError: If a cursor is not an item of
+            its session.
+        """
+        ...
+
+    @abstractmethod
     def append(
         self,
         conversation_id: str,

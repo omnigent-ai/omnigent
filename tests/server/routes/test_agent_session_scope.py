@@ -16,7 +16,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.entities import MessageData, NewConversationItem
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+)
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
@@ -742,3 +746,44 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
         assert len(owner_queries) == 2
         assert store.get_conversation(source).runner_id == owner_binding
         assert "/v1/sessions" in posts
+
+
+async def test_a_batched_catch_up_read_refuses_what_the_item_read_refuses(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """With Factory on, the catch-up batch applies the item read's scope to each target."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    headers = dict(alice["agent"])
+    # An allow-listed token does not narrow the batch by binding, so the scope check decides.
+    multi_user_app.state.runner_tunnel_tokens = frozenset({headers[RUNNER_TUNNEL_TOKEN_HEADER]})
+    store = SqlAlchemyConversationStore(db_uri)
+    other, own = alice["other_session"], alice["own_session"]
+    for session_id, text in ((other, "other-project-transcript"), (own, "own-transcript")):
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="resp_scope",
+                    data=MessageData(
+                        role="assistant",
+                        content=[{"type": "output_text", "text": text}],
+                        agent="worker",
+                    ),
+                )
+            ],
+        )
+
+    item_read = await client.get(f"/v1/sessions/{other}/items", headers=headers)
+    assert item_read.status_code == 404, item_read.text
+    batch = await client.post(
+        "/v1/session-items/catch-up",
+        json={"sessions": [{"session_id": own}, {"session_id": other}], "limit": 100},
+        headers=headers,
+    )
+    assert batch.status_code == 200, batch.text
+    assert batch.json()["skipped"] == [other]
+    assert "other-project-transcript" not in batch.text
+    assert "own-transcript" in batch.text

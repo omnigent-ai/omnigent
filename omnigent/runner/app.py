@@ -1458,6 +1458,17 @@ def cancel_timer(session_id: str, timer_id: str) -> bool:
 # create_runner_app; read by tool_dispatch._execute_subagent_tool.
 _session_agent_ids_ref: dict[str, str] = {}
 
+# Reconnect catch-up reads sessions in batches of this many; the server accepts at most 33.
+_CATCH_UP_BATCH_SESSIONS = 33
+# Items per session in one catch-up page; a session with more continues on the next round.
+_CATCH_UP_PAGE_LIMIT = 100
+
+
+def _use_batched_catch_up() -> bool:
+    """Whether reconnect catch-up reads items in batches rather than one request per session."""
+    return True
+
+
 # Module-level ref to _session_histories. Populated inside
 # create_runner_app; used by tests to inspect in-memory history.
 _session_histories_ref: dict[str, list[_JsonObject]] = {}
@@ -10237,6 +10248,108 @@ def create_runner_app(
         request_compaction=_request_session_compaction,
     )
 
+    def _apply_catch_up_items(session_id: str, all_new: list[_JsonObject]) -> None:
+        """Add a session's new items to its history, starting a turn for a trailing user input."""
+        new_items = _convert_raw_items_to_input(all_new)
+        _session_histories.setdefault(session_id, []).extend(
+            new_items,
+        )
+        if session_id not in _active_turns and new_items and new_items[-1].get("role") == "user":
+            if (
+                _message_already_taken(session_id, {"persisted_item_id": new_items[-1].get("id")})
+                is not None
+            ):
+                _logger.info(
+                    "catch-up re-run of an input this runner already accepted: "
+                    "session_id=%s count=%d",
+                    session_id,
+                    next(_CATCH_UP_ACCEPTED_RERUNS),
+                )
+            _begin_turn_slot(session_id)
+            _publish_turn_status(session_id, "running")
+            agent_id = _session_agent_ids.get(session_id)
+            msg_body: _JsonObject = {
+                "agent_id": agent_id,
+                "model": agent_id or "",
+                # Catch-up has no live server dispatch carrying renderer state.
+                "browser_renderer_available": False,
+            }
+            _turn_task = asyncio.create_task(
+                _run_turn_bg(msg_body, session_id),
+                name=f"turn-catchup-{session_id}",
+            )
+            _active_turns[session_id] = _turn_task
+            _turn_task.add_done_callback(
+                _background_tasks.discard,
+            )
+            _background_tasks.add(_turn_task)
+
+    async def _fetch_catch_up_page(
+        pending: list[str], paging: dict[str, str | None]
+    ) -> dict[str, _JsonObject] | None:
+        """Read one page for the pending sessions from their paging cursors; None on failure."""
+        try:
+            resp = await server_client.post(
+                "/v1/session-items/catch-up",
+                json={
+                    "sessions": [
+                        {"session_id": session_id, "after": paging[session_id]}
+                        for session_id in pending
+                    ],
+                    "limit": _CATCH_UP_PAGE_LIMIT,
+                },
+                timeout=10.0,
+            )
+            if resp.status_code != 200:
+                return None
+            body = resp.json()
+            # A 200 without the batch contract must not read as "nothing new".
+            sessions = body.get("sessions") if isinstance(body, dict) else None
+            if not isinstance(sessions, list):
+                return None
+            return {entry["session_id"]: entry for entry in sessions}
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
+
+    async def _batched_catch_up(session_ids: list[str]) -> list[str]:
+        """Read new items in batches; a session is applied once its own read completes.
+
+        Paging uses a local cursor per session. The shared cursor moves only when a
+        session's complete replay is applied, so a cancelled read replays from the start.
+        Returns the sessions to read per session: any the server did not answer, or
+        answered with more to come but no data.
+        """
+        fallback: list[str] = []
+        for start in range(0, len(session_ids), _CATCH_UP_BATCH_SESSIONS):
+            batch = session_ids[start : start + _CATCH_UP_BATCH_SESSIONS]
+            paging: dict[str, str | None] = {
+                session_id: _last_server_item_id.get(session_id) for session_id in batch
+            }
+            buffered: dict[str, list[_JsonObject]] = {}
+            pending = batch
+            while pending:
+                entries = await _fetch_catch_up_page(pending, paging)
+                still_pending: list[str] = []
+                for session_id in pending:
+                    entry = entries.get(session_id) if entries is not None else None
+                    if entry is None or (entry.get("has_more") and not entry.get("data")):
+                        buffered.pop(session_id, None)
+                        fallback.append(session_id)
+                        continue
+                    page_items = cast(list[_JsonObject], entry.get("data", []))
+                    if page_items:
+                        buffered.setdefault(session_id, []).extend(page_items)
+                        paging[session_id] = cast(str, page_items[-1]["id"])
+                    if entry.get("has_more"):
+                        still_pending.append(session_id)
+                    else:
+                        items = buffered.pop(session_id, [])
+                        if items:
+                            _last_server_item_id[session_id] = cast(str, items[-1]["id"])
+                            _apply_catch_up_items(session_id, items)
+                pending = still_pending
+        return fallback
+
     async def _catch_up_scan() -> None:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
         invalidate_server_features(server_client)
@@ -10284,7 +10397,17 @@ def create_runner_app(
         # bounded retries; the server is reachable again now, so re-deliver
         # those stranded wakes or the parent never learns its child finished.
         _retry_stranded_wakes()
-        for session_id in list(_session_histories):
+        if _use_batched_catch_up():
+            per_session_ids = await _batched_catch_up(
+                [
+                    session_id
+                    for session_id in _session_histories
+                    if not _is_native_harness(session_id)
+                ]
+            )
+        else:
+            per_session_ids = list(_session_histories)
+        for session_id in per_session_ids:
             if _is_native_harness(session_id):
                 continue
             try:
@@ -10315,47 +10438,8 @@ def create_runner_app(
                         _last_server_item_id[session_id] = last_id
                     if not page.get("has_more", False):
                         break
-                if not all_new:
-                    continue
-                new_items = _convert_raw_items_to_input(all_new)
-                _session_histories.setdefault(session_id, []).extend(
-                    new_items,
-                )
-                if (
-                    session_id not in _active_turns
-                    and new_items
-                    and new_items[-1].get("role") == "user"
-                ):
-                    if (
-                        _message_already_taken(
-                            session_id, {"persisted_item_id": new_items[-1].get("id")}
-                        )
-                        is not None
-                    ):
-                        _logger.info(
-                            "catch-up re-run of an input this runner already accepted: "
-                            "session_id=%s count=%d",
-                            session_id,
-                            next(_CATCH_UP_ACCEPTED_RERUNS),
-                        )
-                    _begin_turn_slot(session_id)
-                    _publish_turn_status(session_id, "running")
-                    agent_id = _session_agent_ids.get(session_id)
-                    msg_body: _JsonObject = {
-                        "agent_id": agent_id,
-                        "model": agent_id or "",
-                        # Catch-up has no live server dispatch carrying renderer state.
-                        "browser_renderer_available": False,
-                    }
-                    _turn_task = asyncio.create_task(
-                        _run_turn_bg(msg_body, session_id),
-                        name=f"turn-catchup-{session_id}",
-                    )
-                    _active_turns[session_id] = _turn_task
-                    _turn_task.add_done_callback(
-                        _background_tasks.discard,
-                    )
-                    _background_tasks.add(_turn_task)
+                if all_new:
+                    _apply_catch_up_items(session_id, all_new)
             except (httpx.HTTPError, RuntimeError):
                 _logger.warning(
                     "Catch-up scan failed for %s",
