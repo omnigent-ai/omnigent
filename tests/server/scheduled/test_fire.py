@@ -5141,6 +5141,18 @@ def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
 # ── Runs that start from a copy of a session ───────────────────────────────
 
 
+def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt() -> None:
+    """Sender facts reach a Slack manager at run time, so its saved prompt never changes."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
+
+    saved = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    text = fire_mod._task_event(_task(prompt=saved)).data["content"][0]["text"]
+    assert "omnigent-trigger" not in text
+    assert text.startswith("This automation watches Slack")
+    assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
+
+
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:
     assert run_prompt_text(_task(prompt="Do the work.")) == "Do the work."
     assert run_prompt_text(_task(source_session_id="conv_source", prompt=" ")) == (
