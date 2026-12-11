@@ -47,6 +47,7 @@ from omnigent.factory.role_launch import (
     role_launch_mode,
     role_offered_permission_modes,
     role_permission_args,
+    spec_declared_mode,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
@@ -144,8 +145,8 @@ def _role_permission(
     project_mode = project_mode if isinstance(project_mode, str) else None
     spec_mode = None
     if spec is not None and declared == harness:
-        spec_mode = spec.executor.config.get("permission_mode")
-        spec_mode = spec_mode if isinstance(spec_mode, str) else None
+        declared_mode = spec_declared_mode(harness, spec.executor.config)
+        spec_mode = declared_mode if isinstance(declared_mode, str) and declared_mode else None
     # Normalized as launch does, so an alias such as codex "default" shows its real mode.
     effective = role_launch_mode(harness, saved or project_mode or spec_mode)
     return _RolePermission(harness, saved, effective)

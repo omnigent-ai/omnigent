@@ -77,6 +77,7 @@ BYPASS_AGENT_ID = "487b7cb7ac30abf4debfaa578d052ec6"
 YOLO_AGENT_ID = "587b7cb7ac30abf4debfaa578d052ec6"
 SDK_BYPASS_AGENT_ID = "687b7cb7ac30abf4debfaa578d052ec6"
 NATIVE_PARENT_AGENT_ID = "787b7cb7ac30abf4debfaa578d052ec6"
+CURSOR_AGENT_ID = "a87b7cb7ac30abf4debfaa578d052ec6"
 SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
 # The sub-agents each parent agent declares; all but ``careful`` opt into skipping approval.
 SUB_AGENTS = {
@@ -101,6 +102,7 @@ AGENT_SPECS = {
         "harness: claude-sdk\n    permission_mode: bypassPermissions",
     ),
     NATIVE_PARENT_AGENT_ID: ("native-parent", "harness: claude-native"),
+    CURSOR_AGENT_ID: ("cursor-agent", "harness: cursor-native\n    exec_mode: auto-review"),
     SDK_PARENT_AGENT_ID: ("sdk-parent", "harness: claude-sdk\n    permission_mode: default"),
 }
 PARENT_AGENT_IDS = (NATIVE_PARENT_AGENT_ID, SDK_PARENT_AGENT_ID)
@@ -3697,6 +3699,27 @@ async def test_codex_default_saves_as_default_and_launches_as_approve_for_me(
         role_permission_args("codex-native", "default")
         == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
     )
+
+
+async def test_a_cursor_role_reports_the_mode_its_spec_launches_with(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=CURSOR_AGENT_ID,
+        session_overrides={"workspace": "/work/reviewer"},
+    )
+    read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert body["effective_harness"] == "cursor-native"
+    assert body["saved_permission_mode"] is None
+    # Launch reads exec_mode for Cursor, so the view must report the same mode.
+    assert body["effective_permission_mode"] == "auto-review"
 
 
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(

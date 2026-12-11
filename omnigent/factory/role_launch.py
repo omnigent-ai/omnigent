@@ -74,6 +74,13 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
     return args
 
 
+def spec_declared_mode(harness: str | None, config: Mapping[str, Any]) -> Any:
+    """The permission mode a spec's config declares for *harness*; Cursor also reads exec_mode."""
+    if harness == "cursor-native":
+        return config.get("permission_mode") or config.get("exec_mode") or ""
+    return config.get("permission_mode")
+
+
 def role_launch_mode(harness: str | None, mode: str | None) -> str | None:
     """The mode a role on *harness* launches with: the harness default for no mode or an alias."""
     if mode in (None, "default", "normal"):
