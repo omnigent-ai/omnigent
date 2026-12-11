@@ -638,6 +638,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   to the component around the element. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
   floating popup, and use Send or Enter.
+- With the `chrome_browser` feature on, the session's **Chrome browser** tab has
+  the same Draw (no Annotate) over a still of its page, sent through the same
+  outbox; see `chrome-browser-draw` in [the Chrome browser map](chrome-browser.md).
 - Change Settings → Always steer (on by default) to choose whether
   busy-session Design-mode follow-ups queue or send immediately. Existing queued
   messages retain FIFO ordering. Annotate/Draw requests ignore it: they wait above

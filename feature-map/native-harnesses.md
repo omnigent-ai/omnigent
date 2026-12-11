@@ -31,8 +31,12 @@ implements them separately, so a fix for one harness does not reach the others.
   [automations](automation-templates.md) share this curation while preserving
   saved selections on edit. Project-settings pickers are unchanged.
 - `agent-instructions`: supported native startup paths preserve authored instructions
-  and add shared guidance for showing workspace screenshots; Pi authors can keep
-  or replace its base prompt and disable automatic context files.
+  and add shared guidance for showing workspace screenshots. On a fresh launch,
+  Claude Code reads Omnigent’s instructions and the caller’s final inline prompt,
+  in that order, from a private file via `--append-system-prompt-file`. On resume
+  or when the caller supplies a prompt file, Omnigent delivers its instructions
+  through `SessionStart` and Claude handles the caller’s prompt flags. Pi authors
+  can keep or replace its base prompt and disable automatic context files.
 - `long-term-memory`: on a server with memory on, Claude Code, Codex, Pi and Antigravity
   sessions start with a note on the `memory_*` tools and a quoted index of up to
   100 saved memories (path, short description, last-updated date; the session's
