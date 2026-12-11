@@ -1,7 +1,14 @@
 // Compact router snapshots, routed comments and review handoffs keep their original prompt behind
 // System details.
 
-import { type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  type MouseEventHandler,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRightIcon,
@@ -104,6 +111,8 @@ export function TicketUpdatePreview({
   sessionId,
   messageId,
   fallback,
+  deliveryState,
+  onClick,
   ...props
 }: {
   sessionId: string | null;
@@ -113,29 +122,33 @@ export function TicketUpdatePreview({
   message: TicketUpdateMessage;
   systemText: string;
   createdAtS: number | undefined;
+  pending?: boolean;
+  deliveryState?: ReactNode;
+  onClick?: MouseEventHandler<HTMLDivElement>;
 }) {
   const { project, loading } = useTicketUpdateProject(sessionId);
   const loadingLabel =
     props.message.comment || props.message.review ? "Loading ticket" : "Loading ticket activity";
   if (loading)
     return (
-      <div
-        data-message-id={messageId}
-        className="w-full rounded-xl border text-sm text-muted-foreground"
-      >
-        <p role="status" aria-label={loadingLabel} className="px-3.5 py-2">
-          {loadingLabel}…
-        </p>
-        <TicketUpdateDetails
-          systemText={props.systemText}
-          author={props.author}
-          createdAtS={props.createdAtS}
-        />
+      <div data-message-id={messageId} className="group w-full" onClick={onClick}>
+        <div className="w-full rounded-xl border text-sm text-muted-foreground">
+          <p role="status" aria-label={loadingLabel} className="px-3.5 py-2">
+            {loadingLabel}…
+          </p>
+          <TicketUpdateDetails
+            systemText={props.systemText}
+            author={props.author}
+            createdAtS={props.createdAtS}
+          />
+        </div>
+        {deliveryState && <div className="flex max-w-full flex-col items-end">{deliveryState}</div>}
       </div>
     );
   return project ? (
-    <div data-message-id={messageId} className="w-full">
+    <div data-message-id={messageId} className="group w-full" onClick={onClick}>
       <TicketUpdateCards {...props} sessionId={sessionId} messageId={messageId} project={project} />
+      {deliveryState && <div className="flex max-w-full flex-col items-end">{deliveryState}</div>}
     </div>
   ) : (
     fallback
@@ -150,6 +163,7 @@ export function TicketUpdateCards({
   author,
   sessionId,
   messageId,
+  pending = false,
 }: {
   message: TicketUpdateMessage;
   systemText: string;
@@ -158,6 +172,7 @@ export function TicketUpdateCards({
   author: string | undefined;
   sessionId: string | null;
   messageId: string;
+  pending?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const activityId = useId();
@@ -169,6 +184,7 @@ export function TicketUpdateCards({
     queryKey: ["session", sessionId, "ticket-update-time", messageId],
     queryFn: ({ signal }) => receiptTimestamp(sessionId!, messageId, signal),
     enabled:
+      !pending &&
       Boolean(sessionId) &&
       createdAtS === undefined &&
       message.events.some((event) => event.kind === "ask" || event.payload.ask === true),
@@ -279,11 +295,11 @@ export function TicketUpdateCards({
             <Link
               to={ticketLink(row.ticketId)}
               aria-label={`Open ticket: ${title}`}
-              className="group flex min-w-0 items-center gap-2.5"
+              className="group/title flex min-w-0 items-center gap-2.5"
             >
               {stage && <StageBadge stage={stage} className="h-[18px] px-1.5 text-xs" />}
               <span
-                className="min-w-0 flex-1 truncate font-medium group-hover:underline"
+                className="min-w-0 flex-1 truncate font-medium group-hover/title:underline"
                 title={title}
               >
                 {title}

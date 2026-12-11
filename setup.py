@@ -17,14 +17,61 @@ wheel alongside the rest of the package.
 from __future__ import annotations
 
 import subprocess
+import sys
 import time
 from pathlib import Path
+from types import ModuleType
 
 from setuptools import setup
 from setuptools.command.build_py import build_py
+from setuptools.command.sdist import sdist
 
+_REPO_ROOT = Path(__file__).resolve().parent
 _MINIMUM_NODE_VERSION = (22, 13, 0)
 _MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in _MINIMUM_NODE_VERSION)
+
+
+def _space_preview_assets_module() -> ModuleType:
+    """``preview_assets.py`` loaded by path: the same extractor the driver uses."""
+    import importlib.util
+
+    source = _REPO_ROOT / "omnigent" / "resources" / "skills" / "space" / "scripts"
+    spec = importlib.util.spec_from_file_location(
+        "_omnigent_space_preview_assets", source / "preview_assets.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # Keep the skill's scripts/ directory free of __pycache__, which would ship in packages.
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+def _write_space_preview_assets(target: Path) -> bool:
+    """Write the generated preview files to ``target``; ``False`` when web/ is absent."""
+    spaces_web = _REPO_ROOT / "web" / "src" / "spaces"
+    if not (spaces_web / "sdk" / "omnigentSdkRuntimeSource.ts").is_file():
+        return False
+    _space_preview_assets_module().write_assets(spaces_web, target)
+    return True
+
+
+class _SpacePreviewSdist(sdist):
+    """Writes the preview's generated copies into the sdist's release tree.
+
+    The sdist carries no ``web/`` sources, so a wheel built from it could only find the copies
+    here. The checkout itself stays free of them.
+    """
+
+    def make_release_tree(self, base_dir: str, files: list[str]) -> None:
+        super().make_release_tree(base_dir, files)
+        _write_space_preview_assets(
+            Path(base_dir) / "omnigent" / "resources" / "skills" / "space" / "scripts"
+        )
 
 
 class _GenerateBuildInfo(build_py):
@@ -44,6 +91,17 @@ class _GenerateBuildInfo(build_py):
         super().run()
         self._bundle_examples()
         self._bundle_scripts()
+        self._bundle_space_preview()
+
+    def _bundle_space_preview(self) -> None:
+        """Write the space skill preview's SDK copies into the wheel's ``scripts/``.
+
+        Needs no node, so it runs with OMNIGENT_SKIP_WEB_UI too. Without ``web/`` (an sdist build)
+        nothing is written here: the sdist already carries the copies (``_SpacePreviewSdist``).
+        """
+        _write_space_preview_assets(
+            Path(self.build_lib) / "omnigent" / "resources" / "skills" / "space" / "scripts"
+        )
 
     def _bundle_scripts(self) -> None:
         """Copy top-level maintenance scripts into package resources."""
@@ -369,4 +427,4 @@ def _git_sha() -> str:
     return result.stdout.strip()
 
 
-setup(cmdclass={"build_py": _GenerateBuildInfo})
+setup(cmdclass={"build_py": _GenerateBuildInfo, "sdist": _SpacePreviewSdist})

@@ -27,6 +27,7 @@ from omnigent.server.scheduled.telemetry import fire_stage
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
 from tests.server.test_factory_beta import make as beta_make
@@ -728,7 +729,7 @@ async def test_relay_output_free_failure_captures_input_before_queued_hooks_run(
         assert await asyncio.to_thread(entered.wait, _TASK_TIMEOUT_S)
         append_input("The next turn must stay excluded")
         release_hook.set()
-        assert await asyncio.to_thread(session_hooks.flush_session_hooks)
+        assert await asyncio.to_thread(session_hooks.flush_session_hooks, budget(5.0))
         assert len(ended) == 1 and ended[0].status == "failed"
         assert ended[0].conversation.next_position == store.transcript_boundary_after_item(
             session_id, first.id

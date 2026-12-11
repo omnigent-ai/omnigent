@@ -9,6 +9,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
@@ -107,9 +108,10 @@ import { factoryTicketQuery } from "./factoryTicketQuery";
 
 import { FactoryTicketOwner } from "./FactoryTicketOwner";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
+import { TicketFileLevel } from "./FactoryTicketFileLink";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
-import { FactoryTicketSpend } from "./FactoryTicketSpend";
 import { FactoryTicketNumberCopy, factoryTicketNumberWithFallback } from "./FactoryTicketNumber";
 
 const NO_RELATED: string[] = [];
@@ -127,7 +129,16 @@ interface TicketPanelLayoutProps {
   onClose: () => void;
 }
 
-export function FactoryTicketPanel({
+export function FactoryTicketPanel(props: ComponentProps<typeof FactoryTicketPanelBody>) {
+  const level = props.permissionLevel ?? (props.canEdit ? LEVEL_EDIT : LEVEL_READ);
+  return (
+    <TicketFileLevel.Provider value={level}>
+      <FactoryTicketPanelBody {...props} />
+    </TicketFileLevel.Provider>
+  );
+}
+
+function FactoryTicketPanelBody({
   projectId,
   ticketId,
   stages,
@@ -414,9 +425,6 @@ export function FactoryTicketPanel({
               )}
             </dd>
           </div>
-          <div className="flex min-w-0 items-center gap-2 empty:hidden group-data-[columns=2]/ticket:contents">
-            <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
-          </div>
           {typeof ticket.completed_at === "number" && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
               <dt className="text-muted-foreground">Finished</dt>
@@ -542,7 +550,11 @@ export function FactoryTicketPanel({
       }
       heading={
         <div className="flex w-full min-w-0 flex-col gap-2">
-          <FactoryTicketNumberCopy number={ticket.number} ticketId={ticketId} />
+          <FactoryTicketNumberCopy
+            number={ticket.number}
+            ticketId={ticketId}
+            projectId={projectId}
+          />
           <FactoryTicketTitle
             title={ticket.title}
             value={title}
@@ -606,7 +618,9 @@ export function FactoryTicketPanel({
         activityPaused ? undefined : JSON.stringify(["factory-ticket", projectId, ticketId])
       }
       restoreScroll={parseEventPosition(search.get("event")) === null}
-      actions={<CopyTicketLinkButton ticketId={ticketId} />}
+      actions={
+        <CopyTicketLinkButton ticketId={ticketId} projectId={projectId} number={ticket.number} />
+      }
       footer={
         canEdit && (
           <TicketComment

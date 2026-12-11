@@ -1199,6 +1199,20 @@ _LAUNCH_CONFIG_RETRY_MAX_DELAY_S = 10.0
 _LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
+def _is_upstream_cancelled_launch_response(response: httpx.Response) -> bool:
+    """Recognize the server's retryable backing-call cancellation envelope."""
+    if response.status_code != 499:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    return isinstance(error, dict) and error.get("code") == ErrorCode.UPSTREAM_CANCELLED
+
+
 def _launch_config_fetch_is_transient(exc: httpx.HTTPError) -> bool:
     """Whether a launch-config fetch HTTP error is a transient, retryable condition.
 
@@ -1294,12 +1308,16 @@ async def _fetch_native_launch_snapshot(
         else:
             if resp.status_code == 200:
                 break
-            if last_attempt or resp.status_code not in _LAUNCH_CONFIG_RETRYABLE_STATUS:
+            retryable_status = (
+                resp.status_code in _LAUNCH_CONFIG_RETRYABLE_STATUS
+                or _is_upstream_cancelled_launch_response(resp)
+            )
+            if last_attempt or not retryable_status:
                 message = (
                     f"Could not fetch {runtime_label} launch config for {session_id!r}: "
                     f"GET /v1/sessions returned {resp.status_code}."
                 )
-                if resp.status_code >= 500 or resp.status_code in _LAUNCH_CONFIG_RETRYABLE_STATUS:
+                if resp.status_code >= 500 or retryable_status:
                     raise OmnigentError(
                         message,
                         category=ErrorCategory.SERVER,
@@ -8560,6 +8578,12 @@ async def _claude_prompt_in_history(
     """
     Report whether *prompt* is a user turn anywhere in the session's history.
 
+    Pages oldest-first and stops at the first match. A consumed launch prompt is
+    normally the session's first user turn, so it is usually found on the first
+    page. Requests only ``type=message`` items, so runs of tool-call items are not
+    paged through. Servers that predate the ``type`` parameter ignore it and return
+    every item; the user-turn check still decides the match either way.
+
     :param server_client: Runner→server client.
     :param session_id: Session id, e.g. ``"conv_abc123"``.
     :param prompt: Exact user-turn text to find, e.g. ``"hello"``.
@@ -8568,7 +8592,7 @@ async def _claude_prompt_in_history(
     from omnigent.runner.turn_routing import _user_message_texts
 
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/items"
-    params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
+    params: dict[str, str | int] = {"limit": 1000, "order": "asc", "type": "message"}
     while True:
         try:
             response = await server_client.get(path, params=params, timeout=30.0)
@@ -11081,17 +11105,6 @@ async def _delete_native_bridge_dirs(
         for label_key, bridge_dir, record, session_keys in labelled
         for directory in {bridge_dir(labels.get(label_key) or session_id), bridge_dir(session_id)}
     }
-    targets = {
-        directory
-        for directory, (record, session_keys, own_dirs) in ownership.items()
-        if bridge_serves_session(
-            directory,
-            session_id,
-            record=record,
-            session_keys=session_keys,
-            own_dirs=own_dirs,
-        )
-    }
     other_targets = {
         cursor_bridge_dir(session_id),
         goose_bridge_dir(session_id),
@@ -11101,25 +11114,20 @@ async def _delete_native_bridge_dirs(
         pi_bridge_dir(session_id),
         qwen_bridge_dir(session_id),
     }
-    targets.update(other_targets)
     ownership.update(
         (target, ("state.json", ("active_session_id", "conversation_id", "session_id"), (target,)))
         for target in other_targets
     )
-    # Attachment-cache deletion is independent of bridge ownership.
-    cache_targets = {attachment_cache_dir(target) for target in ownership}
 
     def remove_target(target: Path) -> None:
         try:
-            if not target.exists():
-                return
-            if target in cache_targets:
-                shutil.rmtree(target, ignore_errors=False)
+            cache_dir = attachment_cache_dir(target)
+            if not target.exists() and not cache_dir.exists():
                 return
             record, session_keys, own_dirs = ownership[target]
             with bridge_dir_preparation_lock(target):
-                # Recheck ownership while excluding bridge preparation and Claude handoff.
-                if not bridge_serves_session(
+                # Recheck ownership against shared-key preparation and Claude handoff.
+                if target.exists() and not bridge_serves_session(
                     target,
                     session_id,
                     record=record,
@@ -11127,7 +11135,11 @@ async def _delete_native_bridge_dirs(
                     own_dirs=own_dirs,
                 ):
                     return
-                shutil.rmtree(target, ignore_errors=False)
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=False)
+                # Shared-key preparation and Claude handoff cannot publish a new
+                # owner under this lock, so an absent bridge's cache is safe to remove.
+                shutil.rmtree(cache_dir, ignore_errors=False)
         except FileNotFoundError:
             pass
         except OSError as exc:
@@ -11138,7 +11150,7 @@ async def _delete_native_bridge_dirs(
                 exc,
             )
 
-    for target in targets | cache_targets:
+    for target in ownership:
         await asyncio.to_thread(remove_target, target)
 
 
