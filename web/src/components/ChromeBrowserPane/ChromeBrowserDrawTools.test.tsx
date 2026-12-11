@@ -376,6 +376,39 @@ describe("ChromeBrowserDrawTools", () => {
     expect(tabTools(TAB).tool).toBe("draw");
   });
 
+  it("owns Esc again on a press on the still after a press elsewhere that kept focus", async () => {
+    render(
+      <>
+        <Pane />
+        {/* An app control that keeps focus where it is when pressed. */}
+        <button type="button" onMouseDown={(event) => event.preventDefault()}>
+          Taller
+        </button>
+      </>,
+    );
+    await openDraw();
+    const layer = screen.getByTestId("draw-layer");
+    fireEvent.pointerDown(layer, { clientX: 20, clientY: 30 });
+    fireEvent.pointerUp(window, { clientX: 20, clientY: 30 });
+    const root = document.activeElement;
+    expect(isEscapeOwnerOpen()).toBe(true);
+
+    // Pressed elsewhere: Esc goes back to the app, though focus stayed in Draw.
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Taller" }));
+    fireEvent.mouseDown(screen.getByRole("button", { name: "Taller" }));
+    expect(document.activeElement).toBe(root);
+    expect(isEscapeOwnerOpen()).toBe(false);
+
+    // Pressing the still again takes it back, and Esc closes Draw.
+    fireEvent.pointerDown(layer, { clientX: 20, clientY: 30 });
+    fireEvent.pointerUp(window, { clientX: 20, clientY: 30 });
+    expect(isEscapeOwnerOpen()).toBe(true);
+    await act(async () => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    });
+    expect(tabTools(TAB).tool).toBeNull();
+  });
+
   it("leaves Draw open on an Esc an input method or the text being placed takes", async () => {
     render(<Pane />);
     await openDraw();

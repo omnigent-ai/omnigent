@@ -206,6 +206,9 @@ export function ChromeBrowserDrawTools({
   const holdFocus = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!(event.target instanceof Element) || event.target.closest(CONTROLS)) return;
     rootRef.current?.focus({ preventScroll: true });
+    // Draw owns Esc again even when focus never left it (a press elsewhere on a control that
+    // keeps focus where it is gave Esc back, and focusing the root again fires no focus event).
+    setFocused(true);
   };
   // Draw owns Esc while focus is in it, or was left on the page's body by a field Draw took
   // away (words placed or cancelled). Focus going anywhere else gives Esc back to the app.
