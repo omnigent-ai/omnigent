@@ -13655,6 +13655,8 @@ async def _automatic_approval_launch_args(
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
     from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY
+    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
     from omnigent.native.permission_modes import automatic_review_launch_args
     from omnigent.stores.user_settings_store import open_user_settings_store
 
@@ -13662,6 +13664,10 @@ async def _automatic_approval_launch_args(
         return None
     # Codex's full bypass rides a label rather than launch args.
     if body.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return None
+    # A bridged terminal (a CLI-wrapped session or a native /clear replacement)
+    # already runs in the mode it was launched with.
+    if BRIDGE_ID_LABEL_KEY in body.labels or CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in body.labels:
         return None
     native_agent = native_coding_agent_for_agent_name(agent.name)
     harness = (

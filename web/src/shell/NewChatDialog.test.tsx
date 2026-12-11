@@ -12731,21 +12731,11 @@ describe("account automatic approval default", () => {
     );
   }
 
+  // The server applies the seeded mode, so an agent's own configured mode still wins.
   it.each([
-    ["a1", "Auto", ["--permission-mode", "auto"]],
-    [
-      "a2",
-      "Approve for me",
-      [
-        "--sandbox",
-        "workspace-write",
-        "--ask-for-approval",
-        "on-request",
-        "-c",
-        'approvals_reviewer="auto_review"',
-      ],
-    ],
-  ])("starts %s in its automatic mode", async (agentId, label, args) => {
+    ["a1", "Auto"],
+    ["a2", "Approve for me"],
+  ])("shows %s starting in %s and leaves it to the server", async (agentId, label) => {
     mockAutomaticApprovalDefault(true);
     renderLanding(CAPABLE);
     selectAgent(agentId);
@@ -12753,8 +12743,39 @@ describe("account automatic approval default", () => {
 
     const { body } = await submitAndReadBody();
 
-    expect(body.terminal_launch_args).toEqual(args);
+    expect(body.terminal_launch_args).toBeUndefined();
     expect(body).not.toHaveProperty("automatic_approval");
+  });
+
+  it("sends an automatic mode picked by hand", async () => {
+    mockAutomaticApprovalDefault(true);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await expectMode("Auto");
+    pickPermissionOption("auto");
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.terminal_launch_args).toEqual(["--permission-mode", "auto"]);
+  });
+
+  it("keeps a picked Manual across a harness switch", async () => {
+    mockAutomaticApprovalDefault(true);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await expectMode("Auto");
+    pickPermissionOption("default");
+    selectAgent("a2");
+    await expectMode("Approve for me");
+    selectAgent("a1");
+    await expectMode("Manual");
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.automatic_approval).toBe(false);
+    expect(JSON.parse(localStorage.getItem(HARNESS_OPTIONS_KEY)!)["claude-native"].mode).toBe(
+      "default",
+    );
   });
 
   it("keeps a remembered non-default mode", async () => {
@@ -12813,7 +12834,7 @@ describe("account automatic approval default", () => {
     await expectMode("Auto");
     const { body } = await submitAndReadBody();
 
-    expect(body.terminal_launch_args).toEqual(["--permission-mode", "auto"]);
+    expect(body).not.toHaveProperty("automatic_approval");
   });
 
   it("starts the Manual it shows when the setting can't load", async () => {

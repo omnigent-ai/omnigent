@@ -4911,8 +4911,11 @@ function NewChatLandingContent({
     // the current list resolves to the default for the same reason.
 
     // The account's automatic approval default replaces only the harness default.
+    // A mode picked this visit, even before switching harnesses and back, stays.
     const automaticMode =
-      automaticApprovalDefault && editedOptions.mode == null
+      automaticApprovalDefault &&
+      editedOptions.mode == null &&
+      !pickedOptionKeysRef.current.get(selectedNativeHarness ?? "")?.has("mode")
         ? automaticApprovalSeedMode(selectedNativeHarness, stored.mode)
         : null;
     const resolve = (modes: readonly { value: string }[], dflt: string) => {
@@ -6686,6 +6689,31 @@ function NewChatLandingContent({
       const modePickedThisVisit =
         selectedNativeHarness != null &&
         pickedOptionKeysRef.current.get(selectedNativeHarness)?.has("mode") === true;
+      const shownMode = agentSupportsPermissionMode
+        ? permissionMode
+        : agentSupportsApprovalMode
+          ? bypassSandbox
+            ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+            : approvalMode
+          : agentSupportsCursorMode
+            ? cursorExecMode
+            : agentSupportsAgySkip
+              ? agySkipMode
+              : agentSupportsDevinPermission
+                ? devinPermissionMode
+                : null;
+      // A mode the account default seeded isn't the user's pick. The server applies
+      // it, so an agent's own mode still wins, and it isn't remembered.
+      const modeSeeded =
+        !modePickedThisVisit &&
+        automaticApprovalDefault &&
+        !smartRoutingHarnessSelected &&
+        shownMode !== null &&
+        shownMode ===
+          automaticApprovalSeedMode(
+            selectedNativeHarness,
+            readRememberedHarnessOptions(selectedNativeHarness).mode,
+          );
 
       if (effectiveAgentId === PENDING_AGENT_ID && pendingAgent) {
         // Custom agents upload their bundle with the session. Sibling and managed
@@ -6837,7 +6865,7 @@ function NewChatLandingContent({
             );
           return undefined;
         };
-        const terminalLaunchArgs = modeLaunchArgs();
+        const terminalLaunchArgs = modeSeeded ? undefined : modeLaunchArgs();
         const agentShowsModeKnob =
           agentSupportsPermissionMode ||
           agentSupportsApprovalMode ||
@@ -6916,6 +6944,7 @@ function NewChatLandingContent({
           // choice, so the saved setting mustn't replace it. Smart Routing defers.
           ...(automaticApprovalCapable &&
           (automaticApprovalSettled || modePickedThisVisit) &&
+          !modeSeeded &&
           !smartRoutingHarnessSelected &&
           terminalLaunchArgs === undefined &&
           agentShowsModeKnob
@@ -7063,18 +7092,8 @@ function NewChatLandingContent({
           smartRoutingEligible: effectiveAgentId !== PENDING_AGENT_ID && smartRoutingEligible,
           costControlMode,
         });
-        // A mode seeded by the account default isn't the user's pick; remembering
-        // it would keep that mode after the account default is turned off.
-        if (
-          launchedOptions?.mode != null &&
-          !modePickedThisVisit &&
-          automaticApprovalDefault &&
-          launchedOptions.mode ===
-            automaticApprovalSeedMode(
-              selectedNativeHarness,
-              readRememberedHarnessOptions(selectedNativeHarness).mode,
-            )
-        ) {
+        // Remembering a seeded mode would keep it after the account default is off.
+        if (modeSeeded && launchedOptions?.mode === shownMode) {
           const { mode: _seededMode, ...unseeded } = launchedOptions;
           launchedOptions = unseeded;
         }

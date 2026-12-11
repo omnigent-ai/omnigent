@@ -1,9 +1,10 @@
 """E2E: the account's automatic approval default in Settings and the composer.
 
 Settings saves the default on the real server. The composer then reads it and
-starts Claude Code in Auto and Codex in Approve for me; choosing Manual sends an
-explicit opt-out. Host, agent catalog and create are stubbed as in the other
-composer tests, so the test checks the create request the browser sends.
+shows Claude Code in Auto and Codex in Approve for me, leaving the server to
+apply them; choosing Manual sends an explicit opt-out. Host, agent catalog and
+create are stubbed as in the other composer tests, so the test checks the create
+request the browser sends.
 """
 
 from __future__ import annotations
@@ -28,7 +29,6 @@ from tests.e2e_ui.start_session.test_start_session import (
 )
 
 _SETTING_ROUTE = "/v1/settings/automatic-approval"
-_CLAUDE_AUTO_ARGS = ["--permission-mode", "auto"]
 
 
 def _save_setting(base_url: str, enabled: bool) -> None:
@@ -147,7 +147,7 @@ async def _drive_composer(base_url: str, session_id: str) -> None:
             await _hold_for_recording(page, 3_000)
             await _submit(page)
             await poll_until_async(lambda: len(bodies) == 1)
-            assert bodies[0]["terminal_launch_args"] == _CLAUDE_AUTO_ARGS
+            assert bodies[0].get("terminal_launch_args") is None
             assert "automatic_approval" not in bodies[0]
             await expect(page).to_have_url(re.compile(f"/c/{session_id}"), timeout=30_000)
             await _hold_for_recording(page, 3_000)

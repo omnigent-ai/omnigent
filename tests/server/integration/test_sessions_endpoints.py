@@ -12961,9 +12961,9 @@ _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
         ),
         pytest.param(
             True,
-            {"harness": "claude-native", "permission_mode": "plan"},
+            {"harness": "codex-native", "permission_mode": "default"},
             {},
-            ["--permission-mode", "plan"],
+            None,
             id="spec-mode",
         ),
         pytest.param(
@@ -12972,6 +12972,20 @@ _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
             {"labels": {"omnigent.codex_native.bypass_sandbox": "1"}},
             None,
             id="codex-bypass",
+        ),
+        pytest.param(
+            True,
+            {"harness": "codex-native"},
+            {"labels": {"omnigent.codex_native.bridge_id": "conv_cleared"}},
+            None,
+            id="codex-clear-replacement",
+        ),
+        pytest.param(
+            True,
+            {"harness": "claude-native"},
+            {"labels": {"omnigent.claude_native.bridge_id": "conv_cleared"}},
+            None,
+            id="claude-clear-replacement",
         ),
     ],
 )
