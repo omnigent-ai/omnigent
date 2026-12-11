@@ -21,6 +21,7 @@ from pydantic import (
     RootModel,
     SerializerFunctionWrapHandler,
     Strict,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -1845,19 +1846,29 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         return self
 
     @model_validator(mode="after")
-    def _check_git_requires_host(self) -> Self:
+    def _check_git_requires_host(self, info: ValidationInfo) -> Self:
         """
         Reject ``git`` without ``host_id`` at validation time.
 
         Worktree creation runs on a host (the server has no
         filesystem), so ``git`` is meaningless without ``host_id``.
         Failing here returns 422 instead of letting the request reach
-        the worktree path and fail late.
+        the worktree path and fail late. Orchestrated host creates may
+        defer ``host_id`` resolution to ``routing_host_session`` via
+        validation context and re-validate once resolved.
 
         :returns: The validated instance.
         :raises ValueError: If ``git`` is set but ``host_id`` is not.
         """
-        if self.git is not None and self.host_id is None and self.project_id is None:
+        allow_default_host = bool(
+            isinstance(info.context, dict) and info.context.get("allow_default_host_for_git")
+        )
+        if (
+            self.git is not None
+            and self.host_id is None
+            and self.project_id is None
+            and not allow_default_host
+        ):
             raise ValueError("git worktree creation requires host_id")
         return self
 

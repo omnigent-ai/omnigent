@@ -39,6 +39,7 @@ from omnigent.db.utils import (
     generate_agent_id,
     generate_conversation_id,
     generate_file_id,
+    now_epoch,
     rollback_shared_reads,
     shared_read_scope,
 )
@@ -64,6 +65,7 @@ from omnigent.errors import (
     ErrorCode,
     ErrorImpact,
     ErrorPhase,
+    HostSelectionError,
     OmnigentError,
     WrongReplicaError,
 )
@@ -113,6 +115,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_LOCAL,
     AuthProvider,
 )
 from omnigent.server.background_session_titles import (
@@ -336,7 +339,7 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.host_store import host_is_live
+from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.session_pull_request_store import SessionSummary
@@ -356,7 +359,7 @@ from omnigent.util.reasoning_effort import (
 from omnigent.util.session_lifecycle import (
     labels_with_closed_status,
 )
-from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
+from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 from omnigent.version import VERSION
 
 # Harnesses whose sessions offer ``/rewind``.
@@ -393,6 +396,68 @@ RoleSessionReplace = Callable[
 _SESSION_LIST_BATCH_SIZE = 1000
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
+# Bounded host scan for explicit-host selection errors.
+_EXPLICIT_HOST_LIST_LIMIT = 50
+
+
+def _resolve_owned_explicit_host(
+    host_store: HostStore,
+    host_id: str,
+    user_id: str | None,
+) -> Host | None:
+    """Resolve an explicit ``host_id`` only if it exists and belongs to *user_id*."""
+    try:
+        uuid_to_bytes(host_id)
+    except InvalidUuidError:
+        return None
+    host = host_store.get_host(host_id)
+    if host is None:
+        return None
+    if user_id is not None and host.user_id != user_id:
+        return None
+    return host
+
+
+def _owned_host_summaries(
+    host_store: HostStore | None,
+    user_id: str | None,
+) -> list[dict[str, Any]]:
+    """Return a bounded summary of non-sandbox hosts owned by *user_id*."""
+    if host_store is None:
+        return []
+    owner_id = user_id if user_id is not None else RESERVED_USER_LOCAL
+    hosts = host_store.list_owned_external_hosts(owner_id, limit=_EXPLICIT_HOST_LIST_LIMIT)
+    now = now_epoch()
+    summaries = [
+        {
+            "id": host.host_id,
+            "name": host.name,
+            "online": host_is_live(host, now=now),
+            "harnesses": host.configured_harnesses,
+        }
+        for host in hosts
+    ]
+    summaries.sort(key=lambda item: (not item["online"], item["name"]))
+    return summaries
+
+
+def _host_selection_error(
+    host_store: HostStore | None,
+    user_id: str | None,
+    *,
+    missing_for_hostless: bool,
+    unknown_host_id: str | None = None,
+) -> HostSelectionError:
+    """Build a :class:`HostSelectionError` carrying the caller's owned hosts."""
+    owned_hosts = _owned_host_summaries(host_store, user_id)
+    suffix = "choose one of your owned hosts" if owned_hosts else "no owned hosts are registered"
+    if missing_for_hostless:
+        message = f"host_id is required when the calling session has no host; {suffix}"
+    else:
+        message = f"Unknown host_id {unknown_host_id!r}; {suffix}"
+    return HostSelectionError(message, hosts=owned_hosts)
+
+
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -1963,6 +2028,7 @@ def register_core_routes(
 
         if form is not None and not isinstance(form.get("metadata"), str):
             raise HTTPException(status_code=422, detail=[_multipart_missing_detail("metadata")])
+        explicit_host = request.url.path.endswith("/sessions/orchestrated/host")
         try:
             payload = (
                 json.loads(str(form.get("metadata", "{}")))
@@ -1977,7 +2043,10 @@ def register_core_routes(
                 if isinstance(payload, dict) and payload.get("project_id") is not None
                 else SessionCreateRequest
             )
-            body = create_model.model_validate(payload)
+            body = create_model.model_validate(
+                payload,
+                context={"allow_default_host_for_git": True} if explicit_host else None,
+            )
         except json.JSONDecodeError as exc:
             raise HTTPException(
                 status_code=422,
@@ -2011,12 +2080,9 @@ def register_core_routes(
         if continuation is None or not has_level_cap(continuation.labels):
             await scope_session_create(request, body)
         reject_proactive_agent_id(body.agent_id)
-        explicit_host = request.url.path.endswith("/sessions/orchestrated/host")
-        if explicit_host and (
-            body.host_type != "external" or not body.host_id or not body.workspace
-        ):
+        if explicit_host and (body.host_type != "external" or not body.workspace):
             raise OmnigentError(
-                "Explicit host placement requires host_id and workspace on an external host",
+                "Explicit host placement requires workspace on an external host",
                 code=ErrorCode.INVALID_INPUT,
             )
         orchestration_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
@@ -2086,12 +2152,40 @@ def register_core_routes(
                 if explicit_host:
                     from omnigent.server.session_families import require_sibling_destination
 
+                    host_id_omitted = destination_host is None
+                    if host_id_omitted and placement is not None and placement.host_id:
+                        destination_host = placement.host_id
                     require_sibling_destination(
                         request,
                         placement.host_id if placement is not None else None,
-                        host_id=body.host_id,
+                        host_id=destination_host,
                         host_type=body.host_type,
                     )
+                    host_store = getattr(request.app.state, "host_store", None)
+                    if not destination_host:
+                        raise await asyncio.to_thread(
+                            _host_selection_error,
+                            host_store,
+                            user_id,
+                            missing_for_hostless=host_id_omitted,
+                            unknown_host_id=destination_host,
+                        )
+                    if host_store is not None:
+                        resolved_host = await asyncio.to_thread(
+                            _resolve_owned_explicit_host,
+                            host_store,
+                            destination_host,
+                            user_id,
+                        )
+                        if resolved_host is None:
+                            raise await asyncio.to_thread(
+                                _host_selection_error,
+                                host_store,
+                                user_id,
+                                missing_for_hostless=False,
+                                unknown_host_id=destination_host,
+                            )
+                        destination_host = resolved_host.host_id
                 elif placement is None or not placement.host_id or not placement.workspace:
                     raise OmnigentError(
                         "Sender needs a connected host and workspace", code=ErrorCode.INVALID_INPUT

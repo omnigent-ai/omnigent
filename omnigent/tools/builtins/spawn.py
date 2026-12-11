@@ -995,7 +995,9 @@ class SysSessionCreateTool(Tool):
             "message. By default the new session is a child of the caller. "
             "With agent_id, placement='same_host' creates a private independent session "
             "on the caller's host/workspace; placement='host' uses your chosen host_id "
-            "and absolute workspace, optionally creating a git worktree. "
+            "(defaulting to your own host when omitted) and absolute workspace, optionally "
+            "creating a git worktree. If host_id is omitted without a current host or is "
+            "unknown, the error lists your owned hosts. "
             "placement='managed' creates one on a new sandbox "
             "using the server's configured default provider. These sessions are grouped as "
             "nested agents when enabled on the server; otherwise they appear at the top level. "
@@ -1049,7 +1051,10 @@ class SysSessionCreateTool(Tool):
                         },
                         "host_id": {
                             "type": "string",
-                            "description": "Owned host ID; required for placement='host'.",
+                            "description": (
+                                "Owned host ID for placement='host'; defaults to the caller's "
+                                "own host when omitted."
+                            ),
                         },
                         "workspace": {
                             "type": "string",

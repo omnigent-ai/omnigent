@@ -3987,11 +3987,12 @@ async def _execute_session_create(
     if explicit_placement and placement != "host":
         return json.dumps({"error": "host_id, workspace and git require placement='host'"})
     if placement == "host":
-        if any(
-            not isinstance(args.get(key), str) or not str(args[key]).strip()
-            for key in ("host_id", "workspace")
+        if not isinstance(args.get("workspace"), str) or not str(args["workspace"]).strip():
+            return json.dumps({"error": "placement='host' requires workspace"})
+        if args.get("host_id") is not None and (
+            not isinstance(args.get("host_id"), str) or not str(args["host_id"]).strip()
         ):
-            return json.dumps({"error": "placement='host' requires host_id and workspace"})
+            return json.dumps({"error": "host_id must be a nonempty string"})
         git = args.get("git")
         if git is not None and (
             not isinstance(git, dict)
@@ -4135,8 +4136,9 @@ async def _execute_session_create(
                 }
             )
         if placement == "host":
-            host_id = str(args["host_id"])
-            unconfirmed_creation["host_id"] = host_id
+            host_id = _optional_string(args.get("host_id"))
+            if host_id is not None:
+                unconfirmed_creation["host_id"] = host_id
         # An older server ignores the field, so the session would quietly start in
         # its agent's default mode instead.
         if (
@@ -4202,7 +4204,7 @@ async def _execute_session_create(
 
         async def send_create() -> httpx.Response:
             assert server_client is not None
-            if placement in ("managed", "host"):
+            if placement == "managed" or (placement == "host" and host_id is not None):
                 from omnigent.runner.session_requests import post_on_host
 
                 return await post_on_host(
@@ -4252,6 +4254,20 @@ async def _execute_session_create(
         if placement != "child":
             denied["detail"] = resp.text[:1000]
         return json.dumps(denied)
+    if placement == "host" and resp.status_code == 400:
+        try:
+            error_body = resp.json()
+        except ValueError:
+            error_body = None
+        error_payload = error_body.get("error") if isinstance(error_body, dict) else None
+        if isinstance(error_payload, dict) and isinstance(error_payload.get("hosts"), list):
+            return json.dumps(
+                {
+                    "error": _optional_string(error_payload.get("message"))
+                    or "Unknown or missing host_id",
+                    "hosts": error_payload["hosts"],
+                }
+            )
     if resp.status_code >= 400:
         return json.dumps(
             {"error": f"sys_session_create returned {resp.status_code}", "detail": resp.text[:200]}

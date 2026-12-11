@@ -62,6 +62,7 @@ from omnigent.errors import (
     ErrorCode,
     ErrorImpact,
     ErrorPhase,
+    HostSelectionError,
     OmnigentError,
     WrongReplicaError,
     is_cancelled_rpc_error,
@@ -3981,11 +3982,12 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error = (
-            _wrong_replica_error_body(request, exc)
-            if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
-        )
+        if isinstance(exc, WrongReplicaError):
+            error = _wrong_replica_error_body(request, exc)
+        elif isinstance(exc, HostSelectionError):
+            error = {"code": exc.code, "message": exc.message, "hosts": exc.hosts}
+        else:
+            error = {"code": exc.code, "message": exc.message}
         return JSONResponse(status_code=exc.http_status, content={"error": error})
 
     @app.exception_handler(RequestValidationError)
