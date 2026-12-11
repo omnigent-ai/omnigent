@@ -731,6 +731,8 @@ def test_bulk_id_reads_split_long_id_lists_without_changing_results(
     def count_bound_ids(_conn: Any, _cursor: Any, _sql: str, parameters: Any, *_: Any) -> None:
         values = parameters.values() if isinstance(parameters, dict) else parameters
         # Ids bind as 16 bytes, UUIDs or 32-character hex, depending on the dialect.
+        # psycopg wraps bytes in Binary, which keeps the value on ``obj``.
+        values = [getattr(value, "obj", value) for value in values]
         ids_per_statement.append(
             sum(
                 (isinstance(value, bytes | memoryview) and len(value) == 16)
@@ -4946,42 +4948,42 @@ def test_runner_conversations_read_in_bounded_pages(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every by-runner read is capped, and the full walk pages on the id cursor."""
+    """Each by-runner read is one capped metadata page, and the full walk reads
+    every binding once, past pages whose conversations were deleted."""
+    from omnigent.db.db_models import SqlConversation
+
     bound_ids = sorted(
         conversation_store.create_conversation(runner_id="runner_paged").id for _ in range(5)
     )
     conversation_store.create_conversation(runner_id="runner_other")
-    monkeypatch.setattr(conversation_store_module, "RUNNER_CONVERSATIONS_PAGE_LIMIT", 2)
-    page_reads: list[tuple[int, str | None]] = []
-    list_page = conversation_store.list_conversations_by_runner_id
-
-    def recorded_page(runner_id: str, **kwargs: Any) -> list[Any]:
-        page_reads.append((kwargs["limit"], kwargs["after"]))
-        return list_page(runner_id, **kwargs)
-
-    monkeypatch.setattr(conversation_store, "list_conversations_by_runner_id", recorded_page)
-
-    walked = [
-        row.id for row in conversation_store.list_all_conversations_by_runner_id("runner_paged")
-    ]
-
-    assert walked == bound_ids
-    assert page_reads == [(2, None), (2, bound_ids[1]), (2, bound_ids[3])]
-    with pytest.raises(ValueError, match="limit"):
-        list_page("runner_paged", limit=0)
-
-    # Bindings left behind by a deleted conversation must not end the walk early,
-    # even when they fill a whole metadata page.
-    from omnigent.db.db_models import SqlConversation
-
+    # A binding outlives its conversation row while a delete is part way through.
     with conversation_store._conv_session("test_delete_conversation_rows") as session:
         for orphan_id in bound_ids[:2]:
             session.query(SqlConversation).filter_by(id=orphan_id).delete()
         session.commit()
-    assert [row.id for row in list_page("runner_paged", limit=2)] == bound_ids[2:4]
-    assert [
-        row.id for row in conversation_store.list_all_conversations_by_runner_id("runner_paged")
-    ] == bound_ids[2:]
+    monkeypatch.setattr(conversation_store_module, "RUNNER_CONVERSATIONS_PAGE_LIMIT", 2)
+
+    def binding_reads(statements: list[str]) -> list[str]:
+        return [
+            statement
+            for statement in statements
+            if "FROM omnigent_conversation_metadata" in statement and "runner_id" in statement
+        ]
+
+    with recorded_statements(engines=[conversation_store._engine]) as statements:
+        first_page = conversation_store.list_conversations_by_runner_id("runner_paged", limit=2)
+    assert first_page == []
+    assert len(binding_reads(statements)) == 1
+
+    with recorded_statements(engines=[conversation_store._engine]) as statements:
+        walked = conversation_store.list_all_conversations_by_runner_id("runner_paged")
+    assert [row.id for row in walked] == bound_ids[2:]
+    # Five bindings at two per page: three capped reads, each binding read once.
+    reads = binding_reads(statements)
+    assert len(reads) == 3, reads
+    assert all("LIMIT" in statement.upper() for statement in reads)
+    with pytest.raises(ValueError, match="limit"):
+        conversation_store.list_conversations_by_runner_id("runner_paged", limit=0)
 
 
 def test_list_conversations_by_runner_id_hydrates_labels(

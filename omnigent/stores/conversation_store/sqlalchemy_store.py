@@ -7442,10 +7442,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Return the first *limit* conversations bound to the given ``runner_id``.
 
-        Reads ``ix_conversation_metadata_runner_id`` in id order from *after*,
-        so rows examined stay O(*limit*) per statement. Bindings whose
-        conversation row is gone are skipped and the next ids read in their
-        place.
+        Reads one page of ``ix_conversation_metadata_runner_id`` in id order
+        from *after*, so rows examined stay O(*limit*). A binding whose
+        conversation row is gone is left out of the page.
 
         :param runner_id: Runner identifier, e.g.
             ``"runner_token_a1b2c3d4..."``.
@@ -7455,20 +7454,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities in id order.
         """
+        conversations, _next_after = self._list_conversations_by_runner_id_page(
+            runner_id, limit=limit, after=after, label_keys=label_keys
+        )
+        return conversations
+
+    def _list_conversations_by_runner_id_page(
+        self,
+        runner_id: str,
+        *,
+        limit: int,
+        after: str | None,
+        label_keys: tuple[str, ...] | None,
+    ) -> tuple[list[Conversation], str | None]:
         if limit <= 0:
             raise ValueError("limit must be positive")
-        conversations: list[Conversation] = []
-        cursor = after
-        # A metadata row whose conversation row is gone hydrates to nothing; read on
-        # so a short result still means no later bound session exists.
-        while len(conversations) < limit:
-            wanted = limit - len(conversations)
-            meta_rows = self._runner_metadata_page(runner_id, after=cursor, limit=wanted)
-            conversations += self._hydrate_runner_conversations(meta_rows, label_keys)
-            if len(meta_rows) < wanted:
-                break
-            cursor = meta_rows[-1].id
-        return conversations
+        meta_rows = self._runner_metadata_page(runner_id, after=after, limit=limit)
+        # The cursor follows bindings, so ones whose conversation is gone don't end a walk.
+        next_after = meta_rows[-1].id if len(meta_rows) == limit else None
+        return self._hydrate_runner_conversations(meta_rows, label_keys), next_after
 
     def _runner_metadata_page(
         self, runner_id: str, *, after: str | None, limit: int

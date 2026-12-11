@@ -1714,10 +1714,10 @@ async def test_runner_disconnect_rechecks_tunnel_after_session_lookup(
 
     lookup_started = threading.Event()
     release_lookup = threading.Event()
-    real_lookup = store.list_conversations_by_runner_id
+    real_lookup = store.list_all_conversations_by_runner_id
 
-    def delayed_lookup(lookup_runner_id: str, **kwargs: Any):  # type: ignore[no-untyped-def]
-        rows = real_lookup(lookup_runner_id, **kwargs)
+    def delayed_lookup(lookup_runner_id: str):  # type: ignore[no-untyped-def]
+        rows = real_lookup(lookup_runner_id)
         # Hold only the disconnect read; the real reconnect hook may read too.
         if lookup_runner_id == runner_id and not lookup_started.is_set():
             lookup_started.set()
@@ -1725,7 +1725,7 @@ async def test_runner_disconnect_rechecks_tunnel_after_session_lookup(
                 raise TimeoutError("offline lookup was never released")
         return rows
 
-    monkeypatch.setattr(store, "list_conversations_by_runner_id", delayed_lookup)
+    monkeypatch.setattr(store, "list_all_conversations_by_runner_id", delayed_lookup)
     reconnect: ApplicationCommunicator | None = None
     try:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1006})
@@ -1928,16 +1928,16 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
     sessions_module._session_active_response_cache[session_id] = "response-live-elsewhere"
     lookup_started = threading.Event()
     release_lookup = threading.Event()
-    real_lookup = store.list_conversations_by_runner_id
+    real_lookup = store.list_all_conversations_by_runner_id
 
-    def lookup_after_liveness_write(lookup_runner_id: str, **kwargs: Any):  # type: ignore[no-untyped-def]
+    def lookup_after_liveness_write(lookup_runner_id: str):  # type: ignore[no-untyped-def]
         if lookup_runner_id == runner_id:
             lookup_started.set()
             if not release_lookup.wait(timeout=budget(10.0)):
                 raise TimeoutError("disconnect lookup was never released")
-        return real_lookup(lookup_runner_id, **kwargs)
+        return real_lookup(lookup_runner_id)
 
-    monkeypatch.setattr(store, "list_conversations_by_runner_id", lookup_after_liveness_write)
+    monkeypatch.setattr(store, "list_all_conversations_by_runner_id", lookup_after_liveness_write)
     try:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
         await communicator.wait(timeout=budget(2.0))
@@ -2417,13 +2417,11 @@ async def test_parent_reconnect_restores_interrupted_child_on_old_runner(
     await sessions_routes._persist_session_status_error_labels(
         child.id, ErrorDetail(code=error_code, message="Disconnected"), store
     )
-    list_bound = store.list_conversations_by_runner_id
+    list_bound = store.list_all_conversations_by_runner_id
     monkeypatch.setattr(
         store,
-        "list_conversations_by_runner_id",
-        lambda runner, **kwargs: sorted(
-            list_bound(runner, **kwargs), key=lambda row: row.id == parent_id
-        ),
+        "list_all_conversations_by_runner_id",
+        lambda runner: sorted(list_bound(runner), key=lambda row: row.id == parent_id),
     )
     initializer = ap_app.state.runner_session_initializer
     initialize = initializer.initialize

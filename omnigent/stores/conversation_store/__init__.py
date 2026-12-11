@@ -2682,10 +2682,30 @@ class ConversationStore(ABC):
         :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities with
-            ``runner_id`` matching the given value, in id order. Fewer than
-            *limit* means no later session is bound to the runner.
+            ``runner_id`` matching the given value, in id order.
         """
         ...
+
+    def _list_conversations_by_runner_id_page(
+        self,
+        runner_id: str,
+        *,
+        limit: int,
+        after: str | None,
+        label_keys: tuple[str, ...] | None,
+    ) -> tuple[list[Conversation], str | None]:
+        """
+        Read one by-runner page and the cursor that continues it.
+
+        The cursor is ``None`` once the runner has no later bindings. Stores
+        that can drop bindings from a page (for example, ones whose
+        conversation is gone) override this to report the cursor of the
+        bindings they read, so a short page does not end a walk early.
+        """
+        page = self.list_conversations_by_runner_id(
+            runner_id, limit=limit, after=after, label_keys=label_keys
+        )
+        return page, (page[-1].id if len(page) == limit else None)
 
     def list_all_conversations_by_runner_id(
         self,
@@ -2698,8 +2718,9 @@ class ConversationStore(ABC):
 
         Pages follow the session-id cursor of
         :meth:`list_conversations_by_runner_id`, so each read examines at most
-        :data:`RUNNER_CONVERSATIONS_PAGE_LIMIT` rows. Pages are separate reads:
-        a session bound or unbound mid-walk may be missed or seen.
+        :data:`RUNNER_CONVERSATIONS_PAGE_LIMIT` bindings, and the walk reads each
+        binding once. Pages are separate reads: a session bound or unbound
+        mid-walk may be missed or seen.
 
         :param runner_id: Runner identifier, e.g. ``"runner_token_a1b2c3d4..."``.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
@@ -2708,16 +2729,15 @@ class ConversationStore(ABC):
         bound: list[Conversation] = []
         after: str | None = None
         while True:
-            page = self.list_conversations_by_runner_id(
+            page, after = self._list_conversations_by_runner_id_page(
                 runner_id,
                 limit=RUNNER_CONVERSATIONS_PAGE_LIMIT,
                 after=after,
                 label_keys=label_keys,
             )
             bound.extend(page)
-            if len(page) < RUNNER_CONVERSATIONS_PAGE_LIMIT:
+            if after is None:
                 return bound
-            after = page[-1].id
 
     @abstractmethod
     def set_host_id(
