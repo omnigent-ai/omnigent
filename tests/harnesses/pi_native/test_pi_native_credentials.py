@@ -18,6 +18,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.harnesses.pi_native import auth_command
 from omnigent.harnesses.pi_native import credentials as creds
 from omnigent.inner._proc import process_alive
@@ -1652,6 +1653,43 @@ def test_openai_responses_wire_api_default() -> None:
     assert provider.api == "openai-responses"
     assert provider.base_url == "https://api.openai.com/v1"
     assert provider.model == "gpt-4o"
+
+
+def test_managed_gateway_auth_never_falls_back_to_another_identity() -> None:
+    """A managed Databricks gateway default fails loudly instead of being replaced.
+
+    Without the rejection, the databricks-kind fallback, another provider, or
+    Pi's own login would silently serve the session under a different identity.
+    """
+    config = {
+        "providers": {
+            "managed-gateway": {
+                "kind": "gateway",
+                "default": True,
+                "openai": {
+                    "base_url": "https://gateway.example.com/v1",
+                    "auth": {
+                        "type": "databricks",
+                        "workspace_host": "https://workspace.example.com",
+                        "profile": "security-profile",
+                    },
+                    "models": {"default": "gpt-security"},
+                },
+            },
+            "other-workspace": {"kind": "databricks", "profile": "other-profile"},
+            "other-key": {
+                "kind": "key",
+                "openai": {
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-other",
+                    "models": {"default": "gpt-4o"},
+                },
+            },
+        }
+    }
+
+    with pytest.raises(OmnigentError, match="supported only by brokered Codex"):
+        creds.resolve_pi_native_provider(config_loader=lambda: config)
 
 
 def test_openai_responses_wire_api_explicit() -> None:

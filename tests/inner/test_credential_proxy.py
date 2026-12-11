@@ -563,3 +563,20 @@ def test_cached_profile_token_reuses_until_its_bounded_expiry() -> None:
     clock["now"] = 1_091.0 + 269.0
     assert cached() == "opaque-token"
     assert len(minted) == 2
+
+
+def test_cached_profile_token_rejects_a_token_that_expires_while_minting() -> None:
+    clock = {"now": 1_000.0}
+
+    def slow_mint() -> str:
+        # The helper finishes after the token it returns has already expired.
+        clock["now"] = 1_010.0
+        return _jwt(1_005.0)
+
+    cached = _CachedProfileToken(slow_mint, clock=lambda: clock["now"])
+
+    with pytest.raises(ValueError, match="credential is invalid"):
+        cached()
+    # Nothing was cached, so the next request mints again instead of reusing it.
+    with pytest.raises(ValueError, match="credential is invalid"):
+        cached()
