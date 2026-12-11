@@ -2,6 +2,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { authenticatedFetch } from "@/lib/identity";
+import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import type * as OpenLinkInAppModule from "@/lib/openLinkInApp";
 import { ProjectFileViewer } from "@/projectHome/ProjectFileViewer";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
 import { useEffect, useRef, type ReactNode } from "react";
@@ -19,6 +21,10 @@ vi.mock("@/lib/identity", () => ({
   subscribeIdentity: () => () => {},
 }));
 vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn(() => false) }));
+vi.mock("@/lib/openLinkInApp", async (importOriginal) => ({
+  ...(await importOriginal<typeof OpenLinkInAppModule>()),
+  followLinkWithPopupFallback: vi.fn((event: Event) => event.preventDefault()),
+}));
 vi.mock("react-pdf", () => ({
   pdfjs: { GlobalWorkerOptions: {} },
   Document: ({
@@ -99,6 +105,24 @@ it("passes an already fetched project PDF Blob through without base64 conversion
 it("retains session permission lookup for workspace PDFs", () => {
   render(<PdfViewer data={data} conversationId="session" />);
   expect(useCanEdit).toHaveBeenCalledWith("session");
+});
+
+it.each([
+  ["session", <PdfViewer key="session" data={data} conversationId="session" />, "session"],
+  ["project", <PdfDocumentViewer key="project" data={data} canComment={false} />, undefined],
+])("sends %s PDF web link clicks through the shared link handler", async (_, viewer, session) => {
+  render(viewer);
+  const page = (await screen.findByText("Selected PDF text")).closest("[data-page-number]")!;
+  page.insertAdjacentHTML(
+    "beforeend",
+    '<div class="annotationLayer"><a href="https://review.example.test/pulls/1">Open pull request</a></div>',
+  );
+  fireEvent.click(screen.getByText("Open pull request"));
+  expect(followLinkWithPopupFallback).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "click" }),
+    "https://review.example.test/pulls/1",
+    session,
+  );
 });
 
 it.each([false, true])("gates PDF selection comments with canComment=%s", async (canComment) => {
