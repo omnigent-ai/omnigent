@@ -34,6 +34,7 @@ from omnigent.server.routes.sessions import (
 )
 from omnigent.server.schemas import SessionResponse
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests.budgets import budget
 
 
 async def _drain_model_options(session_id: str) -> None:
@@ -1291,12 +1292,12 @@ async def test_session_snapshot_preserves_status_published_during_probe(
         _get_session_snapshot(conv_store, session_id)  # type: ignore[arg-type]
     )
     try:
-        await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+        await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
         helpers._publish_status(
             session_id, published_status, failure_origin="synthetic_native_failure"
         )
         runner_client.release.set()
-        snapshot = await asyncio.wait_for(snapshot_task, timeout=1.0)
+        snapshot = await asyncio.wait_for(snapshot_task, timeout=budget(1.0))
 
         assert snapshot.status == (
             "running" if published_status == "waiting" else published_status
@@ -1343,7 +1344,7 @@ async def test_session_status_edge_before_probe_task_starts_takes_precedence(
         assert _sessions_mod._runner_status_probe_inflight.get(session_id) is not None
         helpers._publish_status(session_id, "idle")
         runner_client.release.set()
-        assert await asyncio.wait_for(probe, timeout=1.0) == "idle"
+        assert await asyncio.wait_for(probe, timeout=budget(1.0)) == "idle"
         assert _sessions_mod._session_status_cache.get(session_id) == "idle"
     finally:
         runner_client.release.set()
@@ -1448,7 +1449,7 @@ async def test_session_snapshot_concurrent_cache_misses_share_one_status_probe()
     first = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
-    await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+    await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
     second = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
@@ -1476,7 +1477,7 @@ async def test_session_snapshot_cancelled_caller_does_not_abort_shared_status_pr
     first = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
-    await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+    await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
     second = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
