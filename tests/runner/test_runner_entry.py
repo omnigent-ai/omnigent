@@ -3685,6 +3685,7 @@ async def test_runner_shutdown_closes_terminal_registry(
     sync_clients: list[_TrackingSyncClient] = []
     terminal_sweeps: list[int] = []
     bridge_sweeps: list[int] = []
+    skill_dir_sweeps: list[int] = []
     watching = False
     watchdog_roles: list[str] = []
     stall_records: queue.Queue[logging.LogRecord] = queue.Queue()
@@ -3769,6 +3770,10 @@ async def test_runner_shutdown_closes_terminal_registry(
         lambda: bridge_sweeps.append(1) or 0,
     )
     monkeypatch.setattr(
+        "omnigent.inner.codex_staging.reap_orphaned_skill_dirs",
+        lambda: skill_dir_sweeps.append(1) or 0,
+    )
+    monkeypatch.setattr(
         "omnigent.runtime.harnesses.process_manager.HarnessProcessManager",
         _FakeProcessManager,
     )
@@ -3806,6 +3811,7 @@ async def test_runner_shutdown_closes_terminal_registry(
     assert process_managers[0].shutdown_called
     assert terminal_sweeps == ([] if host_owns_global_cleanup else [1])
     assert bridge_sweeps == ([] if host_owns_global_cleanup else [1])
+    assert skill_dir_sweeps == ([] if host_owns_global_cleanup else [1])
     assert terminal_registries and terminal_registries[0].shutdown_called
     assert terminal_registries[0].conversation_link_base_url == "http://runner.test"
     # In Omnigent mode (P1) the entry point passes mcp_manager=None; MCP calls are

@@ -3601,7 +3601,7 @@ requires-dist = [
     { name = "daytona", extras = ["v0-sdk"], marker = "extra == 'daytona'", specifier = ">=2,<3" },
     { name = "e2b", marker = "extra == 'e2b'", specifier = ">=2.26,<3" },
     { name = "fastapi", specifier = ">=0.100,<1" },
-    { name = "filelock", specifier = ">=3.0" },
+    { name = "filelock", specifier = ">=4.3.0" },
     { name = "frizbee", specifier = ">=0.13,<1" },
     { name = "ftfy", specifier = ">=6.0" },
     { name = "github-copilot-sdk", marker = "extra == 'copilot'", specifier = ">=1,<2" },
