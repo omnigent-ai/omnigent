@@ -163,13 +163,14 @@ def _require_offered_mode(
     mode = overrides["permission_mode"]
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         return  # The store refuses these with its own message.
-    if _role_agent_and_spec(factory, project, agent_id, {})[0] is None:
+    agents: dict[str, _AgentAndSpec] = {}
+    if _role_agent_and_spec(factory, project, agent_id, agents)[0] is None:
         raise OmnigentError(
             "Choose an agent for this role before setting its permission mode, "
             "or leave it inherited.",
             code=ErrorCode.INVALID_INPUT,
         )
-    permission = _role_permission(factory, project, overrides, agent_id, {})
+    permission = _role_permission(factory, project, overrides, agent_id, agents)
     if permission.harness is None:
         return  # Without a harness there is nothing to check the mode against; launch refuses it.
     # The create path checks every requested mode against its harness before the role's rules.
