@@ -78,6 +78,7 @@ from omnigent.models.model_override import (
 )
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
@@ -10886,7 +10887,13 @@ async def _drain_inbox(
         else:
             await _cleanup_drained_subagent_work(evaluation.payload, server_client=server_client)
     for payload in retry_payloads:
-        inbox.put_nowait(payload)
+        bounded_put(
+            inbox,
+            payload,
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+        )
     return "\n\n".join(items) if items else "Inbox is empty — no completed tasks."
 
 
@@ -11023,8 +11030,12 @@ def _spawn_async_tool(
     cancel_event = asyncio.Event()
 
     def _report(status: str, output: str) -> None:
-        session_inbox.put_nowait(
-            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output}
+        bounded_put(
+            session_inbox,
+            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output},
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
         )
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return
