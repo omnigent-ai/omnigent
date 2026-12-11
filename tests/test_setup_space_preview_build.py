@@ -101,25 +101,36 @@ def test_a_wheel_built_from_the_sdist_carries_every_preview_file(tmp_path: Path)
 
 
 def _bundler(module, build_lib: Path):
-    """The bundler step on a build instance, as setuptools calls it from ``run``."""
+    """A build instance on which the bundler step runs directly, without ``run``."""
     build = module._GenerateBuildInfo.__new__(module._GenerateBuildInfo)
     build.build_lib = str(build_lib)
     return build
 
 
-def test_the_bundler_writes_the_three_assets_into_build_lib_even_with_the_ui_skipped(
+def test_the_skipped_ui_build_run_writes_the_three_assets_and_no_checkout_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Drives ``_GenerateBuildInfo.run`` with OMNIGENT_SKIP_WEB_UI=true. Only the external tool
+    boundaries are stubbed: the web build, the build-info writer (which writes into the source
+    tree) and setuptools' own build_py ``run``. The example and script copies and the preview step
+    are real."""
     module = _load_setup_module()
     if not (Path(module._REPO_ROOT) / "web" / "src" / "spaces").is_dir():
         pytest.skip("web/src/spaces is not in this checkout")
     monkeypatch.setenv("OMNIGENT_SKIP_WEB_UI", "true")
-    _bundler(module, tmp_path)._bundle_space_preview()
+    base = module._GenerateBuildInfo.__mro__[1]
+    monkeypatch.setattr(base, "run", lambda self: None, raising=False)
+    monkeypatch.setattr(module._GenerateBuildInfo, "_build_web_ui", lambda self: None)
+    monkeypatch.setattr(module._GenerateBuildInfo, "_write_build_info", lambda self: None)
+    build = module._GenerateBuildInfo.__new__(module._GenerateBuildInfo)
+    build.build_lib = str(tmp_path)
+    build.run()
     scripts = tmp_path / "omnigent" / "resources" / "skills" / "space" / "scripts"
     for name in GENERATED:
         assert (scripts / name).is_file(), name
     assert "(function (config)" in (scripts / "sdk_runtime.js").read_text()
-    assert not (REPO_ROOT / SCRIPTS / "sdk_runtime.js").exists()
+    # The checkout keeps no generated copy: the build writes into build_lib only.
+    assert not [name for name in GENERATED if (REPO_ROOT / SCRIPTS / name).exists()]
 
 
 def test_the_bundler_writes_nothing_without_web_sources(

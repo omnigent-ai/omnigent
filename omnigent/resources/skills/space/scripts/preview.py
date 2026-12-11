@@ -650,6 +650,9 @@ def main(argv: list[str]) -> int:
     for scheme in schemes:
         if scheme not in ("light", "dark"):
             raise PreviewError(f"--scheme takes light or dark, got {scheme!r}")
+    if not schemes or not widths:
+        # An empty matrix would run no renderings and still report success; refuse it up front.
+        raise PreviewError("--scheme and --width each need at least one value")
     args.out.mkdir(parents=True, exist_ok=True)
 
     results: list[dict[str, Any]] = []

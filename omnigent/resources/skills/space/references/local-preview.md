@@ -65,7 +65,7 @@ Options:
 | `--steps` | none | JSON list of steps (below), run in each rendering |
 | `--out` | `space-preview` | PNGs and `report.json` go here |
 | `--scheme` | `light,dark` | renderings to make |
-| `--width` | `1440` | comma-separated viewport widths; `390` is a phone |
+| `--width` | `1440` | comma-separated viewport widths; `390` is a phone; an empty list exits 2 |
 | `--height` | `900` | viewport height |
 | `--latency-ms` | `0` | delay every host answer |
 | `--fail METHOD:CODE[:COUNT]` | none | fail the next COUNT calls of METHOD (repeatable) |
@@ -104,7 +104,9 @@ A JSON object. Every field is optional; defaults in brackets.
   or `hang` (never finishes, for checking a spinner that stays on). `delayMs` defaults to 1200.
 - `cachedCollections`: names whose records the page's first watch read finds already cached (the
   `cached: true` snapshot). Use it to check that the page shows that snapshot at once and then
-  replaces it.
+  replaces it. A plain name caches the default page (100 records). To cache a watch that asks for
+  another limit, give `{"collection": "...", "limit": N}`; the SDK serves a cached read only to a
+  watch with the same limit.
 - `sessions`, `pendingInput`: arrays the session calls return. Shapes as in `sdk.md`.
 
 Use made-up values only: never the person's real records, and never anything copied from a
@@ -144,6 +146,9 @@ steps have run.
 
 ## States to exercise
 
+- Retried writes: the stand-in answers a retry with the original result only when the operation ID
+  and the request match (as the server does). The same ID with another request, including the same
+  ID in another collection, is a `CONFLICT`. A retried action gets its first receipt.
 - Cached first load: `cachedCollections` for a collection with records; expect the list at once,
   then the same records after the live read.
 - Empty data: a seed with the collection empty or absent. Check the empty state's text and that the

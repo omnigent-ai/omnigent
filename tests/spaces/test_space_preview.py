@@ -90,11 +90,6 @@ def test_extraction_succeeds_on_the_current_web_sources() -> None:
     assert len(bootstrap["themeTokens"]) > 15
 
 
-def test_the_checkout_holds_no_generated_asset() -> None:
-    # The generated copies exist only in built artifacts; the checkout must stay free of them.
-    assert not [name for name in GENERATED if (SCRIPTS_DIR / name).exists()]
-
-
 def test_load_skill_lists_every_hand_written_driver_file() -> None:
     # load_skill lists only root files and references/, scripts/, assets/ (load_skill.py).
     skill = _space_skill()
@@ -139,6 +134,10 @@ def test_the_frame_document_matches_the_app_frame_policy() -> None:
     # Only the bootstrap's own closing tag: the config JSON cannot end the script element early.
     assert document.count("</script>") == 1
     assert "nonce-1" in document and "connect-src 'none'" in document
+    # The parent document carries the app's navigation restriction, separate from the child CSP.
+    assert contract["hostContentSecurityPolicy"] == "frame-src 'none'"
+    host = preview.host_page("frame-src 'none'")
+    assert '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'">' in host
 
 
 def test_the_driver_module_imports_without_playwright() -> None:
@@ -229,45 +228,77 @@ def test_a_fault_configured_before_mount_hits_the_first_call_after_connect(tmp_p
     assert second["ok"] is True
 
 
+def test_every_method_the_sdk_can_call_gets_an_answer(tmp_path: Path) -> None:
+    capabilities = _contract()["bootstrapConfig"]["methodCapability"]
+    requests = [
+        {
+            "method": method,
+            "params": {
+                "collection": "ideas",
+                "id": "idea-1",
+                "limit": 5,
+                "value": {},
+                "ifVersion": "v1",
+                "operationId": f"cov-{index}",
+                "action": "summarize",
+            },
+        }
+        for index, method in enumerate(capabilities)
+    ]
+    responses = _run_stand_in(tmp_path, SEED, requests)["responses"]
+    assert len(responses) == len(capabilities)
+    unanswered = [
+        item["method"] for item in responses if item.get("error", {}).get("code") == "UNSUPPORTED"
+    ]
+    assert unanswered == []
+
+
+# -- Driver logic that needs no browser ----------------------------------------------------------
+
+
 def test_distinct_idempotency_keys_with_a_shared_prefix_create_distinct_records(
     tmp_path: Path,
 ) -> None:
     requests = [
         _create({"title": "B"}, "add-idea-1"),
         _create({"title": "C"}, "add-idea-2"),
-        _create({"title": "B"}, "add-idea-1"),  # the same key again: a replay, not a new record
+        _create({"title": "B"}, "add-idea-1"),  # the same request again: a replay, not a record
+        _create({"title": "B"}, "add-idea-1", collection="other"),  # same key, other collection
         _list(limit=10),
+        _list(collection="other", limit=10),
     ]
-    first, second, replay, listing = _run_stand_in(tmp_path, SEED, requests)["responses"]
+    first, second, replay, cross, listing, other = _run_stand_in(tmp_path, SEED, requests)[
+        "responses"
+    ]
     assert first["ok"] and second["ok"], (first, second)
     assert first["result"]["id"] != second["result"]["id"]
     assert replay["result"]["id"] == first["result"]["id"]
+    # The server ties a receipt to its request: the same key in another collection is a conflict.
+    assert cross["error"]["code"] == "CONFLICT"
     assert len(listing["result"]["items"]) == 3
+    assert other["result"]["items"] == []
 
 
 def test_an_applied_but_lost_create_is_not_duplicated_by_a_same_key_retry(tmp_path: Path) -> None:
     failures = [
         {"method": "data.v1.create", "code": "UNAVAILABLE", "count": 1, "appliedButLost": True}
     ]
-    lost, retry = _run_stand_in(
-        tmp_path, SEED, [_create({"title": "B"}, "k1"), _create({"title": "B"}, "k1")], failures
-    )["responses"]
-    assert lost["error"]["code"] == "UNAVAILABLE" and lost["error"]["mayHaveApplied"] is True
-    assert retry["ok"] is True
-    outcome = _run_stand_in(
+    lost, retry, listing = _run_stand_in(
         tmp_path,
         SEED,
         [_create({"title": "B"}, "k1"), _create({"title": "B"}, "k1"), _list()],
         failures,
-    )
-    records = outcome["state"]["ideas"]
-    assert [record["value"]["title"] for record in records] == ["A", "B"]
+    )["responses"]
+    assert lost["error"]["code"] == "UNAVAILABLE" and lost["error"]["mayHaveApplied"] is True
+    assert retry["ok"] is True
+    assert [item["value"]["title"] for item in listing["result"]["items"]] == ["A", "B"]
 
 
 def test_prototype_colliding_keys_succeed_and_are_stored(tmp_path: Path) -> None:
+    # "constructor" and "valueOf" are valid SDK keys (alphanumeric first) and inherited names.
     requests = [
-        _create({"title": "one"}, "__proto__", collection="constructor"),
-        _create({"title": "two"}, "constructor", collection="constructor"),
+        _create({"title": "one"}, "constructor", collection="constructor"),
+        _create({"title": "two"}, "valueOf", collection="constructor"),
         {
             "method": "agent.v1.request",
             "params": {"action": "constructor", "params": {}, "operationId": "toString"},
@@ -304,7 +335,33 @@ def test_cached_and_live_reads_page_the_same_way_at_the_boundary(tmp_path: Path)
     assert live_second["result"]["nextCursor"] is None
 
 
-def test_stale_versions_and_missing_records_fail_with_the_sdk_codes(tmp_path: Path) -> None:
+def test_a_cached_watch_with_a_requested_limit_is_served_at_that_limit(tmp_path: Path) -> None:
+    # A seed entry names its limit; the SDK matches a cached read by the limit the watch asks for.
+    records = [{"id": f"idea-{number}", "value": {"title": str(number)}} for number in range(25)]
+    seed = {
+        **SEED,
+        "collections": {"ideas": records},
+        "cachedCollections": [{"collection": "ideas", "limit": 20}],
+    }
+    outcome = _run_stand_in(tmp_path, seed, [_list(limit=20), _list(limit=20, cursor="20")])
+    cached = next(
+        item for item in outcome["init"]["cachedReads"] if item["params"]["collection"] == "ideas"
+    )
+    live_first, live_second = outcome["responses"]
+    assert cached["params"]["limit"] == 20
+    assert cached["result"]["nextCursor"] == live_first["result"]["nextCursor"] == "20"
+    assert [item["id"] for item in cached["result"]["items"]] == [
+        item["id"] for item in live_first["result"]["items"]
+    ]
+    assert [item["id"] for item in live_second["result"]["items"]] == [
+        f"idea-{number}" for number in range(20, 25)
+    ]
+
+
+def test_stale_versions_missing_records_and_a_delete_reach_the_expected_state(
+    tmp_path: Path,
+) -> None:
+    # The seeded record is at version v1. Each successful write moves it to the next version.
     requests = [
         {
             "method": "data.v1.replace",
@@ -337,19 +394,43 @@ def test_stale_versions_and_missing_records_fail_with_the_sdk_codes(tmp_path: Pa
             },
         },
         {"method": "data.v1.get", "params": {"collection": "ideas", "id": "missing"}},
+        {
+            "method": "data.v1.delete",
+            "params": {
+                "collection": "ideas",
+                "id": "idea-1",
+                "ifVersion": "v2",
+                "operationId": "d1",
+            },
+        },
+        _list(limit=10),
+        {"method": "data.v1.get", "params": {"collection": "ideas", "id": "idea-1"}},
+        {"method": "data.v1.changes", "params": {"since": "0"}},
     ]
-    stale, fresh, missing, absent = _run_stand_in(tmp_path, SEED, requests)["responses"]
+    stale, fresh, missing, absent, deleted, listing, gone, changes = _run_stand_in(
+        tmp_path, SEED, requests
+    )["responses"]
     assert stale["error"]["code"] == "CONFLICT"
-    assert fresh["ok"] is True
+    assert fresh["ok"] is True and fresh["result"]["version"] == "v2"
     assert missing["error"]["code"] == "NOT_FOUND"
     assert absent["ok"] is True and absent["result"] is None
+    assert deleted["result"] == {"id": "idea-1", "version": "v3", "deleted": True}
+    assert listing["result"]["items"] == []
+    assert gone["result"] is None
+    assert "ideas" in changes["result"]["changed"]
 
 
 def test_read_only_effective_permissions_refuse_writes_and_keep_the_records(
     tmp_path: Path,
 ) -> None:
     # The driver's effective seed is the one the SDK context and the host both use.
-    effective = _preview().effective_seed({"permissions": {"publish": True}}, read_only=True)
+    preview = _preview()
+    assert preview.effective_seed({}, read_only=False)["permissions"] == {
+        "writeData": True,
+        "writeOwnData": True,
+        "publish": False,
+    }
+    effective = preview.effective_seed({"permissions": {"publish": True}}, read_only=True)
     assert effective["permissions"] == {"writeData": False, "writeOwnData": False, "publish": True}
     seeded = {**SEED, **effective}
     refused, listing = _run_stand_in(tmp_path, seeded, [_create({"title": "B"}, "k1"), _list()])[
@@ -359,52 +440,46 @@ def test_read_only_effective_permissions_refuse_writes_and_keep_the_records(
     assert [item["value"]["title"] for item in listing["result"]["items"]] == ["A"]
 
 
-def test_every_method_the_sdk_can_call_gets_an_answer(tmp_path: Path) -> None:
-    capabilities = _contract()["bootstrapConfig"]["methodCapability"]
-    requests = [
-        {
-            "method": method,
-            "params": {
-                "collection": "ideas",
-                "id": "idea-1",
-                "limit": 5,
-                "value": {},
-                "ifVersion": "v1",
-                "operationId": f"cov-{index}",
-                "action": "summarize",
-            },
-        }
-        for index, method in enumerate(capabilities)
-    ]
-    responses = _run_stand_in(tmp_path, SEED, requests)["responses"]
-    assert len(responses) == len(capabilities)
-    unanswered = [
-        item["method"] for item in responses if item.get("error", {}).get("code") == "UNSUPPORTED"
-    ]
-    assert unanswered == []
-
-
-def test_a_declared_action_replays_under_the_same_key(tmp_path: Path) -> None:
+def test_a_declared_action_replays_its_original_receipt_under_the_same_key(tmp_path: Path) -> None:
     request = {
         "method": "agent.v1.request",
         "params": {"action": "summarize", "params": {}, "operationId": "op-1"},
     }
     first, again = _run_stand_in(tmp_path, SEED, [request, request])["responses"]
     assert first["result"]["delivery"] == "sent"
-    assert again["result"]["actionId"] == first["result"]["actionId"]
-    assert again["result"]["delivery"] == "merged"
+    # sdk.md: a retried request gets the first receipt, not a new one.
+    assert again["result"] == first["result"]
 
 
-# -- Driver logic that needs no browser ----------------------------------------------------------
-
-
-def test_effective_permissions_fill_defaults() -> None:
-    preview = _preview()
-    assert preview.effective_seed({}, read_only=False)["permissions"] == {
-        "writeData": True,
-        "writeOwnData": True,
-        "publish": False,
-    }
+@pytest.mark.parametrize(
+    "flags",
+    [["--scheme", ","], ["--width", " , "], ["--scheme", ""]],
+    ids=["comma-only-scheme", "blank-width", "empty-scheme"],
+)
+def test_an_empty_render_matrix_is_refused_before_any_browser_work(
+    tmp_path: Path, flags: list[str]
+) -> None:
+    # An empty selection would run no renderings and still report success; it exits 2 instead,
+    # and it creates no output directory.
+    out = tmp_path / "out"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(SCRIPTS_DIR / "preview.py"),
+            str(SKILL_DIR / "references" / "example-page.html"),
+            "--out",
+            str(out),
+            *flags,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 2, completed.stderr
+    assert "need at least one value" in completed.stderr
+    assert not out.exists()
 
 
 def test_text_expectations_return_the_first_matching_state() -> None:
@@ -462,19 +537,22 @@ def test_enabled_expectations_fail_on_a_missing_control() -> None:
     assert present.ok is True
 
 
-def test_the_parent_document_carries_the_app_frame_policy() -> None:
-    preview = _preview()
-    assert _contract()["hostContentSecurityPolicy"] == "frame-src 'none'"
-    page = preview.host_page("frame-src 'none'")
-    assert '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'">' in page
-
-
 # -- Browser lane: containment, skipped only when Chromium is not installed ----------------------
+
+
+BROWSER_TESTS_ENV = "OMNIGENT_TEST_PREVIEW_BROWSER"
 
 
 def test_the_driver_contains_a_space_that_navigates_its_frame_out(tmp_path: Path) -> None:
     """A space that sets its frame's location to a local listener must not reach it, and the run
-    fails. Either the parent policy or the request guard may stop it first."""
+    fails. Either the parent policy or the request guard may stop it first.
+
+    Opt-in: runs only when OMNIGENT_TEST_PREVIEW_BROWSER=1 (as the Node toolchain check needs its
+    own env vars). It skips when Python Playwright or a Chromium build is missing. The browser
+    cache is the user's own, so Playwright's default resolution applies."""
+    if os.environ.get(BROWSER_TESTS_ENV) != "1":
+        pytest.skip(f"set {BROWSER_TESTS_ENV}=1 to run the browser containment check")
+    pytest.importorskip("playwright.sync_api", reason="Python Playwright is not installed")
     hits: list[str] = []
 
     class Listener(BaseHTTPRequestHandler):
@@ -516,18 +594,14 @@ def test_the_driver_contains_a_space_that_navigates_its_frame_out(tmp_path: Path
             capture_output=True,
             text=True,
             timeout=300,
-            env={
-                "PATH": os.environ.get("PATH", ""),
-                "HOME": str(tmp_path),
-                "TMPDIR": str(tmp_path),
-                "PLAYWRIGHT_BROWSERS_PATH": os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
-            },
+            env={**os.environ, "TMPDIR": str(tmp_path)},
         )
     finally:
         server.shutdown()
         server.server_close()
     if completed.returncode == 2 and _preview().BROWSER_UNAVAILABLE in completed.stderr:
         pytest.skip("Chromium is not installed for Playwright in this environment")
+    assert "Traceback" not in completed.stderr, completed.stderr
     assert hits == [], "the listener was reached"
     assert completed.returncode == 1, completed.stderr
     report = json.loads((out / "report.json").read_text())

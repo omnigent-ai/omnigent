@@ -136,15 +136,17 @@
   }
 
   function cachedReadsFor(seed) {
-    var names = seed.cachedCollections || [];
+    var entries = (seed.cachedCollections || []).map(function (entry) {
+      return typeof entry === 'string' ? { collection: entry, limit: PAGE_LIMIT } : entry;
+    });
     // The first page of a watch, as an earlier load of this page read it; the frame shows it at once.
-    return names
-      .filter(function (name) { return collectionOf(name).length > 0; })
-      .map(function (name) {
+    return entries
+      .filter(function (entry) { return collectionOf(entry.collection).length > 0; })
+      .map(function (entry) {
         return {
           method: 'data.v1.list',
-          params: { collection: name, limit: PAGE_LIMIT },
-          result: pageOf(name, 0, PAGE_LIMIT),
+          params: { collection: entry.collection, limit: entry.limit },
+          result: pageOf(entry.collection, 0, entry.limit),
           readAt: now(),
           expiresAt: new Date(Date.now() + 3600 * 1000).toISOString(),
         };
@@ -186,13 +188,38 @@
     return (seed.sessions || []).map(function (session) { return clone(session); });
   }
 
+  // Receipts are keyed by operation ID; the digest is what the same ID must match to replay.
+  function own(map, key) {
+    return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+  }
+
+  function requestDigest(method, params) {
+    return JSON.stringify([
+      method,
+      params.collection === undefined ? null : params.collection,
+      params.id === undefined ? null : params.id,
+      params.ifVersion === undefined ? null : params.ifVersion,
+      params.value === undefined ? null : params.value,
+    ]);
+  }
+
+  function actionDigest(params) {
+    return JSON.stringify([params.action, params.params === undefined ? null : params.params]);
+  }
+
   function writeDocument(method, params) {
     var name = params.collection;
     if (!state.seed.permissions || state.seed.permissions.writeData !== true) {
       return failure('PERMISSION_DENIED', 'This viewer cannot change shared records here.');
     }
-    if (params.operationId && state.operations[params.operationId]) {
-      return { result: clone(state.operations[params.operationId]) };
+    var receipt = params.operationId ? own(state.operations, params.operationId) : null;
+    if (receipt) {
+      // The server identifies an operation by its ID and a digest of the whole request; the
+      // same ID with another request is a conflict, never a replay of the first result.
+      if (receipt.digest !== requestDigest(method, params)) {
+        return failure('CONFLICT', 'That operation ID was already used for a different request.');
+      }
+      return { result: clone(receipt.result) };
     }
     var stamp = now();
     var viewerId = state.context.viewer.id;
@@ -227,7 +254,9 @@
       result = { id: target.id, version: nextVersion(), deleted: true };
     }
     recordChange(name);
-    if (params.operationId) state.operations[params.operationId] = clone(result);
+    if (params.operationId) {
+      state.operations[params.operationId] = { digest: requestDigest(method, params), result: clone(result) };
+    }
     return { result: result };
   }
 
@@ -258,9 +287,13 @@
     if (!state.seed.permissions || state.seed.permissions.publish !== true) {
       return failure('PERMISSION_DENIED', 'Running actions needs Can edit access to this space.');
     }
-    if (params.operationId && state.actionIds[params.operationId]) {
-      var merged = state.actionIds[params.operationId];
-      return { result: { actionId: merged, id: merged, delivery: 'merged' } };
+    var previous = params.operationId ? own(state.actionIds, params.operationId) : null;
+    if (previous) {
+      if (previous.digest !== actionDigest(params)) {
+        return failure('CONFLICT', 'That operation ID was already used for a different request.');
+      }
+      // The first receipt, as sdk.md documents for a retried request.
+      return { result: clone(previous.receipt) };
     }
     state.actionCounter += 1;
     var actionId = 'action-' + state.actionCounter;
@@ -273,7 +306,10 @@
       requestedAt: now(),
     };
     state.actions.push(entry);
-    if (params.operationId) state.actionIds[params.operationId] = actionId;
+    var receipt = { actionId: actionId, id: actionId, delivery: 'sent' };
+    if (params.operationId) {
+      state.actionIds[params.operationId] = { digest: actionDigest(params), receipt: receipt };
+    }
     var outcome = state.outcomes[params.action] || declared[params.action] || {};
     var delay = typeof outcome.delayMs === 'number' ? outcome.delayMs : 1200;
     later(200, function () { if (entry.status === 'pending') setActionStatus(entry, 'running'); });
@@ -286,7 +322,7 @@
         }
       });
     }
-    return { result: { actionId: actionId, id: actionId, delivery: 'sent' } };
+    return { result: clone(receipt) };
   }
 
   function progressFor(params) {
