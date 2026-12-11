@@ -25,7 +25,7 @@ class ReleaseBody(Protocol):
 
 
 class ReleaseSource(Protocol):
-    def open(self, url: str) -> AbstractContextManager[ReleaseBody]: ...
+    def open(self, url: str, *, deadline: float) -> AbstractContextManager[ReleaseBody]: ...
 
 
 @dataclass(frozen=True)
@@ -174,6 +174,8 @@ def _valid(directory: Path, files: tuple[ToolFile, ...]) -> bool:
         info = os.fstat(fd)
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise CacheError("Unsafe build-tool generation directory")
+        if info.st_mode & 0o222:
+            return False
         with os.scandir(fd) as entries:
             names = {entry.name for _, entry in zip(range(len(files) + 1), entries, strict=False)}
         if names - {tool.name for tool in files}:
@@ -322,7 +324,7 @@ def prepare_tool_cache(
         deadline = time.monotonic() + 600
         for release in releases:
             archive = stage / ".archive"
-            with source.open(release.url) as stream:
+            with source.open(release.url, deadline=deadline) as stream:
                 _write(stream, archive, release.size, release.sha256, deadline)
             if len(release.files) == 1 and release.files[0].member is None:
                 tool = release.files[0]
@@ -332,9 +334,9 @@ def prepare_tool_cache(
             else:
                 _extract(archive, release, stage, deadline)
             archive.unlink()
+        stage.chmod(0o500)
         if not _valid(stage, files):
             raise CacheError("Incomplete build-tool generation")
-        stage.chmod(0o500)
         # The lock serializes publication; returned generations are never mutated.
         os.replace(stage, target)
         stage = None

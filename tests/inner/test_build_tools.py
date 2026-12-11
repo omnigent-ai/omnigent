@@ -32,7 +32,7 @@ class Releases:
         self.interrupted = interrupted
 
     @contextmanager
-    def open(self, url: str) -> Iterator[io.BytesIO]:
+    def open(self, url: str, *, deadline: float | None = None) -> Iterator[io.BytesIO]:
         if url not in self.data:
             raise OSError("Release service offline")
 
@@ -88,6 +88,7 @@ def _release(case: str) -> tuple[ToolRelease, bytes, bytes]:
         "raw",
         "offline-hit",
         "corrupt",
+        "directory-writable",
         "new-pin",
         "interrupted",
         "second-release",
@@ -204,10 +205,14 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
         with pytest.raises(OSError):
             prepare_tool_cache(root, Releases({}), write_paths=[], releases=new)
         assert prepare_tool_cache(root, source, write_paths=[], releases=new) != first
-    if case == "corrupt":
-        (first / "tool").chmod(0o600)
-        (first / "tool").write_bytes(b"!" * len(binary))
-        (first / "tool").chmod(0o500)
+    if case in {"corrupt", "directory-writable"}:
+        if case == "corrupt":
+            (first / "tool").chmod(0o600)
+            (first / "tool").write_bytes(b"!" * len(binary))
+            (first / "tool").chmod(0o500)
+        else:
+            first.chmod(0o700)
+        source.data.clear()
         # Retained readers must never observe an in-place repair of their generation.
         before = {
             p.name: (p.stat().st_ino, p.stat().st_mode, p.read_bytes()) for p in first.iterdir()
@@ -220,7 +225,8 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
         assert {
             p.name: (p.stat().st_ino, p.stat().st_mode, p.read_bytes()) for p in first.iterdir()
         } == before
-        assert (first / "second").read_bytes() == binary
+        if case == "corrupt":
+            assert (first / "second").read_bytes() == binary
     if case.startswith("file-") or case == "extra-file":
         first.chmod(0o700)
         if case == "extra-file":
@@ -235,6 +241,7 @@ def test_release_cache_boundary(case: str, tmp_path: Path) -> None:
                 (first / "tool").symlink_to(sentinel)
             else:
                 os.link(sentinel, first / "tool")
+        first.chmod(0o500)
         with pytest.raises((CacheError, OSError)):
             prepare()
         assert sentinel.read_bytes() == binary

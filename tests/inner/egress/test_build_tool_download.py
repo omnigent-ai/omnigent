@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import http.client
+import io
+import socket
+import ssl
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +25,81 @@ from omnigent.sandbox.build_tools import CacheError, ToolFile, ToolRelease, prep
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="Build-tool transport targets Linux"
 )
+
+
+@pytest.mark.parametrize("framing", ["headers", "chunks"])
+def test_provisioning_deadline_bounds_framing(
+    framing: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slow HTTP framing must not monopolize the cache lock beyond the absolute budget."""
+    now = [0.0]
+    response = (
+        b"HTTP/1.1 200 OK\r\nX-Slow: " + b"x" * 70 + b"\r\nContent-Length: 1\r\n\r\np"
+        if framing == "headers"
+        else b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;"
+        + b"x" * 70
+        + b"\r\np\r\n0\r\n\r\n"
+    )
+
+    class Origin:
+        def __init__(self, *args: object) -> None:
+            self.data = io.BytesIO(b"HTTP/1.0 200 OK\r\n\r\n")
+            self.tls = False
+            self.timeout = 60.0
+
+        def settimeout(self, timeout: float) -> None:
+            self.timeout = timeout
+
+        def connect(self, path: str) -> None:
+            pass
+
+        def sendall(self, data: bytes) -> None:
+            pass
+
+        def recv_into(self, buffer: bytearray) -> int:
+            if self.tls:
+                now[0] += min(10, self.timeout)
+                if self.timeout < 10:
+                    raise TimeoutError("Origin exceeded its socket timeout")
+            data = self.data.read(1)
+            buffer[: len(data)] = data
+            return len(data)
+
+        def makefile(self, mode: str, buffering: int = -1) -> io.IOBase:
+            raw = socket.SocketIO(self, mode)
+            return raw if buffering == 0 else io.BufferedReader(raw)
+
+        def _decref_socketios(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def handshake(context: ssl.SSLContext, origin: Origin, **kwargs: object) -> Origin:
+        origin.tls = True
+        origin.data = io.BytesIO(response)
+        return origin
+
+    cert, _ = ensure_ca(cache_dir=tmp_path)
+    monkeypatch.setattr(socket, "socket", Origin)
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", handshake)
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    digest = hashlib.sha256(b"p").hexdigest()
+    release = ToolRelease(
+        "test", "https://origin.test/tool", 1, digest, (ToolFile("tool", None, 1, digest),)
+    )
+    root = tmp_path / "cache"
+    with pytest.raises((TimeoutError, CacheError)):
+        prepare_tool_cache(
+            root,
+            FilteredReleaseSource(tmp_path / "proxy", cert),
+            write_paths=[],
+            releases=(release,),
+        )
+    assert now[0] == 600
+    with (root / ".lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert {entry.name for entry in root.iterdir()} == {".lock"}
 
 
 # A real TLS origin and proxy prove policy enforcement even with NO_PROXY=*.
