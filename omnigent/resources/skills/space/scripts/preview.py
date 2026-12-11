@@ -298,6 +298,17 @@ class Check:
         return {"name": self.name, "ok": self.ok, "detail": self.detail}
 
 
+def wait_until(read: Any, satisfied: Any, wait: Any, timeout_ms: int, interval_ms: int) -> Any:
+    """Reads until ``satisfied`` holds or ``timeout_ms`` has passed; returns the last reading."""
+    waited = 0
+    while True:
+        value = read()
+        if satisfied(value) or waited >= timeout_ms:
+            return value
+        wait(interval_ms)
+        waited += interval_ms
+
+
 def wait_for_text(read: Any, wait: Any, timeout_ms: int, interval_ms: int, contains: str) -> str:
     """Returns the first text that contains ``contains``, or the last text read at timeout.
 
@@ -347,10 +358,18 @@ def run_step(step: dict[str, Any], index: int, page: Any, frame: Any, ctx: dict)
         ok = value["contains"] in text
         checks.append(Check(f"step {index}: text in {value['selector']}", ok, text[:200]))
     elif kind == "expect_count":
-        count = frame.evaluate(
-            "selector => document.querySelectorAll(selector).length", value["selector"]
+        # Polls like expect_text: a list that a watch fills after the first read passes once full.
+        low, high = value.get("min", 0), value.get("max", 10**9)
+        count = wait_until(
+            lambda: frame.evaluate(
+                "selector => document.querySelectorAll(selector).length", value["selector"]
+            ),
+            lambda current: low <= current <= high,
+            page.wait_for_timeout,
+            value.get("timeout_ms", 6000),
+            value.get("interval_ms", 250),
         )
-        ok = count >= value.get("min", 0) and count <= value.get("max", 10**9)
+        ok = low <= count <= high
         checks.append(Check(f"step {index}: count of {value['selector']}", ok, str(count)))
     elif kind == "expect_enabled":
         exists = frame.evaluate(

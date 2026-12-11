@@ -1,10 +1,10 @@
 // Drives the space preview's stand-in host under Node, with no browser. It plays the frame side
 // over a MessagePort: it says hello, takes the connect message, and sends SDK-shaped requests.
 // Usage: node fake_host_harness.cjs SCENARIO.json. The scenario lists steps in order: a request,
-// or a control (hold, release, releaseKeepHolding, cancel a request by its index, or wait).
+// or a control (hold, release, releaseKeepHolding, cancel a request by its index, theme, or wait).
 // Answers arrive asynchronously, so a held request may stay unanswered; after the steps the harness
 // waits settleMs and reports each request as answered or not. Prints JSON: { connected, init,
-// responses, state }.
+// responses, events, state }. Events are the host's messages other than answers (for example ui.theme).
 'use strict';
 
 const fs = require('node:fs');
@@ -72,6 +72,7 @@ async function main() {
   }
   const port = connect.port;
   let init = null;
+  const events = [];
   const requests = [];
   const byId = new Map();
   const initReceived = new Promise((resolve) => {
@@ -85,6 +86,7 @@ async function main() {
         const request = byId.get(message.id);
         if (request) request.response = message;
       }
+      if (message.kind === 'event') events.push(message);
     });
   });
   await initReceived;
@@ -99,6 +101,8 @@ async function main() {
       host.release({ keepHolding: true });
     } else if (step.control === 'cancel') {
       port.postMessage({ v: 1, kind: 'cancel', id: requests[step.request].id });
+    } else if (step.control === 'theme') {
+      host.configure({ theme: step.theme });
     } else if (step.control === 'wait') {
       await sleep(step.ms);
     } else if (step.request) {
@@ -133,7 +137,9 @@ async function main() {
     };
   });
   port.close();
-  console.log(JSON.stringify({ connected: host.connected(), init, responses, state: host.state() }));
+  console.log(
+    JSON.stringify({ connected: host.connected(), init, responses, events, state: host.state() }),
+  );
 }
 
 main().catch((error) => {

@@ -197,6 +197,10 @@ and for tests that load the stand-in directly:
 Viewer-owned collections are not modelled: `writeOwnData` is accepted in the seed but does not
 allow writes the way the app does for a viewer's own records. Only `writeData` gates record writes.
 
+The stand-in does not gate actions or navigation on a recent user click, as the web host does: a
+space's action or navigation request succeeds here without a click, so a check of that gate needs
+the real host. Viewer-scoped session and ticket data are not modelled either.
+
 `scripts/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
 the revision's schemas or constraints, or the server's access rules beyond the seed's flags. A
 failure that the real server would produce must be injected with `failures`. Tests run the

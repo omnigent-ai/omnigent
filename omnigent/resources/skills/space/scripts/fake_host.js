@@ -325,13 +325,23 @@
     return { result: clone(receipt) };
   }
 
+  // Named IDs answer in request order, and an unknown ID is a not_found item (as the service
+  // answers it), so a page watching that ID settles. With no IDs, the viewer's recent actions.
   function progressFor(params) {
     var ids = params.actionIds || [];
-    var items = state.actions.filter(function (entry) {
-      return ids.length === 0 ? true : ids.indexOf(entry.id) !== -1;
+    if (ids.length === 0) {
+      return { result: { items: state.actions.slice(-MAX_ACTION_PROGRESS_ITEMS).map(actionProgress) } };
+    }
+    var items = [];
+    ids.forEach(function (id, index) {
+      if (ids.indexOf(id) !== index) return; // a repeated ID is answered once
+      var entry = state.actions.filter(function (item) { return item.id === id; })[0];
+      items.push(entry ? actionProgress(entry) : {
+        id: id, status: 'not_found', reason: null, action: null, params: null, summary: null,
+        sessionId: null, sessionIds: [], requestedAt: null,
+      });
     });
-    if (ids.length === 0) items = items.slice(-MAX_ACTION_PROGRESS_ITEMS);
-    return { result: { items: items.map(actionProgress) } };
+    return { result: { items: items } };
   }
 
   function dispatch(message) {

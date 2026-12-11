@@ -517,9 +517,10 @@ def test_a_screenshot_name_must_be_a_plain_word(tmp_path: Path) -> None:
     page = RecordingPage()
     ctx = {"out": tmp_path, "label": "light-1440", "shots": [], "sync_height": lambda: None}
     (refused,) = preview.run_step({"screenshot": "../escape"}, 0, page, None, ctx)
-    assert refused.ok is False and page.calls == []
+    assert refused.ok is False and page.calls == [] and ctx["shots"] == []
     assert preview.run_step({"screenshot": "after-add"}, 1, page, None, ctx) == []
-    assert page.calls == [str(tmp_path / "light-1440-after-add.png")]
+    expected = str(tmp_path / "light-1440-after-add.png")
+    assert page.calls == [expected] and ctx["shots"] == [expected]
 
 
 class _RecordingPage:
@@ -668,12 +669,31 @@ def test_terminal_action_progress_reports_the_finished_action(tmp_path: Path) ->
             "params": {"action": "summarize", "params": {}, "operationId": "terminal-1"},
         }
     }
-    progress = {"request": {"method": "agent.v1.progress", "params": {"actionIds": ["action-1"]}}}
+    # One known and one unknown ID: the unknown one answers not_found, in request order.
+    progress = {
+        "request": {
+            "method": "agent.v1.progress",
+            "params": {"actionIds": ["action-1", "unknown-9"]},
+        }
+    }
     _, shown = _hold_scenario(tmp_path, [action, {"control": "wait", "ms": 80}, progress])[
         "responses"
     ]
     assert shown["answered"] is True
-    assert [item["status"] for item in shown["result"]["items"]] == ["done"]
+    items = shown["result"]["items"]
+    assert [(item["id"], item["status"]) for item in items] == [
+        ("action-1", "done"),
+        ("unknown-9", "not_found"),
+    ]
+    assert items[1]["action"] is None and items[1]["requestedAt"] is None
+
+
+def test_a_live_theme_change_reaches_the_frame_as_a_ui_theme_event(tmp_path: Path) -> None:
+    theme = {"colorScheme": "dark", "tokens": {"--omni-bg": "#111113"}}
+    outcome = _hold_scenario(tmp_path, [{"control": "theme", "theme": theme}])
+    (event,) = outcome["events"]
+    assert event["kind"] == "event" and event["event"] == "ui.theme"
+    assert event["theme"] == theme
 
 
 def test_text_expectations_return_the_first_matching_state() -> None:
@@ -685,6 +705,25 @@ def test_text_expectations_return_the_first_matching_state() -> None:
         == "Pending"
     )
     assert waits == []
+
+
+def test_count_expectations_pass_once_a_watch_has_filled_the_list() -> None:
+    preview = _preview()
+
+    class CountingFrame:
+        def __init__(self) -> None:
+            self.reads = iter([0, 0, 2])
+
+        def evaluate(self, _script: str, _argument: str) -> int:
+            return next(self.reads)
+
+    waits: list[int] = []
+    step = {"expect_count": {"selector": "#list li", "min": 2}}
+    (check,) = preview.run_step(
+        step, 0, type("P", (), {"wait_for_timeout": waits.append})(), CountingFrame(), {}
+    )
+    assert check.ok is True and check.detail == "2"
+    assert waits == [250, 250]
 
 
 def test_text_expectations_time_out_with_the_last_text() -> None:
