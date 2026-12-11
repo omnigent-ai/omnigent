@@ -9,6 +9,7 @@ import {
   exitSpaceRailFullScreen,
   requestSpaceCreateSessionMenu,
   requestSpaceRailTab,
+  SPACE_FULL_SCREEN_PARAM,
   setSpaceNewSessionTabMaximized,
   spaceFillsScreen,
 } from "@/lib/spaceRailTabs";
@@ -175,6 +176,19 @@ export async function openSpaceInSession(
   navigate(spaceSessionUrl(sessionId));
 }
 
+interface SpaceOpenOptions {
+  keepSidebar?: boolean;
+  fullScreen?: boolean;
+}
+
+// The session is remembered only when this open's own link is the one request that moved
+// the space's actions from here until it is answered: any other, sent or still unanswered,
+// may have made another session the space's, whichever the server applied last.
+function settledMoveCount(appId: string): number | null {
+  const moves = movesOf(appId);
+  return moves.unanswered === 0 ? moves.sent : null;
+}
+
 /**
  * Opens the space with a session behind it: the viewer's space session, or New session when they
  * have none (or theirs is gone), which then gets the space once started. A viewer who can edit
@@ -184,19 +198,33 @@ export async function openSpaceInSession(
 export async function openSpaceFullScreen(
   app: SpaceInfo,
   navigate: SpaceNavigate,
-  { keepSidebar = false, fullScreen = true }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
+  options: SpaceOpenOptions = {},
 ): Promise<void> {
-  // The session is remembered only when this open's own link is the one request that moved
-  // the space's actions from here until it is answered: any other, sent or still unanswered,
-  // may have made another session the space's, whichever the server applied last.
-  const moves = movesOf(app.id);
-  const movesAtStart = moves.unanswered === 0 ? moves.sent : null;
+  const movesAtStart = settledMoveCount(app.id);
   const sessionId = app.permissions.publish
     ? await getSpaceSession(app.id).catch(() => null)
     : null;
+  return openSpaceBeside(app, sessionId, navigate, options, movesAtStart);
+}
+
+/**
+ * Opens the space beside `sessionId`, the space session the server named, or New session when
+ * it named none or that session is gone. `movesAtStart` is taken before the server was asked.
+ * Once the link is answered, a false `stillWanted()` leaves the viewer where they are.
+ */
+async function openSpaceBeside(
+  app: SpaceInfo,
+  sessionId: string | null,
+  navigate: SpaceNavigate,
+  { keepSidebar = false, fullScreen = true }: SpaceOpenOptions,
+  movesAtStart: number | null,
+  stillWanted: () => boolean = () => true,
+): Promise<void> {
+  const moves = movesOf(app.id);
   if (sessionId !== null) {
     try {
       await showSpaceInSession(app.id, sessionId);
+      if (!stillWanted()) return;
       requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
         maximize: fullScreen,
         keepSidebar,
@@ -212,6 +240,7 @@ export async function openSpaceFullScreen(
       if (!sessionGone(error)) {
         throw error;
       }
+      if (!stillWanted()) return;
     }
   }
   lastOpenedBeside.delete(app.id);
@@ -233,22 +262,28 @@ export function knownSpaceSession(appId: string): string | null {
 
 /**
  * Opens the space beside `sessionId` at once, for a caller that knows the session exists and
- * shows the space. The server is asked before linking. If it names another session, the viewer
- * is moved there through `openSpaceFullScreen`, unless they have navigated away meanwhile.
- * Resolves once the server has been asked and any link or move made.
+ * shows the space. The server is asked before linking. If it names another session, or none,
+ * the viewer is opened there as `openSpaceFullScreen` would, unless they have moved on
+ * meanwhile. A failure leaves them where they were sent. Resolves once the server has been
+ * asked and any link or move made.
  */
 export function openSpaceAtKnownSession(
   app: SpaceInfo,
   sessionId: string,
   navigate: SpaceNavigate,
-  { keepSidebar = false, fullScreen = true }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
+  { keepSidebar = false, fullScreen = true }: SpaceOpenOptions = {},
 ): Promise<void> {
   const remembered = lastOpenedBeside.get(app.id);
+  const movesAtStart = settledMoveCount(app.id);
   requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen, keepSidebar });
   navigate(spaceSessionUrl(sessionId));
-  // History moves as `navigate` returns, so this is the page the viewer was sent to.
+  // History moves as `navigate` returns, so this is the page the viewer was sent to. Showing
+  // this space full screen there rewrites only the query; showing another space is moving on.
   const openedPath = window.location.pathname;
-  const onOpenedPage = () => window.location.pathname === openedPath;
+  const onOpenedPage = () => {
+    const shown = new URLSearchParams(window.location.search).get(SPACE_FULL_SCREEN_PARAM);
+    return window.location.pathname === openedPath && (shown === null || shown === app.id);
+  };
   // The space is usable while the server is asked. If it was opened or shown elsewhere
   // meanwhile, that is where it stands now, and this answer changes nothing.
   const stillStands = () =>
@@ -258,15 +293,15 @@ export function openSpaceAtKnownSession(
       if (!stillStands()) return undefined;
       if (sessionNow === sessionId) return showSpaceInSession(app.id, sessionId);
       lastOpenedBeside.delete(app.id);
-      // Only a viewer still on the page they were sent to is moved on.
       if (!onOpenedPage()) return undefined;
-      // Checked again at the move: opening the current session takes two more requests.
-      return openSpaceFullScreen(
+      // This answer is used as is: asking again could fail and send the viewer to New session.
+      return openSpaceBeside(
         app,
-        (url) => {
-          if (onOpenedPage()) navigate(url);
-        },
+        sessionNow,
+        navigate,
         { keepSidebar, fullScreen },
+        movesAtStart,
+        onOpenedPage,
       );
     })
     .catch(() => {

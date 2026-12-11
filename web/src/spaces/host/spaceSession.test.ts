@@ -424,40 +424,129 @@ describe("space session", () => {
     expect(knownSpaceSession("app-1")).toBeNull();
   });
 
-  it("leaves the viewer where they went when they navigate away while the current session is looked up", async () => {
+  // Opens the space beside s_1 so the next open knows it, then serves `session` for the space's
+  // session now and `link` for links to any session.
+  async function knowS1Then(
+    session: Handler,
+    link: Handler = (_req, res, ctx) => res(ctx.json({ items: [] })),
+  ) {
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
         res(ctx.json({ session_id: "s_1", version: "v" })),
       ),
-      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
-        res(ctx.json({ items: [] })),
-      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
     );
     await openSpaceFullScreen(EDITOR, navigateInBrowser);
     fakeServer.reset();
     navigateInBrowser.mockClear();
-    // The first lookup says the space has moved on; the lookup made to open it is held.
-    let answerLookup: () => void = () => {};
+    setSpaceNewSessionTabMaximized.mockClear();
     server.use(
-      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
-        fakeServer.requests("get", `${API}/app-1/session`).length === 1
-          ? res(ctx.json({ session_id: "s_2", version: "v" }))
-          : new Promise<MockResult>((resolve) => {
-              answerLookup = () => resolve(res(ctx.json({ session_id: "s_2", version: "v" })));
-            }),
-      ),
+      rest.get(`${API}/app-1/session`, session),
+      rest.put(`${API}/app-1/sessions/:sessionId`, link),
+    );
+  }
+
+  it("leaves the viewer where they went when they navigate away while the current session is linked", async () => {
+    let answerLink: () => void = () => {};
+    await knowS1Then(
+      (_req, res, ctx) => res(ctx.json({ session_id: "s_2", version: "v" })),
+      (_req, res, ctx) =>
+        new Promise<MockResult>((resolve) => {
+          answerLink = () => resolve(res(ctx.json({ items: [] })));
+        }),
     );
 
     const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser);
-    await waitFor(() => expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(2));
+    await waitForRequest("put", `${API}/app-1/sessions/s_2`);
     window.history.pushState({}, "", "/c/s_3");
-    answerLookup();
+    answerLink();
     await checked;
 
-    // Only the fast path's move to s_1 was made; the viewer is not taken to s_2.
+    // Only the fast path's move to s_1 was made, and s_2 is not remembered as opened.
     expect(navigateInBrowser).toHaveBeenCalledTimes(1);
     expect(parse(navigateInBrowser.mock.calls[0][0]).pathname).toBe("/c/s_1");
+    expect(window.location.pathname).toBe("/c/s_3");
+    expect(knownSpaceSession("app-1")).toBeNull();
+    expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(1);
   });
+
+  it("leaves the viewer on the session they were sent to when linking the current one fails", async () => {
+    await knowS1Then(
+      (_req, res, ctx) => res(ctx.json({ session_id: "s_2", version: "v" })),
+      (_req, res, ctx) => res(ctx.status(500), ctx.json({})),
+    );
+
+    await openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser);
+
+    // The server is asked once, and a failure does not send the viewer to New session.
+    expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(1);
+    expect(navigateInBrowser).toHaveBeenCalledTimes(1);
+    expect(window.location.pathname).toBe("/c/s_1");
+    expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
+    expect(knownSpaceSession("app-1")).toBeNull();
+  });
+
+  it.each([
+    ["shows another space full screen there", "other", false],
+    ["shows this space full screen there", "app-1", true],
+  ] as const)(
+    "decides whether to move a viewer who %s before the server answers",
+    async (_label, shown, moved) => {
+      let answerSession: () => void = () => {};
+      await knowS1Then(
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerSession = () => resolve(res(ctx.json({ session_id: "s_2", version: "v" })));
+          }),
+      );
+
+      const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser);
+      await waitForRequest("get", `${API}/app-1/session`);
+      // Showing a space full screen rewrites only the session page's query.
+      window.history.replaceState({}, "", `/c/s_1?space=${shown}`);
+      answerSession();
+      await checked;
+
+      expect(navigateInBrowser.mock.calls.map(([url]) => parse(url).pathname)).toEqual(
+        moved ? ["/c/s_1", "/c/s_2"] : ["/c/s_1"],
+      );
+      expect(fakeServer.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(moved ? 1 : 0);
+    },
+  );
+
+  it.each([
+    ["still there", false],
+    ["gone elsewhere first", true],
+  ] as const)(
+    "opens New session for a viewer %s when the space has no session any more",
+    async (_label, left) => {
+      let answerSession: () => void = () => {};
+      await knowS1Then(
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerSession = () => resolve(res(ctx.json({ session_id: null, version: "v" })));
+          }),
+      );
+
+      const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser);
+      await waitForRequest("get", `${API}/app-1/session`);
+      if (left) window.history.pushState({}, "", "/c/s_3");
+      answerSession();
+      await checked;
+
+      expect(knownSpaceSession("app-1")).toBeNull();
+      if (left) {
+        expect(navigateInBrowser).toHaveBeenCalledTimes(1);
+        expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
+        return;
+      }
+      expect(navigateInBrowser).toHaveBeenCalledTimes(2);
+      const opened = parse(navigateInBrowser.mock.calls[1][0]);
+      expect(opened.pathname).toBe("/");
+      expect(opened.searchParams.get("space_start")).toBe("app-1");
+      expect(setSpaceNewSessionTabMaximized).toHaveBeenCalledWith(true);
+    },
+  );
 
   it("forgets the session it knew and moves the viewer nowhere when the lookup fails", async () => {
     server.use(
