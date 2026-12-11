@@ -1,4 +1,4 @@
-"""E2E server-CPU budget: one terminal's output relayed to several browser viewers.
+"""E2E server-CPU budget: compressing one terminal's output for several browser viewers.
 
 Every browser tab that shows a terminal holds its own attach WebSocket
 (``WS /v1/sessions/{id}/resources/terminals/{terminal_id}/attach``), and the
@@ -6,26 +6,30 @@ server relays the pane's output to each of them on its event loop. Browsers
 always offer permessage-deflate, so the server also compresses every viewer's
 copy of the output separately, on that same loop. Terminal output is bulky
 (builds, logs, test runs, an agent's TUI redrawing), so with a few tabs open the
-compression alone can keep the loop busy for a large share of each second,
-delaying every other request and socket message the server handles.
+compression can keep the loop busy for a large share of each second, delaying
+every other request and socket message the server handles.
 
 This boots a real ``omnigent server`` on SQLite and a real runner connected over
 the runner tunnel, whose terminals are real tmux panes. Five viewers attach to
 one bash terminal through the server's attach route, each offering
-permessage-deflate the way a browser does. The first viewer types a command that
-writes about 9 KB of numbered lines every 10 ms. The server's main thread (its
-event loop) is metered from ``/proc`` while the output is relayed.
+permessage-deflate the way a browser does, and the first one types a command that
+writes about 37 KB of numbered lines every 20 ms. Then five viewers that offer no
+compression relay the same command's output, as a control. The server's main
+thread (its event loop) is metered from ``/proc`` for each relay, net of its idle
+rate over the same wall time.
 
 Correctness always runs: every viewer receives the complete output, in order and
-byte-for-byte identical across viewers, and the owner's typed command still runs
-and echoes on every viewer afterwards.
+byte-for-byte identical across the viewers of a relay, and afterwards the owner's
+typed command still runs and echoes on every viewer.
 
-The budget is the event loop's CPU per MB relayed (all viewers together), net of
-its idle rate over the same wall time. The window must relay at least
-``MIN_BUDGET_MB``, so the budget never passes on a window that observed nothing.
-The budget is a constant, identical on every branch. CPU time depends on the
-machine, so the budget assertion runs only with ``OMNIGENT_CPU_BUDGETS=1``, which
-also raises the output to its full size:
+The budget is on what compression adds: the loop's CPU per MB relayed to the
+compressing viewers, divided by the same for the control viewers. Both relays run
+the same workload in the same server moments apart, so host speed and load cancel
+out of the ratio. Each relay must carry at least ``MIN_BUDGET_MB``, so the budget
+never passes on a window that observed nothing. The budget is a constant,
+identical on every branch. CPU time depends on the machine, so the budget
+assertion runs only with ``OMNIGENT_CPU_BUDGETS=1``, which also raises the output
+to its full size:
 
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest \\
         tests/e2e/test_terminal_attach_fanout_loop_cpu_e2e.py -q -s -p no:randomly
@@ -70,11 +74,11 @@ _REPO = Path(__file__).resolve().parents[2]
 _MIN_SERVER_VERSION = "0.26.0"
 FULL_LOAD = cpu_budgets_enabled()
 VIEWERS = 5
-# Each chunk is one ``seq`` of this many numbered lines (about 9 KB), written every 10 ms.
-LINES_PER_CHUNK = 1300
-CHUNKS = 800 if FULL_LOAD else 150
-# Event-loop CPU per MB relayed, all viewers together.
-LOOP_CPU_BUDGET_MS_PER_MB = 68.0
+# Each chunk is one ``seq`` of this many numbered lines (about 37 KB), written every 20 ms.
+LINES_PER_CHUNK = 5200
+CHUNKS = 200 if FULL_LOAD else 40
+# Event-loop CPU per MB relayed to compressing viewers, over the same for plain viewers.
+COMPRESSION_LOOP_CPU_RATIO_BUDGET = 1.40
 MIN_BUDGET_MB = 30.0
 # Idle time with no new output that ends a viewer's settle wait.
 _SETTLE_QUIET_S = 1.0
@@ -102,6 +106,7 @@ class _Viewer:
     def __init__(self, ws: _CountingConnection) -> None:
         self.ws = ws
         self.received = bytearray()
+        self.frames = 0
         self.last_at = time.monotonic()
         self._task = asyncio.create_task(self._read())
 
@@ -109,6 +114,7 @@ class _Viewer:
         async for message in self.ws:
             if isinstance(message, bytes):
                 self.received += message
+                self.frames += 1
                 self.last_at = time.monotonic()
 
     def mark(self) -> int:
@@ -144,15 +150,14 @@ class _Viewer:
 
 
 @dataclass(frozen=True)
-class Measured:
-    """One relay of the workload to every viewer, and what it cost the server."""
+class Relay:
+    """One run of the workload to a set of viewers, and what it cost the server's loop."""
 
+    negotiated: str | None
     streams: list[bytes]
-    echoes: list[bytes]
-    echo_command: bytes
-    echo_output: bytes
     payload_bytes: int
     wire_bytes: int
+    frames: int
     loop_cpu_s: float
     idle_loop_cpu_s: float
     wall_s: float
@@ -168,16 +173,41 @@ class Measured:
     @property
     def report(self) -> dict[str, object]:
         return {
-            "viewers": VIEWERS,
-            "chunks": CHUNKS,
+            "negotiated": self.negotiated,
             "payload_mb": round(self.payload_mb, 2),
             "wire_mb": round(self.wire_bytes / 1_048_576, 2),
             "wire_ratio": round(self.wire_bytes / max(self.payload_bytes, 1), 3),
+            "frames_per_viewer": round(self.frames / VIEWERS),
             "loop_cpu_s": round(self.loop_cpu_s, 3),
             "idle_loop_cpu_s": round(self.idle_loop_cpu_s, 3),
             "wall_s": round(self.wall_s, 2),
             "loop_ms_per_mb": round(self.loop_ms_per_mb, 2),
-            "budget_ms_per_mb": LOOP_CPU_BUDGET_MS_PER_MB,
+        }
+
+
+@dataclass(frozen=True)
+class Measured:
+    """The compressing relay, its uncompressed control, and the owner's echo check."""
+
+    compressed: Relay
+    plain: Relay
+    echoes: list[bytes]
+    echo_command: bytes
+    echo_output: bytes
+
+    @property
+    def ratio(self) -> float:
+        return self.compressed.loop_ms_per_mb / self.plain.loop_ms_per_mb
+
+    @property
+    def report(self) -> dict[str, object]:
+        return {
+            "viewers": VIEWERS,
+            "chunks": CHUNKS,
+            "compressed": self.compressed.report,
+            "plain": self.plain.report,
+            "ratio": round(self.ratio, 3),
+            "budget_ratio": COMPRESSION_LOOP_CPU_RATIO_BUDGET,
         }
 
 
@@ -210,98 +240,120 @@ def _create_session(client: httpx.Client) -> str:
     return str(created.json()["session_id"])
 
 
-async def _relay(base_url: str, session_id: str, terminal_id: str, server_pid: int) -> Measured:
+async def _attach(url: str, *, compression: str | None) -> list[_Viewer]:
+    viewers = []
+    for _ in range(VIEWERS):
+        # compression="deflate" offers permessage-deflate, as browsers do.
+        ws = await connect(
+            url,
+            compression=compression,
+            max_size=None,
+            open_timeout=60,
+            create_connection=_CountingConnection,
+        )
+        await ws.send(json.dumps({"type": "resize", "cols": 160, "rows": 48}))
+        viewers.append(_Viewer(ws))  # type: ignore[arg-type]
+    await asyncio.gather(*(viewer.settle() for viewer in viewers))
+    await viewers[0].ws.send(b"clear\r")
+    await asyncio.gather(*(viewer.settle() for viewer in viewers))
+    return viewers
+
+
+async def _relay(viewers: list[_Viewer], server_pid: int) -> Relay:
+    """Have the first viewer run the workload; meter the loop until every viewer has it all."""
+    nonce = uuid.uuid4().hex[:8]
+    # The marker is computed by the shell, so the typed (echoed) command can't match it.
+    done = f"done-{nonce}-42".encode()
+    command = (
+        f"for i in $(seq 0 {CHUNKS - 1}); do seq $((i*{LINES_PER_CHUNK})) "
+        f"$((i*{LINES_PER_CHUNK}+{LINES_PER_CHUNK - 1})); sleep 0.02; done; "
+        f"echo done-{nonce}-$((6*7))\r"
+    ).encode()
+    starts = [viewer.mark() for viewer in viewers]
+    wire_start = sum(viewer.ws.wire_bytes for viewer in viewers)
+    frames_start = sum(viewer.frames for viewer in viewers)
+
+    idle_cpu, idle_started = main_thread_cpu_s(server_pid), time.monotonic()
+    await asyncio.sleep(_IDLE_SAMPLE_S)
+    idle_rate = (main_thread_cpu_s(server_pid) - idle_cpu) / (time.monotonic() - idle_started)
+
+    cpu, started = main_thread_cpu_s(server_pid), time.monotonic()
+    await viewers[0].ws.send(command)
+    ends = await asyncio.gather(
+        *(
+            viewer.wait_for(done, start, _WORKLOAD_TIMEOUT_S)
+            for viewer, start in zip(viewers, starts, strict=True)
+        )
+    )
+    loop_cpu, wall = main_thread_cpu_s(server_pid) - cpu, time.monotonic() - started
+    streams = [
+        bytes(viewer.received[start:end])
+        for viewer, start, end in zip(viewers, starts, ends, strict=True)
+    ]
+    response = viewers[0].ws.response
+    return Relay(
+        negotiated=response.headers.get("Sec-WebSocket-Extensions") if response else None,
+        streams=streams,
+        payload_bytes=sum(len(stream) for stream in streams),
+        wire_bytes=sum(viewer.ws.wire_bytes for viewer in viewers) - wire_start,
+        frames=sum(viewer.frames for viewer in viewers) - frames_start,
+        loop_cpu_s=loop_cpu,
+        idle_loop_cpu_s=idle_rate * wall,
+        wall_s=wall,
+    )
+
+
+async def _echo(viewers: list[_Viewer]) -> tuple[list[bytes], bytes, bytes]:
+    """The owner types a command; return what each viewer saw of it."""
+    nonce = uuid.uuid4().hex[:8]
+    await asyncio.gather(*(viewer.settle() for viewer in viewers))
+    command = f"echo ok-{nonce}-$((20+22))".encode()
+    output = f"ok-{nonce}-42".encode()
+    starts = [viewer.mark() for viewer in viewers]
+    await viewers[0].ws.send(command + b"\r")
+    ends = await asyncio.gather(
+        *(
+            viewer.wait_for(output + b"\r\n", start, _ECHO_TIMEOUT_S)
+            for viewer, start in zip(viewers, starts, strict=True)
+        )
+    )
+    seen = [
+        bytes(viewer.received[start:end])
+        for viewer, start, end in zip(viewers, starts, ends, strict=True)
+    ]
+    return seen, command, output
+
+
+async def _measure(base_url: str, session_id: str, terminal_id: str, server_pid: int) -> Measured:
     url = (
         base_url.replace("http://", "ws://", 1)
         + f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/attach"
     )
-    nonce = uuid.uuid4().hex[:8]
-    viewers: list[_Viewer] = []
+    viewers = await _attach(url, compression="deflate")
     try:
-        for _ in range(VIEWERS):
-            # Default compression="deflate": offer permessage-deflate, as browsers do.
-            ws = await connect(
-                url, max_size=None, open_timeout=60, create_connection=_CountingConnection
-            )
-            await ws.send(json.dumps({"type": "resize", "cols": 160, "rows": 48}))
-            viewers.append(_Viewer(ws))  # type: ignore[arg-type]
-        owner = viewers[0]
-        await asyncio.gather(*(viewer.settle() for viewer in viewers))
-        await owner.ws.send(b"clear\r")
-        await asyncio.gather(*(viewer.settle() for viewer in viewers))
-
-        # The marker is computed by the shell, so the typed (echoed) command can't match it.
-        done = f"done-{nonce}-42".encode()
-        command = (
-            f"for i in $(seq 0 {CHUNKS - 1}); do seq $((i*{LINES_PER_CHUNK})) "
-            f"$((i*{LINES_PER_CHUNK}+{LINES_PER_CHUNK - 1})); sleep 0.01; done; "
-            f"echo done-{nonce}-$((6*7))\r"
-        ).encode()
-        starts = [viewer.mark() for viewer in viewers]
-        wire_start = sum(viewer.ws.wire_bytes for viewer in viewers)
-
-        idle_cpu, idle_started = main_thread_cpu_s(server_pid), time.monotonic()
-        await asyncio.sleep(_IDLE_SAMPLE_S)
-        idle_rate = (main_thread_cpu_s(server_pid) - idle_cpu) / (time.monotonic() - idle_started)
-
-        cpu, started = main_thread_cpu_s(server_pid), time.monotonic()
-        await owner.ws.send(command)
-        ends = await asyncio.gather(
-            *(
-                viewer.wait_for(done, start, _WORKLOAD_TIMEOUT_S)
-                for viewer, start in zip(viewers, starts, strict=True)
-            )
-        )
-        loop_cpu, wall = main_thread_cpu_s(server_pid) - cpu, time.monotonic() - started
-        wire = sum(viewer.ws.wire_bytes for viewer in viewers) - wire_start
-        streams = [
-            bytes(viewer.received[start:end])
-            for viewer, start, end in zip(viewers, starts, ends, strict=True)
-        ]
-
-        # Afterwards the owner's keystrokes still reach the shell and echo everywhere.
-        await asyncio.gather(*(viewer.settle() for viewer in viewers))
-        echo_command = f"echo ok-{nonce}-$((20+22))".encode()
-        echo_output = f"ok-{nonce}-42".encode()
-        echo_starts = [viewer.mark() for viewer in viewers]
-        await owner.ws.send(echo_command + b"\r")
-        echo_ends = await asyncio.gather(
-            *(
-                viewer.wait_for(echo_output + b"\r\n", start, _ECHO_TIMEOUT_S)
-                for viewer, start in zip(viewers, echo_starts, strict=True)
-            )
-        )
-        echoes = [
-            bytes(viewer.received[start:end])
-            for viewer, start, end in zip(viewers, echo_starts, echo_ends, strict=True)
-        ]
-        return Measured(
-            streams=streams,
-            echoes=echoes,
-            echo_command=echo_command,
-            echo_output=echo_output,
-            payload_bytes=sum(len(stream) for stream in streams),
-            wire_bytes=wire,
-            loop_cpu_s=loop_cpu,
-            idle_loop_cpu_s=idle_rate * wall,
-            wall_s=wall,
-        )
+        compressed = await _relay(viewers, server_pid)
+        echoes, echo_command, echo_output = await _echo(viewers)
     finally:
         for viewer in viewers:
             await viewer.close()
+    viewers = await _attach(url, compression=None)
+    try:
+        plain = await _relay(viewers, server_pid)
+    finally:
+        for viewer in viewers:
+            await viewer.close()
+    return Measured(compressed, plain, echoes, echo_command, echo_output)
 
 
 @pytest.fixture(scope="module")
 def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
-    """Relay the workload to every viewer once; the tests below judge the run."""
+    """Relay the workload to compressing and to plain viewers once; the tests judge the runs."""
     # The module fixture is set up before the marker's autouse skip runs.
     compat_version = os.environ.get(COMPAT_SERVER_VERSION_ENV) or "0"
     if compat_server_python() is not None and not meets_min_server_version(
         compat_version, _MIN_SERVER_VERSION
     ):
-        pytest.skip(
-            f"pinned server {compat_version} predates terminal-attach compression settings"
-        )
+        pytest.skip(f"pinned server {compat_version} predates terminal attach compression levels")
     root = tmp_path_factory.mktemp("terminal-fanout")
     # tmux and clipboard sockets live under the runner's TMPDIR; keep it short for AF_UNIX.
     runner_tmp = tempfile.mkdtemp(prefix="tfan-")
@@ -320,7 +372,7 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
             assert created.status_code == 200, created.text
             assert stack.server is not None
             run = asyncio.run(
-                _relay(stack.base_url, session_id, created.json()["id"], stack.server.pid)
+                _measure(stack.base_url, session_id, created.json()["id"], stack.server.pid)
             )
             print(json.dumps({"terminal_attach_fanout": run.report}))
             yield run
@@ -332,10 +384,12 @@ def _numbered_lines(stream: bytes) -> list[int]:
     return [int(line) for line in re.findall(rb"^(\d+)\r?$", stream, flags=re.MULTILINE)]
 
 
-def test_every_viewer_receives_the_whole_output_in_order(measured: Measured) -> None:
-    """Each viewer gets every line, in order, and all viewers get the same bytes."""
+@pytest.mark.parametrize("relay", ["compressed", "plain"])
+def test_every_viewer_receives_the_whole_output_in_order(measured: Measured, relay: str) -> None:
+    """Each viewer gets every line, in order, and every viewer of a relay gets the same bytes."""
+    streams = getattr(measured, relay).streams
     expected = list(range(CHUNKS * LINES_PER_CHUNK))
-    for index, stream in enumerate(measured.streams):
+    for index, stream in enumerate(streams):
         lines = _numbered_lines(stream)
         first_gap = next(
             (
@@ -346,15 +400,20 @@ def test_every_viewer_receives_the_whole_output_in_order(measured: Measured) -> 
             min(len(lines), len(expected)),
         )
         assert lines == expected, (
-            f"viewer {index} got {len(lines)} numbered lines, expected {len(expected)}; "
+            f"{relay} viewer {index} got {len(lines)} numbered lines, expected {len(expected)}; "
             f"first mismatch at line {first_gap}"
         )
-    first = measured.streams[0]
-    for index, stream in enumerate(measured.streams[1:], start=1):
-        assert stream == first, (
-            f"viewer {index}'s output differs from viewer 0's "
-            f"({len(stream)} vs {len(first)} bytes)"
+    for index, stream in enumerate(streams[1:], start=1):
+        assert stream == streams[0], (
+            f"{relay} viewer {index}'s output differs from viewer 0's "
+            f"({len(stream)} vs {len(streams[0])} bytes)"
         )
+
+
+def test_viewers_negotiate_compression_only_when_they_offer_it(measured: Measured) -> None:
+    """Browser-like viewers get permessage-deflate; viewers that don't offer it get none."""
+    assert measured.compressed.negotiated == "permessage-deflate", measured.report
+    assert measured.plain.negotiated is None, measured.report
 
 
 def test_the_owners_keystrokes_still_echo_on_every_viewer(measured: Measured) -> None:
@@ -369,14 +428,16 @@ def test_the_owners_keystrokes_still_echo_on_every_viewer(measured: Measured) ->
 
 
 @requires_cpu_budgets
-def test_relaying_to_several_viewers_stays_within_the_loop_cpu_budget(measured: Measured) -> None:
-    """The server's event loop spends at most the budget per MB of terminal output relayed."""
-    assert measured.payload_mb >= MIN_BUDGET_MB, (
-        f"window relayed only {measured.payload_mb:.1f} MB (< {MIN_BUDGET_MB}); "
-        f"{json.dumps(measured.report)}"
-    )
-    assert measured.loop_ms_per_mb <= LOOP_CPU_BUDGET_MS_PER_MB, (
-        f"server event loop spent {measured.loop_ms_per_mb:.1f} ms of CPU per MB relayed to "
-        f"{VIEWERS} terminal viewers > budget {LOOP_CPU_BUDGET_MS_PER_MB} ms/MB; "
-        f"{json.dumps(measured.report)}"
+def test_compressing_terminal_output_stays_within_the_loop_cpu_budget(measured: Measured) -> None:
+    """Compressing every viewer's copy adds at most the budget to the loop's relay cost."""
+    for relay in (measured.compressed, measured.plain):
+        assert relay.payload_mb >= MIN_BUDGET_MB, (
+            f"a relay carried only {relay.payload_mb:.1f} MB (< {MIN_BUDGET_MB}); "
+            f"{json.dumps(measured.report)}"
+        )
+    assert measured.ratio <= COMPRESSION_LOOP_CPU_RATIO_BUDGET, (
+        f"server event loop spent {measured.ratio:.2f}x the CPU per MB relaying terminal "
+        f"output to {VIEWERS} compressing viewers as to {VIEWERS} plain ones "
+        f"({measured.compressed.loop_ms_per_mb:.1f} vs {measured.plain.loop_ms_per_mb:.1f} ms/MB) "
+        f"> budget {COMPRESSION_LOOP_CPU_RATIO_BUDGET}x; {json.dumps(measured.report)}"
     )
