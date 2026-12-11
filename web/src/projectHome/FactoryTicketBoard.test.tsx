@@ -9,6 +9,7 @@ import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "rea
 import type * as IdentityModule from "@/lib/identity";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
+import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
@@ -4918,48 +4919,60 @@ describe("Factory board cursor and draft handling", () => {
     expect(uploads()).toHaveLength(1);
   });
 
-  it("opens an attached text file linked in a posted description in the file viewer", async () => {
-    const notesId = "f".repeat(32);
-    const filesPath = `/v1/projects/${PROJECT_ID}/files`;
-    const notes = {
-      id: notesId,
-      filename: "notes.md",
-      title: "notes.md",
-      description: "",
-      kind: "upload",
-      content_type: "text/markdown",
-      bytes: 7,
-      created_at: 0,
-      ticket_id: null,
-      folder: "",
-      user_id: null,
-      session_id: null,
-      url: `${filesPath}/${notesId}/content`,
-    };
-    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
-    serve({
-      owned: true,
-      level: LEVEL_EDIT,
-      override: (method, path) => {
-        if (method === "GET" && path === ticketPath)
-          return [200, ticket({ description: `Read the notes.\n\n[notes.md](${notes.url})` })];
-        if (method === "GET" && path === `${filesPath}/${notesId}`) return [200, notes];
-        if (method === "GET" && path === `${filesPath}/${notesId}/comments`)
-          return [200, { data: [], next_cursor: null }];
-        if (method === "GET" && path === notes.url)
-          return [
-            200,
-            new Response("# Notes", { headers: { "Content-Type": "text/plain; charset=utf-8" } }),
-          ];
-        return undefined;
-      },
-    });
-    renderHome(true);
-    const panel = await openTicketCard();
-    fireEvent.click(await within(panel).findByRole("button", { name: "notes.md" }));
-    const viewer = await screen.findByRole("dialog");
-    expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
-  });
+  it.each([
+    ["an attached text file", (url: string) => ticketMediaMarkdown("notes.md", url, true), true],
+    ["a typed project-file link", (url: string) => `[notes.md](${url})`, false],
+  ])(
+    "posted description with %s: only the attachment opens the file viewer",
+    async (_kind, link, opens) => {
+      const notesId = "f".repeat(32);
+      const filesPath = `/v1/projects/${PROJECT_ID}/files`;
+      const notes = {
+        id: notesId,
+        filename: "notes.md",
+        title: "notes.md",
+        description: "",
+        kind: "upload",
+        content_type: "text/markdown",
+        bytes: 7,
+        created_at: 0,
+        ticket_id: null,
+        folder: "",
+        user_id: null,
+        session_id: null,
+        url: `${filesPath}/${notesId}/content`,
+      };
+      const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) => {
+          if (method === "GET" && path === ticketPath)
+            return [200, ticket({ description: `Read the notes.\n\n${link(notes.url)}` })];
+          if (method === "GET" && path === `${filesPath}/${notesId}`) return [200, notes];
+          if (method === "GET" && path === `${filesPath}/${notesId}/comments`)
+            return [200, { data: [], next_cursor: null }];
+          if (method === "GET" && path === notes.url)
+            return [
+              200,
+              new Response("# Notes", { headers: { "Content-Type": "text/plain; charset=utf-8" } }),
+            ];
+          return undefined;
+        },
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      if (!opens) {
+        await within(panel).findByText("Read the notes.");
+        expect(within(panel).queryByRole("button", { name: "notes.md" })).toBeNull();
+        expect(screen.queryByRole("dialog")).toBeNull();
+        return;
+      }
+      fireEvent.click(await within(panel).findByRole("button", { name: "notes.md" }));
+      const viewer = await screen.findByRole("dialog");
+      expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
+    },
+  );
 
   it("edits the title only from its pencil; leaving the field saves, Escape and ✕ cancel", async () => {
     let current = ticket();

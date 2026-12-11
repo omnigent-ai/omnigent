@@ -28,7 +28,7 @@ import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
-import { ticketMediaDocuments } from "./factoryTicketMediaFormat";
+import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
 /** Text longer than either bound folds to an excerpt behind "Show more". */
@@ -97,7 +97,7 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
   const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
     typeof marked === "string" ? marked : (props.href ?? ""),
   );
-  return projectId && match?.[1] === projectId ? (
+  return projectId && match?.[1] === projectId && props.title === TEXT_ATTACHMENT_TITLE ? (
     <FactoryTicketFileLink projectId={projectId} fileId={match[2]}>
       {props.children}
     </FactoryTicketFileLink>
