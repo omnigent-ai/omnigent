@@ -107,7 +107,7 @@ def _role_agent_and_spec(
                     agent.id, agent.bundle_location, expand_env=agent.operator_authored
                 )
             except Exception:
-                _logger.warning("agent %r spec failed to load", agent.id, exc_info=True)
+                _logger.warning("agent %r spec failed to load", agent.id)
         cache[key] = (agent, spec)
     return cache[key]
 
@@ -125,8 +125,8 @@ def _role_permission(
     agent runs on this harness, then the harness default.
     """
     agent, spec = _role_agent_and_spec(factory, project, identity_agent_id, cache)
-    if agent is not None and spec is None:
-        # The agent exists but its spec can't be read, so none of the role's modes are known.
+    if agent is not None and spec is None and factory.agent_cache is not None:
+        # The agent exists but its spec failed to load, so none of the role's modes are known.
         return _RolePermission(None, None, None)
     native = native_coding_agent_for_agent_name(agent.name) if agent is not None else None
     declared = spec_harness(spec)

@@ -3689,6 +3689,14 @@ async def test_codex_default_saves_as_default_and_launches_as_approve_for_me(
     assert body["saved_permission_mode"] == "default"
     assert body["effective_permission_mode"] == "approve-for-me"
     assert body["effective_harness"] == "codex-native"
+    # The view's effective mode is the one the launch's argument builder produces.
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+    assert (
+        role_permission_args("codex-native", "default")
+        == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+    )
 
 
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(
