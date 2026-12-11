@@ -60,7 +60,7 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
         )
     if not harness or not harness.endswith("-native"):
         return None
-    selected = role_launch_mode(harness, mode)
+    selected = _DEFAULT_MODES.get(harness) if mode in (None, "default", "normal") else mode
     try:
         if selected is None:
             raise ValueError(f"{harness!r} has no explicit approval-asking default")
@@ -72,22 +72,6 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
             f"A Factory role can't start: {exc}", code=ErrorCode.INVALID_INPUT
         ) from exc
     return args
-
-
-def spec_declared_mode(harness: str | None, config: Mapping[str, Any]) -> Any:
-    """The permission mode a spec's config declares for *harness*; Cursor also reads exec_mode."""
-    if harness == "cursor-native":
-        mode = str(config.get("permission_mode") or config.get("exec_mode") or "").strip().lower()
-        # Launch treats "auto" and "auto-review" alike, so both name the same mode.
-        return "auto-review" if mode == "auto" else mode
-    return config.get("permission_mode")
-
-
-def role_launch_mode(harness: str | None, mode: str | None) -> str | None:
-    """The mode a role on *harness* launches with: the harness default for no mode or an alias."""
-    if mode in (None, "default", "normal"):
-        return _DEFAULT_MODES.get(harness or "")
-    return mode
 
 
 def role_relaunch_args(

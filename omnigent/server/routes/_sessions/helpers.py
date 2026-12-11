@@ -11953,9 +11953,11 @@ def _derive_terminal_launch_args_from_spec(
         # (mirrors Claude's ``permission_mode: auto``), else full --yolo
         # by default so headless polly workers don't stall on mirrored
         # approval cards. ``yolo: false`` is the keep-prompting opt-out.
-        from omnigent.factory.role_launch import spec_declared_mode
-
-        mode = spec_declared_mode(_CURSOR_NATIVE_HARNESS, spec.executor.config)
+        mode = (
+            spec.executor.config.get("permission_mode")
+            or spec.executor.config.get("exec_mode")
+            or ""
+        )
         mode_norm = str(mode).strip().lower()
         if mode_norm in ("auto", "auto-review"):
             return _validate_terminal_launch_args(["--auto-review"])

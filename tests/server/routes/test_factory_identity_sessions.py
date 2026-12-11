@@ -77,7 +77,6 @@ BYPASS_AGENT_ID = "487b7cb7ac30abf4debfaa578d052ec6"
 YOLO_AGENT_ID = "587b7cb7ac30abf4debfaa578d052ec6"
 SDK_BYPASS_AGENT_ID = "687b7cb7ac30abf4debfaa578d052ec6"
 NATIVE_PARENT_AGENT_ID = "787b7cb7ac30abf4debfaa578d052ec6"
-CURSOR_AGENT_ID = "a87b7cb7ac30abf4debfaa578d052ec6"
 BROKEN_AGENT_ID = "b87b7cb7ac30abf4debfaa578d052ec6"
 SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
 # The sub-agents each parent agent declares; all but ``careful`` opt into skipping approval.
@@ -103,7 +102,6 @@ AGENT_SPECS = {
         "harness: claude-sdk\n    permission_mode: bypassPermissions",
     ),
     NATIVE_PARENT_AGENT_ID: ("native-parent", "harness: claude-native"),
-    CURSOR_AGENT_ID: ("cursor-agent", "harness: cursor-native\n    exec_mode: plan"),
     SDK_PARENT_AGENT_ID: ("sdk-parent", "harness: claude-sdk\n    permission_mode: default"),
 }
 PARENT_AGENT_IDS = (NATIVE_PARENT_AGENT_ID, SDK_PARENT_AGENT_ID)
@@ -3587,37 +3585,6 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
 
 
-@pytest.mark.parametrize(
-    ("agent_id", "mode"),
-    # claude-native has no codex mode; claude-sdk has no role modes at all.
-    [(NATIVE_AGENT_ID, "approve-for-me"), (IDENTITY_AGENT_ID, "plan")],
-)
-async def test_a_mode_the_roles_harness_does_not_offer_is_refused_at_save(
-    client_for: Any, db_uri: str, agent_id: str, mode: str
-) -> None:
-    client = client_for("factory")
-    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    identities = SqlAlchemyProjectIdentityStore(db_uri)
-    placement = {"workspace": "/work/reviewer"}
-    identities.update_identity(
-        project_id,
-        identity_id,
-        actor_user_id=ALICE,
-        agent_id=agent_id,
-        session_overrides=placement,
-    )
-
-    refused = await client.patch(
-        f"/v1/projects/{project_id}/identities/{identity_id}",
-        json={"session_overrides": {**placement, "permission_mode": mode}},
-        headers=HEADERS,
-    )
-    assert refused.status_code == 400, refused.text
-    assert "is not a mode of" in refused.text, refused.text
-    stored = identities.get_identity(project_id, identity_id)
-    assert stored is not None and stored.session_overrides == placement
-
-
 async def test_a_manager_reads_each_roles_saved_permission_mode(
     client_for: Any, db_uri: str
 ) -> None:
@@ -3769,76 +3736,6 @@ async def test_a_role_with_no_agent_refuses_a_mode_and_takes_inherit(
         url, json={"session_overrides": {"workspace": "/work/reviewer"}}, headers=HEADERS
     )
     assert inherited.status_code == 200, inherited.text
-
-
-async def test_a_cursor_role_saves_only_modes_its_harness_launches(
-    client_for: Any, db_uri: str
-) -> None:
-    client = client_for("factory")
-    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
-        project_id,
-        identity_id,
-        actor_user_id=ALICE,
-        agent_id=CURSOR_AGENT_ID,
-        session_overrides={"workspace": "/work/reviewer"},
-    )
-    url = f"/v1/projects/{project_id}/identities/{identity_id}"
-    refused = await client.patch(
-        url,
-        json={
-            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "read-only"}
-        },
-        headers=HEADERS,
-    )
-    assert refused.status_code == 400, refused.text
-    assert "is not a mode of 'cursor-native'" in refused.text, refused.text
-    accepted = await client.patch(
-        url,
-        json={"session_overrides": {"workspace": "/work/reviewer", "permission_mode": "plan"}},
-        headers=HEADERS,
-    )
-    assert accepted.status_code == 200, accepted.text
-
-
-async def test_a_claude_agent_under_a_codex_project_override_takes_codex_modes_only(
-    client_for: Any, db_uri: str
-) -> None:
-    client = client_for("factory")
-    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    patched = await client.patch(
-        f"/v1/projects/{project_id}",
-        json={
-            "config": {
-                "agent_id": PROJECT_AGENT_ID,
-                "workspace": "/work/p",
-                "harness": "codex-native",
-            }
-        },
-        headers=HEADERS,
-    )
-    assert patched.status_code == 200, patched.text
-    url = f"/v1/projects/{project_id}/identities/{identity_id}"
-    accepted = await client.patch(
-        url,
-        json={
-            "session_overrides": {
-                "workspace": "/work/reviewer",
-                "permission_mode": "approve-for-me",
-            }
-        },
-        headers=HEADERS,
-    )
-    assert accepted.status_code == 200, accepted.text
-    refused = await client.patch(
-        url,
-        json={
-            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "acceptEdits"}
-        },
-        headers=HEADERS,
-    )
-    assert refused.status_code == 400, refused.text
-    assert "is not a mode of 'codex-native'" in refused.text, refused.text
 
 
 async def test_a_role_whose_agent_bundle_is_missing_refuses_a_changed_mode(
