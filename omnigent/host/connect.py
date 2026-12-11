@@ -606,6 +606,8 @@ _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
 _FIRST_LAUNCH_ARRIVAL_WAIT_S = 2.0
 _FIRST_RUNNER_HEAD_START_MAX_S = 10.0
 _FIRST_RUNNER_HEAD_START_POLL_S = 0.05
+# How often a host started ahead of its workspace looks for the launcher's go-ahead.
+_DIAL_GATE_POLL_S = 0.05
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
@@ -4662,6 +4664,20 @@ class HostProcess:
                 self._serve_workspace_socket(binding), name="host-workspace-socket-start"
             )
 
+    async def _wait_for_dial_gate(self) -> None:
+        """Hold the dial until the launcher's gate file exists, if it named one.
+
+        A launcher may start this host while it is still cloning the workspace,
+        so the imports, the zygote and credential setup overlap the clone. It
+        creates the file once a runner could be launched into the workspace.
+        """
+        # A stat of a local path; cheap enough to make on the loop.
+        if _dial_gate_open():
+            return
+        _print_host_status("Waiting for the workspace to be ready before connecting.")
+        while not _dial_gate_open():
+            await asyncio.sleep(_DIAL_GATE_POLL_S)
+
     async def _give_first_runner_a_head_start(self) -> None:
         """Wait until a server-launched host's first runner has connected.
 
@@ -6002,6 +6018,7 @@ class HostProcess:
                 if self._lifecycle_lost.is_set():
                     break
                 try:
+                    await self._wait_for_dial_gate()
                     await self._connect_and_serve()
                     backoff = _RECONNECT_BASE_S
                     rate_limit_backoff = 0.0
@@ -7663,6 +7680,20 @@ def _serve_host_until_exit(
     )
 
 
+def _dial_gate_open() -> bool:
+    """Return whether the launcher's dial gate is open, or it named none."""
+    from omnigent.host.identity_env import HOST_DIAL_GATE_ENV_VAR
+
+    gate = os.environ.get(HOST_DIAL_GATE_ENV_VAR, "").strip()
+    return not gate or os.path.exists(gate)
+
+
+def _block_until_dial_gate_opens() -> None:
+    """Sleep on the calling thread until the launcher's dial gate is open."""
+    while not _dial_gate_open():
+        time.sleep(_DIAL_GATE_POLL_S)
+
+
 def _set_up_owner_credentials(server_url: str, host_id: str) -> None:
     """Apply the owner's GitHub and Databricks credentials to this host.
 
@@ -7681,6 +7712,9 @@ def _set_up_owner_credentials(server_url: str, host_id: str) -> None:
     # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
     # model serving and MCP route through their Databricks Unity Gateway.
     configure_host_databricks(server_url, host_id)
+    # The launcher may still be cloning with the git configuration it found;
+    # both brokers have been asked by now, so only the writes wait for it.
+    _block_until_dial_gate_opens()
     # GitHub: make the broker git's credential helper, attribute commits to the
     # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
     finish_github_setup()

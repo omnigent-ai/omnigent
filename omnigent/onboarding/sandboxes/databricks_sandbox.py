@@ -23,12 +23,14 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import click
 
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
+from omnigent.host.identity_env import HOST_DIAL_GATE_ENV_VAR
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     RemoteCommandResult,
     RemoteProcess,
     SandboxGoneError,
     SandboxLauncher,
+    new_host_dial_gate_path,
     render_host_config_write_command,
     supervise_host_command,
 )
@@ -666,9 +668,18 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             if on_stage is not None:
                 on_stage("starting")
             self.run(sandbox_id, self._bootstrap_command)
-        workspace = self.prepare_workspace(sandbox_id, repos=repos, on_stage=on_stage)
-        if on_stage is not None:
-            on_stage("starting")
+        workspace_root, host_waits = self._resolve_workspace_root(
+            sandbox_id, repos, ask_host=bool(repos)
+        )
+        workspace = workspace_root
+        dial_gate = new_host_dial_gate_path() if host_waits else None
+        if dial_gate is not None:
+            # The host starts now and dials once the clones below have finished.
+            launch_envs[HOST_DIAL_GATE_ENV_VAR] = dial_gate
+        else:
+            workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
+            if on_stage is not None:
+                on_stage("starting")
         # Resumable: always (re)write, so a removed host_config is cleaned up.
         self.run(sandbox_id, render_host_config_write_command(host_config or {}))
         # The launch token rides in the exec request's `envs`, inherited by the
@@ -693,4 +704,9 @@ class DatabricksSandboxLauncher(SandboxLauncher):
                 **launch_envs,
             },
         )
+        if dial_gate is not None:
+            workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
+            if on_stage is not None:
+                on_stage("starting")
+            self.run(sandbox_id, f"touch {dial_gate}")
         return workspace

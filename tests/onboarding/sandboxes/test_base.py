@@ -357,6 +357,96 @@ def test_start_host_default_materialize_clones_repo() -> None:
     ) in launcher.commands
 
 
+class _WaitingHostLauncher(_RecordingLauncher):
+    """A launcher whose installed host can be started before its workspace is ready."""
+
+    def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
+        result = super().run(sandbox_id, command, check=check)
+        if "HOST_DIAL_GATE_ENV_VAR" in command:
+            return RemoteCommandResult(
+                returncode=0, stdout=f"{self._home}\nhost-waits-for-workspace", stderr=""
+            )
+        return result
+
+
+def test_start_host_starts_a_waiting_host_before_cloning() -> None:
+    """The host imports and warms up during the clone, and dials only once it is told to."""
+    launcher = _WaitingHostLauncher()
+    stages: list[str] = []
+
+    workspace = launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+        repos=[RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")],
+        host_config={},
+        on_stage=stages.append,
+    )
+
+    assert workspace == "/root/workspace/repo"
+    (host_command,) = launcher.backgrounded
+    gate = host_command.split("OMNIGENT_HOST_DIAL_GATE=")[1].split(" ")[0]
+    order = [
+        next(index for index, command in enumerate(launcher.commands) if marker in command)
+        for marker in ("omnigent host --server", "git clone", f"touch {gate}")
+    ]
+    assert order == sorted(order)
+    assert launcher.commands[-1] == f"touch {gate}"
+    assert stages == ["cloning", "starting"]
+
+
+def test_start_host_asks_nothing_of_the_host_without_repos() -> None:
+    """With nothing to clone the host starts last as before, with no gate to wait on."""
+    launcher = _WaitingHostLauncher()
+
+    launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+    )
+
+    assert all("HOST_DIAL_GATE" not in command for command in launcher.commands)
+    assert "OMNIGENT_HOST_DIAL_GATE" not in launcher.backgrounded[0]
+
+
+def test_workspace_probe_reports_a_waiting_host_and_keeps_the_prepare_status(
+    tmp_path: Path,
+) -> None:
+    """A real shell prints the mark only when the host module is importable, and still fails
+    when the workspace could not be created."""
+    from omnigent.onboarding.sandboxes import base
+
+    command = base._PREPARE_WORKSPACE_COMMAND + base._DIAL_GATE_PROBE_COMMAND
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python3 = bin_dir / "python3"
+
+    def _run(home: Path, *, python_exit: int) -> subprocess.CompletedProcess[str]:
+        python3.write_text(f"#!/bin/sh\nexit {python_exit}\n")
+        python3.chmod(0o755)
+        return subprocess.run(
+            ["sh", "-c", command],
+            capture_output=True,
+            text=True,
+            env={"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin"},
+            check=False,
+        )
+
+    home = tmp_path / "home"
+    home.mkdir()
+    waiting = _run(home, python_exit=0)
+    assert (waiting.returncode, waiting.stdout) == (0, f"{home}\nhost-waits-for-workspace")
+    older = _run(home, python_exit=1)
+    assert (older.returncode, older.stdout) == (0, str(home))
+    blocked = tmp_path / "file"
+    blocked.write_text("")
+    assert _run(blocked, python_exit=0).returncode != 0
+
+
 def test_start_host_clones_multiple_repos_into_sibling_dirs() -> None:
     """
     Several repos → the exec-model default clones each into

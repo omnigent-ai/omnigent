@@ -11300,6 +11300,36 @@ async def test_background_work_waits_for_a_launched_hosts_first_runner(
     await asyncio.wait_for(host._give_first_runner_a_head_start(), timeout=0.01)
 
 
+async def test_host_dials_only_once_its_launcher_opens_the_gate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A host started ahead of its workspace waits for the launcher's file; any other dials."""
+    from omnigent.host import connect as host_connect
+    from omnigent.host.identity_env import HOST_DIAL_GATE_ENV_VAR
+
+    monkeypatch.setattr(host_connect, "_DIAL_GATE_POLL_S", 0.01)
+    host = _make_host_process()
+    monkeypatch.delenv(HOST_DIAL_GATE_ENV_VAR, raising=False)
+    await asyncio.wait_for(host._wait_for_dial_gate(), timeout=0.05)
+
+    gate = tmp_path / "dial-gate"
+    monkeypatch.setenv(HOST_DIAL_GATE_ENV_VAR, str(gate))
+    waiting = asyncio.create_task(host._wait_for_dial_gate())
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+
+    # Credential setup holds its git configuration writes on a thread meanwhile.
+    writes_may_begin = asyncio.create_task(
+        asyncio.to_thread(host_connect._block_until_dial_gate_opens)
+    )
+    await asyncio.sleep(0.05)
+    assert not writes_may_begin.done()
+
+    gate.touch()
+    await asyncio.wait_for(waiting, timeout=5)
+    await asyncio.wait_for(writes_may_begin, timeout=5)
+
+
 async def test_a_host_nobody_launched_gives_no_head_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
