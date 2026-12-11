@@ -19,6 +19,7 @@ from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, curre
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import ticket_store, tickets
+from omnigent.factory.assignees import Roles
 from omnigent.factory.board_scan import (
     MERGE_CHECKS_PER_TICK,
     SYSTEM_ACTOR,
@@ -27,7 +28,9 @@ from omnigent.factory.board_scan import (
 )
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.notifications import FactoryNotifications
+from omnigent.factory.responder import ticket_batch_turn
 from omnigent.factory.ticket_store import NOTIFICATION_QUEUED, EventActor
+from omnigent.factory.tickets import event_view
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server import github_pr_status
@@ -1565,3 +1568,30 @@ async def test_an_unreadable_link_skips_only_its_ticket(scan_board, github):
     activity = board.factory.tickets.scan_ticket_activity(project.id, [damaged["id"]])
     assert not any(event.actor.agent_id == SYSTEM_ACTOR for event in activity[damaged["id"]])
     assert len(_reminders(board, project, healthy)) == 1
+
+
+def test_system_reminder_reads_as_system_in_activity_and_digest(scan_board):
+    # The reminder keeps the owner's user id for authorization, but display names the system.
+    board, _clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    snapshot = board.factory.tickets.get_ticket(project.id, ticket["id"])
+    assert snapshot is not None
+    assert board.factory.tickets.append_scan_reminder(
+        snapshot,
+        event_id=uuid.uuid4().hex,
+        actor=EventActor(user_id=OWNER, agent_id=SYSTEM_ACTOR),
+        text="Automatic board check: this ticket has stalled.",
+    )
+    board.comment(project, ticket["id"], "Looking into it")
+    events = board.factory.tickets.list_events(project.id, ticket["id"]).items
+    reminder = next(event for event in events if event.actor.agent_id == SYSTEM_ACTOR)
+    person = next(
+        event for event in events if event.kind == "comment" and event.actor.agent_id is None
+    )
+
+    assert event_view(reminder, Roles())["system"] is True
+    assert "system" not in event_view(person, Roles())
+    assert "Ticket activity from System." in ticket_batch_turn([reminder])
+    assert "Ticket activity from System." not in ticket_batch_turn([person])

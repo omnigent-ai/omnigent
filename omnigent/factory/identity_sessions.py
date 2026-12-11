@@ -62,12 +62,16 @@ from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_LABEL,
     browser_agent_tools_creation_labels,
 )
+from omnigent.util.backoff import retry_delay
 from omnigent.util.session_lifecycle import is_session_closed
 
 _logger = logging.getLogger(__name__)
 
 _ID_MAX_CHARS = 64
 _ROLE_START_WAIT = 40.0
+# A pending start retries an unavailable session plane after 1 s, then backs off to once a minute.
+_PENDING_RETRY_BASE_S = 1.0
+_PENDING_RETRY_MAX_S = 60.0
 
 
 class _IdentityLifecycleLock:
@@ -744,6 +748,7 @@ async def _start_identity_session(
 
         async def finish_pending() -> None:
             remote = isinstance(role_sessions, HttpRoleSessions)
+            attempts = 0
             while True:
                 try:
                     ready = await pending
@@ -752,7 +757,15 @@ async def _start_identity_session(
                     if not remote or exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                         raise
                     # Retry only this key; an HTTP reply can no longer prove private creation.
-                    await asyncio.sleep(1)
+                    # Back off so an unavailable plane sees a few attempts, not one a second.
+                    attempts += 1
+                    await asyncio.sleep(
+                        retry_delay(
+                            attempts,
+                            base_seconds=_PENDING_RETRY_BASE_S,
+                            max_seconds=_PENDING_RETRY_MAX_S,
+                        )
+                    )
                     try:
                         ready = await role_sessions.create(create_request, recovering=True)
                         break
