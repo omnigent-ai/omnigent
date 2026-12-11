@@ -13,6 +13,7 @@ import type {
   Visit,
   WorkspacePlace,
 } from "./workspacePlace";
+import { linkPathOrNull } from "./workspaceLink";
 import { type AppliedTabSettings, parseAppliedTabSettings } from "./workspaceTabSettings";
 import type {
   ClosedTab,
@@ -101,6 +102,12 @@ const PULL_REQUEST_VIEWS: readonly PullRequestView[] = [
   "changes",
 ];
 
+/** A saved compared folder as its link reads it: absolute, or undefined when a link refuses it. */
+function savedComparisonRoot(value: unknown): string | undefined {
+  if (!nonEmptyString(value) || !value.startsWith("/")) return undefined;
+  return linkPathOrNull(value) ?? undefined;
+}
+
 /** The place in `value`, null for a malformed one, or "unknown" for a kind this app lacks. */
 export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
   if (!isRecord(value) || typeof value.kind !== "string") return null;
@@ -118,16 +125,21 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         ...(path === undefined ? {} : optional("line", parseLine(value.line))),
         ...(path === undefined ? {} : optional("comment", comment)),
       };
-    case "changes":
+    case "changes": {
+      const comparison = parseComparison(value.comparison);
+      // A folder means nothing without the comparison its review showed.
+      const comparisonRoot = comparison ? savedComparisonRoot(value.comparisonRoot) : undefined;
       return {
         kind: "changes",
         ...optional("path", path),
         ...(path === undefined ? {} : optional("line", parseLine(value.line))),
         ...(path === undefined ? {} : optional("comment", comment)),
         ...optional("range", parseRange(value.range)),
-        ...optional("comparison", parseComparison(value.comparison)),
+        ...optional("comparison", comparison),
+        ...optional("comparisonRoot", comparisonRoot),
         ...(path !== undefined && value.fileTab === true ? { fileTab: true as const } : {}),
       };
+    }
     case "pulls":
       return { kind: "pulls" };
     case "pull": {
@@ -141,6 +153,7 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         ...optional("commit", nonEmptyString(value.commit) ? value.commit : undefined),
         ...optional("path", path),
         ...(path === undefined ? {} : optional("line", parseLine(value.line))),
+        ...(value.list === true ? { list: true as const } : {}),
       };
     }
     case "terminal":
@@ -159,6 +172,8 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         : { kind: "search" };
     case "web":
       return nonEmptyString(value.url) ? { kind: "web", url: value.url } : { kind: "web" };
+    case "space":
+      return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
       return "unknown";
   }
@@ -180,6 +195,8 @@ function parseBinding(value: unknown): TabBinding | null | "unknown" {
       return nonEmptyString(value.id)
         ? { kind: "chat", id: value.id, draftKey: value.draftKey }
         : { kind: "chat", draftKey: value.draftKey };
+    case "space":
+      return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
       return "unknown";
   }
@@ -194,6 +211,12 @@ export function parseTab(value: unknown): WorkspaceTabRecord | null {
   const binding = value.binding === undefined ? undefined : parseBinding(value.binding);
   if (place === "unknown" || binding === "unknown") return { id: value.id, unknown: value };
   if (place === null || binding === null) return null;
+  // A space tab is bound to its space for life; one that isn't was saved wrong.
+  if (
+    (place.kind === "space" || binding?.kind === "space") &&
+    !(place.kind === "space" && binding?.kind === "space" && binding.id === place.id)
+  )
+    return null;
   const tab: WorkspaceTab = {
     id: value.id,
     place,

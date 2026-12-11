@@ -179,10 +179,26 @@ describe("resolveServerInfo sandbox_providers", () => {
     });
   });
 
+  it.each([undefined, false, true, "true", null])(
+    "requires explicit Factory ticket-service availability (%s)",
+    async (value) => {
+      expect((await probe({ factory_available: value })).factory_available).toBe(value === true);
+    },
+  );
+
   it.each([undefined, false, "true", true])(
     "requires an explicit durable-input capability (%s)",
     async (value) => {
       expect((await probe({ durable_initial_input: value })).durable_initial_input).toBe(
+        value === true,
+      );
+    },
+  );
+
+  it.each([undefined, false, "true", true])(
+    "requires explicit ticket push support from the server (%s)",
+    async (value) => {
+      expect((await probe({ ticket_activity_push: value })).ticket_activity_push).toBe(
         value === true,
       );
     },
@@ -276,6 +292,150 @@ describe("resolveServerInfo release features", () => {
   });
 });
 
+/** A non-OK `/v1/info` answer, e.g. a throttled read. */
+function mockErrorResponse(status: number, headers: Record<string, string> = {}): Response {
+  return {
+    ok: false,
+    status,
+    statusText: "",
+    headers: new Headers(headers),
+    json: async () => ({ error: { code: "rate_limited", message: "Too many requests" } }),
+  } as unknown as Response;
+}
+
+describe("resolveServerInfo after a failed read", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("serves the fallback, then the answer of a retry that honors Retry-After", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockErrorResponse(429, { "Retry-After": "3" }))
+      .mockResolvedValueOnce(mockJsonResponse({ features: { workflows: true } }));
+    const {
+      BOOT_FALLBACK_SERVER_INFO,
+      getCachedServerInfo,
+      isFeatureEnabled,
+      resolveServerInfo,
+      subscribeServerInfo,
+    } = await import("./capabilities");
+    const listener = vi.fn();
+    subscribeServerInfo(listener);
+
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Retry-After plus up to a quarter of jitter.
+    await vi.advanceTimersByTimeAsync(3_750 - 2_999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const recovered = getCachedServerInfo();
+    expect(recovered).not.toBe(BOOT_FALLBACK_SERVER_INFO);
+    // Listeners see the boot fallback, then the answer that replaces it.
+    expect(listener.mock.calls).toEqual([[BOOT_FALLBACK_SERVER_INFO], [recovered]]);
+    expect(isFeatureEnabled(recovered!, "workflows")).toBe(true);
+    expect(await resolveServerInfo()).toBe(recovered);
+  });
+
+  it("keeps retrying a network failure at the capped backoff until the server answers", async () => {
+    // Midpoint jitter: each delay is exactly its base (1, 2, 4, 8, 16 s, then 30 s).
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
+    const { BOOT_FALLBACK_SERVER_INFO, getCachedServerInfo, resolveServerInfo } =
+      await import("./capabilities");
+
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // A long outage: past the ramp, one read every 30 s for ten minutes.
+    await vi.advanceTimersByTimeAsync(31_000 - 999);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    await vi.advanceTimersByTimeAsync(20 * 30_000);
+    expect(fetchMock).toHaveBeenCalledTimes(26);
+
+    fetchMock.mockResolvedValue(mockJsonResponse({ features: { workflows: true } }));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetchMock).toHaveBeenCalledTimes(27);
+    expect(getCachedServerInfo()).not.toBe(BOOT_FALLBACK_SERVER_INFO);
+    // Answered: no more reads.
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(27);
+  });
+
+  it("keeps the backoff when every throttled answer asks for no wait", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    fetchMock.mockResolvedValue(mockErrorResponse(429, { "Retry-After": "0" }));
+    const { BOOT_FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
+
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Each 429 also holds the page's rate-limit wait, the backoff stretched by its
+    // midpoint jitter: reads at 1.125, 3.375, 7.875, 16.875, 34.875 s, then every 33.75 s.
+    await vi.advanceTimersByTimeAsync(31_000 - 999 + 20 * 30_000);
+    expect(fetchMock).toHaveBeenCalledTimes(23);
+  });
+
+  it("keeps growing the waits when every throttled answer asks for 1 s", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const readAt: number[] = [];
+    fetchMock.mockImplementation(async () => {
+      readAt.push(Date.now());
+      return mockErrorResponse(429, { "Retry-After": "1" });
+    });
+    const { resolveServerInfo } = await import("./capabilities");
+
+    await resolveServerInfo();
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+
+    const gaps = readAt.slice(1).map((at, index) => at - readAt[index]);
+    // The page's rate-limit wait: the growing backoff (never the 1 s hint alone), up to
+    // its 30 s cap, stretched by its midpoint jitter.
+    expect(gaps.slice(0, 7)).toEqual([1_125, 2_250, 4_500, 9_000, 18_000, 33_750, 33_750]);
+  });
+
+  it("serves the fallback and retries without waiting for a stalled error body", async () => {
+    const stalled = {
+      ...mockErrorResponse(503),
+      json: () => new Promise(() => {}),
+    } as unknown as Response;
+    fetchMock
+      .mockResolvedValueOnce(stalled)
+      .mockResolvedValueOnce(mockJsonResponse({ features: { workflows: true } }));
+    const { BOOT_FALLBACK_SERVER_INFO, getCachedServerInfo, resolveServerInfo } =
+      await import("./capabilities");
+
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getCachedServerInfo()).not.toBe(BOOT_FALLBACK_SERVER_INFO);
+  });
+
+  it("does not retry an answer a retry can't change", async () => {
+    fetchMock.mockResolvedValue(mockErrorResponse(404));
+    const { BOOT_FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
+
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops retrying once a retry gets an answer a retry can't change", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockErrorResponse(429, { "Retry-After": "1" }))
+      .mockResolvedValue(mockErrorResponse(404));
+    const { BOOT_FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
+
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("resolveServerInfo session_search_scope", () => {
   it("reads the advertised capability", async () => {
     expect((await probe({ session_search_scope: true })).session_search_scope).toBe(true);
@@ -291,6 +451,7 @@ describe.each([
   "scheduled_task_harness_settings",
   "scheduled_task_approval_skipping_modes",
   "scheduled_task_subhour",
+  "scheduled_task_subhour_new_sandbox",
   "scheduled_task_trigger_headers",
   "scheduled_task_sandbox_workspaces",
   "scheduled_task_inbox",
@@ -301,6 +462,10 @@ describe.each([
   "session_create_workflow_id",
   "scheduled_task_workflow_id",
   "workflow_sharing",
+  "space_sharing",
+  "space_copy",
+  "space_templates",
+  "space_template_links",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],
@@ -412,21 +577,24 @@ describe("resolveServerInfo session_fork_workspaces", () => {
   });
 });
 
-describe.each(["session_claude_sdk_clear", "session_rewind"] as const)(
-  "resolveServerInfo %s",
-  (capability) => {
-    it.each([
-      [true, true],
-      [false, false],
-      [undefined, false],
-      ["true", false],
-      [1, false],
-    ])("parses %s strictly as %s", async (advertised, expected) => {
-      const parsed = await probe({ [capability]: advertised });
-      expect(parsed[capability]).toBe(expected);
-    });
-  },
-);
+describe.each([
+  "session_claude_sdk_clear",
+  "session_rewind",
+  "session_timers",
+  "session_loops",
+  "session_loop_creation",
+] as const)("resolveServerInfo %s", (capability) => {
+  it.each([
+    [true, true],
+    [false, false],
+    [undefined, false],
+    ["true", false],
+    [1, false],
+  ])("parses %s strictly as %s", async (advertised, expected) => {
+    const parsed = await probe({ [capability]: advertised });
+    expect(parsed[capability]).toBe(expected);
+  });
+});
 
 describe("resolveServerInfo session_event_types", () => {
   it.each([
@@ -615,14 +783,16 @@ describe("picker curation", () => {
   });
 });
 
-describe("resolveServerInfo scheduled_task_worktrees", () => {
+describe.each([
+  "scheduled_task_worktrees",
+  "scheduled_task_notifications",
+  "factory_project_runtime_validation",
+] as const)("resolveServerInfo %s", (flag) => {
   it.each([
     [true, true],
     [undefined, false],
     ["true", false],
   ])("requires explicit support (%s)", async (advertised, expected) => {
-    expect((await probe({ scheduled_task_worktrees: advertised })).scheduled_task_worktrees).toBe(
-      expected,
-    );
+    expect((await probe({ [flag]: advertised }))[flag]).toBe(expected);
   });
 });

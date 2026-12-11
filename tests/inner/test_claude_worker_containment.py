@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -1362,6 +1363,27 @@ async def test_session_terminal_runs_real_cli_with_automatic_model_access(
         await registry.close("cli-e2e", "shell", "main")
 
 
+def _public_cli_failure_details(
+    result: subprocess.CompletedProcess[str], cli_log_dir: Path
+) -> str:
+    details = [
+        f"public CLI exited with code {result.returncode}",
+        f"stdout:\n{result.stdout}",
+        f"stderr:\n{result.stderr}",
+        f"CLI logs in {cli_log_dir} (last 200 lines per file):",
+    ]
+    for path in sorted(cli_log_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            with path.open(errors="replace") as log:
+                tail = "".join(deque(log, maxlen=200))
+        except OSError as error:
+            tail = f"(could not read log: {error})"
+        details.append(f"{path}:\n{tail}")
+    return "\n\n".join(details)
+
+
 @pytest.mark.parametrize("cli_model_server", [443], indirect=True)
 @pytest.mark.parametrize(
     "cli_tool",
@@ -1510,7 +1532,11 @@ def test_omnigent_run_cli_with_contained_claude(
         stdout, stderr = proc.communicate(timeout=5)
         pytest.fail(f"public CLI timed out: {stdout}\n{stderr}")
     result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
-    assert result.returncode == 0, (result.stdout, result.stderr)
+    if result.returncode != 0:
+        pytest.fail(
+            _public_cli_failure_details(result, tmp_path / "parent-data" / "logs" / "cli"),
+            pytrace=False,
+        )
     assert "CLI_E2E_OK" in result.stdout, (result.stdout, result.stderr)
     assert requests
     assert all(

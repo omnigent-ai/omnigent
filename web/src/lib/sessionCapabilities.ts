@@ -108,6 +108,11 @@ export function supportsEffortControl(
 
 type LabelSource = { labels?: Record<string, string | null> | null } | null | undefined;
 
+/** Identify a canonical role label; UI callers also check live Factory availability. */
+export function isFactoryRoleSession(session: LabelSource): boolean {
+  return !!session?.labels?.["omnigent.project_identity_id"]?.trim();
+}
+
 /**
  * Resolve a structural read-only reason from session labels.
  *

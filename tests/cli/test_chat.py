@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import socket
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,6 +48,12 @@ from omnigent.cli import _build_resume_parts
 from omnigent.cli_diagnostics import suppresses_recovery_hint
 from omnigent.inner.databricks_executor import DatabricksCredentials
 from omnigent.models.model_resolver import ModelResolutionError
+from omnigent.server_rejection import (
+    BAN_DETAIL,
+    BANNED_EXIT_CODE,
+    RATE_LIMITED_EXIT_CODE,
+    rejection_of,
+)
 from omnigent.session_host import SessionRoutingTransport, get_session_host
 from omnigent.spec import load as load_spec
 from omnigent.spec import validate as validate_spec
@@ -1152,6 +1159,7 @@ def test_run_local_headless_prompt_uses_directory_bundle_for_root_config_yaml(
         port: int,
         *,
         ephemeral: bool = False,
+        listener: socket.socket | None = None,
     ) -> SimpleNamespace:
         """Record the local server spec path and return a fake server."""
         captured["server_spec_path"] = spec_path
@@ -1177,7 +1185,6 @@ def test_run_local_headless_prompt_uses_directory_bundle_for_root_config_yaml(
             "session_bundle": session_bundle,
         }
 
-    monkeypatch.setattr(chat_module, "_find_free_port", lambda: 34567)
     monkeypatch.setattr(chat_module, "_start_local_server", _fake_start_local_server)
     monkeypatch.setattr(chat_module, "_wait_for_server", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(chat_module, "_stop_local_server", lambda _server: None)
@@ -1236,6 +1243,7 @@ def test_chat_local_uses_directory_bundle_for_root_config_yaml(
         port: int,
         *,
         ephemeral: bool = False,
+        listener: socket.socket | None = None,
     ) -> chat_module.LocalServer:
         """Record the local server spec path and return a fake handle."""
         captured["server_spec_path"] = spec_path
@@ -1258,7 +1266,6 @@ def test_chat_local_uses_directory_bundle_for_root_config_yaml(
         captured["chat_args"] = args
         captured["chat_kwargs"] = kwargs
 
-    monkeypatch.setattr(chat_module, "_find_free_port", lambda: 45678)
     monkeypatch.setattr(chat_module, "_start_local_server", _fake_start_local_server)
     monkeypatch.setattr(chat_module, "_wait_for_server", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(chat_module, "_stop_local_server", lambda _server: None)
@@ -1276,12 +1283,11 @@ def test_chat_local_uses_directory_bundle_for_root_config_yaml(
     )
 
     assert captured["server_spec_path"] == agent_dir
-    assert captured["server_port"] == 45678
     assert captured["server_ephemeral"] is True
     assert "bundle_path" not in captured
     chat_args = captured["chat_args"]
     assert isinstance(chat_args, tuple)
-    assert chat_args[0] == "http://127.0.0.1:45678"
+    assert chat_args[0] == f"http://127.0.0.1:{captured['server_port']}"
     chat_kwargs = captured["chat_kwargs"]
     assert isinstance(chat_kwargs, dict)
     assert chat_kwargs["agent_yaml"] == agent_dir
@@ -1878,12 +1884,16 @@ def _serve_listings(
         if isinstance(params, dict) and params.get("scope") == "user":
             if user_status >= 400:
                 response = httpx.Response(user_status, request=httpx.Request("GET", url))
-                return SimpleNamespace(raise_for_status=response.raise_for_status, json=dict)
+                return SimpleNamespace(
+                    status_code=user_status, raise_for_status=response.raise_for_status, json=dict
+                )
             page = next(user, {"data": [], "has_more": False})
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: page)
+            return SimpleNamespace(
+                status_code=200, raise_for_status=lambda: None, json=lambda: page
+            )
         requests.append((route, params.get("after") if isinstance(params, dict) else None))
         body = next(pages)
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: body)
 
     monkeypatch.setattr(chat_module.httpx, "get", _get)
     return requests
@@ -2173,7 +2183,7 @@ def test_chat_with_server_headless_resume_reports_a_failed_session_lookup(
         def _raise() -> None:
             raise httpx.HTTPStatusError("not found", request=request, response=response)
 
-        return SimpleNamespace(raise_for_status=_raise, json=dict)
+        return SimpleNamespace(status_code=404, raise_for_status=_raise, json=dict)
 
     monkeypatch.setattr(chat_module.httpx, "get", _get)
 
@@ -2294,7 +2304,7 @@ def test_pick_agent_reports_a_failed_listing_as_a_cli_error(
         def _raise() -> None:
             raise httpx.HTTPStatusError("not found", request=request, response=response)
 
-        return SimpleNamespace(raise_for_status=_raise, json=dict)
+        return SimpleNamespace(status_code=status, raise_for_status=_raise, json=dict)
 
     monkeypatch.setattr(chat_module.httpx, "get", _get)
 
@@ -2335,7 +2345,7 @@ def test_pick_agent_reports_an_unusable_agent_listing_as_a_cli_error(
                 raise body
             return body
 
-        return SimpleNamespace(raise_for_status=lambda: None, json=_json)
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=_json)
 
     monkeypatch.setattr(chat_module.httpx, "get", _get)
 
@@ -4451,6 +4461,78 @@ def test_server_get_keeps_env_proxy_for_remote_targets(
     assert "trust_env" not in seen, (
         f"remote requests must keep httpx's default proxy handling; got kwargs {seen!r}"
     )
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_server_get_waits_out_a_rate_limit_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wait: bool
+) -> None:
+    """A start-up lookup waits out a 429 and sends again; other callers get the 429."""
+    replies = iter([httpx.Response(429, headers={"retry-after": "1"}), httpx.Response(200)])
+    sleeps: list[float] = []
+    monkeypatch.setattr(chat_module.httpx, "get", lambda url, **kwargs: next(replies))
+    monkeypatch.setattr("omnigent.server_rejection.time.sleep", sleeps.append)
+
+    response = chat_module._server_get("https://example.com/v1/agents", wait_out_rate_limits=wait)
+
+    assert response.status_code == (200 if wait else 429)
+    assert len(sleeps) == int(wait) and all(delay >= 1 for delay in sleeps), sleeps
+    assert ("Rate limited by the server; retrying in" in capsys.readouterr().err) is wait
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "body", "exit_code"),
+    [
+        (429, {"retry-after": "3600"}, {}, RATE_LIMITED_EXIT_CODE),
+        (403, {}, {"detail": BAN_DETAIL}, BANNED_EXIT_CODE),
+    ],
+    ids=["limit-outlasts-budget", "banned"],
+)
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        lambda base_url: chat_module._wrapper_label_for_conversation(
+            base_url=base_url, conversation_id="conv_1"
+        ),
+        lambda base_url: chat_module._discovery_get(base_url, "/v1/sessions/conv_1", {}),
+        lambda base_url: chat_module._attach_session_info(
+            base_url=base_url, conversation_id="conv_1"
+        ),
+    ],
+    ids=["wrapper-probe", "session-lookup", "attach-session-facts"],
+)
+def test_startup_lookup_stops_at_a_rejection_it_cannot_wait_out(
+    monkeypatch: pytest.MonkeyPatch,
+    lookup: Callable[[str], object],
+    status: int,
+    headers: dict[str, str],
+    body: dict[str, str],
+    exit_code: int,
+) -> None:
+    """A 429 that outlasts the retry budget, or a ban, ends the command after one request.
+
+    The wrapper probe stops too, rather than guessing the session is not a wrapper one, and
+    the attach facts lookup, rather than reading as an offline host.
+    """
+    sent: list[str] = []
+    sleeps: list[float] = []
+
+    def _get(url: str, **kwargs: object) -> httpx.Response:
+        sent.append(url)
+        return httpx.Response(
+            status, headers=headers, json=body, request=httpx.Request("GET", url)
+        )
+
+    monkeypatch.setattr(chat_module.httpx, "get", _get)
+    monkeypatch.setattr("omnigent.server_rejection.time.sleep", sleeps.append)
+
+    with pytest.raises(click.ClickException) as excinfo:
+        lookup("https://example.com")
+
+    rejection = rejection_of(excinfo.value)
+    assert rejection is not None and rejection.exit_code == exit_code
+    assert sent == ["https://example.com/v1/sessions/conv_1"]
+    assert sleeps == []
 
 
 def test_prepare_chat_session_via_daemon_reports_unparseable_proxy_env(

@@ -40,6 +40,7 @@ from omnigent.git_providers import (
     providers,
     resolve_remote,
 )
+from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_reports
 from omnigent.runner.git_providers import (
@@ -59,7 +60,13 @@ from omnigent.runner.git_providers import (
     unsupported_remote_info,
     with_offered_capabilities,
 )
-from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry, SessionPullRequest
+from omnigent.runner.pull_request_errors import SandboxAccountError
+from omnigent.runner.session_prs import (
+    ASSOCIATION_REPLY,
+    PullRequestRef,
+    SessionPrRegistry,
+    SessionPullRequest,
+)
 from omnigent.runtime.filesystem_registry import _git_timeout_seconds
 
 _logger = logging.getLogger(__name__)
@@ -534,6 +541,15 @@ def _session_prs_with_titles(
         except (OSError, ValueError, FileLockTimeout):
             _logger.debug("Could not cache session PR titles", exc_info=True)
 
+    return _listed_prs(entries, titles, statuses)
+
+
+def _listed_prs(
+    entries: list[SessionPullRequest],
+    titles: dict[str, str | None],
+    statuses: dict[str, PullRequestStatus],
+) -> list[dict[str, Any]]:
+    """The ``prs`` of a ``session.github.info`` payload, with the titles and states looked up."""
     return [
         {
             **entry.model_dump(),
@@ -805,6 +821,7 @@ def cached_pr_info(
     session_id: str | None = None,
     pr_url: str | None = None,
     allow_cached: bool = False,
+    account_rights: bool = False,
 ) -> dict[str, Any]:
     """Serve :func:`pr_info`, letting panel polls share forge reads.
 
@@ -820,10 +837,13 @@ def cached_pr_info(
     :param session_id: Session whose tracked PRs to list; ``None`` reads uncached.
     :param pr_url: The selected PR, which must be tracked by the session.
     :param allow_cached: The caller polls again soon, so an answer one read old will be corrected.
+    :param account_rights: Whether to include what the host's account may do with each comment,
+        which a server asks for only for the session's owner. Every read fetches them, so one
+        cached answer serves both kinds of reader; each answer handed back drops them unless asked.
     :returns: A ``session.github.info`` payload.
     """
     if session_id is None:
-        return pr_info(root, pr_url=pr_url)
+        return _with_account_rights(pr_info(root, pr_url=pr_url), account_rights)
     key = (root, session_id, pr_url, _SERVER_TRACKING.get())
     version = SessionPrRegistry(session_id).version()
     requested_at = time.monotonic()
@@ -838,7 +858,7 @@ def cached_pr_info(
             del _PANEL_READS[key]
             done = None
         if done is not None and requested_at - done.started_at < _PANEL_READ_FRESH_SECONDS:
-            return _served(done, requested_at)
+            return _with_account_rights(_served(done, requested_at), account_rights)
         running = _RUNNING_PANEL_READS.get(key)
         start = (
             not allow_cached
@@ -856,18 +876,29 @@ def cached_pr_info(
             read()
         else:
             _PANEL_READ_POOL.submit(contextvars.copy_context().run, read)
-    return _served(done or running, requested_at)
+    return _with_account_rights(_served(done or running, requested_at), account_rights)
+
+
+def _with_account_rights(info: dict[str, Any], account_rights: bool) -> dict[str, Any]:
+    """``info`` with the host account's comment rights only for a caller that asked for them."""
+    return info if account_rights else review_fields.info_without_account_rights(info)
 
 
 @_invalidates_panel_reads
-def update_session_pr(root: str, session_id: str, url: str, action: str) -> dict[str, Any]:
+def update_session_pr(
+    root: str, session_id: str, url: str, action: str, *, reply: str | None = None
+) -> dict[str, Any]:
     """Attach a PR the host can read, or remember that the user removed one.
 
+    :param reply: :data:`ASSOCIATION_REPLY` answers with the session's associations: an attach
+        makes only the provider's access check, and a remove calls no provider. The panel's next
+        read loads the details. Anything else answers with a full :func:`pr_info` read.
     :raises ValueError: If the provider cannot read the PR, has no pull request
         support, the registry is busy, or ``action`` is unknown.
     """
     reference = PullRequestRef.from_url(url)
     registry = SessionPrRegistry(session_id)
+    associations_only = reply == ASSOCIATION_REPLY
     try:
         if action == "attach":
             facet = _facet(reference.provider)
@@ -875,15 +906,52 @@ def update_session_pr(root: str, session_id: str, url: str, action: str) -> dict
                 descriptor = provider(reference.provider)
                 name = descriptor.display_name if descriptor else reference.provider
                 raise ValueError(f"{name} pull requests are not supported")
-            facet.verify_accessible(root, reference)
+            status = facet.verify_accessible(root, reference)
             registry.record([reference], relationship="attached", source="user")
-            return pr_info(root, session_id=session_id, pr_url=reference.url)
+            if associations_only:
+                return _association_reply(registry, selected=reference.url, status=status)
+            return _with_account_rights(
+                pr_info(root, session_id=session_id, pr_url=reference.url), False
+            )
         if action == "remove":
             registry.remove(reference.url)
-            return pr_info(root, session_id=session_id)
+            if associations_only:
+                return _association_reply(registry)
+            return _with_account_rights(pr_info(root, session_id=session_id), False)
     except FileLockTimeout as exc:
         raise ValueError("PR tracking is busy; try again.") from exc
     raise ValueError("Expected attach or remove")
+
+
+def _association_reply(
+    registry: SessionPrRegistry,
+    *,
+    selected: str | None = None,
+    status: PullRequestStatus | None = None,
+) -> dict[str, Any]:
+    """The session's PRs as the registry holds them, with what the access check read.
+
+    :param selected: The PR just attached, which the reply selects.
+    :param status: That PR's title and state from its access check, cached as a title lookup.
+    """
+    if selected is not None and status is not None and status.title is not None:
+        try:
+            registry.update_titles({selected: status.title})
+        except (OSError, ValueError, FileLockTimeout):
+            _logger.debug("Could not cache a linked PR's title", exc_info=True)
+    statuses = (
+        {selected: status}
+        if selected is not None and status is not None and status.state is not None
+        else {}
+    )
+    info: dict[str, Any] = {
+        "reply": ASSOCIATION_REPLY,
+        "tracking_available": True,
+        "prs": _listed_prs(registry.list(), {}, statuses),
+    }
+    if selected is not None:
+        info["selected_pr_url"] = selected
+    return info
 
 
 @_invalidates_panel_reads
@@ -894,6 +962,7 @@ def set_pr_preference(
     remote: str | None = None,
     session_id: str | None = None,
     pr_url: str | None = None,
+    account_rights: bool = False,
 ) -> dict[str, Any]:
     """Apply an account and/or base remote choice, then return refreshed info.
 
@@ -903,8 +972,14 @@ def set_pr_preference(
 
     :param account: Account to prefer, ``None`` to leave it, or empty to clear it.
     :param remote: Base remote to set, or ``None`` to leave the base unchanged.
+    :param account_rights: Whether to include what the host's account may do with each comment.
     :returns: The refreshed :func:`pr_info` payload.
+    :raises SandboxAccountError: For a login chosen on a sandbox host, before anything is read or
+        saved: its writes run as its own identity, whatever login is saved. Clearing the saved
+        login (an empty ``account``) still goes, as it changes no write.
     """
+    if account and in_managed_sandbox():
+        raise SandboxAccountError()
     reference = _selected_pr(session_id, pr_url) if pr_url and session_id else None
     resolution = _resolve(root, reference)
     facet = _facet(resolution.provider)
@@ -915,8 +990,10 @@ def set_pr_preference(
         if account is not None or remote:
             facet.set_preference(root, reference, account=account, remote=remote)
     if reference is not None:
-        return pr_info(root, session_id=session_id, pr_url=pr_url)
-    return pr_info(root, session_id=session_id)
+        return _with_account_rights(
+            pr_info(root, session_id=session_id, pr_url=pr_url), account_rights
+        )
+    return _with_account_rights(pr_info(root, session_id=session_id), account_rights)
 
 
 def _capable_target(
@@ -1003,15 +1080,15 @@ def _label_names(value: object, field: str) -> list[str]:
 
 
 def pr_labels(
-    root: str, *, session_id: str | None = None, pr_url: str | None = None
+    root: str, *, session_id: str | None = None, pr_url: str | None = None, text: str = ""
 ) -> dict[str, Any]:
-    """List the labels the selected PR's repository offers.
+    """List the labels the selected PR's repository offers, or those matching ``text``.
 
     :raises ValueError: Without a selected tracked PR, or when its provider
         cannot edit labels.
     """
     facet, reference = _label_target(session_id, pr_url)
-    return facet.repo_labels(root, reference)
+    return facet.repo_labels(root, reference, text=text.strip())
 
 
 @_invalidates_panel_reads

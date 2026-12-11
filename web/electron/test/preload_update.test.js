@@ -31,6 +31,7 @@ function loadPreload({ platform = "linux", fullScreen = false } = {}) {
   };
   vm.runInNewContext(PRELOAD, {
     console,
+    File,
     process: { platform },
     document: {
       documentElement: {
@@ -138,6 +139,68 @@ describe("local folder bridge", () => {
     assert.deepEqual(h.invokes.at(-1), {
       channel: "omnigent:dropped-file-path",
       args: "/Users/me/app",
+    });
+  });
+});
+
+describe("terminal local paths bridge", () => {
+  /** A dropped File; the fake webUtils reads its `path`, as Electron resolves a real drop's. */
+  function droppedFile(name, filePath) {
+    const file = new File(["x"], name);
+    Object.defineProperty(file, "path", { value: filePath });
+    return file;
+  }
+
+  it("sends main the paths webUtils resolves for the dropped Files, in order", async () => {
+    const h = loadPreload();
+    const files = [droppedFile("b", "/Users/example/b"), droppedFile("a", "/Users/example/a")];
+
+    await h.desktop.terminalLocalPaths({ requestId: "drop-1", sessionHostId: "host_1", files });
+
+    // Copies in this realm: the preload builds its values in the harness's context.
+    assert.deepEqual(JSON.parse(JSON.stringify(h.invokes.at(-1))), {
+      channel: "omnigent:terminal-local-paths",
+      args: {
+        requestId: "drop-1",
+        sessionHostId: "host_1",
+        paths: ["/Users/example/b", "/Users/example/a"],
+      },
+    });
+  });
+
+  // A string or a plain object could carry a path the user never dropped.
+  it("refuses anything but Files without asking main", async () => {
+    const h = loadPreload();
+    for (const files of [
+      undefined,
+      [],
+      ["/etc/passwd"],
+      [{ path: "/etc/passwd" }],
+      [droppedFile("a", "/Users/example/a"), "/etc/passwd"],
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one refusal checked after another.
+      const answer = await h.desktop.terminalLocalPaths({
+        requestId: "drop-1",
+        sessionHostId: "host_1",
+        files,
+      });
+      assert.deepEqual(JSON.parse(JSON.stringify(answer)), {
+        ok: false,
+        refused: "invalid_request",
+      });
+    }
+    assert.equal(
+      h.invokes.filter((invoke) => invoke.channel === "omnigent:terminal-local-paths").length,
+      0,
+    );
+  });
+
+  it("forwards a cancel for the page's own request", () => {
+    const h = loadPreload();
+    h.desktop.cancelTerminalLocalPaths("drop-1");
+    assert.deepEqual(h.sends.at(-1), {
+      channel: "omnigent:terminal-local-paths-cancel",
+      args: "drop-1",
     });
   });
 });
@@ -294,22 +357,48 @@ describe("desktop command bridge", () => {
     assert.equal(h.hasListener("omnigent:desktop-command"), false);
   });
 
+  it("advertises exactly the menu commands main routes to the page", () => {
+    const { DESKTOP_COMMANDS } = require("../src/desktopCommands");
+    assert.deepEqual([...loadPreload().desktop.desktopCommands], [...DESKTOP_COMMANDS]);
+  });
+
   it("reports command state as plain values and asks main to open a session window, close the window or quit", async () => {
     const h = loadPreload();
     h.desktop.setDesktopCommandState({
       commands: ["close", 3],
       sessionPinned: 1,
       sessionArchived: true,
+      pickListFocused: "yes",
     });
+    h.desktop.setDesktopCommandState({ commands: ["go-back"], pickListFocused: true });
     h.desktop.setDesktopCommandState(undefined);
     assert.deepEqual(JSON.parse(JSON.stringify(h.sends)), [
       {
         channel: "omnigent:set-desktop-command-state",
-        args: { commands: ["close", "3"], sessionPinned: false, sessionArchived: true },
+        args: {
+          commands: ["close", "3"],
+          sessionPinned: false,
+          sessionArchived: true,
+          pickListFocused: false,
+        },
       },
       {
         channel: "omnigent:set-desktop-command-state",
-        args: { commands: [], sessionPinned: false, sessionArchived: false },
+        args: {
+          commands: ["go-back"],
+          sessionPinned: false,
+          sessionArchived: false,
+          pickListFocused: true,
+        },
+      },
+      {
+        channel: "omnigent:set-desktop-command-state",
+        args: {
+          commands: [],
+          sessionPinned: false,
+          sessionArchived: false,
+          pickListFocused: false,
+        },
       },
     ]);
 

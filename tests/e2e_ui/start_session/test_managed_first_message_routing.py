@@ -53,13 +53,15 @@ def managed_replicas(
     """
     Start isolated product replicas, the real host launcher and a keyed ingress.
 
-    Indirect param ``(strip_host_id, legacy_host[, message_launch_wait_s])``:
+    Indirect param ``(strip_host_id, legacy_host[, message_launch_wait_s[, server_args]])``:
     whether the ingress strips the create's chosen host id, as for a client that
     doesn't choose one, whether the sandbox host keys by its id regardless of
-    the launch (default neither), and a shorter limit on how long a message
-    waits for an in-flight launch.
+    the launch (default neither), a shorter limit on how long a message waits
+    for an in-flight launch (``None`` keeps the default), and extra replica flags.
     """
-    strip_host_id, legacy_host, *launch_wait = getattr(request, "param", (False, False))
+    param = getattr(request, "param", ())
+    defaults = (False, False, None, ())
+    strip_host_id, legacy_host, launch_wait, server_args = (*param, *defaults[len(param) :])
     ports = {role: _find_free_port() for role in ("a", "b", "ingress", "ui")}
     urls = {role: f"http://127.0.0.1:{port}" for role, port in ports.items()}
     config = tmp_path / "config"
@@ -127,8 +129,9 @@ def managed_replicas(
                     "--replica-b",
                     urls["b"],
                     *(["--strip-host-id"] if strip_host_id else []),
-                    *(["--message-launch-wait-s", str(launch_wait[0])] if launch_wait else []),
+                    *(["--message-launch-wait-s", str(launch_wait)] if launch_wait else []),
                     *(["--legacy-host"] if legacy_host else []),
+                    *server_args,
                 ]
                 cwd, process_env = _REPO_ROOT, env
             with log_path.open("w") as log:

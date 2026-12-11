@@ -41,8 +41,8 @@ function Page({ sidebar = FOLDER }: { sidebar?: ReactNode }) {
   );
 }
 
-function ResizablePage({ fillWhenNarrow = false }: { fillWhenNarrow?: boolean }) {
-  const state = useWorkspaceSidebar(STORAGE_KEY, { fillWhenNarrow });
+function ResizablePage({ alwaysShown = false }: { alwaysShown?: boolean }) {
+  const state = useWorkspaceSidebar(STORAGE_KEY, { alwaysShown });
   const resize = useWorkspaceSidebarWidth(state, FILES_TREE_WIDTH);
   return (
     <WorkspaceSidebarLayout
@@ -116,7 +116,7 @@ describe("WorkspaceSidebarToggle", () => {
         sidebar={
           <>
             <input aria-label="Name contains" {...{ [SIDEBAR_HANDLES_ESCAPE]: "" }} />
-            <button type="button">Reveal Active File</button>
+            <button type="button">Reveal active file</button>
           </>
         }
       />,
@@ -127,7 +127,7 @@ describe("WorkspaceSidebarToggle", () => {
     await userEvent.keyboard("{Escape}");
     expect(screen.getByRole("dialog", { name: "Workspace files" })).toBeInTheDocument();
 
-    screen.getByRole("button", { name: "Reveal Active File" }).focus();
+    screen.getByRole("button", { name: "Reveal active file" }).focus();
     await userEvent.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Workspace files" })).toBeNull();
   });
@@ -138,7 +138,7 @@ describe("WorkspaceSidebarToggle", () => {
       <Page
         sidebar={
           <>
-            <button type="button">Reveal Active File</button>
+            <button type="button">Reveal active file</button>
             <button type="button" data-sidebar-initial-focus="">
               Go to File
             </button>
@@ -158,7 +158,7 @@ describe("WorkspaceSidebarToggle", () => {
       <Page
         sidebar={
           <>
-            <button type="button">Reveal Active File</button>
+            <button type="button">Reveal active file</button>
             <button type="button" disabled data-sidebar-initial-focus="">
               Go to File
             </button>
@@ -169,7 +169,7 @@ describe("WorkspaceSidebarToggle", () => {
     screen.getByRole("button", { name: "Show tree" }).focus();
     await userEvent.keyboard("{Enter}");
 
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Reveal Active File" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Reveal active file" }));
   });
 });
 
@@ -182,7 +182,11 @@ describe("WorkspaceSidebarLayout resize", () => {
     const sidebar = screen.getByRole("button", { name: "Folder" }).parentElement!;
     expect(sidebar).toHaveStyle({ width: `${FILES_TREE_DEFAULT_WIDTH}px` });
 
-    fireEvent.keyDown(handle()!, { key: "ArrowLeft" });
+    // The sidebar docks at the page's right: its handle is its left edge, and the arrow
+    // pointing into the sidebar narrows it.
+    expect(handle()?.parentElement).toBe(sidebar);
+    expect(sidebar).toHaveClass("col-start-2", "border-l");
+    fireEvent.keyDown(handle()!, { key: "ArrowRight" });
     expect(sidebar).toHaveStyle({ width: `${FILES_TREE_DEFAULT_WIDTH - 16}px` });
   });
 
@@ -190,7 +194,7 @@ describe("WorkspaceSidebarLayout resize", () => {
     page.width = 720;
     const view = render(<ResizablePage />);
     const sidebar = () => screen.getByRole("button", { name: "Folder" }).parentElement!;
-    fireEvent.keyDown(handle()!, { key: "ArrowRight" });
+    fireEvent.keyDown(handle()!, { key: "ArrowLeft" });
     expect(sidebar()).toHaveStyle({ width: "272px" });
 
     page.width = 900;
@@ -223,7 +227,7 @@ describe("WorkspaceSidebarLayout resize", () => {
     expect(handle()).toBeNull();
     view.unmount();
 
-    render(<ResizablePage fillWhenNarrow />);
+    render(<ResizablePage alwaysShown />);
     expect(screen.getByRole("button", { name: "Folder" })).toBeInTheDocument();
     expect(handle()).toBeNull();
   });

@@ -9,11 +9,12 @@ import functools
 import json
 import mimetypes
 import ntpath
+import posixpath
 import re
 import time
 import urllib.parse
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -36,15 +37,20 @@ from omnigent.entities import (
     Conversation,
     StoredFile,
 )
-from omnigent.entities.session_resources import session_resource_view_to_dict
+from omnigent.entities.session_resources import (
+    DEFAULT_ENVIRONMENT_ID,
+    session_resource_view_to_dict,
+)
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.session_prs import ASSOCIATION_REPLY
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -55,6 +61,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -72,6 +79,14 @@ from omnigent.server.pull_request_viewers import (
     review_read_params,
     review_threads_for_viewer,
 )
+from omnigent.server.read_only_code_hosts import (
+    READ_ONLY_CODE_HOST_MESSAGE,
+    is_read_only_pull_request,
+    mark_read_only,
+    parse_patterns,
+    refuses_change,
+    selected_pull_request,
+)
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -83,6 +98,7 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._content_type import (
     require_json_content_type,
+    require_octet_stream_content_type,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._gzip_route import GZipFileContentRoute, skip_gzip
@@ -107,6 +123,7 @@ from omnigent.server.routes._sessions.helpers import (
     _load_agent_spec_for_session,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
+    _publish_and_persist_resource_event_off_loop,
     _publish_changed_files_invalidated,
     _raise_if_runner_session_agent_missing,
     _raise_if_session_agent_missing_payload,
@@ -223,6 +240,10 @@ _WORKSPACE_FILE_SCOPE_HEADERS = {
     "X-Omnigent-File-Scope": "workspace",
     "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
 }
+_FAMILY_FILE_SCOPE_HEADERS = {
+    "X-Omnigent-File-Scope": "family",
+    "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
+}
 
 # Admission gate bounding how many image uploads hold their raw bytes in memory
 # and decode/re-encode at once. Created lazily on first use so it binds to the
@@ -268,7 +289,7 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
     if policy == DEFAULT_FILESYSTEM_ATTACHMENT_POLICY:
         return (
             f"{detail}, or use a supported native coding agent for archives, "
-            "Office documents, databases, and MP4 videos."
+            "Office documents, databases, and MP4, MOV, and WebM videos."
         )
     if policy.extensions:
         extensions = ", ".join(sorted(policy.extensions))
@@ -289,9 +310,30 @@ def register_resources_routes(
     host_registry: HostRegistry | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
+    read_only_code_hosts: Sequence[str] = (),
 ) -> None:
-    """Register the resources routes on router."""
+    """Register the resources routes on router.
+
+    :param read_only_code_hosts: Host patterns whose pull requests are served read-only,
+        from the server config's ``read_only_code_hosts``.
+    """
     pull_request_store = server_prs.open_store(conversation_store)
+    read_only_patterns = parse_patterns(list(read_only_code_hosts))
+
+    def _refuse_read_only_write(params: dict[str, Any]) -> None:
+        """Refuse a write to a pull request on a read-only host before it reaches the host.
+
+        :param params: The write's parameters: the PR it names, else the server's first.
+        """
+        target = params.get("pr_url") or params.get("default_pr_url")
+        if refuses_change(target, read_only_patterns):
+            raise OmnigentError(READ_ONLY_CODE_HOST_MESSAGE, code=ErrorCode.FORBIDDEN)
+
+    def _marked_read_only(info: dict[str, Any]) -> dict[str, Any]:
+        """An overview whose selected PR is on a read-only host, with its writes turned off."""
+        if is_read_only_pull_request(selected_pull_request(info), read_only_patterns):
+            return mark_read_only(info)
+        return info
 
     async def _require_filesystem_attachment_support(
         request: Request, conv: Conversation, filename: str, capability: str
@@ -1060,6 +1102,88 @@ def register_resources_routes(
             return True, "/" + client_path.lstrip("/")
         return False, client_path
 
+    def _family_workspace_match(
+        source: Conversation, absolute_path: str
+    ) -> tuple[str, str] | None:
+        """Pick the same-host family member whose workspace holds *absolute_path*.
+
+        :param source: The displayed session.
+        :param absolute_path: Canonical host-absolute path.
+        :returns: ``(member_session_id, path_relative_to_its_workspace)``, or
+            ``None`` when no other member qualifies.
+        """
+        try:
+            family = conversation_store.get_session_family(source.id)
+        except NotImplementedError:
+            return None
+        host_owner = routing_host_session(source, conversation_store)
+        # Without a known host nothing shows that a member's files share this
+        # session's filesystem, and without a known workspace the own-workspace
+        # exclusion below cannot be applied.
+        source_workspace = source.workspace or (host_owner.workspace if host_owner else None)
+        if host_owner is None or host_owner.host_id is None or not source_workspace:
+            return None
+        source_host_id = host_owner.host_id
+        # The displayed session reads its own workspace with ``scope=workspace``,
+        # so a member rooted at the same or an enclosing directory never serves it.
+        # A "/" workspace holds every path.
+        source_root = source_workspace.rstrip("/")
+        if not source_root.startswith("/") or absolute_path.startswith(f"{source_root}/"):
+            return None
+        match: tuple[str, str] | None = None
+        matched_root_length = -1
+        for member in family:
+            # A "/" workspace would hold every host path, so it never matches.
+            root = (member.workspace or "").rstrip("/")
+            if member.id == source.id or not root.startswith("/"):
+                continue
+            if not absolute_path.startswith(f"{root}/") or len(root) <= matched_root_length:
+                continue
+            # The reply cites a path on the displayed session's host; a member on
+            # another host may record the same path for different files, and its
+            # reads route through another host's tunnel.
+            if routing_host_id(member, conversation_store) != source_host_id:
+                continue
+            match = (member.id, absolute_path[len(root) + 1 :])
+            matched_root_length = len(root)
+        return match
+
+    async def _family_workspace_target(
+        source: Conversation, absolute_path: str
+    ) -> tuple[str, str]:
+        """Find the family session whose recorded workspace holds an absolute path.
+
+        Lets a reply show a file a nested worker saved in its own workspace
+        (e.g. a sibling git worktree) without reading anywhere that is not some
+        session's workspace. Only members on the displayed session's host count,
+        and the deepest matching workspace wins, so a worktree nested inside
+        another member's workspace resolves to its own session.
+
+        :param source: The displayed session, already authorized for browsing.
+        :param absolute_path: Canonical host-absolute path, e.g.
+            ``"/home/u/repo-worktrees/fix/shot.png"``.
+        :returns: ``(member_session_id, path_relative_to_its_workspace)``.
+        :raises HTTPException: 400 for a non-canonical path, 404 when no other
+            same-host family member's workspace contains it.
+        """
+        if posixpath.normpath(absolute_path) != absolute_path or absolute_path.startswith("//"):
+            raise HTTPException(status_code=400, detail="Family scope requires a canonical path")
+        match = await asyncio.to_thread(_family_workspace_match, source, absolute_path)
+        if match is None:
+            raise _family_path_not_found()
+        return match
+
+    def _family_path_not_found() -> HTTPException:
+        """The one answer for a family path with no readable member workspace.
+
+        A matching member the caller cannot browse gets this same answer, so it
+        does not reveal where an unshared sibling's workspace is.
+        """
+        return HTTPException(
+            status_code=404,
+            detail="No session in this family has a readable workspace holding that path",
+        )
+
     async def _authorize_absolute_browse(
         conversation: Conversation,
         absolute_path: str,
@@ -1261,6 +1385,7 @@ def register_resources_routes(
         :raises HTTPException: With the runner's status and ``detail`` when it refuses.
         """
         params = await _github_params(session_id, params)
+        _refuse_read_only_write(params)
         try:
             status, result = await _proxy_post_to_runner(
                 session_id, runner_path, params, conv, timeout=_PR_EDIT_PROXY_TIMEOUT_S
@@ -1945,6 +2070,7 @@ def register_resources_routes(
                 "'target_session_id' is required",
                 code=ErrorCode.INVALID_INPUT,
             )
+        await require_session_scope(request, target_session_id)
         await _validate_session(target_session_id, request, LEVEL_OWNER)
 
         user_id = _get_user_id(request, auth_provider)
@@ -2092,6 +2218,9 @@ def register_resources_routes(
         :param order: Sort direction, ``"desc"`` or ``"asc"``.
         :returns: ``PaginatedList`` of session file resources.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         await _validate_session(session_id, request, LEVEL_READ)
         if file_store is None:
             raise HTTPException(
@@ -2208,8 +2337,12 @@ def register_resources_routes(
             else contextlib.nullcontext()
         )
         async with attachment_lock:
+            # The store calls below are synchronous database and blob I/O, so they
+            # run in worker threads. A cancelled request still waits for them, so
+            # the quota lock is never released while one is in flight.
             if filesystem_required:
-                read_limit = _enforce_filesystem_attachment_policy(
+                read_limit = await to_thread_joined(
+                    _enforce_filesystem_attachment_policy,
                     [file.filename],
                     session_id=session_id,
                     file_store=file_store,
@@ -2270,49 +2403,61 @@ def register_resources_routes(
             # Record the decision so delivery doesn't change if the policy does.
             if filesystem_required:
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
-            stored = file_store.create(
-                session_id=session_id,
-                filename=filename,
-                bytes=len(content),
-                content_type=content_type,
-                source_metadata=source_metadata,
-            )
-            try:
-                artifact_store.put(stored.id, content)
-            except Exception as exc:
-                # Release quota before another upload can acquire the session lock.
+
+            def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
+                stored = files.create(
+                    session_id=session_id,
+                    filename=filename,
+                    bytes=len(content),
+                    content_type=content_type,
+                    source_metadata=source_metadata,
+                )
                 try:
-                    file_store.delete(stored.id, session_id=session_id)
-                except Exception:
-                    _logger.warning(
-                        "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
-                        session_id,
-                        stored.id,
-                        exc_info=True,
-                    )
-                try:
-                    artifact_store.delete(stored.id)
-                except Exception:
-                    _logger.warning(
-                        "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
-                        session_id,
-                        stored.id,
-                        exc_info=True,
-                    )
-                raise OmnigentError(
-                    "Failed to upload file. Please try again.",
-                    code=ErrorCode.INTERNAL_ERROR,
-                ) from exc
-        resource = _stored_file_to_resource(session_id, stored)
-        _publish_and_persist_resource_event(
-            session_id,
-            "session.resource.created",
-            resource_id=stored.id,
-            resource_type="file",
-            conversation_store=conversation_store,
-            resource=resource,
-        )
-        return resource
+                    blobs.put(stored.id, content)
+                except Exception as exc:
+                    # Release quota before another upload can acquire the session lock.
+                    try:
+                        files.delete(stored.id, session_id=session_id)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
+                            session_id,
+                            stored.id,
+                            exc_info=True,
+                        )
+                    try:
+                        blobs.delete(stored.id)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
+                            session_id,
+                            stored.id,
+                            exc_info=True,
+                        )
+                    raise OmnigentError(
+                        "Failed to upload file. Please try again.",
+                        code=ErrorCode.INTERNAL_ERROR,
+                    ) from exc
+                return stored
+
+            async def _store_and_announce(
+                files: FileStore, blobs: ArtifactStore
+            ) -> dict[str, Any]:
+                stored = await asyncio.to_thread(_write_upload, files, blobs)
+                resource = _stored_file_to_resource(session_id, stored)
+                await _publish_and_persist_resource_event_off_loop(
+                    session_id,
+                    "session.resource.created",
+                    resource_id=stored.id,
+                    resource_type="file",
+                    conversation_store=conversation_store,
+                    resource=resource,
+                )
+                return resource
+
+            # Joined as one unit so cancellation can't separate a stored file from
+            # its resource event or release the quota lock before both are written.
+            return await await_joined(_store_and_announce(file_store, artifact_store))
 
     async def _upload_initial_file(
         request: Request, session_id: str, file: UploadFile
@@ -2527,6 +2672,7 @@ def register_resources_routes(
         # the parent_conversation_id chain. A session may not name itself
         # as the source — the contract is "copy files down from a parent",
         # and a top-level session has no lineage to copy from.
+        await require_session_scope(request, body.source_session_id, "read")
         if body.source_session_id not in set(
             _ancestor_session_ids(conversation_store, session_id)
         ):
@@ -3057,6 +3203,7 @@ def register_resources_routes(
                     session_id, payload, sent_at
                 ),
                 viewer=PullRequestViewer.OWNER if session_owner else PullRequestViewer.VIEWER,
+                read_only_code_hosts=read_only_patterns,
             ),
             # Only GetCapabilities lists methods, and it needs the browse gate.
             callable_methods=callable_methods(
@@ -3485,7 +3632,7 @@ def register_resources_routes(
         # A plain default, not ``Query(...)``: the root listing calls this
         # function directly, and a ``Query`` object is truthy.
         download: bool = False,
-        scope: Literal["workspace"] | None = None,
+        scope: Literal["workspace", "family"] | None = None,
     ) -> Any:
         """
         Read a file or list a directory in an environment.
@@ -3504,6 +3651,8 @@ def register_resources_routes(
             attachment with no size cap instead of the capped JSON
             envelope. A directory rejects it with 400.
         :param scope: ``workspace`` also confines owner reads, including symlinks.
+            ``family`` takes a host-absolute path and reads it from the family
+            session whose workspace holds it, confined like ``workspace``.
         :returns: File content or directory listing, or the raw file.
         """
         params: dict[str, str] = {"limit": str(limit), "order": order}
@@ -3517,8 +3666,38 @@ def register_resources_routes(
         # shared context, everything past it is the owner's own machine. See
         # `_mutating_level` for why anything weaker would make this route a
         # way around the owner-scoped host filesystem endpoint.
+        requested_path = relative_path
         absolute, relative_path = _resolve_browse_path(request, relative_path)
-        conv, owner = await _authorize_browse_read_with_owner(session_id, request, relative_path)
+        family_scope = scope == "family"
+        if family_scope:
+            # ``base=host`` with the path's leading slash dropped, as the client sends
+            # it; checked before browse normalization collapses extra leading slashes.
+            # Matching uses recorded workspaces, which root the primary environment;
+            # a terminal environment may be rooted elsewhere.
+            if (
+                not absolute
+                or download
+                or requested_path.startswith("/")
+                or environment_id != DEFAULT_ENVIRONMENT_ID
+            ):
+                raise HTTPException(
+                    status_code=400, detail="Family scope reads an absolute file path"
+                )
+            source = await _authorize_browse_read(session_id, request)
+            # From here on this is an ordinary workspace-scoped read of the member
+            # session, under that session's own browse authorization.
+            session_id, relative_path = await _family_workspace_target(source, relative_path)
+            absolute, scope = False, "workspace"
+            try:
+                conv, owner = await _authorize_browse_read_with_owner(
+                    session_id, request, relative_path
+                )
+            except OmnigentError as exc:
+                raise _family_path_not_found() from exc
+        else:
+            conv, owner = await _authorize_browse_read_with_owner(
+                session_id, request, relative_path
+            )
         if scope == "workspace" and (absolute or ntpath.isabs(relative_path)):
             raise HTTPException(status_code=400, detail="Workspace scope requires a relative path")
 
@@ -3556,7 +3735,9 @@ def register_resources_routes(
             else None
         )
         if scope == "workspace":
-            response.headers.update(_WORKSPACE_FILE_SCOPE_HEADERS)
+            response.headers.update(
+                _FAMILY_FILE_SCOPE_HEADERS if family_scope else _WORKSPACE_FILE_SCOPE_HEADERS
+            )
         # The session is already validated above at the browse level, which is
         # stricter than main's plain LEVEL_READ for an absolute path.
         return _skip_gzip_for_binary(
@@ -3777,7 +3958,7 @@ def register_resources_routes(
         :param requested_at: Epoch seconds the server sent the request ``info`` answers.
         """
         if pull_request_store is None:
-            return info
+            return _marked_read_only(info)
         try:
             stored = await asyncio.to_thread(
                 server_prs.ingest_info,
@@ -3792,10 +3973,11 @@ def register_resources_routes(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-            return info
-        if pull_request_refresher is not None:
+            return _marked_read_only(info)
+        # A reply with only the session's links read no PR states.
+        if pull_request_refresher is not None and info.get("reply") != ASSOCIATION_REPLY:
             pull_request_refresher.note_read(session_id, requested_at)
-        return server_prs.answer(info, stored)
+        return _marked_read_only(server_prs.answer(info, stored))
 
     async def _record_attached(session_id: str, info: dict[str, Any]) -> None:
         """Link the PR a successful attach selected, clearing an earlier unlink.
@@ -3841,11 +4023,14 @@ def register_resources_routes(
         pr_url: str | None = None,
         *,
         allow_cached: bool = False,
+        viewer: PullRequestViewer | None = None,
     ) -> dict[str, Any]:
         """Read PR context through the runner or host and store what it reports.
 
         :param allow_cached: The client polls again soon, so the runner may answer
             from its previous read.
+        :param viewer: Who reads it; only the owner's read asks for the host account's rights,
+            and a background refresh, with no reader, never does.
         """
         params = await _github_params(
             session_id,
@@ -3854,6 +4039,8 @@ def register_resources_routes(
                 **({"allow_cached": True} if allow_cached else {}),
             },
         )
+        if viewer is not None:
+            params = review_read_params(params, viewer)
         requested_at = time.time()
         info = await _fs_get_with_host_fallback(
             session_id,
@@ -3876,12 +4063,16 @@ def register_resources_routes(
         action: str,
         *,
         store_unlink: bool = False,
+        associations_only: bool = False,
     ) -> dict[str, Any]:
         """Link or unlink a PR in the runner's or host's session registry, and store the result.
 
         Linking checks the session has room before the host is asked to link the PR.
 
         :param store_unlink: Record a ``remove`` on the server once the host accepts it.
+        :param associations_only: Ask for only the session's links back, which a link reads
+            with its access check and an unlink with no provider call. An older runner or host
+            ignores it and answers with a full read.
         :raises OmnigentError: ``RUNNER_UNAVAILABLE`` when neither can answer.
         :raises HTTPException: 409 when the session has no room for another PR.
         """
@@ -3897,7 +4088,13 @@ def register_resources_routes(
                     extra={"session_id": session_id},
                 )
         params = await _github_params(
-            session_id, {"url": url, "action": action, "session_id": session_id}
+            session_id,
+            {
+                "url": url,
+                "action": action,
+                "session_id": session_id,
+                **({"reply": ASSOCIATION_REPLY} if associations_only else {}),
+            },
         )
         requested_at = time.time()
         try:
@@ -3984,6 +4181,7 @@ def register_resources_routes(
         :returns: A page of linked PRs in display order.
         """
         await _validate_session(session_id, request, LEVEL_READ)
+        after = after or None
         if pull_request_store is None:
             return SessionPullRequestList()
         try:
@@ -4021,7 +4219,9 @@ def register_resources_routes(
             )
         await asyncio.to_thread(pull_request_store.remove, session_id, url)
         try:
-            await _update_host_pull_requests(session_id, conv, url, "remove")
+            await _update_host_pull_requests(
+                session_id, conv, url, "remove", associations_only=True
+            )
         except OmnigentError as exc:
             # The client re-addresses to the replica holding the host; repeating is safe.
             if exc.code == ErrorCode.WRONG_REPLICA:
@@ -4125,9 +4325,12 @@ def register_resources_routes(
         :returns: The ``session.github.info`` object.
         """
         conv = await _validate_session(session_id, request, LEVEL_READ)
-        info = await _github_info(session_id, conv, pr_url, allow_cached=allow_cached)
+        viewer = await _pull_request_viewer(conv, request)
+        info = await _github_info(
+            session_id, conv, pr_url, allow_cached=allow_cached, viewer=viewer
+        )
         # Applied here, not in _github_info: background refreshes have no caller.
-        return info_for_viewer(info, await _pull_request_viewer(conv, request))
+        return info_for_viewer(info, viewer)
 
     @router.get(
         "/sessions/{session_id}/resources/github/changes",
@@ -4209,7 +4412,9 @@ def register_resources_routes(
         provider account, and the server records an unlink once the host accepts
         it. ``DELETE /pull-requests`` unlinks while they are offline.
 
-        :param request: JSON body with ``url`` and ``action`` (``attach`` or ``remove``).
+        :param request: JSON body with ``url``, ``action`` (``attach`` or ``remove``) and an
+            optional ``reply`` of ``"association"``, which answers with only the session's
+            links. The orchestrated route, which agents call, always answers that way.
         :param session_id: Session/conversation identifier.
         :returns: The refreshed ``session.github.info`` object.
         """
@@ -4238,8 +4443,14 @@ def register_resources_routes(
         if not isinstance(body, dict) or not isinstance(body.get("url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
         action = body.get("action", "attach")
+        orchestrated = ORCHESTRATION_SOURCE_HEADER in request.headers
         return await _update_host_pull_requests(
-            session_id, conv, body["url"], action, store_unlink=action == "remove"
+            session_id,
+            conv,
+            body["url"],
+            action,
+            store_unlink=action == "remove",
+            associations_only=orchestrated or body.get("reply") == ASSOCIATION_REPLY,
         )
 
     @router.post(
@@ -4771,6 +4982,7 @@ def register_resources_routes(
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         await _require_pull_request_owner(conv, request)
+        _refuse_read_only_write({"pr_url": pr_url})
         content = await _read_upload_capped(file, _MAX_PR_ATTACHMENT_BYTES)
         name = file.filename or ""
         tracking = await _github_params(session_id, {"pr_url": pr_url})
@@ -4834,6 +5046,138 @@ def register_resources_routes(
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint unavailable"
             ) from exc
+
+    @router.post(
+        "/sessions/{session_id}/resources/terminals/{terminal_id}/files",
+        response_model=None,
+        # Raw bytes aren't CORS-safelisted, and the Origin check covers what's left.
+        dependencies=[
+            Depends(require_trusted_origin),
+            Depends(require_octet_stream_content_type),
+        ],
+    )
+    async def stage_session_terminal_file(
+        request: Request, session_id: str, terminal_id: str
+    ) -> dict[str, Any]:
+        """Send one file to the host of a session's terminal; answer where it was staged.
+
+        Owner only, and never typed: the page types the path into the terminal its
+        own drop or paste is bound to. Every header check runs before the body is
+        read, and the bytes are held in memory only while they go to the session's
+        own runner, which looks the terminal up under this session again.
+
+        :param request: The file's bytes as ``application/octet-stream``, its name
+            percent-encoded in ``X-Omnigent-Filename``.
+        :param session_id: Session/conversation identifier.
+        :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
+        :returns: ``{"path"}``, the staged file's absolute path on the host.
+        """
+        from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
+        from omnigent.server import terminal_file_upload
+        from omnigent.server.routes._agent_origin import is_agent_connection
+        from omnigent.server.terminal_file_upload import (
+            RUNNER_REFUSALS,
+            declared_length,
+            read_body,
+            refused,
+            runner_stage_deadline_s,
+            terminal_file_cap,
+            upload_slots,
+        )
+        from omnigent.terminals.file_names import parse_filename_header
+
+        flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+        if not flags.enabled(Feature.TERMINAL_FILE_UPLOAD):
+            raise refused(404, "feature_off")
+        conv = await _validate_session(session_id, request, LEVEL_OWNER)
+        # Defense in depth only: an agent acting as the owner gains nothing here.
+        if is_agent_connection(request):
+            raise refused(403, "agent_request")
+        if _TERMINAL_RESOURCE_ID_RE.fullmatch(terminal_id) is None:
+            raise refused(404, "not_found")
+        encoded_name = request.headers.get("x-omnigent-filename", "")
+        name = parse_filename_header(encoded_name)
+        if name is None:
+            raise refused(400, "invalid_name")
+        cap = terminal_file_cap(name, _filesystem_attachment_policy(request.app.state))
+        if cap is None:
+            raise refused(415, "unsupported_type")
+        length = declared_length(request, cap)
+        runner_path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files"
+        try:
+            # Control routing, as the other terminal routes: an old runner then gets the probe.
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conv, for_control=True
+            )
+        except WrongReplicaError:
+            # Its host id tells the client where to resend the file.
+            raise
+        except OmnigentError as exc:
+            raise refused(503, "runner_unavailable") from exc
+        if runner_client is None:
+            raise refused(503, "runner_unavailable")
+
+        def runner_refusal(resp: httpx.Response) -> HTTPException:
+            try:
+                error = resp.json().get("error")
+            except (ValueError, AttributeError):
+                error = None
+            code = error.get("code") if isinstance(error, dict) else None
+            if resp.status_code == 404 and code is None:
+                return refused(404, "runner_outdated")
+            if isinstance(code, str) and code in RUNNER_REFUSALS:
+                return refused(resp.status_code if resp.status_code >= 400 else 502, code)
+            return refused(502, "failed")
+
+        with upload_slots().hold(session_id, _get_user_id(request, auth_provider)):
+            probe_deadline = terminal_file_upload.RUNNER_PROBE_DEADLINE_S
+            # Past a deadline the file is dropped from the tunnel, not delivered late.
+            abandonable = {CANCEL_ON_ABANDON: True}
+            try:
+                # Asked before any body byte is read: an old runner has no such route.
+                async with asyncio.timeout(probe_deadline):
+                    probe = await runner_client.get(
+                        runner_path, timeout=probe_deadline, extensions=abandonable
+                    )
+            except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
+                raise refused(503, "runner_unavailable") from exc
+            if probe.status_code != 200:
+                raise runner_refusal(probe)
+            content = await read_body(request, length)
+            stage_deadline = runner_stage_deadline_s(length)
+            try:
+                async with asyncio.timeout(stage_deadline):
+                    resp = await runner_client.post(
+                        runner_path,
+                        content=content,
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                            "X-Omnigent-Filename": encoded_name,
+                        },
+                        timeout=stage_deadline,
+                        extensions=abandonable,
+                    )
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                raise refused(504, "runner_timeout") from exc
+            except (httpx.HTTPError, ConnectionError) as exc:
+                raise refused(503, "runner_unavailable") from exc
+            finally:
+                del content
+        _logger.info(
+            "terminal file sent to runner: session=%s bytes=%d status=%d",
+            session_id,
+            length,
+            resp.status_code,
+        )
+        if resp.status_code != 200:
+            raise runner_refusal(resp)
+        try:
+            path = resp.json().get("path")
+        except (ValueError, AttributeError):
+            path = None
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise refused(502, "failed")
+        return {"path": path}
 
     # Generic single-resource lookup — registered AFTER typed
     # collections so "environments", "terminals", "files" are not

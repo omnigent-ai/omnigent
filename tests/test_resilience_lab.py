@@ -1,24 +1,90 @@
-"""Mocked readiness and failure-evidence checks for native resilience labs."""
+"""Readiness, failure evidence, and process freezing for native resilience labs."""
 
 from __future__ import annotations
 
 import json
-from contextlib import ExitStack
+import os
+import signal
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
+import psutil
 import pytest
 import yaml
 
+from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import ServerRunner
+from tests._helpers.stdio_jsonrpc import read_json_line
 from tests.e2e.resilience import conftest as resilience_fixtures
 from tests.e2e.resilience.lab import lab as lab_module
+from tests.e2e.resilience.lab import report as report_module
 from tests.e2e.resilience.lab.events import EventLog
 from tests.e2e.resilience.lab.lab import Lab, LabConfig
 from tests.e2e.resilience.lab.observe import Observation, SessionWatcher
+from tests.e2e.resilience.lab.processes import frozen
+from tests.e2e.resilience.lab.report import ScenarioReport
 from tests.e2e.resilience.scenarios import _contract
+
+
+def test_frozen_skips_unreaped_child_and_resumes_parent() -> None:
+    """An exited child must not stall freezing while its stopped parent cannot reap it."""
+    program = """
+import json
+import os
+
+child = os.fork()
+if child == 0:
+    os.read(0, 1)
+    os._exit(0)
+print(json.dumps({"child": child}), flush=True)
+os.waitpid(child, 0)
+print(json.dumps({"reaped": True}), flush=True)
+os.read(0, 1)
+"""
+    parent = subprocess.Popen(
+        [sys.executable, "-c", program],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert parent.stdin is not None and parent.stdout is not None
+    try:
+        child = psutil.Process(int(read_json_line(parent.stdout, timeout_s=5)["child"]))
+        parent_process = psutil.Process(parent.pid)
+        events = EventLog()
+        with frozen([parent_process], events):
+            parent.stdin.write("x")
+            parent.stdin.flush()
+            poll_until(
+                lambda: child.status() == psutil.STATUS_ZOMBIE,
+                timeout_s=2,
+                interval_s=0.01,
+            )
+            started = time.monotonic()
+            with frozen([parent_process, child], events):
+                assert time.monotonic() - started < 2
+                assert parent_process.status() == psutil.STATUS_STOPPED
+                assert child.status() == psutil.STATUS_ZOMBIE
+        assert read_json_line(parent.stdout, timeout_s=2) == {"reaped": True}
+        assert parent_process.status() != psutil.STATUS_STOPPED
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(parent.pid, signal.SIGCONT)
+        parent.stdin.close()
+        try:
+            parent.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(parent.pid, signal.SIGKILL)
+            parent.wait(timeout=5)
+        parent.stdout.close()
 
 
 @pytest.mark.parametrize(
@@ -121,7 +187,6 @@ def test_host_startup_waits_for_rpc_when_online_row_precedes_tunnel(
                 monkeypatch.setattr("tests.e2e.resilience.lab.lab._STARTUP_TIMEOUT_S", 1.0)
             start_host = lab._start_host
         else:
-            monkeypatch.setattr("tests._helpers.server_runner.find_free_port", lambda: 1)
             stack = ServerRunner(
                 tmp_path / "stack",
                 resources,
@@ -752,8 +817,263 @@ def test_lab_diagnostics_reject_outside_or_invalid_native_records(
     assert source.read_text() == json.dumps(value)
 
 
+def _status_log_line(wall: float, session_id: str = "a" * 32, **fields: object) -> str:
+    values = {
+        "status": "running",
+        "source": "status_file",
+        "replay": True,
+        "raw": "busy",
+        "statusUpdatedAt": 1000,
+        "updatedAt": 2000,
+        **fields,
+    }
+    stamp = datetime.fromtimestamp(wall, tz=UTC).astimezone().strftime("%m-%d %H:%M:%S.%f")[:-3]
+    return (
+        f"INFO  {stamp} runner.resource_registry _publish | "
+        f"Claude native status published: session={session_id} "
+        + " ".join(f"{key}={value}" for key, value in values.items())
+        + " token=private-content-must-stay-local\n"
+    )
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_failure_report_projects_and_caps_runner_status_publications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passed: bool
+) -> None:
+    base = datetime(2026, 12, 4, 12, tzinfo=UTC).timestamp()
+    lab = Lab.__new__(Lab)
+    lab.root = tmp_path / "working"
+    lab.events = EventLog()
+    lab.observer = None
+    lab._stop_started = False
+    log = lab.root / "data" / "logs" / "runner" / "runner-test.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        _status_log_line(base - 1)
+        + "".join(_status_log_line(base + 12 + i / 1000, updatedAt=2000 + i) for i in range(55))
+        + _status_log_line(base + 13, "b" * 32)
+        + _status_log_line(base + 14, raw="private-content-must-stay-local")
+        + _status_log_line(base + 14, source="private-content-must-stay-local")
+        + _status_log_line(base + 14, status="private-content-must-stay-local")
+        + _status_log_line(base + 14, statusUpdatedAt=2**63)
+        + _status_log_line(base + 14, replay="private-content-must-stay-local")
+        + _status_log_line(base + 14, updatedAt="NaN")
+        + _status_log_line(base + 31)
+    )
+    watcher = SessionWatcher("http://example.test", "a" * 32)
+    watcher.observations = [
+        Observation(base, "stream", "idle"),
+        Observation(base + 30, "stream", "running"),
+    ]
+    lab.status_publications = Mock(wraps=lab.status_publications)
+    monkeypatch.setattr(report_module, "time", SimpleNamespace(time=lambda: base + 15))
+    monkeypatch.setenv(report_module.REPORT_DIR_ENV, str(tmp_path / "reports"))
+    report = ScenarioReport("Status evidence", {}, started=base)
+    report.check("status_settles_idle", passed, "status=running" if not passed else "")
+    publications = report.attach(watcher, lab)
+    if passed:
+        report.require()
+        lab.status_publications.assert_not_called()
+        assert report.timeline == watcher.describe(base)
+        assert publications == []
+    else:
+        assert len(publications) == 40
+        assert [row["updatedAt"] for row in publications] == list(range(2015, 2055))
+        assert [row["wall"] for row in publications] == pytest.approx(
+            [base + 12 + i / 1000 for i in range(15, 55)]
+        )
+        assert all(
+            set(row)
+            == {"wall", "status", "source", "replay", "raw", "statusUpdatedAt", "updatedAt"}
+            for row in publications
+        )
+        assert (
+            "source=status_file replay=True raw=busy statusUpdatedAt=1000 updatedAt=2054"
+            in report.timeline
+        )
+        with pytest.raises(AssertionError, match="broke 1 expectation") as error:
+            report.require()
+        assert "Runner status publications" in str(error.value)
+        assert "private-content" not in str(error.value)
+        lab.events.emit(
+            "observer",
+            "timeline",
+            session_id=watcher.session_id,
+            observations=[],
+            status_publications=[
+                {**row, "payload": "private-content-must-stay-local"} for row in publications
+            ],
+        )
+        destination = tmp_path / "diagnostics.json"
+        lab.write_diagnostics(destination)
+        assert json.loads(destination.read_text())["status_publications"] == publications
+        assert "private-content" not in destination.read_text()
+    payload = json.loads(next((tmp_path / "reports").glob("*.json")).read_text())
+    assert set(payload) == {
+        "scenario",
+        "params",
+        "checks",
+        "timeline",
+        "lab_root",
+        "videos",
+        "started",
+        "failures",
+    }
+    markdown = next((tmp_path / "reports").glob("*.md")).read_text()
+    assert ("Runner status publications" in markdown) is (not passed)
+    assert "private-content" not in markdown
+
+
+@pytest.mark.parametrize("stop_available", [True, False])
+@pytest.mark.parametrize("year_boundary", [True, False])
+def test_status_publications_include_bounded_history_before_completion(
+    tmp_path: Path, stop_available: bool, year_boundary: bool
+) -> None:
+    base = (
+        datetime(2027, 1, 1).astimezone().timestamp() - 20
+        if year_boundary
+        else datetime(2026, 12, 4, 12, tzinfo=UTC).timestamp()
+    )
+    lab = Lab.__new__(Lab)
+    lab.root = tmp_path / "working"
+    log = lab.root / "data" / "logs" / "runner" / "runner-test.log"
+    log.parent.mkdir(parents=True)
+    times = [base + n for n in (-21, -19, 9, 10.5, 12.5, 20.5, 31)]
+    if year_boundary:
+        first_stamp, last_stamp = (
+            datetime.fromtimestamp(wall, tz=UTC).astimezone() for wall in (times[0], times[-1])
+        )
+        assert first_stamp.year != last_stamp.year
+    log.write_text(
+        "".join(
+            _status_log_line(
+                wall, source="osc", raw="working", statusUpdatedAt=None, updatedAt=None
+            )
+            for wall in times
+        )
+    )
+    bridge = lab.root / "t" / "omnigent-123" / "claude-native" / ("b" * 32)
+    bridge.mkdir(parents=True)
+    launch_id = "c" * 32
+    (bridge / f"lifecycle-{launch_id}.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "terminal_instance_id": "d" * 32,
+                "launch_id": launch_id,
+                "launch_session_id": "a" * 32,
+                "events": [
+                    {"event_name": "Stop", "recorded_at": base + n}
+                    for n in ([10, 20] if stop_available else [20])
+                ],
+            }
+        )
+    )
+    observations = [
+        Observation(base + n, "stream", "idle" if n in (12, 21) else "running")
+        for n in (-40, 1, 12, 21, 30)
+    ]
+    rows = lab.status_publications("a" * 32, observations, base + 15)
+    # The window starts 30 seconds before the last completion preceding the failure.
+    expected = times[1:6] if stop_available else times[2:6]
+    assert [row["wall"] for row in rows] == expected
+    assert all(row["source"] == "osc" and row["replay"] is True for row in rows)
+    assert all(row["statusUpdatedAt"] is None and row["updatedAt"] is None for row in rows)
+
+
+@pytest.mark.parametrize("invalid", ["file-link", "directory-link", "hardlink", "nonregular"])
+def test_status_publications_reject_linked_or_nonregular_logs(
+    tmp_path: Path, invalid: str
+) -> None:
+    base = datetime(2026, 12, 4, 12, tzinfo=UTC).timestamp()
+    lab = Lab.__new__(Lab)
+    lab.root = tmp_path / "working"
+    parent = lab.root / "data" / "logs" / "runner"
+    parent.mkdir(parents=True)
+    path = parent / "runner-test.log"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    source = outside / path.name
+    source.write_text(_status_log_line(base + 12, updatedAt=9999))
+    if invalid == "file-link":
+        path.symlink_to(source)
+    elif invalid == "directory-link":
+        parent.rmdir()
+        parent.symlink_to(outside, target_is_directory=True)
+    elif invalid == "hardlink":
+        path.hardlink_to(source)
+    else:
+        path.mkdir()
+    healthy = lab.root / "logs" / "runner-process.log"
+    healthy.parent.mkdir()
+    healthy.write_text(_status_log_line(base + 12))
+    rows = lab.status_publications(
+        "a" * 32,
+        [Observation(base, "stream", "idle"), Observation(base + 30, "stream", "running")],
+        base + 15,
+    )
+    assert [row["updatedAt"] for row in rows] == [2000]
+
+
+def test_status_log_tail_rejects_an_ancestor_swapped_before_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "working"
+    ancestor = root / "logs"
+    ancestor.mkdir(parents=True)
+    log = ancestor / "runner.log"
+    log.write_text("inside the lab\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / log.name).write_text("outside the lab\n")
+    real_open = lab_module.os.open
+    opened: list[int] = []
+    swapped = False
+
+    def swap_before_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if not swapped and (path == log or (path == "logs" and dir_fd is not None)):
+            ancestor.rename(root / "original-logs")
+            ancestor.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        descriptor = real_open(path, flags, mode, dir_fd=dir_fd)
+        opened.append(descriptor)
+        return descriptor
+
+    monkeypatch.setattr(lab_module.os, "open", swap_before_open)
+    rows = lab_module._status_log_tail(log, root)
+    assert swapped
+    assert rows == []
+    assert opened
+    for descriptor in opened:
+        with pytest.raises(OSError):
+            lab_module.os.fstat(descriptor)
+
+
+def test_status_publications_bound_log_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = datetime(2026, 12, 4, 12, tzinfo=UTC).timestamp()
+    lab = Lab.__new__(Lab)
+    lab.root = tmp_path / "working"
+    log = lab.root / "logs" / "runner-process.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        _status_log_line(base + 2) + "private-content" * 1000 + "\n" + _status_log_line(base + 12)
+    )
+    monkeypatch.setattr(lab_module, "_STATUS_LOG_TAIL_BYTES", 512)
+    rows = lab.status_publications(
+        "a" * 32,
+        [Observation(base, "stream", "idle"), Observation(base + 30, "stream", "running")],
+        base + 15,
+    )
+    assert [row["wall"] for row in rows] == [base + 12]
+
+
+@pytest.mark.parametrize("failed", [False, True])
 def test_scenario_retains_uncompressed_observation_history(
     monkeypatch: pytest.MonkeyPatch,
+    failed: bool,
 ) -> None:
     watcher = SessionWatcher("http://example.test", "conv_" + "a" * 32)
     watcher.observations = [
@@ -764,11 +1084,91 @@ def test_scenario_retains_uncompressed_observation_history(
     monkeypatch.setattr(SessionWatcher, "stop", lambda self: None)
     monkeypatch.setattr(_contract, "SessionWatcher", lambda *_: watcher)
     monkeypatch.setattr(_contract, "_start_recorder", lambda *_: None)
+    publications = [
+        {
+            "wall": 10.5,
+            "status": "running",
+            "source": "osc",
+            "replay": True,
+            "raw": "working",
+            "statusUpdatedAt": None,
+            "updatedAt": None,
+        }
+    ]
     lab = SimpleNamespace(
-        server_url="http://example.test", root=Path("synthetic-lab"), events=EventLog()
+        server_url="http://example.test",
+        root=Path("synthetic-lab"),
+        events=EventLog(),
+        status_publications=Mock(return_value=publications),
     )
-    with _contract.observe(lab, SimpleNamespace(session_id=watcher.session_id), Mock()):
-        pass
+    report = ScenarioReport("Observation history", {}, started=0)
+    with _contract.observe(lab, SimpleNamespace(session_id=watcher.session_id), report):
+        report.check("status_settles_idle", not failed)
     timeline = lab.events.events(source="observer", kind="timeline")
     assert len(timeline) == 1
     assert [entry["wall"] for entry in timeline[0].fields["observations"]] == [10.0, 11.0]
+    if failed:
+        assert timeline[0].fields["status_publications"] == publications
+        assert "source=osc replay=True raw=working" in report.timeline
+    else:
+        lab.status_publications.assert_not_called()
+        assert "status_publications" not in timeline[0].fields
+
+
+def test_status_publication_error_preserves_original_failure_and_timeline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    watcher = SessionWatcher("http://example.test", "a" * 32)
+    watcher.observations = [Observation(10.0, "stream", "running")]
+    monkeypatch.setattr(watcher, "start", lambda: watcher)
+    monkeypatch.setattr(watcher, "stop", lambda: None)
+    monkeypatch.setattr(_contract, "SessionWatcher", lambda *_: watcher)
+    monkeypatch.setattr(_contract, "_start_recorder", lambda *_: None)
+    monkeypatch.setenv(report_module.REPORT_DIR_ENV, str(tmp_path / "reports"))
+    lab = SimpleNamespace(
+        server_url="http://example.test",
+        root=tmp_path,
+        events=EventLog(),
+        status_publications=Mock(side_effect=OSError("private-diagnostic-error")),
+    )
+    report = ScenarioReport("Diagnostic failure", {}, started=0)
+    with pytest.raises(AssertionError, match="original scenario failure"):
+        with _contract.observe(lab, SimpleNamespace(session_id=watcher.session_id), report):
+            report.check("status_settles_idle", False, "original expectation failure")
+            raise AssertionError("original scenario failure")
+    timeline = lab.events.events(source="observer", kind="timeline")
+    assert len(timeline) == 1
+    assert timeline[0].fields["observations"][0]["status"] == "running"
+    assert "status_publications" not in timeline[0].fields
+    assert watcher.describe(0) in report.timeline
+    assert "No status publications were available" in report.timeline
+    with pytest.raises(AssertionError, match="original expectation failure") as error:
+        report.require()
+    assert "private-diagnostic-error" not in str(error.value)
+    lab.status_publications.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"source": []},
+        {"raw": {}},
+        {"replay": "True"},
+        {"updatedAt": True},
+        {"statusUpdatedAt": -1},
+        {"updatedAt": float("nan")},
+        {"wall": float("nan")},
+        {"status": "private-content-must-stay-local"},
+    ],
+)
+def test_status_publication_artifact_rejects_unsafe_values(invalid: dict[str, object]) -> None:
+    fields = {
+        "wall": 10.0,
+        "status": "running",
+        "source": "osc",
+        "replay": True,
+        "raw": "working",
+        "statusUpdatedAt": None,
+        "updatedAt": None,
+    }
+    assert lab_module._status_publication_fields({**fields, **invalid}) is None

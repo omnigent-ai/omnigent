@@ -95,7 +95,7 @@ export function retryPaneStart(
   return true;
 }
 
-/** Close Pane: the failed slot goes, and the pane beside it takes the keyboard. */
+/** Close pane: the failed slot goes, and the pane beside it takes the keyboard. */
 export function closeFailedPaneStart(target: TerminalSplitTarget, key: string): void {
   removePaneFocusingNeighbor(target, key, () => clearPaneStartFailure(target.conversationId, key));
 }

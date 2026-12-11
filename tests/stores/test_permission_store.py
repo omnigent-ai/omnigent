@@ -1067,6 +1067,24 @@ def test_resolve_access_public_grant_only(store: SqlAlchemyPermissionStore, db_u
     )
 
 
+def test_session_grant_rejects_aliases_of_the_public_key(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    grantee = "__públic__"
+    _ensure_user(store, grantee)
+    conversation_id = _create_conversation(db_uri)
+
+    if store._engine.dialect.name == "mysql":
+        with pytest.raises(OmnigentError) as rejected:
+            store.grant(grantee, conversation_id, LEVEL_READ)
+        assert rejected.value.code == ErrorCode.INVALID_INPUT
+        assert store.list_for_session(conversation_id)[0] == []
+    else:
+        store.grant(grantee, conversation_id, LEVEL_READ)
+        assert store.get(grantee, conversation_id) is not None
+    assert store.get(RESERVED_USER_PUBLIC, conversation_id) is None
+
+
 def test_resolve_access_admin_flag(store: SqlAlchemyPermissionStore, db_uri: str) -> None:
     """``resolve_access`` reflects the admin flag with no grants present.
 
@@ -1554,7 +1572,20 @@ def test_scheduled_task_grant_upserts_and_revoke_removes(
     _ensure_user(store, "alice@example.com")
 
     assert store.supports_scheduled_task_grants is True
-    granted = store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_READ)
+    from tests._helpers.statements import recorded_statements
+
+    # Ordinary grant admission keeps the same bounded statements when privacy checks change.
+    with recorded_statements(db_uri) as statements:
+        granted = store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_READ)
+    assert [
+        next(
+            table
+            for table in ("scheduled_task_shares", "scheduled_tasks", "users")
+            if table in sql
+        )
+        for sql in statements
+        if sql.startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ] == ["users", "scheduled_tasks", "scheduled_task_shares", "scheduled_task_shares"]
     assert granted == ScheduledTaskPermission("alice@example.com", task_id, LEVEL_READ)
     store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_EDIT)
     assert store.list_for_scheduled_task(task_id)[0][0].level == LEVEL_EDIT

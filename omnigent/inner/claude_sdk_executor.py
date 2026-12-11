@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -88,6 +90,7 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, validate_effort
 from ._subprocess_lifecycle import await_cleanup_task, close_anyio_subprocess_transport
 from .agent_env import clean_agent_env, declared_passthrough
 from .async_utils import run_sync_on_thread
+from .claude_compaction import ClaudeCompactionTranscript, compaction_transport
 from .claude_gateway_shim import (
     DATABRICKS_CLAUDE_ADAPTIVE_THINKING_PREFIXES,
     ClaudeGatewayShim,
@@ -103,6 +106,8 @@ from .executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
+    ExecutorRuntimeConnection,
+    ExecutorUsage,
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
     LiveMcpServerStatus,
@@ -167,6 +172,11 @@ _DATABRICKS_CODING_AGENT_HEADER = "x-databricks-use-coding-agent-mode: true"
 
 CLAUDE_AUTH_FAILED_CODE = "claude_sdk_auth_failed"
 CLAUDE_AUTH_FAILED_TITLE = "Claude Code could not authenticate"
+CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE = "claude_sdk_safety_check_unavailable"
+CLAUDE_SAFETY_CHECK_UNAVAILABLE_TITLE = "Claude Code's safety check is unavailable"
+# PermissionDenied ``reason`` prefixes for auto mode's safety classifier failing to
+# answer (rate limited, overloaded, network error) rather than judging the call.
+_TRANSIENT_CLASSIFIER_DENIAL_REASONS = ("Classifier unavailable", "Stage 2 classifier error")
 # Failed ResultMessages carry no structured auth signal (unlike api_retry's
 # status), so Claude Code's (2.1.x) failure wording is the only input. A bare
 # "Run /login" is insufficient: billing/device-enrollment errors suggest it too.
@@ -245,6 +255,10 @@ AskQuestionHandler: TypeAlias = Callable[
     [ToolArgs],
     Awaitable[dict[str, Any] | str],
 ]
+
+# Adapter bridge: reports a scheduled tool retry as
+# ``(tool_name, attempt, max_attempts, delay_seconds, error_code, message)``.
+ToolRetryNotifier: TypeAlias = Callable[[str, int, int, float, str, str], None]
 
 # Opaque SDK artifacts whose concrete shape we don't touch directly:
 # - ``SdkMcpTool``: returned by ``sdk.tool(...)`` decorator and passed back
@@ -905,19 +919,59 @@ _NO_SANDBOX_ENV = "OMNIGENT_CLAUDE_SDK_NO_SANDBOX"
 _CLAUDE_PATH_ENV = "OMNIGENT_CLAUDE_PATH"
 
 
+def _call_context_tokens(call_usage: dict[str, Any]) -> int:  # type: ignore[explicit-any]
+    """Window fill after one model call: its prompt plus its reply.
+
+    :param call_usage: One API call's ``usage`` dict, e.g.
+        ``{"input_tokens": 500, "cache_read_input_tokens": 10300, "output_tokens": 40}``.
+    :returns: ``input + cache_creation + cache_read + output`` for that call.
+    """
+    return sum(
+        call_usage.get(key) or 0
+        for key in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        )
+    )
+
+
+def _main_session_call_usage(
+    usage: object,
+    parent_tool_use_id: object,
+) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """Return one main-session model call's usage, or ``None`` to ignore it.
+
+    Subagent (Task tool) traffic carries a ``parent_tool_use_id`` and never
+    measures the parent's window; an empty or all-zero usage (a synthetic
+    message) measures nothing.
+
+    :param usage: The call's ``usage`` payload as the SDK delivered it.
+    :param parent_tool_use_id: The message's ``parent_tool_use_id``; ``None``
+        for the main session.
+    :returns: A copy of ``usage``, or ``None``.
+    """
+    if parent_tool_use_id is not None or not isinstance(usage, dict):
+        return None
+    if not _call_context_tokens(usage):
+        return None
+    return dict(usage)
+
+
 def _usage_from_observed_call(
     last_call_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
     model: str | None,
 ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
-    """Synthesize turn usage from the last observed ``message_start`` call.
+    """Synthesize turn usage from the last observed main-session call.
 
     Used when a turn ends without ``ResultMessage`` usage (early stream
-    close, terminal error, executor exception): the per-call prompt size
-    from the most recent ``message_start`` is the best available window
-    fill, so the context-occupancy meter can still advance.
+    close, terminal error, executor exception): the most recent call's
+    usage is the best available window fill, so the context-occupancy
+    meter can still advance.
 
-    :param last_call_usage: The last ``message_start`` event's
-        ``message.usage`` dict, or ``None`` when no API call started.
+    :param last_call_usage: The last main-session call's usage dict, or
+        ``None`` when no API call started.
     :param model: Harness-reported model for cost pricing, e.g.
         ``"claude-sonnet-4-20250514"``.
     :returns: A usage dict shaped like ``TurnComplete.usage``
@@ -927,8 +981,6 @@ def _usage_from_observed_call(
     if last_call_usage is None:
         return None
     ctx_in = last_call_usage.get("input_tokens") or 0
-    ctx_cc = last_call_usage.get("cache_creation_input_tokens") or 0
-    ctx_cr = last_call_usage.get("cache_read_input_tokens") or 0
     # ``total_tokens`` is billing-shaped (non-cache input only, no output on
     # an incomplete turn); ``context_tokens`` is window fill, so it includes
     # the cache buckets. The two intentionally differ.
@@ -936,7 +988,7 @@ def _usage_from_observed_call(
         "input_tokens": ctx_in,
         "output_tokens": 0,
         "total_tokens": ctx_in,
-        "context_tokens": ctx_in + ctx_cc + ctx_cr,
+        "context_tokens": _call_context_tokens(last_call_usage),
         "model": model,
     }
 
@@ -1090,11 +1142,13 @@ class _ManagedMcpRelay:
 class _ClaudeClientState:
     client: _ClaudeClient
     model: str | None
+    runtime_connection: ExecutorRuntimeConnection | None = field(default=None, kw_only=True)
     static_key_file: PrivateStaticKeyFile | None = None
     settings_file: pathlib.Path | None = None
     loop: asyncio.AbstractEventLoop | None = None
     task: asyncio.Task[None] | None = None
     effort: str | None = None
+    transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
     # Host-reported account state of each Claude MCP server when last checked.
     mcp_auth: dict[str, str] = field(default_factory=dict)
     # A status or reconnect request from the /mcp panel timed out, so the CLI may
@@ -1111,6 +1165,50 @@ class _ClaudeClientState:
     interrupted: bool = False
     # Whether the next query must carry the runner's interruption marker.
     interruption_marker_pending: bool = False
+    # Last measured window fill, reported again for a turn whose provider gives
+    # only a multi-call total, which is not a context measurement.
+    last_context_tokens: int | None = None
+    # Ends safety-check backoffs at once: set on interrupt or when retries run out.
+    interrupt_requested: asyncio.Event = field(default_factory=asyncio.Event)
+    # Retries granted this query while auto mode's safety check was unavailable.
+    safety_check_retries: int = 0
+    # The current retry round: the model step (message id) it began in and the loop
+    # time its backoff ends. Calls of that step, or denied before then, join it.
+    safety_check_round_step: str | None = None
+    # The call that opened the round, to learn its step if the hook ran first.
+    safety_check_round_call: str | None = None
+    safety_check_backoff_until: float = 0.0
+    # Model step (message id) of each tool call of this query still awaiting a result.
+    safety_check_calls: dict[str, str | None] = field(default_factory=dict)
+    # Keys of calls denied because the safety check was unavailable.
+    safety_check_denied_keys: set[str] = field(default_factory=set)
+    # Calls already granted a retry; a repeat denial of one never joins a round.
+    safety_check_retried_ids: set[str] = field(default_factory=set)
+    # Why the query was stopped after the safety-check retries ran out.
+    safety_check_failure: str | None = None
+
+
+def _safety_check_error(
+    failure: str,
+    usage: ExecutorUsage | None,
+    runtime_connection: ExecutorRuntimeConnection | None,
+) -> ExecutorError:
+    """The turn's error once safety-check retries ran out and its query was stopped."""
+    return ExecutorError(
+        message=failure,
+        usage=usage,
+        code=CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE,
+        title=CLAUDE_SAFETY_CHECK_UNAVAILABLE_TITLE,
+        remediation='Send another message, such as "continue", to retry the call.',
+        runtime_connection=runtime_connection,
+        preserve_session=True,
+    )
+
+
+def _tool_call_key(tool_name: str, tool_input: object) -> str:
+    """Identify a tool call by a digest of its name and input."""
+    encoded = json.dumps([tool_name, tool_input], sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _recording_consents(
@@ -2672,13 +2770,15 @@ class ClaudeSDKExecutor(Executor):
         self._elicitation_handler: ElicitationHandler | None = None
         # AskUserQuestion bridge installed by ExecutorAdapter; None until wired.
         self._ask_question_handler: AskQuestionHandler | None = None
+        # Retry-status bridge installed by ExecutorAdapter; None until wired.
+        self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
         self._pending_framework_context: dict[str, str] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
-        # Force-close tasks for clients evicted on turn cancellation, kept
-        # referenced so they are not GC'd mid-close.
+        # Force-close tasks for clients evicted on turn cancellation and
+        # safety-check interrupts, kept referenced so they are not GC'd mid-run.
         self._cancel_close_tasks: set[asyncio.Task[None]] = set()
 
         # True when the gateway transport was derived from a ~/.databrickscfg
@@ -2887,6 +2987,24 @@ class ClaudeSDKExecutor(Executor):
         model: str | None,
         static_api_key: str | None = None,
     ) -> _ClaudeClient:
+        state = await self._get_or_create_client_state(
+            sdk,
+            session_key=session_key,
+            options=options,
+            model=model,
+            static_api_key=static_api_key,
+        )
+        return state.client
+
+    async def _get_or_create_client_state(
+        self,
+        sdk: _ClaudeSDK,
+        *,
+        session_key: str,
+        options: SdkOptions,
+        model: str | None,
+        static_api_key: str | None = None,
+    ) -> _ClaudeClientState:
         state = self._clients.get(session_key)
         if state is None:
             mcp_auth = _claude_mcp_auth_statuses()
@@ -2911,6 +3029,7 @@ class ClaudeSDKExecutor(Executor):
                     original_stderr(line)
 
             options.stderr = _tee_stderr
+            transcript = ClaudeCompactionTranscript()
             key_file = None
             try:
                 if static_api_key is not None:
@@ -2927,7 +3046,9 @@ class ClaudeSDKExecutor(Executor):
                         raise RuntimeError("Claude SDK helper interpreter is unavailable")
                     settings["apiKeyHelper"] = helper
                     options.settings = json.dumps(settings, separators=(",", ":"))
-                client = sdk.ClaudeSDKClient(options)
+                client = sdk.ClaudeSDKClient(
+                    options, transport=compaction_transport(options, transcript)
+                )
             except BaseException:
                 options.stderr = original_stderr
                 try:
@@ -2977,6 +3098,9 @@ class ClaudeSDKExecutor(Executor):
                             _unset_env_var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
                         )
                     await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
+                runtime_connection = ExecutorRuntimeConnection(
+                    id=uuid.uuid4().hex, harness="claude-sdk", session_key=session_key
+                )
                 connected = True
             except TimeoutError as exc:
                 tail = "\n".join(line.rstrip() for line in connect_stderr[-40:])
@@ -3027,20 +3151,23 @@ class ClaudeSDKExecutor(Executor):
             state = _ClaudeClientState(
                 client=client,
                 model=model,
+                runtime_connection=runtime_connection,
                 static_key_file=key_file,
                 settings_file=settings_file,
                 loop=asyncio.get_running_loop(),
                 task=current_task,
                 effort=getattr(options, "effort", None),
+                transcript=transcript,
                 mcp_auth=mcp_auth,
             )
             self._clients[session_key] = state
-            return client
+            self._crashed_sessions.pop(session_key, None)
+            return state
 
         if state.model != model:
             await state.client.set_model(model)
             state.model = model
-        return state.client
+        return state
 
     def _consented_relay_executor(
         self, tool_executor: ToolExecutor, consents: _RelayConsents
@@ -3095,7 +3222,7 @@ class ClaudeSDKExecutor(Executor):
         )
 
     async def _prepare_managed_cli(
-        self, options: SdkOptions, relay_tools: list[ToolSpec] | None
+        self, options: SdkOptions, relay_tools: list[ToolSpec] | None, session_key: str
     ) -> tuple[_ManagedMcpRelay | None, str | None]:
         """Point a new CLI's managed relay entry at its own relay, or at nothing.
 
@@ -3109,11 +3236,12 @@ class ClaudeSDKExecutor(Executor):
         from omnigent.harnesses.claude_native.bridge import MANAGED_MCP_RELAY_ENV_NAMES
 
         relay = None
-        if relay_tools is not None and self._tool_executor is not None:
+        tool_executor = self._query_tool_executor(session_key, [options])
+        if relay_tools is not None and tool_executor is not None:
             consents = _RelayConsents()
             relay = _ManagedMcpRelay(
                 relay_tools,
-                self._consented_relay_executor(self._tool_executor, consents),
+                self._consented_relay_executor(tool_executor, consents),
                 asyncio.get_running_loop(),
             )
             options.env.update(relay.env)
@@ -3181,12 +3309,31 @@ class ClaudeSDKExecutor(Executor):
         state.mcp_auth = {name: status for name, status in current.items() if name not in retry}
         return True
 
-    async def close_session(self, session_key: str) -> None:
-        self._crashed_sessions.pop(session_key, None)
-        await self._close_live_client(session_key)
+    async def close_session(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        current = self._clients.get(session_key)
+        if expected_client is None or (current is not None and current.client is expected_client):
+            self._crashed_sessions.pop(session_key, None)
+        await self._close_live_client(session_key, expected_client=expected_client)
 
-    async def _close_live_client(self, session_key: str) -> None:
-        state = self._clients.pop(session_key, None)
+    def _detach_client_state(
+        self, session_key: str, expected_client: _ClaudeClient | None
+    ) -> _ClaudeClientState | None:
+        """Detach only the captured client when retiring a particular turn."""
+        state = self._clients.get(session_key)
+        if state is None or (expected_client is not None and state.client is not expected_client):
+            return None
+        return self._clients.pop(session_key)
+
+    def _has_replacement_client(self, session_key: str, client: _ClaudeClient) -> bool:
+        state = self._clients.get(session_key)
+        return state is not None and state.client is not client
+
+    async def _close_live_client(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
         try:
@@ -3246,8 +3393,10 @@ class ClaudeSDKExecutor(Executor):
             return f"Check your selected ~/.databrickscfg profile; re-authenticate with `{login}`."
         return _claude_auth_remediation(databricks_profile=False, gateway=bool(self._gateway))
 
-    def _evict_client_on_cancel(self, session_key: str) -> None:
-        state = self._clients.pop(session_key, None)
+    def _evict_client_on_cancel(
+        self, session_key: str, *, expected_client: _ClaudeClient | None = None
+    ) -> None:
+        state = self._detach_client_state(session_key, expected_client)
         if state is None:
             return
         # Close in the background: an await here runs under an in-flight
@@ -3281,7 +3430,7 @@ class ClaudeSDKExecutor(Executor):
             session_key,
             returncode,
         )
-        await self._close_live_client(session_key)
+        await self._close_live_client(session_key, expected_client=state.client)
 
     async def close(self) -> None:
         async def release_owned_resources() -> None:
@@ -3327,11 +3476,14 @@ class ClaudeSDKExecutor(Executor):
         if state.interrupted:
             return True
         state.interrupted = True
+        state.interrupt_requested.set()
         try:
             await asyncio.wait_for(state.client.interrupt(), timeout=_INTERRUPT_TIMEOUT_SECONDS)
             return True
         except asyncio.CancelledError:
             state.interrupted = False
+            if state.safety_check_failure is None:
+                state.interrupt_requested.clear()
             raise
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.warning(
@@ -3342,7 +3494,7 @@ class ClaudeSDKExecutor(Executor):
         # The turn may still be running, so drop the session; the next turn
         # replays history, including the interruption marker, in a fresh one.
         try:
-            await self.close_session(session_key)
+            await self.close_session(session_key, expected_client=state.client)
             return True
         except Exception as exc:  # noqa: BLE001 — close failures surface via False return
             logger.warning(
@@ -3609,6 +3761,206 @@ class ClaudeSDKExecutor(Executor):
         hooks = dict(getattr(options, "hooks", None) or {})
         hooks.setdefault("UserPromptSubmit", []).append(hook_matcher(hooks=[add_context]))
         options.hooks = hooks
+
+    def _install_safety_check_retry_hook(
+        self, sdk: _ClaudeSDK, options: SdkOptions, session_key: str
+    ) -> None:
+        """Retry a tool call auto mode denied only because its safety check was unavailable.
+
+        Claude Code runs the auto-mode classifier itself and denies the call when the
+        classifier cannot be reached. Its ``PermissionDenied`` hook may answer
+        ``retry``, which tells the model to call the tool again; the denied call never
+        ran, so a retry cannot run it twice. Each retry round waits out a backoff from
+        the session's retry policy; calls denied in the same model step share it. When
+        the rounds run out, the query is stopped so the model does not follow the
+        denial's advice to switch to read-only tools, which need the same check.
+        """
+        hook_matcher = getattr(sdk, "HookMatcher", None)
+        if hook_matcher is None or self._permission_mode != "auto":
+            return
+        policy = self._retry_policy
+        # The CLI abandons a hook after its timeout, so no backoff may outlast it.
+        hook_timeout = policy.backoff_max_s * 2 + 30.0
+        max_delay = hook_timeout - 30.0
+
+        async def retry_unavailable_check(
+            payload: object, tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            if not isinstance(payload, dict):
+                return {}
+            reason = payload.get("reason")
+            if not isinstance(reason, str) or not reason.startswith(
+                _TRANSIENT_CLASSIFIER_DENIAL_REASONS
+            ):
+                # A classifier verdict is final.
+                return {}
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                # A hook of a client this session has since replaced.
+                return {}
+            # An interrupt aborts the classifier too, which reads as unavailable.
+            if state.interrupted or state.safety_check_failure is not None:
+                return {}
+            tool_name = str(payload.get("tool_name") or "the tool")
+            state.safety_check_denied_keys.add(
+                _tool_call_key(tool_name, payload.get("tool_input"))
+            )
+            step = state.safety_check_calls.get(tool_use_id or "")
+            loop = asyncio.get_running_loop()
+            if tool_use_id not in state.safety_check_retried_ids and (
+                loop.time() < state.safety_check_backoff_until
+                or (step is not None and step == state.safety_check_round_step)
+            ):
+                # Calls denied together, or in the round's model step, share its backoff.
+                delay = max(0.0, state.safety_check_backoff_until - loop.time())
+            else:
+                if state.safety_check_retries >= policy.max_retries:
+                    self._stop_query_for_safety_check(session_key, state, tool_name)
+                    return {}
+                state.safety_check_retries += 1
+                attempt = state.safety_check_retries
+                delay = min(policy.compute_backoff_delay(retry_index=attempt), max_delay)
+                state.safety_check_backoff_until = loop.time() + delay
+                state.safety_check_round_step = step
+                state.safety_check_round_call = tool_use_id
+                logger.warning(
+                    "Auto-mode safety check unavailable for %s; retry %d/%d in %.1fs "
+                    "(session %s): %s",
+                    tool_name,
+                    attempt,
+                    policy.max_retries,
+                    delay,
+                    session_key,
+                    reason,
+                )
+                if self._tool_retry_notifier is not None:
+                    self._tool_retry_notifier(
+                        tool_name,
+                        attempt + 1,
+                        policy.max_retries + 1,
+                        round(delay, 2),
+                        "safety_check_unavailable",
+                        f"Waiting for Claude Code's auto-mode safety check to approve "
+                        f"{tool_name}; the check is temporarily unavailable "
+                        "(for example, rate limited).",
+                    )
+            with suppress(TimeoutError):
+                await asyncio.wait_for(state.interrupt_requested.wait(), timeout=delay)
+            if state.interrupted or state.safety_check_failure is not None:
+                return {}
+            if tool_use_id:
+                state.safety_check_retried_ids.add(tool_use_id)
+            return {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
+
+        async def refill_after_run(
+            payload: object, _tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            # Post-tool hooks fire only for calls that ran, whatever their result.
+            if not isinstance(payload, dict):
+                return {}
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                return {}
+            key = _tool_call_key(str(payload.get("tool_name") or ""), payload.get("tool_input"))
+            if key in state.safety_check_denied_keys:
+                # The check approved a call it could not judge before.
+                state.safety_check_denied_keys.discard(key)
+                state.safety_check_retries = 0
+            return {}
+
+        async def refuse_after_stop(
+            _payload: object, _tool_use_id: str | None, _context: object
+        ) -> _JsonObject:
+            # Stopping the query is asynchronous; no tool may start in the meantime.
+            state = self._clients.get(session_key)
+            if state is None or state.safety_check_failure is None:
+                return {}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": state.safety_check_failure,
+                }
+            }
+
+        hooks = dict(getattr(options, "hooks", None) or {})
+        hooks.setdefault("PermissionDenied", []).append(
+            hook_matcher(timeout=hook_timeout, hooks=[retry_unavailable_check])
+        )
+        hooks.setdefault("PreToolUse", []).append(hook_matcher(hooks=[refuse_after_stop]))
+        for event in ("PostToolUse", "PostToolUseFailure"):
+            hooks.setdefault(event, []).append(hook_matcher(hooks=[refill_after_run]))
+        options.hooks = hooks
+
+    def _stop_query_for_safety_check(
+        self, session_key: str, state: _ClaudeClientState, tool_name: str
+    ) -> None:
+        """Interrupt the query once safety-check retries run out; the turn reports why."""
+        if state.safety_check_failure is not None:
+            return
+        retries = self._retry_policy.max_retries
+        failure = (
+            f"Claude Code's auto-mode safety check was still unavailable after {retries} "
+            f"{'retry' if retries == 1 else 'retries'}, so {tool_name} did not run. "
+            "The check is temporarily unavailable (for example, rate limited); "
+            "read-only Omnigent tools need the same check."
+        )
+        state.safety_check_failure = failure
+        # Release sibling calls still waiting out a backoff.
+        state.interrupt_requested.set()
+
+        async def interrupt() -> None:
+            try:
+                await asyncio.wait_for(
+                    state.client.interrupt(), timeout=_INTERRUPT_TIMEOUT_SECONDS
+                )
+            except Exception as exc:  # noqa: BLE001 — fall back to closing the session
+                logger.warning(
+                    "Claude SDK interrupt after safety-check retries failed for session %s: %s",
+                    session_key,
+                    exc,
+                )
+                if state.safety_check_failure is not failure:
+                    # The stopped query already ended and a new one started.
+                    return
+                # As in ``interrupt_session``: a query that may still run is dropped,
+                # and the next turn replays history in a fresh client.
+                try:
+                    await self.close_session(session_key, expected_client=state.client)
+                except Exception as close_exc:  # noqa: BLE001 — best-effort cleanup
+                    logger.warning(
+                        "Claude SDK close after safety-check retries failed for session %s: %s",
+                        session_key,
+                        close_exc,
+                    )
+
+        task = asyncio.get_running_loop().create_task(interrupt())
+        self._cancel_close_tasks.add(task)
+        task.add_done_callback(self._cancel_close_tasks.discard)
+
+    def _query_tool_executor(
+        self, session_key: str, built_options: list[SdkOptions]
+    ) -> ToolExecutor | None:
+        """The tool executor for the CLI built with ``built_options[0]``, guarded.
+
+        Stopping a query after the safety-check retries run out is asynchronous, so a
+        call the CLI starts in the meantime, or after its session was closed, must
+        not run.
+        """
+        tool_executor = self._tool_executor
+        if tool_executor is None:
+            return None
+
+        async def run_tool(name: str, arguments: ToolArgs) -> ToolResult:
+            options = built_options[0]
+            state = self._clients.get(session_key)
+            if state is None or getattr(state.client, "options", options) is not options:
+                return {"error": "This Claude Code session has ended.", "blocked": True}
+            if state.safety_check_failure is not None:
+                return {"error": state.safety_check_failure, "blocked": True}
+            return await tool_executor(name, arguments)
+
+        return run_tool
 
     def _install_subagent_router_hook(
         self,
@@ -4101,10 +4453,10 @@ class ClaudeSDKExecutor(Executor):
                 try:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
                 except asyncio.CancelledError:
-                    self._evict_client_on_cancel(session_key)
+                    self._evict_client_on_cancel(session_key, expected_client=state.client)
                     raise
             if rebuild:
-                await self._close_live_client(session_key)
+                await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
                 prompt = await self._fresh_session_prompt(messages, cfg)
 
@@ -4118,6 +4470,8 @@ class ClaudeSDKExecutor(Executor):
         # ``McpServerConfig`` union is opaque to us — we pass through
         # whatever ``create_sdk_mcp_server`` returns.
         mcp_servers: dict[str, Any] = {}  # type: ignore[explicit-any]
+        # Filled once the options exist; the tool guard reads it.
+        built_options: list[SdkOptions] = []
         # Tools a new client's CLI reaches through the managed relay entry instead.
         managed_relay_tools: list[ToolSpec] | None = None
         omnigent_tools_reachable = bool(tools)
@@ -4134,7 +4488,9 @@ class ClaudeSDKExecutor(Executor):
             mcp_servers[_OMNIGENT_MCP_SERVER_NAME] = sdk.create_sdk_mcp_server(
                 name=_OMNIGENT_MCP_SERVER_NAME,
                 version="1.0.0",
-                tools=_build_mcp_tools(tools, self._tool_executor),
+                tools=_build_mcp_tools(
+                    tools, self._query_tool_executor(session_key, built_options)
+                ),
             )
         if omnigent_tools_reachable:
             system_prompt = _augment_system_prompt_for_omnigent_mcp_tools(
@@ -4210,6 +4566,9 @@ class ClaudeSDKExecutor(Executor):
         # ``disableClaudeAiConnectors`` opt-out and would still auto-fetch the
         # account's connectors; carry the opt-out in the launch settings.
         hermetic = resolved.setting_sources == []
+        if hermetic:
+            # Claude Code builds older than that setting honor only this knob.
+            env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"
         from omnigent.mcp_disabled_servers import apply_claude_settings
 
         settings_payload = apply_claude_settings(
@@ -4220,11 +4579,15 @@ class ClaudeSDKExecutor(Executor):
             ),
             executor="claude-sdk",
             active_harnesses=self._mcp_active_harnesses,
+            cwd=self._cwd,
+            # The SDK starts the CLI with this process's environment plus *env*.
+            env={**os.environ, **env},
+            setting_sources=(
+                resolved.setting_sources
+                if resolved.setting_sources is not None
+                else ("user", "project")
+            ),
         )
-        if hermetic:
-            # Claude Code builds older than that setting honor only this knob.
-            env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"
-
         # Capture stderr from the CLI subprocess for diagnostics
         stderr_lines: list[str] = []
 
@@ -4295,10 +4658,9 @@ class ClaudeSDKExecutor(Executor):
             "settings": settings_payload,
             "stderr": _on_stderr,
             "include_partial_messages": True,
-            "include_hook_events": True,
             "skills": resolved.skills,
             "plugins": bundle_plugins,
-            "extra_args": {"no-session-persistence": None},
+            "extra_args": {"no-session-persistence": None, "replay-user-messages": None},
             "max_buffer_size": 10 * 1024 * 1024,
         }
         if self._system_prompt_preset == "claude_code":
@@ -4342,6 +4704,7 @@ class ClaudeSDKExecutor(Executor):
             # (their default is "omitted").
             options_kwargs["thinking"] = {"type": "adaptive", "display": "summarized"}
         options = sdk.ClaudeAgentOptions(**options_kwargs)
+        built_options.append(options)
         if self._cli_path:
             options.cli_path = self._cli_path
         if model:
@@ -4358,6 +4721,7 @@ class ClaudeSDKExecutor(Executor):
 
         self._install_subagent_router_hook(sdk, options, model)
         self._install_framework_context_hook(sdk, options, session_key)
+        self._install_safety_check_retry_hook(sdk, options, session_key)
         self._install_ask_user_question_hook(sdk, options)
         if "Bash" in base_tools:
             self._install_bash_policy_hook(sdk, options)
@@ -4392,9 +4756,6 @@ class ClaudeSDKExecutor(Executor):
         terminal_auth_failure = False
         auth_remediation = self._provider_auth_hint()
         compaction_occurred: bool = False
-        claude_session_id: str | None = None
-        compaction_transcript_path: pathlib.Path | None = None
-        compaction_transcript_offset: int | None = None
 
         # Track in-flight tool calls so we can emit ToolCallComplete
         # with the tool name and duration when results arrive.
@@ -4406,107 +4767,35 @@ class ClaudeSDKExecutor(Executor):
         # the complete AssistantMessage for the same content).
         got_stream_events = False
 
-        # Per-API-call prompt usage from the most recent ``message_start``
-        # stream event. A single user turn can drive MANY internal API
-        # calls (the SDK's tool loop), and ``ResultMessage.usage`` reports
-        # the CUMULATIVE total across all of them — so summing its cache
-        # buckets over-counts context, because each iteration re-sends the
-        # whole (growing) conversation and those prompt tokens get tallied
-        # once per call. For context-window fill we want only the LAST
-        # call's prompt size: that single prompt already contains the full
-        # conversation that carries into the next turn. We capture each
-        # ``message_start``'s ``message.usage`` here and keep the latest,
-        # mirroring how the openai-agents executor uses ``raw_responses[-1]``
-        # for ``context_tokens``. ``None`` until the first call starts.
+        # Usage of the most recent main-session API call. One user turn can
+        # drive many calls (the SDK's tool loop), and ``ResultMessage.usage``
+        # sums them all, so it counts the resent history once per call. Window
+        # fill is the LAST call's prompt plus its reply. Streaming providers
+        # report a call via ``message_start`` (prompt) and ``message_delta``
+        # (final output); non-streaming ones via the completed
+        # ``AssistantMessage.usage``. Subagent calls never count. ``None``
+        # until the first call is observed.
         last_call_usage: dict[str, Any] | None = None  # type: ignore[explicit-any]
+        # The streamed main-session call that ``message_delta`` completes;
+        # ``None`` when its ``message_start`` carried no usage.
+        open_main_call: dict[str, Any] | None = None  # type: ignore[explicit-any]
 
-        def _new_compact_summary_visible() -> bool:
-            if compaction_transcript_path is None or compaction_transcript_offset is None:
-                logger.warning(
-                    "Skipping Claude compaction checkpoint after stream failure: "
-                    "PreCompact did not provide a readable transcript boundary "
-                    "(session=%s).",
-                    claude_session_id,
-                )
-                return False
-
-            try:
-                with compaction_transcript_path.open("rb") as transcript:
-                    transcript.seek(compaction_transcript_offset)
-                    appended = transcript.read()
-            except OSError:
-                logger.warning(
-                    "Skipping Claude compaction checkpoint after stream failure: "
-                    "could not read appended transcript records (session=%s, path=%s).",
-                    claude_session_id,
-                    compaction_transcript_path,
-                    exc_info=True,
-                )
-                return False
-
-            for raw_line in appended.splitlines():
-                try:
-                    entry = json.loads(raw_line)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if isinstance(entry, dict) and entry.get("isCompactSummary") is True:
-                    return True
-
-            logger.warning(
-                "Skipping Claude compaction checkpoint after stream failure: "
-                "no post-PreCompact summary record is visible yet (session=%s, path=%s).",
-                claude_session_id,
-                compaction_transcript_path,
-            )
-            return False
-
-        def _build_compaction_complete_event(
-            *, require_new_compact_summary: bool = False
-        ) -> ExecutorEvent | None:
+        def _build_compaction_complete_event() -> ExecutorEvent | None:
             from omnigent.inner.executor import CompactionComplete
 
-            assert claude_session_id is not None
-            if require_new_compact_summary and not _new_compact_summary_visible():
-                return None
-
-            compaction_tokens = 0
-            if turn_usage is not None:
-                compaction_tokens = turn_usage.get("context_tokens", 0) or 0
-
-            try:
-                from claude_agent_sdk import get_session_messages
-
-                messages = get_session_messages(claude_session_id, directory=self._cwd)
-                compacted_messages = [
-                    {
-                        "type": "message",
-                        "role": message.type,
-                        "content": message.message.get("content", []),
-                    }
-                    for message in messages
-                    if isinstance(message.message, dict)
-                ]
-            except Exception:
-                logger.warning(
-                    "Failed to read Claude post-compaction session messages "
-                    "(session=%s); preserving full server history instead of "
-                    "persisting an empty checkpoint.",
-                    claude_session_id,
-                    exc_info=True,
-                )
-                return None
-
+            compacted_messages = transcript.checkpoint_since(compaction_generation)
             if not compacted_messages:
                 logger.warning(
-                    "Claude post-compaction read returned no messages "
-                    "(session=%s); preserving full server history instead of "
-                    "persisting an empty checkpoint.",
-                    claude_session_id,
+                    "Claude compaction has no complete streamed checkpoint "
+                    "(session=%s); preserving full server history.",
+                    session_key,
                 )
                 return None
-
+            compaction_tokens = transcript.token_count
+            if turn_usage is not None:
+                compaction_tokens = turn_usage.get("context_tokens", 0) or compaction_tokens
             return CompactionComplete(
-                summary="[Claude Code compaction — context was automatically compacted]",
+                summary="[Claude Code compaction — context was compacted]",
                 token_count=compaction_tokens,
                 model=observed_model or model,
                 compacted_messages=compacted_messages,
@@ -4517,10 +4806,10 @@ class ClaudeSDKExecutor(Executor):
         # Freeze the full turn environment before a new contained CLI starts.
         if (managed_mcp or brokered) and session_key not in self._clients:
             mcp_relay, cli_launcher = await self._prepare_managed_cli(
-                options, managed_relay_tools if managed_mcp else None
+                options, managed_relay_tools if managed_mcp else None, session_key
             )
         try:
-            client = await self._get_or_create_client(
+            client_state = await self._get_or_create_client_state(
                 sdk,
                 session_key=session_key,
                 options=options,
@@ -4530,9 +4819,10 @@ class ClaudeSDKExecutor(Executor):
         except BaseException:
             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
             raise
+        client = client_state.client
+        runtime_connection = client_state.runtime_connection
         if mcp_relay is not None or cli_launcher is not None:
-            state = self._clients[session_key]
-            state.mcp_relay, state.cli_launcher = mcp_relay, cli_launcher
+            client_state.mcp_relay, client_state.cli_launcher = mcp_relay, cli_launcher
 
         # ── LLM_REQUEST policy evaluation ────────────────────────
         # If the executor adapter installed a ``_policy_evaluator``
@@ -4561,8 +4851,15 @@ class ClaudeSDKExecutor(Executor):
             _req_verdict = await _policy_eval("PHASE_LLM_REQUEST", _req_data)
             if _req_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _req_verdict.reason or "no reason given"
-                yield ExecutorError(message=f"LLM call denied by policy: {_deny_reason}")
+                yield ExecutorError(
+                    message=f"LLM call denied by policy: {_deny_reason}",
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
                 return
+
+        transcript = client_state.transcript
+        compaction_generation = transcript.generation
 
         notice_messages = messages
         if resume_session:
@@ -4579,9 +4876,17 @@ class ClaudeSDKExecutor(Executor):
             if message.get("role") == "user"
             for notice in framework_notices(message.get("content"))
         )
-        client_state = self._clients.get(session_key)
         if client_state is not None:
             client_state.interrupted = False
+            client_state.interrupt_requested.clear()
+            client_state.safety_check_retries = 0
+            client_state.safety_check_round_step = None
+            client_state.safety_check_round_call = None
+            client_state.safety_check_backoff_until = 0.0
+            client_state.safety_check_calls.clear()
+            client_state.safety_check_denied_keys.clear()
+            client_state.safety_check_retried_ids.clear()
+            client_state.safety_check_failure = None
         try:
             try:
                 sdk_prompt: str | AsyncIterator[_JsonObject]
@@ -4637,17 +4942,35 @@ class ClaudeSDKExecutor(Executor):
 
                         if evt_type == "message_start":
                             # Each ``message_start`` opens one API call and
-                            # carries that call's prompt-side usage
-                            # (input + cache buckets). Keep the latest so
-                            # ``context_tokens`` reflects the final call's
-                            # prompt — the true context size — instead of
-                            # ``ResultMessage.usage``'s cumulative sum across
-                            # every tool-loop iteration.
+                            # carries its prompt-side usage.
                             msg_obj = evt.get("message")
-                            if isinstance(msg_obj, dict):
-                                call_usage = msg_obj.get("usage")
-                                if isinstance(call_usage, dict) and call_usage:
-                                    last_call_usage = call_usage
+                            parent_id = getattr(stream_evt, "parent_tool_use_id", None)
+                            call_usage = _main_session_call_usage(
+                                msg_obj.get("usage") if isinstance(msg_obj, dict) else None,
+                                parent_id,
+                            )
+                            if parent_id is None:
+                                open_main_call = call_usage
+                            if call_usage is not None:
+                                last_call_usage = call_usage
+                            continue
+
+                        if evt_type == "message_delta":
+                            # Completes the open call's usage with its final
+                            # ``output_tokens`` (the reply).
+                            delta_usage = evt.get("usage")
+                            if (
+                                open_main_call is not None
+                                and isinstance(delta_usage, dict)
+                                and getattr(stream_evt, "parent_tool_use_id", None) is None
+                            ):
+                                open_main_call.update(
+                                    {
+                                        key: value
+                                        for key, value in delta_usage.items()
+                                        if isinstance(value, int) and value > 0
+                                    }
+                                )
                             continue
 
                         if evt_type == "content_block_start":
@@ -4704,11 +5027,28 @@ class ClaudeSDKExecutor(Executor):
 
                     elif isinstance(message, sdk.AssistantMessage):
                         assistant_msg = cast(_AssistantMessageObj, message)
+                        if client_state is not None and self._permission_mode == "auto":
+                            step_id = getattr(assistant_msg, "message_id", None)
+                            for block in assistant_msg.content:
+                                if isinstance(block, sdk.ToolUseBlock):
+                                    tool_use = cast(_ToolUseBlockObj, block)
+                                    client_state.safety_check_calls[tool_use.id] = step_id
+                                    if tool_use.id == client_state.safety_check_round_call:
+                                        client_state.safety_check_round_step = step_id
                         # Capture the concrete model the SDK used (the resolved
                         # config ``model`` is None when the spec pins none).
                         _am_model = concrete_reported_model(getattr(assistant_msg, "model", None))
                         if _am_model is not None:
                             observed_model = _am_model
+                        if not got_stream_events and not getattr(assistant_msg, "error", None):
+                            # Without streaming, the completed message is the
+                            # only per-call usage (SDKs that expose it).
+                            call_usage = _main_session_call_usage(
+                                getattr(assistant_msg, "usage", None),
+                                getattr(assistant_msg, "parent_tool_use_id", None),
+                            )
+                            if call_usage is not None:
+                                last_call_usage = call_usage
                         if getattr(assistant_msg, "error", None):
                             # A failed API call (e.g. an apiKeyHelper that printed no
                             # token) arrives as a ``<synthetic>`` message whose text is
@@ -4789,6 +5129,10 @@ class ClaudeSDKExecutor(Executor):
                                         result_block.tool_use_id,
                                         ("unknown", time.monotonic()),
                                     )
+                                    if client_state is not None:
+                                        client_state.safety_check_calls.pop(
+                                            result_block.tool_use_id, None
+                                        )
                                     duration_ms = (time.monotonic() - start) * 1000
                                     classification = classify_tool_result(
                                         result_block.content,
@@ -4816,7 +5160,6 @@ class ClaudeSDKExecutor(Executor):
 
                     elif isinstance(message, sdk.ResultMessage):
                         result_msg = cast(_ResultMessageObj, message)
-                        claude_session_id = getattr(result_msg, "session_id", None)
                         logger.info(
                             "Claude CLI result received (is_error=%s)",
                             getattr(result_msg, "is_error", None),
@@ -4861,26 +5204,31 @@ class ClaudeSDKExecutor(Executor):
                             in_tok = raw_usage.get("input_tokens") or 0
                             out_tok = raw_usage.get("output_tokens") or 0
                             # ``context_tokens`` is window FILL, not a billing
-                            # sum: it must be a single prompt's size, not the
-                            # cumulative input across iterations (which re-sends
-                            # the conversation each tool-loop step and would
-                            # over-count K-fold on a K-call turn). Use the LAST
-                            # ``message_start`` call's prompt — input +
-                            # cache_creation + cache_read — which already holds
-                            # the full conversation carried into the next turn.
-                            # Mirrors openai-agents' ``raw_responses[-1]`` choice.
-                            # Fall back to the cumulative sum only when no
-                            # ``message_start`` was observed (e.g. non-streaming
-                            # paths), preserving a non-null value over None.
-                            ctx_src = last_call_usage if last_call_usage is not None else raw_usage
-                            ctx_in = ctx_src.get("input_tokens") or 0
-                            ctx_cc = ctx_src.get("cache_creation_input_tokens") or 0
-                            ctx_cr = ctx_src.get("cache_read_input_tokens") or 0
+                            # sum: the last main-session call's prompt and
+                            # reply. A turn total equals one call only when the
+                            # turn made one call (``num_turns`` counts the
+                            # tool loop's iterations).
+                            context_tokens: int | None = None
+                            if last_call_usage is not None:
+                                context_tokens = _call_context_tokens(last_call_usage)
+                            elif (
+                                getattr(result_msg, "num_turns", None) == 1
+                                and not compaction_occurred
+                            ):
+                                context_tokens = _call_context_tokens(raw_usage)
+                            elif client_state is not None and not compaction_occurred:
+                                # A multi-call total is not a measurement: keep
+                                # the previous reading rather than inflate it.
+                                context_tokens = client_state.last_context_tokens
                             turn_usage = {
                                 "input_tokens": in_tok,
                                 "output_tokens": out_tok,
                                 "total_tokens": in_tok + out_tok,
-                                "context_tokens": ctx_in + ctx_cc + ctx_cr,
+                                **(
+                                    {"context_tokens": context_tokens}
+                                    if context_tokens is not None
+                                    else {}
+                                ),
                                 **{
                                     k: v
                                     for k, v in raw_usage.items()
@@ -4951,28 +5299,19 @@ class ClaudeSDKExecutor(Executor):
                                 )
                                 terminal_auth_failure = False
                                 break
-                        elif getattr(system_msg, "hook_event_name", None) == "PreCompact":
-                            compaction_occurred = True
-                            hook_session_id = getattr(system_msg, "session_id", None)
-                            if hook_session_id is None and isinstance(data, dict):
-                                hook_session_id = data.get("session_id")
-                            if hook_session_id:
-                                claude_session_id = str(hook_session_id)
-                            hook_transcript_path = getattr(system_msg, "transcript_path", None)
-                            if hook_transcript_path is None and isinstance(data, dict):
-                                hook_transcript_path = data.get("transcript_path")
-                            if isinstance(hook_transcript_path, str) and hook_transcript_path:
-                                compaction_transcript_path = pathlib.Path(hook_transcript_path)
-                                try:
-                                    compaction_transcript_offset = (
-                                        compaction_transcript_path.stat().st_size
-                                    )
-                                except OSError:
-                                    compaction_transcript_offset = None
-                            logger.info("Claude SDK compaction detected (PreCompact hook)")
-                            from omnigent.inner.executor import CompactionStarted
+                        elif (
+                            (subtype == "status" and data.get("status") == "compacting")
+                            or subtype == "compact_boundary"
+                            or data.get("compact_result") == "success"
+                        ):
+                            # A call from before compaction no longer measures the window.
+                            last_call_usage = None
+                            open_main_call = None
+                            if not compaction_occurred:
+                                compaction_occurred = True
+                                from omnigent.inner.executor import CompactionStarted
 
-                            yield CompactionStarted()
+                                yield CompactionStarted()
                         else:
                             logger.info("Claude CLI system message: %s", data)
             finally:
@@ -4988,12 +5327,28 @@ class ClaudeSDKExecutor(Executor):
             # skips the boundary below. Evict the wedged client (no crash
             # mark) so the next turn rebuilds a fresh one and replays history
             # instead of reusing it and re-tripping the watchdog (#2109).
-            self._evict_client_on_cancel(session_key)
+            self._evict_client_on_cancel(session_key, expected_client=client)
             raise
         except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; records crash and surfaces to caller
             self._pending_framework_context.pop(session_key, None)
-            self._crashed_sessions[session_key] = str(exc)
-            await self._close_live_client(session_key)
+            if (
+                client_state is not None
+                and client_state.safety_check_failure is not None
+                and self._clients.get(session_key) is not client_state
+            ):
+                # The stream broke because the stopped query's session was closed.
+                logger.warning("Claude SDK stream ended after a safety-check stop: %s", exc)
+                yield _safety_check_error(
+                    client_state.safety_check_failure,
+                    turn_usage
+                    if turn_usage is not None
+                    else _usage_from_observed_call(last_call_usage, observed_model or model),
+                    runtime_connection,
+                )
+                return
+            if client_state is not None and self._clients.get(session_key) is client_state:
+                self._crashed_sessions[session_key] = str(exc)
+            await self._close_live_client(session_key, expected_client=client)
             stderr_text = "\n".join(stderr_lines) if stderr_lines else "(no stderr captured)"
             diagnostics_text = (
                 "\n".join(system_diagnostics)
@@ -5006,10 +5361,8 @@ class ClaudeSDKExecutor(Executor):
                 stderr_text,
                 diagnostics_text,
             )
-            if compaction_occurred and claude_session_id:
-                compaction_event = _build_compaction_complete_event(
-                    require_new_compact_summary=True
-                )
+            if compaction_occurred:
+                compaction_event = _build_compaction_complete_event()
                 if compaction_event is not None:
                     yield compaction_event
             yield ExecutorError(
@@ -5021,6 +5374,8 @@ class ClaudeSDKExecutor(Executor):
                 usage=turn_usage
                 if turn_usage is not None
                 else _usage_from_observed_call(last_call_usage, observed_model or model),
+                runtime_connection=runtime_connection,
+                preserve_session=self._has_replacement_client(session_key, client),
             )
             return
         finally:
@@ -5030,26 +5385,43 @@ class ClaudeSDKExecutor(Executor):
         # or be cut short before its final usage is reported. In all of those
         # cases ``turn_usage`` is None and the context-occupancy meter would
         # freeze at the previous successful turn's value, hiding real window
-        # fill exactly when a session is in trouble. The latest prompt size
-        # was already observed from ``message_start`` (``last_call_usage``),
-        # so synthesize a usage dict from it — for the failure return below
-        # AND the completion path — and let the terminal event carry it.
-        # ``output_tokens`` is unknown on an incomplete turn, so it reports 0
-        # rather than guess. The full ``ResultMessage`` path above still wins
-        # whenever it runs.
+        # fill exactly when a session is in trouble. The latest call's usage
+        # was already observed (``last_call_usage``), so synthesize a usage
+        # dict from it — for the failure return below AND the completion
+        # path — and let the terminal event carry it. Billing
+        # ``output_tokens`` reports 0 on an incomplete turn rather than
+        # guess. The full ``ResultMessage`` path above still wins whenever
+        # it runs.
         if turn_usage is None:
             turn_usage = _usage_from_observed_call(last_call_usage, observed_model or model)
+        if client_state is not None and (turn_usage is not None or compaction_occurred):
+            # Compaction makes an older reading stale.
+            client_state.last_context_tokens = (
+                turn_usage.get("context_tokens") if turn_usage is not None else None
+            )
 
         if client_state is not None and client_state.interrupted:
             # The CLI's result for an interrupted query is not a turn outcome. Its compaction
             # never reaches the server, so drop the compacted client and replay history next turn.
             if compaction_occurred:
-                self._evict_client_on_cancel(session_key)
-            yield TurnCancelled(usage=turn_usage)
+                self._evict_client_on_cancel(session_key, expected_client=client)
+            yield TurnCancelled(usage=turn_usage, runtime_connection=runtime_connection)
+            return
+
+        if (
+            client_state is not None
+            and client_state.safety_check_failure is not None
+            and not terminal_auth_failure
+        ):
+            if compaction_occurred:
+                self._evict_client_on_cancel(session_key, expected_client=client)
+            yield _safety_check_error(
+                client_state.safety_check_failure, turn_usage, runtime_connection
+            )
             return
 
         if terminal_error:
-            if compaction_occurred and claude_session_id:
+            if compaction_occurred:
                 compaction_event = _build_compaction_complete_event()
                 if compaction_event is not None:
                     yield compaction_event
@@ -5060,9 +5432,16 @@ class ClaudeSDKExecutor(Executor):
                     code=CLAUDE_AUTH_FAILED_CODE,
                     title=CLAUDE_AUTH_FAILED_TITLE,
                     remediation=auth_remediation,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
                 )
             else:
-                yield ExecutorError(message=terminal_error, usage=turn_usage)
+                yield ExecutorError(
+                    message=terminal_error,
+                    usage=turn_usage,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
             return
 
         # ── LLM_RESPONSE policy evaluation ───────────────────────
@@ -5079,22 +5458,29 @@ class ClaudeSDKExecutor(Executor):
             _resp_verdict = await _policy_eval("PHASE_LLM_RESPONSE", _resp_data)
             if _resp_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _resp_verdict.reason or "no reason given"
-                if compaction_occurred and claude_session_id:
+                if compaction_occurred:
                     compaction_event = _build_compaction_complete_event()
                     if compaction_event is not None:
                         yield compaction_event
-                yield ExecutorError(message=(f"LLM response denied by policy: {_deny_reason}"))
+                yield ExecutorError(
+                    message=f"LLM response denied by policy: {_deny_reason}",
+                    usage=turn_usage,
+                    runtime_connection=runtime_connection,
+                    preserve_session=self._has_replacement_client(session_key, client),
+                )
                 return
 
         _notify_usage_from_dict(model=model, usage=turn_usage)
 
-        if compaction_occurred and claude_session_id:
+        if compaction_occurred:
             compaction_event = _build_compaction_complete_event()
             if compaction_event is not None:
                 yield compaction_event
 
         logger.info("ClaudeSDKExecutor: turn complete")
-        yield TurnComplete(response=response_text, usage=turn_usage)
+        yield TurnComplete(
+            response=response_text, usage=turn_usage, runtime_connection=runtime_connection
+        )
 
     async def _spec_or_default_model(self) -> str | None:
         """

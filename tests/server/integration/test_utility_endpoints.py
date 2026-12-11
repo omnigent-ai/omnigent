@@ -97,15 +97,18 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "workspace_content_search": True,
         "grid_sessions_display_ui": True,
         "automations_v2": True,
+        "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
-        "workflows": False,
+        "workflows": True,
         "session_overview": False,
         "project_kanban": True,
+        "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,
+        "spaces": False,
         # Off: it follows workspace_sidebar_v2 while no deployment names it.
         "floating_panes": False,
         "session_orchestration": True,
@@ -115,10 +118,28 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "workspace_api_server_access": False,
         "floating_composer": False,
         "sidebar_saved_views": False,
+        "chrome_browser": False,
         "shared_session_updates_socket": False,
+        "reduced_ui_polling": True,
         "pull_requests_v2": False,
+        # Off: it follows pull_requests_v2 while no deployment names it.
+        "pull_request_open_in_omnigent": False,
+        "factory": False,
+        "terminal_theme_colors": False,
+        "terminal_file_upload": False,
+        "comparison_patch_diffs": True,
     }
     assert data["sibling_sessions"] is True
+    # The Chrome browser's setup routes follow its flag.
+    assert data["chrome_browser_profile_setup"] is False
+    # Spaces are off: the top-level capabilities the web reads say so too.
+    assert data["spaces"] is False
+    assert data["space_sharing"] is False
+    assert data["space_copy"] is False
+    assert data["space_templates"] is False
+    assert data["space_shared_listing"] is True
+    assert data["space_template_links"] is False
+    assert data["space_shared_list"] is False
     # Compatibility field for frontend builds predating the nested map.
     assert data["harness_install_enabled"] is False
     # installable_harnesses is the allowlist the SPA offers setup for; blank
@@ -129,17 +150,27 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["archive_worktree_cleanup"] is True
     assert data["scheduled_task_worktrees"] is True
     assert data["scheduled_task_default_timezone"] is True
+    assert data["scheduled_task_notifications"] is True
+    assert data["factory_project_runtime_validation"] is True
     # Gates the palette's grouped session search; older servers omit it.
     assert data["session_search_scope"] is True
     assert data["session_mute"] is True
+    # Tells an integration that a session can be created already muted.
+    assert data["session_create_mute"] is True
     assert data["project_mute"] is True
     # Lets sys_session_list scope archive-inclusive listings server-side.
     assert data["session_list_scoped_archives"] is True
     # Gates the automation dialog's Session control; older servers reject the fields.
     assert data["scheduled_task_session_modes"] is True
     assert data["scheduled_task_subhour"] is True
+    # Without it, the automation dialog keeps new sandbox sessions hourly.
+    assert data["scheduled_task_subhour_new_sandbox"] is True
     # The one_time_automations release feature is off by default.
     assert data["scheduled_task_one_time"] is False
+    # So is automation_retries.
+    assert data["scheduled_task_retries"] is False
+    # And automation_overlap_mode, which leaves the default mode alone.
+    assert data["scheduled_task_overlap_modes"] == ["allow"]
     # Lets the trigger form save its header; older servers would send it to the model.
     assert data["scheduled_task_trigger_headers"] is True
     assert data["automation_trigger_poll_minutes"] == 10
@@ -192,6 +223,26 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert ServerInfoResponse.model_validate(data).session_rewind is False
     del data["automations_enabled"]
     assert ServerInfoResponse.model_validate(data).automations_enabled is False
+
+
+async def test_info_advertises_chrome_browser_setup_with_the_flag(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Chrome browser's setup routes are advertised wherever its flag serves them."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    monkeypatch.setattr(
+        app.state,
+        "feature_flags",
+        resolve_feature_flags({"OMNIGENT_FEATURES": "chrome_browser"}),
+    )
+
+    response = await client.get("/v1/info")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["chrome_browser_profile_setup"] is True
 
 
 async def test_info_disables_config_edit_for_unsupported_store(

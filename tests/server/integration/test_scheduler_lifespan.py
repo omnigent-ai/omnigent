@@ -279,7 +279,9 @@ async def test_lifespan_database_switch_dispatches_claim_and_drains(
     async with app.router.lifespan_context(app):
         scheduler = app.state.scheduled_task_scheduler
         assert isinstance(scheduler, PersistentTaskScheduler)
-        for name, value in settings.model_dump(exclude={"startup_retry_seconds"}).items():
+        for name, value in settings.model_dump(
+            exclude={"startup_retry_seconds", "host_reconnect_grace_seconds"}
+        ).items():
             assert getattr(scheduler, f"_{name}") == value
         new_task = store.create(
             _uid("new-dispatch"), "new", "prompt", "FREQ=DAILY", None, _uid("agent"), "UTC"
@@ -307,12 +309,17 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
     def poll_interval() -> float:
         return 5
 
+    def fire_stagger() -> float:
+        return 120
+
     app = _build_app(
         db_uri,
         tmp_path,
         scheduled_task_store=store,
         dispatch=ScheduledTaskDispatchHooks(
-            dispatch_enabled=dispatch_enabled, poll_interval=poll_interval
+            dispatch_enabled=dispatch_enabled,
+            poll_interval=poll_interval,
+            fire_stagger=fire_stagger,
         ),
     )
     async with app.router.lifespan_context(app):
@@ -320,6 +327,7 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
         assert isinstance(scheduler, PersistentTaskScheduler)
         assert scheduler._dispatch_enabled is dispatch_enabled
         assert scheduler._poll_interval is poll_interval
+        assert scheduler._fire_stagger is fire_stagger
 
 
 @pytest.mark.parametrize("features", ["-automations_v2", "automations_v2,-automations_v2"])

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { PANE_COMMANDS, paneCommandLabel, paneMenuEntries } from "./paneCommandTable";
@@ -6,7 +7,15 @@ describe("paneCommandTable", () => {
   it("names each command once", () => {
     const ids = PANE_COMMANDS.map((entry) => entry.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(paneCommandLabel("terminal.movePane")).toBe("Move Pane…");
+    expect(paneCommandLabel("terminal.movePane")).toBe("Move pane…");
+  });
+
+  it("names every command in sentence case, as the app's other menus do", () => {
+    for (const entry of PANE_COMMANDS) {
+      for (const label of [entry.label, entry.checkedLabel ?? entry.label]) {
+        expect(label.slice(1)).toBe(label.slice(1).toLowerCase());
+      }
+    }
   });
 
   it("lists a menu's commands in order, with one separator between groups", () => {

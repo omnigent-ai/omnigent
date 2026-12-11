@@ -19,7 +19,12 @@ from sqlalchemy.orm import InstrumentedAttribute, Session
 from sqlalchemy.sql.dml import Insert
 from sqlalchemy.sql.elements import ColumnElement
 
-from omnigent.db.account_authority import account_generation, lock_account, require_active_account
+from omnigent.db.account_authority import (
+    account_generation,
+    account_registration,
+    lock_account,
+    require_active_account,
+)
 from omnigent.db.db_models import (
     SqlScheduledTask,
     SqlScheduledTaskShare,
@@ -32,9 +37,11 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import (
     Account,
@@ -44,6 +51,7 @@ from omnigent.entities import (
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_OWNER,
@@ -167,7 +175,7 @@ def _to_entity(row: SqlSessionPermission) -> SessionPermission:
 
 def _upsert_grant(
     dialect: str,
-    model: type[SqlSessionPermission] | type[SqlScheduledTaskShare] | type[SqlWorkflowShare],
+    model: (type[SqlSessionPermission] | type[SqlScheduledTaskShare] | type[SqlWorkflowShare]),
     key: dict[str, str],
     level: int,
     *,
@@ -277,7 +285,9 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
     is compared in SQL, so a variant the column's collation matches is refused too.
     """
     row = session.execute(
-        select(SqlScheduledTask.state, SqlScheduledTask.user_id == grantee)
+        select(
+            SqlScheduledTask.state, SqlScheduledTask.user_id == grantee, SqlScheduledTask.prompt
+        )
         .where(
             SqlScheduledTask.workspace_id == current_workspace_id(),
             SqlScheduledTask.id == scheduled_task_id,
@@ -291,6 +301,7 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
             "An automation's owner cannot be granted access to it.",
             code=ErrorCode.INVALID_INPUT,
         )
+    manager_marker_policy(row[2], "share")
 
 
 def _lock_workflow(session: Session, workflow_id: str, grantee: str) -> None:
@@ -661,14 +672,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
     # Grants deleted per transaction; tests shrink it to span several batches.
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """Initialize the SQLAlchemy permission store.
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///omnigent.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.permission_store",
@@ -712,15 +723,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         def write(session: Session) -> int:
             require_active_account(session, user_id)
+            dialect = self._engine.dialect.name
             session.execute(
                 _upsert_grant(
-                    self._engine.dialect.name,
+                    dialect,
                     SqlSessionPermission,
                     {"user_id": user_id, "conversation_id": conversation_id},
                     level,
                     ensure_minimum=ensure_minimum,
                 )
             )
+            if dialect == "mysql" and user_id != RESERVED_USER_PUBLIC:
+                # The key's collation can treat a private grantee as the public ID.
+                public_alias = session.scalar(
+                    select(SqlSessionPermission.user_id).where(
+                        SqlSessionPermission.workspace_id == current_workspace_id(),
+                        SqlSessionPermission.conversation_id == conversation_id,
+                        SqlSessionPermission.user_id == user_id,
+                        SqlSessionPermission.user_id == RESERVED_USER_PUBLIC,
+                    )
+                )
+                if public_alias is not None:
+                    raise _reserved_grantee_error(user_id, "A session")
             session.flush()
             if ensure_minimum:
                 return session.execute(
@@ -1036,6 +1060,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
             row = session.get(SqlUser, (current_workspace_id(), user_id))
             return _to_account(row) if row is not None and row.deleted_at is None else None
 
+    def validate_account_authority(self, user_id: str | None) -> None:
+        """Validate the captured actor under the same account lock as grant writes."""
+        run_write_transaction(
+            self._session_immediate,
+            "validate_account_authority",
+            lambda session: require_active_account(session, user_id),
+        )
+
     def deleted_accounts(self, user_ids: Sequence[str]) -> set[str]:
         """Return the given IDs a deleted account's key matches. See base class.
 
@@ -1063,6 +1095,57 @@ class SqlAlchemyPermissionStore(PermissionStore):
         with self._session("read_deleted_accounts") as session:
             deleted = session.execute(select(*probes)).one()
         return {user_id for user_id, gone in zip(wanted, deleted, strict=True) if gone}
+
+    def outlived_accounts(self, user_ids: Sequence[str]) -> set[str]:
+        """Accounts this request authenticated as that are gone. See base class."""
+        wanted = sorted({u for u in user_ids if account_generation(u) is not None})
+        if not wanted:
+            return set()
+        with self._session("read_outlived_accounts") as session:
+            rows = session.execute(
+                select(SqlUser.id, SqlUser.deleted_at, SqlUser.account_generation).where(
+                    SqlUser.workspace_id == current_workspace_id(), SqlUser.id.in_(wanted)
+                )
+            ).all()
+        live = {row.id: row.account_generation for row in rows if row.deleted_at is None}
+        return {
+            user_id
+            for user_id in wanted
+            if user_id in live and live[user_id] != account_generation(user_id)
+        } | {row.id for row in rows if row.deleted_at is not None and row.id not in live}
+
+    def account_registrations(self, user_ids: Sequence[str]) -> dict[str, str]:
+        """Name each live account's registration. See base class.
+
+        One primary-key probe per ID in a single statement, so each comes back as given.
+        """
+        wanted = sorted(set(user_ids))
+        if not wanted:
+            return {}
+        probes = [
+            select(SqlUser.created_at)
+            .where(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == user_id,
+                SqlUser.deleted_at.is_(None),
+                # The account this request authenticated as, not one registered under the
+                # name since: a request that outlived its account names no registration.
+                *(
+                    [SqlUser.account_generation == generation]
+                    if (generation := account_generation(user_id)) is not None
+                    else []
+                ),
+            )
+            .scalar_subquery()
+            for user_id in wanted
+        ]
+        with self._session("read_account_registrations") as session:
+            created = session.execute(select(*probes)).one()
+        found = {
+            user_id: account_registration(created_at)
+            for user_id, created_at in zip(wanted, created, strict=True)
+        }
+        return {user_id: name for user_id, name in found.items() if name is not None}
 
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 
 if TYPE_CHECKING:
     # EvaluationContext is a runtime evaluation artifact (see
@@ -880,9 +881,7 @@ class ToolsConfig:
 
 # The tools behind ``ToolGroupsConfig.memory``. The runner routes calls with
 # these names to the memory server only for an agent whose memory group is on.
-MEMORY_TOOL_NAMES: frozenset[str] = frozenset(
-    {"memory_search", "memory_get", "memory_list", "memory_write", "memory_delete"}
-)
+MEMORY_TOOL_NAMES = MEMORY_READ_TOOL_NAMES | {"memory_write", "memory_delete"}
 
 
 @dataclass
@@ -913,6 +912,8 @@ class ToolGroupsConfig:
     :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
         which share workspace files through the session's file store. Off by
         default.
+    :param spaces: The ``sys_space_*`` tools (13), which build and run spaces.
+        The runner also drops them unless the server enables the ``spaces`` feature.
     """
 
     browser: bool = True
@@ -925,6 +926,7 @@ class ToolGroupsConfig:
     user_inbox: bool = True
     memory: bool = True
     files: bool = False
+    spaces: bool = True
 
 
 @dataclass
@@ -1587,16 +1589,11 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     :param timers: Whether the LLM-callable timer builtins
         (``sys_timer_set``, ``sys_timer_cancel``) are
         registered. YAML key is ``timers:``. **Defaults to
-        ``False``** to match the legacy inner-stack default at
-        ``omnigent/inner/datamodel.py::AgentDef.timers`` —
-        agents opt into the timer surface explicitly. Step 10
-        of the harness contract migration adds the AP-side
-        port; firings durable across server restarts via the
-        the legacy background-timer workflow (the inner
-        stack uses in-memory asyncio tasks; Omnigent supersedes that
-        with a workflow per timer pinned to the timer_id). See
-        ``designs/SERVER_HARNESS_CONTRACT.md`` §Timers and
-        step 10.
+        ``True``**, like ``omnigent/inner/datamodel.py::AgentDef.timers``;
+        an agent drops the tools with ``timers: false``. A timer of at
+        least two minutes in a top-level session is saved on the
+        server, and others run in the runner (see
+        ``omnigent/tools/builtins/timer.py``).
     :param spawn: Whether the agent may spawn child sessions
         OUTSIDE any declared sub-agent list: registers
         ``sys_session_create`` (launch an existing agent by id or
@@ -1680,7 +1677,7 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # egress_rules so generic network access cannot authorize credentials.
     model_egress: list[str] | None = None
     terminals: dict[str, TerminalEnvSpec] | None = None
-    timers: bool = False
+    timers: bool = True
     spawn: bool = False
     tool_groups: ToolGroupsConfig = field(default_factory=ToolGroupsConfig)
     # Not read from YAML: the runner clears it when the server's memory backend

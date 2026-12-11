@@ -57,6 +57,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
     initialPrompt,
     initialTrigger,
     initialTemplateId,
+    initialSchedule,
     sessionLink,
     editingTask,
     onCreated,
@@ -68,6 +69,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
     initialPrompt?: string;
     initialTrigger?: string | null;
     initialTemplateId?: string;
+    initialSchedule?: string;
     sessionLink?: string;
     editingTask?: ScheduledTask | null;
   }) =>
@@ -78,6 +80,7 @@ vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
         data-initial-prompt={initialPrompt ?? ""}
         data-initial-trigger={initialTrigger ?? ""}
         data-initial-template={initialTemplateId ?? ""}
+        data-initial-schedule={initialSchedule ?? ""}
         data-session-link={sessionLink ?? ""}
         data-editing-task-id={editingTask?.id ?? ""}
         data-editing-task-name={editingTask?.name ?? ""}
@@ -339,7 +342,10 @@ describe("TasksPage list", () => {
     // Paused → the toggle item reads "Resume".
     expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Resume");
     fireEvent.click(screen.getByTestId("task-pause-toggle"));
-    expect(mutate).toHaveBeenCalledWith({ id: "st_2", input: { state: "active" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_2", input: { state: "active" } },
+      expect.anything(),
+    );
   });
 
   it("shows the empty state when there are no tasks", () => {
@@ -364,19 +370,21 @@ describe("TasksPage list", () => {
     const suggestions = screen.getByTestId("tasks-suggestions");
     expect(within(suggestions).getByText("Suggested")).toBeInTheDocument();
     const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards).toHaveLength(5);
+    expect(cards).toHaveLength(6);
     expect(cards.map((r) => r.getAttribute("data-testid"))).toEqual([
       "suggestion-trigger-jira",
       "suggestion-trigger-slack",
       "suggestion-trigger-github",
       "suggestion-trigger-linear",
       "suggestion-trigger-pagerduty",
+      "suggestion-trigger-google_calendar",
     ]);
     expect(within(suggestions).getByText("Jira tickets")).toBeInTheDocument();
     expect(within(suggestions).getByText("Slack messages")).toBeInTheDocument();
     expect(within(suggestions).getByText("GitHub")).toBeInTheDocument();
     expect(within(suggestions).getByText("Linear issues")).toBeInTheDocument();
     expect(within(suggestions).getByText("PagerDuty incidents")).toBeInTheDocument();
+    expect(within(suggestions).getByText("Google Calendar events")).toBeInTheDocument();
   });
 
   it("shows suggestions below populated lists and the full gallery on Templates", () => {
@@ -392,13 +400,14 @@ describe("TasksPage list", () => {
     const suggestions = screen.getByTestId("tasks-suggestions");
     expect(screen.getByRole("tab", { name: "Templates" })).toHaveAttribute("aria-selected", "true");
     const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards).toHaveLength(5);
+    expect(cards).toHaveLength(6);
     expect(cards.map((c) => c.getAttribute("data-testid"))).toEqual([
       "suggestion-trigger-jira",
       "suggestion-trigger-slack",
       "suggestion-trigger-github",
       "suggestion-trigger-linear",
       "suggestion-trigger-pagerduty",
+      "suggestion-trigger-google_calendar",
     ]);
     const jiraCard = within(suggestions).getByTestId("suggestion-trigger-jira");
     expect(jiraCard).toHaveTextContent("Jira tickets");
@@ -827,7 +836,10 @@ describe("row actions", () => {
     // Active → the toggle item reads "Pause".
     expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Pause");
     fireEvent.click(screen.getByTestId("task-pause-toggle"));
-    expect(mutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
   });
 
   it("deletes a task via the row menu", () => {
@@ -835,7 +847,7 @@ describe("row actions", () => {
     renderPage();
     fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
     fireEvent.click(screen.getByTestId("task-delete"));
-    expect(deleteMutate).toHaveBeenCalledWith("st_1");
+    expect(deleteMutate).toHaveBeenCalledWith("st_1", expect.anything());
   });
 });
 
@@ -1102,7 +1114,7 @@ describe("trigger templates", () => {
     expect(screen.getByTestId("manual-dialog-open").getAttribute("data-initial-trigger")).toBe("");
   });
 
-  it.each(["jira", "slack", "github", "linear", "pagerduty"])(
+  it.each(["jira", "slack", "github", "linear", "pagerduty", "google_calendar"])(
     "opens the %s builder from its gallery card",
     (source) => {
       vi.mocked(useViewerId).mockReturnValue("alice");
@@ -1150,6 +1162,27 @@ describe("trigger templates", () => {
   });
 });
 
+describe("a link that opens New automation", () => {
+  it("opens it filled in once, and New afterwards starts empty", async () => {
+    setTasks([]);
+    renderPage(
+      `/tasks?new=1&name=${encodeURIComponent("Weekly digest")}&prompt=${encodeURIComponent(
+        "Summarize the board",
+      )}&schedule=${encodeURIComponent("FREQ=WEEKLY;BYDAY=MO")}`,
+    );
+
+    const dialog = await screen.findByTestId("manual-dialog-open");
+    expect(dialog).toHaveAttribute("data-initial-name", "Weekly digest");
+    expect(dialog).toHaveAttribute("data-initial-prompt", "Summarize the board");
+    expect(dialog).toHaveAttribute("data-initial-schedule", "FREQ=WEEKLY;BYDAY=MO");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close setup" }));
+    expect(screen.queryByTestId("manual-dialog-open")).toBeNull();
+    fireEvent.click(screen.getByTestId("new-task-button"));
+    expect(screen.getByTestId("manual-dialog-open")).toHaveAttribute("data-initial-name", "");
+  });
+});
+
 describe("the list's actions in ⌘K", () => {
   const withQuickPick = (on: boolean) => ({
     ...TRIGGER_INFO,
@@ -1183,7 +1216,10 @@ describe("the list's actions in ⌘K", () => {
     setTasks([task()]);
     renderPage("/tasks", "", withQuickPick(true));
     act(() => command("Pause “Nightly triage”")!.run());
-    expect(mutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
     expect(command("Delete “Nightly triage”")).toBeUndefined();
     act(() => command("New automation…")!.run());
     expect(screen.getByTestId("manual-dialog-open")).toBeInTheDocument();

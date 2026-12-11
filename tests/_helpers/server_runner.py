@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ import httpx
 
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.runner.identity import token_bound_runner_id
+from omnigent.server_listener import spawn_server_process
 from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
 from tests._helpers.compat import (
     compat_runner_cwd,
@@ -22,7 +24,7 @@ from tests._helpers.compat import (
     compat_server_cwd,
     compat_server_python,
 )
-from tests._helpers.live_server import find_free_port, isolated_process_env, terminate_process
+from tests._helpers.live_server import isolated_process_env, terminate_process
 
 
 class ServerRunner:
@@ -51,7 +53,8 @@ class ServerRunner:
         self.server_home = root / "server-home"
         for path in (self.workspace, self.runner_home, self.server_home):
             path.mkdir(parents=True, exist_ok=True)
-        self.port = find_free_port()
+        self._listener = resources.enter_context(socket.create_server(("127.0.0.1", 0)))
+        self.port = self._listener.getsockname()[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.database_uri = database_uri or f"sqlite:///{root / 'chat.db'}"
         self.artifact_location = artifact_location or root / "artifacts"
@@ -79,6 +82,7 @@ class ServerRunner:
         env: Mapping[str, str | None],
         *,
         cwd: Path | None = None,
+        listener: socket.socket | None = None,
     ) -> subprocess.Popen[bytes]:
         log = self._resources.enter_context(self.log_path(name).open("ab"))
         pinned_python = compat_server_python() if name == "server" else compat_runner_python()
@@ -88,8 +92,12 @@ class ServerRunner:
             neutral_cwd = compat_server_cwd() if name == "server" else compat_runner_cwd()
             assert neutral_cwd is not None
             cwd = Path(neutral_cwd)
-        proc = subprocess.Popen(
+            if listener is not None:
+                listener.close()
+                listener = None
+        proc = spawn_server_process(
             [pinned_python or sys.executable, *args],
+            listener=listener,
             env=isolated_process_env(home, env, self._base_env),
             cwd=cwd,
             stdout=log,
@@ -175,25 +183,33 @@ class ServerRunner:
         """Start the server, preserving its database and endpoint on restart."""
         assert self.server is None or self.server.poll() is not None
         args = ["-c", self._server_bootstrap] if self._server_bootstrap else ["-m", "omnigent.cli"]
-        self.server = self._spawn(
-            "server",
-            [
-                *args,
+        if self._listener.fileno() < 0:
+            self._listener = self._resources.enter_context(
+                socket.create_server(("127.0.0.1", self.port))
+            )
+        try:
+            self.server = self._spawn(
                 "server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.port),
-                "--database-uri",
-                self.database_uri,
-                "--artifact-location",
-                str(self.artifact_location),
-                *self._server_args,
-            ],
-            self.server_home,
-            {"OMNIGENT_RUNNER_TUNNEL_TOKEN": self._token, **self._server_env},
-            cwd=self._server_cwd,
-        )
+                [
+                    *args,
+                    "server",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.port),
+                    "--database-uri",
+                    self.database_uri,
+                    "--artifact-location",
+                    str(self.artifact_location),
+                    *self._server_args,
+                ],
+                self.server_home,
+                {"OMNIGENT_RUNNER_TUNNEL_TOKEN": self._token, **self._server_env},
+                cwd=self._server_cwd,
+                listener=self._listener,
+            )
+        finally:
+            self._listener.close()
         if wait_ready:
             self._wait_ready()
 
