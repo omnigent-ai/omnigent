@@ -332,6 +332,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     )
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     from omnigent.stores.host_store import HostStore
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
     from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
     from omnigent.stores.permission_store.sqlalchemy_store import (
         SqlAlchemyPermissionStore,
@@ -348,6 +349,8 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     file_store = SqlAlchemyFileStore(database_url)
     conversation_store = SqlAlchemyConversationStore(database_url)
     comment_store = SqlAlchemyCommentStore(database_url)
+    # Without it the Inbox is off: agents can't post to their owner (as in `omnigent server`).
+    inbox_item_store = SqlAlchemyInboxItemStore(database_url)
     permission_store = SqlAlchemyPermissionStore(database_url)
     host_store = HostStore(database_url)
     policy_store = SqlAlchemyPolicyStore(database_url)
@@ -471,6 +474,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         artifact_store=artifact_store,
         agent_cache=agent_cache,
         comment_store=comment_store,
+        inbox_item_store=inbox_item_store,
         permission_store=permission_store,
         policy_store=policy_store,
         host_store=host_store,
