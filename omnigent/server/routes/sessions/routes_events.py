@@ -1231,7 +1231,11 @@ def register_events_routes(
                 )
                 if target is not None and target.project_id:
                     project = await asyncio.to_thread(factory.project, target.project_id)
-            if factory is not None and project is not None and factory.project_active(project):
+            if (
+                factory is not None
+                and project is not None
+                and await asyncio.to_thread(factory.project_active, project)
+            ):
                 source = await asyncio.to_thread(
                     conversation_store.get_conversation, request.factory_source_session_id
                 )
