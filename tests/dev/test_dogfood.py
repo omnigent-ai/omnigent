@@ -669,6 +669,8 @@ def test_detached_setup_passes_what_host_enable_keeps_and_no_other_secrets(
         "PROVIDER_KEY": "listed-for-the-host",
         "GITHUB_TOKEN": "tok-secret-1",
         "OPENAI_API_KEY": "tok-secret-2",
+        "OMNIGENT_API_KEY": "tok-secret-3",
+        "OMNIGENT_SERVICE_TOKEN": "tok-secret-4",
         "BASH_FUNC_helper%%": "() { true; }",
     }
     monkeypatch.setattr(dogfood.os, "environ", caller)
@@ -681,7 +683,8 @@ def test_detached_setup_passes_what_host_enable_keeps_and_no_other_secrets(
     assert names == set(env)
     assert {"OMNIGENT_DISABLE_KEYRING", "DATABRICKS_HOST", "PROVIDER_KEY"} <= names
     assert "OMNIGENT_RUNNER_ENV_PASSTHROUGH" in names
-    assert not names & {"GITHUB_TOKEN", "OPENAI_API_KEY", "BASH_FUNC_helper%%"}
+    forbidden = {"GITHUB_TOKEN", "OPENAI_API_KEY", "OMNIGENT_API_KEY", "OMNIGENT_SERVICE_TOKEN"}
+    assert not names & {*forbidden, "BASH_FUNC_helper%%"}
     assert not any("tok-secret" in part for part in argv)
     for path in tmp_path.rglob("*"):
         if path.is_file():
@@ -699,3 +702,23 @@ def test_a_detached_purge_logs_outside_the_home_it_deletes(system, tmp_path) -> 
     log = Path(env["OMNIGENT_DOGFOOD_LOG"])
     assert system.config.home not in log.parents
     assert log.parent == system.config.home.parent
+
+
+def test_setup_keeps_the_omnigent_names_the_host_keeps() -> None:
+    from omnigent.host import connect, identity_env
+
+    host_kept = {
+        name for name in connect._RUNNER_ENV_ALLOWLIST if name.startswith("OMNIGENT_")
+    } | {
+        identity_env.HOST_ID_ENV_VAR,
+        identity_env.HOST_NAME_ENV_VAR,
+        identity_env.HOST_TOKEN_ENV_VAR,
+    }
+    host_prefixes = {
+        prefix
+        for prefix in connect._RUNNER_ENV_ALLOWLIST_PREFIXES
+        if prefix.startswith("OMNIGENT_")
+    }
+
+    assert host_kept == dogfood.HOST_KEPT_OMNIGENT_NAMES
+    assert set(dogfood.HOST_KEPT_OMNIGENT_PREFIXES) == host_prefixes

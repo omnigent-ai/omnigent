@@ -59,9 +59,11 @@ turn can finish instead of holding up the drain. Setup checks its inputs before 
 detaches, so refusals still show up where you ran it.
 
 Setup passes `omnigent host enable` only the variables it can keep in the host
-unit: the allowlist below, `DATABRICKS_*`, `OMNIGENT_*`, and the names listed in
-`OMNIGENT_RUNNER_ENV_PASSTHROUGH`. Other provider keys reach the host only if you
-name them in `OMNIGENT_DOGFOOD_PASS_ENV` when you run setup. Variables whose names
+unit: the allowlist below, `DATABRICKS_*`, the `OMNIGENT_*` names the host's own
+runner allowlist and identity use (plus `OMNIGENT_OTEL_*`), and the names listed in
+`OMNIGENT_RUNNER_ENV_PASSTHROUGH`. Other `OMNIGENT_*` variables and provider keys
+reach the host only if you name them in `OMNIGENT_DOGFOOD_PASS_ENV` when you run
+setup. Variables whose names
 aren't valid identifiers, such as exported shell functions, are skipped. Updates
 and rollbacks don't rewrite the unit: its ExecStart goes through `current`, so they
 only restart it and keep the environment setup installed. Run setup again to change

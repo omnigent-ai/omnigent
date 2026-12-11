@@ -87,6 +87,59 @@ DETACH_ENV_NAMES = frozenset(
 )
 DETACH_ENV_PREFIXES = ("XDG_", "LC_", "OMNIGENT_DOGFOOD_")
 LAUNCHD_UNLOAD_TIMEOUT_S = 10.0
+# The OMNIGENT_* names `omnigent host enable` keeps in a remote host's unit: the host's
+# runner allowlist plus its identity variables. A test keeps this in step with the host.
+HOST_KEPT_OMNIGENT_NAMES = frozenset(
+    {
+        "OMNIGENT_ACP_ENV_UNSET",
+        "OMNIGENT_AUTH_ENABLED",
+        "OMNIGENT_AUTH_PROVIDER",
+        "OMNIGENT_BACKGROUND_TITLE_CLAUDE_MODEL",
+        "OMNIGENT_CHROME_BROWSER_CDP_URL",
+        "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
+        "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        "OMNIGENT_CLAUDE_CODE_ENTRYPOINT",
+        "OMNIGENT_CLAUDE_LAUNCHER",
+        "OMNIGENT_CLAUDE_PATH",
+        "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
+        "OMNIGENT_CODEX_PATH",
+        "OMNIGENT_CONFIG_HOME",
+        "OMNIGENT_DATABRICKS_EXTRA_HEADERS",
+        "OMNIGENT_DATABRICKS_ORG_PIN",
+        "OMNIGENT_DATA_DIR",
+        "OMNIGENT_DEBUG_LOG_CLIENT_ID",
+        "OMNIGENT_DEBUG_LOG_CLIENT_SECRET",
+        "OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND",
+        "OMNIGENT_DEBUG_LOG_ENDPOINT",
+        "OMNIGENT_DEBUG_LOG_WORKSPACE_URL",
+        "OMNIGENT_DISABLE_KEYRING",
+        "OMNIGENT_FEATURES",
+        "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
+        "OMNIGENT_HARNESS_STDERR_ENABLED",
+        "OMNIGENT_HOST_ID",
+        "OMNIGENT_HOST_NAME",
+        "OMNIGENT_HOST_SANDBOX_BACKEND",
+        "OMNIGENT_HOST_SLICE_KEY_ENABLED",
+        "OMNIGENT_HOST_TOKEN",
+        "OMNIGENT_LOG_LEVEL",
+        "OMNIGENT_LOG_TO_STDERR",
+        "OMNIGENT_LOG_TTY_FD",
+        "OMNIGENT_MCP_AUTH_STATUS_FILE",
+        "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
+        "OMNIGENT_PI_ENV_UNSET",
+        "OMNIGENT_PI_PATH",
+        "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
+        "OMNIGENT_PROXY_BEARER_FILE",
+        "OMNIGENT_PROXY_BEARER_SERVER_URL",
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH",
+        "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        "OMNIGENT_TELEMETRY_ENABLED",
+        "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        "OMNIGENT_TUNNEL_AUTH_RETRY_BASE_S",
+        "OMNIGENT_WRAPPER_COMMAND",
+    }
+)
+HOST_KEPT_OMNIGENT_PREFIXES = ("OMNIGENT_OTEL_",)
 
 
 class DogfoodError(RuntimeError):
@@ -1187,15 +1240,17 @@ def detach_environment(config: Config, environ: Mapping[str, str]) -> dict[str, 
 def setup_environment(config: Config, environ: Mapping[str, str]) -> dict[str, str]:
     """What a detached setup inherits: the allowlist plus names `host enable` can keep.
 
-    That is ``DATABRICKS_*``, ``OMNIGENT_*`` and the names listed in
-    ``OMNIGENT_RUNNER_ENV_PASSTHROUGH``; other provider keys need ``OMNIGENT_DOGFOOD_PASS_ENV``.
+    That is ``DATABRICKS_*``, the listed ``OMNIGENT_*`` names, and the names in
+    ``OMNIGENT_RUNNER_ENV_PASSTHROUGH``; anything else needs ``OMNIGENT_DOGFOOD_PASS_ENV``.
     """
     caller = caller_environment(environ)
     forwarded = {name.strip() for name in caller.get(RUNNER_PASSTHROUGH_ENV, "").split(",")}
     kept = {
         key: value
         for key, value in caller.items()
-        if key.startswith(("DATABRICKS_", "OMNIGENT_")) or key in forwarded
+        if key.startswith(("DATABRICKS_", *HOST_KEPT_OMNIGENT_PREFIXES))
+        or key in HOST_KEPT_OMNIGENT_NAMES
+        or key in forwarded
     }
     return {**detach_environment(config, environ), **kept}
 
