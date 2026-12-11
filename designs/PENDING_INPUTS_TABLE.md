@@ -235,19 +235,23 @@ never to decide a claim. A stale or missing index row can therefore make a
 worker visit a session for nothing, or later than it should. It can't make an
 input deliver twice.
 
-Lock order is the same for every writer: the conversation row
-(`_lock_conversation`), then the item row, then the index row. Two paths
-differ, and both stay consistent with it:
+Lock order is the same for every writer: conversation row(s)
+(`_lock_conversation`), then item rows, then index rows. Two paths need a
+change to follow it:
 
-- `delete_conversation` takes no conversation lock today. It deletes the
-  subtree's items, then their index rows, in one transaction. Item before
-  index still matches the order above.
-- The reconcile job (below) takes the conversation lock before it touches
-  either table.
+- `delete_conversation` today deletes the subtree's items before it deletes,
+  and so locks, their conversation rows. A transition locks the conversation
+  first and then the item, so the two can already wait on each other. With
+  index writes on, deletion first locks the subtree's conversation rows,
+  sorted by id. It then deletes items, index rows, labels and conversations,
+  in that order. Every other writer locks a single conversation, so sorted
+  locking can't form a cycle with them.
+- The reconcile job (below) locks the conversation before it touches either
+  table.
 
 | Operation | Today, in one transaction | Added to the same transaction |
 | --- | --- | --- |
-| `append` with new pending items | Insert items | Insert index rows in the same `executemany` batch. The cap check counts index rows. |
+| `append` with new pending items | Insert items | Insert index rows in the same `executemany` batch. The cap check keeps counting items. |
 | `append` with `replaces_pending_id` | Delete the pending item, insert its replacement | Delete the index row |
 | `transition_pending_input` | `get_item` outside the lock, then lock and update the item | Lock. Take `item_created_at` from the index row, or from a narrow item select when the row is missing. Conditional `UPDATE conversation_items SET status = :new WHERE <full pk> AND status = :expected`. On `rowcount = 1`, upsert the index row with the new status. No read outside the lock and no payload decode. `status=None` deletes both rows. |
 | `settle_pending_inputs` | Lock, read items, delete unsent items when cancelling, write the label | Unchanged item read, which decides the result. Delete the index rows of deleted items and of any orphans. |
@@ -353,14 +357,21 @@ Schema and code ship separately, in this order:
    against the item, then upserts the index row from the result, which also
    covers inputs saved before writes were on. While the flag is off, the
    store adds no statements.
-3. **Reconcile.** A resumable job pages conversations that have pending
-   items. It finds them by `conversation_id IN (...) AND response_id =
-   "pending_input"` through the response-id index. For each conversation it
-   takes the conversation lock, reads `id`, `status` and `created_at` of its
-   pending items, and makes the index match:
+3. **Reconcile.** A resumable job pages the union of two sets of
+   conversation ids:
+   - conversations with pending items, found by `conversation_id IN (...)
+     AND response_id = "pending_input"` through the response-id index
+   - conversations with index rows
+
+   For each conversation it takes the conversation lock, reads `id`,
+   `status`, `created_at` and `position` of its pending items, and makes the
+   index match:
    - insert missing rows
-   - overwrite rows whose status differs
+   - overwrite rows whose status, `item_created_at` or position differs
    - delete orphans whose item is gone
+
+   An index row whose conversation no longer exists is deleted without a
+   lock, since no writer can reach it.
 
    Because it runs under the same lock as every writer, it can't race a
    claim or a receipt. It is idempotent and safe to rerun at any time. Run it
@@ -373,8 +384,11 @@ Schema and code ship separately, in this order:
    releases, each worker also runs a slow item-based sweep, one per host or
    runner every 10 minutes. It delivers anything the union missed and logs a
    mismatch counter.
-5. **Cleanup.** After releases with no mismatches, remove the sweep and both
-   flags. Claims keep checking the item status.
+5. **Cleanup.** Remove the flags once no supported version older than
+   step 2 can run, including on rollback. Remove the item-based sweep at the
+   same point, not earlier: until then, an older server that crashes between
+   its item and its label leaves an input that only the sweep can find.
+   Claims keep checking the item status.
 
 Feature-flag checks:
 
@@ -407,7 +421,7 @@ Feature-flag checks:
 | Orphan index row (item gone) | A worker visits a session with nothing to do | Settlement and the reconcile delete it |
 | Index status differs from the item (an older server's transition, or writes turned off) | At most a needless or delayed visit. Claims check the item, so no duplicate delivery. | Transitions upsert from the item. Reconcile before reads return. |
 | Transaction fails or retries (for example a CockroachDB `40001`) | Item and index row commit or roll back together | Values precomputed before the transaction, as `append` does for items |
-| Deadlock between writers | None expected | One lock order: conversation, item, index. `delete_conversation` deletes items before index rows. The reconcile takes the conversation lock first. |
+| Deadlock between writers | None expected | One lock order: conversation, item, index. `delete_conversation` locks its subtree's conversations, sorted by id, before deleting. The reconcile locks the conversation first. |
 | Index placed on the metadata database by mistake | Item and index can't share a transaction | The table belongs to `ConversationBase`. A schema test asserts it. |
 | Write volume | About three index writes per input over its lifetime | Small table and indexes. The status index changes once per transition. |
 | `failed` rows accumulate | Index grows with undelivered bubbles, as items do today | The status filter keeps them out of worker probes. Retention is unchanged. |
@@ -425,7 +439,10 @@ Feature-flag checks:
   claim, a receipt and `delete_conversation`.
 - Mixed-version tests: an input written and claimed with index writes off
   is still discovered through its label and is never claimed twice once
-  reads are on.
+  reads are on. An input saved with no index row and no label (the crash
+  window) is found by the sweep.
+- Lock-order tests: `delete_conversation` concurrent with a transition and
+  with the reconcile on the same conversation, on PostgreSQL and MySQL.
 - Query-count tests for one idle host-worker page and one idle runner-worker
   page, extending the existing worker tests.
 - Flag tests: writes off adds no statements, reads off reads items, and
