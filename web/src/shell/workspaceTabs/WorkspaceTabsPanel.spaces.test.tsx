@@ -14,6 +14,7 @@ import {
   resetSpaceRailRequests,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
+import { useNavigate } from "@/lib/routing";
 import { PINNED_WORKSPACE_TABS_STORAGE_KEY } from "@/lib/workspaceTabPreferences";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -513,18 +514,62 @@ describe("space tabs in the tabs sidebar", () => {
 
   it("doesn't show a space again that the session stops showing as it fills the screen", async () => {
     const { queryClient } = renderFullScreen();
-    // The list drops Board in the render that also brings the URL naming it full screen.
+    // Board fills the screen and the panel writes the URL naming it; the list drops Board before
+    // that URL lands, so both reach the panel in the same render.
+    let locationWhenDropped: string | null = null;
     const unsubscribe = useSpaceRailRequest.subscribe((state) => {
       if (state.fullScreenSpaceId !== "board") return;
       unsubscribe();
+      locationWhenDropped = screen.getByLabelText("location").textContent;
       shown = [];
       queryClient.setQueryData(sessionSpacesKey(SESSION), []);
     });
-    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
-    await waitFor(() => expect(fullScreenShown()).toHaveTextContent("false"));
-    await settle();
+    try {
+      await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+      await waitFor(() => expect(fullScreenShown()).toHaveTextContent("false"));
+      await settle();
+    } finally {
+      unsubscribe();
+    }
+    expect(locationWhenDropped).toBe(`/c/${SESSION}`);
     expect(linkSpaceToSession).not.toHaveBeenCalled();
     expect(spaceTabsInStore()).toHaveLength(0);
+    // The URL no longer names the gone space, so a reload or Back doesn't show it again.
+    expect(screen.getByLabelText("location").textContent).toBe(`/c/${SESSION}`);
+  });
+
+  it("shows a hidden space again when a later link names it full screen", async () => {
+    let navigate: ReturnType<typeof useNavigate> | null = null;
+    function NavigateProbe() {
+      navigate = useNavigate();
+      return null;
+    }
+    const { queryClient } = renderWithSpaces(
+      <>
+        <FullScreenPanel {...panelProps()} />
+        <NavigateProbe />
+      </>,
+      { path: `/c/${SESSION}` },
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("location").textContent).toBe(`/c/${SESSION}?space=board`),
+    );
+    // Board is hidden elsewhere; its tab and its URL go.
+    shown = [];
+    await act(() => queryClient.invalidateQueries());
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location").textContent).toBe(`/c/${SESSION}`),
+    );
+    expect(linkSpaceToSession).not.toHaveBeenCalled();
+    // A link to the URL the panel wrote before is still a link, and shows the space again.
+    act(() => navigate!(`/c/${SESSION}?space=board`));
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("board", SESSION, true, {
+        handlesActions: false,
+      }),
+    );
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
   });
 
   it("keeps full screen when another space's tab takes a closed one's place", async () => {
