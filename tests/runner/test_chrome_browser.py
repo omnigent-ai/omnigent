@@ -952,6 +952,9 @@ async def test_a_quality_restart_that_fails_is_retried(
     with caplog.at_level(logging.WARNING, logger=chrome_browser.__name__):
         chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
         await poll_until_async(lambda: "retrying" in caplog.text, timeout_s=2)
+        # The first retry fails the same way, and the retries carry on.
+        await clock.advance()
+        await poll_until_async(lambda: "retry 1 failed" in caplog.text, timeout_s=2)
         chrome.refused = set()
         chrome.lost_replies = set()
         # Only the background retry recovers it; the viewer doesn't resize.
