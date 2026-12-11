@@ -39,6 +39,7 @@ const CardStatusContext = createContext({
   enabled: false,
   viewerId: null as string | null,
   projectId: "",
+  canEdit: false,
 });
 const CardStatusClock = createContext(0);
 export const useCardStatus = () => useContext(CardStatusContext);
@@ -48,11 +49,14 @@ export function CardStatusProvider({
   projectId,
   enabled,
   visible,
+  canEdit = false,
   children,
 }: {
   projectId: string;
   enabled: boolean;
   visible: boolean;
+  /** The viewer's board edit permission; a viewer who can't edit can't post a Wake comment. */
+  canEdit?: boolean;
   children: ReactNode;
 }) {
   const client = useQueryClient();
@@ -87,7 +91,10 @@ export function CardStatusProvider({
       document.removeEventListener("visibilitychange", tick);
     };
   }, [client, projectId, enabled, visible]);
-  const value = useMemo(() => ({ enabled, viewerId, projectId }), [enabled, viewerId, projectId]);
+  const value = useMemo(
+    () => ({ enabled, viewerId, projectId, canEdit }),
+    [enabled, viewerId, projectId, canEdit],
+  );
   return (
     <CardStatusContext.Provider value={value}>
       <CardStatusClock.Provider value={now}>{children}</CardStatusClock.Provider>
@@ -193,21 +200,25 @@ export function TicketCardStall({
   ticketId: string;
   status: TicketCardStatus | null | undefined;
 }) {
-  const { enabled, projectId } = useCardStatus();
+  const { enabled, projectId, canEdit } = useCardStatus();
   const now = useContext(CardStatusClock);
   const idleFor = enabled ? stalledFor(status, now) : null;
   if (idleFor === null) return null;
-  return <StalledNote projectId={projectId} ticketId={ticketId} idleFor={idleFor} />;
+  return (
+    <StalledNote projectId={projectId} ticketId={ticketId} idleFor={idleFor} canEdit={canEdit} />
+  );
 }
 
 function StalledNote({
   projectId,
   ticketId,
   idleFor,
+  canEdit,
 }: {
   projectId: string;
   ticketId: string;
   idleFor: string;
+  canEdit: boolean;
 }) {
   const queryClient = useQueryClient();
   const identities = useFactoryIdentities(projectId);
@@ -224,7 +235,8 @@ function StalledNote({
       commentOnTicket(
         projectId,
         ticketId,
-        `@${name} Wake from the board: this ticket has had no one on it for ${idleFor}. ` +
+        // The router's name stands alone on its line, so the mention can't run into prose.
+        `@${name}\nWake from the board: this ticket has had no one on it for ${idleFor}. ` +
           "Please find out why and get it moving.",
       ),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) }),
@@ -246,19 +258,21 @@ function StalledNote({
         <Button
           size="sm"
           variant="outline"
-          disabled={!mentionable || wake.isPending}
+          disabled={!canEdit || !mentionable || wake.isPending}
           title={
-            routerName === null
-              ? "Loading the project's router"
-              : mentionable
-                ? `Ask ${who} to find out why and get this moving`
-                : "This router's name has a backtick, so a comment can't mention it"
+            !canEdit
+              ? "You can view this board but not comment on it"
+              : routerName === null
+                ? "Loading the project's router"
+                : mentionable
+                  ? `Ask ${who} to find out why and get this moving`
+                  : "This router's name has a backtick, so a comment can't mention it"
           }
           onClick={(event) => {
             // The card is a link; the button must not also open the ticket.
             event.preventDefault();
             event.stopPropagation();
-            if (sent.current || routerName === null || !mentionable) return;
+            if (!canEdit || sent.current || routerName === null || !mentionable) return;
             sent.current = true;
             wake.mutate(routerName);
           }}
