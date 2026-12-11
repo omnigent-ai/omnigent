@@ -309,12 +309,16 @@ def test_saved_inputs_racing_settlement_always_keep_the_label(db_uri, monkeypatc
     session_id = settler.create_conversation().id
     holder = settler if first == "settle" else saver
     entered, contended, release = threading.Event(), threading.Event(), threading.Event()
-    lock = holder._lock_conversation
 
-    def held_lock(transaction, conversation_id):
-        lock(transaction, conversation_id)
-        entered.set()
-        assert release.wait(10)
+    def hold_after(lock):
+        def held(*args, **kwargs):
+            locked = lock(*args, **kwargs)
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(10)
+            return locked
+
+        return held
 
     def observe_lock_attempt(_conn, _cursor, statement, *_args):
         statement = statement.upper()
@@ -331,7 +335,9 @@ def test_saved_inputs_racing_settlement_always_keep_the_label(db_uri, monkeypatc
         saver.append(session_id, [_input()])
 
     first_call, second_call = (settle, save) if first == "settle" else (save, settle)
-    monkeypatch.setattr(holder, "_lock_conversation", held_lock)
+    # A save locks through the combined lock-and-load read where FOR UPDATE is supported.
+    for name in ("_lock_conversation", "_lock_and_load_conversation"):
+        monkeypatch.setattr(holder, name, hold_after(getattr(holder, name)))
     event.listen(settler._conv_engine, "before_cursor_execute", observe_lock_attempt)
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
