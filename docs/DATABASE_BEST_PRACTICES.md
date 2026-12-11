@@ -107,11 +107,11 @@ row returns; otherwise page.
 previews and APIs whose current limits are small.
 
 **Required:** An `IN` list, tuple `IN`, or chain of equality `OR` branches looks
-up at most **200** keys per statement. Lists on one index multiply:
+up at most **500** keys per statement. Lists on one index multiply:
 `a IN (3 values) AND b IN (4 values)` is 12. A run-time collection
-(`col.in_(ids)`) passes only when the caller sends chunks of at most 200 (sorted
+(`col.in_(ids)`) passes only when the caller sends chunks of at most 500 (sorted
 by primary key for writes and locking reads) or the code caps the collection at
-200 before the statement; a validated cap above 200 does not pass. Use a lower
+500 before the statement; a validated cap above 500 does not pass. Use a lower
 cap for tuples on a wide composite key.
 
 **Required:** These shapes read more rows than they return. Report them when the
@@ -121,7 +121,8 @@ a statement a full unique key fixes:
 - a negative filter (`NOT IN`, `!=`, `<>`, `NOT LIKE`, `~col.in_(...)`), a
   `LIKE` that starts with a wildcard, `NOT` over a range;
 - a function or type conversion on an indexed column (`func.lower(col) == x`,
-  a string column compared with a number);
+  a string column compared with a number), unless an index on that exact
+  expression serves the filter and the order on the engines the code runs on;
 - `ORDER BY` an expression, a column outside the index, columns from more than
   one joined table, or mixed `ASC` and `DESC`;
 - an `IN` list on an index column before the `ORDER BY` columns, or a read
@@ -189,7 +190,7 @@ folds the rows into a map or set, sorts them, or only tests existence, or a
 
 **Recommended:** A new inner join names its driving table: a `LEFT JOIN` when
 the match always exists (with a test for a driving row without one), two
-bounded queries joined in Python with at most 200 keys per `IN` list, or a
+bounded queries joined in Python with at most 500 keys per `IN` list, or a
 MySQL join-order hint. A join is bounded when the driving side reads at most a
 `LIMIT` of rows or one row per key and every other table is probed by key;
 otherwise the bounded-row rule above makes it blocking. Remove a join that no
@@ -220,7 +221,7 @@ each engine. Different bound values or `IN` list lengths are one variant.
 
 **Recommended:** A write that can touch many rows runs in batches: select a page
 of primary keys in the order of the index it walks (`LIMIT n`), then write those
-rows by sorted key, repeating the predicate, until a batch is short. An
+rows by key, repeating the predicate, until a batch is short. An
 `UPDATE`'s `WHERE` excludes rows it already changed. Commit per batch when a
 partial run is safe; otherwise say how a partial run is handled. PostgreSQL and
 default SQLite builds have no `UPDATE`/`DELETE ... LIMIT`, so use the key-page
@@ -235,14 +236,18 @@ Upsert with the dialect's construct in batches of 100 to 200 rows when writers
 overlap.
 
 **Recommended:** A transaction that writes several rows takes their locks in one
-order on every path: one
-`select(...).where(key.in_(sorted_chunk)).order_by(key).with_for_update()`, one
-multi-row statement, or writes in sorted key order. On MySQL `REPEATABLE READ`,
+order on every path: lock them first with one
+`select(...).where(key.in_(sorted_chunk)).order_by(key).with_for_update()`, or
+issue one single-row write per key in sorted key order. A single `UPDATE` or
+`DELETE ... WHERE key IN (sorted ids)` does not fix the order: the engine
+chooses the row order, so sorting the list alone does not prevent deadlocks. On MySQL `REPEATABLE READ`,
 locking a missing key takes a gap lock, so two transactions that lock and then
 insert the same missing key deadlock; use one upsert. Do not send concurrent
-writes for one key. The managed session helpers retry MySQL deadlocks and
-CockroachDB serialization failures; retry the whole transaction, not one
-statement.
+writes for one key. Plain managed sessions do not retry. Run a transaction that
+can deadlock through `run_write_transaction` (`omnigent/db/utils.py`), which
+replays the whole callback on MySQL deadlocks and CockroachDB serialization
+failures; the callback holds database work only, with side effects after it
+returns.
 
 **Required:** A new or changed `with_for_update()` in a transaction that writes
 nothing after it (autocommit included) does nothing; remove it. Do not set
@@ -354,7 +359,9 @@ partial-index predicates, ordering, and collation.
 **Required:** Do not add descending index parts (`col.desc()` in `Index`). Use an
 ascending index read backward. For an `ORDER BY` that mixes directions, store a
 negated column (`neg_created_at`, written with `created_at`) and index it
-ascending, or sort a bounded page in Python.
+ascending, or read the whole capped set and sort it in Python (see "Small
+bounded set" under [Fix patterns](#fix-patterns)); sorting one page of an
+ascending read does not give the rows a mixed-direction page would.
 
 **Required:** Do not reorder, remove, or insert columns of an existing index
 (drop and recreate it under the same name with different columns). Add the new
@@ -598,25 +605,27 @@ engine that rows examined stay near rows returned on a deep page.
   table's `WHERE` and move the other filter into the aggregate,
   `func.sum(case((condition, col)))`; detect truncation when `COUNT(*)` of the
   derived table reaches its `LIMIT`.
-- **Chunked keys.** `for chunk in itertools.batched(sorted(ids), 200):`.
-- **Batched write by key.**
+- **Chunked keys.** `for chunk in itertools.batched(sorted(ids), 500):`.
+- **Batched write by key.** One transaction per batch, so locks are released
+  between batches and a stopped run resumes where it left off:
 
   ```python
   while True:
-      ids = session.scalars(
-          select(SqlEvent.id)
-          .where(SqlEvent.workspace_id == workspace_id, SqlEvent.expires_at < cutoff)
-          .order_by(SqlEvent.expires_at, SqlEvent.id)
-          .limit(200)
-      ).all()
-      if ids:
-          session.execute(
-              delete(SqlEvent).where(
-                  SqlEvent.workspace_id == workspace_id,
-                  SqlEvent.id.in_(sorted(ids)),
-                  SqlEvent.expires_at < cutoff,
+      with self._session("purge_expired_events") as session:
+          ids = session.scalars(
+              select(SqlEvent.id)
+              .where(SqlEvent.workspace_id == workspace_id, SqlEvent.expires_at < cutoff)
+              .order_by(SqlEvent.expires_at, SqlEvent.id)
+              .limit(200)
+          ).all()
+          if ids:
+              session.execute(
+                  delete(SqlEvent).where(
+                      SqlEvent.workspace_id == workspace_id,
+                      SqlEvent.id.in_(ids),
+                      SqlEvent.expires_at < cutoff,
+                  )
               )
-          )
       if len(ids) < 200:
           break
   ```
@@ -629,7 +638,8 @@ engine that rows examined stay near rows returned on a deep page.
 - **Lock in key order.** Lock with one
   `select(...).where(key.in_(sorted_chunk)).order_by(key).with_for_update()`,
   then write. A batch that walks a secondary index while other paths write by
-  primary key reads its keys without a lock first, then writes by sorted key.
+  primary key reads its keys without a lock first, then locks them with that
+  ordered read before writing.
 - **Batch jobs.** Read work keys ordered by primary key, split them into batches
   of at most 1,000 rows, and run a fixed number of batches at a time.
 - **Parent with unbounded children.** Mark the parent deleted by primary key and
