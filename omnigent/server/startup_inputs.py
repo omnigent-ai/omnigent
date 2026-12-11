@@ -1264,12 +1264,18 @@ class ManagedStartupInputs:
                     deliver, hold_end = self._next_input(app, session_id, conv, items)
                     if deliver is not None and deliver.id != input_id:
                         input_id = deliver.id
-                        attempts = 0
+                        # Released past an unconfirmed input, the backoff keeps climbing.
+                        if not any(
+                            item.status == "incomplete" for item in items[: items.index(deliver)]
+                        ):
+                            attempts = 0
                     if deliver is not None and (wait := self._closed_retry_wait(key)):
                         delay = wait
                     elif deliver is not None and key not in self._deliveries:
                         await self._deliver(app, session_id, deliver, label_keys=label_keys)
                         delay = self._closed_retry_wait(key) or None
+                        # The next input may go out when this submission's hold ends.
+                        hold_end = self._hold_end(app, conv, deliver)
                     else:
                         # Held back by a submitted input awaiting its receipt, or being delivered.
                         base_seconds = 0.5
@@ -1755,11 +1761,10 @@ class ManagedStartupInputs:
         """
         The saved input to deliver now, else when the submitted one holding the rest ends.
 
-        A message nobody typed goes after the others; each kind keeps its order. A
-        submitted input awaiting its echo holds back the inputs behind it until its hold
-        ends, after which they go out while its receipt watch carries on.
+        Inputs go out strictly in saved order, so a restart rebuilds receipts in the order
+        they were sent. A submitted input awaiting its echo holds back the inputs behind it
+        until its hold ends, after which they go out while its receipt watch carries on.
         """
-        first_automatic: ConversationItem | None = None
         for item in items:
             if item.status == "failed":
                 continue
@@ -1768,10 +1773,8 @@ class ManagedStartupInputs:
                 if (hold_end := self._hold_end(app, conv, item)) is not None:
                     return None, hold_end
                 continue
-            if automatic_kind(item, session_id) is None:
-                return item, None
-            first_automatic = first_automatic or item
-        return first_automatic, None
+            return item, None
+        return None, None
 
     def _hold_end(self, app: Any, conv: Conversation, item: ConversationItem) -> float | None:
         """When a submitted input awaiting its echo stops holding back the inputs behind it."""
