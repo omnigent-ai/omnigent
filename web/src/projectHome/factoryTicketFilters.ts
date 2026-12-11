@@ -71,3 +71,20 @@ export function readSavedTicketFilters(storageKey: string | null): TicketFilters
 export function writeSavedTicketFilters(storageKey: string | null, filters: TicketFilters): void {
   if (storageKey !== null) writeJson(storageKey, filters);
 }
+
+/** The canonical filter parameters of *search*, so comparisons ignore every other parameter. */
+export function ticketFilterSearch(search: URLSearchParams): string {
+  return withTicketFilters(new URLSearchParams(), ticketFiltersFromSearch(search)).toString();
+}
+
+/** Whether an explicit choice still stands at *entryKey*, for a request made at *generation*. */
+export function isExplicitNow(
+  explicit: { generation: number; search: string; from: string; to: string | null } | null,
+  generation: number,
+  entryKey: string,
+  search: URLSearchParams,
+): boolean {
+  if (explicit === null || explicit.generation !== generation) return false;
+  if (explicit.to === null) return entryKey === explicit.from;
+  return entryKey === explicit.to && ticketFilterSearch(search) === explicit.search;
+}
