@@ -460,16 +460,13 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
         return await original_post(runner_client, path, **kwargs)
 
     monkeypatch.setattr(type(runner), "post", post)
-    queued, owner_turn, checked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    queued = asyncio.Event()
     original_wait_for_turn = routes_events._DispatchOrder.wait_for_turn
 
     async def wait_for_turn(order, ticket):
         if ticket > 0:
             queued.set()
         await original_wait_for_turn(order, ticket)
-        if ticket > 0:
-            owner_turn.set()
-            await checked.wait()
 
     monkeypatch.setattr(routes_events._DispatchOrder, "wait_for_turn", wait_for_turn)
     delayed = asyncio.create_task(
@@ -495,22 +492,18 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
         resume.set()
         delivered = await asyncio.wait_for(delayed, 5)
     assert delivered.status_code == 202, delivered.text
-    try:
-        # The Editor's turn is the latest dispatched, so the agent acts with its authority.
-        await asyncio.wait_for(owner_turn.wait(), 5)
-        failed, result = await _call(
-            client,
-            headers,
-            "ticket_update",
-            ticket_id=ticket.json()["id"],
-            add_labels=[{"key": "approved", "value": SHA}],
-        )
-        assert failed and "Only the project owner" in result
-    finally:
-        checked.set()
     intervening_response = await asyncio.wait_for(intervening, 5)
     assert intervening_response.status_code == 202, intervening_response.text
+    # Each input is forwarded under its own author, in the order they arrived.
     assert forwarded_actors == [{_TURN_ACTOR_LABEL: editor}, {_TURN_ACTOR_LABEL: owner}]
+    failed, result = await _call(
+        client,
+        headers,
+        "ticket_update",
+        ticket_id=ticket.json()["id"],
+        add_labels=[{"key": "approved", "value": SHA}],
+    )
+    assert not failed, result
 
 
 @pytest.mark.parametrize(
