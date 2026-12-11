@@ -309,11 +309,16 @@ async def test_sibling_create_precheck_adds_only_its_own_reads(
     body = {"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": created.json()["id"]}
     executed, in_check = _record_precheck_scope(monkeypatch)
 
+    commits: list[bool] = []
+
     def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
         if not statement.lstrip().upper().startswith("PRAGMA"):
             executed.append((statement, current_query_name(), getattr(in_check, "on", False)))
 
-    async def create(precheck: bool) -> list[tuple[str, str | None, bool]]:
+    def record_commit(_conn: object) -> None:
+        commits.append(getattr(in_check, "on", False))
+
+    async def create(precheck: bool) -> tuple[list[tuple[str, str | None, bool]], list[bool]]:
         project_create_app.state.feature_flags = resolve_feature_flags(
             {
                 "OMNIGENT_FEATURES": "sibling_room_precheck"
@@ -322,20 +327,24 @@ async def test_sibling_create_precheck_adds_only_its_own_reads(
             }
         )
         executed.clear()
+        commits.clear()
         engine = get_or_create_engine(db_uri)
         sa.event.listen(engine, "before_cursor_execute", record)
+        sa.event.listen(engine, "commit", record_commit)
         try:
             response = await client.post("/v1/sessions", json=body, headers=_headers())
         finally:
             sa.event.remove(engine, "before_cursor_execute", record)
+            sa.event.remove(engine, "commit", record_commit)
         assert response.status_code == 201, response.text
-        return list(executed)
+        return list(executed), list(commits)
 
     await create(precheck=False)  # warm caches the first sibling create fills
-    off = await create(precheck=False)
-    on = await create(precheck=True)
-    off_again = await create(precheck=False)
+    off, off_commits = await create(precheck=False)
+    on, on_commits = await create(precheck=True)
+    off_again, _ = await create(precheck=False)
     assert len(off) == len(off_again)
+    assert off_commits, "the create commits its session"
     precheck = [statement for statement, _, scoped in on if scoped]
     assert len(precheck) == 3, precheck
     assert not [statement for statement in precheck if is_write_statement(statement)]
@@ -344,9 +353,9 @@ async def test_sibling_create_precheck_adds_only_its_own_reads(
     assert len(writes) == len(
         [statement for statement, _, _ in off if is_write_statement(statement)]
     )
-    assert not [
-        statement for statement, _, scoped in on if scoped and statement.upper() == "COMMIT"
-    ]
+    # The precheck commits nothing, and the create commits as often as without it.
+    assert not any(on_commits), on_commits
+    assert len(on_commits) == len(off_commits), (on_commits, off_commits)
 
 
 async def test_explicit_values_are_not_overridden(

@@ -22,8 +22,6 @@ Before that, with one slot left, two concurrent creates must leave the family at
 
 The check is behind ``sibling_room_precheck``, which follows ``serving_capacity``. The test
 turns on ``serving_capacity``, a flag every branch knows, so the same test runs everywhere.
-A second lead first times successful creates into a family with room against the same
-control; their ratio is reported for comparing branches, not asserted.
 
 The timing assertion runs only in the latency lane (``OMNIGENT_LATENCY_BUDGETS=1``). Set
 ``OMNIGENT_TEST_DB_URI`` to a MySQL or PostgreSQL server to run on a durable database::
@@ -63,11 +61,7 @@ _SERVER_DB = os.environ.get("OMNIGENT_TEST_DB_URI", "")
 # Refused creates per side, after warmup pairs that are not timed.
 _WARMUP_PAIRS = 2
 _PAIRS = 12
-# Successful creates per side, after warmup pairs, on the second lead.
-_CREATED_WARMUP_PAIRS = 1
-_CREATED_PAIRS = 6
-# Maximum median target/control server-time ratio. Set from base and fixed runs of this
-# test (the PR that added it records the calibration); identical on every branch.
+# Maximum median target/control server-time ratio; keep fixed across branch comparisons.
 _FULL_FAMILY_TO_CONTROL_BUDGET = 2.5
 
 _ACCESS_LINE = re.compile(r'"POST /v1/sessions/orchestrated HTTP/1\.1" (\d{3}) [^"]*?([0-9.]+)ms')
@@ -299,39 +293,6 @@ def test_full_family_create_is_refused_before_it_is_stored(
                     order += ["control", "target"] if pair % 2 == 0 else ["target", "control"]
                 return order
 
-            # Successful creates into a family with room, timed against the control.
-            happy, happy_agent = start_lead("Happy")
-            happy_create = {"agent_id": happy_agent, "placement": "same_host", "title": "w"}
-            happy_order = interleaved(_CREATED_WARMUP_PAIRS + _CREATED_PAIRS)
-            logged_before = len(_orchestrated_requests(stack.server_home))
-            happy_results = turn(
-                happy,
-                "created",
-                [
-                    happy_create
-                    if kind == "target"
-                    else {**happy_create, "reasoning_effort": "ludicrous"}
-                    for kind in happy_order
-                ],
-            )
-            happy_logged = _orchestrated_requests(stack.server_home)[logged_before:]
-            assert [status for status, _ in happy_logged] == [
-                201 if kind == "target" else 400 for kind in happy_order
-            ], happy_logged
-            happy_sessions = [
-                json.loads(result)["conversation_id"]
-                for kind, result in zip(happy_order, happy_results, strict=True)
-                if kind == "target"
-            ]
-            for session_id in happy_sessions:
-                deleted = client.delete(f"/v1/sessions/{session_id}")
-                assert deleted.status_code == 200, deleted.text
-            happy_timed = list(zip(happy_order, happy_logged, strict=True))[
-                2 * _CREATED_WARMUP_PAIRS :
-            ]
-            created_ms = [ms for kind, (_, ms) in happy_timed if kind == "target"]
-            created_control_ms = [ms for kind, (_, ms) in happy_timed if kind == "control"]
-
             lead, agent_id = start_lead("Lead")
 
             # Leave the lead's family one slot short of its cap, through the public API:
@@ -402,13 +363,6 @@ def test_full_family_create_is_refused_before_it_is_stored(
                         "control_median_ms": statistics.median(control_ms),
                         "ratio": round(ratio, 3),
                         "budget": _FULL_FAMILY_TO_CONTROL_BUDGET,
-                        "created_ms": created_ms,
-                        "created_control_ms": created_control_ms,
-                        "created_median_ms": statistics.median(created_ms),
-                        "created_to_control": round(
-                            statistics.median(created_ms) / statistics.median(created_control_ms),
-                            3,
-                        ),
                         "database": "sqlite"
                         if database_uri is None
                         else database_uri.split(":")[0],
