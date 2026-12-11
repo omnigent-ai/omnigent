@@ -10,26 +10,28 @@ compression can keep the loop busy for a large share of each second, delaying
 every other request and socket message the server handles.
 
 This boots a real ``omnigent server`` on SQLite and a real runner connected over
-the runner tunnel, whose terminals are real tmux panes. Five viewers attach to
-one bash terminal through the server's attach route, each offering
-permessage-deflate the way a browser does, and the first one types a command that
-writes about 37 KB of numbered lines every 20 ms. Then five viewers that offer no
-compression relay the same command's output, as a control. The server's main
-thread (its event loop) is metered from ``/proc`` for each relay, net of its idle
-rate over the same wall time.
+the runner tunnel, whose terminals are real tmux panes. Ten viewers attach to
+one bash terminal through the server's attach route, and the first one types a
+command that prints about 37 KB of CSV rows every 20 ms, like dumping a results
+file or a query's output. That relay runs
+four times, alternating viewers that offer permessage-deflate the way a browser
+does with viewers that offer no compression. The server's main thread (its event
+loop) is metered from ``/proc`` for each relay, net of its idle rate over the same
+wall time.
 
 Correctness always runs: every viewer receives the complete output, in order and
-byte-for-byte identical across the viewers of a relay, and afterwards the owner's
-typed command still runs and echoes on every viewer.
+byte-for-byte identical across the viewers of a relay, viewers get compression
+only when they offer it, and afterwards the owner's typed command still runs and
+echoes on every viewer.
 
-The budget is on what compression adds: the loop's CPU per MB relayed to the
-compressing viewers, divided by the same for the control viewers. Both relays run
-the same workload in the same server moments apart, so host speed and load cancel
-out of the ratio. Each relay must carry at least ``MIN_BUDGET_MB``, so the budget
-never passes on a window that observed nothing. The budget is a constant,
-identical on every branch. CPU time depends on the machine, so the budget
-assertion runs only with ``OMNIGENT_CPU_BUDGETS=1``, which also raises the output
-to its full size:
+The budget is on what compression costs the loop per MB relayed. Most of the
+relay's cost is per WebSocket frame, and how tmux and the runner split the output
+into frames varies from run to run, so the plain relays' loop CPU per frame is
+subtracted from the compressing relays' CPU for their own frame count. Each relay
+must carry at least ``MIN_BUDGET_MB``, so the budget never passes on a window that
+observed nothing. The budget is a constant, identical on every branch. CPU time
+depends on the machine, so the budget assertion runs only with
+``OMNIGENT_CPU_BUDGETS=1``, which also raises the output to its full size:
 
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest \\
         tests/e2e/test_terminal_attach_fanout_loop_cpu_e2e.py -q -s -p no:randomly
@@ -73,12 +75,12 @@ pytestmark = [
 _REPO = Path(__file__).resolve().parents[2]
 _MIN_SERVER_VERSION = "0.26.0"
 FULL_LOAD = cpu_budgets_enabled()
-VIEWERS = 5
-# Each chunk is one ``seq`` of this many numbered lines (about 37 KB), written every 20 ms.
-LINES_PER_CHUNK = 5200
+VIEWERS = 10
+# Each chunk is one ``awk`` run printing this many CSV rows (about 37 KB), every 20 ms.
+ROWS_PER_CHUNK = 1500
 CHUNKS = 200 if FULL_LOAD else 40
-# Event-loop CPU per MB relayed to compressing viewers, over the same for plain viewers.
-COMPRESSION_LOOP_CPU_RATIO_BUDGET = 1.40
+# Event-loop CPU per MB that compressing every viewer's copy adds, net of per-frame cost.
+COMPRESSION_LOOP_CPU_BUDGET_MS_PER_MB = 40.0
 MIN_BUDGET_MB = 30.0
 # Idle time with no new output that ends a viewer's settle wait.
 _SETTLE_QUIET_S = 1.0
@@ -167,8 +169,12 @@ class Relay:
         return self.payload_bytes / 1_048_576
 
     @property
+    def net_loop_cpu_s(self) -> float:
+        return self.loop_cpu_s - self.idle_loop_cpu_s
+
+    @property
     def loop_ms_per_mb(self) -> float:
-        return 1000 * (self.loop_cpu_s - self.idle_loop_cpu_s) / self.payload_mb
+        return 1000 * self.net_loop_cpu_s / self.payload_mb
 
     @property
     def report(self) -> dict[str, object]:
@@ -187,27 +193,41 @@ class Relay:
 
 @dataclass(frozen=True)
 class Measured:
-    """The compressing relay, its uncompressed control, and the owner's echo check."""
+    """The compressing relays, their uncompressed controls, and the owner's echo check."""
 
-    compressed: Relay
-    plain: Relay
+    compressed: list[Relay]
+    plain: list[Relay]
     echoes: list[bytes]
     echo_command: bytes
     echo_output: bytes
 
     @property
-    def ratio(self) -> float:
-        return self.compressed.loop_ms_per_mb / self.plain.loop_ms_per_mb
+    def plain_loop_ms_per_frame(self) -> float:
+        """The loop's relay cost per frame sent to a viewer, from the plain relays."""
+        return (
+            1000
+            * sum(relay.net_loop_cpu_s for relay in self.plain)
+            / sum(relay.frames for relay in self.plain)
+        )
+
+    @property
+    def compression_loop_ms_per_mb(self) -> float:
+        """What compression adds per MB: compressing relays' CPU beyond their frames' cost."""
+        cpu_ms = 1000 * sum(relay.net_loop_cpu_s for relay in self.compressed)
+        frames = sum(relay.frames for relay in self.compressed)
+        payload_mb = sum(relay.payload_mb for relay in self.compressed)
+        return (cpu_ms - frames * self.plain_loop_ms_per_frame) / payload_mb
 
     @property
     def report(self) -> dict[str, object]:
         return {
             "viewers": VIEWERS,
             "chunks": CHUNKS,
-            "compressed": self.compressed.report,
-            "plain": self.plain.report,
-            "ratio": round(self.ratio, 3),
-            "budget_ratio": COMPRESSION_LOOP_CPU_RATIO_BUDGET,
+            "compressed": [relay.report for relay in self.compressed],
+            "plain": [relay.report for relay in self.plain],
+            "plain_loop_us_per_frame": round(1000 * self.plain_loop_ms_per_frame, 1),
+            "compression_loop_ms_per_mb": round(self.compression_loop_ms_per_mb, 2),
+            "budget_ms_per_mb": COMPRESSION_LOOP_CPU_BUDGET_MS_PER_MB,
         }
 
 
@@ -264,9 +284,12 @@ async def _relay(viewers: list[_Viewer], server_pid: int) -> Relay:
     nonce = uuid.uuid4().hex[:8]
     # The marker is computed by the shell, so the typed (echoed) command can't match it.
     done = f"done-{nonce}-42".encode()
+    rows = (
+        f"awk -v s=$((i*{ROWS_PER_CHUNK})) -v n={ROWS_PER_CHUNK} 'BEGIN{{for(j=s;j<s+n;j++) "
+        f'printf "%d,%.1f,%d,%d,ok\\n", j, j*0.5, (j*7)%1000, (j*13)%97}}\''
+    )
     command = (
-        f"for i in $(seq 0 {CHUNKS - 1}); do seq $((i*{LINES_PER_CHUNK})) "
-        f"$((i*{LINES_PER_CHUNK}+{LINES_PER_CHUNK - 1})); sleep 0.02; done; "
+        f"for i in $(seq 0 {CHUNKS - 1}); do {rows}; sleep 0.02; done; "
         f"echo done-{nonce}-$((6*7))\r"
     ).encode()
     starts = [viewer.mark() for viewer in viewers]
@@ -329,19 +352,21 @@ async def _measure(base_url: str, session_id: str, terminal_id: str, server_pid:
         base_url.replace("http://", "ws://", 1)
         + f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/attach"
     )
-    viewers = await _attach(url, compression="deflate")
-    try:
-        compressed = await _relay(viewers, server_pid)
-        echoes, echo_command, echo_output = await _echo(viewers)
-    finally:
-        for viewer in viewers:
-            await viewer.close()
-    viewers = await _attach(url, compression=None)
-    try:
-        plain = await _relay(viewers, server_pid)
-    finally:
-        for viewer in viewers:
-            await viewer.close()
+    compressed: list[Relay] = []
+    plain: list[Relay] = []
+    echoes: list[bytes] = []
+    echo_command = echo_output = b""
+    # Alternate, so drift on the host weighs on both kinds of relay alike.
+    for compression in ("deflate", None, "deflate", None):
+        viewers = await _attach(url, compression=compression)
+        try:
+            relay = await _relay(viewers, server_pid)
+            (compressed if compression else plain).append(relay)
+            if not echoes:
+                echoes, echo_command, echo_output = await _echo(viewers)
+        finally:
+            for viewer in viewers:
+                await viewer.close()
     return Measured(compressed, plain, echoes, echo_command, echo_output)
 
 
@@ -380,17 +405,27 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
         shutil.rmtree(runner_tmp, ignore_errors=True)
 
 
-def _numbered_lines(stream: bytes) -> list[int]:
-    return [int(line) for line in re.findall(rb"^(\d+)\r?$", stream, flags=re.MULTILINE)]
+_CSV_ROW = re.compile(rb"^(\d+,[0-9.]+,\d+,\d+,ok)\r?$", re.MULTILINE)
+
+
+def _csv_rows(stream: bytes) -> list[bytes]:
+    return _CSV_ROW.findall(stream)
+
+
+def _expected_row(index: int) -> bytes:
+    return f"{index},{index * 0.5:.1f},{(index * 7) % 1000},{(index * 13) % 97},ok".encode()
 
 
 @pytest.mark.parametrize("relay", ["compressed", "plain"])
-def test_every_viewer_receives_the_whole_output_in_order(measured: Measured, relay: str) -> None:
-    """Each viewer gets every line, in order, and every viewer of a relay gets the same bytes."""
-    streams = getattr(measured, relay).streams
-    expected = list(range(CHUNKS * LINES_PER_CHUNK))
+@pytest.mark.parametrize("round_index", [0, 1])
+def test_every_viewer_receives_the_whole_output_in_order(
+    measured: Measured, relay: str, round_index: int
+) -> None:
+    """Each viewer gets every row, in order, and every viewer of a relay gets the same bytes."""
+    streams = getattr(measured, relay)[round_index].streams
+    expected = [_expected_row(row) for row in range(CHUNKS * ROWS_PER_CHUNK)]
     for index, stream in enumerate(streams):
-        lines = _numbered_lines(stream)
+        lines = _csv_rows(stream)
         first_gap = next(
             (
                 at
@@ -400,8 +435,8 @@ def test_every_viewer_receives_the_whole_output_in_order(measured: Measured, rel
             min(len(lines), len(expected)),
         )
         assert lines == expected, (
-            f"{relay} viewer {index} got {len(lines)} numbered lines, expected {len(expected)}; "
-            f"first mismatch at line {first_gap}"
+            f"{relay} viewer {index} got {len(lines)} CSV rows, expected {len(expected)}; "
+            f"first mismatch at row {first_gap}"
         )
     for index, stream in enumerate(streams[1:], start=1):
         assert stream == streams[0], (
@@ -412,8 +447,8 @@ def test_every_viewer_receives_the_whole_output_in_order(measured: Measured, rel
 
 def test_viewers_negotiate_compression_only_when_they_offer_it(measured: Measured) -> None:
     """Browser-like viewers get permessage-deflate; viewers that don't offer it get none."""
-    assert measured.compressed.negotiated == "permessage-deflate", measured.report
-    assert measured.plain.negotiated is None, measured.report
+    assert [relay.negotiated for relay in measured.compressed] == ["permessage-deflate"] * 2
+    assert [relay.negotiated for relay in measured.plain] == [None, None]
 
 
 def test_the_owners_keystrokes_still_echo_on_every_viewer(measured: Measured) -> None:
@@ -429,15 +464,14 @@ def test_the_owners_keystrokes_still_echo_on_every_viewer(measured: Measured) ->
 
 @requires_cpu_budgets
 def test_compressing_terminal_output_stays_within_the_loop_cpu_budget(measured: Measured) -> None:
-    """Compressing every viewer's copy adds at most the budget to the loop's relay cost."""
-    for relay in (measured.compressed, measured.plain):
+    """Compressing every viewer's copy costs the loop at most the budget per MB relayed."""
+    for relay in (*measured.compressed, *measured.plain):
         assert relay.payload_mb >= MIN_BUDGET_MB, (
             f"a relay carried only {relay.payload_mb:.1f} MB (< {MIN_BUDGET_MB}); "
             f"{json.dumps(measured.report)}"
         )
-    assert measured.ratio <= COMPRESSION_LOOP_CPU_RATIO_BUDGET, (
-        f"server event loop spent {measured.ratio:.2f}x the CPU per MB relaying terminal "
-        f"output to {VIEWERS} compressing viewers as to {VIEWERS} plain ones "
-        f"({measured.compressed.loop_ms_per_mb:.1f} vs {measured.plain.loop_ms_per_mb:.1f} ms/MB) "
-        f"> budget {COMPRESSION_LOOP_CPU_RATIO_BUDGET}x; {json.dumps(measured.report)}"
+    assert measured.compression_loop_ms_per_mb <= COMPRESSION_LOOP_CPU_BUDGET_MS_PER_MB, (
+        f"server event loop spent {measured.compression_loop_ms_per_mb:.1f} ms of CPU per MB "
+        f"compressing terminal output for {VIEWERS} viewers, beyond its per-frame relay cost, "
+        f"> budget {COMPRESSION_LOOP_CPU_BUDGET_MS_PER_MB} ms/MB; {json.dumps(measured.report)}"
     )
