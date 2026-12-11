@@ -114,3 +114,25 @@ def require_json_or_multipart_content_type(request: Request) -> None:
             "'multipart/form-data' for a bundled create."
         ),
     )
+
+
+def require_octet_stream_content_type(request: Request) -> None:
+    """Reject any request whose body isn't declared as raw bytes.
+
+    For routes that take a file's bytes as the whole body. ``application/octet-stream``
+    isn't CORS-safelisted, so a cross-site page can't send it without a preflight.
+    Rejects a missing header and every other type (``text/plain``, form-encoded,
+    multipart, JSON, ...) with ``415``; only the headers are read.
+
+    :param request: The incoming FastAPI request.
+    :raises HTTPException: ``415`` when the type isn't ``application/octet-stream``.
+    """
+    if _request_media_type(request) == "application/octet-stream":
+        return
+    raise HTTPException(
+        status_code=415,
+        detail=(
+            "Unsupported Media Type: this endpoint requires the file's bytes with "
+            "Content-Type 'application/octet-stream'."
+        ),
+    )

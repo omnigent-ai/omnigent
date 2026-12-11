@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+from anyio._backends._asyncio import CancelScope
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import (
@@ -32,10 +33,12 @@ from tests.harnesses.claude_native.forwarder._support import (
 @pytest.mark.parametrize(
     "project_available", [True, False], ids=["project-available", "project-not-found"]
 )
+@pytest.mark.parametrize("as_role", [False, True], ids=["ordinary", "role"])
 async def test_clear_hook_rotates_active_session_without_reprocessing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     project_available: bool,
+    as_role: bool,
 ) -> None:
     """
     Claude ``/clear`` creates a fresh Omnigent session and consumes the hook.
@@ -48,6 +51,15 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
     project the server reports as not found (deleted, or owned by another
     user) gets one unfiled retry and the same transaction.
     """
+    role_labels = (
+        {
+            "omnigent.project_identity_id": "identity_role",
+            "omnigent.role_approval_required": "1",
+            "omnigent.role_continuation_source": "conv_old",
+        }
+        if as_role
+        else {}
+    )
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     bridge_dir = prepare_bridge_dir(
         "conv_old",
@@ -83,9 +95,7 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
                     "labels": {
                         "omnigent.ui": "terminal",
                         BRIDGE_ID_LABEL_KEY: "bridge_shared",
-                        "omnigent.project_identity_id": "identity_role",
-                        "omnigent.role_approval_required": "1",
-                        "omnigent.role_continuation_source": "conv_old",
+                        **role_labels,
                     },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
@@ -148,9 +158,7 @@ async def test_clear_hook_rotates_active_session_without_reprocessing(
         "labels": {
             "omnigent.ui": "terminal",
             BRIDGE_ID_LABEL_KEY: "bridge_shared",
-            "omnigent.project_identity_id": "identity_role",
-            "omnigent.role_approval_required": "1",
-            "omnigent.role_continuation_source": "conv_old",
+            **role_labels,
         },
         "title": "Fix login flow",
     }
@@ -1230,6 +1238,56 @@ async def test_forwarder_backs_off_external_session_id_mirror_after_transient_fa
     assert 2 <= len(patch_times) <= 5, patch_times
     gaps = [later - earlier for earlier, later in itertools.pairwise(patch_times)]
     assert min(gaps) >= 0.25, gaps
+
+
+@pytest.mark.asyncio
+async def test_forwarder_stops_when_connect_races_with_external_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful TCP connection must not consume the forwarder's cancellation."""
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "SessionStart", "session_id": "claude-sid-cancel"},
+    )
+    server, thread, base_url, _ = _start_failing_patch_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_cancel",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0,
+        )
+    )
+    original_cancel = CancelScope.cancel
+    injected = False
+
+    def cancel(scope: CancelScope, *args: Any, **kwargs: Any) -> None:
+        nonlocal injected
+        original_cancel(scope, *args, **kwargs)
+        if not injected and scope._host_task is task and asyncio.current_task() is not task:
+            # AnyIO cancels the parent after a connection succeeds. Cancel it
+            # again before it resumes, so both requests share one exception.
+            injected = True
+            task.cancel()
+
+    monkeypatch.setattr(CancelScope, "cancel", cancel)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert injected, "The connection did not reach its cancellation scope"
+        assert task in done, "The forwarder ignored its pending cancellation"
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
 
 
 @pytest.mark.asyncio

@@ -911,7 +911,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       type: "session_superseded",
       conversationId,
       targetConversationId,
-      reason: data.reason === "rewind" ? "rewind" : "clear",
+      reason: data.reason === "rewind" || data.reason === "role_restart" ? data.reason : "clear",
     } satisfies SessionSupersededEvent;
   }
   if (eventType === "session.btw_sidechat") {
@@ -1178,6 +1178,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
           ? (exitPlanModeRaw as Record<string, unknown>)
           : null,
       fileEdit: fileEditRequestFromWire(p.file_edit),
+      ...(typeof cwd === "string" && cwd ? { cwd } : {}),
       codexCommand:
         phase === "codex_command_approval" && typeof command === "string" && command
           ? {

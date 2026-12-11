@@ -79,7 +79,9 @@ const loadingSession = vi.hoisted(() => ({ id: null as string | null }));
 const failedSession = vi.hoisted(() => ({ id: null as string | null }));
 // A conversation id whose snapshot hasn't arrived: like the real hook, it reports no session yet.
 const unfetchedSession = vi.hoisted(() => ({ id: null as string | null }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (id?: string | null) => ({
     session:
       id && (id === failedSession.id || id === unfetchedSession.id)
@@ -773,6 +775,76 @@ describe("side chat opened from a + button", () => {
   });
 });
 
+describe("typing after a click in a side chat", () => {
+  function typeKey(target: Element, character: string) {
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", { key: character, bubbles: true, cancelable: true }),
+    );
+  }
+
+  it("moves typing in the side chat's transcript into its own composer", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(<SideChatPane childId={childId} />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    // A click on transcript text focuses the nearest focusable ancestor: the side chat itself.
+    act(() => pane.focus());
+    expect(pane).toHaveFocus();
+
+    act(() => typeKey(pane, "h"));
+
+    expect(screen.getByTestId("side-chat-input")).toHaveFocus();
+  });
+
+  it("leaves keys typed with focus on nothing, and in other fields, where they are", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(
+      <>
+        <textarea data-testid="main-composer" />
+        <SideChatPane childId={childId} />
+      </>,
+    );
+
+    act(() => typeKey(document.body, "h"));
+    expect(screen.getByTestId("side-chat-input")).not.toHaveFocus();
+
+    const main = screen.getByTestId("main-composer");
+    act(() => main.focus());
+    act(() => typeKey(main, "h"));
+    expect(main).toHaveFocus();
+  });
+
+  it("leaves a full session's transcript and keys as they were", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(<SideChatPane childId={childId} fullSession />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    expect(pane).not.toHaveAttribute("tabindex");
+    expect(pane).not.toHaveClass("outline-none");
+    const input = screen.getByTestId("side-chat-input");
+    expect(input).toBeEnabled();
+    // Typed from a control in its transcript, a side chat's keys would move to its composer.
+    const control = document.createElement("button");
+    pane.firstElementChild!.append(control);
+    act(() => control.focus());
+
+    act(() => typeKey(control, "h"));
+
+    expect(control).toHaveFocus();
+    expect(input).not.toHaveFocus();
+  });
+
+  it("doesn't move typing to an input that can't take text yet", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: null, sessionStatus: "idle" });
+    renderPane(<SideChatPane childId={childId} />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    act(() => pane.focus());
+
+    act(() => typeKey(pane, "h"));
+
+    expect(screen.getByTestId("side-chat-input")).toBeDisabled();
+    expect(pane).toHaveFocus();
+  });
+});
+
 describe("side-chat selection reply", () => {
   function selectText(element: HTMLElement) {
     const range = document.createRange();
@@ -819,7 +891,7 @@ describe("side-chat selection reply", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Remove quote" })[1]);
     const selectedText = "Ask a question here without affecting the main conversation.";
     selectText(screen.getByText(selectedText));
-    fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
     fireEvent.change(tail, { target: { value: "After the added quote" } });
     act(() => mic.current!.onVoiceDiscard!());
 
@@ -855,7 +927,7 @@ describe("side-chat selection reply", () => {
     act(() => mic.current!.onTranscript("spoken addition"));
     expect(tail).toHaveValue("Tail answer spoken addition");
     selectText(screen.getByText("Ask a question here without affecting the main conversation."));
-    fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
     fireEvent.change(tail, { target: { value: "After the added quote" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Reply text before quote 1" }), {
       target: { value: "Edited earlier answer" },
@@ -989,12 +1061,12 @@ describe("side-chat selection reply", () => {
       const pane = <SideChatPane childId={childId} fullSession={fullSession} />;
       const view = renderPane(pane);
       selectText(screen.getByText("First passage"));
-      fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reply" }));
       fireEvent.change(screen.getByTestId("side-chat-input"), {
         target: { value: "First answer" },
       });
       selectText(screen.getByText("Second passage"));
-      fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reply" }));
 
       const between = screen.getByRole("textbox", { name: "Reply text before quote 2" });
       expect(between).toHaveValue("First answer");
@@ -1147,7 +1219,7 @@ describe("side-chat selection reply", () => {
     });
     renderPane(<SideChatPane childId={childId} />);
     selectText(screen.getByText("Ask a question here without affecting the main conversation."));
-    fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
 
     expect(useChatStore.getState().sideChatComposers[childId]).toEqual({
       text: "",
@@ -1162,7 +1234,7 @@ describe("side-chat selection reply", () => {
       ],
     });
     expect(screen.getByTestId("side-chat-input")).toHaveFocus();
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
     expect(useChatStore.getState().sideChatToOpen).toBeNull();
     expect(send).not.toHaveBeenCalled();
   });
@@ -1170,7 +1242,7 @@ describe("side-chat selection reply", () => {
   it("does not offer Reply in a read-only side chat", () => {
     renderPane(<SideChatPane childId={childId} readOnly />);
     selectText(screen.getByText("This side chat has ended and can’t be continued."));
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
   });
 
   it("does not offer Reply while a side chat is starting", () => {
@@ -1179,7 +1251,7 @@ describe("side-chat selection reply", () => {
     });
     renderPane(<SideChatPane childId="pending:starting" />);
     selectText(screen.getByTestId("working-indicator"));
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
   });
 });
 

@@ -51,10 +51,10 @@ class BrowserNavigateTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Open or navigate the Omnigent desktop app's embedded "
-            "browser pane to a URL. Auto-opens the pane if it isn't "
-            "open yet. Requires the Omnigent desktop window to be "
-            "running — fails cleanly otherwise. After a load settles, "
+            "Open or navigate the session's browser to a URL: the Omnigent "
+            "desktop app's embedded browser pane (opened if it isn't yet), "
+            "or the Chrome browser tab when the session's host runs one. "
+            "Fails cleanly when neither is available. After a load settles, "
             "call browser_snapshot to inspect what's on the page."
         )
 

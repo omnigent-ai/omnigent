@@ -44,6 +44,29 @@ describe("useAppCommands", () => {
     expect(navigate.mock.calls).toEqual([["/inbox"], ["/settings"]]);
   });
 
+  it("hides a transient sidebar only when jumping to Inbox or Automations", () => {
+    const onDismissTransientSidebar = vi.fn();
+    const byId = new Map(
+      renderHook(() =>
+        useAppCommands({
+          onToggleLeftSidebar: vi.fn(),
+          onToggleRightSidebar: vi.fn(),
+          rightSidebarShortcutEnabled: true,
+          onDismissTransientSidebar,
+        }),
+      ).result.current.map((command) => [command.id, command]),
+    );
+
+    byId.get("go-settings")!.run();
+    byId.get("new-chat")!.run();
+    expect(onDismissTransientSidebar).not.toHaveBeenCalled();
+
+    byId.get("go-inbox")!.run();
+    byId.get("go-tasks")!.run();
+    expect(onDismissTransientSidebar).toHaveBeenCalledTimes(2);
+    expect(navigate.mock.calls.slice(-2)).toEqual([["/inbox"], ["/tasks"]]);
+  });
+
   it("drops the workspace sidebar's chord where the route owns it", () => {
     const toggle = (enabled: boolean) =>
       commands(enabled).find((command) => command.id === "toggle-right-sidebar")!;
@@ -157,13 +180,13 @@ const HOTKEYS_WITHOUT_COMMANDS: Partial<Record<ShortcutId, string>> = {
   "composer.nextPrompt": WHERE_PRESSED,
   "composer.cyclePermissionMode": WHERE_PRESSED,
   "response.stop": WHERE_PRESSED,
+  "response.runInBackground": WHERE_PRESSED,
   "slash.previous": WHERE_PRESSED,
   "slash.next": WHERE_PRESSED,
   "slash.apply": WHERE_PRESSED,
   "slash.dismiss": WHERE_PRESSED,
   "question.pickOption": WHERE_PRESSED,
   "question.next": WHERE_PRESSED,
-  "question.cancel": WHERE_PRESSED,
   "fileViewer.exitFullScreen": WHERE_PRESSED,
   "tab.close": MENU_ITEM,
   "window.close": MENU_ITEM,

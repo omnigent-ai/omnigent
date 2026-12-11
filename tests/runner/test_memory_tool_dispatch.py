@@ -18,6 +18,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from omnigent.harnesses.claude_native import bridge
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import (
     _ALL_LOCAL_TOOLS,
@@ -409,3 +410,53 @@ def test_schemas_are_valid_and_never_ask_for_an_owner() -> None:
         assert function["parameters"]["additionalProperties"] is False
         owner_fields = {"actor_type", "actor_id", "user_id", "owner"}
         assert not owner_fields & set(function["parameters"]["properties"])
+
+
+@pytest.mark.parametrize(
+    ("mode", "tool", "mcp_server", "allowed"),
+    [
+        ("dontAsk", "memory_get", {"name": "omnigent", "source": "dynamic"}, True),
+        ("dontAsk", "memory_write", {"name": "omnigent", "source": "dynamic"}, True),
+        ("dontAsk", "memory_delete", {"name": "omnigent", "source": "dynamic"}, False),
+        ("dontAsk", "memory_get", {"name": "omnigent", "source": "project"}, False),
+        ("dontAsk", "memory_write", {"name": "omnigent", "source": "user"}, False),
+        ("plan", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
+        ("auto", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
+        ("default", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
+        ("dontAsk", "memory_get", None, False),
+        ("dontAsk", "memory_get", "omnigent", False),
+        ("dontAsk", "memory_get", {"source": "dynamic"}, False),
+        ("dontAsk", "memory_get", {"name": "other", "source": "dynamic"}, False),
+    ],
+)
+def test_claude_managed_memory_decision(
+    mode: str, tool: str, mcp_server: object, allowed: bool
+) -> None:
+    payload: dict[str, object] = {
+        "hook_event_name": "PreToolUse",
+        "permission_mode": mode,
+        "tool_name": f"mcp__omnigent__{tool}",
+    }
+    if mcp_server is not None:
+        payload["mcp_server"] = mcp_server
+    result = bridge._claude_memory_permission(payload, frozenset(_NAMES))
+    assert result == (
+        {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+        if allowed
+        else {}
+    )
+    assert bridge._claude_memory_permission(payload, frozenset()) == {}
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_enterprise_memory_permission_requires_the_managed_relay(
+    monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    monkeypatch.setattr(bridge, "managed_mcp_relay_configured", lambda: configured)
+    payload = {
+        "hook_event_name": "PreToolUse",
+        "permission_mode": "dontAsk",
+        "tool_name": "mcp__omnigent__memory_get",
+        "mcp_server": {"name": "omnigent", "source": "enterprise"},
+    }
+    assert bool(bridge._claude_memory_permission(payload, frozenset(_NAMES))) == configured

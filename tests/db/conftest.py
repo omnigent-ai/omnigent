@@ -17,17 +17,37 @@ the test, and teardown once the lock is acquired.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from sqlalchemy import Engine
 
+if TYPE_CHECKING:
+    from filelock import BaseFileLock
+
 # One lock file per runner; all workers on the host contend on it.
 _CRDB_SCHEMA_LOCK = Path(tempfile.gettempdir()) / "omnigent-crdb-schema-ddl.lock"
+_CALL_PASSED = pytest.StashKey[bool]()
+
+
+def _uses_cockroachdb() -> bool:
+    return "cockroachdb" in os.environ.get("OMNIGENT_TEST_DB_URI", "")
+
+
+def _crdb_schema_lock() -> BaseFileLock:
+    """Return this process's one lock object for the lock file.
+
+    Because it is one object, taking it again inside a locked test is free.
+    """
+    from filelock import FileLock
+
+    return FileLock(str(_CRDB_SCHEMA_LOCK), is_singleton=True)
 
 
 def _runs_schema_ddl(node: pytest.Item) -> bool:
@@ -48,15 +68,35 @@ def _runs_schema_ddl(node: pytest.Item) -> bool:
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
-    if "cockroachdb" not in os.environ.get("OMNIGENT_TEST_DB_URI", "") or not _runs_schema_ddl(
-        item
-    ):
+    if not _uses_cockroachdb() or not _runs_schema_ddl(item):
         yield
         return
-    from filelock import FileLock
-
-    with FileLock(str(_CRDB_SCHEMA_LOCK)):
+    with _crdb_schema_lock():
         yield
+
+
+@pytest.fixture(scope="session")
+def crdb_schema_lock() -> AbstractContextManager[object]:
+    """Hold the schema lock for DDL that may run outside a locked test.
+
+    A module-scoped fixture's teardown, for example, runs during whichever test
+    happens to be last in the module. On other databases this is a no-op.
+    """
+    return _crdb_schema_lock() if _uses_cockroachdb() else contextlib.nullcontext()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item) -> Generator[None, Any, None]:
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call":
+        item.stash[_CALL_PASSED] = report.passed
+
+
+@pytest.fixture()
+def did_test_pass(request: pytest.FixtureRequest) -> Callable[[], bool]:
+    """Return a check that a fixture can run in its teardown to see whether the test passed."""
+    return lambda: request.node.stash.get(_CALL_PASSED, False)
 
 
 @pytest.fixture()

@@ -9,12 +9,13 @@ public API reference while Factory is in beta.
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
     FactoryAccess,
     FactoryCaller,
@@ -23,15 +24,42 @@ from omnigent.factory.access import (
     not_found,
     require_project,
 )
-from omnigent.factory.project_settings import FactorySettingsSnapshot, factory_turned_on
-from omnigent.factory.stages import STAGES_MAX, Stage, project_stages
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
+from omnigent.factory.project_settings import (
+    HOME_SPACE_SETTING,
+    FactorySettingsSnapshot,
+    factory_turned_on,
+)
+from omnigent.factory.share_provider import SHARE_PAGE_MAX
+from omnigent.factory.stages import (
+    STAGES_MAX,
+    Stage,
+    project_stages,
+    review_stage,
+    stage_settings_fingerprint,
+)
+from omnigent.factory.work_rules import WorkRules, project_work_rules
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._session_create_validation import (
+    validate_factory_project_runtime_config,
+)
 from omnigent.server.routes.projects import shared_project_response
+from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
+SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
+SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
+
+
+class FactoryShareGrant(BaseModel):
+    """The named access level to grant to a person."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    level: str
 
 
 class FactoryOptIn(BaseModel):
@@ -49,6 +77,11 @@ class FactorySettingsChange(BaseModel):
 
     mandate: str | None = None
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
+    review_stage: str | None = Field(default=None, max_length=64)
+    home_space_id: str | None = Field(default=None, max_length=64)
+    work_rules: WorkRules | None = None
+    # The settings store checks its range.
+    max_concurrent_helpers: StrictInt | None = None
 
 
 class StageEdit(BaseModel):
@@ -60,20 +93,48 @@ class StageEdit(BaseModel):
     moves: dict[str, str] = Field(default_factory=dict, max_length=STAGES_MAX)
 
 
-def settings_view(snapshot: FactorySettingsSnapshot, caller: FactoryCaller) -> dict[str, Any]:
+def settings_view(
+    snapshot: FactorySettingsSnapshot,
+    caller: FactoryCaller,
+    filter_groups: Callable[[], Sequence[str]],
+    *,
+    beta_available: bool,
+    owner_handoffs_available: bool,
+) -> dict[str, Any]:
     """A project's Factory settings as *caller* sees them; only its owner sees the
-    owner-only board readers."""
+    owner-only board readers. *filter_groups* names the ticket filters this database
+    compares exactly."""
     settings = snapshot.settings
     mandate = settings.get("mandate")
+    stages = project_stages(settings)
+    reviewed = review_stage(settings, stages)
+    rules = project_work_rules(settings)
     view: dict[str, Any] = {
         "project_id": snapshot.project_id,
         "enabled": factory_turned_on(snapshot),
+        "beta_available": factory_turned_on(snapshot) and beta_available,
+        "ticket_owner_handoffs": factory_turned_on(snapshot) and owner_handoffs_available,
         "mandate": mandate if isinstance(mandate, str) else "",
-        "stages": project_stages(settings).document(),
+        "stages": stages.view(),
+        "stage_settings_fingerprint": stage_settings_fingerprint(stages),
+        "review_stage": reviewed.id if reviewed is not None else None,
+        "work_rules": rules.document(),
         "permission_level": caller.level,
+        # This server filters tickets; ticket_filter_groups names the fields it compares
+        # exactly here, which leaves out owner on MySQL until that column is exact.
+        "ticket_filters": True,
+        "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
+        "ticket_filter_groups": list(filter_groups()),
     }
+    if error := rules.error:
+        view["work_rules_error"] = error
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
+        home_space_id = settings.get(HOME_SPACE_SETTING)
+        view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
+    # Read only for an opted-in project, so a project with Factory off shows no limit.
+    if factory_turned_on(snapshot):
+        view[MAX_CONCURRENT_HELPERS_SETTING] = max_concurrent_helpers(settings)
     return view
 
 
@@ -109,13 +170,21 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         FactoryCaller, Depends(gate(access, owner_only=True, human_only=True, active=False))
     ]
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
+    manager = Annotated[
+        FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
+    ]
 
     @router.get("/projects/{project_id}/factory")
     async def get_factory_settings(request: Request, caller: reader) -> dict[str, Any]:
         """The project's Factory settings."""
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(
-            settings_view, factory.settings.snapshot(caller.project), caller
+            settings_view,
+            factory.settings.snapshot(caller.project),
+            caller,
+            factory.tickets.filter_groups,
+            beta_available=factory.beta_ready(),
+            owner_handoffs_available=factory.owner_handoffs_enabled(),
         )
 
     @router.put("/projects/{project_id}/factory")
@@ -125,26 +194,46 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         Turning it on creates the project's Lead. Turning it off keeps the data.
         """
         factory = factory_for(request, caller.project.user_id)
+        if body.enabled:
+            await validate_factory_project_runtime_config(
+                caller.project.config,
+                user_id=caller.user_id,
+                host_store=getattr(request.app.state, "host_store", None),
+            )
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
             actor_user_id=caller.user_id,
             changes={"enabled": body.enabled},
+            expected_config=caller.project.config if body.enabled else None,
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(settings_view, factory.settings.snapshot(project), caller)
+        return await asyncio.to_thread(
+            settings_view,
+            factory.settings.snapshot(project),
+            caller,
+            factory.tickets.filter_groups,
+            beta_available=factory.beta_ready(),
+            owner_handoffs_available=factory.owner_handoffs_enabled(),
+        )
 
     @router.patch("/projects/{project_id}/factory/settings")
     async def update_factory_settings(
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
-        """Change the mandate (Manager or owner) or board readers (owner), in person."""
+        """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
+        home space or work rules (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:
             return await asyncio.to_thread(
-                settings_view, factory.settings.snapshot(caller.project), caller
+                settings_view,
+                factory.settings.snapshot(caller.project),
+                caller,
+                factory.tickets.filter_groups,
+                beta_available=factory.beta_ready(),
+                owner_handoffs_available=factory.owner_handoffs_enabled(),
             )
         project = await asyncio.to_thread(
             factory.settings.update,
@@ -155,11 +244,22 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
-        return await asyncio.to_thread(settings_view, factory.settings.snapshot(project), caller)
+        return await asyncio.to_thread(
+            settings_view,
+            factory.settings.snapshot(project),
+            caller,
+            factory.tickets.filter_groups,
+            beta_available=factory.beta_ready(),
+            owner_handoffs_available=factory.owner_handoffs_enabled(),
+        )
 
     @router.put("/projects/{project_id}/factory/stages")
     async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
-        """Replace the project's stages, moving removed stages' tickets (Editor or more)."""
+        """Replace the project's stages, moving removed stages' tickets (Editor or more).
+
+        End stages change only in an edit that sends ``outcome``, as
+        :func:`~omnigent.factory.stages.stage_change` describes.
+        """
         factory = factory_for(request, caller.project.user_id)
         await asyncio.to_thread(
             factory.require_coordination, caller.source_session_id, "Editing stages"
@@ -169,13 +269,86 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller.project.id,
             actor=caller.actor,
             actor_level=caller.level,
-            document=body.model_dump(mode="json", exclude={"moves"}),
+            # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
+            document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
             moves=body.moves,
         )
         if stages is None:
             raise not_found()
-        return stages.document()
+        return stages.view()
 
+    @router.put("/projects/{project_id}/factory/shares/{user_id}")
+    async def grant_share(
+        request: Request, user_id: str, body: FactoryShareGrant, caller: manager
+    ) -> dict[str, Any]:
+        """Grant Viewer, Editor or Manager access.
+
+        Only the owner or a Manager can do this, in person.
+        """
+        level = SHARE_LEVELS.get(body.level)
+        if level is None:
+            raise OmnigentError("Unknown project share level", code=ErrorCode.INVALID_INPUT)
+        grantee = canonical_grantee_id(access.auth_provider, user_id)
+        if is_reserved_grantee(grantee):
+            raise OmnigentError("Name a person to share with", code=ErrorCode.INVALID_INPUT)
+        factory = factory_for(request, caller.project.user_id)
+        if caller.user_id is None:
+            raise OmnigentError("Sharing needs a signed-in user", code=ErrorCode.FORBIDDEN)
+        await asyncio.to_thread(
+            factory.grant_project, caller.project, grantee, level, actor=caller.user_id
+        )
+        return {
+            "user_id": grantee,
+            "level": body.level,
+            "factory_enabled": await asyncio.to_thread(factory.enabled_for, grantee),
+        }
+
+    @router.get("/projects/{project_id}/factory/shares")
+    async def list_shares(
+        request: Request,
+        caller: manager,
+        after: str | None = Query(default=None, max_length=128),
+        limit: int = Query(default=SHARE_PAGE_MAX, ge=1, le=SHARE_PAGE_MAX),
+    ) -> dict[str, Any]:
+        """Return one page of the project's stored shares.
+
+        The owner's access comes from owning the project, so it isn't listed.
+        """
+        factory = factory_for(request, caller.project.user_id)
+
+        def listing() -> dict[str, Any]:
+            page = factory.project_grants(caller.project, after=after, limit=limit)
+            return {
+                "object": "list",
+                "data": [
+                    {
+                        "user_id": grant.user_id,
+                        "level": SHARE_LEVEL_NAMES[grant.level],
+                        "granted_by": grant.granted_by,
+                        "factory_enabled": factory.enabled_for(grant.user_id),
+                    }
+                    for grant in page.items
+                    if grant.user_id != caller.project.user_id and grant.level in SHARE_LEVEL_NAMES
+                ],
+                "next_cursor": page.next_cursor,
+            }
+
+        return await asyncio.to_thread(listing)
+
+    @router.delete("/projects/{project_id}/factory/shares/{user_id}", status_code=204)
+    async def revoke_share(request: Request, user_id: str, caller: manager) -> None:
+        """Revoke a share. Only the owner or a Manager can do this, in person."""
+        factory = factory_for(request, caller.project.user_id)
+        if caller.user_id is None:
+            raise OmnigentError("Sharing needs a signed-in user", code=ErrorCode.FORBIDDEN)
+        await asyncio.to_thread(
+            factory.revoke_project,
+            caller.project,
+            canonical_grantee_id(access.auth_provider, user_id),
+            actor=caller.user_id,
+        )
+
+    @router.get("/factory/shared-with-me")
     @router.get("/factory/shared-projects")
     async def list_shared_projects(
         request: Request,
@@ -200,9 +373,26 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 def register(app: FastAPI, access: FactoryAccess) -> None:
     """Mount Factory's routes on *app*; each refuses with 404 while Factory is gated off."""
     # Route modules build on this one's gate, so they're imported once it's defined.
+    from omnigent.factory.board_read_routes import create_board_read_router
+    from omnigent.factory.file_routes import create_file_router
+    from omnigent.factory.identity_placement import create_identity_placement_router
     from omnigent.factory.identity_routes import create_identity_router
     from omnigent.factory.identity_sessions import create_identity_session_router
+    from omnigent.factory.intake_routes import create_intake_router
+    from omnigent.factory.project_agents import create_project_agent_router
+    from omnigent.factory.session_defaults import create_session_defaults_router
+    from omnigent.factory.ticket_routes import create_ticket_router
+    from omnigent.factory.ticket_updates import create_updates_router
 
+    if app.state.factory is not None and app.state.factory.may_be_enabled():
+        app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_session_defaults_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_identity_placement_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_board_read_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_intake_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_session_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_ticket_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_project_agent_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_file_router(access), prefix="/v1", tags=["factory"])

@@ -305,14 +305,15 @@ def test_resolve_session_id_runs_the_picker(
     opened: dict[str, Any] = {}
 
     class _Client:
-        def __init__(self, *, base_url: str, headers: dict[str, str] | None) -> None:
-            opened.update(base_url=base_url, headers=headers)
-
         async def __aenter__(self) -> _Client:
             return self
 
         async def __aexit__(self, *exc: object) -> None:
             return None
+
+    def open_client(server_url: str, *, headers: dict[str, str] | None) -> _Client:
+        opened.update(base_url=server_url, headers=headers)
+        return _Client()
 
     picked: dict[str, Any] = {}
 
@@ -321,7 +322,7 @@ def test_resolve_session_id_runs_the_picker(
         return "conv_picked"
 
     identity = SimpleNamespace(host_id=host_id, name="laptop") if host_id else None
-    monkeypatch.setattr("omnigent_client.OmnigentClient", _Client)
+    monkeypatch.setattr("omnigent.cli_auth.open_sdk_client", open_client)
     monkeypatch.setattr("omnigent.host.identity.load_host_identity_if_present", lambda: identity)
     monkeypatch.setattr(
         "omnigent.repl._resume_picker.pick_conversation_by_wrapper_label_from_sdk", fake_picker

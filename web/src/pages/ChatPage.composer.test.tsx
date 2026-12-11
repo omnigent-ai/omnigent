@@ -1,3 +1,4 @@
+import { renderWithQueryClient as render } from "@/test/renderWithQueryClient";
 import type { Comment } from "@/hooks/useComments";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
@@ -38,7 +39,7 @@ import { insertComposerText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
 import type * as ComposerMicButtonModule from "@/components/ComposerMicButton";
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   createElement,
@@ -104,7 +105,7 @@ import {
 
 // Composer reads workspace files via a TanStack query hook (for "@"-file
 // mentions). These slash-command tests don't exercise that, so stub the hook
-// to avoid needing a QueryClientProvider around every bare render.
+// so workspace discovery stays outside these composer scenarios.
 // Counts renders of the composer's ⌘K settings, which render nothing themselves.
 const composerPaletteSettings = vi.hoisted(() => ({ renders: 0 }));
 // The dictation handlers the composer gives its mic button, which renders as usual.
@@ -154,7 +155,7 @@ vi.mock("@/lib/mcpRegistry", () => ({
 }));
 
 // ComposerStatusLine's PR link reads GitHub info via a TanStack query; stub it
-// (default: no PR) so bare Composer renders don't need a QueryClientProvider.
+// (default: no PR) to keep the composer scenarios focused.
 vi.mock("@/hooks/usePullRequests", () => ({
   usePullRequestInfo: () => ({ data: undefined }),
 }));
@@ -163,7 +164,7 @@ vi.mock("@/hooks/useSavedWorkflows", () => ({
   useSavedWorkflows: () => ({ workflows: [], refresh: () => {} }),
 }));
 // The workspace bar's git-status hook uses TanStack Query; stub it so the
-// composer renders in isolation (no QueryClient) with a neutral empty status.
+// composer renders in isolation with a neutral empty status.
 // The hoisted spy records the args so a test can assert the page passes the
 // real session id / host / workspace / creation branch (not fixtures).
 const { composerGitStatusArgsSpy, composerGitStatusSnapshot } = vi.hoisted(() => ({
@@ -237,7 +238,7 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 }));
 // HostBadge now renders in the composer's status-line tray and reads the
 // session's host binding via TanStack Query. Stub the hooks so it self-hides
-// (no host bound) without needing a QueryClient provider around these renders.
+// (no host bound) in the isolated composer scenarios.
 const { composerSessionSnapshot } = vi.hoisted(() => ({
   composerSessionSnapshot: {
     hostId: null as string | null,
@@ -460,19 +461,36 @@ function tooltipKeys(tooltip: HTMLElement): string[] {
 }
 
 describe("Composer focus handle", () => {
-  it("takes focus for typing, unless disabled or read-only", () => {
+  it("takes focus for typing while the agent resolves, unless read-only", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
-    const { rerender } = render(<Composer {...composerProps()} ref={ref} />);
+    const { rerender } = render(<Composer {...composerProps({ disabled: true })} ref={ref} />);
     act(() => ref.current?.focus());
     expect(textarea()).toHaveFocus();
 
     textarea().blur();
-    rerender(<Composer {...composerProps({ disabled: true })} ref={ref} />);
-    act(() => ref.current?.focus());
-    expect(textarea()).not.toHaveFocus();
     rerender(<Composer {...composerProps({ permissionLevel: 1 })} ref={ref} />);
     act(() => ref.current?.focus());
     expect(textarea()).not.toHaveFocus();
+  });
+
+  it("takes focus once the session's agent resolves, unless something else was focused", () => {
+    const panelButton = document.createElement("button");
+    document.body.append(panelButton);
+    try {
+      panelButton.focus();
+      const opened = render(<Composer {...composerProps({ disabled: true })} />);
+      opened.rerender(<Composer {...composerProps()} />);
+      expect(panelButton).toHaveFocus();
+      opened.unmount();
+
+      panelButton.blur();
+      const { rerender } = render(<Composer {...composerProps({ disabled: true })} />);
+      expect(textarea()).not.toHaveFocus();
+      rerender(<Composer {...composerProps()} />);
+      expect(textarea()).toHaveFocus();
+    } finally {
+      panelButton.remove();
+    }
   });
 });
 
@@ -738,6 +756,94 @@ describe("Composer over a full screen space, with its Open session menu closed",
     renderDocked();
     fireEvent.keyDown(document.body, { key: "M", code: "KeyM", ctrlKey: true, shiftKey: true });
     expect(await screen.findByTestId("composer-agent-menu")).toBeInTheDocument();
+  });
+});
+
+describe("Composer Ctrl+B run in background", () => {
+  const advertised = { ...FALLBACK_SERVER_INFO, session_event_types: ["run_in_background"] };
+  let renders = 0;
+
+  function renderRunInBackgroundComposer({
+    harness = "claude-native",
+    info = advertised,
+    ...overrides
+  }: Partial<Parameters<typeof Composer>[0]> & {
+    harness?: string;
+    info?: typeof FALLBACK_SERVER_INFO;
+  } = {}) {
+    const previous = useChatStore.getState();
+    onTestFinished(() => {
+      useChatStore.setState(previous, true);
+      usePaletteCommandsStore.setState({ groups: {} });
+    });
+    // A fresh id per test, so no other conversation's saved state is restored over it.
+    const conversationId = `conv_background_${++renders}`;
+    useChatStore.setState({ conversationId, sessionHarness: harness });
+    const runInBackground = vi
+      .spyOn(sessionsApi, "runInBackground")
+      .mockResolvedValue({ queued: false });
+    onTestFinished(() => runInBackground.mockRestore());
+    const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
+    render(
+      <CapabilitiesProvider info={{ ...info, features: { quick_pick_palette: true } }}>
+        <Composer {...props} />
+      </CapabilitiesProvider>,
+    );
+    const paletteCommand = () =>
+      registeredPaletteCommands().find((command) => command.label === "Run in background");
+    return { conversationId, runInBackground, paletteCommand };
+  }
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+  });
+
+  it("backgrounds a running Claude Code task from the keyboard and ⌘K, keeping the draft", async () => {
+    const { conversationId, runInBackground, paletteCommand } = renderRunInBackgroundComposer();
+    fireEvent.change(textarea(), { target: { value: "next idea" } });
+    expect(textarea().closest("form")).toHaveAttribute("data-run-in-background");
+
+    const pressed = fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(pressed).toBe(false);
+    expect(runInBackground).toHaveBeenCalledExactlyOnceWith(conversationId);
+    fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true, repeat: true });
+    expect(runInBackground).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("next idea");
+
+    expect(paletteCommand()?.availability?.available ?? true).toBe(true);
+    await act(async () => paletteCommand()!.run());
+    expect(runInBackground).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["another harness", { harness: "codex-native" }],
+    ["an idle session", { status: "idle" as const, isWorking: false }],
+    ["a read-only viewer", { permissionLevel: 1 }],
+    ["an older server", { info: FALLBACK_SERVER_INFO }],
+  ])("leaves Ctrl+B and ⌘K alone for %s", (_case, overrides) => {
+    const { runInBackground, paletteCommand } = renderRunInBackgroundComposer(overrides);
+    const pressed = fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(pressed).toBe(true);
+    expect(runInBackground).not.toHaveBeenCalled();
+    expect(textarea().closest("form")).not.toHaveAttribute("data-run-in-background");
+    expect(paletteCommand()?.availability?.available).toBe(false);
+  });
+
+  it("toasts the server's reason when the task can't be backgrounded", async () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const { runInBackground } = renderRunInBackgroundComposer();
+    runInBackground.mockRejectedValueOnce(
+      new ApiError("Couldn't reach this session's runner.", 503, "runner_unavailable"),
+    );
+    fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(runInBackground).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Couldn't run in background", {
+        description: "Couldn't reach this session's runner.",
+      }),
+    );
   });
 });
 
@@ -1248,6 +1354,59 @@ describe("Composer send shortcut", () => {
       }
     },
   );
+
+  it("leaves the queue alone with Mod+Enter while the session's agent resolves", () => {
+    writeAlwaysSteer(false);
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const sendQueued = vi.fn().mockResolvedValue(undefined);
+    const queuedMessages = [
+      {
+        queueId: "q_1",
+        text: "queued for its own agent",
+        conversationId: "conv_shortcut",
+        agentId: "agent_queued",
+      },
+    ];
+    const originalState = useChatStore.getState();
+    setComposerState({
+      boundAgentId: null,
+      queuedMessages,
+      sessionStatus: "running",
+      send: sendQueued,
+      status: "streaming",
+    });
+    const onSend = vi.fn();
+
+    try {
+      renderWithTooltips(
+        <Composer
+          {...composerProps({ disabled: true, isWorking: true, onSend, status: "streaming" })}
+        />,
+      );
+      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true });
+      fireEvent.change(textarea(), { target: { value: "draft" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true });
+
+      expect(onSend).not.toHaveBeenCalled();
+      expect(sendQueued).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(queuedMessages);
+      expect(textarea()).toHaveValue("draft");
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Waiting for the session's agent. Try sending again in a moment.",
+      );
+    } finally {
+      act(() =>
+        useChatStore.setState({
+          boundAgentId: originalState.boundAgentId,
+          queuedMessages: [],
+          send: originalState.send,
+          sessionStatus: originalState.sessionStatus,
+          status: originalState.status,
+        }),
+      );
+    }
+  });
 
   it.each([
     [false, "metaKey"],
@@ -2900,6 +3059,33 @@ describe("Composer slash-command submit routing", () => {
     }
   });
 
+  it("keeps /clear in the composer while the session's agent resolves", () => {
+    const realClearContext = useChatStore.getState().clearContext;
+    const clearContext = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ sessionHarness: "claude-native", clearContext });
+    const error = vi.spyOn(toast, "error");
+    try {
+      const onShowReconnectHelp = vi.fn();
+      const info = { ...FALLBACK_SERVER_INFO, session_event_types: ["clear"] };
+      render(
+        <CapabilitiesProvider info={info}>
+          <Composer {...composerProps({ onShowReconnectHelp, disabled: true })} />
+        </CapabilitiesProvider>,
+      );
+      fireEvent.change(textarea(), { target: { value: "/clear" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      expect(clearContext).not.toHaveBeenCalled();
+      expect(onShowReconnectHelp).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Waiting for the session's agent. Try sending again in a moment.",
+      );
+      expect(textarea().value.trim()).toBe("/clear");
+    } finally {
+      useChatStore.setState({ clearContext: realClearContext });
+    }
+  });
+
   it("routes a skill whose name contains spaces, with and without args", () => {
     // SKILL.md frontmatter names may carry spaces and parentheses; the
     // catalog's full name must match, not just the first token.
@@ -4464,6 +4650,103 @@ describe("Composer shared visible controls", () => {
     ).toHaveAttribute("href", "/c/conv_child?debug=1");
   });
 
+  it("docks the context tray above the card and trades places with the slash menu", async () => {
+    useChatStore.setState({
+      conversationId: "conv_ctx",
+      contextWindow: 200_000,
+      tokensUsed: 50_000,
+    });
+    const breakdown = vi.spyOn(sessionsApi, "getSessionContextBreakdown").mockResolvedValue({
+      measured: { totalTokens: 50_000, contextWindow: 200_000 },
+      categories: [],
+      estimatesExceedMeasured: false,
+      attachments: [],
+      bytesPerToken: 4,
+    });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <Composer {...composerProps()} />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    const ring = screen.getByTestId("composer-context-ring");
+    const trayRegion = () => screen.queryByRole("region", { name: "Context usage" });
+
+    await user.click(ring);
+    const tray = await screen.findByRole("region", { name: "Context usage" });
+    // Same slot and surface as the slash menu: floating above the card, full width.
+    expect(tray.parentElement).toHaveAttribute("data-composer-card");
+    expect(tray).toHaveClass("absolute", "bottom-full", "w-full", "rounded-[16px]");
+    expect(breakdown).toHaveBeenCalledWith("conv_ctx", expect.anything());
+
+    // Typing a slash command takes the slot back, even without a click outside the tray.
+    act(() => textarea().focus());
+    expect(trayRegion()).toBeInTheDocument();
+    await user.keyboard("/");
+    expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
+    expect(trayRegion()).not.toBeInTheDocument();
+
+    // And the ring takes it from the slash menu.
+    await user.click(ring);
+    expect(await screen.findByRole("region", { name: "Context usage" })).toBeInTheDocument();
+    expect(screen.queryByTestId("slash-command-menu")).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(trayRegion()).not.toBeInTheDocument();
+    expect(ring).toHaveFocus();
+  });
+
+  it.each(["space dock", "active turn"])(
+    "closes the context tray on Escape from the editor before the %s handler",
+    async (mode) => {
+      clearSessionDrafts();
+      useChatStore.setState({
+        conversationId: "conv_ctx",
+        contextWindow: 200_000,
+        tokensUsed: 50_000,
+      });
+      vi.spyOn(sessionsApi, "getSessionContextBreakdown").mockResolvedValue({
+        measured: { totalTokens: 50_000, contextWindow: 200_000 },
+        categories: [],
+        estimatesExceedMeasured: false,
+        attachments: [],
+        bytesPerToken: 4,
+      });
+      const props = composerProps({
+        status: "streaming",
+        isWorking: true,
+        onEscape: mode === "space dock" ? vi.fn() : undefined,
+      });
+      const user = userEvent.setup();
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <TooltipProvider>
+            <Composer {...props} />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+
+      await user.click(screen.getByTestId("composer-context-ring"));
+      await screen.findByRole("region", { name: "Context usage" });
+      act(() => textarea().focus());
+      expect(textarea()).toHaveFocus();
+      expect(screen.getByRole("region", { name: "Context usage" })).toBeInTheDocument();
+      fireEvent.compositionStart(textarea());
+      await user.keyboard("{Escape}");
+      expect(screen.getByRole("region", { name: "Context usage" })).toBeInTheDocument();
+      fireEvent.compositionEnd(textarea());
+      await user.keyboard("{Escape}");
+
+      expect(screen.queryByRole("region", { name: "Context usage" })).not.toBeInTheDocument();
+      expect(props.onStop).not.toHaveBeenCalled();
+      if (props.onEscape) expect(props.onEscape).not.toHaveBeenCalled();
+      act(() => textarea().focus());
+      await user.keyboard("{Escape}");
+      expect(props.onEscape ?? props.onStop).toHaveBeenCalledOnce();
+    },
+  );
+
   it("passes the real session id/host/workspace/creation-branch to useComposerGitStatus", () => {
     // The workspace bar is fed by the page adapter, not fixtures: assert the
     // page threads the actual session identity through useComposerGitStatus.
@@ -4666,18 +4949,18 @@ describe("Composer permission-mode shortcut", () => {
   };
 
   it.each([
-    ["enabled", false, [SHIFT_KEY, "Tab"]],
-    ["disabled", true, []],
+    ["enabled", null, [SHIFT_KEY, "Tab"]],
+    ["read-only", "Read-only session", []],
   ])(
     "lists Shift+Tab on the chip only while the composer is %s",
-    async (_state, disabled, keys) => {
+    async (state, readOnlyReason, keys) => {
       useChatStore.setState({
-        conversationId: `chip-${String(disabled)}`,
+        conversationId: `chip-${state}`,
         sessionHarness: "claude-native",
         claudePermissionMode: "default",
       });
       renderWithTooltips(
-        <Composer {...composerProps({ showClaudePermissionMode: true, disabled })} />,
+        <Composer {...composerProps({ showClaudePermissionMode: true, readOnlyReason })} />,
       );
       fireEvent.pointerMove(chip(), { pointerType: "mouse" });
       expect(tooltipKeys(await screen.findByRole("tooltip"))).toEqual(keys);
@@ -7100,6 +7383,21 @@ describe("Composer placeholder", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
+  it("asks for a reload, not a moment's wait, when the agent list failed to load", () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const onSend = vi.fn();
+    render(<Composer {...composerProps({ onSend, disabled: true, agentsFailed: true })} />);
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("draft");
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      "Agents failed to load. Reload the page to send.",
+    );
+  });
+
   it("keeps an offline draft through every submit path, then sends it once reachable", () => {
     const onSend = vi.fn();
     const onSendSlashCommand = vi.fn();
@@ -7141,7 +7439,7 @@ describe("Composer placeholder", () => {
       render(
         <Composer {...composerProps({ unreachable: true, sendReconnectsArca: true, disabled })} />,
       );
-      expect(textarea().disabled).toBe(disabled);
+      expect(textarea()).toBeEnabled();
       expect(textarea().placeholder).toBe(placeholder);
     },
   );
@@ -7387,8 +7685,8 @@ describe("Composer reply quotes", () => {
     expect(document.activeElement).not.toBe(ta);
   });
 
-  it.each([{ disabled: true }, { permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
-    "does not insert into a disabled composer: %j",
+  it.each([{ permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
+    "does not insert into a read-only composer: %j",
     (overrides) => {
       const ref = createRef<ComponentRef<typeof Composer>>();
       render(<Composer {...composerProps(overrides)} ref={ref} />);
@@ -7425,6 +7723,41 @@ describe("Composer reply quotes", () => {
     act(() => ref.current?.appendReplyQuote("Quoted while offline"));
     expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted while offline");
     expect(hasSessionDraft("conv_test")).toBe(true);
+  });
+
+  it("keeps a quoted draft editable while the session's agent resolves, then sends it", () => {
+    const error = vi.spyOn(toast, "error");
+    const onSend = vi.fn();
+    const props = composerProps({ onSend });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const view = render(<Composer {...props} ref={ref} />);
+    fireEvent.change(textarea(), { target: { value: "My introduction" } });
+    act(() => ref.current?.appendReplyQuote("First point"));
+
+    view.rerender(<Composer {...props} disabled ref={ref} />);
+    act(() => ref.current?.appendReplyQuote("Second point"));
+    expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(2);
+    for (const input of screen.getAllByRole("textbox")) expect(input).toBeEnabled();
+    for (const remove of screen.getAllByRole("button", { name: "Remove quote" })) {
+      expect(remove).toBeEnabled();
+    }
+    fireEvent.change(screen.getByLabelText("Reply text before quote 1"), {
+      target: { value: "My edited introduction" },
+    });
+    fireEvent.change(textarea(), { target: { value: "My answer" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(
+      "Waiting for the session's agent. Try sending again in a moment.",
+    );
+
+    view.rerender(<Composer {...props} ref={ref} />);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenCalledOnce();
+    expect(onSend.mock.calls[0]?.[0]).toBe(
+      "My edited introduction\n\n> First point\n\n> Second point\n\nMy answer",
+    );
   });
 
   it("inserts a quote into the draft while the session is offline", () => {
@@ -7670,10 +8003,10 @@ describe("Composer reply quotes", () => {
     expect(props.onStop).not.toHaveBeenCalled();
   });
 
-  it("drops Esc from the Interrupt tooltip while the composer is disabled", async () => {
-    renderWithTooltips(
-      <Composer {...composerProps({ status: "streaming", isWorking: true, disabled: true })} />,
-    );
+  it("drops Esc from the Interrupt tooltip while the side chat locks the composer", async () => {
+    useChatStore.setState({ btwSidechat: { question: "q", answer: "a", truncated: false } });
+    onTestFinished(() => useChatStore.setState({ btwSidechat: null }));
+    renderWithTooltips(<Composer {...composerProps({ status: "streaming", isWorking: true })} />);
     expect(textarea()).toBeDisabled();
     fireEvent.pointerMove(screen.getByRole("button", { name: "Interrupt" }), {
       pointerType: "mouse",
@@ -7719,7 +8052,7 @@ describe("Composer reply quotes", () => {
       queuedMessages: [{ queueId: "q_1", conversationId: "conv_test", text: "queued" }],
     });
     renderWithTooltips(
-      <Composer {...composerProps({ status: "streaming", isWorking: true, disabled: true })} />,
+      <Composer {...composerProps({ status: "streaming", isWorking: true, permissionLevel: 1 })} />,
     );
     expect(textarea()).toBeDisabled();
     fireEvent.pointerMove(screen.getByRole("button", { name: "Edit queued message" }), {
@@ -8525,6 +8858,132 @@ describe("Composer side-chat entry points", () => {
       trigger.removeEventListener("focus", restoredTriggerFocus);
     }
   });
+
+  it.each([
+    { harness: "codex-native", isNativeWrapper: true, status: "idle" },
+    { harness: "codex-native", isNativeWrapper: true, status: "streaming" },
+    { harness: "claude-native", isNativeWrapper: true, status: "idle" },
+    { harness: "claude-native", isNativeWrapper: true, status: "streaming" },
+    { harness: "openai-agents", isNativeWrapper: false, status: "idle" },
+    { harness: "openai-agents", isNativeWrapper: false, status: "streaming" },
+  ] as const)(
+    "opens a pending side chat for a bare command on $harness while $status",
+    ({ harness, isNativeWrapper, status }) => {
+      useChatStore.setState({ sessionHarness: harness });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      const createSideChat = vi.spyOn(sessionsApi, "createSideChat");
+      renderWithTooltips(
+        <Composer
+          {...composerProps({
+            onSend,
+            status,
+            isWorking: status === "streaming",
+            isNativeWrapper,
+            permissionLevel: 4,
+          })}
+        />,
+      );
+
+      fireEvent.focus(textarea());
+      fireEvent.change(textarea(), { target: { value: "/side" } });
+      expect(screen.getByTestId("slash-menu-item-side")).toBeInTheDocument();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(textarea()).toHaveValue("/side ");
+      expect(screen.queryByTestId("slash-menu-item-side")).toBeNull();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+      expect(sideChatToOpen).toEqual({
+        childId: expect.stringMatching(/^pending:/),
+        parentId: "conv_test",
+      });
+      expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).toHaveValue("");
+      expect(onSend).not.toHaveBeenCalled();
+      expect(createSideChat).not.toHaveBeenCalled();
+    },
+  );
+
+  // Generic harnesses read the command case-insensitively; Codex's native fork stays exact.
+  it("opens a pending side chat for a bare uppercase command on a generic harness", () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    const onSend = vi.fn();
+    const createSideChat = vi.spyOn(sessionsApi, "createSideChat");
+    renderWithTooltips(<Composer {...composerProps({ onSend, permissionLevel: 4 })} />);
+
+    fireEvent.change(textarea(), { target: { value: "/SIDE " } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+    expect(sideChatToOpen).toEqual({
+      childId: expect.stringMatching(/^pending:/),
+      parentId: "conv_test",
+    });
+    expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+    expect(textarea()).toHaveValue("");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(createSideChat).not.toHaveBeenCalled();
+  });
+
+  it.each(["slash menu", "add menu"])(
+    "opens a native side chat when the %s fills a bare command",
+    async (entryPoint) => {
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer {...composerProps({ onSend, isNativeWrapper: true, permissionLevel: 4 })} />,
+      );
+
+      if (entryPoint === "slash menu") {
+        fireEvent.change(textarea(), { target: { value: "/side" } });
+        fireEvent.click(screen.getByTestId("slash-menu-item-side"));
+      } else {
+        fireEvent.keyDown(screen.getByRole("button", { name: "Add" }), { key: "ArrowDown" });
+        fireEvent.click(screen.getByTestId("composer-side-chat-action"));
+        await waitFor(() => expect(textarea()).toHaveFocus());
+      }
+      expect(textarea()).toHaveValue("/side ");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+      expect(sideChatToOpen).toEqual({
+        childId: expect.stringMatching(/^pending:/),
+        parentId: "conv_test",
+      });
+      expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).toHaveValue("");
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["idle", "streaming"] as const)(
+    "keeps native /side questions on the fork path while %s",
+    (status) => {
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer
+          {...composerProps({
+            onSend,
+            status,
+            isWorking: status === "streaming",
+            isNativeWrapper: true,
+            permissionLevel: 4,
+          })}
+        />,
+      );
+
+      fireEvent.change(textarea(), { target: { value: "/side What changed?" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      expect(onSend).toHaveBeenCalledExactlyOnceWith("/side What changed?", undefined);
+      expect(useChatStore.getState().sideChatToOpen).toBeNull();
+      expect(textarea()).toHaveValue("");
+    },
+  );
 
   it("focuses the native side-chat question after the add menu closes", async () => {
     const user = userEvent.setup();
@@ -9990,7 +10449,7 @@ describe("Composer — editing a sent message", () => {
 
     rerender(
       <TooltipProvider>
-        <Composer {...composerProps({ disabled: true })} ref={ref} />
+        <Composer {...composerProps({ readOnlyReason: "Read-only session" })} ref={ref} />
       </TooltipProvider>,
     );
     fireEvent.click(within(dialog).getByRole("button", { name: "Replace draft" }));
@@ -10000,9 +10459,11 @@ describe("Composer — editing a sent message", () => {
     expect(toasts).toEqual(["The composer can't take a message right now."]);
   });
 
-  it("ignores Edit while the composer is disabled", () => {
+  it("ignores Edit while the composer is read-only", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
-    renderWithTooltips(<Composer {...composerProps({ disabled: true })} ref={ref} />);
+    renderWithTooltips(
+      <Composer {...composerProps({ readOnlyReason: "Read-only session" })} ref={ref} />,
+    );
 
     act(() => ref.current?.editSentMessage(sentMessage));
 

@@ -21,6 +21,7 @@ import enum
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -140,6 +141,9 @@ def _read_databrickscfg(profile: str | None = None) -> DatabricksCredentials | N
        by non-executor callers that only need a one-shot credential
        check.
     """
+    if not _ambient_databricks_config_present():
+        # Importing the SDK costs about a second; skip it when it has nothing to resolve.
+        return None
     try:
         from databricks.sdk.config import Config
     except ImportError:
@@ -188,6 +192,37 @@ def _read_databrickscfg(profile: str | None = None) -> DatabricksCredentials | N
         # today.
         return None
     return DatabricksCredentials(host=host, token=auth.removeprefix("Bearer "))
+
+
+# Model Serving containers authenticate through these, with no config file.
+_MODEL_SERVING_ENV_VARS = frozenset(
+    {
+        "IS_IN_DB_MODEL_SERVING_ENV",
+        "IS_IN_DATABRICKS_MODEL_SERVING_ENV",
+        "DB_MODEL_SERVING_HOST_URL",
+    }
+)
+
+
+def _ambient_databricks_config_present() -> bool:
+    """Return whether the SDK has any source to resolve a workspace from.
+
+    The SDK learns a workspace host only from the config file, a
+    ``DATABRICKS_*`` environment variable (including the runtime's own), or
+    the Model Serving environment, so with none it cannot resolve credentials.
+
+    :returns: ``True`` when the config file exists or such a variable is set.
+    """
+    if any(
+        value and (name.startswith("DATABRICKS_") or name in _MODEL_SERVING_ENV_VARS)
+        for name, value in os.environ.items()
+    ):
+        return True
+    try:
+        return _databrickscfg_path().exists()
+    except (OSError, RuntimeError):
+        # An unresolvable home directory: let the SDK report it.
+        return True
 
 
 def _read_databrickscfg_file_fallback(profile: str | None = None) -> DatabricksCredentials | None:
@@ -278,6 +313,20 @@ def _databricks_sdk_token_command(host: str, profile: str | None) -> str:
     return f"python3 -m omnigent.inner.databricks_token {args}"
 
 
+def _sh_double_quote(value: str) -> str:
+    """Quote *value* as one literal POSIX-shell double-quoted word.
+
+    ``json.dumps`` quoting leaves ``$(...)``, backticks and ``$VAR`` live inside
+    the double quotes, so a profile name or host reaching ``sh -c`` could run
+    commands. Backslash-escaping ``\\``, ``"``, ``$`` and the backtick keeps the
+    word literal while leaving ordinary names (``"oss"``) unchanged.
+
+    :param value: A profile name or workspace host, e.g. ``"oss"``.
+    :returns: The double-quoted word, e.g. ``'"oss"'``.
+    """
+    return '"' + re.sub(r'(["\\$`])', r"\\\1", value) + '"'
+
+
 def databricks_bearer_token_command(
     host: str,
     profile: str | None = None,
@@ -359,7 +408,9 @@ def databricks_bearer_token_command(
     fallbacks.append(_databricks_sdk_token_command(host, profile))
 
     selector = (
-        f"--profile {json.dumps(profile)}" if profile else f"--host {json.dumps(host.rstrip('/'))}"
+        f"--profile {_sh_double_quote(profile)}"
+        if profile
+        else f"--host {_sh_double_quote(host.rstrip('/'))}"
     )
     mint = f"env -u DATABRICKS_CONFIG_PROFILE databricks auth token {selector}"
     fallback = "".join(
@@ -752,6 +803,13 @@ def _discover_databricks_auth(
             raise ValueError("_resolve_databricks_auth takes profile or host, not both")
         return _resolve_databricks_auth_for_host(host, workspace_id=workspace_id)
 
+    profile_flag = f" -p {profile}" if profile else ""
+    if not _ambient_databricks_config_present():
+        # Importing the SDK costs about a second; skip it when it has nothing to resolve.
+        raise DatabricksAuthError(
+            f"Databricks profile {profile!r} is not authenticated. "
+            f"Run: databricks auth login{profile_flag}"
+        )
     try:
         from databricks.sdk.config import Config
     except ImportError as exc:
@@ -791,7 +849,6 @@ def _discover_databricks_auth(
         else:
             cfg = None
     except Exception as exc:
-        profile_flag = f" -p {profile}" if profile else ""
         raise DatabricksAuthError(
             f"Databricks authentication failed for profile {profile!r}. "
             f"Run: databricks auth login{profile_flag}"
@@ -814,7 +871,6 @@ def _discover_databricks_auth(
         )()
         return _DatabricksBearerAuth(static_cfg, profile_name=profile), creds.host
 
-    profile_flag = f" -p {profile}" if profile else ""
     raise DatabricksAuthError(
         f"Databricks profile {profile!r} is not authenticated. "
         f"Run: databricks auth login{profile_flag}"

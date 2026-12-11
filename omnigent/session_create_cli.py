@@ -25,6 +25,7 @@ from omnigent.native.native_coding_agents import (
     NATIVE_CODING_AGENTS,
     native_coding_agent_for_harness,
 )
+from omnigent.server_rejection import ServerRejectionError, server_rejection
 from omnigent.util.json_types import JsonObject
 
 #: The server launches the runner on the host before it answers a host-bound
@@ -129,6 +130,8 @@ def project_has_saved_workspace(client: httpx.Client, project_id: str) -> bool:
     :raises click.ClickException: When the project cannot be read.
     """
     resp = client.get(f"/v1/projects/{project_id}", timeout=_READ_TIMEOUT)
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(rejection)
     if resp.status_code == 404:
         raise click.ClickException(f"Project {project_id} was not found.")
     if resp.status_code >= 400:
@@ -178,6 +181,8 @@ def create_session(client: httpx.Client, spec: ScriptedSession) -> str:
             f"Session creation could not be confirmed ({exc}). Check your sessions "
             "before creating another."
         ) from exc
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(rejection)
     if resp.status_code >= 400:
         raise click.ClickException(
             f"The server refused the session ({resp.status_code}): {server_error(resp)}"
@@ -212,6 +217,10 @@ def queue_message(client: httpx.Client, session_id: str, text: str) -> None:
             f"Session {session_id} was created, but its message could not be confirmed "
             f"({exc}). Check the session before sending it again."
         ) from exc
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(
+            rejection, context=f"Session {session_id} was created, but its message was not sent: "
+        )
     if resp.status_code >= 400:
         raise click.ClickException(
             f"Session {session_id} was created, but the server refused its message "

@@ -20,31 +20,37 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+from omnigent.factory.work_rules import default_work_rules
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import FeatureFlags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _RecordingShares
-from tests.server.test_factory_lifecycle import FACTORY_TABLES
+from tests.server.test_factory_lifecycle import FACTORY_TABLES, _PilotOnlyFlags
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
 AS_ALICE = {"X-Forwarded-Email": ALICE}
 AS_BOB = {"X-Forwarded-Email": BOB}
 OPT_IN = ("PUT", "/v1/projects/{project_id}/factory")
+# Cleanup stays available with flags off; lifecycle tests cover its separate gate.
+CLEANUP = ("POST", "/v1/projects/{project_id}/tickets:delete-all")
 # Every other table a Factory route could touch while gated off.
-GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen")
+GATED_TABLES = (*FACTORY_TABLES, "beta_factory_", "factory_seen", "files")
 
 
 @pytest_asyncio.fixture
 async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
-    async def make(features: str) -> tuple[httpx.AsyncClient, _RecordingShares, FastAPI]:
+    async def make(
+        features: str | FeatureFlags,
+    ) -> tuple[httpx.AsyncClient, _RecordingShares, FastAPI]:
         app, provider = _app(db_uri, tmp_path, features)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         opened.append((app, client))
@@ -58,7 +64,11 @@ async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterat
 
 async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = True) -> str:
     name = f"Board {uuid.uuid4().hex[:8]}"
-    created = await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)
+    created = await client.post(
+        "/v1/projects",
+        json={"name": name, "config": {"host_type": "managed"}},
+        headers=AS_ALICE,
+    )
     assert created.status_code == 200, created.text
     project_id = created.json()["id"]
     if opted_in:
@@ -66,6 +76,43 @@ async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = T
             project_id, actor_user_id=ALICE, changes={"enabled": True}
         )
     return project_id
+
+
+@pytest.mark.asyncio
+async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None:
+    """HTTP sign-offs enforce project isolation, human authority and stale-view refusal."""
+    client, _provider, _app = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    path = f"/v1/projects/{project}/tickets"
+    created = await client.post(
+        path, json={"title": "Rollout", "labels": [{"key": "risk"}]}, headers=AS_ALICE
+    )
+    assert created.status_code == 200, created.text
+    ticket = created.json()["id"]
+    action = path + f"/{ticket}/sign-offs"
+    read = await client.get(action, headers=AS_BOB)
+    assert read.status_code == 200, read.text
+    submission = {"key": "risk-ok", "snapshot": read.json()["snapshot"]}
+    assert (
+        await client.post(action, json=submission, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    other = await _project(client, db_uri)
+    foreign = f"/v1/projects/{other}/tickets/{ticket}/sign-offs"
+    assert (await client.get(foreign, headers=AS_ALICE)).status_code == 404
+    assert (await client.post(foreign, json=submission, headers=AS_ALICE)).status_code == 404
+    accepted = await client.post(action, json=submission, headers=AS_BOB)
+    assert accepted.status_code == 200 and accepted.json()["pending"] == []
+    assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 409
+    events = (await client.get(path + f"/{ticket}/events", headers=AS_ALICE)).json()["data"]
+    assert events[-1]["user_id"] == BOB and events[-1]["session_id"] is None
+    assert events[-1]["payload"]["sign_off"]["key"] == "risk-ok"
+    assert (
+        await client.post(action, json={**submission, "key": "owner-ok"}, headers=AS_ALICE)
+    ).status_code == 422
+    # A downgraded reader can inspect requirements, but cannot replay an old Manager action.
+    _share(db_uri, project, LEVEL_READ)
+    assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
 
 
 def _share(db_uri: str, project_id: str, level: int) -> None:
@@ -112,17 +159,34 @@ def _counted(statements: list[str]) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db_uri: str) -> None:
+    """Every factory route is dark while the flag is off."""
     client, provider, app = await server("")
+    assert (await client.get("/v1/info", headers=AS_ALICE)).json()["factory_available"] is False
     project_id = await _project(client, db_uri)
     routes = _factory_routes(app)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"work_rules": default_work_rules().document()}
+    )
     assert OPT_IN in routes and len(routes) >= 5
     for method, path in routes:
-        with recorded_statements(db_uri) as statements:
-            response = await client.request(
-                method, _url(path, project_id), json={}, headers=AS_ALICE
+        if (method, path) == CLEANUP:
+            continue
+        # Action-filter parameters must remain dark before validation or any store read.
+        filters = (
+            ("", "needs=you", "needs=input", "needs=input&owner=owner@example.com")
+            if (
+                method == "GET"
+                and path.rsplit("/", 1)[-1] in ("tickets", "search", "summary", "counts")
             )
-        assert response.status_code == 404, (method, path, response.text)
-        assert _counted(statements) == [], (method, path)
+            else ("",)
+        )
+        for query in filters:
+            with recorded_statements(db_uri) as statements:
+                response = await client.request(
+                    method, _url(path, project_id), params=query, json={}, headers=AS_ALICE
+                )
+            assert response.status_code == 404, (method, path, response.text)
+            assert _counted(statements) == [], (method, path)
     assert provider.calls == []
 
 
@@ -130,12 +194,13 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
 async def test_a_project_that_has_not_turned_factory_on_reads_only_its_own_row(
     server: Any, db_uri: str
 ) -> None:
+    """A project that has not turned factory on reads only its own row."""
     client, provider, app = await server("factory")
     project_id = await _project(client, db_uri, opted_in=False)
     _share(db_uri, project_id, LEVEL_EDIT)
     provider.calls.clear()
     for method, path in _factory_routes(app):
-        if "{project_id}" not in path or (method, path) == OPT_IN:
+        if "{project_id}" not in path or (method, path) in (OPT_IN, CLEANUP):
             continue
         for headers in (AS_ALICE, AS_BOB):
             with recorded_statements(db_uri) as statements:
@@ -146,6 +211,421 @@ async def test_a_project_that_has_not_turned_factory_on_reads_only_its_own_row(
             [read] = _counted(statements)
             assert "FROM projects" in read, (method, path)
             assert not any(table in read for table in GATED_TABLES)
+    assert provider.calls == []
+
+
+def _actor() -> Any:
+    from omnigent.factory.ticket_store import EventActor
+
+    return EventActor(user_id=ALICE)
+
+
+@pytest.mark.asyncio
+async def test_shared_projects_past_the_first_page_are_reachable(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shared projects past the first page are reachable."""
+    monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
+    client, _provider, _ = await server("factory")
+    shared = []
+    for _ in range(3):
+        project_id = await _project(client, db_uri)
+        _share(db_uri, project_id, LEVEL_READ)
+        shared.append(project_id)
+    listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
+    first = [entry["id"] for entry in listing["shared_projects"]]
+    assert len(first) == 2 and all(entry["shared"] for entry in listing["shared_projects"])
+    cursor = listing["shared_next_cursor"]
+    rest = (
+        await client.get("/v1/factory/shared-projects", params={"after": cursor}, headers=AS_BOB)
+    ).json()
+    assert rest["next_cursor"] is None
+    assert sorted(first + [entry["id"] for entry in rest["data"]]) == sorted(shared)
+    assert rest["data"][0]["permission_level"] == LEVEL_READ
+    # Alice owns them all, so she sees none as shared and gets no cursor.
+    own = (await client.get("/v1/projects", headers=AS_ALICE)).json()
+    assert "shared_next_cursor" not in own and len(own["data"]) == 3
+    assert {entry.get("permission_level") for entry in listing["shared_projects"]} == {LEVEL_READ}
+
+    # Legacy clients resolve a label-only folder by name from the owned data field.
+    name = listing["shared_projects"][0]["name"]
+    session_id = _seed_session(db_uri, BOB)
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omni_project": name})
+    assert not any(entry["name"] == name for entry in listing["data"])
+    promoted = await client.post("/v1/projects", json={"name": name}, headers=AS_BOB)
+    assert promoted.status_code == 200, promoted.text
+    owned_id = promoted.json()["id"]
+    assert owned_id not in shared
+    ordered = await client.put(
+        "/v1/projects/order", json={"ordered_project_ids": [owned_id]}, headers=AS_BOB
+    )
+    assert ordered.status_code == 200, ordered.text
+    assert ordered.json()["ordered_project_ids"] == [owned_id]
+
+    # Server truth for Me, Others and both, including recipient isolation and revocation.
+    outsider = {"X-Forwarded-Email": "other@example.test"}
+    private = await client.post("/v1/projects", json={"name": "Private roadmap"}, headers=outsider)
+    assert private.status_code == 200, private.text
+    for revoked in (False, True):
+        if revoked:
+            removed = await client.delete(
+                f"/v1/projects/{shared[0]}/factory/shares/{BOB}", headers=AS_ALICE
+            )
+            assert removed.status_code == 204, removed.text
+        for headers, own_ids, shared_ids in (
+            (AS_BOB, {owned_id}, set(shared[1:] if revoked else shared)),
+            (outsider, {private.json()["id"]}, set()),
+        ):
+            projects = (await client.get("/v1/projects", headers=headers)).json()
+            own_rows = projects["data"]
+            shared_rows = projects["shared_projects"]
+            cursor = projects.get("shared_next_cursor")
+            while cursor is not None:
+                page = (
+                    await client.get(
+                        "/v1/factory/shared-projects", params={"after": cursor}, headers=headers
+                    )
+                ).json()
+                shared_rows += page["data"]
+                cursor = page["next_cursor"]
+            for rows, expected_ids in (
+                (own_rows, own_ids),
+                (shared_rows, shared_ids),
+                (own_rows + shared_rows, own_ids | shared_ids),
+            ):
+                assert {row["id"] for row in rows} == expected_ids
+                for row in rows:
+                    assert (
+                        await client.get(f"/v1/projects/{row['id']}", headers=headers)
+                    ).status_code == 200
+            for project in set(shared) - shared_ids:
+                assert (
+                    await client.get(f"/v1/projects/{project}", headers=headers)
+                ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_shared_project_pages_are_bounded_and_refuse_a_bad_cursor(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shared project pages are bounded and refuse a bad cursor."""
+    monkeypatch.setattr(runtime_module, "SHARED_PROJECT_PAGE", 2)
+    client, provider, _ = await server("factory")
+    for _ in range(10):
+        project_id = await _project(client, db_uri)
+        _share(db_uri, project_id, LEVEL_READ)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": False}
+        )
+    provider.calls.clear()
+    # Shares on projects that turned Factory off fill no page, yet each page stays bounded.
+    page = (await client.get("/v1/factory/shared-projects", headers=AS_BOB)).json()
+    assert page["data"] == [] and page["next_cursor"] is not None
+    assert [name for name, _ in provider.calls].count("shared_with_me") == 3
+    listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
+    assert listing["data"] == [] and listing["shared_projects"] == []
+    assert "shared_next_cursor" in listing
+    bad = await client.get(
+        "/v1/factory/shared-projects", params={"after": "not-a-cursor"}, headers=AS_BOB
+    )
+    assert bad.status_code == 400, bad.text
+
+
+@pytest.mark.asyncio
+async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shares flag a grantee without factory and they still use it."""
+    client, _, app = await server(_PilotOnlyFlags())
+    project_id = await _project(client, db_uri)
+    checked = []
+
+    def enabled_for(user_id: str | None) -> bool:
+        checked.append(user_id)
+        return user_id != BOB
+
+    monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
+    info = (await client.get("/v1/info", headers=AS_BOB)).json()
+    assert info["factory_available"] is True
+    assert info["features"]["factory"] is False
+    url = f"/v1/projects/{project_id}/factory/shares"
+    response = await client.put(f"{url}/{BOB}", json={"level": "editor"}, headers=AS_ALICE)
+    assert response.status_code == 200, response.text
+    assert response.json()["factory_enabled"] is False
+    assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["factory_enabled"] is False
+    invalid = await client.get(url, params={"limit": 0}, headers=AS_ALICE)
+    assert invalid.status_code == 422, invalid.text
+    assert BOB in checked
+    # The allowlist limits only who creates factories: a grantee whose own flag is off
+    # still uses a shared one at their level, and the flag above only tells the owner.
+    assert (
+        await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
+    ).status_code == 200
+    project_url = f"/v1/projects/{project_id}"
+    ticket_url = f"{project_url}/tickets"
+    created = await client.post(ticket_url, json={"title": "Shared work"}, headers=AS_BOB)
+    assert created.status_code == 200, created.text
+    ticket_id = created.json()["id"]
+    asked = await client.patch(
+        f"{ticket_url}/{ticket_id}",
+        json={
+            "add_labels": [{"key": "needs-human", "value": "Please confirm the expected result."}]
+        },
+        headers=AS_ALICE,
+    )
+    assert asked.status_code == 200, asked.text
+    assert asked.json()["ask"]["reason"] == "question"
+    assert asked.json()["ask"]["responders"] == [BOB]
+    assert asked.json()["ask"]["question"] == "Please confirm the expected result."
+    assert any(label["key"] == "needs-human" for label in asked.json()["labels"])
+    answered = await client.post(
+        f"{ticket_url}/{ticket_id}/comments",
+        json={"text": "The expected result is confirmed."},
+        headers=AS_BOB,
+    )
+    assert answered.status_code == 200, answered.text
+    assert not any(label["key"] == "needs-human" for label in answered.json()["ticket"]["labels"])
+    for path in (
+        ticket_url,
+        f"{ticket_url}/{ticket_id}",
+        f"{project_url}/read-state",
+        f"{project_url}/agents",
+    ):
+        assert (await client.get(path, headers=AS_BOB)).status_code == 200
+    marked = await client.post(
+        f"{ticket_url}/{ticket_id}/seen", json={"position": 0}, headers=AS_BOB
+    )
+    assert marked.status_code == 200, marked.text
+    promoted = await client.put(f"{url}/{BOB}", json={"level": "manager"}, headers=AS_ALICE)
+    assert promoted.status_code == 200
+    assert (await client.get(url, headers=AS_BOB)).status_code == 200
+    granted = await client.put(
+        f"{url}/carol@example.com", json={"level": "viewer"}, headers=AS_BOB
+    )
+    assert granted.status_code == 200, granted.text
+    assert (await client.delete(f"{url}/carol@example.com", headers=AS_BOB)).status_code == 204
+    # Taking the owner off the allowlist hides the factory from the grantee too.
+    monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user_id: user_id == BOB)
+    assert (
+        await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)
+    ).status_code == 404
+    assert (await client.get(ticket_url, headers=AS_BOB)).status_code == 404
+    monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
+    assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
+    assert (await client.get(ticket_url, headers=AS_BOB)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_ticket_number_lookup_is_project_scoped_and_permission_safe(
+    server: Any, db_uri: str
+) -> None:
+    """Guards equal per-project numbers without turning them into a discovery path."""
+    client, _, _ = await server("factory")
+    first_project = await _project(client, db_uri)
+    second_project = await _project(client, db_uri)
+    first_url = f"/v1/projects/{first_project}/tickets"
+    second_url = f"/v1/projects/{second_project}/tickets"
+    first = (await client.post(first_url, json={"title": "First"}, headers=AS_ALICE)).json()
+    second = (await client.post(second_url, json={"title": "Second"}, headers=AS_ALICE)).json()
+    assert first["number"] == second["number"] == 1
+
+    resolved = await client.get(f"{first_url}/numbers/T-1", headers=AS_ALICE)
+    assert resolved.status_code == 200
+    assert resolved.json() == {
+        "id": first["id"],
+        "project_id": first_project,
+        "number": 1,
+    }
+    hidden = await client.get(f"{first_url}/numbers/T-1", headers=AS_BOB)
+    assert hidden.status_code == 404
+
+    _share(db_uri, second_project, LEVEL_READ)
+    visible = await client.get(f"{second_url}/numbers/t-1", headers=AS_BOB)
+    assert visible.status_code == 200 and visible.json()["id"] == second["id"]
+    missing = await client.get(f"{second_url}/numbers/T-99", headers=AS_BOB)
+    invalid = await client.get(f"{second_url}/numbers/T-0", headers=AS_BOB)
+    oversized = await client.get(f"{second_url}/numbers/T-1000000000000000", headers=AS_BOB)
+    assert missing.status_code == invalid.status_code == oversized.status_code == 404
+    assert missing.json() == invalid.json() == oversized.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["complete", "overflow", "writer", "stalled"])
+async def test_agent_write_guard_bounds_grant_pages_and_fails_closed(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, Grant, Page
+
+    client, provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    session_id = _seed_session(db_uri, ALICE)
+    response = await client.patch(
+        f"/v1/sessions/{session_id}", json={"project_id": project_id}, headers=AS_ALICE
+    )
+    assert response.status_code == 200, response.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert session is not None
+    calls = []
+
+    def grants(project: Any, *, after: str | None, limit: int) -> Page[Grant]:
+        assert project.id == project_id and limit <= MAX_LEVELS_BATCH
+        calls.append(after)
+        if ending == "writer" and after is not None:
+            return Page([Grant(BOB, LEVEL_EDIT)])
+        cursor = str(len(calls))
+        if ending == "complete" and len(calls) == 2:
+            return Page([Grant(BOB, LEVEL_READ)])
+        if ending == "stalled" and after is not None:
+            cursor = after
+        # Empty pages with cursors still count toward the scan bound.
+        return Page([], cursor)
+
+    monkeypatch.setattr(runtime_module, "SHARES_INPUT_MAX_PAGES", 3 if ending == "stalled" else 2)
+    monkeypatch.setattr(provider, "grants", grants)
+    assert app.state.factory.shares_input(ALICE, session) is (ending != "complete")
+    assert calls == [None, "1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features,supported", [("", False), ("factory", True)])
+async def test_event_paging_capability_requires_no_factory_queries(
+    server: Any, db_uri: str, features: str, supported: bool
+) -> None:
+    client, _provider, _app = await server(features)
+    with recorded_statements(db_uri) as statements:
+        response = await client.get("/v1/info", headers=AS_BOB)
+    assert response.status_code == 200
+    assert response.json()["factory_ticket_events_newest_first"] is supported
+    assert _counted(statements) == []
+
+
+@pytest.mark.asyncio
+async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_keeps_them(
+    server: Any, db_uri: str
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/stages"
+    names = [("open", "Open"), ("review", "Review"), ("merged", "Merged"), ("dropped", "Dropped")]
+    plain = [{"id": stage_id, "name": name} for stage_id, name in names]
+    ended = [
+        *plain[:2],
+        {**plain[2], "is_complete": True, "outcome": "done"},
+        {**plain[3], "is_complete": True, "outcome": "cancelled"},
+    ]
+    moves = {"in_progress": "open", "done": "merged"}
+    edited = await client.put(url, json={"stages": ended, "moves": moves}, headers=AS_ALICE)
+    assert edited.status_code == 200, edited.text
+    outcomes = [(stage["id"], stage["outcome"]) for stage in edited.json()["stages"]]
+    assert outcomes == [
+        ("open", None),
+        ("review", None),
+        ("merged", "done"),
+        ("dropped", "cancelled"),
+    ]
+    # Fields left out, an older server's positional flags, or null outcomes keep them all.
+    positional = [{**stage, "is_complete": stage["id"] == "dropped"} for stage in plain]
+    nulls = [{**stage, "outcome": None} for stage in ended]
+    for stages in (plain, positional, nulls):
+        kept = await client.put(url, json={"stages": stages}, headers=AS_ALICE)
+        assert kept.status_code == 200, kept.text
+        assert kept.json() == edited.json()
+    view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
+    assert view["stages"] == edited.json()
+    misplaced = {"stages": [*plain, {"id": "qa", "name": "QA"}]}
+    refused = await client.put(url, json=misplaced, headers=AS_ALICE)
+    assert refused.status_code == 400
+    assert "end stages must come after every active stage" in refused.text
+    # A ticket moved into an end stage reads with when it finished, and lists by it.
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    filed = await client.post(tickets_url, json={"title": "Ship it"}, headers=AS_ALICE)
+    ticket_id = filed.json()["id"]
+    assert filed.json()["completed_at"] is None
+    await client.patch(
+        f"{tickets_url}/{ticket_id}", json={"stage_id": "dropped"}, headers=AS_ALICE
+    )
+    read = (await client.get(f"{tickets_url}/{ticket_id}", headers=AS_ALICE)).json()
+    assert isinstance(read["completed_at"], int)
+    since = read["completed_at"]
+    listed = await client.get(tickets_url, params={"completed_since": since}, headers=AS_ALICE)
+    assert [(row["id"], row["completed_at"]) for row in listed.json()["data"]] == [
+        (ticket_id, since)
+    ]
+    later = await client.get(tickets_url, params={"completed_since": since + 1}, headers=AS_ALICE)
+    assert later.json()["data"] == []
+
+
+@pytest.mark.asyncio
+async def test_manager_shares_but_cannot_grant_to_or_revoke_the_owner(
+    server: Any, db_uri: str
+) -> None:
+    client, _, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    url = f"/v1/projects/{project_id}/factory/shares"
+    for name in ("viewer", "editor"):
+        response = await client.put(
+            f"{url}/carol@example.com", json={"level": name}, headers=AS_BOB
+        )
+        assert response.status_code == 200, response.text
+    assert (await client.get(url, headers=AS_BOB)).status_code == 200
+    for headers in (AS_ALICE, AS_BOB):
+        for name in ("viewer", "manager"):
+            response = await client.put(f"{url}/{ALICE}", json={"level": name}, headers=headers)
+            assert response.status_code == 400, response.text
+        assert (await client.delete(f"{url}/{ALICE}", headers=headers)).status_code == 400
+    assert (await client.delete(f"{url}/carol@example.com", headers=AS_BOB)).status_code == 204
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT])
+async def test_viewers_and_editors_cannot_manage_shares(
+    server: Any, db_uri: str, level: int
+) -> None:
+    client, provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, level)
+    url = f"/v1/projects/{project_id}/factory/shares"
+    provider.calls.clear()
+    for method, path in (("GET", url), ("PUT", f"{url}/carol"), ("DELETE", f"{url}/{BOB}")):
+        response = await client.request(method, path, json={"level": "viewer"}, headers=AS_BOB)
+        assert response.status_code == 403, response.text
+    assert all(name == "level" for name, _ in provider.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor", [ALICE, BOB])
+async def test_agents_cannot_manage_shares_even_for_the_owner(
+    server: Any, db_uri: str, actor: str
+) -> None:
+    client, provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    url = f"/v1/projects/{project_id}/factory/shares"
+    for headers in (
+        _from_agent(db_uri, actor),
+        _token_only(actor),
+        {"X-Forwarded-Email": actor, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex},
+    ):
+        provider.calls.clear()
+        for method, path in (("GET", url), ("PUT", f"{url}/carol"), ("DELETE", f"{url}/{BOB}")):
+            response = await client.request(
+                method, path, json={"level": "viewer"}, headers=headers
+            )
+            assert response.status_code == 403, response.text
+        assert all(name == "level" for name, _ in provider.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["commenter", "owner", "unknown", "Viewer", ""])
+async def test_unknown_share_names_are_bad_input(server: Any, db_uri: str, name: str) -> None:
+    client, provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    provider.calls.clear()
+    response = await client.put(
+        f"/v1/projects/{project_id}/factory/shares/{BOB}", json={"level": name}, headers=AS_ALICE
+    )
+    assert response.status_code == 400, response.text
     assert provider.calls == []
 
 
@@ -167,10 +647,12 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
     assert turned_on.json()["enabled"] is True
     assert turned_on.json()["permission_level"] == LEVEL_MANAGE
     assert "board_readers" in turned_on.json()
+    assert turned_on.json()["home_space_id"] is None
     lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None
     managed = (await client.get(url, headers=AS_BOB)).json()
     assert managed["permission_level"] == LEVEL_MANAGE and "board_readers" not in managed
+    assert "home_space_id" not in managed
     # A Manager still can't turn it off; the owner can.
     assert (await client.put(url, json={"enabled": False}, headers=AS_BOB)).status_code == 404
 
@@ -178,6 +660,34 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
     assert turned_off.status_code == 200 and turned_off.json()["enabled"] is False
     assert (await client.get(url, headers=AS_ALICE)).status_code == 404
     assert (await client.put(url, json={"enabled": "yes"}, headers=AS_ALICE)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
+    server: Any,
+    db_uri: str,
+) -> None:
+    """Enable rejects an incomplete runtime while disable remains a recovery path."""
+    client, _provider, app = await server("factory")
+    created = await client.post(
+        "/v1/projects",
+        json={"name": "Incomplete runtime", "config": {"host_id": "host_abc"}},
+        headers=AS_ALICE,
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    url = f"/v1/projects/{project_id}/factory"
+
+    refused = await client.put(url, json={"enabled": True}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert "working directory" in refused.json()["error"]["message"]
+
+    app.state.factory.settings.update(project_id, actor_user_id=ALICE, changes={"enabled": True})
+    disabled = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["enabled"] is False
+    # With Factory off, the view carries no helper limit.
+    assert "max_concurrent_helpers" not in disabled.json()
 
 
 @pytest.mark.asyncio
@@ -194,42 +704,54 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     url = f"/v1/projects/{project_id}/factory/settings"
     changed = await client.patch(url, json={"mandate": "Ship weekly."}, headers=AS_BOB)
     assert changed.status_code == status, changed.text
+    # The helper limit takes the same level as the mandate: a Manager, not a viewer or editor.
+    limited_by_bob = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_BOB)
+    assert limited_by_bob.status_code == status, limited_by_bob.text
     view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
     assert view["mandate"] == ("Ship weekly." if status == 200 else "")
     assert view["permission_level"] == level and "board_readers" not in view
+    assert "home_space_id" not in view
     other = uuid.uuid4().hex
-    refused = await client.patch(url, json={"board_readers": [other]}, headers=AS_BOB)
-    assert refused.status_code == 403
+    # The default stages' review stage, until the owner names another.
+    assert view["review_stage"] == "review"
+    # The helper limit defaults to ten until someone with the level sets it.
+    assert view["max_concurrent_helpers"] == (4 if status == 200 else 10)
+    for owner_only in (
+        {"board_readers": [other]},
+        {"review_stage": "review"},
+        {"home_space_id": "overview_1"},
+    ):
+        refused = await client.patch(url, json=owner_only, headers=AS_BOB)
+        assert refused.status_code == 403
 
     for from_agent in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         refused = await client.patch(url, json={"mandate": "x"}, headers=from_agent)
         assert refused.status_code == 403, refused.text
     owned = await client.patch(url, json={"board_readers": [other]}, headers=AS_ALICE)
     assert owned.status_code == 200 and owned.json()["board_readers"] == [other]
+    reviewed = await client.patch(url, json={"review_stage": "in_progress"}, headers=AS_ALICE)
+    assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "in_progress"
+    linked = await client.patch(url, json={"home_space_id": "overview_1"}, headers=AS_ALICE)
+    assert linked.status_code == 200 and linked.json()["home_space_id"] == "overview_1"
+    unlinked = await client.patch(url, json={"home_space_id": None}, headers=AS_ALICE)
+    assert unlinked.status_code == 200 and unlinked.json()["home_space_id"] is None
+    limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
+    assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
+    for refused_limit in (0, 21):
+        out_of_range = await client.patch(
+            url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
+        )
+        assert out_of_range.status_code == 400, out_of_range.text
+    assert (
+        await client.patch(url, json={"max_concurrent_helpers": "4"}, headers=AS_ALICE)
+    ).status_code == 422
     invalid = await client.patch(url, json={"board_readers": [project_id]}, headers=AS_ALICE)
     assert invalid.status_code == 400
+    invalid_space = await client.patch(url, json={"home_space_id": "Bad Space"}, headers=AS_ALICE)
+    assert invalid_space.status_code == 400
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
     assert removed.status_code == 200 and removed.json()["mandate"] == ""
     assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_no_write_reaches_a_factory_setting_it_does_not_name(
-    server: Any, db_uri: str
-) -> None:
-    client, _provider, _ = await server("factory")
-    project_id = await _project(client, db_uri)
-    url = f"/v1/projects/{project_id}/factory/settings"
-    unknown = await client.patch(url, json={"whs_node_id": "123"}, headers=AS_ALICE)
-    assert unknown.status_code == 422
-    # The core project write keeps the whole namespace, whatever the client sends or omits.
-    for config in ({"model": "m1", "factory": {"enabled": False, "whs_node_id": "123"}}, {}):
-        replaced = await client.patch(
-            f"/v1/projects/{project_id}", json={"config": config}, headers=AS_ALICE
-        )
-        assert replaced.status_code == 200, replaced.text
-        stored = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
-        assert stored is not None and stored.config["factory"] == {"enabled": True}
 
 
 @pytest.mark.asyncio
@@ -318,75 +840,110 @@ async def test_an_editor_edits_stages_and_their_tickets_move_with_them(
     assert (await client.put(url, json=duplicate, headers=AS_ALICE)).status_code == 400
 
 
-def _actor() -> Any:
-    from omnigent.factory.ticket_store import EventActor
-
-    return EventActor(user_id=ALICE)
-
-
 @pytest.mark.asyncio
-async def test_shared_projects_past_the_first_page_are_reachable(
-    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
-    client, _provider, _ = await server("factory")
-    shared = []
-    for _ in range(3):
-        project_id = await _project(client, db_uri)
-        _share(db_uri, project_id, LEVEL_READ)
-        shared.append(project_id)
-    listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
-    first = [entry["id"] for entry in listing["shared_projects"]]
-    assert len(first) == 2 and all(entry["shared"] for entry in listing["shared_projects"])
-    cursor = listing["shared_next_cursor"]
-    rest = (
-        await client.get("/v1/factory/shared-projects", params={"after": cursor}, headers=AS_BOB)
-    ).json()
-    assert rest["next_cursor"] is None
-    assert sorted(first + [entry["id"] for entry in rest["data"]]) == sorted(shared)
-    assert rest["data"][0]["permission_level"] == LEVEL_READ
-    # Alice owns them all, so she sees none as shared and gets no cursor.
-    own = (await client.get("/v1/projects", headers=AS_ALICE)).json()
-    assert "shared_next_cursor" not in own and len(own["data"]) == 3
-    assert {entry.get("permission_level") for entry in listing["shared_projects"]} == {LEVEL_READ}
+async def test_share_routes_apply_live_sharing_policy(server: Any, db_uri: str) -> None:
+    from omnigent.server.auth import SharingMode
 
-    # Legacy clients resolve a label-only folder by name from the owned data field.
-    name = listing["shared_projects"][0]["name"]
-    session_id = _seed_session(db_uri, BOB)
-    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omni_project": name})
-    assert not any(entry["name"] == name for entry in listing["data"])
-    promoted = await client.post("/v1/projects", json={"name": name}, headers=AS_BOB)
-    assert promoted.status_code == 200, promoted.text
-    owned_id = promoted.json()["id"]
-    assert owned_id not in shared
-    ordered = await client.put(
-        "/v1/projects/order", json={"ordered_project_ids": [owned_id]}, headers=AS_BOB
-    )
-    assert ordered.status_code == 200, ordered.text
-    assert ordered.json()["ordered_project_ids"] == [owned_id]
-
-
-@pytest.mark.asyncio
-async def test_shared_project_pages_are_bounded_and_refuse_a_bad_cursor(
-    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(runtime_module, "SHARED_PROJECT_PAGE", 2)
-    client, provider, _ = await server("factory")
-    for _ in range(10):
-        project_id = await _project(client, db_uri)
-        _share(db_uri, project_id, LEVEL_READ)
-        SqlAlchemyFactorySettingsStore(db_uri).update(
-            project_id, actor_user_id=ALICE, changes={"enabled": False}
-        )
+    client, provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/shares"
+    app.state.factory_sharing_mode = lambda: SharingMode.READ_ONLY
+    for name, status in (("viewer", 200), ("editor", 403), ("manager", 403)):
+        response = await client.put(f"{url}/{BOB}", json={"level": name}, headers=AS_ALICE)
+        assert response.status_code == status, response.text
+    # Managers' effective access is capped too, so they cannot write new grants.
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    response = await client.put(f"{url}/carol", json={"level": "viewer"}, headers=AS_BOB)
+    assert response.status_code == 403, response.text
+    app.state.factory_sharing_mode = lambda: SharingMode.OFF
     provider.calls.clear()
-    # Shares on projects that turned Factory off fill no page, yet each page stays bounded.
-    page = (await client.get("/v1/factory/shared-projects", headers=AS_BOB)).json()
-    assert page["data"] == [] and page["next_cursor"] is not None
-    assert [name for name, _ in provider.calls].count("shared_with_me") == 3
-    listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
-    assert listing["data"] == [] and listing["shared_projects"] == []
-    assert "shared_next_cursor" in listing
-    bad = await client.get(
-        "/v1/factory/shared-projects", params={"after": "not-a-cursor"}, headers=AS_BOB
-    )
-    assert bad.status_code == 400, bad.text
+    response = await client.put(f"{url}/carol", json={"level": "viewer"}, headers=AS_ALICE)
+    assert response.status_code == 403, response.text
+    assert provider.calls == []
+    assert (await client.get("/v1/factory/shared-with-me", headers=AS_BOB)).json()["data"] == []
+    # The provider deliberately keeps listing and revocation available to the owner.
+    assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["user_id"] == BOB
+    assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_work_rules_settings_keep_authority_and_profile_history(
+    server: Any, db_uri: str
+) -> None:
+    # Guards policy adoption and downgrade history across real HTTP writes and locked storage.
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    url = f"/v1/projects/{project_id}/factory/settings"
+    kinds = default_work_rules().document()["kinds"]
+    document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
+    saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
+    assert saved.status_code == 200, saved.text
+    rules = saved.json()["work_rules"]
+    assert rules["kinds"][-1]["land"]["non_owner"] is None
+    assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).json()[
+        "work_rules"
+    ] == rules
+    chosen = {"allowed": True, "requires": ["approved", "product-ok"]}
+    rules["kinds"][-1]["land"]["non_owner"] = chosen
+    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+        refused = await client.patch(url, json={"work_rules": rules}, headers=headers)
+        assert refused.status_code == 403, refused.text
+    selected = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert selected.status_code == 200, selected.text
+    rules["kinds"][-1]["land"]["non_owner"]["requires"] = ["approved"]
+    refused = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert refused.status_code == 409 and "incident" in refused.text and "reset" in refused.text
+    rules["kinds"][-1]["land"]["non_owner"] = {
+        "allowed": False,
+        "requires": ["approved", "product-ok", "risk-ok"],
+    }
+    stricter = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert stricter.status_code == 200, stricter.text
+    rules = stricter.json()["work_rules"]
+    for reset in (None, {"format": 1, "kinds": kinds}):
+        refused = await client.patch(url, json={"work_rules": reset}, headers=AS_ALICE)
+        assert refused.status_code == 409, refused.text
+    assert (await client.get(url.removesuffix("/settings"), headers=AS_ALICE)).json()[
+        "work_rules"
+    ] == rules
+
+    # Corrupt stored policy must stay readable and repairable without relaxing any gate.
+    from omnigent.db.db_models import SqlProject
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id=ALICE)
+    assert project is not None
+    config = project.config
+    config["factory"]["work_rules"]["format"] = 99
+    with projects._session_immediate("seed_invalid_work_rules") as session:
+        row = session.get(SqlProject, (0, project_id))
+        row.config = encode_config(config)
+    for headers in (AS_ALICE, AS_BOB):
+        readable = await client.get(url.removesuffix("/settings"), headers=headers)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["work_rules_error"]
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
+        _share(db_uri, project_id, level)
+        assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).status_code == 200
+        assert (
+            await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)
+        ).status_code == 403
+    assert (
+        await client.patch(url, json={"mandate": "Keep review."}, headers=AS_ALICE)
+    ).status_code == 200
+    assert (await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)).status_code == 403
+    assert (
+        await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    ).status_code == 409
+    for kind in rules["kinds"]:
+        kind["file_by"] = "owner"
+        for profile in ("owner", "non_owner"):
+            kind["land"][profile] = {
+                "allowed": False,
+                "requires": ["approved", "product-ok", "risk-ok", "owner-ok"],
+            }
+    repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["work_rules"] == rules

@@ -55,8 +55,8 @@ def _capture_stack(thread_id: int) -> str:
 def monitor_event_loop(
     *,
     process_role: Literal["server", "runner"] = "server",
-    stall_threshold_s: float = 5.0,
-    sample_interval_s: float = 1.0,
+    stall_threshold_s: float = 1.5,
+    sample_interval_s: float = 0.5,
     report_interval_s: float = 60.0,
 ) -> Iterator[None]:
     """Watch the current loop from a dedicated thread until the context exits.
@@ -64,6 +64,10 @@ def monitor_event_loop(
     A timer acknowledges progress; the watchdog needs neither the loop nor its
     executor to capture a stack. Reports are rate limited across all stalls in
     this context. A native extension holding the GIL can also delay this thread.
+
+    A block of ``B`` seconds reads as ``B`` to ``B + sample_interval_s`` since the
+    last heartbeat, so with these defaults a block of 2 s or more is caught when
+    this thread gets to run, and some from 1 s; reports stay rate limited.
     """
     if process_role not in {"server", "runner"}:
         raise ValueError("Watchdog process role must be server or runner")

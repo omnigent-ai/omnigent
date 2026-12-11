@@ -22,7 +22,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -75,6 +75,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
+from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
 from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
@@ -85,6 +86,8 @@ from omnigent.native.native_coding_agents import (
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
+from omnigent.runner.acp_model_options import forget_delivered as forget_acp_model_options
+from omnigent.runner.acp_model_options import report_acp_model_options
 from omnigent.runner.acp_subagent_sessions import (
     _chain_acp_subagent_post,
     _complete_acp_subagent_child,
@@ -112,11 +115,12 @@ from omnigent.runner.background_titles import (
 )
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
 from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.chrome_browser import register_chrome_browser_routes
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
-    invalidate_server_workflow_flag,
+    invalidate_server_features,
     server_workflows_enabled,
 )
 from omnigent.runner.launch_failure import (
@@ -215,13 +219,13 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
-    is_codex_native_subagent_wrapper,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
     mark_subagent_work_started,
     mark_subagent_work_terminal,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    subagent_needs_inbox_wake,
     unregister_child_session,
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
@@ -229,6 +233,7 @@ from omnigent.runner.subagent_work import (
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.prompt import (
+    GATED_COMPOSED_INSTRUCTION_HARNESSES,
     build_instructions,
     build_instructions_nullable,
     raw_author_instructions,
@@ -245,6 +250,7 @@ from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
+_CATCH_UP_ACCEPTED_RERUNS = itertools.count(1)
 _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-bridge-notify")
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
@@ -253,6 +259,10 @@ _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
 _CLAUDE_PENDING_PROMPT_POLL_S = 0.5
+# How often a pending agent-requested compaction rechecks settlement.
+_SESSION_COMPACT_POLL_INTERVAL_S = 0.25
+# How long graceful shutdown waits for compaction controls being dispatched.
+_SESSION_COMPACT_WITHDRAW_TIMEOUT_S = 5.0
 
 # How long a message refused by a launcher sign-in may wait, including the time the server
 # already had it queued. Must stay inside the server's pending-input lifetime, so a refusal
@@ -307,8 +317,9 @@ _SPEC_FETCH_HTTP_STATUS = re.compile(r"failed with HTTP (\d{3})$")
 def _spec_resolve_error_detail(exc: BaseException) -> str:
     """Name a failed agent-spec load's structured cause in the client detail.
 
-    Only the exception type, its direct cause's type, and the server's HTTP
-    status appear; the free-form text stays in the runner log.
+    Only the exception type, its direct cause's type, the server's HTTP status
+    and a credential failure's user-facing remedy appear; other free-form text
+    stays in the runner log.
 
     :param exc: The spec resolver failure, e.g. ``httpx.ConnectError(...)`` or
         ``RuntimeError("spec_resolver: GET /v1/... failed with HTTP 503")``.
@@ -320,7 +331,22 @@ def _spec_resolve_error_detail(exc: BaseException) -> str:
     if status is not None:
         cause = f"{cause} HTTP {status.group(1)}"
     detail = _client_safe_error_detail(exc, context="spec resolve")
+    auth_error = next(
+        (error for error in (exc, exc.__cause__) if isinstance(error, DatabricksAuthError)), None
+    )
+    if auth_error is not None:
+        detail = _with_credential_remedy(auth_error, detail)
     return f"Could not load the agent spec ({cause}). {detail}"
+
+
+def _with_credential_remedy(error: DatabricksAuthError, detail: str) -> str:
+    """Prefix a client detail with a credential failure's message, written for the user.
+
+    :param error: e.g. ``DatabricksAuthError("... Run: databricks auth login -p dev")``.
+    :param detail: Client-safe detail from :func:`_client_safe_error_detail`.
+    :returns: e.g. ``"... Run: databricks auth login -p dev. Request failed on the runner; ..."``.
+    """
+    return f"{str(error).rstrip('.')}. {detail}"
 
 
 def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> None:
@@ -924,13 +950,69 @@ class InstructionComposition:
     composed: str | None
 
 
-# Harnesses whose executor reads the wire ``instructions`` field itself and
-# needs the gated ``InstructionComposition.composed`` value there instead of
-# the default fallback-including composed-per-turn string — opencode-native
-# via its NativePrompt.system_prompt; hermes via HermesExecutor.run_turn's
-# system_prompt param. See the harness-conditional swap in
-# _stream_message_to_harness.
-_GATED_COMPOSED_INSTRUCTION_HARNESSES = frozenset({"opencode-native", "hermes"})
+# Automatic notification retries can last 24 hours (notifications.PENDING_MAX_AGE_SECONDS).
+_TAKEN_STORED_TTL_S = 24 * 60 * 60
+_TAKEN_STORED_MAX = 256
+
+
+@dataclasses.dataclass(frozen=True)
+class _TakenInput:
+    accepted_at: float
+    delivery_attempt_id: str | None
+
+
+def _taken_input(body: Mapping[str, Any]) -> _TakenInput:
+    attempt = body.get("delivery_attempt_id")
+    return _TakenInput(time.monotonic(), attempt if isinstance(attempt, str) else None)
+
+
+class _TakenInputIds(dict[str, _TakenInput]):
+    """Current turn identities and bounded recent stored identities in one taken index.
+
+    A runner restart loses this in-memory record of accepted inputs.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stored: OrderedDict[str, _TakenInput] = OrderedDict()
+
+    def expire(self) -> None:
+        before = time.monotonic() - _TAKEN_STORED_TTL_S
+        while self.stored and next(iter(self.stored.values())).accepted_at < before:
+            self.stored.popitem(last=False)
+
+    def remember(self, stored_id: str, accepted: _TakenInput) -> None:
+        self.expire()
+        self.stored[stored_id] = accepted
+        self.stored.move_to_end(stored_id)
+        while len(self.stored) > _TAKEN_STORED_MAX:
+            self.stored.popitem(last=False)
+
+    def accepted(self, stored_id: str) -> _TakenInput | None:
+        self.expire()
+        return self.stored.get(stored_id)
+
+
+@dataclasses.dataclass(frozen=True)
+class _InboxWakeDelivery:
+    trigger_id: str
+    stable_id: str
+    is_rewake: bool
+    notice_key: str
+
+
+def _taken_input_identities(body: Mapping[str, Any]) -> set[str]:
+    """Keep persisted and native stable aliases in the same acceptance index."""
+    identities: set[str] = set()
+    for field, kind in (
+        ("persisted_item_id", "stored"),
+        ("stable_id", "stable"),
+        ("input_stable_id", "stable"),
+    ):
+        value = body.get(field)
+        if isinstance(value, str) and value:
+            identities.add(f"{kind}:{value}")
+    return identities
 
 
 def _history_message_from_body(body: _JsonObject) -> _JsonObject:
@@ -1702,6 +1784,17 @@ def create_runner_app(
     # point reached on every exit path (clean end, setup error, cancel).
     _sdk_compact_inprogress: set[str] = set()
     app.state.sdk_compact_inprogress = _sdk_compact_inprogress
+    # A stopping turn can still issue tools while interrupt forwarding drains.
+    _compaction_stopped_turns: set[str] = set()
+    _compaction_controls_inflight: dict[str, int] = {}
+    _compaction_cancel_epochs: dict[str, int] = {}
+    # Agent-requested compactions waiting for their session to settle; the
+    # settle loop consumes each entry.
+    _session_compact_pending: set[str] = set()
+    app.state.session_compact_pending = _session_compact_pending
+    # Sessions whose compaction control is being dispatched right now.
+    _session_compact_dispatching: dict[str, asyncio.Task[None]] = {}
+    app.state.session_compact_dispatching = _session_compact_dispatching
     _native_pane_status: dict[str, str] = {}
     app.state.native_pane_status = _native_pane_status
     # Detached watchers answering a /model confirm dialog that pops after
@@ -1721,7 +1814,7 @@ def create_runner_app(
     _ingest_now_serving: dict[str, int] = {}
     _ingest_cond: dict[str, asyncio.Condition] = {}
     # Server pending IDs owned by each session's current turn, including injections.
-    _turn_pending_ids: dict[str, set[str]] = {}
+    _turn_pending_ids: dict[str, _TakenInputIds] = {}
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
     # Desynced conversations; cleared when a fresh turn binds.
@@ -1767,6 +1860,7 @@ def create_runner_app(
     # still held a sub-agent result (typically: the server was down when the
     # child finished). The catch-up scan re-attempts these on tunnel reconnect.
     _stranded_wake_parents: set[str] = set()
+    _stranded_wake_kinds: dict[str, _InboxWakeDelivery] = {}
     # Single-flight holder for the paced stranded-wake retry loop, so
     # back-to-back reconnects don't stack concurrent retry loops.
     _stranded_wake_retry_task: list[asyncio.Task[None]] = []
@@ -1780,6 +1874,43 @@ def create_runner_app(
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
     app.state.session_event_queues = _session_event_queues
+    from omnigent.runner.native_input_completion import NativeInputCompletions
+
+    # The runner event loop owns these maps and the optional observer registry.
+    native_input_completions = NativeInputCompletions()
+    native_completion_markers: dict[str, Path] = {}
+
+    def _disarm_native_completion(session_id: str) -> None:
+        from omnigent.native.input_completion import disarm
+
+        disarm(session_id)
+        native_input_completions.forget(session_id)
+        marker = native_completion_markers.pop(session_id, None)
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+
+    def _arm_native_completion(session_id: str) -> None:
+        from omnigent.native.input_completion import arm
+
+        def observed(kind: str, evidence: Mapping[str, object]) -> None:
+            if kind == "codex_end":
+                ends = native_input_completions.end_codex(
+                    session_id, {**evidence, "native_turn_ended": True}
+                )
+            elif kind == "claude_boundary":
+                ends = native_input_completions.claude_candidate(session_id, evidence)
+            elif kind == "claude_receipt":
+                native_input_completions.mirror_claude(session_id, evidence)
+                ends = []
+            else:
+                return
+            for end in ends:
+                _publish_event(session_id, end)
+            if not native_input_completions.pending(session_id):
+                _disarm_native_completion(session_id)
+
+        arm(session_id, observed)
+
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
 
@@ -1854,6 +1985,13 @@ def create_runner_app(
         record as it was.
         """
         _native_pane_status[session_id] = status
+        if status in ("idle", "failed") and session_id in _compaction_stopped_turns:
+            # Watcher-only idles (Claude sends no Stop hook on interrupt) must
+            # reopen too; run after the caller's adjacent registry update.
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().call_soon(
+                    _resume_native_compaction_if_settled, session_id
+                )
         if inferred is True and status == "running":
             return
         reason = (
@@ -1980,6 +2118,8 @@ def create_runner_app(
         return held
 
     def _has_active_work(*, include_pane_activity: bool = True) -> bool:
+        if _session_compact_dispatching:
+            return True
         if _active_turns:
             return True
         if _undelivered_input_reports:
@@ -2533,6 +2673,27 @@ def create_runner_app(
         if event.lifecycle != TerminalLifecycle.REQUIRED:
             return
 
+        exit_turn_epoch = _turn_bind_epoch.get(event.session_id)
+        exited_app_server = _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
+
+        def _exit_still_owns_runtime() -> bool:
+            return (
+                _terminal_exit_still_owns_session(event, exit_turn_epoch)
+                and _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
+                is exited_app_server
+            )
+
+        async def _teardown_after_exit() -> None:
+            if not _exit_still_owns_runtime():
+                return
+            await _cancel_session_compaction(event.session_id)
+            if not event.expected_close and _exit_still_owns_runtime():
+                await _native_runtime.teardown_codex_native_app_server(event.session_id)
+
+        _teardown_task = asyncio.create_task(_teardown_after_exit())
+        _teardown_task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(_teardown_task)
+
         # Omnigent killed this pane after a delivery timeout. The turn's own
         # error is the failure; a terminal-exit failure would be a second one.
         if event.expected_close:
@@ -2548,23 +2709,6 @@ def create_runner_app(
             _required_terminal_exit_errors[event.session_id] = _build_delivery_timeout_error(event)
             _release_required_terminal_session(event, grace_s=_EXPECTED_CLOSE_RELEASE_GRACE_S)
             return
-
-        # A required terminal exit ends the session. Tear down any registered
-        # Codex app-server alongside it; this is a no-op for other harnesses.
-        exit_turn_epoch = _turn_bind_epoch.get(event.session_id)
-        exited_app_server = _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
-
-        async def _teardown_after_exit() -> None:
-            if (
-                _terminal_exit_still_owns_session(event, exit_turn_epoch)
-                and _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
-                is exited_app_server
-            ):
-                await _native_runtime.teardown_codex_native_app_server(event.session_id)
-
-        _teardown_task = asyncio.create_task(_teardown_after_exit())
-        _teardown_task.add_done_callback(_background_tasks.discard)
-        _background_tasks.add(_teardown_task)
 
         # A dead required terminal cannot still be working a turn.
         _forget_native_pane_status(event.session_id)
@@ -2948,11 +3092,16 @@ def create_runner_app(
             body_sub_agent if isinstance(body_sub_agent, str) else None
         ):
             raise ValueError("session initialization envelope sub-agent mismatch")
-        return _load_envelope_session_init_context(
+        context = _load_envelope_session_init_context(
             envelope,
             session_id=session_id,
             agent_id=agent_id,
         )
+        from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
+
+        # Validated: an off answer stops the watches and any action still setting up.
+        await apply_host_chrome_answer(server_client, envelope.chrome_browser_agent_tools)
+        return context
 
     async def _resolve_session_fs_registry(
         session_id: str,
@@ -3224,6 +3373,13 @@ def create_runner_app(
         # landing anywhere in init — including that probe — must fence the
         # memoizing writes at the end of init.
         spec_cache_generation = _session_cache_generation(session_id)
+        # Only a session's first spec load adopts init's revision; caches a turn
+        # already built must still be rebuilt when a turn's revision differs.
+        adopts_init_revision = not (
+            session_id in _session_spec_cache
+            or session_id in _session_root_spec_cache
+            or session_id in _session_agent_revisions
+        )
 
         try:
             init_context = await _load_session_init_context(
@@ -3272,6 +3428,10 @@ def create_runner_app(
         surface_labels = init_context.labels or {}
         resource_registry.set_client_surface(
             session_id, surface_labels.get(CLIENT_SURFACE_LABEL_KEY)
+        )
+        resource_registry.set_execution_source(
+            session_id,
+            init_context.envelope.execution_source if init_context.envelope is not None else None,
         )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
@@ -3412,6 +3572,15 @@ def create_runner_app(
             if _session_cache_generation_is_current(session_id, spec_cache_generation):
                 _session_spec_cache[session_id] = spec_entry
                 _session_spec_start_harness[session_id] = (spec_entry, harness_name)
+                # The server read this revision before the runner fetched the spec,
+                # so the cached spec is at least as new as the revision recorded.
+                init_revision = (
+                    init_context.envelope.agent_revision
+                    if init_context.envelope is not None
+                    else None
+                )
+                if adopts_init_revision and init_revision:
+                    _session_agent_revisions.setdefault(session_id, init_revision)
         else:
             if spec_resolver is not None:
                 # spec_resolver was configured but returned no spec for this
@@ -4247,6 +4416,7 @@ def create_runner_app(
 
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
+        await _cancel_session_compaction(session_id)
         resource_registry.note_terminal_control_request(session_id, "delete_session")
         _cancel_claude_prompt_waiter(session_id)
         _session_message_buffers.pop(session_id, None)
@@ -4285,6 +4455,9 @@ def create_runner_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await turn_task
         await mcp_execution_registry.cancel_session(session_id)
+        # A tool finishing during teardown may have queued another request.
+        await _cancel_session_compaction(session_id)
+        _compaction_stopped_turns.discard(session_id)
         await cancel_session_questions(session_id)
         _session_message_buffers.pop(session_id, None)
         _live_response_id.pop(session_id, None)
@@ -4337,6 +4510,7 @@ def create_runner_app(
 
         await resource_registry.cleanup_session(session_id)
 
+        _disarm_native_completion(session_id)
         await _delete_native_bridge_dirs(
             server_client=server_client,
             session_id=session_id,
@@ -4392,6 +4566,7 @@ def create_runner_app(
         _subagent_recovery_locks.pop(session_id, None)
         _subagent_wake_pending.discard(session_id)
         _stranded_wake_parents.discard(session_id)
+        _stranded_wake_kinds.pop(session_id, None)
         _last_rewake_notice.pop(session_id, None)
         _latest_async_results.pop(session_id, None)
         _deferred_async_result_wakes.discard(session_id)
@@ -4778,6 +4953,30 @@ def create_runner_app(
     _start_sign_in_watch = _sign_in_watch.start_sign_in_watch
     _post_sign_in_hold_notice = _sign_in_watch.post_sign_in_hold_notice
 
+    def _remember_taken_input(
+        conv_id: str, body: Mapping[str, Any], *, active: bool = False
+    ) -> None:
+        accepted = _taken_input(body)
+        for identity in _taken_input_identities(body):
+            taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
+            taken.remember(identity, accepted)
+            if active:
+                taken[identity] = accepted
+
+    def _forget_refused_input(conv_id: str, body: Mapping[str, Any]) -> None:
+        taken = _turn_pending_ids.get(conv_id)
+        if taken is not None:
+            for identity in _taken_input_identities(body):
+                taken.stored.pop(identity, None)
+
+    def _release_taken_turn(conv_id: str) -> None:
+        taken = _turn_pending_ids.get(conv_id)
+        if taken is not None:
+            taken.clear()
+            taken.expire()
+            if not taken.stored:
+                _turn_pending_ids.pop(conv_id, None)
+
     def _begin_turn_slot(
         conv_id: str,
         body: Mapping[str, Any] | None = None,
@@ -4794,31 +4993,43 @@ def create_runner_app(
         :param inputs: Original inputs when the existing queue drain coalesces a batch.
         """
         _active_turns[conv_id] = None
+        _compaction_stopped_turns.discard(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
-        pending_id = body.get("pending_id") if body is not None else None
-        if isinstance(pending_id, str):
-            _turn_pending_ids[conv_id] = {pending_id}
-        else:
-            _turn_pending_ids.pop(conv_id, None)
+        taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
+        taken.clear()
+        for turn_input in turn_inputs:
+            pending_id = turn_input.get("pending_id")
+            if isinstance(pending_id, str):
+                taken[pending_id] = _taken_input(turn_input)
+            _remember_taken_input(conv_id, turn_input, active=True)
 
-    def _message_already_taken(conv_id: str, body: Mapping[str, Any]) -> bool:
-        """Whether a forward repeats a message that is still queued or running.
-
-        The server re-forwards a message under the same pending id when an
-        earlier forward timed out on its side; the runner may still hold that
-        earlier forward, so taking the repeat would deliver the message twice.
-        """
+    def _message_already_taken(conv_id: str, body: Mapping[str, Any]) -> _TakenInput | None:
+        """Reject a repeated accepted input, without confusing persistence with acceptance."""
         pending_id = body.get("pending_id")
-        if not isinstance(pending_id, str):
-            return False
-        if conv_id in _active_turns and pending_id in _turn_pending_ids.get(conv_id, ()):
-            return True
-        return any(
-            queued.get("pending_id") == pending_id
-            for queued in _session_message_buffers.get(conv_id, ())
-        )
+        identities = _taken_input_identities(body)
+        persisted_id = body.get("persisted_item_id")
+        if isinstance(persisted_id, str) and persisted_id:
+            # An edited send can reuse a client alias but has a distinct stored item.
+            identities = {f"stored:{persisted_id}"}
+            pending_id = None
+        taken = _turn_pending_ids.get(conv_id)
+        if taken is not None:
+            for identity in identities:
+                accepted = taken.accepted(identity)
+                if accepted is None and conv_id in _active_turns:
+                    accepted = taken.get(identity)
+                if accepted is not None:
+                    return accepted
+            if conv_id in _active_turns and isinstance(pending_id, str) and pending_id in taken:
+                return taken[pending_id]
+        for queued in _session_message_buffers.get(conv_id, ()):
+            if (isinstance(pending_id, str) and queued.get("pending_id") == pending_id) or (
+                identities & _taken_input_identities(queued)
+            ):
+                return _taken_input(queued)
+        return None
 
     def _release_live_turn_markers(conv_id: str) -> None:
         """Clear ``_live_response_id`` and the process-manager in-flight marker atomically.
@@ -4838,7 +5049,7 @@ def create_runner_app(
         if _active_turns.get(conv_id) is not occupant:
             return False
         _active_turns.pop(conv_id, None)
-        _turn_pending_ids.pop(conv_id, None)
+        _release_taken_turn(conv_id)
         _release_live_turn_markers(conv_id)
         _interrupted_sessions.discard(conv_id)
         return True
@@ -4917,7 +5128,7 @@ def create_runner_app(
             return
 
         _active_turns.pop(conv_id, None)
-        _turn_pending_ids.pop(conv_id, None)
+        _release_taken_turn(conv_id)
         _release_live_turn_markers(conv_id)
         # A claude-sdk `/compact` turn that ended without emitting
         # `response.compaction.completed` produced no compaction (nothing to
@@ -5143,16 +5354,20 @@ def create_runner_app(
             # later messages) — sweep it, tokens included.
             _sweep_dead_turn_slot(conv_id, target)
             return
-        _interrupted_sessions.add(conv_id)
-        await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
-        # Floor: force-cancel the runner Task when we own one. In stream mode
-        # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
-        # and direct interrupt/stop callers rely on the forwarded interrupt
-        # ending proxy_stream.
-        if isinstance(target, asyncio.Task):
-            if settle_grace_s > 0:
-                await asyncio.wait({target}, timeout=settle_grace_s)
-            await _cancel_active_turn(conv_id, expected_task=target)
+        with _interrupting_compaction(conv_id):
+            _interrupted_sessions.add(conv_id)
+            _invalidate_compaction_origin(conv_id)
+            await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
+            if _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
+                await _cancel_session_compaction(conv_id)
+            # Floor: force-cancel the runner Task when we own one. In stream mode
+            # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
+            # and direct interrupt/stop callers rely on the forwarded interrupt
+            # ending proxy_stream.
+            if isinstance(target, asyncio.Task):
+                if settle_grace_s > 0:
+                    await asyncio.wait({target}, timeout=settle_grace_s)
+                await _cancel_active_turn(conv_id, expected_task=target)
 
     async def _resync_turn_state(
         conv_id: str, reason: str, *, owner_response_id: str | None = None
@@ -5211,7 +5426,7 @@ def create_runner_app(
         )
         if stream_sentinel:
             _active_turns.pop(conv_id, None)
-            _turn_pending_ids.pop(conv_id, None)
+            _release_taken_turn(conv_id)
             await _forward_harness_interrupt(conv_id, turn_epoch=_entry_epoch)
         else:
             await _cancel_inprocess_turn(conv_id)
@@ -5629,11 +5844,6 @@ def create_runner_app(
                     )
                     _sdk_compact_inprogress.add(session_id)
                 _begin_turn_slot(session_id, next_body, inputs=all_bodies)
-                _turn_pending_ids[session_id] = {
-                    pending_id
-                    for body in all_bodies
-                    if isinstance(pending_id := body.get("pending_id"), str)
-                }
                 _publish_turn_status(session_id, "running")
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(next_body, session_id),
@@ -5657,15 +5867,19 @@ def create_runner_app(
         child_id: str,
         created_by: str | None,
         *,
-        is_rewake: bool = False,
+        delivery: _InboxWakeDelivery,
     ) -> None:
         delivered = await _deliver_subagent_wake_post(
-            server_client, parent_id, notice, created_by=created_by
+            server_client, parent_id, notice, created_by=created_by, stable_id=delivery.stable_id
         )
+        # A delayed reply from an older episode must not clear its recovery wake.
+        if _stranded_wake_kinds.get(parent_id) is not delivery:
+            return
         if delivered:
             _stranded_wake_parents.discard(parent_id)
-            if is_rewake:
-                _last_rewake_notice[parent_id] = notice
+            _stranded_wake_kinds.pop(parent_id, None)
+            if delivery.is_rewake:
+                _last_rewake_notice[parent_id] = delivery.notice_key
         else:
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.add(parent_id)
@@ -5684,6 +5898,7 @@ def create_runner_app(
         notice_for_pending: Callable[[int], str],
         *,
         source_id: str,
+        trigger_id: str,
         created_by: str | None,
         is_rewake: bool = False,
     ) -> None:
@@ -5696,17 +5911,36 @@ def create_runner_app(
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        notice = notice_for_pending(inbox.qsize())
-        if is_rewake and notice == _last_rewake_notice.get(session_id):
+        pending = inbox.qsize()
+        notice = notice_for_pending(pending)
+        notice_key = f"{notice}:{pending}"
+        # Reconnecting retries a failed wake's kind, even when its caller uses the default.
+        previous = _stranded_wake_kinds.get(session_id)
+        if is_rewake and notice_key == _last_rewake_notice.get(session_id):
             return
+        if previous and previous.trigger_id == trigger_id and not is_rewake:
+            delivery = previous
+        else:
+            # Recovery is a new delivery episode; reconnect retries keep this identity.
+            generation = f"recovery:{uuid.uuid4().hex}" if is_rewake else "False:0"
+            delivery = _InboxWakeDelivery(
+                trigger_id=trigger_id,
+                stable_id=uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"inbox-wake:{session_id}:{trigger_id}:{generation}",
+                ).hex,
+                is_rewake=is_rewake,
+                notice_key=notice_key,
+            )
         _subagent_wake_pending.add(session_id)
+        _stranded_wake_kinds[session_id] = delivery
         _wake_task = loop.create_task(
             _post_subagent_wake_notice(
                 session_id,
                 notice,
                 source_id,
                 created_by,
-                is_rewake=is_rewake,
+                delivery=delivery,
             )
         )
         _wake_task.add_done_callback(_background_tasks.discard)
@@ -5715,19 +5949,18 @@ def create_runner_app(
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
             return
-        # Codex owns its internal threads and /side chats. Independent Omnigent
-        # workers still owe an inbox wake, even when their parent runs Codex.
-        if is_codex_native_subagent_wrapper(entry.wrapper_label):
+        if not subagent_needs_inbox_wake(entry):
             return
         _schedule_inbox_wake(
             entry.parent_session_id,
-            lambda pending: _format_subagent_wake_notice(
+            lambda _pending: _format_subagent_wake_notice(
                 agent=entry.agent,
                 title=entry.title,
                 status=entry.status,
-                pending=pending,
+                pending=None,
             ),
             source_id=entry.child_session_id,
+            trigger_id=f"subagent:{entry.work_id}:{entry.status}",
             created_by=entry.created_by,
             is_rewake=is_rewake,
         )
@@ -5739,10 +5972,11 @@ def create_runner_app(
         _finished_at, handle_id, tool_name, status = latest
         _schedule_inbox_wake(
             session_id,
-            lambda pending: _format_async_result_wake_notice(
-                handle_id=handle_id, tool_name=tool_name, status=status, pending=pending
+            lambda _pending: _format_async_result_wake_notice(
+                handle_id=handle_id, tool_name=tool_name, status=status, pending=None
             ),
             source_id=handle_id,
+            trigger_id=f"async:{handle_id}:{status}",
             created_by=None,
             is_rewake=is_rewake,
         )
@@ -5799,6 +6033,7 @@ def create_runner_app(
             # later episode's matching notice is wrongly deduped.
             _last_rewake_notice.pop(parent_session_id, None)
             _stranded_wake_parents.discard(parent_session_id)
+            _stranded_wake_kinds.pop(parent_session_id, None)
         # A parent whose wake POST exhausted its retries has no pending flag,
         # but its inbox still holds an undelivered result — rescue it too.
         stranded_retry = parent_session_id in _stranded_wake_parents
@@ -5829,6 +6064,7 @@ def create_runner_app(
                 _stranded_wake_parents.discard(parent_id)
                 inbox = _session_inboxes.get(parent_id)
                 if inbox is None or inbox.empty():
+                    _stranded_wake_kinds.pop(parent_id, None)
                     continue
                 _logger.info(
                     "Re-attempting stranded sub-agent wake for parent=%s after reconnect",
@@ -6005,6 +6241,14 @@ def create_runner_app(
                 session_labels.get(BRIDGE_ID_LABEL_KEY) or session_id
             )
 
+        from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
+        from omnigent.runner.chrome_browser_agent_routing import host_chrome_browser_enabled
+
+        host_chrome = await host_chrome_browser_enabled(
+            server_client,
+            _unwrap_spec_entry(spec_entry),
+            harness=_session_harness_name(session_id),
+        )
         # Same agent and no bridge hint to check against: skip the lookup that
         # would cost a server round trip. This rests on a bridge id only ever
         # being reassigned alongside the agent (a native-harness-family
@@ -6017,6 +6261,7 @@ def create_runner_app(
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
+            and current.host_chrome == host_chrome
             and known_bridge_dir is None
         ):
             return
@@ -6040,6 +6285,7 @@ def create_runner_app(
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
+            and current.host_chrome == host_chrome
             and current.bridge_dir == bridge_dir
         ):
             return
@@ -6048,6 +6294,7 @@ def create_runner_app(
             build_native_relay_tool_schemas,
             filter_workflow_tool_schemas,
         )
+        from omnigent.spec.types import MEMORY_TOOL_NAMES
 
         relay_spec = _unwrap_spec_entry(spec_entry)
         relay_routing = routing_stamp()
@@ -6062,10 +6309,14 @@ def create_runner_app(
             session_id=session_id,
             server_client=server_client,
             session_labels=session_labels,
+            host_chrome_tools=HOST_CHROME_BROWSER_TOOLS if host_chrome else None,
         )
+        # Only the runner's built-ins can receive native memory permissions.
+        managed_memory_tools = MEMORY_TOOL_NAMES.intersection(s["name"] for s in relay_schemas)
         if relay_spec is not None and relay_spec.mcp_servers:
             # Native terminals consume the persistent relay, not per-turn schemas.
             mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
+            managed_memory_tools = managed_memory_tools.difference(mcp.tool_names)
             relay_schemas.extend(mcp.schemas)
             for service, error in mcp.failures.items():
                 _logger.warning(
@@ -6080,6 +6331,7 @@ def create_runner_app(
                 and current.spec_entry is spec_entry
                 and current.workflows_enabled == workflows_enabled
                 and current.routing_available == routing_stamp()
+                and current.host_chrome == host_chrome
                 and current.bridge_dir == bridge_dir
             ):
                 return
@@ -6098,6 +6350,7 @@ def create_runner_app(
                 publish_event=_publish_event,
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
+                compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
@@ -6199,12 +6452,15 @@ def create_runner_app(
             if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
                 relay = current.relay
-                relay.update_tools(relay_schemas, _relay_tool_executor)
+                relay.update_tools(
+                    relay_schemas, _relay_tool_executor, managed_memory_tools=managed_memory_tools
+                )
             else:
                 with scheduled_run_scope(None, session_id=session_id):
                     relay = start_tool_relay(
                         bridge_dir=bridge_dir,
                         tools=relay_schemas,
+                        managed_memory_tools=managed_memory_tools,
                         tool_executor=_relay_tool_executor,
                         loop=asyncio.get_running_loop(),
                         policy_client=server_client,
@@ -6226,6 +6482,7 @@ def create_runner_app(
             bridge_dir=bridge_dir,
             workflows_enabled=workflows_enabled,
             routing_available=relay_routing,
+            host_chrome=host_chrome,
         )
         # Close last: the new advertisement is already written, and
         # ClaudeNativeToolRelay.close only unlinks a tool_relay.json that
@@ -6513,7 +6770,7 @@ def create_runner_app(
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
-            if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
+            if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
                 instructions = build_instructions_nullable(
                     cached_spec, _raw_per_request_instructions, []
                 )
@@ -6589,6 +6846,8 @@ def create_runner_app(
                 extra={"session_id": conv},
             )
         harness_body.update(input_attributes(msg_body))
+        if msg_body.get("factory_capped_input") is True:
+            harness_body["factory_capped_input"] = True
         # Resolve the effort for this turn — an explicit per-event value, else
         # the session's remembered one — then deliver only what this harness can
         # accept. The persisted effort is validated at create against the union
@@ -6727,19 +6986,11 @@ def create_runner_app(
             _session_tool_schemas.get(conv) or [],
             enabled=await server_workflows_enabled(server_client),
         )
-        # Request-driven harnesses should not advertise browser tools when no
-        # renderer is subscribed. Native harnesses ignore this per-turn list
-        # and keep their session-scoped relay surface; their calls still use
-        # the prompt no-renderer failure below. An absent hint from an older
-        # server preserves the previous advertised surface. Only the spec
-        # surface is filtered; request-supplied tools remain caller-owned.
-        if msg_body.get("browser_renderer_available") is False:
-            from omnigent.runner.tool_dispatch import strip_browser_tool_schemas
+        from omnigent.runner.tool_dispatch import shape_turn_browser_tools
 
-            _spec_tools = strip_browser_tool_schemas(_spec_tools)
-        from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
-
-        _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
+        _spec_tools = await shape_turn_browser_tools(
+            _spec_tools, msg_body, server_client=server_client, agent_spec=cached_spec
+        )
         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
         merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
         if merged_tools:
@@ -6874,7 +7125,7 @@ def create_runner_app(
             _slot = _active_turns.get(session_id)
             if _slot is None or _slot is asyncio.current_task():
                 _active_turns.pop(session_id, None)
-                _turn_pending_ids.pop(session_id, None)
+                _release_taken_turn(session_id)
                 # Clear the live response AND the in-flight marker together (B1
                 # class fix): a bare pop would leak the process-manager marker and
                 # the idle reaper would skip the harness forever.
@@ -7279,6 +7530,18 @@ def create_runner_app(
             )
 
             turn_input_identity = _input_identity(body)
+            if (
+                harness_name == "claude-native"
+                and body.get("factory_capped_input") is True
+                and isinstance(capped_input_id := turn_input_identity.get("input_stable_id"), str)
+            ):
+                native_input_completions.expect_claude(conv_id, capped_input_id)
+                from omnigent.native.input_completion import ARMED_MARKER
+
+                marker = (await _claude_prompt_bridge_dir(conv_id)) / ARMED_MARKER
+                await asyncio.to_thread(marker.touch)
+                native_completion_markers[conv_id] = marker
+                _arm_native_completion(conv_id)
             _response_id: str | None = None
             _native_acceptance: NativeTurnAcceptance | None = None
 
@@ -7316,7 +7579,7 @@ def create_runner_app(
                             ),
                         )
                         # Gated harnesses get nullable — skip the fallback literal.
-                        if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
+                        if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
                             _instr_val = _ic_ds.composed
                             if _instr_val is not None:
                                 _instr_body = {**body, "instructions": _instr_val}
@@ -7615,6 +7878,21 @@ def create_runner_app(
                                             ).validate_python(raw_native_acceptance)
                                         except ValidationError:
                                             _native_acceptance = None
+                                        if (
+                                            harness_name == "codex-native"
+                                            and body.get("factory_capped_input") is True
+                                            and _native_acceptance is not None
+                                            and isinstance(
+                                                capped_input_id := turn_input_identity.get(
+                                                    "input_stable_id"
+                                                ),
+                                                str,
+                                            )
+                                        ):
+                                            native_input_completions.accept_codex(
+                                                conv_id, _native_acceptance, capped_input_id
+                                            )
+                                            _arm_native_completion(conv_id)
                                 if (
                                     _evt_type == "response.compaction.in_progress"
                                     and conv_id in _sdk_compact_inprogress
@@ -7635,11 +7913,12 @@ def create_runner_app(
                                         ]
                                         _session_message_buffers[conv_id] = _remaining
                                         for _m in _consumed:
+                                            _remember_taken_input(conv_id, _m, active=True)
                                             _pending_id = _m.get("pending_id")
                                             if isinstance(_pending_id, str):
-                                                _turn_pending_ids.setdefault(conv_id, set()).add(
-                                                    _pending_id
-                                                )
+                                                _turn_pending_ids.setdefault(
+                                                    conv_id, _TakenInputIds()
+                                                )[_pending_id] = _taken_input(_m)
                                             _session_histories.setdefault(conv_id, []).append(
                                                 {
                                                     "type": "message",
@@ -7817,6 +8096,9 @@ def create_runner_app(
                                             publish_event=_publish_event,
                                             execution_registry=mcp_execution_registry,
                                             reattach_client_factory=mcp_reattach_client_factory,
+                                            compaction_admission_guard=_compaction_origin_guard(
+                                                conv_id, _owns_live_turn
+                                            ),
                                         )
                                         _dispatch_tasks.append(
                                             _asyncio.create_task(
@@ -7890,6 +8172,20 @@ def create_runner_app(
                                             )
                                         )
                                     )
+                                    continue
+
+                                if _evt_type == "harness.model_options":
+                                    # An ACP agent's own model list, kept by the
+                                    # server for the session's picker. Never relayed.
+                                    _advertised = event.get("models")
+                                    if isinstance(_advertised, list):
+                                        # Detached: the turn does not wait for it.
+                                        report_acp_model_options(
+                                            server_client,
+                                            session_id=conv_id,
+                                            models=_advertised,
+                                            background=_background_tasks,
+                                        )
                                     continue
 
                                 if _evt_type == "subagent.started":
@@ -7974,8 +8270,11 @@ def create_runner_app(
                                 continue
                             if (
                                 event.get("type") in _INPUT_LIFECYCLE_EVENT_TYPES
-                                and turn_input_identity
-                            ):
+                                or (
+                                    event.get("type") == "response.heartbeat"
+                                    and event.get("input_held") is True
+                                )
+                            ) and turn_input_identity:
                                 event.update(turn_input_identity)
                                 if data_index is not None:
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
@@ -8170,6 +8469,13 @@ def create_runner_app(
                 if authorized_command is not None:
                     body["authorized_native_shell_command"] = authorized_command
         body_type = body.get("type") if isinstance(body, dict) else None
+        if isinstance(body, dict):
+            from omnigent.runner.chrome_browser_agent_routing import apply_host_chrome_answer
+            from omnigent.tools.browser_agent_tools import HOST_CHROME_AGENT_TOOLS_TURN_KEY
+
+            await apply_host_chrome_answer(
+                server_client, body.get(HOST_CHROME_AGENT_TOOLS_TURN_KEY)
+            )
         _logger.info(
             "post_session_events: conv=%s type=%s active=%s buffer_len=%d content_types=%s "
             "model_override=%s",
@@ -8395,8 +8701,10 @@ def create_runner_app(
             async with _cond:
                 while _ingest_now_serving.get(conversation_id, 0) != _seq:
                     await _cond.wait()
+            turn_started = False
             try:
-                if _message_already_taken(conversation_id, message_body):
+                accepted = _message_already_taken(conversation_id, message_body)
+                if accepted is not None:
                     _logger.info(
                         "post_session_events: dropping repeated forward conv=%s pending_id=%s",
                         conversation_id,
@@ -8407,7 +8715,12 @@ def create_runner_app(
                         status_code=202,
                         content={
                             "status": "duplicate",
-                            "detail": "Message already queued or running.",
+                            "detail": "Message already accepted.",
+                            **(
+                                {"accepted_delivery_attempt_id": accepted.delivery_attempt_id}
+                                if accepted.delivery_attempt_id is not None
+                                else {}
+                            ),
                         },
                     )
                 _raw_content = message_body.get("content")
@@ -8440,6 +8753,7 @@ def create_runner_app(
                         conversation_id,
                         [],
                     ).append(message_body)
+                    _remember_taken_input(conversation_id, message_body)
                     if _can_forward and process_manager is not None:
                         try:
                             _hc = await process_manager.get_client(conversation_id, "any")
@@ -8497,6 +8811,7 @@ def create_runner_app(
                         _session_message_buffers.setdefault(conversation_id, []).append(
                             message_body
                         )
+                        _remember_taken_input(conversation_id, message_body)
                         _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
                         _logger.info(
                             "post_session_events: buffering message for pending Claude prompt "
@@ -8519,6 +8834,9 @@ def create_runner_app(
                 new_item = _history_message_from_body(message_body)
                 if conversation_id in _session_histories:
                     _session_histories[conversation_id].append(new_item)
+                elif _is_native_harness(conversation_id):
+                    # Native harnesses mirror their own transcript and take only the latest input.
+                    _session_histories[conversation_id] = [new_item]
                 else:
                     persisted_item_id = message_body.get("persisted_item_id")
                     loaded = await _load_history_as_input(
@@ -8529,6 +8847,7 @@ def create_runner_app(
                     _session_histories[conversation_id] = loaded
 
                 _begin_turn_slot(conversation_id, message_body)
+                turn_started = True
                 _logger.info(
                     "post_session_events: starting background turn conv=%s",
                     conversation_id,
@@ -8540,6 +8859,7 @@ def create_runner_app(
                 if stream:
                     response = await _stream_message_to_harness(message_body, conversation_id)
                     if not isinstance(response, StreamingResponse):
+                        _forget_refused_input(conversation_id, message_body)
                         _on_proxy_stream_end(
                             conversation_id,
                             error=_harness_error_response_error(response),
@@ -8563,18 +8883,38 @@ def create_runner_app(
                         "detail": "Turn started.",
                     },
                 )
+            except DatabricksAuthError as exc:
+                # Without server credentials no history, attachment or spec request can succeed.
+                detail = _client_safe_error_detail(exc, context="message intake")
+                refusal = JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "runner_credentials_unavailable",
+                        "detail": _with_credential_remedy(exc, detail),
+                    },
+                )
+                if turn_started:
+                    _forget_refused_input(conversation_id, message_body)
+                    _on_proxy_stream_end(
+                        conversation_id, error=_harness_error_response_error(refusal)
+                    )
+                return refusal
             finally:
                 async with _cond:
                     _ingest_now_serving[conversation_id] = _seq + 1
                     _cond.notify_all()
 
         if body_type == "interrupt":
-            # Stop fences even recovery initialization that has not arrived yet.
-            _recovery_blocked_sessions.add(conversation_id)
-            _cancel_claude_prompt_waiter(conversation_id)
-            _harness = _session_harness_name(conversation_id)
-            resource_registry.note_terminal_control_request(conversation_id, "interrupt")
-            _interrupt_resp = await _native_interrupt_runner.interrupt(_harness, conversation_id)
+            with _interrupting_compaction(conversation_id):
+                await _cancel_session_compaction(conversation_id)
+                # Stop fences even recovery initialization that has not arrived yet.
+                _recovery_blocked_sessions.add(conversation_id)
+                _cancel_claude_prompt_waiter(conversation_id)
+                _harness = _session_harness_name(conversation_id)
+                resource_registry.note_terminal_control_request(conversation_id, "interrupt")
+                _interrupt_resp = await _native_interrupt_runner.interrupt(
+                    _harness, conversation_id
+                )
             if _interrupt_resp is not None:
                 return _interrupt_resp
             _had_live_turn = _has_live_turn(conversation_id)
@@ -8585,6 +8925,17 @@ def create_runner_app(
                 _settle_stop_without_turn(conversation_id)
             else:
                 await _settle_codex_native_stop(conversation_id)
+            return Response(status_code=204)
+
+        if body_type == "factory_input_receipt":
+            input_id, source_id = body.get("input_stable_id"), body.get("source_id")
+            if isinstance(input_id, str) and isinstance(source_id, str):
+                for input_end in native_input_completions.match_claude(
+                    conversation_id, input_id, source_id
+                ):
+                    _publish_event(conversation_id, input_end)
+                if not native_input_completions.pending(conversation_id):
+                    _disarm_native_completion(conversation_id)
             return Response(status_code=204)
 
         if body_type == "external_session_status":
@@ -8618,6 +8969,26 @@ def create_runner_app(
                 # them here too; the idle watchdog reads them for native turns.
                 _record_native_pane_status(conversation_id, status)
                 resource_registry.note_external_session_status(conversation_id, status)
+                _resume_native_compaction_if_settled(conversation_id)
+                if (
+                    status == "idle"
+                    and isinstance(data, dict)
+                    and data.get("turn_completed") is True
+                ):
+                    # Stop already reached the server through the forwarder. Drop older
+                    # unsent statuses so reconnect cannot reopen that completed turn.
+                    queue = _session_event_queues.get(conversation_id)
+                    if queue is not None:
+                        retained = []
+                        while not queue.empty():
+                            queued = queue.get_nowait()
+                            if (
+                                not isinstance(queued, dict)
+                                or queued.get("type") != "session.status"
+                            ):
+                                retained.append(queued)
+                        for queued in retained:
+                            queue.put_nowait(queued)
                 if status in ("running", "waiting"):
                     note_subagent_child_start_reported(
                         conversation_id,
@@ -8751,18 +9122,20 @@ def create_runner_app(
             return Response(status_code=204)
 
         if body_type == "stop_session":
-            _recovery_blocked_sessions.add(conversation_id)
-            resource_registry.note_terminal_control_request(conversation_id, "stop_session")
-            _cancel_claude_prompt_waiter(conversation_id)
-            _harness = _session_harness_name(conversation_id)
-            # Killing Claude's pane fails a turn still waiting to deliver into it;
-            # mark that turn interrupted first so it ends cancelled, not failed.
-            _cancels_turn = _harness == "claude-native" and isinstance(
-                _active_turns.get(conversation_id), asyncio.Task
-            )
-            if _cancels_turn:
-                _interrupted_sessions.add(conversation_id)
-            _stop_resp = await _native_interrupt_runner.stop(_harness, conversation_id)
+            with _interrupting_compaction(conversation_id):
+                await _cancel_session_compaction(conversation_id)
+                _recovery_blocked_sessions.add(conversation_id)
+                resource_registry.note_terminal_control_request(conversation_id, "stop_session")
+                _cancel_claude_prompt_waiter(conversation_id)
+                _harness = _session_harness_name(conversation_id)
+                # Killing Claude's pane fails a turn still waiting to deliver into it;
+                # mark that turn interrupted first so it ends cancelled, not failed.
+                _cancels_turn = _harness == "claude-native" and isinstance(
+                    _active_turns.get(conversation_id), asyncio.Task
+                )
+                if _cancels_turn:
+                    _interrupted_sessions.add(conversation_id)
+                _stop_resp = await _native_interrupt_runner.stop(_harness, conversation_id)
             if _stop_resp is not None:
                 if _cancels_turn:
                     if _stop_resp.status_code == 204:
@@ -8941,6 +9314,11 @@ def create_runner_app(
                 return await _handle_claude_native_btw_dismiss(conversation_id)
             return Response(status_code=204)
 
+        if body_type == "run_in_background":
+            if _session_harness_name(conversation_id) == "claude-native":
+                return await _handle_claude_native_run_in_background(conversation_id)
+            return Response(status_code=204)
+
         if body_type == "codex_approval_mode_change":
             harness = _session_harness_name(conversation_id)
             if harness == "codex-native":
@@ -8969,27 +9347,10 @@ def create_runner_app(
             return codex_goal_response
 
         if body_type == "compact":
-            if _session_harness_name(conversation_id) == "claude-native":
-                return await _handle_claude_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "codex-native":
-                return await _handle_codex_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "opencode-native":
-                return await _handle_opencode_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "cursor-native":
-                return await _handle_cursor_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "pi-native":
-                return await _handle_pi_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "hermes-native":
-                return await _handle_hermes_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "qwen-native":
-                return await _handle_qwen_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "devin-native":
-                return await _handle_devin_native_compact(conversation_id)
-            if _session_harness_name(conversation_id) == "claude-sdk":
-                return await _handle_claude_sdk_compact(conversation_id)
-            return Response(status_code=204)
+            return await _compact_session(conversation_id)
 
         if body_type == "clear":
+            await _cancel_session_compaction(conversation_id)
             if _session_harness_name(conversation_id) == "claude-native":
                 return await _handle_claude_native_clear(conversation_id)
             if _session_harness_name(conversation_id) == "codex-native":
@@ -9313,6 +9674,7 @@ def create_runner_app(
         server_client=server_client,
         terminal_registry=terminal_registry,
     )
+    register_chrome_browser_routes(app)
     _ensure_native_terminal_for_turn = _resource_routes.ensure_native_terminal_for_turn
     _require_os_env = _resource_routes.require_os_env
     _resolve_conversation_id = _resource_routes.resolve_conversation_id
@@ -9360,6 +9722,9 @@ def create_runner_app(
     )
     _codex_native_model_options = _native_controls.codex_native_model_options
     _handle_claude_native_btw_dismiss = _native_controls.handle_claude_native_btw_dismiss
+    _handle_claude_native_run_in_background = (
+        _native_controls.handle_claude_native_run_in_background
+    )
     _handle_claude_native_clear = _native_controls.handle_claude_native_clear
     _handle_claude_native_compact = _native_controls.handle_claude_native_compact
     _handle_claude_native_cost_popup = _native_controls.handle_claude_native_cost_popup
@@ -9400,6 +9765,189 @@ def create_runner_app(
     _is_sdk_compact_body = _native_controls.is_sdk_compact_body
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
+
+    _compact_handlers: dict[str, Callable[[str], Coroutine[Any, Any, Response]]] = {
+        "claude-native": _handle_claude_native_compact,
+        "codex-native": _handle_codex_native_compact,
+        "opencode-native": _handle_opencode_native_compact,
+        "cursor-native": _handle_cursor_native_compact,
+        "pi-native": _handle_pi_native_compact,
+        "hermes-native": _handle_hermes_native_compact,
+        "qwen-native": _handle_qwen_native_compact,
+        "devin-native": _handle_devin_native_compact,
+        "claude-sdk": _handle_claude_sdk_compact,
+    }
+
+    async def _compact_session(session_id: str) -> Response:
+        handler = _compact_handlers.get(_session_harness_name(session_id) or "")
+        return await handler(session_id) if handler is not None else Response(status_code=204)
+
+    def _compaction_is_busy(session_id: str) -> bool:
+        if session_id in _active_turns or _session_message_buffers.get(session_id):
+            return True
+        if is_native_harness(_session_harness_name(session_id)):
+            # Wait for both the pane and the runner to confirm settlement.
+            return (
+                _native_pane_status.get(session_id) not in {"idle", "failed"}
+                or resource_registry.session_turn_is_active(session_id)
+                or resource_registry.session_has_background_agents(session_id)
+            )
+        return False
+
+    def _compaction_request_failed(session_id: str, failure: Response | Exception) -> None:
+        _logger.warning(
+            "Queued compaction failed for session=%s: %s",
+            session_id,
+            failure.status_code if isinstance(failure, Response) else type(failure).__name__,
+            extra={"session_id": session_id},
+        )
+        # These controls publish their own failure for the exceptions they
+        # catch; anything else still needs the generic event.
+        harness = _session_harness_name(session_id)
+        if (isinstance(failure, Response) and harness in {"cursor-native", "qwen-native"}) or (
+            isinstance(failure, Exception) and harness == "claude-sdk"
+        ):
+            return
+        _publish_event(session_id, {"type": "response.compaction.failed"})
+
+    async def _compact_session_when_settled(session_id: str) -> None:
+        """Run a pending compaction control once the turn and the ingest gate settle.
+
+        Withdrawing the request ends the wait, so this task is never cancelled.
+        """
+        while session_id in _session_compact_pending and not _shutting_down.is_set():
+            if (
+                session_id in _compaction_stopped_turns
+                or _ingest_next_seq.get(session_id, 0) != _ingest_now_serving.get(session_id, 0)
+                or _compaction_is_busy(session_id)
+            ):
+                await asyncio.sleep(_SESSION_COMPACT_POLL_INTERVAL_S)
+                continue
+            # No await from these checks to the control's first step, so the
+            # gate is still quiet.
+            _session_compact_pending.discard(session_id)
+            _session_compact_dispatching[session_id] = cast(
+                "asyncio.Task[None]", asyncio.current_task()
+            )
+            # The claude-sdk control takes its own ingest ticket; native
+            # controls type under this one.
+            holds_gate = _session_harness_name(session_id) != "claude-sdk"
+            seq = _ingest_next_seq.get(session_id, 0)
+            cond = _ingest_cond.setdefault(session_id, asyncio.Condition())
+            if holds_gate:
+                _ingest_next_seq[session_id] = seq + 1
+            try:
+                response = await _compact_session(session_id)
+                if response.status_code != 200:
+                    _compaction_request_failed(session_id, response)
+            except Exception as error:  # noqa: BLE001 - report deferred control failures.
+                _compaction_request_failed(session_id, error)
+            finally:
+                _session_compact_dispatching.pop(session_id, None)
+                if holds_gate:
+                    async with cond:
+                        if _ingest_cond.get(session_id) is cond:
+                            _ingest_now_serving[session_id] = seq + 1
+                            cond.notify_all()
+            return
+
+    def _resume_native_compaction_if_settled(session_id: str) -> None:
+        if (
+            session_id in _compaction_stopped_turns
+            and session_id not in _compaction_controls_inflight
+            and is_native_harness(_session_harness_name(session_id))
+            and not _compaction_is_busy(session_id)
+        ):
+            _compaction_stopped_turns.discard(session_id)
+
+    @contextlib.contextmanager
+    def _interrupting_compaction(session_id: str) -> Iterator[None]:
+        _compaction_stopped_turns.add(session_id)
+        _compaction_controls_inflight[session_id] = (
+            _compaction_controls_inflight.get(session_id, 0) + 1
+        )
+        try:
+            yield
+        finally:
+            remaining = _compaction_controls_inflight[session_id] - 1
+            if remaining:
+                _compaction_controls_inflight[session_id] = remaining
+            else:
+                _compaction_controls_inflight.pop(session_id)
+            _resume_native_compaction_if_settled(session_id)
+
+    def _invalidate_compaction_origin(session_id: str) -> None:
+        # Keep cancellation generations across teardown so late operations stay stale.
+        _compaction_cancel_epochs[session_id] = _compaction_cancel_epochs.get(session_id, 0) + 1
+
+    async def _cancel_session_compaction(session_id: str) -> None:
+        """Withdraw a pending request and wait out a control being dispatched."""
+        _invalidate_compaction_origin(session_id)
+        _session_compact_pending.discard(session_id)
+        dispatching = _session_compact_dispatching.get(session_id)
+        if dispatching is not None and dispatching is not asyncio.current_task():
+            # Shielded so a cancelled caller cannot abandon a control mid-flight.
+            await asyncio.shield(dispatching)
+
+    async def _withdraw_session_compactions() -> None:
+        """Withdraw every pending request and wait out dispatching controls."""
+        _session_compact_pending.clear()
+        dispatching = [
+            asyncio.shield(task)
+            for task in _session_compact_dispatching.values()
+            if not task.done()
+        ]
+        if dispatching:
+            await asyncio.wait(dispatching, timeout=_SESSION_COMPACT_WITHDRAW_TIMEOUT_S)
+
+    def _compaction_origin_guard(
+        session_id: str, owns_turn: Callable[[], bool] | None = None
+    ) -> Callable[[], bool]:
+        _resume_native_compaction_if_settled(session_id)
+        if session_id in _compaction_stopped_turns:
+            return lambda: False
+        epoch = _compaction_cancel_epochs.get(session_id, 0)
+        return lambda: (
+            _compaction_cancel_epochs.get(session_id, 0) == epoch
+            and (owns_turn is None or owns_turn())
+            and session_id not in _compaction_stopped_turns
+        )
+
+    def _request_session_compaction(session_id: str) -> _JsonObject:
+        if _shutting_down.is_set():
+            return {"session_id": session_id, "error": "Runner is shutting down."}
+        _resume_native_compaction_if_settled(session_id)
+        if session_id in _compaction_stopped_turns:
+            return {"session_id": session_id, "error": "The current turn is being interrupted."}
+        if _session_harness_name(session_id) not in _compact_handlers:
+            return {
+                "session_id": session_id,
+                "error": "Compaction is unavailable for this harness.",
+            }
+        if is_native_harness(_session_harness_name(session_id)):
+            # A calling tool proves the turn is active even if its start edge is delayed.
+            _record_native_pane_status(session_id, "running")
+            resource_registry.note_external_session_status(session_id, "running")
+        already_queued = (
+            session_id in _session_compact_pending or session_id in _session_compact_dispatching
+        )
+        if not already_queued:
+            _session_compact_pending.add(session_id)
+            settle = asyncio.create_task(
+                _compact_session_when_settled(session_id),
+                name=f"session-compact-{session_id}",
+            )
+            settle.add_done_callback(_background_tasks.discard)
+            _background_tasks.add(settle)
+        return {
+            "session_id": session_id,
+            "status": "queued",
+            "already_queued": already_queued,
+            "message": "Compaction runs after this turn ends. Finish the current turn now.",
+        }
+
+    app.state.request_session_compaction = _request_session_compaction
+    app.state.withdraw_session_compactions = _withdraw_session_compactions
 
     register_live_mcp_routes(app, process_manager=process_manager)
     register_model_option_routes(
@@ -9593,6 +10141,7 @@ def create_runner_app(
         if process_manager is not None:
             await process_manager.release(session_id)
         await resource_registry.cleanup_session(session_id)
+        _disarm_native_completion(session_id)
         await _delete_native_bridge_dirs(
             server_client=server_client,
             session_id=session_id,
@@ -9685,11 +10234,21 @@ def create_runner_app(
         spec_resolver=spec_resolver,
         terminal_registry=terminal_registry,
         wake_on_async_result=_wake_on_async_result,
+        request_compaction=_request_session_compaction,
     )
 
     async def _catch_up_scan() -> None:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
-        invalidate_server_workflow_flag(server_client)
+        invalidate_server_features(server_client)
+        # A server that restarted with ``chrome_browser`` off stops the host-Chrome tab watches.
+        from omnigent.runner.chrome_browser_agent_routing import (
+            refresh_host_chrome_after_reconnect,
+        )
+
+        try:
+            await refresh_host_chrome_after_reconnect(server_client)
+        except Exception:
+            _logger.warning("Host Chrome refresh after reconnect failed", exc_info=True)
         # The new connection may reach an older server; it must accept inferred status
         # and input-only failures anew.
         _server_accepts_inferred_status = False
@@ -9710,6 +10269,8 @@ def create_runner_app(
         # below (which skips native harnesses entirely).
         # A server that rejected the background flag may have been upgraded.
         background_reports.resume()
+        # A restarted server lost the ACP model lists it was sent.
+        forget_acp_model_options()
         if resource_registry is not None:
             try:
                 resource_registry.resync_session_statuses()
@@ -9765,6 +10326,18 @@ def create_runner_app(
                     and new_items
                     and new_items[-1].get("role") == "user"
                 ):
+                    if (
+                        _message_already_taken(
+                            session_id, {"persisted_item_id": new_items[-1].get("id")}
+                        )
+                        is not None
+                    ):
+                        _logger.info(
+                            "catch-up re-run of an input this runner already accepted: "
+                            "session_id=%s count=%d",
+                            session_id,
+                            next(_CATCH_UP_ACCEPTED_RERUNS),
+                        )
                     _begin_turn_slot(session_id)
                     _publish_turn_status(session_id, "running")
                     agent_id = _session_agent_ids.get(session_id)

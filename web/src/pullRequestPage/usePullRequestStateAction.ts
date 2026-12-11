@@ -1,4 +1,4 @@
-// The comment box's Close / Reopen Pull Request: what it offers here (the change through the
+// The comment box's Close / Reopen pull request: what it offers here (the change through the
 // session's host, a link to GitHub, or nothing), and running it, with the box's comment posted first.
 
 import { type BulkRetry, landedEarlier, withBulkRetries } from "@/lib/macWriteRetries";
@@ -117,9 +117,9 @@ export interface PullRequestStateAction {
    * after this asks shows where it stands. Resolves once that read settles.
    */
   checkAgain: () => Promise<void>;
-  /** A Check Again read is under way. */
+  /** A Check again read is under way. */
   checking: boolean;
-  /** The last Check Again couldn't read where the PR stands, so the hold stays. */
+  /** The last Check again couldn't read where the PR stands, so the hold stays. */
   checkFailed: boolean;
   /** Close or reopen can't run now: one is running, or an earlier one's outcome is unknown. */
   held: boolean;
@@ -250,7 +250,7 @@ export function startStateChange({
   }).then((result) => {
     if (result.kind === "changed")
       report?.succeeded(capture.operation === "pull_request_close" ? "closed" : "reopened");
-    // GitHub may have made it: a Check Again that finds it made reports it then.
+    // GitHub may have made it: a Check again that finds it made reports it then.
     else if (result.kind === "unknown" && report) keepUnconfirmedReport(attempt, report);
     // A retry of the state change alone keeps knowing the comment was posted before.
     const outcome =
@@ -296,7 +296,7 @@ export function retryStateChange(
 }
 
 /**
- * Check Again after an unknown outcome: a fresh read as the account the change was made as.
+ * Check again after an unknown outcome: a fresh read as the account the change was made as.
  * Once it confirms where the PR stands, the hold clears, unless a newer notice replaced it.
  */
 export async function checkStateChangeAgain(

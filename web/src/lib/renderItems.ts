@@ -1,3 +1,4 @@
+import type { ApprovalSendFailure } from "./approvalSendFailure";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Block walker — converts a flat `AnyBlock[]` into a list of bubble
 // groups for the JSX layer to map over.
@@ -164,9 +165,11 @@ export type RenderItem =
         content?: Record<string, unknown>;
         _meta?: Record<string, unknown>;
       } | null;
+      sendFailure?: ApprovalSendFailure | null;
       askUserQuestion?: Record<string, unknown> | null;
       exitPlanMode?: Record<string, unknown> | null;
       fileEdit?: FileEditRequest | null;
+      cwd?: string | null;
       codexCommand?: {
         command: string;
         cwd: string | null;
@@ -183,6 +186,20 @@ export type RenderItem =
     };
 
 /** A bubble cluster. The page maps over these. */
+/** A rate-limited send still in the transcript, and what the user can do about it. */
+export interface RateLimitedSend {
+  /** When it goes again on its own; `null` once it's due, or once it waits for Retry. */
+  resendAt: number | null;
+  /** The limit refused this send itself, not only one sent before it. */
+  refused: boolean;
+  /** It ran out of automatic tries, or failed otherwise after one: it waits for Retry. */
+  waitsForRetry: boolean;
+  /** Its last try failed for a reason other than a rate limit. */
+  failed: boolean;
+  retry: () => void;
+  remove: () => void;
+}
+
 export type Bubble =
   | {
       kind: "user";
@@ -216,6 +233,8 @@ export type Bubble =
       stableKey?: string;
       /** Set when this send's upload failed before posting; its attachment offers Retry. */
       uploadFailure?: UploadFailure;
+      /** Set on a send a rate limit refused: it waits to go again, or for the user's Retry. */
+      rateLimited?: RateLimitedSend;
     }
   | {
       kind: "assistant";
@@ -1874,9 +1893,11 @@ function buildAssistantItems(
         url: b.url,
         status: b.status,
         response: b.response,
+        ...(b.sendFailure ? { sendFailure: b.sendFailure } : {}),
         askUserQuestion: b.askUserQuestion,
         exitPlanMode: b.exitPlanMode,
         fileEdit: b.fileEdit,
+        cwd: b.cwd,
         codexCommand: b.codexCommand,
         allowAllEdits: b.allowAllEdits,
         allowAutoMode: b.allowAutoMode,
@@ -2080,6 +2101,10 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.stableKey !== b.stableKey ||
       a.uploadFailure?.fileId !== b.uploadFailure?.fileId ||
       a.uploadFailure?.message !== b.uploadFailure?.message ||
+      a.rateLimited?.resendAt !== b.rateLimited?.resendAt ||
+      a.rateLimited?.refused !== b.rateLimited?.refused ||
+      a.rateLimited?.waitsForRetry !== b.rateLimited?.waitsForRetry ||
+      a.rateLimited?.failed !== b.rateLimited?.failed ||
       a.shellCommand !== b.shellCommand ||
       a.origin !== b.origin ||
       a.content.length !== b.content.length

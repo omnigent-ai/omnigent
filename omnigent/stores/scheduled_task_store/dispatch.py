@@ -49,7 +49,12 @@ class ScheduledTaskDispatchStore(Protocol):
         ...
 
     def pause_invalid_schedule(self, task: ScheduledTask) -> bool:
-        """Pause only if the active task still matches the rejected snapshot."""
+        """Pause only if the active task still matches the rejected snapshot.
+
+        Skips the task's waiting retry, queued occurrence and Run now requests, as
+        ``update`` does when it pauses a task, including its ``CONFLICT`` when more
+        Run now requests are waiting, or keep arriving, than one pause can cancel.
+        """
         ...
 
     def complete_schedule(self, task: ScheduledTask) -> bool:

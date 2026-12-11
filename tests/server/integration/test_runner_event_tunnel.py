@@ -1,4 +1,4 @@
-"""Runner event ingestion across a real server tunnel and a lost ACK."""
+"""Guard runner event delivery, replay, authorization and database query budgets."""
 
 from __future__ import annotations
 
@@ -18,17 +18,20 @@ from omnigent.runner.transports.ws_tunnel.event_delivery import (
 from omnigent.runner.transports.ws_tunnel.frames import (
     EVENT_INGEST_CAPABILITY,
     EventAckFrame,
+    EventBatchFrame,
     EventReadyFrame,
     HelloFrame,
     decode_frame,
     encode_frame,
 )
+from omnigent.runtime import session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import create_test_agent
 
@@ -346,3 +349,108 @@ async def test_numbered_items_survive_tunnel_disconnect_stages(
         numbers.extend(int(item["content"][0]["text"]) for item in items.json()["data"])
     assert len(numbers) == 1000
     assert sorted(numbers) == list(range(1, 1001))
+
+
+@pytest.mark.parametrize("split_run", [False, True])
+async def test_http_delta_runs_have_a_fixed_read_budget(
+    auth_client: httpx.AsyncClient, db_uri: str, split_run: bool
+) -> None:
+    # Guard authorization fan-out across mixed deltas and non-delta boundaries.
+    agent = await create_test_agent(auth_client)
+    created = await auth_client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    path = f"/v1/sessions/{session_id}/events"
+    kinds = [
+        "external_output_text_delta",
+        "external_output_reasoning_delta",
+        "external_tool_output_delta",
+    ]
+    events = [
+        {"type": kinds[i % 3], "data": {"delta": str(i), "call_id": "call-live"}} for i in range(9)
+    ]
+    # Warm the existing permission cache, whose cost is separate from session hydration.
+    assert (await auth_client.post(path, json=events[0])).status_code == 202
+    if split_run:
+        events.insert(4, {"type": "external_session_interrupted", "data": {}})
+    stream = session_stream.subscribe(session_id, ready_event={"type": "session.heartbeat"})
+    await anext(stream)
+    try:
+        with recorded_statements(db_uri) as statements:
+            response = await auth_client.post(path, json=events)
+        assert response.status_code == 202, response.text
+        assert response.json() == [{"queued": False}] * len(events)
+        received = [await asyncio.wait_for(anext(stream), timeout=budget(3)) for _ in events]
+        assert [event.get("delta") for event in received] == [
+            event["data"].get("delta") for event in events
+        ]
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        labels = [sql for sql in selects if "FROM conversation_labels" in sql]
+        print(f"HTTP split={split_run}: {len(selects)} SELECTs, {len(labels)} label reads")
+        assert len(selects) == (7 if split_run else 2)
+        assert len(labels) == int(split_run)
+    finally:
+        await stream.aclose()
+    assert (await auth_client.get(f"/v1/sessions/{session_id}/items")).json()["data"] == []
+
+
+async def test_tunnel_delta_budget_rechecks_binding_on_the_next_batch(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    # Guard both per-delta query fan-out and stale authorization after runner reassignment.
+    agent = await create_test_agent(client)
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201
+    session_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    comm = await _connect(app)
+    await asyncio.sleep(0)
+    # Finish empty-runner recovery before binding; its setup reads are not delta reads.
+    await asyncio.wait_for(
+        asyncio.gather(
+            *[
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name() == f"tunnel-recovery:{_RUNNER_ID}"
+            ]
+        ),
+        timeout=budget(3),
+    )
+    assert store.set_runner_id(session_id, _RUNNER_ID)
+    stream = session_stream.subscribe(session_id, ready_event={"type": "session.heartbeat"})
+    await anext(stream)
+    events = [{"type": "external_output_text_delta", "data": {"delta": str(i)}} for i in range(10)]
+    try:
+        with recorded_statements(db_uri) as statements:
+            await comm.send_input(
+                {
+                    "type": "websocket.receive",
+                    "text": encode_frame(EventBatchFrame("first", session_id, events)),
+                }
+            )
+            assert await _read_ack(comm) == EventAckFrame("first", 10)
+        assert [
+            (await asyncio.wait_for(anext(stream), timeout=budget(3)))["delta"] for _ in events
+        ] == [str(i) for i in range(10)]
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        print(f"tunnel: {len(selects)} SELECTs")
+        assert len(selects) == 2
+        assert not any("FROM conversation_labels" in sql for sql in selects)
+        assert store.replace_runner_id(
+            session_id, "replacement-runner", expected_runner_id=_RUNNER_ID
+        )
+        await comm.send_input(
+            {
+                "type": "websocket.receive",
+                "text": encode_frame(EventBatchFrame("late", session_id, events)),
+            }
+        )
+        # Superseded runners receive an ACK but their late previews are discarded.
+        assert await _read_ack(comm) == EventAckFrame("late", 10)
+        session_stream.publish(session_id, {"type": "session.heartbeat"})
+        assert await asyncio.wait_for(anext(stream), timeout=budget(3)) == {
+            "type": "session.heartbeat"
+        }
+    finally:
+        await stream.aclose()
+        await _close(comm)

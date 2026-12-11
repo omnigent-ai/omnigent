@@ -10,6 +10,10 @@ implements them separately, so a fix for one harness does not reach the others.
 ## Sub-features
 
 - `launch-web`: pick the harness in the new-session composer and start a session.
+  For automatically created Claude agent terminals, `claude_empty_stdin_shell`
+  (off by default) gives the Bash tool empty stdin through packaged shell scripts.
+  The runner reads the flag at each launch. Local `omnigent claude` commands and
+  REST-created terminals are excluded and keep their existing behavior.
 - `picker-curation`: server config `restrict_to_agent_names` limits and orders
   what New Chat offers, and `default_agent_name` pre-selects one for a user
   with no remembered pick. Curated, the menu is one flat list with no Harnesses
@@ -27,8 +31,12 @@ implements them separately, so a fix for one harness does not reach the others.
   [automations](automation-templates.md) share this curation while preserving
   saved selections on edit. Project-settings pickers are unchanged.
 - `agent-instructions`: supported native startup paths preserve authored instructions
-  and add shared guidance for showing workspace screenshots; Pi authors can keep
-  or replace its base prompt and disable automatic context files.
+  and add shared guidance for showing workspace screenshots. On a fresh launch,
+  Claude Code reads Omnigent’s instructions and the caller’s final inline prompt,
+  in that order, from a private file via `--append-system-prompt-file`. On resume
+  or when the caller supplies a prompt file, Omnigent delivers its instructions
+  through `SessionStart` and Claude handles the caller’s prompt flags. Pi authors
+  can keep or replace its base prompt and disable automatic context files.
 - `long-term-memory`: on a server with memory on, Claude Code, Codex, Pi and Antigravity
   sessions start with a note on the `memory_*` tools and a quoted index of up to
   100 saved memories (path, short description, last-updated date; the session's
@@ -55,6 +63,21 @@ implements them separately, so a fix for one harness does not reach the others.
   usable entry the session still launches, without Omnigent's tools, and the
   launch logs a warning naming the missing entry. claude-sdk applies the same
   check (see [Composer](./composer.md)).
+- `claude-caller-settings`: both `omnigent claude --settings <file-or-json>` and
+  Claude sessions with `terminal_launch_args` compose caller settings before launch.
+  File paths resolve in the terminal workspace; later caller values win, then
+  Omnigent's bridge values win conflicts. Caller hooks precede bridge hooks and a
+  caller status line follows bridge context capture. The selected CLI must support
+  the read-only `--bare doctor` check. Unsandboxed validation supports plain Claude
+  and parsed `env` wrappers; opaque wrappers require a sandbox. CLI composition
+  requires an upgraded runner. Invalid merged settings refuse startup with a
+  configuration error. Unreadable or malformed inputs keep their original argument
+  and emit a warning without settings contents.
+  Coverage: `tests/harnesses/claude_native/test_caller_settings.py`,
+  `tests/harnesses/claude_native/test_claude_native_settings_validation.py`,
+  `tests/runner/test_comment_relay.py` (CLI route),
+  `tests/runner/test_app_claude_native_launch_args.py` (automatic launch), and
+  `tests/e2e/test_claude_native_deleted_runner_cwd_e2e.py` (real Claude, own environment).
 - `launch-cli`: `omnigent <name>` starts the harness in the user's terminal with
   an Omnigent session behind it. With `OMNIGENT_SESSION_ENV_PASSTHROUGH=NAME,...`
   the named shell variables reach only the new runner that command launches; a
@@ -170,6 +193,12 @@ implements them separately, so a fix for one harness does not reach the others.
     Claude background shells and Codex background terminals as "1 background
     task" with each one's command. Claude's list changes when a turn ends;
     Codex's changes within a few seconds of a terminal starting or stopping.
+  - Claude: while a turn runs, Ctrl+B in the Chat composer (Control on macOS
+    too) or ⌘K "Run in background" moves the running shell command or agent to
+    the background, as Ctrl+B does in Claude's terminal; the turn then finishes
+    and the composer lists the task. Other harnesses, read-only viewers and
+    servers that don't advertise `run_in_background` don't offer it, and a
+    failure shows a "Couldn't run in background" toast.
   - Answering a prompt in Chat or the Inbox clears "Needs response" from the
     row, its status group, the dock badge and the Inbox count at once. If the
     answer fails to send, the prompt shows again. A session the sidebar had not
@@ -307,6 +336,10 @@ steps, then have Codex start `python3 -m http.server 8765` in the background:
 the row stays working between turns and while the server runs, and goes idle
 once both end. While the server runs, the composer shows "1 background task"
 with its command, the same list Codex shows for `/ps` in its terminal.
+In a Claude session in Chat, ask for `sleep 120` in the foreground; while the
+turn is busy, press Ctrl+B in the composer, or, with the QuickPick palette
+preview on, run ⌘K "Run in background". The turn ends and the composer lists
+"1 background task" with `sleep 120`.
 Answer an approval in Chat and another from the Inbox: "Needs response" clears
 at once. Block the answer request in the browser's developer tools and answer
 again: the prompt comes back. Claude's own terminal prompts also get a Chat
@@ -687,6 +720,11 @@ Cross-harness journeys:
     `tests/runner/test_session_resources.py::test_background_shell_reports_reach_the_server_as_session_events`
     and
     `tests/server/integration/test_sessions_endpoints.py::test_external_background_work_sets_sidebar_flag_without_status_edge`.
+  - Claude Chat Ctrl+B and ⌘K "Run in background", with the real CLI and a
+    scripted model:
+    `tests/e2e_ui/chat/test_native_claude_run_in_background.py::test_running_command_moves_to_background_from_chat`;
+    the control's routing and outcomes:
+    `tests/server/integration/test_sessions_run_in_background.py`.
   - Claude terminal-only prompt:
     `tests/server/test_session_live_state.py::test_status_edges_set_and_clear_the_parked_reason`.
   - Claude sign-in block:
@@ -741,11 +779,13 @@ Cross-harness journeys:
   `tests/e2e/test_pi_native_cold_resume_model_rewrite_e2e.py::test_cold_resume_preserves_model_and_prompt_settings`
   uploads a spec with a bundled instruction file through a real server, host,
   runner and Pi terminal. A test-owned extension reads the real system prompt
-  at launch/resume with defaults, replacement/no-context and untrusted-project settings.
+  at the first turn after launch/resume with append, replacement/no-context and
+  untrusted-project settings, then aborts before calling the provider.
   Authored instructions remain once. Default append mode keeps the project's
   APPEND_SYSTEM.md at launch and falls back to the active global file on restart
   after the project file is removed; no explicit append arguments are supplied.
-  An explicit `--no-approve` keeps the global file and excludes the project file.
+  These test-owned workspaces explicitly opt in with `--approve`; the
+  `--no-approve` case keeps the global file and excludes the project file.
   Context follows its setting, and replacement excludes built-in/SYSTEM.md and
   APPEND_SYSTEM.md prompts while preserving explicit user append input at launch
   and resume. The selected model survives. No model call is made.
@@ -1438,6 +1478,15 @@ Cross-harness journeys:
   Both use real loopback WebSockets with a controlled peer.
   `tests/harnesses/codex_native/test_codex_native_app_server_event_stream.py` adds multiple waiting
   consumers and reconnecting the same client to receive fresh events.
+- **`disconnect`, Codex app-server startup (component tests):**
+  `tests/harnesses/codex_native/app_server/test_startup.py::test_start_recovers_a_preinitialization_failure_on_the_same_transport`
+  runs a controlled child through silence, an unanswered initialize request,
+  and a fatal thread-start resource refusal. Its replacement must initialize
+  on the same URL and the original child must be reaped. The same module checks
+  the one-replacement limit, cancellation during backoff, and permanent errors.
+  This launcher is shared by `omnigent codex`, New Chat, and a cold resume on
+  an existing session. Run with plain `uv run pytest`; no vendor CLI or live
+  provider is used, and the test does not exhaust the host's real resources.
 - **`disconnect`, Codex startup consumers (component tests):**
   `tests/harnesses/codex_native/session/test_subscription.py::test_wait_for_thread_started_fails_when_stream_ends`
   checks the CLI error with a fake client;
@@ -1642,8 +1691,14 @@ against the real app, including retries and independent calls that share a call 
   kept, and a Claude Code session started outside Omnigent still uses its own. Its
   host-local notes can then answer a recall question by themselves and make
   `long-term-memory` look like it works when it doesn't, so recall from a
-  different harness for a cross-harness check. Codex asks for approval before
-  each memory tool call unless it has been allowed for the session.
+  different harness for a cross-harness check. The built-in `memory_get`,
+  `memory_list`, and `memory_search` MCP tools are marked read-only;
+  `memory_write` and `memory_delete` are not. In Claude's `dontAsk` mode, the
+  managed Omnigent relay allows enabled built-in reads and writes automatically;
+  it does not automatically allow deletes or change other modes. This applies
+  to the dynamic relay and to the enterprise relay when configured, not to
+  colliding proxy tools. Codex may ask for approval according to its permission
+  settings.
 
 - For user/project defaults and startup-argument precedence, use
   [Preferences and config defaults](./preferences.md). The read-only Startup

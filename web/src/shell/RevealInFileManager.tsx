@@ -4,13 +4,11 @@
 
 import { FolderOpenIcon } from "lucide-react";
 import { createContext, useContext, useState, useSyncExternalStore, type MouseEvent } from "react";
-import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import {
-  DropdownMenu,
+  DropdownMenuAtPoint,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { revealFile, supportsFileReveal } from "@/lib/nativeBridge";
 import { useDesktopHostId } from "@/lib/desktopHostId";
@@ -97,21 +95,15 @@ export function useRevealMenu(path: string | null, directory = false) {
     const box = event.currentTarget.getBoundingClientRect();
     setPoint({ x: event.clientX || box.left, y: event.clientY || box.bottom });
   };
-  const menu =
-    point &&
-    createPortal(
-      <DropdownMenu open modal={false} onOpenChange={(open) => !open && setPoint(null)}>
-        <DropdownMenuTrigger asChild>
-          <span className="fixed" style={{ left: point.x, top: point.y }} />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" onCloseAutoFocus={(event) => event.preventDefault()}>
-          <DropdownMenuItem onSelect={() => revealInFileManager(target)}>
-            <FolderOpenIcon className="size-4" />
-            {revealLabel(directory)}
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>,
-      document.body,
-    );
+  const menu = point && (
+    <DropdownMenuAtPoint point={point} onClose={() => setPoint(null)}>
+      <DropdownMenuContent align="start" onCloseAutoFocus={(event) => event.preventDefault()}>
+        <DropdownMenuItem onSelect={() => revealInFileManager(target)}>
+          <FolderOpenIcon className="size-4" />
+          {revealLabel(directory)}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenuAtPoint>
+  );
   return { onContextMenu, menu };
 }

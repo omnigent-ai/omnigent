@@ -88,9 +88,40 @@ describe("fetchBranchCommits", () => {
         { oid: "b".repeat(64), subject: "", authorName: "", authoredAtMs: null, root: true },
       ],
       truncated: true,
+      workingCopy: null,
+      capturingWorkingCopy: false,
       baseDisplay: "origin/main",
     });
     expect(listed).toHaveBeenCalledWith(SESSION, BRANCH_RANGE);
+  });
+
+  it("keeps the working copy the host captured as a commit, and none when it's clean", async () => {
+    answering(() => ({
+      base: BASE,
+      commits: [],
+      truncated: false,
+      workingCopy: {
+        commit: OID,
+        capturedAtUnix: 1_700_000_000n,
+        capturing: false,
+        skippedFiles: 0,
+      },
+    }));
+    await expect(fetchBranchCommits(SESSION)).resolves.toMatchObject({
+      workingCopy: { capturedAtMs: 1_700_000_000_000 },
+      capturingWorkingCopy: false,
+    });
+    answering(() => ({
+      base: BASE,
+      commits: [],
+      truncated: false,
+      workingCopy: { commit: "", capturedAtUnix: 1_700_000_000n, capturing: true, skippedFiles: 0 },
+    }));
+    // Clean so far, with a capture running: no row, but the list knows to ask again.
+    await expect(fetchBranchCommits(SESSION)).resolves.toMatchObject({
+      workingCopy: null,
+      capturingWorkingCopy: true,
+    });
   });
 
   it("asks for the range it's given", async () => {

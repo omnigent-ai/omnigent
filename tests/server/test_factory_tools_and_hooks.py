@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import queue
@@ -9,6 +10,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -19,14 +21,24 @@ from fastapi import FastAPI
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta import tools as beta_tools
+from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
-from omnigent.server.feature_flags import factory_enabled, resolve_feature_flags
+from omnigent.server.auth import LEVEL_EDIT, UnifiedAuthProvider
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    factory_enabled,
+    resolve_feature_flags,
+)
 from omnigent.server.mcp_registry import McpRegistryConfig, McpService
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.routes._sessions.helpers import _record_daily_cost
@@ -38,6 +50,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import create_test_agent, create_test_session
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 
@@ -65,13 +78,18 @@ class _Tools:
         name: str,
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
+        *,
+        request: Any = None,
     ) -> dict[str, Any]:
         self.calls.append((conversation.id, name, arguments, actor))
         return {"result": {"output": "2 tickets"}, "isError": False}
 
 
 @pytest_asyncio.fixture
-async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator[Any]:
+async def make(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Any]:
+    monkeypatch.setattr(beta_tools, "TOOLS", {})
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
     async def build(features: str, *, opted_in: bool) -> tuple[FastAPI, httpx.AsyncClient, str]:
@@ -237,7 +255,9 @@ async def test_session_hooks_stay_idle_until_a_callback_registers(make: Any, db_
     _, _, session_id = await make("factory", opted_in=True)
     conversation = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     _record_daily_cost(conversation, 0.25, SqlAlchemyConversationStore(db_uri))
-    session_hooks.notify_turn_end(session_id, "completed")
+    await session_hooks.notify_stored_turn_end(
+        session_id, "completed", SqlAlchemyConversationStore(db_uri)
+    )
     assert session_hooks._hooks == [] and session_hooks._worker is None
     assert session_hooks._queue.qsize() == 0
 
@@ -253,24 +273,14 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
     conversation = conversations.get_conversation(session_id)
     with recorded_statements(db_uri) as statements:
         _record_daily_cost(conversation, 0.25, conversations)
-        session_hooks.notify_turn_end(session_id, "completed")
-        assert session_hooks.flush_session_hooks()
-    factory_reads = [
-        statement
-        for statement in statements
-        if any(table in statement for table in FACTORY_TABLES)
-    ]
-    if not open_gate:
-        assert events == [] and factory_reads == []
-        return
-    # An active project checks its Lead witness by the complete identity key.
-    assert factory_reads
-    for statement in factory_reads:
-        assert statement.lstrip().startswith("SELECT") and "FROM project_identities" in statement
-        where = statement.split("WHERE", 1)[-1]
-        assert all(
-            f"project_identities.{key} =" in where for key in ("workspace_id", "project_id", "id")
+        await session_hooks.notify_stored_turn_end(
+            session_id, "completed", conversations, before_position=conversation.next_position
         )
+        assert session_hooks.flush_session_hooks()
+    if not open_gate:
+        assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+        assert events == []
+        return
     cost, turn = events
     assert (cost.conversation.id, cost.owner_id, cost.delta_usd) == (session_id, None, 0.25)
     assert (turn.conversation.id, turn.status) == (session_id, "completed")
@@ -291,8 +301,13 @@ async def test_failing_slow_or_overflowing_hooks_never_reach_the_caller(
     monkeypatch.setattr(session_hooks, "_queue", queue.Queue(1))
     monkeypatch.setattr(session_hooks, "SLOW_HOOK_SECONDS", 0.0)
     caplog.set_level(logging.WARNING)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None
     for _ in range(5):
-        session_hooks.notify_turn_end(session_id, "failed")
+        await session_hooks.notify_stored_turn_end(
+            session_id, "failed", conversations, before_position=conversation.next_position
+        )
     release.set()
     assert session_hooks.flush_session_hooks()
     drops = [record for record in caplog.records if "Dropped" in record.getMessage()]
@@ -338,7 +353,7 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
                     )
                     assert json.loads(response.headers[MCP_SELECTION_HEADER]) == {}
                     _record_daily_cost(conversation, 0.25, conversations)
-                    session_hooks.notify_turn_end(session_id, "completed")
+                    session_hooks.notify_turn_end(conversation, ALICE, "completed")
                     assert session_hooks.flush_session_hooks()
                 return statements
 
@@ -356,15 +371,62 @@ async def test_with_permissions_and_the_flag_off_nothing_adds_a_statement(
 
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
             app.state.factory.on_turn_end(events.append, enabled=deployment)
-            session_hooks.notify_turn_end(session_id, "completed")
+            await session_hooks.notify_stored_turn_end(
+                session_id, "completed", conversations, owner_id=ALICE
+            )
             assert session_hooks.flush_session_hooks()
             assert len(events) == 1
             events.clear()
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
             with recorded_statements(db_uri) as statements:
-                session_hooks.notify_turn_end(session_id, "completed")
+                await session_hooks.notify_stored_turn_end(
+                    session_id, "completed", conversations, owner_id=ALICE
+                )
                 assert session_hooks.flush_session_hooks()
             assert statements == []
+            assert events == []
+
+            class OwnerFlags(FeatureFlags):
+                def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                    return (
+                        user_id == ALICE
+                        if feature is Feature.FACTORY
+                        else super().enabled_for(feature, user_id)
+                    )
+
+            app.state.feature_flags = OwnerFlags()
+            peer = "peer@example.com"
+            shared = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+            assert shared is not None
+            SqlProjectShareProvider(db_uri).grant(shared, peer, LEVEL_EDIT, actor=ALICE)
+            peer_session = (await create_test_agent(client, user=peer))["_session_id"]
+            conversations.set_conversation_project(peer_session, project)
+            peer_conversation = conversations.get_conversation(peer_session)
+            assert peer_conversation is not None
+            assert not app.state.factory.enabled_for(peer)
+            _record_daily_cost(peer_conversation, 0.25, conversations)
+            await session_hooks.notify_stored_turn_end(
+                peer_session,
+                "completed",
+                conversations,
+                owner_id=peer,
+                before_position=peer_conversation.next_position,
+            )
+            assert session_hooks.flush_session_hooks()
+            cost, turn = events
+            assert (cost.conversation.id, cost.owner_id) == (peer_session, peer)
+            assert (turn.conversation.id, turn.owner_id) == (peer_session, peer)
+            events.clear()
+            settings.update(project, actor_user_id=ALICE, changes={"enabled": False})
+            _record_daily_cost(peer_conversation, 0.25, conversations)
+            await session_hooks.notify_stored_turn_end(
+                peer_session,
+                "completed",
+                conversations,
+                owner_id=peer,
+                before_position=peer_conversation.next_position,
+            )
+            assert session_hooks.flush_session_hooks()
             assert events == []
         finally:
             app.state.factory.close()
@@ -400,7 +462,7 @@ async def test_hooks_run_in_the_submitting_workspace_and_identity(make: Any, db_
         conversation = conversations.create_conversation(project_id=project.id)
         with account_authority_scope(ALICE, "generation"):
             session_hooks.notify_cost_delta(conversation, None, 0.25)
-            session_hooks.notify_turn_end(conversation.id, "completed")
+            session_hooks.notify_turn_end(conversation, ALICE, "completed")
     assert session_hooks.flush_session_hooks()
     assert seen == [("SessionCostDelta", 7, ALICE), ("SessionTurnEnd", 7, ALICE)]
 
@@ -425,7 +487,326 @@ async def test_a_hook_event_from_a_shared_read_scope_opens_its_own_session(
         conversation = conversations.get_conversation(session_id)
         assert db_utils._shared_read_sessions.get()
         _record_daily_cost(conversation, 0.25, conversations)
-        session_hooks.notify_turn_end(session_id, "completed")
+        await session_hooks.notify_stored_turn_end(
+            session_id, "completed", conversations, before_position=conversation.next_position
+        )
     assert session_hooks.flush_session_hooks()
     # Both events still passed the gate, which read through a session of its own.
     assert seen == [None, None]
+
+
+@pytest.mark.asyncio
+@GATES
+async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessions(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    features: str,
+    opted_in: bool,
+    open_gate: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wakes: list[FactoryNotifications] = []
+    original_wake = FactoryNotifications.wake
+    startup_complete = asyncio.Event()
+    original_run_pass = FactoryNotifications.run_pass
+
+    async def record_pass(worker: FactoryNotifications) -> bool:
+        result = await original_run_pass(worker)
+        startup_complete.set()
+        return result
+
+    def record_wake(worker: FactoryNotifications) -> None:
+        wakes.append(worker)
+        original_wake(worker)
+
+    monkeypatch.setattr(FactoryNotifications, "wake", record_wake)
+    monkeypatch.setattr(FactoryNotifications, "run_pass", record_pass)
+    app = _app(db_uri, tmp_path, features)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
+            if opted_in:
+                settings = SqlAlchemyFactorySettingsStore(db_uri)
+                settings.update(project, actor_user_id=None, changes={"enabled": True})
+            session_id = (await create_test_session(client))["id"]
+            conversations = SqlAlchemyConversationStore(db_uri)
+            conversations.set_conversation_project(session_id, project)
+            conversation = conversations.get_conversation(session_id)
+            assert conversation is not None
+            # The worker's own startup scan must finish before counting the hook's SQL.
+            if app.state.factory is not None:
+                await asyncio.wait_for(startup_complete.wait(), timeout=budget(1))
+            wakes.clear()
+            with recorded_statements(db_uri) as statements:
+                await session_hooks.notify_stored_turn_end(
+                    session_id,
+                    "completed",
+                    conversations,
+                    before_position=conversation.next_position,
+                )
+                assert session_hooks.flush_session_hooks()
+                # The worker runs on this loop; give it time to read the outbox.
+                for _ in range(50):
+                    await asyncio.sleep(0.02)
+                    if any("project_ticket_events" in statement for statement in statements):
+                        break
+    assert len(wakes) == int(open_gate)
+    outbox = [statement for statement in statements if "project_ticket_events" in statement]
+    assert bool(outbox) is open_gate
+    if not open_gate:
+        assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
+    assert session_hooks._worker is None
+
+
+@pytest.mark.asyncio
+async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_background_gate(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.factory.ticket_store import (
+        NOTIFICATION_BATCH_PENDING,
+        NOTIFICATION_PENDING,
+        NOTIFICATION_QUEUED,
+        NOTIFICATION_ROUTER_PENDING,
+        EventActor,
+        notification_batch,
+    )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    class OwnerFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return False if feature is Feature.FACTORY else super().enabled(feature)
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            if feature is Feature.FACTORY:
+                return user_id is None  # The owner on a single-user server.
+            return super().enabled_for(feature, user_id)
+
+    workers: list[FactoryNotifications] = []
+    delivered: list[tuple[str, str | None, str, str]] = []
+
+    async def idle(worker: FactoryNotifications) -> None:
+        workers.append(worker)
+
+    outcome: list[bool | None] = [True]
+
+    async def deliver(session_id: str, request: TurnDeliveryRequest) -> bool | None:
+        assert request.user_id is None and request.project_id == project_id
+        assert request.workspace_id == current_workspace_id()
+        delivered.append((session_id, request.automatic, request.text, request.stable_id))
+        return outcome[0]
+
+    monkeypatch.setattr(FactoryNotifications, "_run", idle)
+    app = _app(db_uri, tmp_path, "")
+    app.state.feature_flags = OwnerFlags()
+    app.state.factory_background_gate = True
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0)
+        [worker] = workers
+        actual_deliver = worker._deliver
+        default_delivery = getattr(app.state, "turn_delivery", None)
+        app.state.turn_delivery = SimpleNamespace(deliver=deliver)
+        factory = app.state.factory
+        project_id = "1234567890abcdef1234567890abcdef"
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Board", None)
+        factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+        store = SqlAlchemyConversationStore(db_uri)
+        session = store.create_conversation(
+            project_id=project_id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+            agent_id=uuid.uuid4().hex,
+            runner_id="factory-runner",
+        )
+        request = TurnDeliveryRequest(
+            workspace_id=current_workspace_id(),
+            project_id="e" * 32,
+            stable_id="c" * 32,
+            text="Wrong project",
+            user_id=None,
+        )
+        assert await default_delivery.deliver(session.id, request) is False
+        with recorded_statements(db_uri) as wrong_workspace:
+            assert (
+                await default_delivery.deliver(
+                    session.id,
+                    request.model_copy(
+                        update={
+                            "workspace_id": current_workspace_id() + 1,
+                            "project_id": project_id,
+                        }
+                    ),
+                )
+                is False
+            )
+        assert wrong_workspace == [] and store.get_item(session.id, request.stable_id) is None
+        assert factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, session.id)
+        ticket = factory.tickets.create_ticket(
+            project_id,
+            title="Check the fix",
+            description="",
+            stage_id="open",
+            actor=EventActor(None),
+            payload={"title": "Check the fix"},
+            events=[("comment", {"text": "@Lead please check"})],
+        )
+        assert factory_enabled(app.state.feature_flags) is False
+        assert factory.project_active(factory.project(project_id))
+        app.state.factory_background_gate = False
+        with recorded_statements(db_uri) as statements:
+            await worker.run_pass()
+        assert statements == [] and delivered == []
+        app.state.factory_background_gate = True
+        await worker.run_pass()
+        assert len(delivered) == 1 and delivered[0][1] is None
+        assert "@Lead please check" in delivered[0][2]
+        assert all(
+            "notification_batch" not in event.payload
+            for event in factory.tickets.list_events(project_id, ticket.id).items
+        )
+        app.state.feature_flags = OwnerFlags(frozenset({Feature.FACTORY_DIGEST_WRITES}))
+        await worker.run_pass()
+        mention_handoff, creation_digest = delivered
+        assert mention_handoff[:2] == (session.id, None)
+        assert "@Lead please check" in mention_handoff[2]
+        assert creation_digest[:2] == (session.id, "ticket_update")
+        assert "Ticket activity for you as the project's router" in creation_digest[2]
+        assert "Check the fix" in creation_digest[2]
+        assert mention_handoff[3] and creation_digest[3]
+        assert mention_handoff[3] != creation_digest[3]
+        await worker.run_pass()
+        replica = FactoryNotifications(factory, actual_deliver)
+        await replica.run_pass()
+        assert delivered == [mention_handoff, creation_digest]
+
+        outcome[0] = False
+        assert (
+            await actual_deliver(
+                session,
+                "Drop this turn",
+                actor=TurnActor(None),
+                stable_id="f" * 32,
+                automatic=None,
+            )
+            is False
+        )
+        outcome[0] = None
+        through_interface = factory.tickets.append_event(
+            project_id,
+            ticket.id,
+            kind="comment",
+            actor=EventActor(None),
+            payload={"text": "@Lead injected delivery"},
+            notification_state=NOTIFICATION_PENDING,
+        )
+        assert through_interface is not None
+        await worker.run_pass()
+        unanswered = delivered[-1]
+        # An unanswered router delivery retains its retryable claim, excluding a new pair.
+        assert (
+            factory.tickets.notification_event(through_interface).notification_state
+            == NOTIFICATION_ROUTER_PENDING
+        )
+        outcome[0] = True
+        retry_interface = FactoryNotifications(
+            factory, actual_deliver, batch_writes_enabled=lambda: True
+        )
+        await retry_interface.run_pass()
+        assert (
+            factory.tickets.notification_event(through_interface).notification_state
+            == NOTIFICATION_QUEUED
+        )
+        assert delivered[-1] == unanswered
+        accepted = list(delivered)
+        await retry_interface.run_pass()
+        assert delivered == accepted
+
+        # Keep the adapter's retry contract here; real capacity is tested at the service layer.
+        app.state.turn_delivery = default_delivery
+        monkeypatch.setattr(app.state, "tunnel_registry", {"factory-runner": object()})
+        inputs = app.state.session_inputs
+        assert inputs is not None
+        enqueue = inputs.enqueue
+
+        async def refuse(*_args, **_kwargs):
+            raise OmnigentError("Input was not saved", code=ErrorCode.CONFLICT)
+
+        monkeypatch.setattr(inputs, "enqueue", refuse)
+        waiting = factory.tickets.create_ticket(
+            project_id,
+            title="Wait for acceptance",
+            description="",
+            stage_id="open",
+            actor=EventActor(None),
+            payload={"title": "Wait for acceptance"},
+        )
+        await worker.run_pass()
+        [event] = factory.tickets.list_events(project_id, waiting.id).items
+        assert event.notification_state == NOTIFICATION_BATCH_PENDING
+        batch = notification_batch(event)
+        assert store.get_item(session.id, batch.input_id) is None
+
+        async def hold(*_args):
+            await asyncio.Future()
+
+        monkeypatch.setattr(inputs, "enqueue", enqueue)
+        monkeypatch.setattr(inputs, "dispatch", hold)
+        retry = FactoryNotifications(factory, actual_deliver, batch_writes_enabled=lambda: True)
+        await retry.run_pass()
+        [settled] = factory.tickets.list_events(project_id, waiting.id).items
+        assert settled.notification_state == NOTIFICATION_QUEUED
+        saved = store.get_item(session.id, batch.input_id)
+        assert saved is not None and saved.data.startup_options.automatic == "ticket_update"
+
+        # A lost HTTP acknowledgement must not settle the real outbox event.
+        from omnigent.planes.http_client import HttpTurnDelivery
+
+        def timeout(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Reply lost", request=request)
+
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.MockTransport(timeout)
+        ) as remote:
+            app.state.turn_delivery = remote
+            unconfirmed = factory.tickets.create_ticket(
+                project_id,
+                title="Unconfirmed remote input",
+                description="",
+                stage_id="open",
+                actor=EventActor(None),
+                payload={"title": "Unconfirmed remote input"},
+            )
+            await retry.run_pass()
+            [pending] = factory.tickets.list_events(project_id, unconfirmed.id).items
+            assert pending.notification_state == NOTIFICATION_BATCH_PENDING
+
+        # Owner eligibility must survive the real HTTP boundary, not just a timeout fake.
+        from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+
+        internal = create_session_plane_app(app, auth=SharedTokenAuth("test-plane-token"))
+        async with HttpTurnDelivery(
+            token="test-plane-token", transport=httpx.ASGITransport(app=internal)
+        ) as remote:
+            scoped = TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                stable_id="2" * 32,
+                text="Owner-scoped delivery",
+                user_id=None,
+            )
+            assert await remote.deliver(session.id, scoped) is True
+            assert store.get_item(session.id, scoped.stable_id) is not None
+            factory.settings.update(project_id, actor_user_id=None, changes={"enabled": False})
+            refused = scoped.model_copy(update={"stable_id": "3" * 32})
+            assert await remote.deliver(session.id, refused) is False
+            assert store.get_item(session.id, refused.stable_id) is None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+            ) as raw:
+                response = await raw.post(
+                    f"/internal/v1/sessions/{session.id}/turns",
+                    headers={"X-Omnigent-Plane-Token": "test-plane-token"},
+                    json=refused.model_dump(),
+                )
+                assert response.status_code == 404 and response.json()["code"] == "gone"
