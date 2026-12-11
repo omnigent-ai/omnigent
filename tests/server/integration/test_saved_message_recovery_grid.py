@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import math
 import os
 import time
 from collections.abc import AsyncIterator, Callable
@@ -54,8 +53,11 @@ from tests.server.integration.test_sessions_tunnel_three_layer import (
 from tests.server.test_runner_query_budget import _counts
 from tests.server.test_runner_query_budget import budget_app as budget_app
 
-# Each on cell runs first; its measured latency gives the paired off cell a five-second margin.
-_ON_SECONDS: dict[str, float] = {}
+# Each cell owns its window: delivery cells wait for the saved input, and disabled
+# cells only need long enough to show that nothing was submitted.
+_DELIVERY_WINDOW_SECONDS = 40.0
+_DISABLED_WINDOW_SECONDS = 6.0
+_EARLIER_TEXT = "Earlier submission awaiting its receipt"
 _CASES = (
     "server_restart",
     "tunnel_drop",
@@ -357,6 +359,7 @@ async def test_patch_bind_wakes_saved_input(
             while time.monotonic() < deadline:
                 assert await env.requests() == []
                 await asyncio.sleep(0.05)
+            # Outcome, not SQL: the bind route itself reads conversation_items.
             assert not env.app.state.session_inputs._drains
             assert [item.id for item in env.store.list_pending_inputs(conv.id)] == [saved_id]
             return
@@ -397,10 +400,15 @@ async def test_saved_message_recovery(
     if case in {"tunnel_drop", "retry_waiting_only", "scheduled_first", "other_replica"}:
         await env.connect()
         await asyncio.sleep(0)
+    if case == "retry_waiting_only":
+        # Save only after the connection pass ends, so Retry is the wake under test.
+        await poll_until_async(
+            lambda: not env.app.state.session_inputs._runner_workers, timeout_s=10
+        )
     if case == "tunnel_drop":
         await env.disconnect()
     if case == "lost_receipt":
-        receipt_id = await env.save(conv, "Earlier submission awaiting its receipt")
+        receipt_id = await env.save(conv, _EARLIER_TEXT)
         assert env.store.transition_pending_input(
             conv.id,
             receipt_id,
@@ -492,6 +500,9 @@ async def test_saved_message_recovery(
                 == "saved"
             )
         elif case == "retry_waiting_only":
+            # Only Retry can start the queued input here; nothing was submitted before it.
+            assert await env.requests() == []
+            assert env.store.list_pending_inputs(conv.id)
             response = await env.client.post(
                 f"/v1/sessions/{conv.id}/events",
                 json={"type": "retry_session"},
@@ -499,9 +510,9 @@ async def test_saved_message_recovery(
             assert response.status_code == 202, response.text
         else:
             await env.connect()
-        limit = 6.0 if case in {"stopped", "other_replica"} else 40.0
-        if not enabled:
-            limit = math.ceil(_ON_SECONDS.get(case, 2.0)) + 5.0
+        limit = _DELIVERY_WINDOW_SECONDS
+        if not enabled or case in {"stopped", "other_replica"}:
+            limit = _DISABLED_WINDOW_SECONDS
         delivered = False
         elapsed = None
         with contextlib.suppress(TimeoutError):
@@ -514,8 +525,6 @@ async def test_saved_message_recovery(
                     await asyncio.sleep(0.05)
         observed = time.monotonic() - started
         counts = _counts(statements)
-    if enabled:
-        _ON_SECONDS[case] = elapsed if delivered else observed
     result = {
         "case": case,
         "flag": "on" if enabled else "off",
@@ -531,6 +540,22 @@ async def test_saved_message_recovery(
             stream.write(json.dumps(result) + "\n")
     expected = case == "scheduled_first" or (enabled and case not in {"stopped", "other_replica"})
     assert delivered == expected, result
+    submitted = [json.dumps(row) for row in await env.requests()]
+    assert sum(text in row for row in submitted) == (1 if expected else 0), result
+    assert not any(_EARLIER_TEXT in row for row in submitted), result
+    if case in {"lost_receipt", "tunnel_drop"}:
+        if delivered:
+            # An unconfirmed submission stays failed for an explicit retry; nothing else is queued.
+            settled = ["failed"] if case == "lost_receipt" else []
+            await poll_until_async(
+                lambda: (
+                    [item.status for item in env.store.list_pending_inputs(conv.id)] == settled
+                ),
+                timeout_s=10,
+            )
+        else:
+            # Disabled delivery keeps the saved input queued for a later explicit wake.
+            assert env.store.list_pending_inputs(conv.id), result
     if case == "other_replica" and enabled:
         # A remote save after the single pass waits for a reconnect or another delivery event.
         await env.disconnect()
