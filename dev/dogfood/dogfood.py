@@ -34,6 +34,7 @@ UI_SYSTEMD_UNIT = "omnigent-dogfood-ui.service"
 UI_LAUNCHD_LABEL = "ai.omnigent.dogfood-ui"
 UPDATE_UNIT_PREFIX = "omnigent-dogfood-update"
 READY_MARKER = ".dogfood-ready"
+RECOVERY_SETTLE_S = 90
 DEFAULT_REMOTE = "https://github.com/omnigent-ai/omnigent.git"
 # Variables the calling agent session sets for itself; a host must not inherit them.
 SESSION_ENV_PREFIXES = ("OMNIGENT_RUNNER_", "HARNESS_", "TMUX")
@@ -274,7 +275,7 @@ def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | 
 
 def describe_wrapper_drop(host: ExistingHost) -> str:
     """Explain to the user what replacing a wrapper-run host gives up."""
-    wrapper = " ".join(host.wrapper)
+    wrapper = shlex.join(host.wrapper)
     return (
         f"Your host service ({host.path}) runs through the wrapper `{wrapper}`.\n"
         "The dogfood host runs the release's own omnigent without that wrapper, so it drops\n"
@@ -627,7 +628,8 @@ def ui_systemd_unit(config: Config, environ: Mapping[str, str]) -> str:
             "",
             "[Service]",
             "Type=simple",
-            f"WorkingDirectory={systemd_quote(str(config.current / 'web'))}",
+            # systemd takes this path verbatim: quotes would make it relative.
+            f"WorkingDirectory={str(config.current / 'web').replace('%', '%%')}",
             *env_lines,
             f"ExecStart={exec_start}",
             "Restart=on-failure",
@@ -687,6 +689,8 @@ def remove_ui(runner: Runner, environ: Mapping[str, str]) -> None:
     path.unlink(missing_ok=True)
     if platform.system() != "Darwin":
         runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+        # Vite exits non-zero on SIGTERM; don't leave a failed unit behind.
+        runner.run(["systemctl", "--user", "reset-failed", UI_SYSTEMD_UNIT], check=False)
 
 
 # --- flows ----------------------------------------------------------------------------
@@ -717,15 +721,23 @@ def activate(
 def session_summary(
     config: Config, runner: Runner, environ: Mapping[str, str], ids: Sequence[str]
 ) -> dict[str, object]:
-    """Report where the sessions that were running before the restart ended up."""
-    sessions: dict[str, object] = {}
-    for daemon in host_status(config, runner, environ):
-        for session in daemon.get("sessions") or []:
-            if isinstance(session, dict):
-                sessions[str(session.get("id") or session.get("session_id"))] = session.get(
-                    "status"
-                )
-    return {"interrupted": list(ids), "status_after": {sid: sessions.get(sid) for sid in ids}}
+    """Report where the sessions that were running before the restart ended up.
+
+    Recovery re-dispatches interrupted turns about every 30 s, so wait a bounded
+    while for them to leave the stale ``running`` state first.
+    """
+    deadline = time.monotonic() + (RECOVERY_SETTLE_S if ids else 0)
+    while True:
+        sessions: dict[str, object] = {}
+        for daemon in host_status(config, runner, environ):
+            for session in daemon.get("sessions") or []:
+                if isinstance(session, dict):
+                    session_id = str(session.get("id") or session.get("session_id"))
+                    sessions[session_id] = session.get("status")
+        after = {sid: sessions.get(sid) for sid in ids}
+        if "running" not in after.values() or time.monotonic() >= deadline:
+            return {"interrupted": list(ids), "status_after": after}
+        time.sleep(10)
 
 
 def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, force: bool) -> int:
@@ -778,6 +790,7 @@ def do_rollback(config: Config, runner: Runner, environ: Mapping[str, str]) -> i
         healthy = activate(config, target, runner, environ, force_host=False)
         write_state(
             config,
+            current=target.name,
             last_rollback={"finished": now_iso(), "release": target.name, "healthy": healthy},
         )
         return 0 if healthy else 1

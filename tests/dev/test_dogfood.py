@@ -104,7 +104,7 @@ def test_classify_names_the_wrapper_of_a_users_own_host(tmp_path: Path) -> None:
     assert not host.ours
     assert host.wrapper == ("/opt/tools/corp", "omni")
     message = dogfood.describe_wrapper_drop(host)
-    assert "/opt/tools/corp omni" in message
+    assert "`/opt/tools/corp omni`" in message
     assert "without that wrapper" in message
 
 
@@ -179,6 +179,7 @@ def test_ui_unit_serves_the_current_release_against_the_server(tmp_path: Path) -
     assert 'Environment="OMNIGENT_URL=https://omnigent.example.com"' in unit
     assert 'Environment="OMNIGENT_DATABRICKS_PROFILE=dev"' in unit
     assert 'Environment="PATH=/bin:$$HOME/bin"' in unit
+    assert f"WorkingDirectory={config.current / 'web'}" in unit.splitlines()
     exec_start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
     argv = shlex.split(exec_start.removeprefix("ExecStart="))
     assert argv[0] == str(config.current / "web/node_modules/.bin/vite")
