@@ -660,7 +660,7 @@ describe("Factory files", () => {
     },
   );
 
-  // A selection change does not make the submitted body a new draft; a real edit does.
+  // A completed post clears its anchor and body without erasing a newer draft.
   it.each([false, true])(
     "clears only the submitted body when selection changes during a post: newer=%s",
     async (newer) => {
@@ -670,11 +670,22 @@ describe("Factory files", () => {
       await select(0, 7);
       fill("File comment", "Submitted body");
       click("Post comment");
-      await select(18, 24);
-      if (newer) fill("File comment", "Newer body");
+      if (newer) {
+        await select(18, 24);
+        fill("File comment", "Newer body");
+      }
       await act(async () => finish());
       await waitFor(() => expect(client.isMutating()).toBe(0));
       expect(screen.getByLabelText("File comment")).toHaveValue(newer ? "Newer body" : "");
+      expect(!!screen.queryByRole("button", { name: "Clear selection" })).toBe(newer);
+      fill("File comment", "Next comment");
+      click("Post comment");
+      await waitFor(() => expect(state.posted).toHaveLength(2));
+      expect(state.posted[1]).toMatchObject({
+        start_index: newer ? 18 : 0,
+        end_index: newer ? 24 : 0,
+        anchor_content: newer ? "before" : null,
+      });
     },
   );
 

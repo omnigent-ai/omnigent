@@ -2507,7 +2507,13 @@ function FileViewerBody({
                       end_index: activeSelection?.end_index ?? 0,
                       anchor_content: activeSelection?.anchor_content || null,
                     }),
-                  );
+                  ).then((saved) => {
+                    if (saved)
+                      setActiveSelection((current) =>
+                        current === activeSelection ? null : current,
+                      );
+                    return saved;
+                  });
                 }
                 if (activeSelection == null) return undefined;
                 addComment.mutate(

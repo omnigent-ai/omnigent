@@ -113,7 +113,7 @@ type FileCommentsQuery = Omit<UseQueryResult<Comment[]>, "data"> & {
     load: () => void;
   };
 };
-const receiptKey = (scope: string) => ["comments", scope, "project-receipts"];
+const receiptKey = (scope: string) => ["project-comment-receipts", scope];
 type CommentReceipts = Record<string, Comment | null>;
 
 export function useComments(sessionId: string | undefined, path?: string): FileCommentsQuery {

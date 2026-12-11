@@ -37,7 +37,11 @@ title in the ticket body to edit it in place, with ✓ and ✕ at the field's en
 Leaving the field or pressing Enter saves; Escape or ✕ cancels, and focus returns to
 the pencil. Choose Edit description to edit the description. The title in the
 compact top bar is read-only. You can also use the comment composer. Viewers can read existing media but cannot upload or edit.
-Videos also open from the project's Files view using its existing file viewer.
+Uploaded files also open in the shared viewer from the project's Files view or a
+ticket's Attachments section. Its hosted URL uses `?artifact=<file-id>` and retains
+`ticket=<ticket-id>` for a ticket upload. In the viewer, File actions → Copy link
+to file copies that URL, and Open in new tab opens the hosted viewer in a new
+browser tab.
 
 ### Completed-ticket final update
 
