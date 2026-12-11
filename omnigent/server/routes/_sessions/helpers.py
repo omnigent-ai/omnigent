@@ -13695,8 +13695,9 @@ def _clear_model_options_hold(session_id: str) -> None:
     Let the next snapshot ask for a session's catalog at once: its native pane is up.
 
     A fetch still in flight was asking the dead backend. It's let go rather than
-    cancelled, so a routing wait on it isn't cut short, its late failure can't put
-    the hold back, and the next snapshot can ask the new pane at once.
+    cancelled, so a routing wait on it isn't cut short. Its late answer changes
+    neither the catalog nor the hold, and the next snapshot can ask the new pane
+    at once.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     """
@@ -13725,8 +13726,9 @@ async def _load_model_options(
     Background single-flight fetch of a session's native model catalog.
 
     A fetch that ends without a catalog holds off the snapshot path's next one
-    (:func:`_hold_model_options_after_failure`), unless it was let go first; one
-    that succeeds clears the hold.
+    (:func:`_hold_model_options_after_failure`); one that succeeds clears the hold.
+    A fetch let go before it ends (:func:`_clear_model_options_hold`) changes
+    neither the catalog nor the hold.
 
     :param runner_client: HTTP client pointed at the bound runner.
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
@@ -13782,15 +13784,29 @@ async def _load_model_options(
                 await asyncio.sleep(delays[attempt])
                 continue
             break
+        if not _is_tracked_model_options_fetch(session_id):
+            return
         _model_options_cache[session_id] = options
         _model_options_stale.discard(session_id)
         _model_options_failure_hold.pop(session_id, None)
         _publish_model_options(session_id)
         return
-    # A fetch let go when its pane came back was asking the dead backend; its
-    # failure doesn't hold off the fetch that asks the new one.
-    if _model_options_inflight.get(session_id) is asyncio.current_task():
+    if _is_tracked_model_options_fetch(session_id):
         _hold_model_options_after_failure(session_id)
+
+
+def _is_tracked_model_options_fetch(session_id: str) -> bool:
+    """
+    Whether the running catalog fetch is still the session's tracked one.
+
+    A fetch let go when its pane came back was asking the old backend. The fetch
+    that asks the new pane owns the catalog and the hold, so the old one's late
+    answer, success or failure, mustn't overwrite either.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    :returns: ``True`` when the current task is the session's in-flight fetch.
+    """
+    return _model_options_inflight.get(session_id) is asyncio.current_task()
 
 
 #: How many sessions may warm their catalogs at once. A tunnel flap reconnects
