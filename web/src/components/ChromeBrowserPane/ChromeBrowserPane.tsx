@@ -449,12 +449,13 @@ export function ChromeBrowserPane({
       rail.pickSent = picked;
       send({ type: "select_tab", id: picked });
     }
-    for (const { url, requestId } of takeChromeBrowserNewTabs(sessionRef.current)) {
+    for (const { url, requestId, userAsked } of takeChromeBrowserNewTabs(sessionRef.current)) {
       userActionsRef.current += 1;
       send({ type: "new_tab", ...(url !== undefined && { url }), request_id: requestId });
       onNewTabSentRef.current?.(requestId);
-      // As in a new browser tab, the address bar takes the first keystrokes.
-      if (url === undefined && activeRef.current) {
+      // As in a new browser tab, the address bar takes the first keystrokes; a request sent
+      // again after a reconnect leaves focus, and any address being typed, where they are.
+      if (url === undefined && userAsked === true && activeRef.current) {
         setAddress("");
         addressBarRef.current?.focus();
       }

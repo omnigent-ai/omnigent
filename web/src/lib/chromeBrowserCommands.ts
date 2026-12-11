@@ -14,6 +14,11 @@ export interface ChromeBrowserNewTab {
   url?: string;
   /** Names the request to the host, which opens one tab for it however often it is sent. */
   requestId: string;
+  /**
+   * The user's own request, not one sent again after a reconnect: only then does a blank tab's
+   * address bar take the first keystrokes.
+   */
+  userAsked?: true;
 }
 
 const newTabs = createSessionQueue<ChromeBrowserNewTab>();
@@ -32,8 +37,13 @@ export function queueChromeBrowserNewTab(
   conversationId: string,
   url: string | undefined,
   requestId: string,
+  options: { userAsked?: boolean } = {},
 ): void {
-  newTabs.push(conversationId, { ...(url !== undefined && { url }), requestId });
+  newTabs.push(conversationId, {
+    ...(url !== undefined && { url }),
+    requestId,
+    ...(options.userAsked === true && { userAsked: true as const }),
+  });
 }
 
 /** The new tabs waiting for the session's pane, oldest first, removed from the queue. */

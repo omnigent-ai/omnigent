@@ -334,7 +334,9 @@ export function useChromeBrowserTab(conversationId: string) {
         };
       });
       if (onResult) newTabWaiters.set(key, [...(newTabWaiters.get(key) ?? []), onResult]);
-      if (queued) queueChromeBrowserNewTab(conversationId, options.url, requestId);
+      if (queued) {
+        queueChromeBrowserNewTab(conversationId, options.url, requestId, { userAsked: true });
+      }
     },
     [conversationId, update],
   );

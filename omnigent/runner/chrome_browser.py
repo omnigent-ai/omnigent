@@ -1586,13 +1586,26 @@ class ChromeBrowserSession:
         if request_id is None:
             return
         self._request_answers = self._request_answers.with_answer(request_id, tab_id)
+        # Kept for every connection before the write, which the viewer leaving can cut short:
+        # a retry on another connection then still finds it, rather than opening a second tab.
+        scope = self._tab_requests.scope
+        unrecorded = _unrecorded_tab_requests.get(scope, ChromeTabRequests())
+        _unrecorded_tab_requests[scope] = unrecorded.with_answer(request_id, tab_id)
         try:
             self._request_answers = await self._tab_requests.record(request_id, tab_id)
-        except Exception as exc:  # noqa: BLE001 - kept below, and recorded on a later read
+        except Exception as exc:  # noqa: BLE001 - kept above, and recorded on a later read
             _logger.warning("Couldn't record a Chrome browser tab request yet: %s", exc)
-            scope = self._tab_requests.scope
-            unrecorded = _unrecorded_tab_requests.get(scope, ChromeTabRequests())
-            _unrecorded_tab_requests[scope] = unrecorded.with_answer(request_id, tab_id)
+            return
+        current = _unrecorded_tab_requests.get(scope)
+        if current is None:
+            return
+        still = [answer for answer in current.answers if answer.request_id != request_id]
+        if still:
+            _unrecorded_tab_requests[scope] = ChromeTabRequests(
+                answers=still, answered_at=current.answered_at
+            )
+        else:
+            del _unrecorded_tab_requests[scope]
 
     async def _read_answers(self) -> ChromeTabRequests:
         """The session's answers: those recorded, and any not recorded yet, tried again now."""

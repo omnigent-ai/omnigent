@@ -1730,6 +1730,60 @@ async def test_a_request_asked_while_another_connection_writes_its_answer_opens_
     await _finish(second, second_task)
 
 
+async def test_a_new_tab_whose_viewer_leaves_while_its_answer_is_written_opens_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 0.5)
+    state_file = tmp_path / "state.json"
+    # Each try to write the request file, passed through to the real write.
+    writes: list[None] = []
+    real_update = chrome_browser.update_tab_requests
+
+    def counted_update(*args: Any, **kwargs: Any) -> Any:
+        writes.append(None)
+        return real_update(*args, **kwargs)
+
+    monkeypatch.setattr(chrome_browser, "update_tab_requests", counted_update)
+    chrome = _FakeChrome(created_id="page-2")
+    first, first_task = await _start_owned(chrome, state_file, "session-cut")
+    held = _hold_request_file(state_file)
+    try:
+        tries = len(writes)
+        first.say(type="new_tab", request_id="r1")
+        # The tab is open and shown, and its answer waits on the request file, when the
+        # viewer leaves.
+        await poll_until_async(lambda: len(writes) > tries, timeout_s=5)
+        assert _attached_targets(chrome)[-1] == "page-2"
+        first_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first_task
+
+        # It asks again on its next connection, with the file still locked.
+        other = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+        second, second_task = await _start(
+            other, ownership=TabOwnership("session-cut", state_file)
+        )
+        second.say(type="new_tab", request_id="r1")
+        await poll_until_async(
+            lambda: any(
+                state.get("opened_requests") == {"r1": "page-2"}
+                for state in second.of_type("state")
+            ),
+            timeout_s=5,
+        )
+        assert other.sent("Target.createTarget") == []
+    finally:
+        held.release()
+
+    # Once the file frees, the answer is written for every runner to read.
+    await poll_until_async(
+        lambda: read_tab_requests(state_file).sessions["session-cut"].opened == {"r1": "page-2"},
+        timeout_s=5,
+    )
+    await _finish(second, second_task)
+
+
 async def test_a_request_asked_on_two_connections_at_once_opens_one_tab(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

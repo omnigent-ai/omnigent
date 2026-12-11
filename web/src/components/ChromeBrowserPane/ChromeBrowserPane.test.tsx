@@ -2223,7 +2223,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
 
   it("opens a queued new tab once live, and passes on the host's answer", async () => {
     const { onTabsChange } = renderWithRail();
-    act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+    act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1", { userAsked: true }));
     expect(socket().sentOfType("new_tab")).toEqual([]);
 
     await connect();
@@ -2551,6 +2551,41 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       expect(rail?.pickedTabId).toBe("t3");
       expect(socket(1).sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t3" }]);
     });
+
+    it.each(["typing in the chat", "typing an address"])(
+      "asks again for a new tab after a reconnect without moving the user, %s",
+      async (where) => {
+        vi.useFakeTimers();
+        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        render(<Rail />);
+        await connect();
+        act(() => rail?.openTab());
+        // The user's own New tab starts at an empty address bar that takes the first keys.
+        const address = screen.getByRole("textbox", { name: "Address bar" });
+        expect(address).toHaveValue("");
+        expect(address).toHaveFocus();
+        const chat = document.createElement("textarea");
+        document.body.append(chat);
+        if (where === "typing in the chat") act(() => chat.focus());
+        else fireEvent.change(address, { target: { value: "example.net/dra" } });
+
+        // The stream drops before the host answers, so the reconnect asks again.
+        act(() => socket(0).drop(4502));
+        act(() => {
+          vi.advanceTimersByTime(120_000);
+        });
+        await connect(1);
+
+        expect(socket(1).sentOfType("new_tab")).toEqual(socket(0).sentOfType("new_tab"));
+        if (where === "typing in the chat") {
+          expect(chat).toHaveFocus();
+        } else {
+          expect(address).toHaveFocus();
+          expect(address).toHaveValue("example.net/dra");
+        }
+        chat.remove();
+      },
+    );
 
     it("asks again for a blank tab asked for before Chrome restarted, not taking Chrome's own", async () => {
       vi.useFakeTimers();
