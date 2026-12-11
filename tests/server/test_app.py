@@ -3532,3 +3532,40 @@ async def test_mcp_launch_gate_and_hidden_info(db_uri, runtime_init, tmp_path, m
         "off": (None, None),
         "on": (enabled, enabled),
     }[mode]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_ships_debug_log_rows_waiting_for_a_batch(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The app's own shutdown, on its own, sends debug-log rows still waiting for a batch.
+
+    A launcher that serves the app with a bare ``uvicorn.run`` never marks the shutdown,
+    and uvicorn re-raises SIGTERM once this lifespan ends, which skips the sink's drain.
+    """
+    import threading
+
+    from omnigent import debug_logging
+
+    monkeypatch.setattr(debug_logging, "_linger_ended", False)
+    # Far longer than the wait below: only the shutdown can send the row in time.
+    monkeypatch.setattr(debug_logging, "_BATCH_LINGER_S", 30.0)
+    sent: list[str] = []
+    delivered = threading.Event()
+
+    def send(batch: list[debug_logging.DebugLogRow]) -> None:
+        sent.extend(str(row["message"]) for row in batch)
+        delivered.set()
+
+    sink = debug_logging.DebugLogHandler("server", send)
+    record = logging.LogRecord("omnigent.test", logging.INFO, __file__, 1, "row", (), None)
+    try:
+        async with app.router.lifespan_context(app):
+            sink.emit(record)
+            await asyncio.sleep(0.1)
+            assert sent == [], "the row should still be waiting for a batch"
+        assert await asyncio.to_thread(delivered.wait, 5.0)
+    finally:
+        sink.close(timeout=5.0)
+
+    assert sent == ["row"]
