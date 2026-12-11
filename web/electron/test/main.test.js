@@ -177,6 +177,7 @@ function loadNavigationHarness({
   managedServers = [],
   internalFeatures = false,
   cliPath = null,
+  startLocalServerResult = { ok: false },
   hostConnectResult = { ok: true },
   sshConnectResult = { ok: true, shownInConsole: true },
   sshPreviewVerification = null,
@@ -293,6 +294,15 @@ function loadNavigationHarness({
   const connectivity = { online: true };
   const webContents = {
     id: 1,
+    isDestroyed: () => false,
+    once(eventName, listener) {
+      const once = (...args) => {
+        this.removeListener(eventName, once);
+        listener(...args);
+      };
+      once.listener = listener;
+      this.on(eventName, once);
+    },
     send: (channel, data) => calls.progress.push({ channel, data }),
     stop() {},
     reload() {
@@ -304,7 +314,9 @@ function loadNavigationHarness({
     removeListener(eventName, listener) {
       listeners.set(
         eventName,
-        (listeners.get(eventName) ?? []).filter((fn) => fn !== listener),
+        (listeners.get(eventName) ?? []).filter(
+          (fn) => fn !== listener && fn.listener !== listener,
+        ),
       );
     },
     on(eventName, listener) {
@@ -773,7 +785,7 @@ function loadNavigationHarness({
         typeof hostConnectResult === "function" ? hostConnectResult(...args) : hostConnectResult,
       restartHost: async () => ({ ok: true }),
       disconnectHost: async () => ({ ok: true }),
-      startLocalServer: async () => ({ ok: false }),
+      startLocalServer: async () => startLocalServerResult,
     },
   };
 
@@ -1319,28 +1331,32 @@ describe("Arca auto-connect wiring", () => {
       internalFeatures: true,
       ensureSession: async () => workspaceOrigin,
     };
-    const h = loadNavigationHarness({ ...options, serverUrl: picked });
+    const h = loadNavigationHarness({
+      ...options,
+      isPackaged: true,
+      serverUrl: picked,
+      loadServer: async (url) => h.emit("did-navigate", url, 200, "OK"),
+    });
     t.after(h.cleanup);
+    h.api.createWindow();
+    await until(() => h.calls.loadFile.length > 0, "onboarding loads");
     h.api.registerIpc();
     const setupEvent = {
       sender: h.webContents,
       senderFrame: { url: `file://${h.api.SETUP_PAGE}` },
     };
     // Onboarding connects Arca to the pick, then opens it; sign-in lands on the workspace host.
-    const setupPage = { send() {}, once() {}, removeListener() {}, isDestroyed: () => false };
-    const connected = await h.ipc.get("omnigent:connect-runner")(
-      { sender: setupPage, senderFrame: setupEvent.senderFrame },
-      picked,
-      "remote",
-    );
+    const connected = await h.ipc.get("omnigent:connect-runner")(setupEvent, picked, "remote");
     assert.equal(connected.ok, true);
     assert.equal(JSON.parse(fs.readFileSync(h.settingsPath, "utf8")).arca_auto_connect, true);
     await h.ipc.get("omnigent:set-server-url")(setupEvent, picked);
     await tick();
     assert.deepEqual(h.calls.arcaConnects, [picked]);
     // The onboarding runner follows the window to the workspace host.
-    const take = h.ipc.get("omnigent:take-onboarding-runner");
-    assert.equal(take({ sender: h.webContents, senderFrame: { url: workspace } }), "remote");
+    const take = h.ipc.get("omnigent:take-onboarding-handoff");
+    const handoff = take({ sender: h.webContents, senderFrame: { url: workspace } });
+    assert.equal(handoff.completed, true);
+    assert.equal(handoff.runner, "remote");
 
     // Next launch opens the saved workspace host, and Arca still targets the pick.
     const relaunched = loadNavigationHarness({ ...options, serverUrl: workspace });
@@ -3096,6 +3112,10 @@ describe("managed server preference wiring", () => {
     assert.match(
       preloadSource,
       /takeOnboardingRunner:\s*\(\)\s*=>\s*ipcRenderer\.invoke\("omnigent:take-onboarding-runner"\)/,
+    );
+    assert.match(
+      preloadSource,
+      /takeOnboardingHandoff:\s*\(\)\s*=>\s*ipcRenderer\.invoke\("omnigent:take-onboarding-handoff"\)/,
     );
   });
 
@@ -6867,22 +6887,87 @@ describe("onboarding runner IPC", () => {
     ],
   ];
   for (const [runner, url, options, result] of connectCases) {
-    it(`records a ${runner} runner only after its connect succeeds`, async (t) => {
-      const recorded = (h) => JSON.parse(fs.readFileSync(h.settingsPath, "utf8")).onboarding_runner;
-      const failed = harness(t, { ...options, ...result(false) });
-      const event = (h) => ({ sender: setupSender(), senderFrame: setupFrame(h) });
+    for (const ok of [false, true]) {
+      it(`records completion after a ${ok ? "successful" : "failed"} ${runner} connect`, async (t) => {
+        const h = harness(t, {
+          ...options,
+          ...result(ok),
+          loadServer: async (target) => h.emit("did-navigate", target, 200, "OK"),
+        });
+        h.api.createWindow();
+        const event = { sender: h.webContents, senderFrame: setupFrame(h) };
+        assert.equal((await h.ipc.get("omnigent:connect-runner")(event, url, runner)).ok, ok);
+        const readHandoff = () =>
+          fs.existsSync(h.settingsPath)
+            ? JSON.parse(fs.readFileSync(h.settingsPath, "utf8")).onboarding_runner
+            : undefined;
+        assert.equal(readHandoff(), undefined);
+        await h.ipc.get("omnigent:set-server-url")(event, url);
+        const { origin, completed, runner: picked } = readHandoff();
+        assert.equal(origin, new URL(url).origin);
+        assert.equal(completed, true);
+        assert.equal(picked, ok ? runner : undefined);
+      });
+    }
+  }
+
+  it("hands off local start without a runner, before the server document finishes loading", async (t) => {
+    const url = "http://localhost:6767";
+    const h = harness(t, {
+      cliPath: "/usr/local/bin/omnigent",
+      startLocalServerResult: { ok: true, url },
+      loadServer: async (target) => {
+        h.emit("did-navigate", target, 200, "OK");
+        const event = { sender: h.webContents, senderFrame: { url: target } };
+        assert.deepEqual(plain(h.ipc.get("omnigent:take-onboarding-handoff")(event)), {
+          completed: true,
+          runner: null,
+        });
+      },
+    });
+    h.api.createWindow();
+    const event = { sender: h.webContents, senderFrame: setupFrame(h) };
+    const started = await h.ipc.get("omnigent:start-local-server")(event);
+    assert.equal(started.ok, true);
+    await h.ipc.get("omnigent:set-server-url")(event, started.url);
+    assert.equal(JSON.parse(fs.readFileSync(h.settingsPath, "utf8")).onboarding_runner, undefined);
+  });
+
+  for (const route of [
+    "first launch",
+    "saved server",
+    "Change Server",
+    "ephemeral window",
+    "HTTP error",
+  ]) {
+    it(`only records successful non-ephemeral onboarding: ${route}`, async (t) => {
+      const h = harness(t, {
+        savedServerUrl: route === "saved server" || route === "Change Server" ? server : undefined,
+        loadServer: async (url) => h.emit("did-navigate", url, route === "HTTP error" ? 404 : 200),
+      });
+      h.api.createWindow(undefined, { ephemeral: route === "ephemeral window" });
+      if (route === "saved server") {
+        await until(() => h.calls.loadURL.length > 0, "saved server load");
+        h.ipc.get("omnigent:open-server-setup")({
+          sender: h.webContents,
+          senderFrame: { url: server },
+        });
+      }
+      if (route === "Change Server") {
+        await until(() => h.calls.loadURL.length > 0, "saved server load");
+        h.electron.BrowserWindow.getFocusedWindow = () => h.win;
+        h.api.buildMenu();
+        h.calls.appMenu.getMenuItemById("change_server").click();
+      }
+      const event = { sender: h.webContents, senderFrame: setupFrame(h) };
+      await h.ipc.get("omnigent:set-server-url")(event, server);
+      const settings = fs.existsSync(h.settingsPath)
+        ? JSON.parse(fs.readFileSync(h.settingsPath, "utf8"))
+        : {};
       assert.equal(
-        (await failed.ipc.get("omnigent:connect-runner")(event(failed), url, runner)).ok,
-        false,
+        settings.onboarding_runner?.completed,
+        route === "first launch" || route === "Change Server" ? true : undefined,
       );
-      assert.equal(fs.existsSync(failed.settingsPath) ? recorded(failed) : undefined, undefined);
-      const connected = harness(t, { ...options, ...result(true) });
-      assert.equal(
-        (await connected.ipc.get("omnigent:connect-runner")(event(connected), url, runner)).ok,
-        true,
-      );
-      assert.equal(recorded(connected).runner, runner);
-      assert.equal(recorded(connected).origin, new URL(url).origin);
     });
   }
 
@@ -6915,23 +7000,29 @@ describe("onboarding runner IPC", () => {
 
     it("hands a fresh choice to its own server once", (t) => {
       const h = harness(t);
-      record(h, { origin: new URL(server).origin, runner: "remote", at: Date.now() });
+      record(h, {
+        origin: new URL(server).origin,
+        runner: "remote",
+        completed: true,
+        at: Date.now(),
+      });
       const take = h.ipc.get("omnigent:take-onboarding-runner");
       assert.equal(take(pageEvent(h)), "remote");
       assert.equal(settings(h).onboarding_runner, undefined);
       assert.equal(take(pageEvent(h)), null);
+      assert.equal(h.ipc.get("omnigent:take-onboarding-handoff")(pageEvent(h)), null);
     });
 
     it("keeps another server's choice, and drops a stale one", (t) => {
       const h = harness(t);
-      const take = h.ipc.get("omnigent:take-onboarding-runner");
-      record(h, { origin: "https://other.example", runner: "local", at: Date.now() });
+      const take = h.ipc.get("omnigent:take-onboarding-handoff");
+      record(h, { origin: "https://other.example", completed: true, at: Date.now() });
       assert.equal(take(pageEvent(h)), null);
       assert.equal(settings(h).onboarding_runner.origin, "https://other.example");
 
       record(h, {
         origin: new URL(server).origin,
-        runner: "local",
+        completed: true,
         at: Date.now() - 60 * 60 * 1000,
       });
       assert.equal(take(pageEvent(h)), null);

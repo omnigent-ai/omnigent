@@ -237,6 +237,7 @@ interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
   kind: "electron";
   /** The runner picked during onboarding for this server, returned once. */
   takeOnboardingRunner?: () => Promise<OnboardingRunner | null>;
+  takeOnboardingHandoff?: () => Promise<OnboardingHandoff | null>;
   /**
    * Desktop auto-update bridge — CONFIG ONLY on current shells. Update
    * notifications are shell-owned (native corner overlay + Server menu); this
@@ -1708,38 +1709,47 @@ export async function getHostIdentity(): Promise<HostIdentity | null> {
 /** Where desktop onboarding connected a runner: this machine, or a remote host like Arca. */
 export type OnboardingRunner = "local" | "remote";
 
-/** Features that each take the onboarding runner once per page load. */
-export type OnboardingRunnerConsumer = "hostPicker" | "importReview";
+interface OnboardingHandoff {
+  completed: boolean;
+  runner: OnboardingRunner | null;
+}
 
-// The shell clears its value on the first IPC read, so every consumer shares one.
-let onboardingRunnerRead: Promise<OnboardingRunner | null> | null = null;
-const onboardingRunnerTakenBy = new Set<OnboardingRunnerConsumer>();
+let onboardingHandoffRead: Promise<OnboardingHandoff | null> | null = null;
+const onboardingHandoffTakenBy = new Set<"hostPicker" | "importReview">();
 
-async function readOnboardingRunner(): Promise<OnboardingRunner | null> {
+async function readOnboardingHandoff(): Promise<OnboardingHandoff | null> {
   try {
-    return (await electronApi()?.takeOnboardingRunner?.()) ?? null;
+    const api = electronApi();
+    if (api?.takeOnboardingHandoff) return await api.takeOnboardingHandoff();
+    const runner = await api?.takeOnboardingRunner?.();
+    return runner ? { completed: true, runner } : null;
   } catch {
     return null;
   }
 }
 
-/**
- * The runner picked during desktop onboarding for this server, handed to
- * each *consumer* once; null otherwise or outside Electron.
- */
-export function takeOnboardingRunner(
-  consumer: OnboardingRunnerConsumer,
-): Promise<OnboardingRunner | null> {
-  if (onboardingRunnerTakenBy.has(consumer)) return Promise.resolve(null);
-  onboardingRunnerTakenBy.add(consumer);
-  onboardingRunnerRead ??= readOnboardingRunner();
-  return onboardingRunnerRead;
+function takeOnboardingHandoff(consumer: "hostPicker" | "importReview") {
+  if (onboardingHandoffTakenBy.has(consumer)) return Promise.resolve(null);
+  onboardingHandoffTakenBy.add(consumer);
+  onboardingHandoffRead ??= readOnboardingHandoff();
+  return onboardingHandoffRead;
+}
+
+/** Preselect only a runner that connected, not a runnerless completion. */
+export async function takeOnboardingRunner(): Promise<OnboardingRunner | null> {
+  return (await takeOnboardingHandoff("hostPicker"))?.runner ?? null;
+}
+
+/** Take the desktop setup completion once, even if no runner connected. */
+export async function takeOnboardingCompletion(): Promise<OnboardingHandoff | null> {
+  const handoff = await takeOnboardingHandoff("importReview");
+  return handoff?.completed ? handoff : null;
 }
 
 /** Test-only: forget this page load's onboarding runner read. */
 export function resetOnboardingRunnerForTests(): void {
-  onboardingRunnerRead = null;
-  onboardingRunnerTakenBy.clear();
+  onboardingHandoffRead = null;
+  onboardingHandoffTakenBy.clear();
 }
 
 /**

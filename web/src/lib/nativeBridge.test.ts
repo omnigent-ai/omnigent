@@ -29,6 +29,7 @@ import {
   onNativeSidebarDrag,
   PRE_MANIFEST_BASELINE,
   resetOnboardingRunnerForTests,
+  takeOnboardingCompletion,
   type ServerManifest,
   serverManifestOf,
   setBadgeCount as bridgeSetBadge,
@@ -232,7 +233,7 @@ describe("supportsArcaConnect", () => {
   });
 });
 
-describe("takeOnboardingRunner", () => {
+describe("the onboarding handoff", () => {
   const shellTake = vi.fn<() => Promise<"local" | "remote" | null>>();
 
   beforeEach(() => {
@@ -246,8 +247,8 @@ describe("takeOnboardingRunner", () => {
   });
 
   it("shares one shell read between consumers", async () => {
-    expect(await takeOnboardingRunner("hostPicker")).toBe("remote");
-    expect(await takeOnboardingRunner("importReview")).toBe("remote");
+    expect(await takeOnboardingRunner()).toBe("remote");
+    expect(await takeOnboardingCompletion()).toEqual({ completed: true, runner: "remote" });
     expect(shellTake).toHaveBeenCalledOnce();
   });
 
@@ -258,30 +259,55 @@ describe("takeOnboardingRunner", () => {
         answer = resolve;
       }),
     );
-    const picker = takeOnboardingRunner("hostPicker");
-    const review = takeOnboardingRunner("importReview");
+    const picker = takeOnboardingRunner();
+    const review = takeOnboardingCompletion();
     answer("local");
-    expect(await Promise.all([picker, review])).toEqual(["local", "local"]);
+    expect(await Promise.all([picker, review])).toEqual([
+      "local",
+      { completed: true, runner: "local" },
+    ]);
     expect(shellTake).toHaveBeenCalledOnce();
   });
 
   it("hands each consumer the runner only once per page load", async () => {
-    expect(await takeOnboardingRunner("importReview")).toBe("remote");
-    expect(await takeOnboardingRunner("importReview")).toBeNull();
-    expect(await takeOnboardingRunner("hostPicker")).toBe("remote");
-    expect(await takeOnboardingRunner("hostPicker")).toBeNull();
+    expect(await takeOnboardingCompletion()).toEqual({ completed: true, runner: "remote" });
+    expect(await takeOnboardingCompletion()).toBeNull();
+    expect(await takeOnboardingRunner()).toBe("remote");
+    expect(await takeOnboardingRunner()).toBeNull();
+  });
+
+  it("uses the new bridge alone, even when the handoff is empty", async () => {
+    const takeOnboardingHandoff = vi.fn().mockResolvedValue(null);
+    (window as unknown as Record<string, unknown>).omnigentDesktop = {
+      kind: "electron",
+      takeOnboardingHandoff,
+      takeOnboardingRunner: shellTake,
+    };
+    expect(await takeOnboardingCompletion()).toBeNull();
+    expect(await takeOnboardingRunner()).toBeNull();
+    expect(takeOnboardingHandoff).toHaveBeenCalledOnce();
+    expect(shellTake).not.toHaveBeenCalled();
+  });
+
+  it("does not confuse a runner preference outside onboarding with a completion", async () => {
+    (window as unknown as Record<string, unknown>).omnigentDesktop = {
+      kind: "electron",
+      takeOnboardingHandoff: async () => ({ completed: false, runner: "remote" }),
+    };
+    expect(await takeOnboardingCompletion()).toBeNull();
+    expect(await takeOnboardingRunner()).toBe("remote");
   });
 
   it("resolves null when the shell read fails or there's no shell", async () => {
     shellTake.mockReset().mockRejectedValue(new Error("ipc down"));
-    expect(await takeOnboardingRunner("hostPicker")).toBeNull();
+    expect(await takeOnboardingRunner()).toBeNull();
     resetOnboardingRunnerForTests();
     // An older shell without the handoff.
     (window as unknown as Record<string, unknown>).omnigentDesktop = { kind: "electron" };
-    expect(await takeOnboardingRunner("hostPicker")).toBeNull();
+    expect(await takeOnboardingRunner()).toBeNull();
     resetOnboardingRunnerForTests();
     setElectron(false);
-    expect(await takeOnboardingRunner("hostPicker")).toBeNull();
+    expect(await takeOnboardingRunner()).toBeNull();
   });
 });
 

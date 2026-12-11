@@ -39,6 +39,16 @@ function installShell(
   };
 }
 
+function installCompletion(hostId: string | null = null, runner: "local" | "remote" | null = null) {
+  const takeOnboardingHandoff = vi.fn().mockResolvedValueOnce({ completed: true, runner });
+  (window as unknown as Record<string, unknown>).omnigentDesktop = {
+    kind: "electron",
+    takeOnboardingHandoff,
+    getHostIdentity: async () => ({ cliInstalled: true, hostId }),
+  };
+  return takeOnboardingHandoff;
+}
+
 import { ImportReviewGate } from "./HostImportReview";
 
 function host(id: string, overrides: Partial<Host> = {}): Host {
@@ -206,7 +216,7 @@ describe("ImportReviewGate", () => {
   });
 
   it("shares the handoff with the new-session picker", async () => {
-    installShell("remote");
+    const take = installCompletion("laptop", "remote");
     serve([host("laptop"), host("arca")], { arca: ["from-arca"] });
     renderWithClient(
       <>
@@ -217,7 +227,66 @@ describe("ImportReviewGate", () => {
 
     expect(await screen.findByText("/from-arca")).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("picker-host").textContent).toBe("arca"));
-    expect(shellTake).toHaveBeenCalledOnce();
+    expect(take).toHaveBeenCalledOnce();
+  });
+
+  it("prefers the local online host without preselecting it in New Chat", async () => {
+    const take = installCompletion("laptop");
+    serve([host("box"), host("laptop")], { laptop: ["from-laptop"], box: ["from-box"] });
+    renderWithClient(
+      <>
+        <ImportReviewGate />
+        <HostPickerProbe />
+      </>,
+    );
+
+    expect(await screen.findByText("/from-laptop")).toBeTruthy();
+    expect(skillRequestsFor("box")).toHaveLength(0);
+    expect(screen.getByTestId("picker-host").textContent).toBe("none");
+    expect(take).toHaveBeenCalledOnce();
+  });
+
+  it.each([null, "laptop"])(
+    "waits silently for the first online user host with local ID %s",
+    async (localId) => {
+      installCompletion(localId);
+      const sandbox = host("sandbox", { sandbox_provider: "example" });
+      const laptop = host("laptop", { status: "offline" });
+      serve([sandbox, laptop], {});
+      const { client } = renderWithClient(<ImportReviewGate />);
+      await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalled());
+      await expectStaysClosed();
+
+      serve([sandbox, laptop, host("box")], { box: ["from-box"] });
+      await client.invalidateQueries({ queryKey: ["hosts"] });
+      expect(await screen.findByText("/from-box")).toBeTruthy();
+
+      serve([sandbox, host("laptop"), host("box")], {
+        box: ["from-box"],
+        laptop: ["from-laptop"],
+      });
+      await client.invalidateQueries({ queryKey: ["hosts"] });
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await expectStaysClosed();
+      expect(skillRequestsFor("sandbox")).toHaveLength(0);
+      expect(skillRequestsFor("laptop")).toHaveLength(0);
+    },
+  );
+
+  it("shows no modal until inventory resolves for a runnerless completion", async () => {
+    installCompletion("laptop");
+    serve([host("laptop")], { laptop: ["from-laptop"] }, { absentSkillCalls: 1 });
+    renderWithClient(<ImportReviewGate />);
+    await waitFor(() => expect(skillRequestsFor("laptop")).toHaveLength(1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(await screen.findByText("/from-laptop", {}, { timeout: 5_000 })).toBeTruthy();
+  });
+
+  it("does not take a runnerless completion for import review when the flag is off", async () => {
+    const take = installCompletion();
+    renderWithClient(<ImportReviewGate />, { ...FALLBACK_SERVER_INFO, features: {} });
+    await expectStaysClosed();
+    expect(take).not.toHaveBeenCalled();
   });
 
   it("waits for this machine to come online after a local onboarding", async () => {
@@ -323,13 +392,14 @@ describe("ImportReviewGate", () => {
 
   it("skips an onboarding host this device already reviewed", async () => {
     window.localStorage.setItem("omnigent:imports-reviewed:laptop", "x");
-    installShell("local");
-    serve([host("laptop")], { laptop: ["from-laptop"] });
+    const take = installCompletion("laptop");
+    serve([host("laptop"), host("box")], { laptop: ["from-laptop"], box: ["from-box"] });
     renderWithClient(<ImportReviewGate />);
 
-    await waitFor(() => expect(shellTake).toHaveBeenCalledOnce());
+    await waitFor(() => expect(take).toHaveBeenCalledOnce());
     await expectStaysClosed();
     expect(skillRequestsFor("laptop")).toHaveLength(0);
+    expect(skillRequestsFor("box")).toHaveLength(0);
   });
 
   it.each(CLOSE_METHODS)("closes on %s and stays closed after a reload", async (_name, close) => {
