@@ -470,3 +470,34 @@ def test_initial_run_ids_read_only_the_sessions_a_run_created(
     conversations.set_labels(OTHER, {SCHEDULED_TASK_RUN_LABEL_KEY: "c" * 32})
     assert store.initial_run_ids([SESSION, OTHER, MISSING]) == {SESSION: "a" * 32}
     assert store.initial_run_ids([]) == {}
+
+
+def test_every_write_clears_the_pull_request_summary(
+    store: SessionPullRequestStore, db_uri: str
+) -> None:
+    """A summary stored beside the document is cleared, so it never describes an older one."""
+    store.apply_report(SESSION, [_report(A)])
+    engine = sa.create_engine(db_uri)
+    with engine.begin() as conn:
+        for session in (SESSION, OTHER):
+            conn.execute(
+                sa.text(
+                    "UPDATE omnigent_conversation_metadata "
+                    "SET pull_request_summary = :summary WHERE id = :id"
+                ),
+                {"summary": compression.encode('{"synced": true}'), "id": bytes.fromhex(session)},
+            )
+
+    store.remove(SESSION, A)
+
+    with engine.connect() as conn:
+        rows = {
+            bytes(session_id): summary
+            for session_id, summary in conn.execute(
+                sa.text("SELECT id, pull_request_summary FROM omnigent_conversation_metadata")
+            )
+        }
+    assert rows[bytes.fromhex(SESSION)] is None
+    # A session that wasn't written keeps its value.
+    assert rows[bytes.fromhex(OTHER)] is not None
+    engine.dispose()

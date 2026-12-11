@@ -500,7 +500,8 @@ class SessionPullRequestStore:
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.id == conversation_id,
                     )
-                    .values(pull_requests=_encode(updated))
+                    # Clear the summary so it never describes an older document.
+                    .values(pull_requests=_encode(updated), pull_request_summary=None)
                 )
             return updated
 
