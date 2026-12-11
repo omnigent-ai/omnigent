@@ -124,6 +124,8 @@ from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
+# The prompt that context belongs to, so a prompt Claude queued earlier can't take it.
+CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
 
@@ -330,6 +332,10 @@ _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
 # Active dispatch budget; each call excludes its own bounded approval waits.
 _TOOL_CALL_TIMEOUT_S = 300.0
+# A tool's own longer timeout raises its budget, plus time for the result to
+# return, up to the runner's 7200 s execution ceiling.
+_TOOL_CALL_TIMEOUT_MARGIN_S = 15.0
+_TOOL_CALL_MAX_TIMEOUT_S = 7200.0 + _TOOL_CALL_TIMEOUT_MARGIN_S
 _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
@@ -5888,6 +5894,32 @@ def inject_interrupt(
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
 
 
+def inject_run_in_background(
+    bridge_dir: Path,
+    *,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+) -> None:
+    """
+    Send Ctrl+B into the Claude terminal so its running tasks move to the background.
+
+    Claude Code binds Ctrl+B to ``task:background`` while a shell command or
+    sub-agent runs in the foreground, and ignores it otherwise. Omnigent's
+    tmux has no prefix key, so the pane receives a single Ctrl+B, the same
+    keystroke a person types in the terminal view.
+
+    :param bridge_dir: Bridge directory path, e.g.
+        ``/tmp/omnigent/claude-native/<digest>``.
+    :param timeout_s: Seconds to wait for ``tmux.json`` to be
+        advertised by the runner, e.g. ``1.0``.
+    :returns: None.
+    :raises RuntimeError: If the tmux target is not advertised in
+        time, or if the ``tmux send-keys`` invocation fails.
+    """
+    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    # No ``-l``: tmux must interpret ``C-b`` as the Ctrl+B key, not literal text.
+    _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "C-b")
+
+
 def kill_session(
     bridge_dir: Path,
     *,
@@ -9746,6 +9778,22 @@ def _tool_relay_handler_factory(
     return _ToolRelayHandler
 
 
+def _shell_timeout_s(name: str, arguments: _JsonObject) -> float | None:
+    """
+    Return the timeout a ``sys_os_shell`` call sets for its own command.
+
+    :param name: Relayed tool name, e.g. ``"sys_os_shell"``.
+    :param arguments: Decoded tool arguments, e.g. ``{"command": "make", "timeout": 900}``.
+    :returns: The ``timeout`` argument in seconds, clamped to ``0`` through
+        ``_TOOL_CALL_MAX_TIMEOUT_S``, or ``None`` when the call sets none.
+    """
+    timeout = arguments.get("timeout") if name == "sys_os_shell" else None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return None
+    # Clamp before converting: a JSON integer can be too large for a float.
+    return float(min(max(timeout, 0), _TOOL_CALL_MAX_TIMEOUT_S))
+
+
 def _run_relay_tool(
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
@@ -9765,7 +9813,11 @@ def _run_relay_tool(
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
     :returns: MCP tool-call response.
     """
-    deadline = ToolCallDeadline(_TOOL_CALL_TIMEOUT_S)
+    deadline = ToolCallDeadline(
+        _TOOL_CALL_TIMEOUT_S, margin=_TOOL_CALL_TIMEOUT_MARGIN_S, limit=_TOOL_CALL_MAX_TIMEOUT_S
+    )
+    if (shell_timeout := _shell_timeout_s(name, arguments)) is not None:
+        deadline.cover(shell_timeout)
 
     async def execute() -> object:
         with bind_tool_call_deadline(deadline):
@@ -9777,7 +9829,7 @@ def _run_relay_tool(
             remaining = deadline.remaining()
             if remaining <= 0:
                 return _mcp_error(
-                    f"Omnigent tool dispatch timed out after {_TOOL_CALL_TIMEOUT_S:g}s "
+                    f"Omnigent tool dispatch timed out after {deadline.seconds:g}s "
                     "of active work (approval waiting excluded). Cancellation requested; "
                     "completion is unknown. Check the affected state before retrying."
                 )
@@ -11495,6 +11547,23 @@ def _escape_unsupported_slash_command(content: str) -> str:
         # Unknown name: likely a skill; let Claude Code handle it.
         return content
     return _escape_slash_command_text(content)
+
+
+def is_passthrough_slash_command(content: str) -> bool:
+    """
+    Return whether the bridge hands *content* to Claude Code as a slash command.
+
+    That's an allowed built-in, or an unknown name that may be a skill (``/btw``
+    included). Known-dropped commands are escaped to plain text instead.
+
+    :param content: User text from the Omnigent web UI.
+    :returns: ``True`` when :func:`_escape_unsupported_slash_command` keeps it verbatim.
+    """
+    name = _first_slash_command_name(content)
+    return name is not None and (
+        name in _CLAUDE_NATIVE_ALLOWED_USER_SLASH_COMMANDS
+        or name not in _CLAUDE_CLI_DROPPED_COMMANDS
+    )
 
 
 def is_auth_slash_command(content: str) -> bool:

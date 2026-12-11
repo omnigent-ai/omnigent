@@ -8578,6 +8578,12 @@ async def _claude_prompt_in_history(
     """
     Report whether *prompt* is a user turn anywhere in the session's history.
 
+    Pages oldest-first and stops at the first match. A consumed launch prompt is
+    normally the session's first user turn, so it is usually found on the first
+    page. Requests only ``type=message`` items, so runs of tool-call items are not
+    paged through. Servers that predate the ``type`` parameter ignore it and return
+    every item; the user-turn check still decides the match either way.
+
     :param server_client: Runner→server client.
     :param session_id: Session id, e.g. ``"conv_abc123"``.
     :param prompt: Exact user-turn text to find, e.g. ``"hello"``.
@@ -8586,7 +8592,7 @@ async def _claude_prompt_in_history(
     from omnigent.runner.turn_routing import _user_message_texts
 
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/items"
-    params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
+    params: dict[str, str | int] = {"limit": 1000, "order": "asc", "type": "message"}
     while True:
         try:
             response = await server_client.get(path, params=params, timeout=30.0)

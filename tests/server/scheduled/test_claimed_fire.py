@@ -3482,14 +3482,16 @@ async def test_recovery_fails_an_interrupted_timer_firing_without_inspecting_it(
     assert store.get(claimed.task.id) is None
 
 
-async def test_an_event_run_sends_the_prompt_with_its_events(store) -> None:
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_an_event_run_sends_the_prompt_with_its_event(store, enabled: bool) -> None:
+    from omnigent.server.scheduled import session_triggers
     from omnigent.server.scheduled.schedule import event_trigger_key
 
     created = store.create(
         uuid.uuid4().hex,
         "watcher",
         "Review the finished session.",
-        None,
+        session_triggers.EVENT_TRIGGER_RULE,
         None,
         _AGENT_ID,
         "UTC",
@@ -3500,13 +3502,7 @@ async def test_an_event_run_sends_the_prompt_with_its_events(store) -> None:
     key = event_trigger_key("omnigent", "s1:turn.completed:resp_1")
     assert (
         store.record_event_run(
-            created,
-            now=1_000,
-            trigger_key=key,
-            host_id=_HOST_ID,
-            event={"type": "turn.completed", "session_id": "s1"},
-            coalesce=False,
-            max_runs_per_minute=10,
+            created, now=1_000, trigger_key=key, host_id=_HOST_ID, max_runs_per_minute=10
         )
         == "recorded"
     )
@@ -3520,13 +3516,24 @@ async def test_an_event_run_sends_the_prompt_with_its_events(store) -> None:
     async def dispatch(conv: Any, fired: ScheduledTask) -> None:
         prompts.append(fired.prompt)
 
-    executor = ClaimedRunExecutor(_deps(store), launch_dispatch=dispatch)
-    await executor.fire(
-        task, StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
-    )
+    deps = _deps(store)
+    session_triggers.configure(store, deps.conversation_store, None, is_enabled=lambda: enabled)
+    try:
+        executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
+        await executor.fire(
+            task, StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
+        )
+    finally:
+        session_triggers.configure(None)
 
+    if not enabled:
+        # Turned off after the event was recorded: the run is skipped, not sent.
+        assert prompts == []
+        [finished] = store.list_runs(task.id)[0]
+        assert (finished.status, finished.error_code) == ("skipped", "session_triggers_off")
+        return
     [prompt] = prompts
     assert prompt.startswith("Review the finished session.\n\n<omnigent-trigger-events>\n")
-    assert '{"session_id": "s1", "type": "turn.completed"}' in prompt
+    assert '{"provider": "omnigent", "session_id": "s1", "type": "turn.completed"}' in prompt
     # The saved task keeps its own prompt.
     assert store.get(task.id).prompt == "Review the finished session."

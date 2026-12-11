@@ -34,11 +34,8 @@ def task_timezone(task: ScheduledTask) -> ZoneInfo:
 
 
 def next_scheduled_time(task: ScheduledTask, after: int) -> int | None:
-    """Next occurrence; search-budget errors propagate so callers preserve the cursor.
-
-    An event-triggered task has no schedule, so it has no next occurrence.
-    """
-    if task.state != "active" or task.rrule is None:
+    """Next occurrence; search-budget errors propagate so callers preserve the cursor."""
+    if task.state != "active":
         return None
     if task.kind == "timer":
         try:
@@ -117,8 +114,6 @@ def next_timer_time(task: ScheduledTask, after: int) -> int | None:
     :returns: Unix epoch seconds of the next firing, or ``None`` once a one-shot fired.
     :raises RRuleValidationError: If the task's rule is not a timer rule.
     """
-    if task.rrule is None:
-        raise RRuleValidationError("Invalid timer rule None")
     interval = timer_interval(task.rrule)
     first = task.created_at + interval
     if after < first:
@@ -151,8 +146,10 @@ def event_trigger_key(provider: str, occurrence: str) -> str:
 
 
 def is_event_trigger_key(trigger_key: str | None) -> bool:
-    """Whether a run was recorded for a provider event."""
-    return trigger_key is not None and trigger_key.startswith(EVENT_TRIGGER_KEY_PREFIX)
+    """Whether a run was recorded for a provider event, or retries one that was."""
+    return trigger_key is not None and original_trigger_key(trigger_key).startswith(
+        EVENT_TRIGGER_KEY_PREFIX
+    )
 
 
 def fire_offset_seconds(task_id: str, window_s: float) -> int:
@@ -360,7 +357,6 @@ def fits_reminder(task: ScheduledTask) -> bool:
     return (
         task.session_mode == "continue"
         and task.session_id is not None
-        and task.rrule is not None
         and is_one_time_rule(task.rrule)
     )
 

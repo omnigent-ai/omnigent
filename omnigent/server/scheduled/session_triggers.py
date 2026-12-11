@@ -2,9 +2,11 @@
 
 The server calls :func:`notify` where a session event happens and hooks
 ``FactoryRuntime.on_ticket_events`` for project/Factory ticket activity. A
-background worker matches each event to active ``omnigent`` tasks and records
-pending runs, which the host owner's scheduler claims like Run now requests.
-Recorded runs survive a replica restart; queued notifications are best effort.
+background worker matches each event to active ``omnigent`` tasks and records one
+pending run per event, which the host owner's scheduler claims like a Run now
+request. The run's trigger key names the event, so when it fires the prompt lists
+the event with details read then. Recorded runs survive a replica restart;
+queued notifications are best effort.
 Behavior, guards and limits are described under "Event triggers" in ``README.md``.
 """
 
@@ -17,11 +19,12 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
+import cachetools
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -29,7 +32,12 @@ from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.server.scheduled.schedule import event_trigger_key, occurrence_host_id
+from omnigent.server.scheduled.schedule import (
+    EVENT_TRIGGER_KEY_PREFIX,
+    event_trigger_key,
+    occurrence_host_id,
+    original_trigger_key,
+)
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -40,11 +48,27 @@ from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange
-    from omnigent.factory.ticket_store import Ticket
 
 _logger = logging.getLogger(__name__)
 
+
+class _TicketFields(Protocol):
+    """The fields of a Factory ticket the trigger matches on."""
+
+    @property
+    def project_id(self) -> str: ...
+
+    @property
+    def title(self) -> str: ...
+
+    @property
+    def labels(self) -> Sequence[Mapping[str, str]]: ...
+
+
 SESSION_TRIGGER_PROVIDER = "omnigent"
+# The rule an event-triggered task keeps for servers that cannot read its trigger;
+# servers that can skip its occurrences.
+EVENT_TRIGGER_RULE = "FREQ=WEEKLY"
 
 SessionEventType = Literal[
     "session.created",
@@ -102,15 +126,19 @@ _TICKET_KIND_TO_EVENT: dict[str, TicketEventType] = {
 }
 
 _LAST_TASK_ERROR_MESSAGE_LABEL_KEY = "omnigent.last_task_error_message"
+# The ID an event's occurrence carries, listed in the prompt so the agent can act on it.
+_OCCURRENCE_ID_FIELDS: dict[str, str] = {
+    "input.requested": "elicitation_id",
+    "input.resolved": "elicitation_id",
+    "comment.created": "comment_id",
+}
 
-# Limits new event runs per task over a rolling minute; coalesced events may exceed this.
+# Limits new event runs per task over a rolling minute.
 MAX_EVENT_RUNS_PER_MINUTE = 10
 # Tasks read per query while listing a workspace's omnigent-triggered tasks.
 _TASK_PAGE_SIZE = 500
 # Longer occurrence IDs are hashed so the occurrence key fits its column.
 _MAX_OCCURRENCE_CHARS = 128
-# Longer IDs passed to a run are replaced by their hash, keeping its event document small.
-_MAX_ID_CHARS = 256
 # Events waiting for the worker; past this, new events are dropped and logged.
 _MAX_QUEUED_EVENTS = 1_000
 # How long a replica reuses its list of a workspace's event-triggered tasks.
@@ -282,7 +310,7 @@ class SessionTriggerConfig(BaseModel):
                 return False
         return True
 
-    def matches_ticket(self, event_type: str, ticket: Ticket) -> bool:
+    def matches_ticket(self, event_type: str, ticket: _TicketFields) -> bool:
         """Whether a project/Factory ticket event passes this trigger's filters."""
         if event_type not in self.events:
             return False
@@ -414,8 +442,6 @@ class SessionEvent:
     type: str
     session_id: str
     occurrence: str
-    occurred_at: int
-    ids: tuple[tuple[str, str], ...] = ()
 
     @property
     def trigger_key(self) -> str:
@@ -426,24 +452,6 @@ class SessionEvent:
         return event_trigger_key(
             SESSION_TRIGGER_PROVIDER, f"{self.session_id}:{self.type}:{occurrence}"
         )
-
-    def document(self, conversation: Conversation) -> dict[str, Any]:
-        """The run's stored description of this event: IDs and scalar metadata only."""
-        doc: dict[str, Any] = {
-            "provider": SESSION_TRIGGER_PROVIDER,
-            "type": self.type,
-            "session_id": self.session_id,
-            "occurred_at": self.occurred_at,
-            **dict(self.ids),
-        }
-        for key, value in (
-            ("agent_id", conversation.agent_id),
-            ("project_id", conversation.project_id),
-            ("parent_session_id", conversation.parent_conversation_id),
-        ):
-            if value is not None:
-                doc[key] = value
-        return doc
 
 
 @dataclass
@@ -464,7 +472,10 @@ _TASK_LIST_KEY = "session_triggered_tasks"
 # Tracks (ancestor_session_id, elicitation_id) pairs that were mirrored from a child
 # so their resolved events are not emitted a second time on the ancestor.
 _mirrored_lock = threading.Lock()
-_mirrored_elicitations: dict[tuple[str, str], float] = {}
+# Requests a session's ancestors mirrored from it, so their resolutions are not reported.
+_mirrored_elicitations: WorkspaceScopedCache[tuple[str, str], float] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=_MAX_MIRRORED_ELICITATIONS)
+)
 
 
 def configure(
@@ -528,7 +539,6 @@ def notify(
     occurrence: str | None = None,
     conversation: Conversation | None = None,
     readers: frozenset[str] | None = None,
-    **ids: str | None,
 ) -> Future[None] | None:
     """Queue one session event for matching; cheap and safe on any hot path.
 
@@ -541,22 +551,13 @@ def notify(
         ``session.deleted``, since the row is gone by the time the worker runs.
     :param readers: The result of :func:`readers_of`, captured before a deletion
         removed the session's grants. ``None`` checks each task owner's grant.
-    :param ids: Extra IDs for the run, e.g. ``response_id="resp_1"``. ``None``
-        values are dropped.
     :returns: The queued work, for tests, or ``None`` when triggers are off or
         the queue is full.
     """
     if not enabled():
         return None
-    now = time.time()
     event = SessionEvent(
-        type=event_type,
-        session_id=session_id,
-        occurrence=occurrence or uuid.uuid4().hex,
-        occurred_at=int(now),
-        ids=tuple(
-            (key, _bounded_id(value)) for key, value in sorted(ids.items()) if value is not None
-        ),
+        type=event_type, session_id=session_id, occurrence=occurrence or uuid.uuid4().hex
     )
     return _submit(_record, event, conversation, readers)
 
@@ -584,35 +585,16 @@ def observe_elicitation(conversation_id: str, event: dict[str, Any]) -> None:
         target = params.get("target_session_id") if isinstance(params, dict) else None
         if target not in (None, conversation_id):
             with _mirrored_lock:
-                if len(_mirrored_elicitations) >= _MAX_MIRRORED_ELICITATIONS:
-                    # Drop oldest half so the mirror set stays bounded.
-                    oldest = sorted(_mirrored_elicitations.items(), key=lambda item: item[1])
-                    for key, _ in oldest[: _MAX_MIRRORED_ELICITATIONS // 2]:
-                        _mirrored_elicitations.pop(key, None)
                 _mirrored_elicitations[(conversation_id, elicitation_id)] = time.monotonic()
             return
-        notify(
-            "input.requested",
-            conversation_id,
-            occurrence=elicitation_id,
-            elicitation_id=elicitation_id,
-        )
+        notify("input.requested", conversation_id, occurrence=elicitation_id)
         return
     if event_type == "response.elicitation_resolved":
         with _mirrored_lock:
             was_mirror = _mirrored_elicitations.pop((conversation_id, elicitation_id), None)
         if was_mirror is not None:
             return
-        action = event.get("action")
-        reason = event.get("reason")
-        notify(
-            "input.resolved",
-            conversation_id,
-            occurrence=elicitation_id,
-            elicitation_id=elicitation_id,
-            action=action if isinstance(action, str) else None,
-            reason=reason if isinstance(reason, str) else None,
-        )
+        notify("input.resolved", conversation_id, occurrence=elicitation_id)
 
 
 def readers_of(conversation: Conversation, event_type: SessionEventType) -> frozenset[str] | None:
@@ -648,13 +630,6 @@ def _holds_grant(wiring: _Wiring, user_id: str, session_id: str) -> bool:
     """Whether *user_id* has its own grant on the session: one indexed row."""
     assert wiring.permission_store is not None
     return wiring.permission_store.get(user_id, session_id) is not None
-
-
-def _bounded_id(value: str) -> str:
-    """An ID as given, or its hash when it is too long to pass to a run."""
-    if len(value) <= _MAX_ID_CHARS:
-        return value
-    return "sha256:" + hashlib.sha256(value.encode()).hexdigest()
 
 
 _queued = 0
@@ -745,13 +720,10 @@ def _record(
     root = conv
     if root_id != conv.id:
         root = wiring.conversation_store.get_conversation(root_id) or conv
-    document = event.document(conv)
     now = int(time.time())
     for task, config in matched:
         try:
-            _record_for_task(
-                wiring, task, config, event, conv, root, root_id, readers, document, now
-            )
+            _record_for_task(wiring, task, config, event, conv, root, root_id, readers, now)
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
             _logger.exception(
@@ -771,7 +743,6 @@ def _record_for_task(
     root: Conversation,
     root_id: str,
     readers: frozenset[str] | None,
-    document: dict[str, Any],
     now: int,
 ) -> None:
     if not config.matches(event.type, conv):
@@ -792,8 +763,6 @@ def _record_for_task(
         now=now,
         trigger_key=trigger_key,
         host_id=occurrence_host_id(task, trigger_key),
-        event=document,
-        coalesce=task.session_mode == "continue",
         max_runs_per_minute=MAX_EVENT_RUNS_PER_MINUTE,
     )
     log = _logger.warning if outcome == "rate_limited" else _logger.info
@@ -851,29 +820,14 @@ def _record_ticket(change: TicketActivityChange) -> None:
         return
     trigger_key = event_trigger_key(
         SESSION_TRIGGER_PROVIDER,
-        f"ticket:{ticket.id}:{ticket_event.position}:{event_type}",
+        f"ticket:{ticket.project_id}:{ticket.id}:{ticket_event.position}:{event_type}",
     )
-    document: dict[str, Any] = {
-        "provider": SESSION_TRIGGER_PROVIDER,
-        "type": event_type,
-        "project_id": ticket.project_id,
-        "ticket_id": ticket.id,
-        "ticket_number": ticket.number,
-        "position": ticket_event.position,
-        "stage_id": ticket.stage_id,
-        "occurred_at": ticket_event.created_at,
-    }
-    if ticket_event.actor.session_id is not None:
-        document["actor_session_id"] = _bounded_id(ticket_event.actor.session_id)
-    payload = ticket_event.payload if isinstance(ticket_event.payload, dict) else {}
-    if event_type == "ticket.updated" and isinstance(payload.get("changes"), dict):
-        changed_fields = sorted(str(k) for k in payload["changes"])[:16]
-        if changed_fields:
-            document["changed_fields"] = changed_fields
-    if event_type == "ticket.ask":
-        reason = payload.get("reason")
-        if isinstance(reason, str) and reason:
-            document["ask_reason"] = reason[:64]
+    # The session that wrote the ticket event, and its root, decide own-session skips.
+    actor_id = ticket_event.actor.session_id
+    actor = wiring.conversation_store.get_conversation(actor_id) if actor_id else None
+    actor_root = actor
+    if actor is not None and _access_root_id(actor) != actor.id:
+        actor_root = wiring.conversation_store.get_conversation(_access_root_id(actor)) or actor
     now = int(time.time())
     for task, config in matched:
         try:
@@ -881,22 +835,27 @@ def _record_ticket(change: TicketActivityChange) -> None:
                 continue
             if (
                 not config.include_own_sessions
-                and task.session_id is not None
-                and ticket_event.actor.session_id == task.session_id
+                and actor_id is not None
+                and (
+                    actor_id == task.session_id
+                    or (
+                        actor is not None
+                        and actor_root is not None
+                        and _is_own_session(task, actor, actor_root)
+                    )
+                )
             ):
                 continue
             # Check project read access for the task's owner.
-            if wiring.permission_store is not None:
-                owner = task.user_id
-                if factory.project_level(project, owner) is None:
-                    continue
+            if wiring.permission_store is not None and (
+                factory.project_level(project, _effective_owner(task)) is None
+            ):
+                continue
             outcome = wiring.scheduled_task_store.record_event_run(
                 task,
                 now=now,
                 trigger_key=trigger_key,
                 host_id=occurrence_host_id(task, trigger_key),
-                event=document,
-                coalesce=task.session_mode == "continue",
                 max_runs_per_minute=MAX_EVENT_RUNS_PER_MINUTE,
             )
             log = _logger.warning if outcome == "rate_limited" else _logger.info
@@ -956,6 +915,13 @@ def _enrich_session_entry(
         if permission_store.get(owner, root_id) is None:
             return entry
     enriched = dict(entry)
+    for key, value in (
+        ("agent_id", conv.agent_id),
+        ("project_id", conv.project_id),
+        ("parent_session_id", conv.parent_conversation_id),
+    ):
+        if value is not None:
+            enriched[key] = value
     if conv.title:
         enriched["title"] = _clip(conv.title, _MAX_TITLE_CHARS)
     live_status = status_lookup(session_id) if status_lookup is not None else None
@@ -1025,72 +991,116 @@ def _enrich_ticket_entry(
     cached_info = ticket_cache[cache_key]
     if not cached_info:
         return entry
-    return {**entry, **cached_info}
+    enriched = {**entry, **cached_info}
+    position = entry.get("position")
+    if isinstance(position, int):
+        enriched.update(_ticket_event_details(project_id, ticket_id, position))
+    return enriched
+
+
+def _ticket_event_details(project_id: str, ticket_id: str, position: int) -> dict[str, Any]:
+    """Who wrote the ticket event at *position*, and what it changed or asked."""
+    wiring = _wiring
+    assert wiring is not None and wiring.factory_runtime is not None
+    page = wiring.factory_runtime.tickets.list_events(
+        project_id,
+        ticket_id,
+        since_position=position - 1,
+        before_position=position + 1,
+        limit=1,
+    )
+    if not page.items:
+        return {}
+    ticket_event = page.items[0]
+    details: dict[str, Any] = {"occurred_at": ticket_event.created_at}
+    if ticket_event.actor.session_id is not None:
+        details["actor_session_id"] = ticket_event.actor.session_id
+    payload = ticket_event.payload if isinstance(ticket_event.payload, dict) else {}
+    if ticket_event.kind == "updated" and isinstance(payload.get("changes"), dict):
+        changed_fields = sorted(str(k) for k in payload["changes"])[:16]
+        if changed_fields:
+            details["changed_fields"] = changed_fields
+    if ticket_event.kind == "ask":
+        reason = payload.get("reason")
+        if isinstance(reason, str) and reason:
+            details["ask_reason"] = _clip(reason, _MAX_SUMMARY_CHARS)
+    return details
+
+
+def event_from_trigger_key(trigger_key: str | None) -> dict[str, Any] | None:
+    """The event a run's trigger key names, or ``None`` for a run no event recorded.
+
+    A retry's key names the event of the run it retries.
+    """
+    if trigger_key is None:
+        return None
+    prefix = f"{EVENT_TRIGGER_KEY_PREFIX}{SESSION_TRIGGER_PROVIDER}:"
+    key = original_trigger_key(trigger_key)
+    if not key.startswith(prefix):
+        return None
+    rest = key[len(prefix) :]
+    if rest.startswith("ticket:"):
+        parts = rest.split(":")
+        if len(parts) != 5 or not parts[3].isdigit() or parts[4] not in TICKET_EVENT_TYPES:
+            return None
+        return {
+            "type": parts[4],
+            "project_id": parts[1],
+            "ticket_id": parts[2],
+            "position": int(parts[3]),
+        }
+    session_id, _, remainder = rest.partition(":")
+    event_type, _, occurrence = remainder.partition(":")
+    if not session_id or event_type not in SESSION_EVENT_TYPES:
+        return None
+    event: dict[str, Any] = {"type": event_type, "session_id": session_id}
+    id_field = _OCCURRENCE_ID_FIELDS.get(event_type)
+    if id_field is not None and occurrence:
+        event[id_field] = occurrence
+    return event
 
 
 def render_event_prompt(
     prompt: str,
-    event: dict[str, Any] | None,
+    trigger_key: str | None,
     *,
-    conversation_store: ConversationStore | None = None,
-    permission_store: PermissionStore | None = None,
-    owner_user_id: str | None = None,
+    owner_user_id: str | None,
     status_lookup: Callable[[str], str | None] | None = None,
 ) -> str:
-    """Append a run's events to the task's prompt as JSON lines.
+    """Append the event a run's trigger key names to the task's prompt, as a JSON line.
 
-    When *conversation_store* is passed (at fire time), each event is enriched in
-    memory with fresh owner-authorized metadata (titles, live status, short error
-    or prompt summary, ticket stage/assignee) while keeping stored run rows small.
+    Blocking. The event is described with what the owner can read now: a session's
+    title, live status and short error or question; a ticket's title, stage and
+    what its event changed. A run no event recorded keeps the prompt unchanged.
 
     :param prompt: The task's saved prompt.
-    :param event: The run's ``event`` document, or ``None`` for a run that no
-        event recorded (a Run now request).
-    :returns: The prompt, followed by one JSON line per event.
+    :param trigger_key: The run's trigger key.
+    :param owner_user_id: The task's owner, whose access bounds the details.
+    :param status_lookup: The live status of a session by ID, if known.
+    :returns: The prompt, followed by the event.
     """
-    events = (event or {}).get("events")
-    raw_omitted = (event or {}).get("omitted")
-    omitted = raw_omitted if isinstance(raw_omitted, int) and raw_omitted > 0 else 0
-    conv_cache: dict[str, Conversation | None] = {}
-    ticket_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
-    lines: list[str] = []
-    for raw in events if isinstance(events, list) else []:
-        if not isinstance(raw, dict):
-            continue
-        entry = {k: v for k, v in raw.items() if k != "key"}
-        if isinstance(entry.get("session_id"), str) and conversation_store is not None:
-            try:
-                entry = _enrich_session_entry(
-                    entry,
-                    conversation_store=conversation_store,
-                    permission_store=permission_store,
-                    owner_user_id=owner_user_id,
-                    status_lookup=status_lookup,
-                    conv_cache=conv_cache,
-                )
-            except Exception:
-                _logger.debug("Could not enrich session trigger event metadata", exc_info=True)
-        elif isinstance(entry.get("ticket_id"), str):
-            try:
-                entry = _enrich_ticket_entry(
-                    entry,
-                    owner_user_id=owner_user_id,
-                    ticket_cache=ticket_cache,
-                )
-            except Exception:
-                _logger.debug("Could not enrich ticket trigger event metadata", exc_info=True)
-        lines.append(json.dumps(entry, sort_keys=True))
-    if not lines and not omitted:
+    event = event_from_trigger_key(trigger_key)
+    if event is None:
         return prompt
-    noun = "event" if len(lines) + omitted == 1 else "events"
-    if omitted and lines:
-        lines.append(f"(and {omitted} more events, not listed)")
-    elif omitted:
-        # Events too large to list are still counted, so the run says they happened.
-        lines.append(f"({omitted} {noun}, too large to list)")
+    entry: dict[str, Any] = {"provider": SESSION_TRIGGER_PROVIDER, **event}
+    wiring = _wiring
+    try:
+        if "session_id" in entry and wiring is not None:
+            entry = _enrich_session_entry(
+                entry,
+                conversation_store=wiring.conversation_store,
+                permission_store=wiring.permission_store,
+                owner_user_id=owner_user_id,
+                status_lookup=status_lookup,
+                conv_cache={},
+            )
+        elif "ticket_id" in entry:
+            entry = _enrich_ticket_entry(entry, owner_user_id=owner_user_id, ticket_cache={})
+    except Exception:
+        _logger.debug("Could not read details of an omnigent trigger event", exc_info=True)
     return (
         f"{prompt.rstrip()}\n\n<omnigent-trigger-events>\n"
-        f"This run was started by the following Omnigent {noun}.\n"
-        + "\n".join(lines)
+        "This run was started by the following Omnigent event.\n"
+        + json.dumps(entry, sort_keys=True)
         + "\n</omnigent-trigger-events>"
     )

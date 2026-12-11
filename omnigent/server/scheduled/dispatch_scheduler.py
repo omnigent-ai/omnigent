@@ -23,7 +23,6 @@ from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.schedule import (
     fire_offset_seconds,
     host_ownership_key,
-    is_event_trigger_key,
     is_queued_trigger_key,
     is_trigger_automation,
     manual_trigger_key,
@@ -419,14 +418,6 @@ FireStagger = Callable[[], float]
 # Given the current time, when a trigger automation's busy session should next be checked,
 # skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
 BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
-# Whether an event's pending run should wait because the session its task continues is
-# busy, so later events join that run. Asked only for runs that events recorded.
-EventSessionBusy = Callable[[ScheduledTaskRun], Awaitable[bool]]
-
-# A pending event run waits for a busy continued session at most this long, so a stale
-# "running" status cannot hold it forever.
-EVENT_HOLD_MAX_SECONDS = 10 * 60
-
 # Whether the session an automation continues is still busy with an earlier prompt. Asked
 # only for automations whose ``overlap_mode`` isn't ``allow`` and that have no unfinished run.
 SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
@@ -499,7 +490,6 @@ class PersistentTaskScheduler:
         poll_interval: PollInterval | None = None,
         fire_stagger: FireStagger | None = None,
         busy_until: BusyUntil | None = None,
-        event_session_busy: EventSessionBusy | None = None,
         session_busy: SessionBusy | None = None,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
@@ -528,7 +518,6 @@ class PersistentTaskScheduler:
         self._poll_interval = poll_interval
         self._fire_stagger = fire_stagger
         self._busy_until = busy_until
-        self._event_session_busy = event_session_busy
         self._session_busy = session_busy
         self._now = now
         self._poll_seconds = config.poll_seconds
@@ -689,8 +678,6 @@ class PersistentTaskScheduler:
             try:
                 if host_ownership_key(run.workspace_id, run.host_id) not in owned:
                     continue
-                if await self._hold_event_run(run):
-                    continue
                 # A retry is saved up to a second after it's due: an ordinary one after the run
                 # it retries, a deferred one after its backoff. So it starts once due, not early.
                 if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
@@ -708,25 +695,6 @@ class PersistentTaskScheduler:
                 )
         if len(runs) < self._batch_size:
             self._pending_cursor = None
-
-    async def _hold_event_run(self, run: ScheduledTaskRun) -> bool:
-        """Whether an event's pending run waits for its continued session to be idle.
-
-        While it waits, later events for the task are added to it, so one prompt
-        carries them all. A failed check starts the run.
-        """
-        if self._event_session_busy is None or not is_event_trigger_key(run.trigger_key):
-            return False
-        if self._now() - run.scheduled_at >= EVENT_HOLD_MAX_SECONDS:
-            return False
-        try:
-            with workspace_scope(run.workspace_id):
-                return await self._event_session_busy(run)
-        except Exception:
-            _logger.exception(
-                "Could not check whether run %s's session is busy; starting it", run.id
-            )
-            return False
 
     async def _start_pending(
         self, run: ScheduledTaskRun, queued_task: ScheduledTask | None
@@ -966,9 +934,6 @@ class PersistentTaskScheduler:
             return False, task
 
     async def _validate_schedule(self, task: ScheduledTask) -> bool:
-        if task.rrule is None:
-            # An event-triggered task has no schedule to initialize.
-            return False
         try:
             if task.kind == "timer":
                 # A timer keeps its own whole-second interval, not an automation's minimum.
@@ -1242,6 +1207,17 @@ class PersistentTaskScheduler:
                     next_run = await self._next_occurrence(task, now)
                     if self._stopped:
                         return
+                    if task.trigger_config is not None and next_run is not None:
+                        # An event-triggered task's rule is for servers that can't read its
+                        # trigger; this one runs it on events only.
+                        with workspace_scope(task.workspace_id):
+                            await asyncio.to_thread(
+                                self._store.skip_scheduled_occurrence,
+                                task,
+                                now=now,
+                                next_run_at=next_run,
+                            )
+                        continue
                     ready_at = self._stagger_ready_at(
                         task, next_run=next_run, stagger_seconds=stagger_seconds
                     )

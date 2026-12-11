@@ -13,14 +13,29 @@ from time import monotonic
 class ToolCallDeadline:
     """Track active time across the relay thread and its owning async task."""
 
-    def __init__(self, seconds: float) -> None:
-        """Start an execution budget of ``seconds``, excluding approval waits."""
+    def __init__(self, seconds: float, *, margin: float = 0.0, limit: float | None = None) -> None:
+        """Start a budget of ``seconds`` that a tool's own timeout can raise to ``limit``."""
         self._seconds = seconds
+        self._margin = margin
+        self._limit = seconds if limit is None else limit
         self._started = monotonic()
         self._paused_total = 0.0
         self._paused_at: float | None = None
         self._pause_limit = 0.0
         self._lock = threading.Lock()
+
+    @property
+    def seconds(self) -> float:
+        """Return the active budget, including any extension from the tool's own timeout."""
+        with self._lock:
+            return self._seconds
+
+    def cover(self, tool_timeout: float) -> None:
+        """Extend the budget to a tool's own timeout plus ``margin`` for its result to return."""
+        if not tool_timeout > 0:
+            return
+        with self._lock:
+            self._seconds = max(self._seconds, min(tool_timeout + self._margin, self._limit))
 
     def remaining(self) -> float:
         """Return the remaining active budget, including overdue approval time."""
@@ -62,6 +77,13 @@ def bind_tool_call_deadline(deadline: ToolCallDeadline) -> Iterator[None]:
         yield
     finally:
         _current_deadline.reset(token)
+
+
+def cover_tool_call_deadline(tool_timeout: float) -> None:
+    """Let the call this task owns run to its tool's own timeout."""
+    current = _current_deadline.get()
+    if current is not None and current[1] is asyncio.current_task():
+        current[0].cover(tool_timeout)
 
 
 @contextmanager

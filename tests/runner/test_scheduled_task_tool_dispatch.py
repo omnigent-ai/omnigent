@@ -612,12 +612,8 @@ async def test_an_overlap_mode_reaches_only_a_server_that_accepts_it(
 async def test_list_gets() -> None:
     client = _RecordingClient(_Resp(body={"scheduled_tasks": []}))
     out = await _execute_scheduled_task_tool("sys_scheduled_task_list", "", server_client=client)
-    # Reminders and event triggers are included so an agent can inspect and manage them.
-    assert client.calls[0] == (
-        "GET",
-        "/v1/scheduled-tasks",
-        {"kind": "all", "event_triggers": "1"},
-    )
+    # Reminders are left out of the list by default; an agent needs them to cancel one.
+    assert client.calls[0] == ("GET", "/v1/scheduled-tasks", {"kind": "all"})
     assert json.loads(out) == {"scheduled_tasks": []}
 
 
