@@ -225,6 +225,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
+from omnigent.server.stale_runner_refresh import start_stale_runner_relaunches
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -2730,6 +2731,7 @@ def create_app(
             app.state.factory.start_beta_hooks()
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
+            start_stale_runner_relaunches(app_inst)
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(enabled=factory_background_open)
             if app.state.factory is not None

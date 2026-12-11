@@ -23,6 +23,7 @@ from sqlalchemy import (
     case,
     delete,
     desc,
+    exists,
     func,
     insert,
     literal,
@@ -144,6 +145,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    TEXT_REFRESH_COUNT_BOUND,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -2247,6 +2249,63 @@ class SqlAlchemyConversationStore(ConversationStore):
             stmt = stmt.where(meta.id >= after if include_after else meta.id > after)
         with self._session("list_project_conversation_ids_page") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
+
+    def project_text_refresh_candidates(
+        self,
+        project_id: str,
+        *,
+        identity_id: str | None,
+        limit: int,
+    ) -> tuple[list[str], int, bool]:
+        """Select a project's sessions a text edit may refresh, capped at *limit*.
+
+        The project index serves the filter and the id order; archived, agent and label
+        checks read one row each. The match count is read only when the limit is reached,
+        and over at most ``TEXT_REFRESH_COUNT_BOUND`` matches.
+        """
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        meta = SqlConversationMetadata
+        conversation = SqlConversation
+        label = SqlConversationLabel
+        workspace = current_workspace_id()
+        matching = (
+            select(meta.id)
+            .join(
+                conversation,
+                and_(conversation.workspace_id == meta.workspace_id, conversation.id == meta.id),
+            )
+            .where(
+                meta.workspace_id == workspace,
+                meta.project_id == project_id,
+                meta.runner_id.is_not(None),
+                conversation.agent_id.is_not(None),
+                conversation.archived.is_(False),
+            )
+        )
+        if identity_id is not None:
+            matching = matching.where(
+                exists().where(
+                    label.workspace_id == workspace,
+                    label.conversation_id == meta.id,
+                    label.key == PROJECT_IDENTITY_LABEL_KEY,
+                    label.value == identity_id,
+                )
+            )
+        with self._session("project_text_refresh_candidates") as session:
+            ids = list(session.scalars(matching.order_by(meta.id).limit(limit)))
+            skipped = 0
+            at_bound = False
+            if len(ids) == limit:
+                counted = session.scalar(
+                    select(func.count()).select_from(
+                        matching.limit(TEXT_REFRESH_COUNT_BOUND).subquery()
+                    )
+                )
+                counted = counted or 0
+                skipped = max(0, counted - limit)
+                at_bound = counted >= TEXT_REFRESH_COUNT_BOUND
+        return ids, skipped, at_bound
 
     def list_side_chat_ids(
         self,

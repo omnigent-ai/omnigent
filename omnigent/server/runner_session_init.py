@@ -386,6 +386,54 @@ class RunnerSessionInitializer:
                 self._recovery_ids.pop(key, None)
         return cancelled
 
+    async def push_session_instructions(
+        self,
+        conversation: Conversation,
+        runner_client: httpx.AsyncClient,
+        *,
+        timeout: float,
+    ) -> httpx.Response:
+        """Send a bound session's current instructions to its runner, outside the cached init.
+
+        Unlike :meth:`initialize`, this always posts, so the runner saves the providers'
+        text as it is now. It doesn't mark the session initialized. Only send it to a
+        session this process has already initialized on this runner: a session with no
+        terminal would otherwise get one launched by the init.
+        """
+        runner_id = conversation.runner_id
+        if runner_id is None:
+            raise ValueError("pushing session instructions requires runner_id")
+        # The same revision the launch init sends, so the runner records it like a launch does.
+        agent = None
+        if self._agent_store is not None and conversation.agent_id is not None:
+            agent = await asyncio.to_thread(self._agent_store.get, conversation.agent_id)
+        payload = build_runner_session_init_payload(
+            conversation,
+            server_version=self._server_version,
+            suppress_recovery_turn=True,
+            agent_revision=mcp_selection_revision(agent.bundle_location, conversation.labels)
+            if agent is not None
+            else None,
+        )
+        session_payload = await with_execution_source(
+            await with_session_instructions(payload, conversation),
+            conversation,
+            conversations=self._conversation_store,
+        )
+        return await self._post_initialize(
+            runner_client,
+            session_id=conversation.id,
+            runner_id=runner_id,
+            payload=session_payload,
+            timeout=timeout,
+            resume_interrupted_turn=False,
+            suppress_recovery_turn=True,
+            recovery_id=None,
+            generation=self.generation_for(runner_id, runner_client),
+            trigger="project_text_refresh",
+            init_attempt_id=uuid4().hex,
+        )
+
     async def _post_initialize(
         self,
         runner_client: httpx.AsyncClient,

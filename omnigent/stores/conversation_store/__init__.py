@@ -625,6 +625,10 @@ class ProfileHostBinding:
     profile_host_id: str | None
 
 
+#: Most matches a project text refresh counts past its cap; the log reports this as a lower bound.
+TEXT_REFRESH_COUNT_BOUND = 1000
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -1055,6 +1059,21 @@ class ConversationStore(ABC):
         the workspace/parent/creation-time/ID index.
         """
         ...
+
+    def project_text_refresh_candidates(
+        self,
+        project_id: str,
+        *,
+        identity_id: str | None,
+        limit: int,
+    ) -> tuple[list[str], int, bool]:
+        """Return up to *limit* unarchived, runner-bound, agent-bound sessions of a project.
+
+        Ids come in ascending order. Also returns how many matches lie past *limit*, counted
+        up to :data:`TEXT_REFRESH_COUNT_BOUND`, and whether that count reached the bound.
+        With *identity_id*, only sessions carrying that persona label match.
+        """
+        raise NotImplementedError
 
     def list_project_conversation_ids_page(
         self,
