@@ -55,11 +55,12 @@ Alembic migrations. Large opaque payloads go to the artifact store with a small
 reference in the table. Look for a new engine or session factory, a raw DBAPI
 connection, a second persistence path, or table DDL (`CREATE`/`ALTER`/`DROP`
 `TABLE` or `INDEX`, `metadata.create_all()`) outside
-`omnigent/db/migrations/`. Exempt: the existing bootstrap paths in
-`omnigent/db/cockroachdb.py` and `get_or_create_conversation_engine` in
-`omnigent/db/utils.py`, and databases Omnigent does not own, such as a
-harness's local SQLite file. A new persistence path needs a stated reason the
-existing layer cannot serve the feature and maintainer design review.
+`omnigent/db/migrations/`. Exempt: the existing bootstrap paths
+(`omnigent/db/cockroachdb.py`, and `_run_migrations` and
+`get_or_create_conversation_engine` in `omnigent/db/utils.py`) and databases
+Omnigent does not own, such as a harness's local SQLite file. A new persistence
+path needs a stated reason the existing layer cannot serve the feature and
+maintainer design review.
 
 **Recommended:** Design keys from the workload: list the inserts, lookups,
 orders, pages, updates, and deletes before choosing keys. When the only safe
@@ -206,7 +207,7 @@ Rename the label.
 longer reads too many rows; bound it instead.
 
 **Recommended:** On MySQL, pin a plan that statistics can change with
-`with_hint(Model, "FORCE INDEX (ix_...)", "mysql")`, as the scheduled-task store
+`with_hint(Model, "FORCE INDEX (ix_...)", "mysql")`, as the session journal store
 does. **Required:** a hint names an index that exists and is visible.
 **Recommended:** the filter binds the hinted index's leading columns.
 
@@ -425,8 +426,9 @@ older code; the migration says so. An application enum default does not justify
 `server_default="0"`.
 
 **Required:** Store instants as integer epoch values, as the models'
-`created_at` and `updated_at` columns do, or as `TIMESTAMP`; not as `DATETIME`. Never store or
-default `0000-00-00 00:00:00`, in a column default or in a migration's data.
+`created_at` and `updated_at` columns do, or as `TIMESTAMP`; not as `DATETIME`.
+Never store or default `0000-00-00 00:00:00`, in a column default or in a
+migration's data.
 
 **Optional:** A last-updated column, set by application code. Its absence is
 never a finding.
@@ -543,12 +545,13 @@ and also:
 - **Off means no queries.** While the flag is off for a user, no beta query runs
   on their behalf; retention cleanup may.
 - **Versioned payloads.** Payloads carry a version (`{"v": n, ...}`); readers skip
-  one they cannot parse.
+  one they cannot parse instead of failing the request.
 - **Retention.** Every row is deleted with its owner, expires by a stored time
   column, or is deleted when its work completes, in bounded, paced batches over
   a coarse time index.
-- **No in-place breaking changes.** A breaking change creates `beta_<name>_v2`,
-  moves the code, and retires the old table by rename before drop.
+- **No in-place breaking changes.** Never alter or drop a beta table's column
+  in place. A breaking change creates `beta_<name>_v2`, moves the code, and
+  retires the old table by rename before drop.
 - **Data may be lost.** A beta table's downgrade drops it; the migration says
   so, and the product labels beta views as beta.
 - **Leaving beta.** Before the feature reaches users beyond its beta audience, its
