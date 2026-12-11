@@ -11,6 +11,7 @@ import {
   type TicketLabel,
 } from "@/lib/factoryApi";
 import { ASSIGNEE_LABEL, apiRoleId } from "@/projectHome/factoryTicketLabels";
+import { getProject } from "@/lib/projectsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { SpaceApiError } from "../api/spaceApi";
 import type { SpaceTicketRequest } from "./spaceBridge";
@@ -170,8 +171,30 @@ function toSpaceTicket(ticket: Ticket, viewerId: string | null, ownerKeys: Owner
   };
 }
 
+/**
+ * The name of a project the viewer owns or has a Factory share of. The server answers 404 for a
+ * project the viewer cannot see, so the status tells the caller which case it is.
+ */
+export async function lookupTicketProjectName(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  let project: unknown;
+  try {
+    project = await getProject(projectId, signal);
+  } catch (error) {
+    throw toSpaceApiError(error);
+  }
+  // Only that project's own record names it; anything else is an answer the host can't trust.
+  const { id, name } = (project ?? {}) as { id?: unknown; name?: unknown };
+  if (id !== projectId || typeof name !== "string" || name === "") {
+    throw toSpaceApiError(new ApiError("The server sent an unexpected project.", 502, null));
+  }
+  return name;
+}
+
 /** Passes the server's status and code on through the bridge's usual mapping; network errors pass as-is. */
-function toSpaceApiError(error: unknown): unknown {
+export function toSpaceApiError(error: unknown): unknown {
   if (error instanceof ApiError && !(error instanceof SpaceApiError)) {
     return new SpaceApiError({ status: error.status, code: error.code, message: error.message });
   }

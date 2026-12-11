@@ -60,16 +60,18 @@ vi.mock("@/spaces/ui/SpaceView", () => ({
     space,
     renderToolbar,
     toolbarTarget,
+    ticketsActive,
   }: {
     space: { name: string };
     renderToolbar: (commentsButton: ReactNode) => ReactNode;
     toolbarTarget: HTMLElement | null;
+    ticketsActive?: boolean;
   }) => {
     const controls = <div data-testid="space-controls">{renderToolbar(null)}</div>;
     return (
       <>
         {toolbarTarget ? createPortal(controls, toolbarTarget) : controls}
-        <p>shows {space.name}</p>
+        <p data-shown={String(ticketsActive === true)}>shows {space.name}</p>
       </>
     );
   },
@@ -254,6 +256,20 @@ describe("space tabs in the tabs sidebar", () => {
     renderPanel();
     expect(await within(workspaceTabs()).findByRole("tab", { name: /Board/ })).toBeInTheDocument();
     expect(spaceTabsInStore()).toHaveLength(1);
+  });
+
+  it("tells the selected space it is hidden while the sidebar is closed, without unmounting it", async () => {
+    const { rerender } = renderPanel();
+    const space = await screen.findByText("shows Board");
+    expect(space).toHaveAttribute("data-shown", "true");
+
+    // A closed sidebar keeps the space running; it only learns it is off screen.
+    rerender({ open: false });
+    expect(screen.getByText("shows Board")).toBe(space);
+    expect(space).toHaveAttribute("data-shown", "false");
+
+    rerender({ open: true });
+    expect(space).toHaveAttribute("data-shown", "true");
   });
 
   it("selects a requested space's tab and fills the window, leaving the left sidebar", async () => {

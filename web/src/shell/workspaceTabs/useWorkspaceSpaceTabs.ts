@@ -49,7 +49,13 @@ export interface WorkspaceSpaceTabsOptions {
 
 export interface WorkspaceSpaceTabs {
   /** The space tab's body; `toolbar` is where a full screen space puts its controls. */
-  render: (tab: WorkspaceTab, selected: boolean, toolbar: HTMLElement | null) => ReactNode;
+  /** `shown`: the tab is on screen, not only selected (the sidebar can be closed). */
+  render: (
+    tab: WorkspaceTab,
+    selected: boolean,
+    shown: boolean,
+    toolbar: HTMLElement | null,
+  ) => ReactNode;
   /** Whether the selected tab is a space filling the window, which shows alone. */
   fullScreen: boolean;
   /** A space's name, for its tab's title; undefined until the session's spaces load. */
@@ -368,11 +374,12 @@ export function useWorkspaceSpaceTabs({
   const fullScreen = canFullScreen && maximized && selectedSpaceKey !== null;
   const renderSpace = spaceRail.render;
   return {
-    render: (tab, selected, toolbar) => {
+    render: (tab, selected, shown, toolbar) => {
       const key = spaceKeyOfTab(tab);
       if (key === null) return null;
       const tabFullScreen = selected && fullScreen;
       return renderSpace(key, {
+        shown,
         fullScreen: tabFullScreen,
         toolbar: tabFullScreen ? toolbar : null,
       });
