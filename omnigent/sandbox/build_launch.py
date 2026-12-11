@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -26,6 +28,8 @@ from omnigent.sandbox.build_tool_download import FilteredReleaseSource
 from omnigent.sandbox.build_tools import PINNED_RELEASES, _write, prepare_tool_cache
 
 _SYSTEM_PATH = "/usr/bin:/bin"
+_HELPER_EXIT_TIMEOUT_SECONDS = 30
+_HELPER_TERMINATE_TIMEOUT_SECONDS = 5
 _PROXY_KEYS = {
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -47,6 +51,24 @@ def refuse_write_grants(path: Path, write_grants: tuple[Path, ...]) -> None:
         for grant in write_grants
     ):
         raise ValueError("Trusted builder inputs overlap an agent write grant")
+
+
+def interpreter_locations() -> set[str]:
+    """Return the import locations and shared libpython file that agents must not write."""
+    import_paths = sysconfig.get_paths()
+    locations = {
+        *(import_paths[name] for name in ("stdlib", "platstdlib", "purelib", "platlib")),
+        sysconfig.get_config_var("DESTSHARED"),
+        *(entry for entry in sys.path if entry.endswith(".zip")),
+    }
+    if sysconfig.get_config_var("Py_ENABLE_SHARED"):
+        # The loader maps this library before Python's own checks run.
+        locations.add(
+            os.path.join(
+                sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("INSTSONAME")
+            )
+        )
+    return {location for location in locations if location}
 
 
 def trusted_path(path: Path, write_grants: tuple[Path, ...]) -> Path:
@@ -219,13 +241,32 @@ class PreparedBuilder:
         if self._connection_fd is not None:
             os.close(self._connection_fd)
             self._connection_fd = None
-        if self._process is not None:
-            self._process.wait(timeout=30)
-            if self._process.stderr is not None:
+        try:
+            if self._process is not None:
+                _reap_helper(self._process)
+        finally:
+            if self._process is not None and self._process.stderr is not None:
                 self._process.stderr.close()
-        for path in (self.root, self.rootless_state):
-            if path.exists():
-                shutil.rmtree(path)
+            for path in (self.root, self.rootless_state):
+                if path.exists():
+                    shutil.rmtree(path)
+
+
+def _reap_helper(process: subprocess.Popen) -> None:
+    """Give the helper a chance to exit, then terminate, kill and reap it."""
+    try:
+        process.wait(timeout=_HELPER_EXIT_TIMEOUT_SECONDS)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    process.terminate()
+    try:
+        process.wait(timeout=_HELPER_TERMINATE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        # The helper leads its own session, so this also reaches the processes it spawned.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
 
 
 def builder_view(
@@ -285,15 +326,8 @@ def prepare_builder(
     grants = (*policy.write_roots, *policy.write_files)
     environment = proxy_environment(egress_environment)
     interpreter = trusted_path(Path(sys.executable), grants)
-    import_paths = sysconfig.get_paths()
-    locations = {
-        *(import_paths[name] for name in ("stdlib", "platstdlib", "purelib", "platlib")),
-        sysconfig.get_config_var("DESTSHARED"),
-        *(entry for entry in sys.path if entry.endswith(".zip")),
-    }
-    for location in locations:
-        if location:
-            refuse_write_grants(Path(location), grants)
+    for location in interpreter_locations():
+        refuse_write_grants(Path(location), grants)
     bwrap = trusted_path(
         Path(shutil.which("bwrap", path=_SYSTEM_PATH) or "/missing-bwrap"), grants
     )

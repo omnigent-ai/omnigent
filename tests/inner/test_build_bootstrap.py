@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.inner.sandbox import SandboxPolicy
+from omnigent.sandbox import build_launch
 from omnigent.sandbox.build_bootstrap import (
     _configuration,
     builder_mapping,
@@ -27,15 +29,25 @@ from omnigent.sandbox.build_launch import (
     PreparedBuilder,
     builder_directories,
     builder_view,
+    interpreter_locations,
     mapping_helper,
     prepare_builder,
     proxy_environment,
+    refuse_write_grants,
     trusted_path,
 )
 from omnigent.sandbox.build_policy import daemon_configuration
 from omnigent.sandbox.build_tool_download import FilteredReleaseSource
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targets Linux")
+
+# Ignores both the cooperative exit (closed control FD) and SIGTERM, so only SIGKILL stops it.
+_STUCK_HELPER = """
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.close(int(sys.argv[1]))
+time.sleep(600)
+"""
 
 
 # These security contracts catch unsafe launch inputs without creating namespaces locally.
@@ -46,10 +58,12 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targe
         "existing-helpers",
         "existing-helpers-import-directory",
         "existing-helpers-import-module",
+        "shared-library",
         "mapping-failure",
         "filtered-view",
         "builtin-frontend",
         "private-instance",
+        "stuck-helper",
         "separate-uid",
         "net-mismatch",
     ],
@@ -83,25 +97,50 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         assert not any("setuid" in arg or "sudo" in arg for arg in command)
         with pytest.raises(ValueError, match="existing setuid"):
             mapping_helper(Path("/bin/false"), ())
-        grants = [
-            ([Path(sys.executable).resolve().parent], []),
-            ([], [Path(sys.executable).resolve()]),
-        ]
+        # Import-location cases call the refusal directly: prepare_builder first checks the
+        # interpreter's ancestry, which depends on where the runner installed Python.
+        stdlib = Path(sysconfig.get_path("stdlib"))
         if case == "existing-helpers-import-directory":
-            grants = [([Path(sysconfig.get_path("stdlib"))], [])]
-        elif case == "existing-helpers-import-module":
-            grants = [([], [Path(os.__file__)])]
-        for roots, files in grants:
-            policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
+            assert str(stdlib) in interpreter_locations()
             with pytest.raises(ValueError, match="write grant"):
-                prepare_builder(
-                    tmp_path / "cache",
-                    FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
-                    policy,
-                    tmp_path,
-                    egress_environment={},
-                    snapshotter="native",
-                )
+                refuse_write_grants(stdlib, (stdlib,))
+        elif case == "existing-helpers-import-module":
+            assert str(stdlib) in interpreter_locations()
+            with pytest.raises(ValueError, match="write grant"):
+                refuse_write_grants(stdlib, (Path(os.__file__),))
+        else:
+            grants = [
+                ([Path(sys.executable).resolve().parent], []),
+                ([], [Path(sys.executable).resolve()]),
+            ]
+            for roots, files in grants:
+                policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
+                with pytest.raises(ValueError, match="write grant"):
+                    prepare_builder(
+                        tmp_path / "cache",
+                        FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
+                        policy,
+                        tmp_path,
+                        egress_environment={},
+                        snapshotter="native",
+                    )
+    elif case == "shared-library":
+        # The loader maps libpython before Python's own checks run, so its file must be refused.
+        if not sysconfig.get_config_var("Py_ENABLE_SHARED"):
+            pytest.skip("Interpreter is statically linked; there is no shared libpython file")
+        libpython = Path(
+            sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("INSTSONAME")
+        ).resolve(strict=True)
+        matching = [
+            location
+            for location in interpreter_locations()
+            if Path(location).resolve() == libpython
+        ]
+        assert matching
+        for location in matching:
+            with pytest.raises(ValueError, match="write grant"):
+                refuse_write_grants(Path(location), (libpython,))
+        refuse_write_grants(libpython, (tmp_path / "workspace",))
     elif case == "mapping-failure":
         for mapping in ["0 1000 1\n", "1 1000 10\n", "0 1000 0\n"]:
             with pytest.raises(ValueError):
@@ -171,6 +210,23 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         assert launch._process is not None and launch._process.stderr.closed
         with pytest.raises(RuntimeError, match="repeated or shared"):
             launch.start()
+    elif case == "stuck-helper":
+        # A helper that ignores its exit request must still be killed, reaped and cleaned up.
+        monkeypatch.setattr(build_launch, "_HELPER_EXIT_TIMEOUT_SECONDS", 0.5)
+        monkeypatch.setattr(build_launch, "_HELPER_TERMINATE_TIMEOUT_SECONDS", 0.5)
+        root, state = tmp_path / "builder", tmp_path / "rootless"
+        root.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        command = (sys.executable, "-I", "-S", "-c", _STUCK_HELPER, str(child.fileno()))
+        launch = PreparedBuilder(root, state, command, parent, child)
+        with pytest.raises(RuntimeError, match="startup failed"):
+            launch.start()
+        assert not root.exists() and not state.exists()
+        assert launch._process is not None and launch._process.stderr.closed
+        # SIGTERM is ignored, so a reaped return code of -SIGKILL proves the kill path ran.
+        assert launch._process.returncode == -signal.SIGKILL
     elif case == "separate-uid":
         # Distinct physical IDs plus capability removal are required; UID 0 stays the agent.
         for count in [2, 65537]:
