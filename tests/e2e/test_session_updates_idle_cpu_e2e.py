@@ -1,6 +1,6 @@
 """E2E: real-process CPU budget and cross-replica freshness for idle session-update sockets.
 
-The CPU budget runs in the CPU lane only; its correctness checks always run.
+The CPU-budget test runs in the CPU lane only; the freshness test always runs.
 Run: OMNIGENT_CPU_BUDGETS=1 uv run --no-sync pytest \
     tests/e2e/test_session_updates_idle_cpu_e2e.py -v -s
 """
@@ -24,7 +24,7 @@ import httpx
 import pytest
 from websockets.sync.client import ClientConnection, connect
 
-from tests._helpers.cpu_budget import cpu_budgets_enabled
+from tests._helpers.cpu_budget import requires_cpu_budgets
 from tests._helpers.live_server import isolated_local_server
 from tests._helpers.session import bundle_files, post_session_bundle
 
@@ -286,6 +286,7 @@ def _assert_only_heartbeats(watchers: list[_Watcher], marks: list[int], window: 
 
 
 # Seeding plus three measured windows outlasts the suite's default per-test cap.
+@requires_cpu_budgets
 @pytest.mark.timeout(300)
 @pytest.mark.skipif(
     not sys.platform.startswith("linux"),
@@ -347,8 +348,6 @@ def test_idle_watchers_cost_far_less_than_full_rereads(tmp_path: Path) -> None:
         "budget_reads_per_minute": _MAX_IDLE_READS_PER_MINUTE,
     }
     print("SESSION_UPDATES_IDLE_CPU " + json.dumps(result, sort_keys=True))
-    if not cpu_budgets_enabled():
-        return
     assert reads_per_minute(three) <= _MAX_IDLE_READS_PER_MINUTE, (
         f"three idle sockets cost {reads_per_minute(three):.1f} full watched reads per minute "
         f"of server CPU (budget {_MAX_IDLE_READS_PER_MINUTE}); one read is "
