@@ -181,7 +181,8 @@ def test_a_task_ignores_the_sessions_it_created_or_continues(stores: _Stores) ->
     its_own = stores.session(labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: everyone.id})
     for conv in (continued, created, child, its_own):
         _notify("turn.completed", conv.id, occurrence="r")
-    assert {e["session_id"] for e in stores.events(watcher)} == {its_own.id}
+    # Another event automation's session is left out too, so automations can't loop.
+    assert stores.events(watcher) == []
     # The opt-in also hears the session it started itself.
     assert {e["session_id"] for e in stores.events(everyone)} == {
         continued.id,
@@ -189,6 +190,23 @@ def test_a_task_ignores_the_sessions_it_created_or_continues(stores: _Stores) ->
         child.id,
         its_own.id,
     }
+
+
+def test_two_orchestrators_do_not_wake_each_other(stores: _Stores) -> None:
+    first, second = stores.session(), stores.session()
+    a = stores.task(
+        session_mode="continue", session_id=first.id, events=["turn.completed", "turn.failed"]
+    )
+    b = stores.task(
+        session_mode="continue", session_id=second.id, events=["turn.completed", "turn.failed"]
+    )
+    _notify("turn.completed", first.id, occurrence="r1")
+    _notify("turn.completed", second.id, occurrence="r2")
+    assert stores.events(a) == stores.events(b) == []
+    # A failure still reaches the other orchestrator.
+    _notify("turn.failed", first.id, occurrence="r3")
+    assert stores.events(b) == [{"type": "turn.failed", "session_id": first.id}]
+    assert stores.events(a) == []
 
 
 def test_a_cached_task_whose_continued_session_changed_records_nothing(stores: _Stores) -> None:

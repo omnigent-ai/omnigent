@@ -586,6 +586,26 @@ def _access_root_id(conversation: Conversation) -> str:
     return conversation.root_conversation_id or conversation.parent_conversation_id
 
 
+def _is_event_automation_session(
+    tasks: list[ScheduledTask], conversation: Conversation | None, root: Conversation | None
+) -> bool:
+    """Whether any of *tasks*, the event-triggered ones, created or continues the session.
+
+    Such a session's routine events don't wake other event automations either, so two
+    of them cannot keep waking each other.
+    """
+    task_ids = {task.id for task in tasks}
+    continued = {task.session_id for task in tasks if task.session_id is not None}
+    return any(
+        session is not None
+        and (
+            session.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) in task_ids
+            or session.id in continued
+        )
+        for session in (conversation, root)
+    )
+
+
 def _is_own_session(task: ScheduledTask, conversation: Conversation, root: Conversation) -> bool:
     """Whether the task created or continues the session, or the session's root."""
     return any(
@@ -599,9 +619,10 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     wiring = _wiring
     if not enabled() or wiring is None:
         return
+    listed = _session_triggered_tasks(wiring)
     matched = [
         (task, config)
-        for task in _session_triggered_tasks(wiring)
+        for task in listed
         if (config := parse_session_trigger(task.trigger_config)) is not None
         and event.type in config.events
     ]
@@ -615,12 +636,15 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     root = conv
     if root_id != conv.id:
         root = wiring.conversation_store.get_conversation(root_id) or conv
+    from_automation = event.type not in UNMUTABLE_EVENTS and _is_event_automation_session(
+        listed, conv, root
+    )
     now = int(time.time())
     for task, _config in matched:
         if not enabled():
             return
         try:
-            _record_for_task(wiring, task, event, conv, root, root_id, now)
+            _record_for_task(wiring, task, event, conv, root, root_id, now, from_automation)
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
             _logger.exception(
@@ -639,11 +663,14 @@ def _record_for_task(
     root: Conversation,
     root_id: str,
     now: int,
+    from_automation: bool = False,
 ) -> None:
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if event.type not in config.events or not config.matches(event.type, conv):
             return False
-        if not config.include_own_sessions and _is_own_session(task, conv, root):
+        if not config.include_own_sessions and (
+            from_automation or _is_own_session(task, conv, root)
+        ):
             return False
         # Without a permission store there are no grants: every session is the owner's.
         if wiring.permission_store is not None:
@@ -679,9 +706,10 @@ def _record_ticket(change: TicketActivityChange) -> None:
     if not enabled() or wiring is None or wiring.factory_runtime is None:
         return
     factory = wiring.factory_runtime
+    listed = _session_triggered_tasks(wiring)
     candidates = [
         (task, config)
-        for task in _session_triggered_tasks(wiring)
+        for task in listed
         if (config := parse_session_trigger(task.trigger_config)) is not None
         and any(ev in TICKET_EVENT_TYPES for ev in config.events)
     ]
@@ -718,6 +746,9 @@ def _record_ticket(change: TicketActivityChange) -> None:
     if actor is not None and _access_root_id(actor) != actor.id:
         actor_root = wiring.conversation_store.get_conversation(_access_root_id(actor)) or actor
     now = int(time.time())
+    from_automation = event_type not in UNMUTABLE_EVENTS and _is_event_automation_session(
+        listed, actor, actor_root
+    )
 
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if not config.matches_ticket(event_type, ticket):
@@ -726,7 +757,8 @@ def _record_ticket(change: TicketActivityChange) -> None:
             not config.include_own_sessions
             and actor_id is not None
             and (
-                actor_id == task.session_id
+                from_automation
+                or actor_id == task.session_id
                 or (
                     actor is not None
                     and actor_root is not None

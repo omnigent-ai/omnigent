@@ -597,7 +597,10 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   fire; admin access and public sessions don't count. A sub-agent session is
   checked through its root.
 - By default a task ignores the sessions it created or continues, and their
-  sub-agents, so its own turns cannot trigger it again.
+  sub-agents, so its own turns cannot trigger it again. Routine events from a
+  session any event automation created or continues are ignored too, so two
+  orchestrators cannot keep waking each other; `input.requested`, `turn.failed`
+  and `ticket.ask` from such a session still fire.
 - A task records a run only while it has fewer than 10 event runs from the last
   minute. The check reads at most the task's 20 newest runs of that minute through
   the scheduled-at index, and 20 runs of any kind in a minute count as over the cap.
