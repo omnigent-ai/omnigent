@@ -79,8 +79,10 @@ uvicorn.server.Server.serve = _serve_noting_loop_thread
 def _report():
     while True:
         if _loop:
-            clock = time.pthread_getcpuclockid(_loop[0])
-            stats = {**_stats, "loop_cpu_s": time.clock_gettime(clock)}
+            # A per-thread CPU clock isn't available on every platform (e.g. macOS).
+            getcpuclockid = getattr(time, "pthread_getcpuclockid", None)
+            loop_cpu_s = time.clock_gettime(getcpuclockid(_loop[0])) if getcpuclockid else None
+            stats = {**_stats, "loop_cpu_s": loop_cpu_s}
             with open(_STATS_FILE + ".tmp", "w") as out:
                 out.write(_dumps(stats))
             os.replace(_STATS_FILE + ".tmp", _STATS_FILE)
@@ -228,7 +230,11 @@ def test_a_big_item_streamed_to_many_viewers_is_encoded_once(tmp_path: Path) -> 
 
     on_loop = after["big_encodes_on_loop"] - before["big_encodes_on_loop"]
     in_workers = after["big_encodes_in_workers"] - before["big_encodes_in_workers"]
-    loop_cpu_ms = (after["loop_cpu_s"] - before["loop_cpu_s"]) * 1000
+    loop_cpu_ms = (
+        None
+        if after["loop_cpu_s"] is None
+        else round((after["loop_cpu_s"] - before["loop_cpu_s"]) * 1000, 1)
+    )
     print(json.dumps(window.as_dict()))
     print(
         json.dumps(
@@ -238,7 +244,7 @@ def test_a_big_item_streamed_to_many_viewers_is_encoded_once(tmp_path: Path) -> 
                 "item_bytes": _ITEM_BYTES,
                 "big_encodes_on_loop": on_loop,
                 "big_encodes_in_workers": in_workers,
-                "loop_cpu_ms": round(loop_cpu_ms, 1),
+                "loop_cpu_ms": loop_cpu_ms,
             }
         )
     )
