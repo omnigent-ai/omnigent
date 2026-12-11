@@ -944,18 +944,13 @@ class ChromeBrowserSession:
             {"method": _SCREENCAST_STARTED_EVENT, "start": self._screencast_starts}
         )
 
-    async def _reconcile(self, *, reapply_viewport: bool = False) -> None:
-        """
-        Send Chrome what differs between the desired and applied settings of the shown tab.
-
-        :param reapply_viewport: Apply the page size even if Chrome had it, as after a
-            navigation, which starts a new renderer without it.
-        """
+    async def _reconcile(self) -> None:
+        """Send Chrome what differs between the desired and applied settings of the shown tab."""
         async with self._reconcile_lock:
             if self._session_id is None:
                 return
             viewport = self._viewport
-            if viewport is not None and (reapply_viewport or viewport != self._applied_viewport):
+            if viewport is not None and viewport != self._applied_viewport:
                 await self._apply_viewport(viewport, self._session_id)
                 self._applied_viewport = viewport
             desired = self._desired_screencast()
@@ -969,10 +964,10 @@ class ChromeBrowserSession:
             await self._start_screencast(desired, self._session_id)
             self._applied_screencast = desired
 
-    async def _reconcile_or_retry(self, *, reapply_viewport: bool = False) -> None:
+    async def _reconcile_or_retry(self) -> None:
         """Reconcile for Chrome's own events; no viewer waits on these, so retry instead."""
         try:
-            await self._reconcile(reapply_viewport=reapply_viewport)
+            await self._reconcile()
         except (CdpCommandError, TimeoutError) as exc:
             _logger.warning("Chrome browser didn't take the stream's settings (%s); retrying", exc)
             if self._reconcile_retry is None or self._reconcile_retry.done():
@@ -986,6 +981,19 @@ class ChromeBrowserSession:
                 return
             except (CdpCommandError, TimeoutError) as exc:
                 _logger.warning("Chrome browser stream retry %d failed: %s", attempt, exc)
+        _logger.warning("Chrome browser didn't take the stream's settings; giving up")
+        # The viewer's next resize or reload tries again.
+        await self._send_json(
+            {
+                "type": "notice",
+                "message": "The browser stopped updating this view. Reload to try again.",
+            }
+        )
+
+    async def _forget_page_size(self) -> None:
+        """A navigation starts a new renderer, which has lost the emulated page size."""
+        async with self._reconcile_lock:
+            self._applied_viewport = None
 
     def _measuring_frames(self, session_id: str) -> bool:
         """Whether a frame shows the shown tab's current screencast, so its density counts."""
@@ -1096,9 +1104,8 @@ class ChromeBrowserSession:
         method = event.get("method")
         params = event.get("params", {})
         if method == _SCREENCAST_STARTED_EVENT:
-            # An earlier start, such as the old tab's during a switch, can finish last.
-            if event.get("start") == self._screencast_starts:
-                self._measured_start = self._screencast_starts
+            # Frames count once the latest start's marker is consumed, not an earlier one's.
+            self._measured_start = event.get("start", 0)
             return
         if method in {"Target.targetCreated", "Target.targetInfoChanged"}:
             target = params.get("targetInfo", {})
@@ -1136,8 +1143,8 @@ class ChromeBrowserSession:
                 await self._send_state()
         elif method == "Page.frameNavigated":
             if params.get("frame", {}).get("id") == self._main_frame_id:
-                # A new renderer process starts without the emulated size.
-                await self._reconcile_or_retry(reapply_viewport=True)
+                await self._forget_page_size()
+                await self._reconcile_or_retry()
                 await self._send_state()
         elif method == "Page.navigatedWithinDocument":
             await self._send_state()
