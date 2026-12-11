@@ -7441,6 +7441,38 @@ describe("Factory board groups", () => {
     ).toBeVisible();
   });
 
+  it("drops an owner the viewer lost from the remembered choice, so it does not return with eligibility", async () => {
+    const { state, client, firstOwner, controls, board, toggleOwner } =
+      await renderOwnerCandidates();
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    await toggleOwner(`Sam ${firstOwner}`);
+    await waitFor(() =>
+      expect(controls.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
+    );
+
+    // Owner handoffs are turned off, then the board is left and reached again by a bare link.
+    state.ownerHandoffs = false;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await board().findByRole("link", { name: /Second owner's ticket/ });
+    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+
+    // Eligibility returns; the owner must not reappear from the remembered choice.
+    state.ownerHandoffs = true;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await board().findByRole("link", { name: /Second owner's ticket/ });
+    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+  });
+
   it("keeps the one owner a refused two-owner choice falls back to, across an incidental Files replace", async () => {
     const { state, firstOwner, secondOwner, controls, board, toggleOwner } =
       await renderOwnerCandidates();
