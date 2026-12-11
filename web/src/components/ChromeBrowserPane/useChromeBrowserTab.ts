@@ -377,10 +377,14 @@ export function useChromeBrowserTab(conversationId: string) {
     [settle, update],
   );
 
-  /** The pane dropped the queued new tabs: the host can't take them. */
+  /**
+   * The pane dropped the queued new tabs: the host can't take them. One taken off the rail
+   * after it was sent stays, unseen, so a later connection's answer still closes its tab.
+   */
   const dropOpening = useCallback(() => {
-    const dropped = latestRef.current.opening.map((tab) => tab.key);
-    update((previous) => ({ ...previous, opening: [] }));
+    const kept = (tab: OpeningChromeTab) => tab.cancelled && tab.sent;
+    const dropped = latestRef.current.opening.filter((tab) => !kept(tab)).map((tab) => tab.key);
+    update((previous) => ({ ...previous, opening: previous.opening.filter(kept) }));
     settle(dropped.map((key) => [key, { ok: false, reason: "failed" }]));
   }, [settle, update]);
 

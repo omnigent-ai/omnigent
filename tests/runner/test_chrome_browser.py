@@ -14,9 +14,10 @@ from typing import Any
 
 import httpx
 import pytest
+from filelock import FileLock
 from PIL import Image
 
-from omnigent.runner import chrome_browser
+from omnigent.runner import chrome_browser, chrome_browser_state
 from omnigent.runner.chrome_browser import (
     WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
     WS_CLOSE_CHROME_BROWSER_PAGE_GONE,
@@ -45,6 +46,7 @@ from omnigent.runner.chrome_browser_state import (
     SETUP_RUNNING,
     ChromeBrowserSetup,
     ChromeBrowserState,
+    ChromeTabRequests,
     read_state,
     update_state,
     write_state,
@@ -1557,15 +1559,71 @@ async def test_an_answer_whose_tab_is_gone_opens_the_tab_again(tmp_path: Path) -
     await _finish(viewer, task)
 
 
-def test_a_restarted_chrome_remembers_no_answers_for_the_session() -> None:
+async def test_a_restarted_chrome_remembers_no_answers_for_the_session() -> None:
     one = "ws://127.0.0.1:9222/devtools/browser/one"
-    first = chrome_browser.remembered_tab_requests("session-a", one)
+    await chrome_browser.remembered_tab_requests("session-a", one).record("r1", "TAB1")
 
-    assert chrome_browser.remembered_tab_requests("session-a", one) is first
+    # The same Chrome, on a later connection, still knows it.
+    assert (await chrome_browser.remembered_tab_requests("session-a", one).read()).opened == {
+        "r1": "TAB1"
+    }
     # The same port after a restart is another Chrome, whose tabs the old answers don't name.
     restarted = "ws://127.0.0.1:9222/devtools/browser/two"
-    assert chrome_browser.remembered_tab_requests("session-a", restarted) is not first
-    assert chrome_browser.remembered_tab_requests("session-b", one) is not first
+    assert (
+        await chrome_browser.remembered_tab_requests("session-a", restarted).read()
+    ).answers == []
+    assert (await chrome_browser.remembered_tab_requests("session-b", one).read()).answers == []
+
+
+async def test_a_request_answered_elsewhere_isnt_reopened_before_its_tab_is_seen() -> None:
+    requests = MemoryTabRequests("session-a")
+    await requests.record("r1", "page-2")
+    # This connection hasn't heard of the tab another one just opened; Chrome has it.
+    chrome = _FakeChrome(targets=[_PAGE])
+    viewer, task = await _start(chrome, tab_requests=requests)
+    chrome.targets = [_PAGE, _OTHER_PAGE]
+
+    viewer.say(type="new_tab", request_id="r1")
+
+    await poll_until_async(
+        lambda: viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"}, timeout_s=5
+    )
+    assert chrome.sent("Target.createTarget") == []
+    await _finish(viewer, task)
+
+
+class _FlakyTabRequests(MemoryTabRequests):
+    """A ledger whose records fail while *failing* is set, as a busy request file's do."""
+
+    failing = True
+
+    async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
+        if self.failing:
+            raise TimeoutError("the request file stayed locked")
+        return await super().record(request_id, tab_id)
+
+
+async def test_an_answer_that_couldnt_be_recorded_is_kept_and_recorded_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    requests = _FlakyTabRequests("session-flaky")
+    chrome = _FakeChrome(created_id="page-2")
+    viewer, task = await _start(chrome, tab_requests=requests)
+    viewer.say(type="new_tab", request_id="r1")
+    await poll_until_async(lambda: chrome.sent("Target.createTarget"), timeout_s=5)
+    await _settle()
+
+    # Asked again on the same connection: the kept answer holds, so no second tab opens.
+    viewer.say(type="new_tab", request_id="r1")
+    await _settle()
+    assert len(chrome.sent("Target.createTarget")) == 1
+    assert viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"}
+
+    # Once the ledger takes writes again, the answer is recorded for other connections too.
+    requests.failing = False
+    await poll_until_async(lambda: requests._requests.opened == {"r1": "page-2"}, timeout_s=5)
+    await _finish(viewer, task)
 
 
 async def test_a_request_asked_on_two_connections_at_once_opens_one_tab(
@@ -2163,15 +2221,17 @@ async def test_a_new_tab_that_cannot_be_recorded_is_closed_again(
     state_file = tmp_path / "state.json"
     chrome = _FakeChrome(created_id="orphan")
     viewer, task = await _start_owned(chrome, state_file, "session-a")
+    # Another writer holds the state file's lock past the wait.
+    monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 0.1)
+    held = FileLock(str(state_file) + ".lock")
+    held.acquire()
+    try:
+        viewer.say(type="new_tab")
 
-    async def lock_timed_out(self: TabOwnership, target_id: str) -> bool:
-        raise TimeoutError("the state file stayed locked")
-
-    monkeypatch.setattr(TabOwnership, "add", lock_timed_out)
-    viewer.say(type="new_tab")
-
-    # Unrecorded, it would be no session's to close.
-    await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
+        # Unrecorded, it would be no session's to close.
+        await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
+    finally:
+        held.release()
     assert chrome.sent("Target.closeTarget") == [{"targetId": "orphan"}]
     assert _attached_targets(chrome) == ["page-1"]
     assert read_state(state_file).tabs == {"session-a": ["page-1"]}

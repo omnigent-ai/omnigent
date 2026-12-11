@@ -127,7 +127,8 @@ choice, kept on this device, for where Omnigent opens a page for you:
   tabs, as the switch did.
 - **Chrome browser** opens them in the session's Chrome browser tab, opening
   the tab if it isn't open. In the desktop app, the workspace's new browser tab
-  (⌘T) opens a new Chrome tab.
+  (⌘T) opens the Chrome browser, showing the session's Chrome tabs, when it isn't
+  in the rail, and a new Chrome tab once it is.
 
 The switch's setting carries over: on becomes **In-app browser** and off
 becomes **System browser**. In a plain browser, which has no in-app browser,

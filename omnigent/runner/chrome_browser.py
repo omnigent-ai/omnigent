@@ -222,6 +222,9 @@ class MemoryTabRequests:
 _remembered_tab_requests: dict[str, MemoryTabRequests] = {}
 # Requests being carried out by this runner, by ledger scope, so one asked again waits for it.
 _tab_requests_in_flight: set[tuple[str, str]] = set()
+# Answers this runner couldn't record, by ledger scope, kept and tried again so a retry of the
+# request still finds them.
+_unrecorded_tab_requests: dict[str, ChromeTabRequests] = {}
 
 
 def remembered_tab_requests(session_id: str | None, browser_url: str) -> MemoryTabRequests:
@@ -418,6 +421,7 @@ class TabOwnership:
             previous = requests.sessions.get(self.session_id, ChromeTabRequests())
             recorded = previous.with_answer(request_id, tab_id)
             requests.sessions[self.session_id] = recorded
+            requests.keep_recent_sessions()
 
         await asyncio.to_thread(update_tab_requests, self.state_file, change)
         return recorded
@@ -855,7 +859,7 @@ class ChromeBrowserSession:
             self._note_tab(target)
         if self._ownership is not None:
             self._owned = await self._ownership.claim(targets, recorded_before=recorded)
-        self._request_answers = await self._tab_requests.read()
+        self._request_answers = await self._read_answers()
         await self._attach_first_usable()
         # Only once a page is shown, so a viewer can't mistake a failing attach for a stream.
         await self._send_json(
@@ -1255,7 +1259,7 @@ class ChromeBrowserSession:
             try:
                 unpublished = await self._sync_owned() or unpublished
                 # Another viewer of the session may have answered a request this one made.
-                answers = await self._tab_requests.read()
+                answers = await self._read_answers()
                 if answers != self._request_answers:
                     self._request_answers = answers
                     unpublished = True
@@ -1495,8 +1499,8 @@ class ChromeBrowserSession:
         # Reserved before reading, so another connection can't finish it in between.
         _tab_requests_in_flight.add(key)
         try:
-            self._request_answers = await self._tab_requests.read()
-            if self._live_answers().answered(request_id):
+            self._request_answers = await self._read_answers()
+            if await self._still_answered(request_id):
                 # Asked again after a lost connection: the answer goes out again.
                 await self._send_state()
                 return
@@ -1505,14 +1509,57 @@ class ChromeBrowserSession:
             _tab_requests_in_flight.discard(key)
 
     async def _answer_request(self, request_id: str | None, tab_id: str | None) -> None:
-        """Record how *request_id* ended; this connection reports it even if the record fails."""
+        """Record how *request_id* ended; kept and recorded later if the record fails now."""
         if request_id is None:
             return
         self._request_answers = self._request_answers.with_answer(request_id, tab_id)
         try:
             self._request_answers = await self._tab_requests.record(request_id, tab_id)
-        except Exception as exc:  # noqa: BLE001 - a lost record costs only a later retry's tab
-            _logger.warning("Couldn't record a Chrome browser tab request: %s", exc)
+        except Exception as exc:  # noqa: BLE001 - kept below, and recorded on a later read
+            _logger.warning("Couldn't record a Chrome browser tab request yet: %s", exc)
+            scope = self._tab_requests.scope
+            unrecorded = _unrecorded_tab_requests.get(scope, ChromeTabRequests())
+            _unrecorded_tab_requests[scope] = unrecorded.with_answer(request_id, tab_id)
+
+    async def _read_answers(self) -> ChromeTabRequests:
+        """The session's answers: those recorded, and any not recorded yet, tried again now."""
+        scope = self._tab_requests.scope
+        answers = await self._tab_requests.read()
+        unrecorded = _unrecorded_tab_requests.pop(scope, None)
+        if unrecorded is None:
+            return answers
+        still = ChromeTabRequests()
+        for answer in unrecorded.answers:
+            if answers.answered(answer.request_id):
+                continue
+            try:
+                answers = await self._tab_requests.record(answer.request_id, answer.tab_id)
+            except Exception:  # noqa: BLE001 - tried again on the next read
+                still = still.with_answer(answer.request_id, answer.tab_id)
+        if still.answers:
+            _unrecorded_tab_requests[scope] = still
+        for answer in still.answers:
+            answers = answers.with_answer(answer.request_id, answer.tab_id)
+        return answers
+
+    async def _still_answered(self, request_id: str) -> bool:
+        """Whether *request_id*'s answer holds: failed, or its tab still open in Chrome.
+
+        A tab this connection hasn't heard of yet, as one another connection opened just now,
+        is looked up in Chrome rather than taken as gone.
+        """
+        if not self._request_answers.answered(request_id):
+            return False
+        tab_id = self._request_answers.opened.get(request_id)
+        if tab_id is None or tab_id in self._tabs or tab_id in self._refused:
+            return True
+        targets = (await self._cdp.command("Target.getTargets")).get("targetInfos", [])
+        found = next((t for t in targets if str(t.get("targetId", "")) == tab_id), None)
+        if found is None:
+            return False
+        self._note_tab(found)
+        await self._sync_owned()
+        return True
 
     async def _open_new_tab(self, raw_url: object, request_id: str | None) -> None:
         """Open a tab of this session's, blank or at *raw_url*, and show it."""

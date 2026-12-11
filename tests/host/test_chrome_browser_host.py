@@ -27,7 +27,6 @@ from click.testing import CliRunner
 
 from omnigent.cli import cli as cli_group
 from omnigent.cli_diagnostics import suppresses_recovery_hint
-from omnigent.host import chrome_browser_host
 from omnigent.host.chrome_browser_host import (
     ChromeBrowserHost,
     ChromeBrowserInUseError,
@@ -41,6 +40,7 @@ from omnigent.host.chrome_browser_host import (
 )
 from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
 from omnigent.process_logging import DATA_DIR_ENV_VAR
+from omnigent.runner import chrome_browser_state
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
     WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
@@ -420,11 +420,12 @@ async def test_stopping_drops_a_sessions_answers_before_giving_up_its_tabs(
         ),
     )
 
-    def state_file_busy(path: Path, change: Any) -> None:
-        raise TimeoutError("the state file stayed locked")
+    def disk_full(path: Path, state: Any) -> None:
+        raise OSError("No space left on device")
 
-    monkeypatch.setattr(chrome_browser_host, "update_state", state_file_busy)
-    with pytest.raises(TimeoutError):
+    # Only the state file's own write fails, beneath the real read-change-write.
+    monkeypatch.setattr(chrome_browser_state, "write_state", disk_full)
+    with pytest.raises(OSError, match="No space"):
         await host.close_runner_tabs("runner-a", {"session-a": "runner-a"})
 
     # The tabs stay the session's, to claim and close later; no answer names them any more.

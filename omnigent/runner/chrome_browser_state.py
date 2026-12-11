@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
@@ -54,6 +55,9 @@ CLOSING_TAB_OWNER: Final[str] = "<closing>"
 # Answered new-tab requests kept per session; a viewer asks again only for requests a lost
 # connection left unanswered, which are recent.
 MAX_TAB_REQUESTS: Final[int] = 100
+# Sessions whose answers the request file keeps, the most recently answered: an older host never
+# clears a stopped session's.
+MAX_TAB_REQUEST_SESSIONS: Final[int] = 200
 
 
 class ChromeBrowserSetup(BaseModel):
@@ -87,6 +91,8 @@ class ChromeTabRequests(BaseModel):
 
     # Oldest first, which decides what is dropped: a list, as saving sorts an object's keys.
     answers: list[TabRequestAnswer] = Field(default_factory=list)
+    # When the latest answer came (seconds since the epoch), which decides which sessions stay.
+    answered_at: float = 0.0
 
     @property
     def opened(self) -> dict[str, str]:
@@ -106,7 +112,7 @@ class ChromeTabRequests(BaseModel):
         """These requests with *request_id* opened as *tab_id*, or failed when it is None."""
         kept = [a for a in self.answers if a.request_id != request_id]
         kept.append(TabRequestAnswer(request_id=request_id, tab_id=tab_id))
-        return ChromeTabRequests(answers=kept[-MAX_TAB_REQUESTS:])
+        return ChromeTabRequests(answers=kept[-MAX_TAB_REQUESTS:], answered_at=time.time())
 
 
 class ChromeTabRequestsFile(BaseModel):
@@ -117,6 +123,14 @@ class ChromeTabRequestsFile(BaseModel):
     # Session id -> how its viewers' new-tab requests ended. Dropped with the session's tabs:
     # a request whose tab is gone with them is opened again when asked again.
     sessions: dict[str, ChromeTabRequests] = Field(default_factory=dict)
+
+    def keep_recent_sessions(self) -> None:
+        """Keep only the :data:`MAX_TAB_REQUEST_SESSIONS` sessions answered most recently."""
+        if len(self.sessions) <= MAX_TAB_REQUEST_SESSIONS:
+            return
+        recent = sorted(self.sessions, key=lambda session: self.sessions[session].answered_at)
+        for session in recent[: len(self.sessions) - MAX_TAB_REQUEST_SESSIONS]:
+            del self.sessions[session]
 
 
 class ChromeBrowserState(BaseModel):

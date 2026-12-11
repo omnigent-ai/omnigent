@@ -11,6 +11,7 @@ import pytest
 
 from omnigent.runner.chrome_browser_state import (
     CLOSING_TAB_OWNER,
+    MAX_TAB_REQUEST_SESSIONS,
     MAX_TAB_REQUESTS,
     SETUP_RUNNING,
     ChromeBrowserSetup,
@@ -184,3 +185,17 @@ def test_an_older_runner_rewriting_the_state_keeps_the_request_answers(tmp_path:
     write_state(state_file, ChromeBrowserState(tabs={"session-b": ["TAB2"]}))
 
     assert read_tab_requests(state_file).sessions["session-a"].opened == {"r1": "TAB1"}
+
+
+def test_the_request_file_keeps_the_sessions_answered_most_recently() -> None:
+    requests = ChromeTabRequestsFile()
+    for index in range(MAX_TAB_REQUEST_SESSIONS + 3):
+        requests.sessions[f"session-{index}"] = ChromeTabRequests(answered_at=float(index))
+    # Answered last, though its id sorts first.
+    requests.sessions["session-0"] = ChromeTabRequests(answered_at=1e9)
+
+    requests.keep_recent_sessions()
+
+    assert len(requests.sessions) == MAX_TAB_REQUEST_SESSIONS
+    assert "session-0" in requests.sessions
+    assert not {"session-1", "session-2", "session-3"} & requests.sessions.keys()
