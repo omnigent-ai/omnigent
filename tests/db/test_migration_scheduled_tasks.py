@@ -1252,14 +1252,25 @@ def test_dispatch_downgrade_refuses_out_of_range_timestamps(
 
 
 @pytest.mark.parametrize("dialect", ["sqlite", "postgresql", "mysql", "cockroachdb"])
-def test_dispatch_downgrade_requires_live_connection(dialect: str) -> None:
+@pytest.mark.parametrize(
+    ("revision", "previous"),
+    [
+        (_DISPATCH_REVISION, _DISPATCH_PREVIOUS),
+        (_TRIGGER_CONFIG_REVISION, _TRIGGER_CONFIG_PREVIOUS),
+    ],
+    ids=["dispatch", "trigger_config"],
+)
+def test_downgrade_requires_live_connection(dialect: str, revision: str, previous: str) -> None:
+    """Offline SQL can't run the data preflight, so the downgrade refuses before any DDL."""
     if dialect == "cockroachdb":
         pytest.importorskip("sqlalchemy_cockroachdb")
     config = _build_alembic_config(f"{dialect}://")
     config.output_buffer = StringIO()
     with pytest.raises(RuntimeError, match="Downgrade requires a live connection"):
-        command.downgrade(config, f"{_DISPATCH_REVISION}:{_DISPATCH_PREVIOUS}", sql=True)
-    assert "ALTER TABLE" not in config.output_buffer.getvalue()
+        command.downgrade(config, f"{revision}:{previous}", sql=True)
+    sql = config.output_buffer.getvalue()
+    assert "ALTER TABLE" not in sql
+    assert "DROP TABLE" not in sql
 
 
 def test_dispatch_downgrade_refuses_starting_runs(dispatch_migration_engine: Engine) -> None:
@@ -1981,16 +1992,6 @@ def test_trigger_config_and_event_round_trip_through_enveloped_json(db_engine: E
         assert stored_run is not None and stored_run.event == event_payload
 
 
-def test_trigger_config_downgrade_requires_live_connection() -> None:
-    config = _build_alembic_config("sqlite://")
-    config.output_buffer = StringIO()
-    with pytest.raises(RuntimeError, match="Downgrade requires a live connection"):
-        command.downgrade(
-            config, f"{_TRIGGER_CONFIG_REVISION}:{_TRIGGER_CONFIG_PREVIOUS}", sql=True
-        )
-    assert "DROP TABLE" not in config.output_buffer.getvalue()
-
-
 def test_json_columns_are_bounded_varbinary_on_mysql() -> None:
     """MySQL declares both JSON columns VARBINARY(16383), through migration and metadata."""
     from sqlalchemy.dialects import mysql
@@ -2181,30 +2182,53 @@ def test_trigger_config_migration_keeps_tasks_and_refuses_ruleless_downgrade(
 
 
 @pytest.mark.parametrize("dispatch_migration_engine", [_TRIGGER_CONFIG_PREVIOUS], indirect=True)
-@pytest.mark.parametrize("missing", ["receipts_table", "receipts_age_index"])
+@pytest.mark.parametrize(
+    "stopped_before", ["run_event_column", "receipts_table", "receipts_index"]
+)
 def test_trigger_config_upgrade_completes_a_partially_applied_schema(
-    dispatch_migration_engine: Engine, missing: str
+    dispatch_migration_engine: Engine, stopped_before: str
 ) -> None:
-    """A retry after a partial upgrade adds only what is missing and keeps every row."""
+    """A retry after an interrupted upgrade adds only what is missing and keeps every row."""
+    from alembic.operations import Operations
+
     engine = dispatch_migration_engine
     config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
     command.upgrade(config, _TRIGGER_CONFIG_REVISION)
     tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
     values = {"name": "n", "prompt": b"p", "agent_id": b"g" * 16, "timezone": "UTC"}
     with engine.begin() as conn:
         conn.execute(tasks.insert().values(id=b"a" * 16, rrule=None, created_at=1, **values))
-        conn.execute(sa.text("DROP INDEX ix_scheduled_task_event_receipts_age"))
-        if missing == "receipts_table":
-            conn.execute(sa.text("DROP TABLE scheduled_task_event_receipts"))
+        conn.execute(
+            runs.insert().values(
+                id=b"r" * 16, scheduled_task_id=b"a" * 16, status=4, scheduled_at=1
+            )
+        )
+        # Undo the upgrade's later steps, newest first, to reproduce the interruption.
+        receipts = sa.Table("scheduled_task_event_receipts", sa.MetaData(), autoload_with=conn)
+        [age_index] = [
+            i for i in receipts.indexes if i.name == "ix_scheduled_task_event_receipts_age"
+        ]
+        age_index.drop(conn)
+        if stopped_before in ("receipts_table", "run_event_column"):
+            receipts.drop(conn)
+        if stopped_before == "run_event_column":
+            with Operations(MigrationContext.configure(conn)).batch_alter_table(
+                "scheduled_task_runs"
+            ) as batch:
+                if conn.dialect.name == "sqlite":
+                    batch.drop_constraint("ck_scheduled_task_runs_event_bytes", type_="check")
+                batch.drop_column("event")
     command.stamp(config, _TRIGGER_CONFIG_PREVIOUS)
     command.upgrade(config, _TRIGGER_CONFIG_REVISION)
     inspector = sa.inspect(engine)
-    assert "scheduled_task_event_receipts" in inspector.get_table_names()
+    assert "event" in {c["name"] for c in inspector.get_columns("scheduled_task_runs")}
     assert "ix_scheduled_task_event_receipts_age" in {
         index["name"] for index in inspector.get_indexes("scheduled_task_event_receipts")
     }
     with engine.connect() as conn:
         assert conn.execute(sa.select(tasks.c.id, tasks.c.rrule)).all() == [(b"a" * 16, None)]
+        assert conn.execute(sa.select(runs.c.id)).scalars().all() == [b"r" * 16]
 
 
 @pytest.mark.parametrize("dispatch_migration_engine", [_WORKFLOW_ID_REVISION], indirect=True)
