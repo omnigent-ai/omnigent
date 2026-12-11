@@ -2,5 +2,12 @@
 /omnigent/db/migrations/ @Edwinhe03 @aravind-segu @dbczumar @bbqiu @aarondav
 /omnigent/db/alembic.ini @Edwinhe03 @aravind-segu @dbczumar @bbqiu @aarondav
 
+# The database guide and the schema check that enforces it, including its baseline of
+# grandfathered cases, need the same review, so a PR cannot relax the rules it is held to.
+/docs/DATABASE_BEST_PRACTICES.md @Edwinhe03 @aravind-segu @dbczumar @bbqiu @aarondav
+/dev/lint/lint_db_schema.py @Edwinhe03 @aravind-segu @dbczumar @bbqiu @aarondav
+/dev/lint/db_schema_baseline.json @Edwinhe03 @aravind-segu @dbczumar @bbqiu @aarondav
+/tests/dev/lint/test_lint_db_schema.py @Edwinhe03 @aravind-segu @dbczumar @bbqiu @aarondav
+
 # Keep changes to the approval policy subject to the same review.
 /.github/CODEOWNERS @Edwinhe03 @aravind-segu @dbczumar @bbqiu @aarondav
