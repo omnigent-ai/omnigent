@@ -64,6 +64,7 @@ from omnigent.errors import (
     ErrorCode,
     ErrorImpact,
     ErrorPhase,
+    HostSelectionError,
     OmnigentError,
     RateLimitedError,
     WrongReplicaError,
@@ -4152,11 +4153,12 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error = (
-            _wrong_replica_error_body(request, exc)
-            if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
-        )
+        if isinstance(exc, WrongReplicaError):
+            error = _wrong_replica_error_body(request, exc)
+        elif isinstance(exc, HostSelectionError):
+            error = {"code": exc.code, "message": exc.message, "hosts": exc.hosts}
+        else:
+            error = {"code": exc.code, "message": exc.message}
         # A rate limit says when to retry, as the server's own 429s do. It relays a
         # limit that work for this request hit, not a server budget, so it names no
         # ``error.limit``.

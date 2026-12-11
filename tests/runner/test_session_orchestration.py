@@ -1539,6 +1539,7 @@ async def test_explicit_host_create_preserves_worktree_and_project(
     "arguments",
     [
         {"placement": "host"},
+        {"placement": "host", "host_id": "   ", "workspace": "/repo"},
         {"placement": "same_host", "host_id": "host"},
         {"workspace": "/repo"},
         {"placement": "host", "host_id": "host", "workspace": "/repo", "git": {}},
@@ -1903,3 +1904,106 @@ async def test_pr_link_tool_answers_with_a_short_summary(answer: dict[str, objec
     }
     assert json.loads(unlinked) == {"unlinked": _OTHER_PR, "linked_count": 2}
     assert len(linked) < 200
+
+
+@pytest.mark.asyncio
+async def test_host_create_omitted_host_defaults_and_surfaces_host_selection_errors():
+    """Omitting host_id on placement='host' sends no host override, and host errors keep hosts."""
+    from omnigent.session_host import get_session_host, set_session_host
+    from omnigent.tools.builtins.spawn import SysSessionCreateTool
+
+    schema = SysSessionCreateTool().get_schema()["function"]
+    assert "default" in schema["parameters"]["properties"]["host_id"]["description"].lower()
+
+    requests: list[httpx.Request] = []
+    resolved_host = uuid4().hex
+    created_session = uuid4().hex
+    owned_hosts = [
+        {
+            "id": resolved_host,
+            "name": "macbook-pro",
+            "online": True,
+            "harnesses": {"claude-sdk": True, "codex": True, "cursor": "binary-missing"},
+        },
+        {
+            "id": uuid4().hex,
+            "name": "linux-worker-with-a-very-long-descriptive-hostname",
+            "online": False,
+            "harnesses": {"codex": True},
+        },
+    ]
+
+    mode = "ok"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"scripted_sessions": True})
+        if mode == "ok":
+            return httpx.Response(201, json={"id": created_session, "host_id": resolved_host})
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "invalid_input",
+                    "message": "Unknown host_id 'nope'; choose one of your owned hosts",
+                    "hosts": owned_hosts,
+                }
+            },
+        )
+
+    set_session_host(created_session, None)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://server"
+        ) as client:
+            created = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(
+                        {
+                            "agent_id": "worker",
+                            "placement": "host",
+                            "workspace": "/repos/example",
+                            "git": {"branch_name": "review"},
+                        }
+                    ),
+                    server_client=client,
+                    conversation_id="manager",
+                )
+            )
+            mode = "host_error"
+            failed = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(
+                        {
+                            "agent_id": "worker",
+                            "placement": "host",
+                            "host_id": "nope",
+                            "workspace": "/repos/example",
+                        }
+                    ),
+                    server_client=client,
+                    conversation_id="manager",
+                )
+            )
+
+        posts = [r for r in requests if r.method == "POST"]
+        assert len(posts) == 2
+        assert posts[0].url.path == "/v1/sessions/orchestrated/host"
+        first_body = json.loads(posts[0].content)
+        assert "host_id" not in first_body
+        assert first_body["workspace"] == "/repos/example"
+        assert first_body["git"] == {"branch_name": "review"}
+        assert "omnigent_host_id" not in posts[0].extensions
+        assert created["conversation_id"] == created_session
+        assert get_session_host(created_session) == resolved_host
+
+        assert failed == {
+            "error": "Unknown host_id 'nope'; choose one of your owned hosts",
+            "hosts": owned_hosts,
+        }
+        assert len(json.dumps(failed)) > 200
+    finally:
+        set_session_host(created_session, None)

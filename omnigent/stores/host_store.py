@@ -921,6 +921,43 @@ class HostStore:
             )
             return [_row_to_host(row) for row in rows]
 
+    def list_owned_external_hosts(
+        self,
+        user_id: str,
+        *,
+        limit: int = 50,
+    ) -> list[Host]:
+        """Return a bounded list of active, non-sandbox hosts owned by *user_id*.
+
+        Traverses ``uq_hosts_workspace_user_id_name`` in ascending ``name`` order
+        with an explicit ``LIMIT`` and no unindexed residual predicates so scanned
+        rows stay ``O(limit)``. Deleted tombstones and server-managed sandbox rows
+        are filtered in Python from that bounded slice.
+
+        :param user_id: Owner user ID, e.g. ``"alice@example.com"``.
+        :param limit: Maximum host rows examined, e.g. ``50``.
+        :returns: Active external :class:`Host` records from that bounded window.
+        """
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        with self._session("list_owned_external_hosts") as session:
+            stmt = (
+                select(SqlHost)
+                .with_hint(SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", "mysql")
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.user_id == user_id,
+                )
+                .order_by(SqlHost.name.asc())
+                .limit(limit)
+            )
+            rows = session.execute(stmt).scalars().all()
+            return [
+                _row_to_host(row)
+                for row in rows
+                if row.deleted_at is None and row.sandbox_provider is None
+            ]
+
     def list_current_managed_sandbox_hosts_page(
         self,
         *,
