@@ -1,7 +1,7 @@
 // Rules deep links must survive navigation and provide usable clipboard feedback.
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { Toaster, toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
 import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
@@ -30,7 +30,18 @@ afterEach(() => {
 
 function Location() {
   const location = useLocation();
-  return <output data-testid="location">{location.pathname + location.search}</output>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <output data-testid="location">{location.pathname + location.search}</output>
+      <button type="button" onClick={() => void navigate(-1)}>
+        Back once
+      </button>
+      <button type="button" onClick={() => void navigate(1)}>
+        Forward once
+      </button>
+    </>
+  );
 }
 
 function renderRules(
@@ -43,17 +54,53 @@ function renderRules(
     pages: [{ data: [], next_cursor: null }],
     pageParams: [null],
   });
+  client.setQueryData(factoryKeys.identities(projectId), {
+    data: [
+      {
+        id: "orchestrator",
+        name: "Lead",
+        is_lead: true,
+        instructions: "Coordinate this project.",
+        agent_id: null,
+        session_overrides: {},
+        active_session_id: null,
+        created_by_session_id: null,
+        router: true,
+        reviewer: false,
+        retired: null,
+      },
+      {
+        id: "reviewer",
+        name: "Reviewer",
+        is_lead: false,
+        instructions: "Review changes.",
+        agent_id: null,
+        session_overrides: {},
+        active_session_id: null,
+        created_by_session_id: null,
+        router: false,
+        reviewer: true,
+        retired: null,
+      },
+    ],
+    next_cursor: null,
+    router_identity_id: "orchestrator",
+    reviewer_identity_id: "reviewer",
+    reviewer_identity_ids: ["reviewer"],
+  });
   const tree = (current: Partial<FactorySettings>) => (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[`${projectPath}?tab=rules&${search}`]}>
         <FactoryProjectRules
           projectId={projectId}
+          projectName="Example"
           settings={{ ...settings, permission_level: permissionLevel, ...current }}
           active
+          viewActive
           owner={false}
+          reviewWorkflow
           onMandate={() => undefined}
           onShare={() => undefined}
-          onTeam={() => undefined}
         />
         <Location />
         <Toaster />
@@ -493,6 +540,51 @@ it("opens legacy Project tools links as Advanced and preserves query parameters"
     chat: "chat-1",
     filter: "needs review",
   });
+});
+
+// The Team editor is a normal Rules section: its role selection is history-backed while
+// project and unrelated query state survive each selection.
+it("opens Agent teams at a direct member URL and restores selections with history", async () => {
+  renderRules(
+    "rules_section=team&team_member=reviewer&section=insights&projectId=project-rules&filter=needs+review",
+  );
+  expect(screen.getByRole("link", { name: "Agent teams" })).toHaveAttribute("aria-current", "page");
+  const heading = screen.getByRole("heading", { name: "Agent teams" });
+  expect(heading).toBeVisible();
+  expect(heading).not.toHaveFocus();
+  expect(await screen.findByRole("heading", { name: "Reviewer" })).toBeVisible();
+
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Team" })).getByRole("button", {
+      name: "Routing",
+    }),
+  );
+  expect(screen.getByRole("heading", { name: "Routing" })).toBeVisible();
+  let url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({
+    tab: "rules",
+    rules_section: "team",
+    team_member: "routing",
+    section: "insights",
+    projectId: "project-rules",
+    filter: "needs review",
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Back once" }));
+  expect(await screen.findByRole("heading", { name: "Reviewer" })).toBeVisible();
+  url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
+  expect(url.searchParams.get("team_member")).toBe("reviewer");
+  fireEvent.click(screen.getByRole("button", { name: "Forward once" }));
+  expect(await screen.findByRole("heading", { name: "Routing" })).toBeVisible();
+});
+
+it("focuses Routing when a read-only user opens Agent teams from the overview", async () => {
+  renderRules("rules_section=approvals", LEVEL_READ);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Team" }));
+  expect(await screen.findByRole("heading", { name: "Routing" })).toHaveFocus();
+  expect(screen.getByTestId("location")).toHaveTextContent(
+    "tab=rules&rules_section=team&team_member=routing",
+  );
 });
 
 // When both clipboard paths fail, keep the recovery URL instead of claiming success.

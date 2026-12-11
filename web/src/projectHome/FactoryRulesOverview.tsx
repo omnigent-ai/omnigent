@@ -24,7 +24,7 @@ import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
-export type RulesSectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
+export type RulesSectionKey = "mandate" | "stages" | "approvals" | "team" | "people" | "advanced";
 
 const signOffs = [
   { name: "Review", label: "approved" },
@@ -113,7 +113,7 @@ export function FactoryRulesOverview({
   const manage = settings.permission_level >= LEVEL_MANAGE;
   const pendingProposals = usePendingMandateProposals(
     projectId,
-    manage,
+    manage && !refusal.data,
     settings.beta_available === true,
   );
   // Observe Team's cache without changing its query function or starting a read.

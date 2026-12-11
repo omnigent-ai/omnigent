@@ -429,7 +429,7 @@ function renderOptIn(factory: boolean) {
 }
 
 /**
- * Opens the Team on the Lead through the rail's Team panel, opening the panel unless it's
+ * Opens Agent teams on the Lead through the rail's Team panel, opening the panel unless it's
  * already open; most tests read its settings, so this unfolds them too.
  */
 async function openTeam({ unfold = true }: { unfold?: boolean } = {}) {
@@ -437,7 +437,8 @@ async function openTeam({ unfold = true }: { unfold?: boolean } = {}) {
     fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
   const panel = await screen.findByRole("tabpanel", { name: "Team" });
   fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
-  const dialog = await screen.findByTestId("factory-team-dialog");
+  const editor = await screen.findByTestId("factory-team-editor");
+  const dialog = editor.closest<HTMLElement>('[role="dialog"]') ?? editor;
   await within(dialog).findByRole("navigation", { name: "Team" });
   if (unfold) unfoldSettings(dialog);
   return dialog;
@@ -1371,7 +1372,7 @@ describe("the Factory Team", () => {
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     await within(panel).findByText("Couldn’t load this project’s team.");
     expect(within(panel).queryByRole("list", { name: "Team members" })).toBeNull();
-    // Edit team opens the dialog before the roster loads, so the dialog's own load fails too.
+    // On an older server, Edit team opens the dialog before the roster loads, so it fails too.
     fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
     const dialog = await screen.findByTestId("factory-team-dialog");
     await within(dialog).findByText("Couldn’t load this project’s team.");
@@ -1380,10 +1381,29 @@ describe("the Factory Team", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
     await within(dialog).findByRole("navigation", { name: "Team" });
     expect(within(dialog).queryByRole("alert")).toBeNull();
-    // The roster the dialog loaded also fills the panel behind it.
+    // The dialog's shared roster also recovers the compact panel behind it.
     fireEvent.keyDown(dialog, { key: "Escape" });
     await within(panel).findByRole("list", { name: "Team members" });
     expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps legacy-dialog access denials retryable instead of refusing Rules", async () => {
+    serve({
+      owned: true,
+      override: (method, path) =>
+        method === "GET" && path === `${PROJECT}/identities`
+          ? [403, { error: { message: "Access refused" } }]
+          : undefined,
+    });
+    renderHome();
+    fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    await within(panel).findByText("Couldn’t load this project’s team.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
+    const dialog = await screen.findByTestId("factory-team-dialog");
+    expect(await within(dialog).findByText("Couldn’t load this project’s team.")).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Try again" })).toBeVisible();
+    expect(within(dialog).queryByText(/Rules are unavailable/)).toBeNull();
   });
 
   it("keeps a newly created role available when refreshing the team fails", async () => {

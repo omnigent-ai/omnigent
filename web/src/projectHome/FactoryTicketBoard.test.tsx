@@ -3219,8 +3219,8 @@ describe("Factory Summary navigation", () => {
   });
 
   it("keeps Rules focus and scroll across ticket, Files and Team navigation", async () => {
-    serveNavigation(true);
-    renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
+    const recorded = serveNavigation(true);
+    const client = renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
       factoryAvailable: true,
     });
     await screen.findByRole("navigation", { name: "Project views" });
@@ -3250,9 +3250,13 @@ describe("Factory Summary navigation", () => {
         name: "Open Team",
       }),
     );
-    const team = await screen.findByRole("dialog", { name: "Team" });
-    fireEvent.keyDown(team, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Routing" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
+    const identityReads = recorded.filter(({ path }) => path.endsWith("/identities")).length;
+    fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+    expect(recorded.filter(({ path }) => path.endsWith("/identities"))).toHaveLength(identityReads);
   });
 
   it("keeps the phone lane scroll while Summary hides the mounted board", async () => {
@@ -5715,6 +5719,7 @@ describe("Factory project tools", () => {
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       override: serveRoster(
         rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
         rosterIdentity({ id: "reviewer", name: "Reviewer" }),
@@ -5790,20 +5795,54 @@ describe("Factory project tools", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     panel = await screen.findByRole("tabpanel", { name: "Team" });
     members = within(panel).getByRole("list", { name: "Team members" });
+    // A member with no session opens at that member in Rules → Agent teams.
+    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
+    const reviewer = await screen.findByTestId("factory-team-editor");
+    expect(screen.getByRole("heading", { name: "Agent teams" })).toHaveFocus();
+    expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "tab=rules&rules_section=team&team_member=reviewer",
+    );
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByText("Back once", {
+        selector: "button",
+      }),
+    );
+    panel = await screen.findByRole("tabpanel", { name: "Team" });
     // Edit team sits in the panel's header, beside its title and close button.
     const editTeam = within(panel).getByRole("button", { name: "Edit team" });
     expect(within(panel).getByRole("heading", { name: "Team" }).parentElement).toContainElement(
       editTeam,
     );
     fireEvent.click(editTeam);
-    const lead = await screen.findByRole("dialog", { name: "Team" });
+    const lead = await screen.findByTestId("factory-team-editor");
     expect(await within(lead).findByRole("textbox", { name: "Charter" })).toBeInTheDocument();
-    fireEvent.keyDown(lead, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
-    // A member with no session opens in the Team dialog, where it can be started.
-    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
-    const reviewer = await screen.findByRole("dialog", { name: "Team" });
-    expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("team_member=");
+  });
+
+  it("reveals Agent teams when a phone ticket was behind the Team tool", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(),
+    });
+    try {
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`, {
+        factoryAvailable: true,
+      });
+      const panel = await screen.findByRole("tabpanel", { name: "Team" });
+      fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
+      expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+      const location = screen.getByTestId("location");
+      expect(location).toHaveTextContent("tab=rules&rules_section=team");
+      expect(location).not.toHaveTextContent("ticket=");
+      expect(location).not.toHaveTextContent("tool=team");
+    } finally {
+      viewport.phone = false;
+    }
   });
 
   it("keeps keyboard focus on a Team session opened beside a ticket", async () => {
@@ -5850,7 +5889,7 @@ describe("Factory project tools", () => {
     };
   }
 
-  /** Chooses the Reviewer in the Team dialog *dialog*, then closes it. */
+  /** Chooses the Reviewer in Agent teams, then returns to the Team panel. */
   async function chooseReviewer(dialog: HTMLElement, written: () => string[] | undefined) {
     fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: "Add reviewer" }), {
       button: 0,
@@ -5858,8 +5897,12 @@ describe("Factory project tools", () => {
     });
     fireEvent.click(await screen.findByRole("option", { name: "Reviewer" }));
     await waitFor(() => expect(written()).toEqual(["reviewer"]));
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByText("Back once", {
+        selector: "button",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByTestId("factory-team-editor")).toBeNull());
   }
 
   // Choosing through the standard menu must clear the board’s missing-reviewer warning.
@@ -5868,6 +5911,7 @@ describe("Factory project tools", () => {
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       extraSettings: () => ({ review_stage: "open" }),
       override: reviewers.override,
     });
@@ -5882,15 +5926,16 @@ describe("Factory project tools", () => {
       "No reviewer set. Reviews won’t be handed off until you pick a reviewer.",
     );
     fireEvent.click(within(setup).getByRole("button", { name: "Choose reviewer" }));
-    // The Team dialog opens on Routing, at the reviewer picker.
-    const dialog = await screen.findByRole("dialog", { name: "Team" });
+    // Agent teams opens on Routing, at the reviewer picker.
+    const dialog = await screen.findByTestId("factory-team-editor");
     await waitFor(() =>
       expect(within(dialog).getByRole("combobox", { name: "Add reviewer" })).toHaveFocus(),
     );
     await chooseReviewer(dialog, reviewers.written);
     expect(await within(rail).findByRole("tab", { name: "Team" })).toBeInTheDocument();
     expect(within(rail).queryByTestId("attention-dot")).toBeNull();
-    expect(within(panel).queryByRole("region", { name: "Needs attention" })).toBeNull();
+    const returnedPanel = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(within(returnedPanel).queryByRole("region", { name: "Needs attention" })).toBeNull();
   });
 
   it.each([
@@ -5946,6 +5991,7 @@ describe("Factory project tools", () => {
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       extraSettings: () => ({ review_stage: "open" }),
       override: reviewers.override,
     });
@@ -5961,7 +6007,7 @@ describe("Factory project tools", () => {
     fireEvent.click(team);
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     fireEvent.click(await within(panel).findByRole("button", { name: "Choose reviewer" }));
-    await chooseReviewer(await screen.findByRole("dialog", { name: "Team" }), reviewers.written);
+    await chooseReviewer(await screen.findByTestId("factory-team-editor"), reviewers.written);
     const cleared = await screen.findByRole("button", { name: "Project actions for Payments" });
     expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(cleared, { button: 0 });
@@ -5969,7 +6015,7 @@ describe("Factory project tools", () => {
     expect(within(item).queryByTestId("attention-dot")).toBeNull();
   });
 
-  it("opens the Team dialog from Rules' Edit team and routing, with no Team button in the header", async () => {
+  it("opens Agent teams from Rules' Edit team and routing, with no Team button in the header", async () => {
     serve({
       owned: true,
       level: LEVEL_MANAGE,
@@ -5985,7 +6031,9 @@ describe("Factory project tools", () => {
       }),
     );
     fireEvent.click(await within(rules).findByRole("button", { name: "Edit team and routing" }));
-    expect(await screen.findByRole("dialog", { name: "Team" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Routing" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
   });
 
   it("doesn't read or mark a ticket's activity while a phone's tool covers it", async () => {
@@ -11125,14 +11173,13 @@ describe("Rules contents", () => {
       expect(within(rules).queryByText(mandate)).toBeNull();
       expect(within(rules).queryByText("Synthetic helper")).toBeNull();
       if (manager) expect(within(rules).queryByText(/second@example.test/)).toBeNull();
-      if (!manager) {
-        fireEvent.keyDown(await screen.findByRole("dialog", { name: "Team" }), { key: "Escape" });
-        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      }
       const count = recorded.length;
+      select("Agent teams");
+      expect(await within(rules).findByText(/Rules are unavailable/)).toBeVisible();
+      expect(within(rules).queryByText("Synthetic helper")).toBeNull();
       select("Advanced");
       select("Mandate");
-      expect(recorded.length).toBe(count);
+      expect(recorded.slice(count)).toEqual([]);
     } else if ("sharesDenial" in row) {
       sharesRefused = true;
       await act(() => client.invalidateQueries({ queryKey: factorySharesKey(PROJECT_ID) }));
