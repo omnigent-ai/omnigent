@@ -297,6 +297,24 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
     return f"{detail}."
 
 
+async def _json_object_body(request: Request) -> dict[str, Any]:
+    """Read a request body that must be a JSON object, refusing anything else.
+
+    :param request: The incoming request.
+    :returns: The parsed object.
+    :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
+    """
+    try:
+        body = await request.json()
+    except (ValueError, RecursionError) as exc:  # ValueError: invalid JSON or text encoding
+        raise HTTPException(
+            status_code=400, detail=f"Request body must be a JSON object: {exc}"
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    return body
+
+
 def register_resources_routes(
     router: APIRouter,
     *,
@@ -3778,7 +3796,7 @@ def register_resources_routes(
         :param request: JSON body with ``content``.
         :returns: Write result.
         """
-        body = await request.json()
+        body = await _json_object_body(request)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(
@@ -3811,7 +3829,7 @@ def register_resources_routes(
         :param request: JSON body with ``old_text`` and ``new_text``.
         :returns: Edit result.
         """
-        body = await request.json()
+        body = await _json_object_body(request)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(

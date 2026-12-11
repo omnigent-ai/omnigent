@@ -5766,6 +5766,50 @@ async def test_filesystem_edit_proxies_to_runner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH"])
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        (b"", "Request body must be a JSON object: Expecting value"),
+        (b"not json", "Request body must be a JSON object: Expecting value"),
+        (b"\xc3\x28", "Request body must be a JSON object: 'utf-8' codec can't decode"),
+        (b"[" * 100_000 + b"]" * 100_000, "Request body must be a JSON object: maximum"),
+        (b"null", "Request body must be a JSON object."),
+        (b"[]", "Request body must be a JSON object."),
+        (b'"text"', "Request body must be a JSON object."),
+        (b"123", "Request body must be a JSON object."),
+    ],
+    ids=[
+        "empty",
+        "not_json",
+        "invalid_utf8",
+        "too_deep",
+        "null",
+        "empty_list",
+        "string",
+        "number",
+    ],
+)
+async def test_file_write_and_edit_refuse_a_body_that_is_not_a_json_object(
+    client: httpx.AsyncClient, method: str, body: bytes, detail: str
+) -> None:
+    """A write or edit whose body isn't a JSON object gets a 400 and never reaches the runner."""
+    fake_runner = _FakeRunnerClient(payload=_fs_edit_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.request(
+        method,
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/hello.txt",
+        content=body,
+        headers={"content-type": "application/json"},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"].startswith(detail), resp.text
+    assert fake_runner.calls == []
+
+
+@pytest.mark.asyncio
 async def test_filesystem_delete_proxies_to_runner(
     client: httpx.AsyncClient,
 ) -> None:
