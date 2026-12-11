@@ -26,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from dev.lint import (
+    lint_db_schema,
     lint_floating_runner_image,
     lint_plane_imports,
     lint_server_call_retry,
@@ -87,6 +88,11 @@ RULES: list[Rule] = [
         name=lint_server_call_retry.RULE_NAME,
         check=lint_server_call_retry.check,
         hint=lint_server_call_retry.HINT,
+    ),
+    Rule(
+        name=lint_db_schema.RULE_NAME,
+        check=lint_db_schema.check,
+        hint=lint_db_schema.HINT,
     ),
 ]
 
