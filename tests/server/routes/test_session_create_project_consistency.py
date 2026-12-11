@@ -193,6 +193,75 @@ async def test_full_session_family_reuses_archived_workers(
         assert {oldest, newer} <= {row["id"] for row in archive.json()["data"]}
 
 
+@pytest.mark.parametrize("precheck", [True, False], ids=["precheck", "join-only"])
+async def test_full_session_family_refusal_with_and_without_the_precheck(
+    project_create_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+    db_uri: str,
+    precheck: bool,
+) -> None:
+    # With the precheck a full family is refused before anything is stored; without it
+    # the create runs no precheck query and is refused by the family join, as before.
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+    from tests._helpers.statements import is_write_statement
+
+    project_create_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "sibling_room_precheck" if precheck else "-sibling_room_precheck"}
+    )
+    client = project_create_client
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": CUSTOM_AGENT_ID}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    source_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation(agent_id=CUSTOM_AGENT_ID)
+        store.add_new_sibling(source_id, worker.id, user_id=ALICE)
+    family = {member.id for member in store.get_session_family(source_id)}
+    executed: list[tuple[str, str | None]] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        executed.append((statement, current_query_name()))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        refused = await client.post(
+            "/v1/sessions",
+            json={"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": source_id},
+            headers=_headers(),
+        )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["message"].startswith("Session family full")
+    assert {member.id for member in store.get_session_family(source_id)} == family
+    precheck_reads = [
+        name
+        for _, name in executed
+        if name and name.rsplit(".", 1)[-1] in {"count_sibling_family", "check_sibling_room"}
+    ]
+    writes = [statement for statement, _ in executed if is_write_statement(statement)]
+    if precheck:
+        assert precheck_reads
+        # Only the family lock row is upserted, in the check's rolled-back transaction.
+        stored = [
+            w for w in writes if not w.lstrip().upper().startswith("INSERT INTO PREFERENCES")
+        ]
+        assert not stored, stored
+    else:
+        assert not precheck_reads, precheck_reads
+        # The join refuses after the insert, and the create's undo deletes the session.
+        assert any(statement.lstrip().upper().startswith("INSERT") for statement in writes)
+
+
 async def test_explicit_values_are_not_overridden(
     project_create_client: httpx.AsyncClient,
 ) -> None:

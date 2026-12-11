@@ -170,6 +170,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
+from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
@@ -14771,7 +14772,9 @@ async def _create_session_from_existing_agent(
                 "harness_override": harness_override,
             }
         )
-        if body.sibling_source_id is not None:
+        if body.sibling_source_id is not None and request.app.state.feature_flags.enabled(
+            Feature.SIBLING_ROOM_PRECHECK
+        ):
             # A full family refuses the sibling before anything is stored. Joining it
             # below still decides under the family lock.
             await asyncio.to_thread(conversation_store.check_sibling_room, body.sibling_source_id)

@@ -18,7 +18,12 @@ nested under it), then the lead's agent alternates two refused creates in one tu
 The server times each request itself (the duration its access log records). The budget is
 the ratio of the target's median to the control's: host load moves both alike. The refusal
 must carry the family-full error, and the family and the session count must not change.
-Last, with one slot left, two concurrent creates must leave the family at its cap.
+Before that, with one slot left, two concurrent creates must leave the family at its cap.
+
+The check is behind ``sibling_room_precheck``, which follows ``serving_capacity``. The test
+turns on ``serving_capacity``, a flag every branch knows, so the same test runs everywhere.
+A second lead first times successful creates into a family with room against the same
+control; their ratio is reported for comparing branches, not asserted.
 
 The timing assertion runs only in the latency lane (``OMNIGENT_LATENCY_BUDGETS=1``). Set
 ``OMNIGENT_TEST_DB_URI`` to a MySQL or PostgreSQL server to run on a durable database::
@@ -58,6 +63,9 @@ _SERVER_DB = os.environ.get("OMNIGENT_TEST_DB_URI", "")
 # Refused creates per side, after warmup pairs that are not timed.
 _WARMUP_PAIRS = 2
 _PAIRS = 12
+# Successful creates per side, after warmup pairs, on the second lead.
+_CREATED_WARMUP_PAIRS = 1
+_CREATED_PAIRS = 6
 # Maximum median target/control server-time ratio. Set from base and fixed runs of this
 # test (the PR that added it records the calibration); identical on every branch.
 _FULL_FAMILY_TO_CONTROL_BUDGET = 2.5
@@ -194,7 +202,12 @@ def test_full_family_create_is_refused_before_it_is_stored(
         server_runner(
             tmp_path / "stack",
             server_cwd=_REPO,
-            server_env={**env, "OMNIGENT_CONFIG_HOME": str(config)},
+            # Turns on sibling_room_precheck, which follows it.
+            server_env={
+                **env,
+                "OMNIGENT_CONFIG_HOME": str(config),
+                "OMNIGENT_FEATURES": "serving_capacity",
+            },
             base_env=base_env,
             database_uri=database_uri,
         ) as stack,
@@ -222,41 +235,33 @@ def test_full_family_create_is_refused_before_it_is_stored(
                 },
                 "skills_filter": "none",
             }
-            workspace = tmp_path / "lead-ws"
-            workspace.mkdir()
-            created = post_session_bundle(
-                client.post,
-                "/v1/sessions",
-                bundle_files({"agent.yaml": yaml.safe_dump(spec).encode()}),
-                metadata={"title": "Lead", "host_id": host_id, "workspace": str(workspace)},
-            )
-            created.raise_for_status()
-            lead = created.json()["session_id"]
-            agent_id = client.get(f"/v1/sessions/{lead}").json()["agent_id"]
 
-            def lead_runner_online() -> bool:
-                runner_id = client.get(f"/v1/sessions/{lead}").json().get("runner_id")
-                if not runner_id:
-                    return False
-                status = client.get(f"/v1/runners/{runner_id}/status")
-                return status.status_code == 200 and status.json().get("online") is True
+            def start_lead(title: str) -> tuple[str, str]:
+                workspace = tmp_path / f"{title.lower()}-ws"
+                workspace.mkdir()
+                created = post_session_bundle(
+                    client.post,
+                    "/v1/sessions",
+                    bundle_files({"agent.yaml": yaml.safe_dump(spec).encode()}),
+                    metadata={"title": title, "host_id": host_id, "workspace": str(workspace)},
+                )
+                created.raise_for_status()
+                session_id = created.json()["session_id"]
 
-            poll_until(lead_runner_online, timeout_s=120)
+                def runner_online() -> bool:
+                    runner_id = client.get(f"/v1/sessions/{session_id}").json().get("runner_id")
+                    if not runner_id:
+                        return False
+                    status = client.get(f"/v1/runners/{runner_id}/status")
+                    return status.status_code == 200 and status.json().get("online") is True
 
-            # Leave the lead's family one slot short of its cap, through the public API:
-            # imported sessions nested under the lead.
-            members = [
-                _import_session(client, f"{run}-{i}")
-                for i in range(MAX_SESSION_FAMILY_MEMBERS - 2)
-            ]
-            for member in members:
-                _nest(client, member, lead)
-            family_id = client.get(f"/v1/sessions/{lead}").json()["family"]["id"]
-            assert _family_members(client, family_id) == {lead, *members}
-            sessions_before = {row["id"] for row in _sessions(client)}
+                poll_until(runner_online, timeout_s=120)
+                return session_id, client.get(f"/v1/sessions/{session_id}").json()["agent_id"]
 
-            def turn(label: str, calls: list[dict], *, concurrent: bool = False) -> list[str]:
-                """Run one lead turn making *calls*; return their tool results in order.
+            def turn(
+                session_id: str, label: str, calls: list[dict], *, concurrent: bool = False
+            ) -> list[str]:
+                """Run one turn of *session_id* making *calls*; return their tool results in order.
 
                 Sequential calls are one model response each. Concurrent calls share one
                 response, and the harness runs them at the same time.
@@ -281,12 +286,65 @@ def test_full_family_create_is_refused_before_it_is_stored(
                     match=ask,
                     required_tools=["sys_session_create"],
                 )
-                send_user_text(client, session_id=lead, text=ask)
-                poll_until(lambda: done in _transcript(client, lead), timeout_s=300)
+                send_user_text(client, session_id=session_id, text=ask)
+                poll_until(lambda: done in _transcript(client, session_id), timeout_s=300)
                 requests = get_mock_requests(mock)
                 return [
                     captured_tool_result(requests, f"{run}-{label}-{i}") for i in range(len(calls))
                 ]
+
+            def interleaved(pairs: int) -> list[str]:
+                order: list[str] = []
+                for pair in range(pairs):
+                    order += ["control", "target"] if pair % 2 == 0 else ["target", "control"]
+                return order
+
+            # Successful creates into a family with room, timed against the control.
+            happy, happy_agent = start_lead("Happy")
+            happy_create = {"agent_id": happy_agent, "placement": "same_host", "title": "w"}
+            happy_order = interleaved(_CREATED_WARMUP_PAIRS + _CREATED_PAIRS)
+            logged_before = len(_orchestrated_requests(stack.server_home))
+            happy_results = turn(
+                happy,
+                "created",
+                [
+                    happy_create
+                    if kind == "target"
+                    else {**happy_create, "reasoning_effort": "ludicrous"}
+                    for kind in happy_order
+                ],
+            )
+            happy_logged = _orchestrated_requests(stack.server_home)[logged_before:]
+            assert [status for status, _ in happy_logged] == [
+                201 if kind == "target" else 400 for kind in happy_order
+            ], happy_logged
+            happy_sessions = [
+                json.loads(result)["conversation_id"]
+                for kind, result in zip(happy_order, happy_results, strict=True)
+                if kind == "target"
+            ]
+            for session_id in happy_sessions:
+                deleted = client.delete(f"/v1/sessions/{session_id}")
+                assert deleted.status_code == 200, deleted.text
+            happy_timed = list(zip(happy_order, happy_logged, strict=True))[
+                2 * _CREATED_WARMUP_PAIRS :
+            ]
+            created_ms = [ms for kind, (_, ms) in happy_timed if kind == "target"]
+            created_control_ms = [ms for kind, (_, ms) in happy_timed if kind == "control"]
+
+            lead, agent_id = start_lead("Lead")
+
+            # Leave the lead's family one slot short of its cap, through the public API:
+            # imported sessions nested under the lead.
+            members = [
+                _import_session(client, f"{run}-{i}")
+                for i in range(MAX_SESSION_FAMILY_MEMBERS - 2)
+            ]
+            for member in members:
+                _nest(client, member, lead)
+            family_id = client.get(f"/v1/sessions/{lead}").json()["family"]["id"]
+            assert _family_members(client, family_id) == {lead, *members}
+            sessions_before = {row["id"] for row in _sessions(client)}
 
             target = {"agent_id": agent_id, "placement": "same_host", "title": "worker"}
             control = {**target, "reasoning_effort": "ludicrous"}
@@ -294,6 +352,7 @@ def test_full_family_create_is_refused_before_it_is_stored(
             # Two concurrent creates for the last slot: one joins, one is refused, and the
             # family ends at its cap.
             raced = turn(
+                lead,
                 "race",
                 [{**target, "title": "racer-a"}, {**target, "title": "racer-b"}],
                 concurrent=True,
@@ -309,11 +368,11 @@ def test_full_family_create_is_refused_before_it_is_stored(
             assert {row["id"] for row in _sessions(client)} == sessions_full
 
             # The family is full: time refused creates against the control, interleaved.
-            order: list[str] = []
-            for pair in range(_WARMUP_PAIRS + _PAIRS):
-                order += ["control", "target"] if pair % 2 == 0 else ["target", "control"]
+            order = interleaved(_WARMUP_PAIRS + _PAIRS)
             logged_before = len(_orchestrated_requests(stack.server_home))
-            results = turn("timed", [target if kind == "target" else control for kind in order])
+            results = turn(
+                lead, "timed", [target if kind == "target" else control for kind in order]
+            )
             logged = _orchestrated_requests(stack.server_home)[logged_before:]
 
             # Every refusal is the route's own: the family-full error, or the control's.
@@ -343,6 +402,13 @@ def test_full_family_create_is_refused_before_it_is_stored(
                         "control_median_ms": statistics.median(control_ms),
                         "ratio": round(ratio, 3),
                         "budget": _FULL_FAMILY_TO_CONTROL_BUDGET,
+                        "created_ms": created_ms,
+                        "created_control_ms": created_control_ms,
+                        "created_median_ms": statistics.median(created_ms),
+                        "created_to_control": round(
+                            statistics.median(created_ms) / statistics.median(created_control_ms),
+                            3,
+                        ),
                         "database": "sqlite"
                         if database_uri is None
                         else database_uri.split(":")[0],

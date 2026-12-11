@@ -32,6 +32,7 @@ class Feature(StrEnum):
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
+    SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
@@ -197,6 +198,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.24.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SIBLING_ROOM_PRECHECK,
+        description=(
+            "Refuse a create into a full session family before storing the session, with "
+            "the error the family join gives"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
         feature=Feature.PEER_SESSION_MESSAGING,

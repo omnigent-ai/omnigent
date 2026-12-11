@@ -2458,18 +2458,21 @@ class SqlAlchemyConversationStore(ConversationStore):
         if source is None or source.family_id is None or source.archived:
             return
         family_id = source.family_id
+        # Admission counts the members, the source and the newcomer. A store may leave
+        # out stored members, never add any, so a family with at most cap - 2 stored
+        # members has room. The read stops one past that, on the family index.
+        room_bound = MAX_SESSION_FAMILY_MEMBERS - 2
         with self._session("count_sibling_family") as session:
-            stored = session.scalar(
-                select(func.count())
-                .select_from(SqlConversationMetadata)
+            stored = session.scalars(
+                select(SqlConversationMetadata.id)
                 .where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.family_id == family_id,
                 )
-            )
-        # Admission counts the members, the source and the newcomer. A store may leave
-        # out stored members, never add any, so a family with room by this count has it.
-        if (stored or 0) + 2 <= MAX_SESSION_FAMILY_MEMBERS:
+                .order_by(SqlConversationMetadata.id)
+                .limit(room_bound + 1)
+            ).all()
+        if len(stored) <= room_bound:
             return
 
         def full(session: Session) -> bool:
