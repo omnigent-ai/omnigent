@@ -12169,8 +12169,11 @@ def _ensure_runner_relay(
             runner_id,
             extra={"session_id": session_id},
         )
-    # A new binding is asked for its catalog at once, not after a failure hold the
-    # previous runner left.
+    # A new binding is asked for its catalog at once. Cancel the previous runner's
+    # catalog fetch, so its failure can't hold the new one off, and clear its hold.
+    previous_fetch = _model_options_inflight.pop(session_id, None)
+    if previous_fetch is not None:
+        previous_fetch.cancel()
     _model_options_failure_hold.pop(session_id, None)
     from omnigent.server.child_session_recovery import is_parent_owned_subagent
 

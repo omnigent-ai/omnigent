@@ -3176,13 +3176,15 @@ async def test_session_snapshot_holds_off_a_failed_model_options_fetch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("old_fetch", ["failed", "pending"])
 async def test_binding_a_new_runner_clears_the_model_options_hold(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, old_fetch: str
 ) -> None:
     """
     A runner that binds after the old one's relay already ended is asked at once.
 
-    The old runner's failed fetch left a hold, and the clock doesn't move.
+    The old runner's fetch either already failed and left a hold, or is still waiting
+    on the old runner and fails after the rebind. The clock doesn't move.
     """
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as _mod
@@ -3222,8 +3224,9 @@ async def test_binding_a_new_runner_clears_the_model_options_hold(
             await asyncio.Event().wait()
 
     class _Runner:
-        def __init__(self, *, healthy: bool) -> None:
+        def __init__(self, *, healthy: bool, gate: asyncio.Event | None = None) -> None:
             self.healthy = healthy
+            self.gate = gate
             self.model_option_calls = 0
 
         def stream(self, method: str, path: str, *, timeout: object) -> _StalledStream:
@@ -3233,6 +3236,8 @@ async def test_binding_a_new_runner_clears_the_model_options_hold(
             if not url.endswith("/model-options"):
                 return _FakeResponse({"status": "idle"})
             self.model_option_calls += 1
+            if self.gate is not None:
+                await self.gate.wait()
             if not self.healthy:
                 return _FakeResponse({"error": "refused"}, status_code=503)
             return _FakeResponse(
@@ -3266,11 +3271,17 @@ async def test_binding_a_new_runner_clears_the_model_options_hold(
             await asyncio.sleep(0)  # let the fetch's done callback clear it
         return [option.id for option in snap.model_options]
 
-    old = _Runner(healthy=False)
+    gate = asyncio.Event() if old_fetch == "pending" else None
+    old = _Runner(healthy=False, gate=gate)
     monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: old)
-    await snapshot()
+    if gate is None:
+        await snapshot()
+        assert _helpers._model_options_held(session_id)
+    else:
+        await _get_session_snapshot(conv_store, session_id)  # type: ignore[arg-type]
+        old_task = _mod._model_options_inflight[session_id]
+        await asyncio.sleep(0)  # the fetch is now waiting on the old runner
     assert old.model_option_calls == 1
-    assert _helpers._model_options_held(session_id)
 
     # No relay is left for the old runner; the replacement binds.
     replacement = _Runner(healthy=True)
@@ -3278,6 +3289,11 @@ async def test_binding_a_new_runner_clears_the_model_options_hold(
     handle = _mod._ensure_runner_relay(session_id, "runner-replacement", replacement)  # type: ignore[arg-type]
     assert handle is not None
     try:
+        if gate is not None:
+            # The old runner answers its fetch's 503 only after the rebind.
+            gate.set()
+            await asyncio.gather(old_task, return_exceptions=True)
+            await asyncio.sleep(0)
         await snapshot()
         assert replacement.model_option_calls == 1
         assert await snapshot() == ["gpt-5.4"]
