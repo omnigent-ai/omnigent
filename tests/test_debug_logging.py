@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -28,6 +30,13 @@ def _configured_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(dl.CLIENT_SECRET_ENV_VAR, "secret")
     monkeypatch.setenv(dl.WORKSPACE_URL_ENV_VAR, "https://ws.cloud.databricks.com/")
     monkeypatch.setenv(dl.ENDPOINT_ENV_VAR, _INSERT_URL)
+
+
+@pytest.fixture(autouse=True)
+def _linger_not_ended(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A server shutdown mark ends the linger for the rest of the process; start
+    # each test as a fresh process would.
+    monkeypatch.setattr(dl, "_linger_ended", False, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -1918,6 +1927,377 @@ def test_close_wakes_idle_worker_promptly() -> None:
     started = time.monotonic()
     sink.close(timeout=5.0)
     assert time.monotonic() - started < dl._FLUSH_INTERVAL_S / 2
+
+
+# ── batching linger ─────────────────────────────────────────────────────────
+
+# The longest a queued row may wait for company before its upload starts.
+_LINGER_BOUND_S = 0.25
+# A linger far longer than any close() timeout here: if close or the shutdown
+# drain ever waited one out, these tests would time out instead of passing.
+_LONG_LINGER_S = 30.0
+
+
+class _Recorder:
+    """A ``send`` that records each batch's messages and when it was sent."""
+
+    def __init__(self) -> None:
+        self.batches: list[tuple[float, list[str]]] = []
+        self.lock = threading.Lock()
+
+    def __call__(self, batch: list[dl.DebugLogRow]) -> None:
+        with self.lock:
+            self.batches.append((time.monotonic(), [str(row["message"]) for row in batch]))
+
+    def messages(self) -> list[str]:
+        with self.lock:
+            return [message for _, batch in self.batches for message in batch]
+
+    def wait_for(self, count: int, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while len(self.messages()) < count:
+            assert time.monotonic() < deadline, self.messages()
+            time.sleep(0.01)
+
+
+def test_rows_written_close_together_share_one_upload() -> None:
+    """Rows logged a few milliseconds apart are sent as one batch, not one each."""
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.linger_groups", sink)
+    try:
+        for i in range(4):
+            logger.info("row %d", i)
+            time.sleep(0.02)
+        recorder.wait_for(4)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert [batch for _, batch in recorder.batches] == [["row 0", "row 1", "row 2", "row 3"]]
+
+
+def test_a_row_waits_at_most_the_linger_before_upload() -> None:
+    """A steady trickle of rows still uploads each row within the linger bound."""
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.linger_bound", sink)
+    emitted: dict[str, float] = {}
+    try:
+        for i in range(12):
+            emitted[f"row {i}"] = time.monotonic()
+            logger.info("row %d", i)
+            time.sleep(0.1)
+        recorder.wait_for(12)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    waits = [sent - emitted[message] for sent, batch in recorder.batches for message in batch]
+    assert max(waits) <= _LINGER_BOUND_S + 0.2, waits
+    assert recorder.messages() == [f"row {i}" for i in range(12)]
+    assert len(recorder.batches) > 1, "a trickle must not wait for a full batch"
+
+
+def test_a_row_queued_behind_an_upload_waits_only_what_is_left_of_the_linger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The linger counts from when a batch's first row was logged, not when it was taken."""
+    monkeypatch.setattr(dl, "_BATCH_LINGER_S", 1.0, raising=False)
+    in_flight = threading.Event()
+    release = threading.Event()
+    recorder = _Recorder()
+
+    def send(batch: list[dl.DebugLogRow]) -> None:
+        if not in_flight.is_set():
+            in_flight.set()
+            release.wait(timeout=10.0)
+        recorder(batch)
+
+    sink = dl.DebugLogHandler("server", send)
+    logger = _sink_logger("test.debug_logging.linger_anchor", sink)
+    try:
+        logger.info("first")
+        assert in_flight.wait(timeout=5.0)
+        logger.info("queued behind the upload")
+        # By the time the upload ends, the queued row is older than the linger.
+        time.sleep(1.2)
+        released_at = time.monotonic()
+        release.set()
+        recorder.wait_for(2)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    sent_at, batch = recorder.batches[-1]
+    assert batch == ["queued behind the upload"]
+    assert sent_at - released_at < 0.5, sent_at - released_at
+
+
+def test_linger_deadline_counts_from_when_the_row_was_logged() -> None:
+    """The deadline is T after the row's client_time, clamped to [now, now + T]."""
+    linger = 0.25
+    now_wall = time.time()
+
+    def left(age_s: float) -> float:
+        row = {"client_time": int((now_wall - age_s) * 1_000_000)}
+        return dl._linger_deadline(row, linger) - time.monotonic()
+
+    assert 0.15 <= left(0.05) <= 0.2 + 0.01
+    assert left(1.0) <= 0.01, "a row older than the linger goes out at once"
+    assert linger - 0.01 <= left(-60.0) <= linger + 0.01, "a clock step back waits at most T"
+    assert linger - 0.01 <= dl._linger_deadline({}, linger) - time.monotonic() <= linger + 0.01
+
+
+def test_rows_held_after_a_failed_token_mint_do_not_wait_for_more(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once rows are held for a token retry, the next row's upload doesn't linger."""
+    monkeypatch.setenv(dl.CLIENT_ID_ENV_VAR, "cid")
+    monkeypatch.setenv(dl.CLIENT_SECRET_COMMAND_ENV_VAR, "credential-helper")
+    monkeypatch.setenv(dl.WORKSPACE_URL_ENV_VAR, "https://workspace.example.com")
+    monkeypatch.setenv(dl.ENDPOINT_ENV_VAR, _INSERT_URL)
+    monkeypatch.setattr(dl.DebugLogHandler, "_FLUSH_WAIT", 30.0)
+    monkeypatch.setattr(dl, "_BATCH_LINGER_S", 2.0, raising=False)
+    monkeypatch.setattr(dl, "_MINT_RETRY_INITIAL_S", 0.05)
+    outcomes = iter((1, 0))
+    delivered = threading.Event()
+    payloads: list[str] = []
+
+    def run(*_: object, **__: object) -> object:
+        returncode = next(outcomes, 0)
+        return type("Completed", (), {"returncode": returncode, "stdout": "secret"})()
+
+    class Client:
+        def post(self, url: str, **kwargs: object) -> httpx.Response:
+            if url.endswith("/oidc/v1/token"):
+                return httpx.Response(200, json={"access_token": "token", "expires_in": 3600})
+            payloads.append(kwargs["content"])  # type: ignore[arg-type]
+            delivered.set()
+            return httpx.Response(200)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    monkeypatch.setattr(dl.httpx, "Client", lambda **_: Client())
+    config = dl.config_from_env()
+    assert config is not None
+    sink = dl.ZerobusLogHandler(config, "runner")
+    try:
+        sink.emit(logging.LogRecord("omnigent.test", logging.INFO, __file__, 1, "early", (), None))
+        deadline = time.monotonic() + 10.0
+        while not sink._has_held_rows():
+            assert time.monotonic() < deadline, "the failed mint never held the row"
+            time.sleep(0.01)
+        while time.monotonic() < sink._mint_retry_at:  # past the mint backoff
+            time.sleep(0.01)
+        started = time.monotonic()
+        sink.emit(logging.LogRecord("omnigent.test", logging.INFO, __file__, 1, "later", (), None))
+        assert delivered.wait(timeout=5.0)
+        elapsed = time.monotonic() - started
+    finally:
+        sink.close()
+
+    assert [row["message"] for row in json.loads(payloads[0])] == ["early", "later"]
+    assert elapsed < 1.0, elapsed
+
+
+def test_close_cuts_a_linger_short_and_ships_every_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """close() during a linger sends the waiting rows at once instead of waiting it out."""
+    monkeypatch.setattr(dl, "_BATCH_LINGER_S", _LONG_LINGER_S, raising=False)
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.linger_close", sink)
+    try:
+        for i in range(3):
+            logger.info("row %d", i)
+        time.sleep(0.1)
+        started = time.monotonic()
+        sink.close(timeout=5.0)
+        elapsed = time.monotonic() - started
+    finally:
+        logger.removeHandler(sink)
+
+    assert recorder.messages() == ["row 0", "row 1", "row 2"]
+    assert elapsed < dl._FLUSH_INTERVAL_S / 2, elapsed
+
+
+def test_close_never_waits_on_a_linger(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An idle close stays prompt, and a backlog still drains in full, under a long linger."""
+    monkeypatch.setattr(dl, "_BATCH_LINGER_S", _LONG_LINGER_S, raising=False)
+    idle = dl.DebugLogHandler("runner", lambda batch: None)
+    started = time.monotonic()
+    idle.close(timeout=5.0)
+    assert time.monotonic() - started < dl._FLUSH_INTERVAL_S / 2
+
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("runner", recorder)
+    logger = _sink_logger("test.debug_logging.linger_backlog", sink)
+    try:
+        for i in range(dl._BATCH_MAX_RECORDS + 51):
+            logger.info("row %d", i)
+        logger.critical("runner exiting")
+        started = time.monotonic()
+        sink.close(timeout=5.0)
+        elapsed = time.monotonic() - started
+    finally:
+        logger.removeHandler(sink)
+
+    delivered = recorder.messages()
+    assert len(delivered) == dl._BATCH_MAX_RECORDS + 52
+    assert delivered[-1] == "runner exiting"
+    assert elapsed < dl._FLUSH_INTERVAL_S / 2, elapsed
+
+
+def test_shutdown_drain_never_lingers_on_a_bare_sink(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once close() has set the drain deadline, the sender loop stops lingering.
+
+    The sink is built without ``__init__``, as integrations' tests do, so the
+    sender loop must not depend on attributes only ``__init__`` sets.
+    """
+    monkeypatch.setattr(dl, "_BATCH_LINGER_S", _LONG_LINGER_S, raising=False)
+    sink = object.__new__(dl.DebugLogHandler)
+    sink._queue = queue.Queue()
+    sink._stop = threading.Event()
+    sent: list[list[str]] = []
+
+    def send(batch: list[dl.DebugLogRow]) -> None:
+        sent.append([str(row["message"]) for row in batch])
+        sink._stop.set()
+
+    sink._send = send
+    for i in range(3):
+        sink._queue.put({"message": f"row {i}"})
+    sink._drain_deadline = time.monotonic() + 5.0
+    worker = threading.Thread(target=sink._run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive(), "the drain waited out the linger"
+    assert sent == [["row 0", "row 1", "row 2"]]
+
+
+def test_bare_sink_collects_queued_rows() -> None:
+    """_collect_batch needs only the queue, so sinks built without __init__ still work."""
+    sink = object.__new__(dl.DebugLogHandler)
+    sink._queue = queue.Queue()
+    for i in range(3):
+        sink._queue.put({"message": f"row {i}"})
+
+    assert [row["message"] for row in sink._collect_batch(0.0)] == ["row 0", "row 1", "row 2"]
+    assert sink._collect_batch(0.0) == []
+
+
+def test_ending_the_linger_ships_a_waiting_batch_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """end_debug_log_linger() sends rows already waiting, and later rows don't wait."""
+    monkeypatch.setattr(dl, "_BATCH_LINGER_S", _LONG_LINGER_S)
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.linger_end", sink)
+    try:
+        logger.info("waiting 0")
+        logger.info("waiting 1")
+        time.sleep(0.1)
+        assert recorder.messages() == [], "the rows should still be waiting for a batch"
+        dl.end_debug_log_linger()
+        recorder.wait_for(2)
+        logger.info("later")
+        recorder.wait_for(3)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert [batch for _, batch in recorder.batches] == [["waiting 0", "waiting 1"], ["later"]]
+
+
+def test_ending_the_linger_without_a_sink_is_a_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no sink in the process, ending the linger (twice) neither fails nor makes one."""
+    monkeypatch.setattr(dl, "_live_sinks", weakref.WeakSet())
+    monkeypatch.setattr(dl, "_active_sink", None)
+    dl.end_debug_log_linger()
+    dl.end_debug_log_linger()
+    assert dl._linger_ended is True
+    assert dl._active_sink is None
+    assert not dl.debug_sink_enabled()
+
+
+def test_ending_the_linger_never_waits_on_an_upload() -> None:
+    """end_debug_log_linger() returns at once, even while a sink's upload is stuck."""
+    in_flight = threading.Event()
+    release = threading.Event()
+
+    def send(batch: list[dl.DebugLogRow]) -> None:
+        in_flight.set()
+        release.wait(timeout=10.0)
+
+    sink = dl.DebugLogHandler("server", send)
+    logger = _sink_logger("test.debug_logging.linger_end_nonblocking", sink)
+    try:
+        logger.info("stuck")
+        assert in_flight.wait(timeout=5.0)
+        started = time.monotonic()
+        dl.end_debug_log_linger()
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert elapsed < 1.0, elapsed
+
+
+def test_server_shutdown_mark_ships_a_waiting_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server marking its shutdown, on its own, sends rows still waiting for a batch."""
+    from omnigent.server import shutdown_state
+
+    monkeypatch.setattr(dl, "_BATCH_LINGER_S", _LONG_LINGER_S)
+    monkeypatch.setattr(shutdown_state, "_marked_at", None)
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.linger_shutdown_mark", sink)
+    try:
+        logger.info("waiting 0")
+        logger.info("waiting 1")
+        time.sleep(0.1)
+        assert recorder.messages() == [], "the rows should still be waiting for a batch"
+        shutdown_state.mark_server_shutting_down()
+        recorder.wait_for(2)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert recorder.messages() == ["waiting 0", "waiting 1"]
+
+
+def test_lingering_batches_stay_within_the_record_cap() -> None:
+    """A backlog uploads in batches of at most _BATCH_MAX_RECORDS, in order."""
+    in_flight = threading.Event()
+    release = threading.Event()
+    recorder = _Recorder()
+
+    def send(batch: list[dl.DebugLogRow]) -> None:
+        if not in_flight.is_set():
+            in_flight.set()
+            release.wait(timeout=5.0)
+        recorder(batch)
+
+    sink = dl.DebugLogHandler("server", send)
+    logger = _sink_logger("test.debug_logging.linger_cap", sink)
+    total = 2 * dl._BATCH_MAX_RECORDS + 50
+    try:
+        logger.info("first")
+        assert in_flight.wait(timeout=5.0)
+        for i in range(total):
+            logger.info("row %d", i)
+        release.set()
+        recorder.wait_for(total + 1)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert max(len(batch) for _, batch in recorder.batches) <= dl._BATCH_MAX_RECORDS
+    assert recorder.messages() == ["first", *(f"row {i}" for i in range(total))]
 
 
 # ── bounded shutdown drain ──────────────────────────────────────────────────
