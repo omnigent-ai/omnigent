@@ -98,13 +98,22 @@ describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
     vi.mocked(sessionsApi.getSession).mockResolvedValue({
       pendingElicitations: [],
     } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    // One client across rerenders, so only the row change can reset the schedule.
+    const queryClient = new QueryClient();
     const { rerender } = renderHook(({ rows }) => usePendingApprovalItems(rows), {
-      wrapper,
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
       initialProps: { rows: [conversation()] },
     });
     const reads = () => vi.mocked(sessionsApi.getSession).mock.calls.length;
     // Reads at 0, 1 s and 3 s; the next is 4 s away.
     await vi.advanceTimersByTimeAsync(3000);
+    expect(reads()).toBe(3);
+
+    // An unchanged row keeps the current delay.
+    rerender({ rows: [conversation()] });
+    await vi.advanceTimersByTimeAsync(1000);
     expect(reads()).toBe(3);
 
     rerender({ rows: [{ ...conversation(), updated_at: 1_700_000_001 }] });
