@@ -7143,7 +7143,7 @@ def register_core_routes(
                     # does (no creation default was applied), less any grant the
                     # sharing policy now refuses.
                     await _copy_session_grants(
-                        source.id, fork.id, request.app.state, source.workspace
+                        source.id, fork.id, request.app.state, fork.workspace
                     )
                     # Created with no grants of its own, the fork is the caller's
                     # only through the copy: a source deleted meanwhile had none.

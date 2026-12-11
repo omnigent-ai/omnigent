@@ -312,6 +312,28 @@ def test_continuation_public_ceiling_drops_public_grant_above_ceiling() -> None:
     assert _kept_continuation_grants(_state(ceiling=PublicSharingMaxLevel.EDIT), grants) == grants
 
 
+@pytest.mark.parametrize("public_spelling", ["__PUBLIC__", " __public__ ", "  __Public__  "])
+def test_continuation_public_spelling_variants_hit_public_gate(public_spelling: str) -> None:
+    """Case and outer-whitespace variants of __public__ cannot bypass public_sharing or ceiling."""
+    read_grants = {
+        "owner@example.com": LEVEL_OWNER,
+        "reader@example.com": LEVEL_READ,
+        public_spelling: LEVEL_READ,
+    }
+    assert _kept_continuation_grants(_state(public=False), read_grants) == {
+        "owner@example.com": LEVEL_OWNER,
+        "reader@example.com": LEVEL_READ,
+    }
+    edit_grants = {"owner@example.com": LEVEL_OWNER, public_spelling: LEVEL_EDIT}
+    assert _kept_continuation_grants(_state(ceiling=PublicSharingMaxLevel.READ), edit_grants) == {
+        "owner@example.com": LEVEL_OWNER,
+    }
+    assert (
+        _kept_continuation_grants(_state(ceiling=PublicSharingMaxLevel.EDIT), edit_grants)
+        == edit_grants
+    )
+
+
 def test_continuation_hand_built_state_defaults_to_allowing_grants() -> None:
     grants = {"owner@example.com": LEVEL_OWNER, "reader@example.com": LEVEL_READ}
     assert (

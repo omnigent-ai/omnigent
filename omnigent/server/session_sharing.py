@@ -153,6 +153,11 @@ def require_public_grant_allowed(state: Any, *, level: int) -> None:
         )
 
 
+def _is_public_grantee(user_id: str) -> bool:
+    """Whether *user_id* names the public grantee, ignoring case and outer space."""
+    return user_id.strip().casefold() == RESERVED_USER_PUBLIC
+
+
 def drop_disallowed_continuation_grants(
     state: Any,
     grants: dict[str, int],
@@ -162,10 +167,10 @@ def drop_disallowed_continuation_grants(
     """Return the *grants* a continuation may keep under the current sharing policy.
 
     Each non-owner grant passes the checks a new share does: the sharing mode and,
-    for ``__public__``, the public switch and ceiling. A grant a check refuses is
-    dropped rather than failing the continuation. The owner's grant is kept so the
-    continuation stays owned. Policy callables and *load_workspace* are read at most
-    once per continuation.
+    for ``__public__`` (including case/whitespace variants), the public switch and
+    ceiling. A grant a check refuses is dropped rather than failing the continuation.
+    The owner's grant is kept so the continuation stays owned. Policy callables and
+    *load_workspace* are read at most once per continuation.
 
     :param state: ``app.state``, which carries the live policy callables.
     :param grants: The source session's grants, as grantee to level.
@@ -178,8 +183,7 @@ def drop_disallowed_continuation_grants(
     mode = _sharing_mode(state)
     workspace = load_workspace() if mode == SharingMode.RESTRICTED_READ_ONLY else None
     has_public = any(
-        grantee == RESERVED_USER_PUBLIC and level != LEVEL_OWNER
-        for grantee, level in grants.items()
+        _is_public_grantee(grantee) and level != LEVEL_OWNER for grantee, level in grants.items()
     )
     need_public = has_public and mode != SharingMode.OFF
     public_enabled = getattr(state, "public_sharing", lambda: True)() if need_public else True
@@ -224,5 +228,5 @@ def _require_continuation_grant_allowed(
 ) -> None:
     """Raise unless a new grant of *level* to *grantee* passes the session share route's checks."""
     require_sharing_mode_allows_grant(state, level=level, load_workspace=load_workspace)
-    if grantee == RESERVED_USER_PUBLIC:
+    if _is_public_grantee(grantee):
         require_public_grant_allowed(state, level=level)
