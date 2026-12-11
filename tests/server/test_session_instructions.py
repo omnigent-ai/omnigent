@@ -96,10 +96,12 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
     envelope = payload[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict)
-    # The envelope has every field except the ones server-side helpers add later.
+    # The envelope has every field except the ones server-side helpers add later
+    # and the revision this caller did not pass.
     assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {
         "session_instructions",
         "execution_source",
+        "agent_revision",
     }
     original = json.dumps(payload)
 
