@@ -3,11 +3,11 @@
 Revision ID: 5edec2531dd2
 Revises: 6f11a0d98172
 
-Add (workspace_id, conversation_id, response_id, position, id) so the pending
-input page, which filters on the pending response id and orders by
-(position, id), reads its rows in index order instead of sorting them.
-PostgreSQL builds concurrently; interrupted builds and unstamped DDL are
-retryable.
+Add (workspace_id, conversation_id, response_id, position, id, created_at) so
+the pending input page, which filters on the pending response id and orders by
+(position, id), reads its rows in index order instead of sorting them. The index
+ends with the full primary key. PostgreSQL builds concurrently; interrupted
+builds and unstamped DDL are retryable.
 
 Existing running servers keep working without the index, so it can be deployed
 before or after any application change. The downgrade removes only this index
@@ -28,7 +28,7 @@ depends_on: str | Sequence[str] | None = None
 
 _TABLE = "conversation_items"
 _NEW_INDEX = "ix_conversation_items_response_position"
-_COLUMNS = ["workspace_id", "conversation_id", "response_id", "position", "id"]
+_COLUMNS = ["workspace_id", "conversation_id", "response_id", "position", "id", "created_at"]
 
 
 def _publish_schema_changes() -> None:
