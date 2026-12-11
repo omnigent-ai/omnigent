@@ -109,7 +109,6 @@ import { FactoryTicketOwner } from "./FactoryTicketOwner";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
 
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
-import { FactoryTicketSpend } from "./FactoryTicketSpend";
 import { FactoryTicketNumberCopy, factoryTicketNumberWithFallback } from "./FactoryTicketNumber";
 
 const NO_RELATED: string[] = [];
@@ -413,9 +412,6 @@ export function FactoryTicketPanel({
                 </Button>
               )}
             </dd>
-          </div>
-          <div className="flex min-w-0 items-center gap-2 empty:hidden group-data-[columns=2]/ticket:contents">
-            <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
           </div>
           {typeof ticket.completed_at === "number" && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
