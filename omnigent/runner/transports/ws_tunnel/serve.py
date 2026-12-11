@@ -1609,6 +1609,10 @@ async def _serve_tunnel_once(
                         await shutdown_wait
         finally:
             diagnostics.freeze()
+            if isinstance(sys.exception(), asyncio.CancelledError):
+                # A stop cancels the attempt. Still send the close frame, but don't
+                # wait out a proxy that holds the TCP connection open afterwards.
+                ws.close_timeout = _RUNNER_TUNNEL_CLOSE_TIMEOUT_S
             if renewal_task is not None:
                 renewal_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
