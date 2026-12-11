@@ -538,6 +538,43 @@ def test_task_lists_exclude_deleted(store: SqlAlchemyScheduledTaskStore) -> None
     assert store.get(_uid("st_deleted")).state == "deleted"
 
 
+def test_scan_continuation_targets_pages_all_rows_within_workspace(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    def create(task_number: int, target: str | None) -> None:
+        store.create(
+            scheduled_task_id=f"{task_number:032x}",
+            name=f"task {task_number}",
+            prompt="p",
+            rrule="FREQ=DAILY",
+            user_id="owner@example.test",
+            agent_id=_uid("agent"),
+            timezone="UTC",
+            session_mode="continue" if target else "new",
+            session_id=target,
+        )
+
+    target_a, target_b = _uid("target-a"), _uid("target-b")
+    create(1, None)
+    create(2, target_a)
+    create(3, target_b)
+    with workspace_scope(7):
+        create(4, _uid("other-workspace"))
+    targets, cursor = store.scan_continuation_targets(limit=1)
+    assert targets == []
+    assert cursor == f"{1:032x}"
+    targets, cursor = store.scan_continuation_targets(after=cursor, limit=1)
+    assert targets == [target_a]
+    assert cursor == f"{2:032x}"
+    targets, cursor = store.scan_continuation_targets(after=cursor, limit=1)
+    assert targets == [target_b]
+    assert cursor is None
+    with workspace_scope(7):
+        assert store.scan_continuation_targets(limit=1) == ([_uid("other-workspace")], None)
+    with pytest.raises(ValueError, match="limit"):
+        store.scan_continuation_targets(limit=0)
+
+
 def test_list_active_all_workspaces_includes_tenant_tasks(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:

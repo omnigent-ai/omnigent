@@ -3187,6 +3187,65 @@ def test_list_conversations_asc_with_after_cursor(
     assert all_ids == [c.id for c in full_asc.data]
 
 
+def test_scan_idle_sessions_pages_keyset_across_workspaces(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retention scan pages idle top-level sessions across every workspace.
+
+    Covers the sweep's contract: archived rows, sub-agent children and
+    sessions updated inside the window are excluded, keyset continuation
+    reproduces a single full read, and each row reports its workspace.
+    """
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import workspace_scope
+
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: 1000)
+    idle = conversation_store.create_conversation(labels={"omnigent.pinned.x": "1"})
+    recent = conversation_store.create_conversation()
+    conversation_store.create_conversation(parent_conversation_id=recent.id)
+    archived = conversation_store.create_conversation()
+    conversation_store.update_conversation(archived.id, archived=True)
+    with workspace_scope(7):
+        other_workspace = conversation_store.create_conversation(
+            labels={"omnigent.created_by_session_id": idle.id}
+        )
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: 2000)
+    conversation_store.update_conversation(recent.id, title="still active")
+
+    idle_before = 1500
+    full = conversation_store.scan_idle_sessions_page(idle_before=idle_before, limit=100)
+    assert [(workspace, session.id) for workspace, session in full] == [
+        (0, idle.id),
+        (7, other_workspace.id),
+    ]
+    assert full[0][1].labels == {"omnigent.pinned.x": "1"}
+    assert full[1][1].labels == {"omnigent.created_by_session_id": idle.id}
+
+    walked: list[tuple[int, str]] = []
+    cursor = None
+    while True:
+        page = conversation_store.scan_idle_sessions_page(
+            idle_before=idle_before, after=cursor, limit=1
+        )
+        if not page:
+            break
+        walked.append((page[0][0], page[0][1].id))
+        workspace, last = page[-1]
+        cursor = (workspace, last.updated_at, last.id)
+    assert walked == [(0, idle.id), (7, other_workspace.id)]
+
+    # Fresh activity moves a session out of the idle window entirely.
+    conversation_store.update_conversation(idle.id, title="active again")
+    remaining = conversation_store.scan_idle_sessions_page(idle_before=idle_before, limit=100)
+    assert [(workspace, session.id) for workspace, session in remaining] == [
+        (7, other_workspace.id)
+    ]
+
+    with pytest.raises(ValueError, match="limit"):
+        conversation_store.scan_idle_sessions_page(idle_before=idle_before, limit=0)
+
+
 # ── list_items type filter ────────────────────────────
 
 

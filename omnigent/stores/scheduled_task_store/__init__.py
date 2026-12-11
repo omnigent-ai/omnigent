@@ -293,6 +293,16 @@ class ScheduledTaskStore(ABC):
         del owner_user_id, generation, check_generation, after, limit, exclude_agent_ids
         return [], None
 
+    def scan_continuation_targets(
+        self, *, after: str | None = None, limit: int = 100
+    ) -> tuple[builtins.list[str], str | None]:
+        """Page task rows in the current workspace and return referenced sessions.
+
+        The cursor advances over every examined row, including those without a
+        continuation target. Stores without this operation must fail closed.
+        """
+        raise NotImplementedError
+
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
     ) -> tuple[builtins.list[ScheduledTask], str | None]:

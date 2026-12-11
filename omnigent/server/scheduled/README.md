@@ -907,6 +907,7 @@ scheduled_task_scheduler:
   recovery_seconds: 30   # Time limit for inspecting and recovering one run
   batch_size: 100        # Most rows read in one database page
   max_startups: 100      # Startups in progress per server (not running agent turns)
+  automation_idle_archive_seconds: 0  # Idle age at which automation sessions are archived
 ```
 
 - Leave out the section, or any setting, to use the default.
@@ -920,7 +921,35 @@ scheduled_task_scheduler:
   and capacities must be whole numbers, and `renewal_seconds` must be less than
   `lease_seconds`.
 - With the flag on, an invalid setting stops the server from starting. With the
-  flag off, only `startup_retry_seconds` is read and checked.
+  flag off, only `startup_retry_seconds`, `host_reconnect_grace_seconds` and
+  `automation_idle_archive_seconds` are read and checked.
+
+### Archiving idle automation sessions
+
+`automation_idle_archive_seconds` is unset or `0` by default, which keeps every
+session. A positive value starts a retention sweep next to the scheduler's
+background loops: every server replica runs it, at an interval of half the idle
+window (never faster than a scheduler poll or slower than thirty minutes), with
+jitter so replicas do not sweep together. The disabled default starts no loop
+and reads nothing.
+
+A sweep archives a session when it, or a session its `created_by` provenance
+chain roots in, was created by an automation, and every unarchived member of
+that chain has been idle for the whole window. The sessions an automation
+started through the session-create tool are those chain members; they carry only
+their creator's id. Archiving is the ordinary reversible archive write — no
+teardown, no deletion, and unarchiving restores the session — and a pin is
+never removed: pinned sessions are skipped instead. A session is kept when it
+is busy (mid-turn, waiting on input, or holding background work), when it or
+an unarchived member of its chain had activity inside the window, when any user
+pinned it or one of its session families, when it is the continuation target of
+any scheduled task (paused or deleted ones included), or when an unarchived
+member of its chain is kept for any of those reasons.
+
+Each sweep pages the idle sessions and the continuation targets in bounded
+keyset batches. Known limitation: a task retargeted to a session during a sweep
+can be archived in that sweep's narrow race window, since the continuation
+snapshot is read once per sweep; unarchiving restores it.
 
 ## Turning automations off for some callers
 

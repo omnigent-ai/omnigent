@@ -215,6 +215,10 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
+from omnigent.server.scheduled.idle_archive import (
+    AutomationIdleArchiver,
+    sweep_interval_seconds,
+)
 from omnigent.server.seeded_agents import (
     SEEDED_AGENTS_ENV,
     seeded_agent_allowed,
@@ -2418,7 +2422,12 @@ def create_app(
             {
                 key: value
                 for key, value in scheduler_settings.items()
-                if key in {"startup_retry_seconds", "host_reconnect_grace_seconds"}
+                if key
+                in {
+                    "startup_retry_seconds",
+                    "host_reconnect_grace_seconds",
+                    "automation_idle_archive_seconds",
+                }
             }
             if isinstance(scheduler_settings, dict)
             else {}
@@ -2870,6 +2879,27 @@ def create_app(
             # Turn completion is event-driven, with a lazy-on-read stale-running
             # backstop. Persistent scheduling separately recovers expired startups.
 
+        # Opt-in retention: archive automation-created sessions idle past the
+        # configured window. Unset or 0 starts no loop at all.
+        automation_idle_archiver: AutomationIdleArchiver | None = None
+        if (
+            dispatch_config.automation_idle_archive_seconds > 0
+            and automations_enabled
+            and scheduled_task_store is not None
+            and conversation_store is not None
+        ):
+            automation_idle_archiver = AutomationIdleArchiver(
+                conversations=conversation_store,
+                scheduled_tasks=scheduled_task_store,
+                idle_seconds=dispatch_config.automation_idle_archive_seconds,
+                sweep_interval_s=sweep_interval_seconds(
+                    dispatch_config.automation_idle_archive_seconds,
+                    dispatch_config.poll_seconds,
+                ),
+            )
+            app_inst.state.automation_idle_archiver = automation_idle_archiver
+            await automation_idle_archiver.start()
+
         managed_sandbox_reaper: ManagedSandboxReaper | None = None
         if sandbox_config is not None:
             if host_store is None:
@@ -2995,6 +3025,8 @@ def create_app(
                 scheduled_task_scheduler.stop()
             if managed_sandbox_reaper is not None:
                 await managed_sandbox_reaper.shutdown()
+            if automation_idle_archiver is not None:
+                await automation_idle_archiver.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task

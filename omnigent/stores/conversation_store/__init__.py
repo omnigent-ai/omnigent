@@ -1056,6 +1056,32 @@ class ConversationStore(ABC):
         """
         ...
 
+    def scan_idle_sessions_page(
+        self,
+        *,
+        idle_before: int,
+        after: tuple[int, int, str] | None = None,
+        limit: int = 100,
+    ) -> list[tuple[int, Conversation]]:
+        """Page unarchived top-level sessions idle since *idle_before*, all workspaces.
+
+        A privileged retention scan, like the reaper's host scan: it spans
+        workspaces so a background sweep needs no request scope. Rows come in
+        ``(workspace_id, updated_at, id)`` keyset order, which the archived/
+        updated index serves, so each page is a bounded index read. Only
+        top-level sessions are returned; sub-agent children ride their parent.
+
+        :param idle_before: Epoch seconds; only sessions whose ``updated_at``
+            is at or before this are returned.
+        :param after: Keyset cursor ``(workspace_id, updated_at, id)`` from the
+            previous page's last row.
+        :param limit: Most sessions to return, 1 to 500.
+        :returns: ``(workspace_id, conversation)`` rows in cursor order, with
+            labels and live state hydrated. Stores without this operation must
+            fail closed.
+        """
+        raise NotImplementedError
+
     def list_project_conversation_ids_page(
         self,
         project_id: str,

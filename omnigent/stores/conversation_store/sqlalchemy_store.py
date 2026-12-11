@@ -71,6 +71,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_session_live_status,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -5444,6 +5445,111 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).first()
         if granted is None:
             raise StaleCursorError(cursor_id)
+
+    def scan_idle_sessions_page(
+        self,
+        *,
+        idle_before: int,
+        after: tuple[int, int, str] | None = None,
+        limit: int = 100,
+    ) -> list[tuple[int, Conversation]]:
+        """Page idle unarchived top-level sessions across every workspace.
+
+        Walks the ``(workspace_id, archived, updated_at, id)`` index with
+        ``archived`` fixed, in ``(workspace_id, updated_at, id)`` keyset
+        order, so a sweep's each query is a bounded index read no matter how
+        many sessions the deployment holds. The parent filter is residual:
+        only top-level sessions are candidates, and sub-agent children of a
+        swept session are listed under their parent, never on their own.
+
+        :param idle_before: Only sessions with ``updated_at`` at or before
+            this epoch second are returned.
+        :param after: Keyset cursor ``(workspace_id, updated_at, id)`` from
+            the prior page's last row.
+        :param limit: Most sessions to return, 1 to 500.
+        :returns: ``(workspace_id, conversation)`` rows in cursor order.
+        """
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        with self._conv_session("scan_idle_sessions") as session:
+            stmt = (
+                select(SqlConversation)
+                .where(
+                    SqlConversation.archived.is_(False),
+                    SqlConversation.parent_conversation_id.is_(None),
+                    SqlConversation.updated_at <= idle_before,
+                )
+                .order_by(
+                    asc(SqlConversation.workspace_id),
+                    asc(SqlConversation.updated_at),
+                    asc(SqlConversation.id),
+                )
+                .limit(limit)
+            )
+            if after is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        self._conv_engine.dialect.name,
+                        (
+                            SqlConversation.workspace_id,
+                            SqlConversation.updated_at,
+                            SqlConversation.id,
+                        ),
+                        after,
+                    )
+                )
+            rows = list(session.execute(stmt).scalars().all())
+            row_ids = [row.id for row in rows]
+            ids_by_workspace: dict[int, list[str]] = {}
+            for row in rows:
+                ids_by_workspace.setdefault(row.workspace_id, []).append(row.id)
+            # The scan spans workspaces, so the bulk label helper's ambient
+            # workspace filter cannot serve it; match each page workspace's ids.
+            label_stmt = select(
+                SqlConversationLabel.conversation_id,
+                SqlConversationLabel.key,
+                SqlConversationLabel.value,
+            ).where(
+                or_(
+                    *(
+                        and_(
+                            SqlConversationLabel.workspace_id == workspace,
+                            SqlConversationLabel.conversation_id.in_(ids),
+                        )
+                        for workspace, ids in ids_by_workspace.items()
+                    )
+                )
+            )
+            labels_by_conv: dict[str, dict[str, str]] = {}
+            for conv_id, key, value in session.execute(label_stmt).all():
+                if not key.startswith(RECOVERY_LABEL_PREFIX):
+                    labels_by_conv.setdefault(conv_id, {})[key] = value
+            ap_entities = [(row, labels_by_conv.get(row.id, {})) for row in rows]
+        if not row_ids:
+            return []
+        with self._session("scan_idle_sessions") as meta_sess:
+            meta_rows = (
+                meta_sess.execute(
+                    select(SqlConversationMetadata).where(
+                        # The scan spans workspaces, so the metadata rows are
+                        # matched by the ids and workspaces the AP page returned.
+                        SqlConversationMetadata.id.in_(row_ids),
+                        SqlConversationMetadata.workspace_id.in_(
+                            {row.workspace_id for row in rows}
+                        ),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            meta_by_id = {(m.workspace_id, m.id): m for m in meta_rows}
+            return [
+                (
+                    row.workspace_id,
+                    _to_conversation(row, meta_by_id.get((row.workspace_id, row.id)), labels),
+                )
+                for row, labels in ap_entities
+            ]
 
     def list_spawn_tree(self, root_conversation_id: str, *, limit: int) -> PagedList[Conversation]:
         """Read one spawn tree, breaking timestamp ties by this store's tiebreaker.
