@@ -80,7 +80,9 @@ _serve = uvicorn.server.Server.serve
 
 
 async def _serve_noting_loop_thread(self, *args, **kwargs):
-    _loop_clock.append(time.pthread_getcpuclockid(threading.get_ident()))
+    # A per-thread CPU clock isn't available on every platform (e.g. macOS).
+    getcpuclockid = getattr(time, "pthread_getcpuclockid", None)
+    _loop_clock.append(getcpuclockid(threading.get_ident()) if getcpuclockid else None)
     return await _serve(self, *args, **kwargs)
 
 
@@ -90,7 +92,8 @@ uvicorn.server.Server.serve = _serve_noting_loop_thread
 def _report():
     while True:
         if _loop_clock:
-            stats = {**_stats, "loop_cpu_s": time.clock_gettime(_loop_clock[0])}
+            clock = _loop_clock[0]
+            stats = {**_stats, "loop_cpu_s": None if clock is None else time.clock_gettime(clock)}
             with open(_STATS_FILE + ".tmp", "w") as out:
                 json.dump(stats, out)
             os.replace(_STATS_FILE + ".tmp", _STATS_FILE)
@@ -263,7 +266,11 @@ def test_many_viewers_get_streamed_deltas_without_a_per_event_body_relay(
         assert "".join(viewer.text).split() == words
     delivered = sum(delta_counts)
     relays = after["body_relays"] - before["body_relays"]
-    loop_cpu_us = (after["loop_cpu_s"] - before["loop_cpu_s"]) * 1e6 / delivered
+    loop_cpu_us = (
+        None
+        if after["loop_cpu_s"] is None
+        else (after["loop_cpu_s"] - before["loop_cpu_s"]) * 1e6 / delivered
+    )
     print(json.dumps(window.as_dict()))
     print(
         json.dumps(
@@ -272,7 +279,9 @@ def test_many_viewers_get_streamed_deltas_without_a_per_event_body_relay(
                 "delivered_events": delivered,
                 "body_relays": relays,
                 "body_relays_per_delivered_event": round(relays / delivered, 4),
-                "loop_cpu_us_per_delivered_event": round(loop_cpu_us, 2),
+                "loop_cpu_us_per_delivered_event": (
+                    None if loop_cpu_us is None else round(loop_cpu_us, 2)
+                ),
             }
         )
     )
@@ -284,7 +293,11 @@ def test_many_viewers_get_streamed_deltas_without_a_per_event_body_relay(
             f"streams to deliver {delivered} streamed events ({relays / delivered:.2f} per "
             f"event; limit {_MAX_BODY_RELAYS_PER_DELIVERED_EVENT})"
         )
-    if cpu_budgets_enabled() and loop_cpu_us >= _MAX_LOOP_CPU_US_PER_DELIVERED_EVENT:
+    if (
+        cpu_budgets_enabled()
+        and loop_cpu_us is not None
+        and loop_cpu_us >= _MAX_LOOP_CPU_US_PER_DELIVERED_EVENT
+    ):
         problems.append(
             f"event-loop CPU per delivered event: {loop_cpu_us:.1f} us "
             f"(budget {_MAX_LOOP_CPU_US_PER_DELIVERED_EVENT:.0f} us)"
