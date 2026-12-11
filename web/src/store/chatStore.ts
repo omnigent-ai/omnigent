@@ -1493,11 +1493,7 @@ export interface ChatActions {
    */
   steerAllQueuedMessages: (conversationId: string) => void;
   /**
-   * Stop the visible conversation's running turn and send a queued message
-   * first (the strip's Interrupt and send, and Mod+Alt+Enter). The message
-   * moves to the head of its queue and stays there until the interrupt is
-   * taken, so the idle flush sends it before anything else; a refused
-   * interrupt leaves it queued. With no turn running it sends like a flush.
+   * Stop the visible turn and send a queued message first, once the stop is taken (idle: now).
    */
   interruptAndSendQueuedMessage: (queueId: string) => void;
   /**

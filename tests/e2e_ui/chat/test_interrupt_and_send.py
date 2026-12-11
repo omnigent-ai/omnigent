@@ -1,11 +1,6 @@
-"""UI journey: Interrupt and send redirects a Claude Code (SDK) turn right away.
+"""Interrupt and send stops a claude-sdk turn (real ``claude`` CLI, mock model) at once.
 
-Real web SPA, live server and runner, and the real ``claude`` CLI against the
-mock model. A claude-sdk session can't take a steered message mid-turn (it
-reaches the agent only after the turn ends), so the long turn here holds its
-model reply for minutes. Interrupt and send must stop that turn and get the new
-message answered long before the held reply would have finished.
-"""
+The held reply takes minutes, so only a stopped turn explains the quick answers below."""
 
 from __future__ import annotations
 

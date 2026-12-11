@@ -80,11 +80,7 @@ export function isComposerSteerAllKey(
   return submitWithModEnter ? event.shiftKey === true : event.shiftKey !== true;
 }
 
-/**
- * The "interrupt and send" chord: Mod+Alt+Enter (⌘⌥↵ on macOS, Ctrl+Alt+Enter
- * elsewhere), the same in both send modes. It stops the running turn and sends
- * the draft first, instead of steering it in or queueing it behind the turn.
- */
+/** Mod+Alt+Enter, in both send modes: stop the running turn and send the draft first. */
 export function isComposerInterruptSendKey(
   event: ComposerSendKeyEvent,
   isMobile: boolean,

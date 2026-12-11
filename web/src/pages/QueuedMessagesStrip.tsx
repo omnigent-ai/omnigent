@@ -74,10 +74,7 @@ interface QueuedMessagesStripProps {
    * in which case no steer button is shown.
    */
   onSteer?: (queueId: string) => void;
-  /**
-   * Stop the running turn and send this message first. Passed only while a
-   * turn is running; omitted, no Interrupt and send button is shown.
-   */
+  /** Stop the running turn and send this message first; pass only while a turn runs. */
   onInterruptAndSend?: (queueId: string) => void;
   /** An interrupt is already on its way, so Interrupt and send can't stop anything more. */
   interruptPending?: boolean;
