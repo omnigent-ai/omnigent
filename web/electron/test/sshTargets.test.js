@@ -217,7 +217,7 @@ describe("createSshTargetChecks", () => {
     assert.equal(steps.probes, 1);
   });
 
-  it("keeps a failed probe blocked, whether or not the setting is saved", async () => {
+  it("keeps a failed probe blocked when Allow is already saved", async () => {
     const recorded = [];
     const checks = checksWith(
       { allowed: true, saves: 0 },
