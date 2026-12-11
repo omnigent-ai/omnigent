@@ -124,6 +124,8 @@ function PinnedSpaceRow({
         className={cn(
           SIDEBAR_ROW,
           "w-full justify-start border-0 pl-8 font-normal text-muted-foreground mobile-touch-target",
+          // Inside the row: the scrolling list would clip a ring drawn around it.
+          "focus-visible:ring-inset",
           // Room for the session's state after the name, as a session's row leaves.
           "group-has-[[data-marker=dot]]/pin:pr-10.5 group-has-[[data-marker=tag]]/pin:pr-31.5",
           SIDEBAR_HOVER_HIGHLIGHT,

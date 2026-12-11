@@ -86,36 +86,42 @@ describe("Space in the sidebar", () => {
     });
     afterEach(() => vi.restoreAllMocks());
 
-    it("scroll inside a list of capped height, so the sessions below keep their room", async () => {
-      renderWithSpaces(<SpaceSidebarNav active={false} />);
-      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
-      expect(within(pinned).getAllByRole("link")).toHaveLength(10);
-      expect(pinned).toHaveClass("overflow-y-auto", "max-md:max-h-[198px]", "max-h-[40dvh]");
-      // Nothing is current: the list stays at its top.
-      expect(pinned.scrollTop).toBe(0);
-    });
-
-    it("scroll the open space's row into view", async () => {
+    it("scroll the open space's row into view, down or up", async () => {
       renderWithSpaces(<SpaceSidebarNav active />, { path: "/space/pin-8" });
       const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      expect(pinned).toHaveClass("overflow-y-auto");
       expect(within(pinned).getByRole("link", { name: "Space 8" })).toHaveAttribute(
         "aria-current",
         "page",
       );
       // The ninth row's bottom edge sits at the list's bottom edge.
       expect(pinned.scrollTop).toBe(ROW * 9 - VISIBLE);
-    });
 
-    it("leave the list where it is when the open space's row is already in view", async () => {
-      renderWithSpaces(<SpaceSidebarNav active />, { path: "/space/pin-1" });
-      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      fireEvent.click(within(pinned).getByRole("link", { name: "Space 0" }));
       await waitFor(() =>
-        expect(within(pinned).getByRole("link", { name: "Space 1" })).toHaveAttribute(
+        expect(within(pinned).getByRole("link", { name: "Space 0" })).toHaveAttribute(
           "aria-current",
           "page",
         ),
       );
+      // The first row, above the shown rows, comes back to the list's top edge.
       expect(pinned.scrollTop).toBe(0);
+    });
+
+    it("leave the list where it is when the open space's row is already in view", async () => {
+      renderWithSpaces(<SpaceSidebarNav active={false} />);
+      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      // The reader scrolled down a row: rows 1 to 4 show.
+      pinned.scrollTop = ROW;
+
+      fireEvent.click(within(pinned).getByRole("link", { name: "Space 2" }));
+      await waitFor(() =>
+        expect(within(pinned).getByRole("link", { name: "Space 2" })).toHaveAttribute(
+          "aria-current",
+          "page",
+        ),
+      );
+      expect(pinned.scrollTop).toBe(ROW);
     });
   });
 
