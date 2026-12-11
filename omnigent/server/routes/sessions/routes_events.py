@@ -1142,6 +1142,7 @@ def register_events_routes(
     | None = None,
     register_role_session_stop: Callable[[Callable[[Request, str, str], Awaitable[None]]], None]
     | None = None,
+    register_session_interrupt: Callable[..., None] | None = None,
 ) -> None:
     """Register the events, stream, and delete routes on router.
 
@@ -4562,6 +4563,15 @@ def register_events_routes(
 
     if register_startup_dispatch is not None:
         register_startup_dispatch(_post_event_impl)
+
+    if register_session_interrupt is not None:
+
+        async def interrupt_session(request: Request, session_id: str) -> Any:
+            return await post_event(
+                request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
+            )
+
+        register_session_interrupt(interrupt_session)
 
     if register_role_session_stop is not None:
 

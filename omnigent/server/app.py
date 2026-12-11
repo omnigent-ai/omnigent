@@ -5041,6 +5041,11 @@ def create_app(
             )
             if plane == "all"
             else None,
+            register_session_interrupt=(
+                lambda handler: setattr(app.state, "session_interrupt", handler)
+            )
+            if plane == "all"
+            else None,
         ),
         prefix="/v1",
         tags=["sessions"],

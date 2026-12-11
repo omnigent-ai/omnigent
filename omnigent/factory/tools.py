@@ -44,6 +44,7 @@ from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import tool_turn, turn_level
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_routes import (
     COMPLETED_SINCE_MAX,
@@ -135,6 +136,10 @@ class _SessionLink(SessionLink):
 
 
 class _SessionUnlink(_TicketRef):
+    session_id: str = Id
+
+
+class _SessionInterrupt(_Arguments):
     session_id: str = Id
 
 
@@ -362,6 +367,13 @@ async def _unlink(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         arguments.session_id,
     )
     return {"removed": removed}
+
+
+async def _interrupt(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _SessionInterrupt)
+    if call.request is None:
+        raise OmnigentError("A runner request is required", code=ErrorCode.FORBIDDEN)
+    return await interrupt_session(call.request, call.factory, call.caller, arguments.session_id)
 
 
 async def _start(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -697,6 +709,13 @@ TOOLS: tuple[_Tool, ...] = (
         "its status (Editor). You can't rewrite or delete a comment." + _SCOPE,
         _FileComments,
         _file_comments,
+    ),
+    _Tool(
+        "session_interrupt",
+        "Request Stop for a session in this Factory project. Only this project's live Lead "
+        "may call. Keeps context and interrupts queued inputs, just like a person's Stop.",
+        _SessionInterrupt,
+        _interrupt,
     ),
 )
 _BY_NAME = {tool.name: tool for tool in TOOLS}
