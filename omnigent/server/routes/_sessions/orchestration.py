@@ -8195,6 +8195,10 @@ def _build_native_terminal_message_event(
     }
     if agent_revision is not None:
         event["agent_revision"] = agent_revision
+    from omnigent.tools.browser_agent_tools import host_chrome_turn_flag
+
+    # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
+    event.update(host_chrome_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
