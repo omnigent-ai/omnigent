@@ -3,8 +3,8 @@
 Browsers always offer permessage-deflate, and uvicorn answers every WebSocket
 with zlib's default level. A terminal attach socket carries the pane's output to
 each viewer separately, so the server compresses every viewer's copy on its event
-loop. zlib level 1 compresses terminal output almost as well for a fraction of
-the CPU. Every other route keeps uvicorn's negotiation unchanged.
+loop. zlib level 1 takes a fraction of that CPU, for somewhat larger frames. Every
+other route keeps uvicorn's negotiation unchanged.
 """
 
 from __future__ import annotations
