@@ -1,9 +1,11 @@
 // The Summary tab's Merge button: its state follows GitHub's mergeStateStatus and
 // auto-merge, and a click opens a confirmation where the merge method can change.
+// An account that may bypass branch rules can merge a blocked PR, as on GitHub.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { GitMergeIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -50,6 +52,16 @@ export const MERGE_BUTTON_LABELS: Record<PullRequestMergeMethod, string> = {
 const MERGE_BUTTON_CLASS =
   "bg-green-600 text-white hover:bg-green-700 dark:bg-green-600 dark:hover:bg-green-500";
 
+/** GitHub's red button for a merge that bypasses branch rules. */
+const BYPASS_BUTTON_CLASS =
+  "bg-red-600 text-white hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-500";
+
+/** Blocked states an account allowed to bypass branch rules can still merge. */
+const BYPASSABLE_STATES = new Set(["BLOCKED", "BEHIND"]);
+
+/** The bypass checkbox's label, as on GitHub. */
+export const BYPASS_RULES_LABEL = "Merge without waiting for requirements to be met (bypass rules)";
+
 /** Why GitHub won't merge the PR yet, by mergeStateStatus. */
 const BLOCKED_HINTS: Record<string, string> = {
   BLOCKED: "Required checks or reviews haven’t passed.",
@@ -71,7 +83,7 @@ const REFRESH_TIMEOUT_MS = 30_000;
 export type MergeButtonState =
   | { kind: "auto_merge" }
   | { kind: "checking"; hint: string }
-  | { kind: "blocked"; hint: string }
+  | { kind: "blocked"; hint: string; bypassHeadSha?: string }
   | { kind: "ready"; headSha: string; hint?: string };
 
 /** A value that clears itself after {@link REFRESH_TIMEOUT_MS}. */
@@ -102,6 +114,8 @@ export function mergeButtonState(
   return {
     kind: "blocked",
     hint: BLOCKED_HINTS[status] ?? "GitHub reports that it can’t merge yet.",
+    // Unmet rules can be bypassed; conflicts and drafts can't.
+    bypassHeadSha: BYPASSABLE_STATES.has(status) ? (pr.head_sha ?? undefined) : undefined,
   };
 }
 
@@ -223,6 +237,7 @@ function PullRequestMergeDialog({
   headSha,
   warning,
   accounts,
+  bypassRules = false,
   unavailable = false,
   onClose,
   onMerged,
@@ -234,6 +249,8 @@ function PullRequestMergeDialog({
   /** A caveat GitHub still merges with, e.g. failing optional checks. */
   warning?: string;
   accounts?: MergeAccounts;
+  /** Merge before required checks and reviews pass. */
+  bypassRules?: boolean;
   unavailable?: boolean;
   onClose: () => void;
   onMerged: () => void;
@@ -260,7 +277,11 @@ function PullRequestMergeDialog({
   const methods = options.data?.methods ?? [];
   const method = chosen && methods.includes(chosen) ? chosen : (options.data?.default ?? null);
 
-  const methodLabel = method ? MERGE_BUTTON_LABELS[method] : "Merge pull request";
+  const methodLabel = bypassRules
+    ? "Bypass rules and merge"
+    : method
+      ? MERGE_BUTTON_LABELS[method]
+      : "Merge pull request";
   const confirmLabel = merge.isPending ? "Merging…" : methodLabel;
 
   // `isPending` updates after a render, so a fast second click needs this guard.
@@ -273,7 +294,7 @@ function PullRequestMergeDialog({
     }
     submitting.current = true;
     merge.mutate(
-      { prUrl, mergeMethod: method, expectedHead: headSha, account: mergeAccount },
+      { prUrl, mergeMethod: method, expectedHead: headSha, account: mergeAccount, bypassRules },
       {
         onSuccess: () => {
           onMerged();
@@ -302,6 +323,12 @@ function PullRequestMergeDialog({
             This can’t be undone.
           </DialogDescription>
         </DialogHeader>
+        {bypassRules && (
+          <p role="note" className="text-ui text-destructive">
+            This merges without waiting for required checks and reviews, bypassing the branch’s
+            rules.
+          </p>
+        )}
         {warning && (
           <p role="note" className="text-ui text-amber-700 dark:text-amber-400">
             {warning}
@@ -338,7 +365,7 @@ function PullRequestMergeDialog({
             Cancel
           </Button>
           <Button
-            className={MERGE_BUTTON_CLASS}
+            className={bypassRules ? BYPASS_BUTTON_CLASS : MERGE_BUTTON_CLASS}
             disabled={
               !method || unavailable || merge.isPending || setPref.isPending || accountUnknown
             }
@@ -420,7 +447,12 @@ export function PullRequestMerge({
   // The full button uses the default method; compact rows load methods on confirmation.
   const options = usePullRequestMergeOptions(conversationId, prUrl, !pr.auto_merge && !compact);
   // The head the user confirms, kept while the dialog is open even if a poll moves it.
-  const [confirmingHead, setConfirmingHead] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<{ headSha: string; bypassRules: boolean } | null>(
+    null,
+  );
+  const confirmingHead = confirming?.headSha ?? null;
+  const [bypassChecked, setBypassChecked] = useState(false);
+  const bypassId = useId();
   // GitHub accepted a merge of this head; the PR stays open here until the refetch lands.
   const [mergedHead, setMergedHead] = useExpiringValue<string>();
 
@@ -438,6 +470,13 @@ export function PullRequestMerge({
       ? { kind: "checking", hint: "Merge requested. Refreshing…" }
       : mergeButtonState(pr);
   const defaultMethod = options.data?.default;
+  // A blocked PR the viewer may merge anyway, as GitHub's bypass checkbox offers.
+  const bypassHead =
+    !compact && state.kind === "blocked" && options.data?.can_bypass
+      ? (state.bypassHeadSha ?? null)
+      : null;
+  const bypassing = bypassHead !== null && bypassChecked;
+  const triggerHead = state.kind === "ready" ? state.headSha : bypassing ? bypassHead : null;
   const label = compact
     ? mergedHead === pr.head_sha
       ? "Merging…"
@@ -450,14 +489,20 @@ export function PullRequestMerge({
       {showTrigger && (
         <Button
           size="sm"
-          variant={!compact && state.kind === "ready" ? "default" : "outline"}
+          variant={!compact && triggerHead ? "default" : "outline"}
           className={cn(
             compact
               ? "border-green-600 text-green-700 hover:bg-green-500/10 dark:text-green-400"
-              : state.kind === "ready" && MERGE_BUTTON_CLASS,
+              : state.kind === "ready"
+                ? MERGE_BUTTON_CLASS
+                : bypassing && BYPASS_BUTTON_CLASS,
           )}
-          disabled={unavailable || state.kind !== "ready"}
-          onClick={() => !unavailable && state.kind === "ready" && setConfirmingHead(state.headSha)}
+          disabled={unavailable || !triggerHead}
+          onClick={() =>
+            !unavailable &&
+            triggerHead &&
+            setConfirming({ headSha: triggerHead, bypassRules: state.kind !== "ready" })
+          }
         >
           {state.kind === "checking" ? <Spinner aria-hidden /> : <GitMergeIcon aria-hidden />}
           {label}
@@ -466,17 +511,31 @@ export function PullRequestMerge({
       {!compact && "hint" in state && (
         <span className="text-ui text-muted-foreground">{state.hint}</span>
       )}
-      {confirmingHead && (
+      {showTrigger && bypassHead && (
+        <div className="flex w-full items-center gap-2">
+          <Checkbox
+            id={bypassId}
+            checked={bypassChecked}
+            disabled={unavailable}
+            onCheckedChange={(checked) => setBypassChecked(checked === true)}
+          />
+          <label htmlFor={bypassId} className="cursor-pointer text-ui text-muted-foreground">
+            {BYPASS_RULES_LABEL}
+          </label>
+        </div>
+      )}
+      {confirming && (
         <PullRequestMergeDialog
           conversationId={conversationId}
           prUrl={prUrl}
           pr={pr}
-          headSha={confirmingHead}
+          headSha={confirming.headSha}
+          bypassRules={confirming.bypassRules}
           unavailable={unavailable}
           accounts={accounts}
           warning={state.kind === "ready" ? state.hint : undefined}
-          onMerged={() => setMergedHead(confirmingHead)}
-          onClose={() => setConfirmingHead(null)}
+          onMerged={() => setMergedHead(confirming.headSha)}
+          onClose={() => setConfirming(null)}
         />
       )}
     </section>

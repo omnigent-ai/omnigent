@@ -28,6 +28,12 @@ MERGE_OPTION_FIELDS = (
 GhCall = tuple[list[str], str | None]
 
 
+def _bypass_response(can_bypass: object) -> tuple[int, str, str]:
+    """A ``viewerCanMergeAsAdmin`` GraphQL answer."""
+    pull_request = {"viewerCanMergeAsAdmin": can_bypass}
+    return 0, json.dumps({"data": {"repository": {"pullRequest": pull_request}}}), ""
+
+
 def _fake_gh(
     calls: list[GhCall], responses: list[tuple[int | None, str, str]]
 ) -> Callable[..., tuple[int | None, str, str]]:
@@ -157,17 +163,51 @@ def test_merge_options_offer_allowed_methods_with_a_default(
     expected: dict[str, object],
 ) -> None:
     calls: list[GhCall] = []
-    monkeypatch.setattr(github, "_gh", _fake_gh(calls, [(0, json.dumps(settings), "")]))
+    monkeypatch.setattr(
+        github, "_gh", _fake_gh(calls, [(0, json.dumps(settings), ""), _bypass_response(True)])
+    )
 
     result = github._merge_options("/workspace", reference)
 
-    assert result == {"object": "session.github.merge_options", **expected}
-    assert calls == [
-        (
-            ["repo", "view", "github.com/acme/widgets", "--json", MERGE_OPTION_FIELDS],
-            "selected-token",
-        )
-    ]
+    assert result == {"object": "session.github.merge_options", **expected, "can_bypass": True}
+    assert calls[0] == (
+        ["repo", "view", "github.com/acme/widgets", "--json", MERGE_OPTION_FIELDS],
+        "selected-token",
+    )
+    bypass_argv, bypass_token = calls[1]
+    assert bypass_argv[:4] == ["api", "graphql", "--hostname", "github.com"]
+    assert "viewerCanMergeAsAdmin" in bypass_argv[5]
+    assert bypass_argv[6:] == ["-f", "owner=acme", "-f", "name=widgets", "-F", "number=17"]
+    assert bypass_token == "selected-token"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        _bypass_response(False),
+        _bypass_response(None),
+        (1, "", "Field 'viewerCanMergeAsAdmin' doesn't exist on type 'PullRequest'"),
+        (0, "not json", ""),
+        (0, json.dumps({"data": {"repository": {"pullRequest": None}}}), ""),
+    ],
+)
+def test_merge_options_offer_no_bypass_unless_github_allows_it(
+    monkeypatch: pytest.MonkeyPatch,
+    reference: PullRequestRef,
+    response: tuple[int | None, str, str],
+) -> None:
+    """A host that can't say whether the viewer may bypass still lists merge methods."""
+    settings = {"viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True}
+    monkeypatch.setattr(github, "_gh", _fake_gh([], [(0, json.dumps(settings), ""), response]))
+
+    result = github._merge_options("/workspace", reference)
+
+    assert result == {
+        "object": "session.github.merge_options",
+        "methods": ["merge"],
+        "default": "merge",
+        "can_bypass": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -191,14 +231,19 @@ def test_merge_option_failures_are_user_facing(
         github._merge_options("/workspace", reference)
 
 
+@pytest.mark.parametrize("bypass_rules", [False, True])
 def test_merge_runs_gh_pr_merge_pinned_to_the_head_as_the_pr_account(
-    monkeypatch: pytest.MonkeyPatch, reference: PullRequestRef
+    monkeypatch: pytest.MonkeyPatch, reference: PullRequestRef, bypass_rules: bool
 ) -> None:
     calls: list[GhCall] = []
     monkeypatch.setattr(github, "_gh", _fake_gh(calls, [(0, "", "")]))
 
     result = github._merge_pr(
-        "/workspace", reference, merge_method="squash", expected_head=HEAD_SHA
+        "/workspace",
+        reference,
+        merge_method="squash",
+        expected_head=HEAD_SHA,
+        bypass_rules=bypass_rules,
     )
 
     assert result == {"object": "session.github.pr_merge", "pr_url": PR_URL}
@@ -213,6 +258,7 @@ def test_merge_runs_gh_pr_merge_pinned_to_the_head_as_the_pr_account(
                 "--squash",
                 "--match-head-commit",
                 HEAD_SHA,
+                *(["--admin"] if bypass_rules else []),
             ],
             "selected-token",
         )
@@ -378,6 +424,8 @@ def tracked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
         ({"expected_head": None}, "Expected expected_head"),
         ({"expected_head": HEAD_SHA[:7]}, "Expected expected_head"),
         ({"expected_head": f"--{HEAD_SHA[2:]}"}, "Expected expected_head"),
+        ({"bypass_rules": "true"}, "Expected bypass_rules"),
+        ({"bypass_rules": 1}, "Expected bypass_rules"),
         ({"pr_url": None}, "Select a pull request to merge"),
         ({"pr_url": PR_URL.replace("17", "18")}, "not associated"),
         ({"pr_url": GITLAB_MR_URL}, "Merging a GitLab merge request is not supported"),
@@ -493,6 +541,10 @@ async def test_the_runner_merge_as_route_runs_as_the_account(
             "/v1/sessions/session/resources/github/merge-as", json={**body, "account": "work"}
         )
         missing = await client.post("/v1/sessions/session/resources/github/merge-as", json=body)
+        bypassed = await client.post(
+            "/v1/sessions/session/resources/github/merge-as",
+            json={**body, "account": "work", "bypass_rules": True},
+        )
         # The plain route ignores an account rather than appearing to honor it.
         plain = await client.post(
             "/v1/sessions/session/resources/github/merge", json={**body, "account": "personal"}
@@ -502,9 +554,11 @@ async def test_the_runner_merge_as_route_runs_as_the_account(
     assert missing.status_code == 400
     assert "Expected account" in missing.json()["detail"]
     assert plain.status_code == 200, plain.text
-    merges = [token for argv, token in calls if argv[:2] == ["pr", "merge"]]
+    assert bypassed.status_code == 200, bypassed.text
+    merges = [(argv, token) for argv, token in calls if argv[:2] == ["pr", "merge"]]
     # The plain merge runs as the PR's saved account, which merge-as set to `work`.
-    assert merges == ["token-work", "token-work"]
+    assert [token for _argv, token in merges] == ["token-work"] * 3
+    assert ["--admin" in argv for argv, _token in merges] == [False, True, False]
 
 
 def test_concurrent_merges_each_run_as_their_confirmed_account(
@@ -690,6 +744,8 @@ async def test_runner_routes_read_options_and_merge_the_selected_pr(
                 json.dumps({"viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True}),
                 "",
             )
+        if argv[:2] == ["api", "graphql"]:
+            return _bypass_response(True)
         return 0, "", ""
 
     monkeypatch.setattr(github, "_gh", gh)
@@ -706,6 +762,15 @@ async def test_runner_routes_read_options_and_merge_the_selected_pr(
         merged = await client.post(
             "/v1/sessions/session/resources/github/merge",
             json={"pr_url": PR_URL, "merge_method": "merge", "expected_head": HEAD_SHA},
+        )
+        bypassed = await client.post(
+            "/v1/sessions/session/resources/github/merge",
+            json={
+                "pr_url": PR_URL,
+                "merge_method": "merge",
+                "expected_head": HEAD_SHA,
+                "bypass_rules": True,
+            },
         )
         missing_url = await client.post(
             "/v1/sessions/session/resources/github/merge", json={"merge_method": "merge"}
@@ -726,8 +791,10 @@ async def test_runner_routes_read_options_and_merge_the_selected_pr(
         "object": "session.github.merge_options",
         "methods": ["merge"],
         "default": "merge",
+        "can_bypass": True,
     }
     assert merged.status_code == 200, merged.text
+    assert bypassed.status_code == 200, bypassed.text
     assert merged.json() == {"object": "session.github.pr_merge", "pr_url": PR_URL}
     assert (missing_url.status_code, missing_url.json()["detail"]) == (
         400,
@@ -738,7 +805,15 @@ async def test_runner_routes_read_options_and_merge_the_selected_pr(
     assert disabled.status_code == 200, disabled.text
     assert disabled.json() == {"object": "session.github.pr_merge", "pr_url": PR_URL}
     assert disable_missing_url.status_code == 400
-    assert [argv[:2] for argv in calls] == [["repo", "view"], ["pr", "merge"], ["pr", "merge"]]
+    assert [argv[:2] for argv in calls] == [
+        ["repo", "view"],
+        ["api", "graphql"],
+        ["pr", "merge"],
+        ["pr", "merge"],
+        ["pr", "merge"],
+    ]
+    assert "--admin" not in calls[2]
+    assert calls[3][-1] == "--admin"
     assert calls[-1][-1] == "--disable-auto"
 
 

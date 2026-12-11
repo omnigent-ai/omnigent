@@ -5414,6 +5414,7 @@ class HostProcess:
                 pr_url=cast("str | None", params.get("pr_url")),
                 merge_method=params.get("merge_method"),
                 expected_head=params.get("expected_head"),
+                bypass_rules=params.get("bypass_rules"),
             )
         if op == "github_merge_as":
             return pr_resource.merge_pr_as(
@@ -5423,6 +5424,7 @@ class HostProcess:
                 merge_method=params.get("merge_method"),
                 expected_head=params.get("expected_head"),
                 account=params.get("account"),
+                bypass_rules=params.get("bypass_rules"),
             )
         if op == "github_disable_auto_merge":
             return pr_resource.disable_pr_auto_merge(

@@ -1004,6 +1004,14 @@ _MERGE_METHODS = (
     ("squash", "squashMergeAllowed"),
     ("rebase", "rebaseMergeAllowed"),
 )
+# Whether the viewer may merge past unmet branch protections or rulesets.
+_VIEWER_CAN_BYPASS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { viewerCanMergeAsAdmin }
+  }
+}
+"""
 
 
 def _shape_labels(raw: Any) -> list[dict[str, str | None]]:
@@ -2598,37 +2606,78 @@ def _apply_label_edit(
     return {"object": PR_LABELS_OBJECT, "labels": _shape_labels(labels)}
 
 
+def _viewer_can_bypass(
+    root: str, host: list[str], token: str | None, reference: PullRequestRef
+) -> bool:
+    """Whether the viewer can merge the PR before its requirements are met.
+
+    Best effort: a host that can't answer (say, an older GitHub Enterprise)
+    reports ``False``, which only hides the bypass option.
+    """
+    owner, name = reference.repository.split("/", 1)
+    rc, out, _ = _gh(
+        [
+            "api",
+            "graphql",
+            *host,
+            "-f",
+            f"query={_VIEWER_CAN_BYPASS_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"name={name}",
+            "-F",
+            f"number={reference.number}",
+        ],
+        cwd=root,
+        token=token,
+    )
+    try:
+        pull_request = json.loads(out)["data"]["repository"]["pullRequest"] if rc == 0 else None
+    except (ValueError, KeyError, TypeError):
+        return False
+    return isinstance(pull_request, dict) and pull_request.get("viewerCanMergeAsAdmin") is True
+
+
 def _merge_options(root: str, reference: PullRequestRef) -> dict[str, Any]:
     """Return the merge methods the PR's repository allows and the one to preselect.
 
     The default is the viewer's last-used method, or the repository default,
-    when it is allowed; otherwise the first allowed method.
+    when it is allowed; otherwise the first allowed method. ``can_bypass`` says
+    whether the viewer may merge without waiting for requirements to be met.
 
     :raises ValueError: When ``gh`` cannot read the repository's merge settings.
     """
     fields = ",".join(["viewerDefaultMergeMethod", *(field for _, field in _MERGE_METHODS)])
     with _gh_deadline_scope(time.monotonic() + _PR_EDIT_REQUEST_SECONDS):
-        _host_args(root, reference)
+        host = _host_args(root, reference)
+        token = _pr_token(root, reference)
         rc, out, _ = _gh(
             ["repo", "view", _repo_argument(reference), "--json", fields],
             cwd=root,
-            token=_pr_token(root, reference),
+            token=token,
         )
-    if rc != 0:
-        raise ValueError(
-            "GitHub could not read this repository's merge settings. Refresh to retry."
-        )
-    try:
-        data = json.loads(out)
-    except ValueError as exc:
-        raise ValueError("GitHub returned unexpected merge settings") from exc
-    if not isinstance(data, dict):
-        raise ValueError("GitHub returned unexpected merge settings")
+        if rc != 0:
+            raise ValueError(
+                "GitHub could not read this repository's merge settings. Refresh to retry."
+            )
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            raise ValueError("GitHub returned unexpected merge settings") from exc
+        if not isinstance(data, dict):
+            raise ValueError("GitHub returned unexpected merge settings")
+        can_bypass = _viewer_can_bypass(root, host, token, reference)
     methods = [method for method, field in _MERGE_METHODS if data.get(field) is True]
     preferred = data.get("viewerDefaultMergeMethod")
     preferred = preferred.lower() if isinstance(preferred, str) else None
     default = preferred if preferred in methods else next(iter(methods), None)
-    return {"object": MERGE_OPTIONS_OBJECT, "methods": methods, "default": default}
+    return {
+        "object": MERGE_OPTIONS_OBJECT,
+        "methods": methods,
+        "default": default,
+        "can_bypass": can_bypass,
+    }
 
 
 def _merge_error(stderr: str, *, action: str) -> str:
@@ -2733,6 +2782,7 @@ def _merge_pr(
     merge_method: str,
     expected_head: str,
     account: str | None = None,
+    bypass_rules: bool = False,
 ) -> dict[str, Any]:
     """Merge the PR with ``gh pr merge``, only while its head is ``expected_head``.
 
@@ -2740,12 +2790,17 @@ def _merge_pr(
     since the panel showed it.
 
     :param account: Run as this account instead of the PR's saved one.
+    :param bypass_rules: Add ``--admin``, merging before required checks and
+        reviews pass when the account may bypass them.
     :raises ValueError: With a user-facing message when GitHub refuses the merge.
     """
+    flags = [f"--{merge_method}", "--match-head-commit", expected_head]
+    if bypass_rules:
+        flags.append("--admin")
     _run_pr_merge(
         root,
         reference,
-        [f"--{merge_method}", "--match-head-commit", expected_head],
+        flags,
         action="merge this pull request",
         timed_out=_MERGE_TIMED_OUT,
         account=account,

@@ -1144,6 +1144,15 @@ def _merge_request(merge_method: object, expected_head: object) -> tuple[str, st
     return merge_method, expected_head
 
 
+def _bypass_rules(value: object) -> bool:
+    """Validate a merge's ``bypass_rules`` flag; an absent flag is ``False``."""
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ValueError("Expected bypass_rules to be true or false")
+    return value
+
+
 @_invalidates_panel_reads
 def merge_pr(
     root: str,
@@ -1152,18 +1161,24 @@ def merge_pr(
     pr_url: str | None = None,
     merge_method: object = None,
     expected_head: object = None,
+    bypass_rules: object = None,
 ) -> dict[str, Any]:
     """Merge the selected PR, only while its head is still ``expected_head``.
 
     :param merge_method: ``merge``, ``squash``, or ``rebase``.
     :param expected_head: The full head commit SHA the user reviewed.
+    :param bypass_rules: Merge without waiting for requirements to be met.
     :returns: A ``session.github.pr_merge``.
-    :raises ValueError: On an unknown method or malformed SHA, without a
-        selected tracked PR, or when the provider refuses the merge.
+    :raises ValueError: On an unknown method, malformed SHA, or non-boolean
+        ``bypass_rules``, without a selected tracked PR, or when the provider
+        refuses the merge.
     """
     method, head = _merge_request(merge_method, expected_head)
+    bypass = _bypass_rules(bypass_rules)
     facet, reference = _merge_target(session_id, pr_url)
-    return facet.merge(root, reference, merge_method=method, expected_head=head)
+    return facet.merge(
+        root, reference, merge_method=method, expected_head=head, bypass_rules=bypass
+    )
 
 
 @_invalidates_panel_reads
@@ -1175,6 +1190,7 @@ def merge_pr_as(
     merge_method: object = None,
     expected_head: object = None,
     account: object = None,
+    bypass_rules: object = None,
 ) -> dict[str, Any]:
     """Merge like :func:`merge_pr`, as ``account``, the account the user confirmed.
 
@@ -1185,6 +1201,7 @@ def merge_pr_as(
         merge as a chosen account. It never merges as the saved account instead.
     """
     method, head = _merge_request(merge_method, expected_head)
+    bypass = _bypass_rules(bypass_rules)
     if not isinstance(account, str) or not account.strip():
         raise ValueError("Expected account to be an account login")
     facet, reference = _merge_target(session_id, pr_url)
@@ -1197,7 +1214,12 @@ def merge_pr_as(
         raise ValueError("This provider can't merge as a chosen account.")
     facet.set_preference(root, reference, account=account, remote=None)
     return facet.merge_as(
-        root, reference, merge_method=method, expected_head=head, account=account
+        root,
+        reference,
+        merge_method=method,
+        expected_head=head,
+        account=account,
+        bypass_rules=bypass,
     )
 
 

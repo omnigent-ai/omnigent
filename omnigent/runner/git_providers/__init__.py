@@ -284,6 +284,7 @@ class AccountMergeFacet(Protocol):
         merge_method: str,
         expected_head: str,
         account: str,
+        bypass_rules: bool = False,
     ) -> dict[str, Any]:
         """Merge like :meth:`PullRequestFacet.merge`, but as ``account``.
 
@@ -605,12 +606,19 @@ class PullRequestFacet(Protocol):
         ...
 
     def merge(
-        self, root: str, reference: PullRequestRef, *, merge_method: str, expected_head: str
+        self,
+        root: str,
+        reference: PullRequestRef,
+        *,
+        merge_method: str,
+        expected_head: str,
+        bypass_rules: bool = False,
     ) -> dict[str, Any]:
         """Merge the PR with ``merge_method``, refusing if its head is not ``expected_head``.
 
         The orchestrator calls it only with ``merging``, a method from
         ``merge``, ``squash``, and ``rebase``, and a full commit SHA.
+        ``bypass_rules`` merges before the PR's requirements are met.
 
         :returns: A ``session.github.pr_merge``.
         :raises ValueError: With a user-facing message when the provider refuses.

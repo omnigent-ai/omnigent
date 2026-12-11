@@ -1433,6 +1433,8 @@ export interface PullRequestMergeOptions {
   methods: PullRequestMergeMethod[];
   /** The method to preselect; null when the repository allows none. */
   default: PullRequestMergeMethod | null;
+  /** The viewer may merge without waiting for requirements to be met; absent from older hosts. */
+  can_bypass?: boolean;
 }
 
 /** The merge methods the selected PR's repository allows, for the Merge button and dialog. */
@@ -1467,6 +1469,8 @@ export interface PullRequestMergeRequest {
   /** The account the dialog showed. The merge runs as it, through a route that a
    *  server or host unable to bind it refuses, and it becomes the PR's account. */
   account?: string;
+  /** Merge without waiting for required checks and reviews (GitHub's bypass rules). */
+  bypassRules?: boolean;
 }
 
 const MERGE_AS_UNSUPPORTED =
@@ -1495,6 +1499,7 @@ export function useMergePullRequest(conversationId: string) {
         pr_url: request.prUrl,
         merge_method: request.mergeMethod,
         expected_head: request.expectedHead,
+        ...(request.bypassRules ? { bypass_rules: true } : {}),
       };
       if (request.account === undefined) {
         return fetchPullRequestEditResource<PullRequestMergeResult>(conversationId, "merge", {
