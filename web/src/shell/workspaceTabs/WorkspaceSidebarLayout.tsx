@@ -64,12 +64,15 @@ export type WorkspaceSidebarResize = RememberedPaneWidth;
 
 /**
  * A page's sidebar visibility; the docked choice is remembered per device under
- * ``storageKey``. With ``alwaysShown`` (nothing to show beside it), the sidebar can't be
+ * ``storageKey``, docked until chosen otherwise unless ``hiddenByDefault``. With ``alwaysShown`` (nothing to show beside it), the sidebar can't be
  * hidden: it docks on a wide page and fills a narrow one rather than opening as a popover.
  */
 export function useWorkspaceSidebar(
   storageKey: string,
-  { alwaysShown = false }: { alwaysShown?: boolean } = {},
+  {
+    alwaysShown = false,
+    hiddenByDefault = false,
+  }: { alwaysShown?: boolean; hiddenByDefault?: boolean } = {},
 ): WorkspaceSidebarState {
   const [element, setElement] = useState<HTMLElement | null>(null);
   const width = useElementWidth(element);
@@ -78,7 +81,7 @@ export function useWorkspaceSidebar(
   const fills = !measuredWide && alwaysShown;
   // A filled page docks its sidebar, so it shows and toggles as a wide one does.
   const wide = measuredWide || fills;
-  const [docked, setDocked] = useState(() => readSidebarVisible(storageKey, true));
+  const [docked, setDocked] = useState(() => readSidebarVisible(storageKey, !hiddenByDefault));
   const [popoverOpen, setPopoverOpen] = useState(false);
   const toggle = useCallback(() => {
     if (alwaysShown) return;

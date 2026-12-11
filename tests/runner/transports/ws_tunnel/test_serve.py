@@ -11,11 +11,11 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from types import SimpleNamespace, TracebackType
 from typing import Any, TypedDict, Unpack
 
 import pytest
+from websockets.datastructures import Headers
 from websockets.exceptions import (
     ConnectionClosedError,
     ConnectionClosedOK,
@@ -292,6 +292,7 @@ async def test_serve_tunnel_resets_backoff_after_successful_connection(
             raise ConnectionError("temporary outage")
         if outcome == "stop":
             raise asyncio.CancelledError
+        _kwargs["on_connected"]()
 
     async def _sleep(delay: float) -> None:
         """Record reconnect delays without waiting.
@@ -303,6 +304,8 @@ async def test_serve_tunnel_resets_backoff_after_successful_connection(
 
     monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
     monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    # Every connected attempt counts as healthy, however briefly it lived.
+    monkeypatch.setattr(serve_module, "_STABLE_CONNECTION_DURATION_S", 0.0)
     # Pin jitter to 0 so sleep delays are the unjittered backoff curve.
     monkeypatch.setattr(serve_module.random, "uniform", lambda *_args, **_kw: 0.0)
 
@@ -317,6 +320,129 @@ async def test_serve_tunnel_resets_backoff_after_successful_connection(
     # After backoff init 0.5s -> 1.0s, then reset to 0.5s after the
     # successful "clean" connection.
     assert sleeps == [0.5, 1.0, 0.5]
+
+
+def _scripted_serve_once(outcomes: list[object]) -> Callable[..., Any]:
+    """Return a ``_serve_tunnel_once`` stand-in that plays *outcomes* in order.
+
+    An exception is raised; ``"connected"`` connects then returns cleanly;
+    a ``_CloseDetails`` connects then returns those close details.
+    """
+    pending = iter(outcomes)
+
+    async def _serve_once(*_args: Any, **kwargs: Any) -> object:
+        outcome = next(pending, asyncio.CancelledError())
+        if isinstance(outcome, BaseException):
+            raise outcome
+        kwargs["on_connected"]()
+        return None if outcome == "connected" else outcome
+
+    return _serve_once
+
+
+def _upgrade_429(retry_after: str | None = None) -> InvalidStatus:
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+    return InvalidStatus(Response(429, "Too Many Requests", Headers(headers), b""))
+
+
+async def _reconnect_sleeps(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[object]
+) -> list[float]:
+    """Run the reconnect loop over *outcomes* and return each reconnect wait."""
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _scripted_serve_once(outcomes))
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    # Midpoints: no ±50% jitter, recycles at the middle of their spread, hints exact.
+    monkeypatch.setattr(serve_module.random, "uniform", lambda low, high: (low + high) / 2)
+    monkeypatch.setattr(serve_module.random, "random", lambda: 0.0)
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_scripted",
+            runner_version="0.1.0",
+        )
+    return sleeps
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_caps_rate_limit_waits_and_resets_after_a_healthy_tunnel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hints and the hint-less backoff are capped; a healthy connection resets the backoff."""
+    monkeypatch.setattr(serve_module, "_RATE_LIMIT_MAX_HINT_S", 30.0)
+    monkeypatch.setattr(serve_module, "_RATE_LIMIT_BACKOFF_CAP_S", 4.0)
+    monkeypatch.setattr(serve_module, "_STABLE_CONNECTION_DURATION_S", 0.0)
+    sleeps = await _reconnect_sleeps(
+        monkeypatch,
+        [
+            _upgrade_429("999"),
+            _upgrade_429(),
+            _upgrade_429(),
+            _upgrade_429(),
+            "connected",
+            _upgrade_429(),
+        ],
+    )
+    # 999 s capped to 30 s; then 2, 4, 4 (capped) halved; the healthy tunnel resets to 1 s.
+    assert sleeps == [30.0, 1.0, 2.0, 2.0, 0.5, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_keeps_backing_off_after_short_lived_clean_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that accepts and promptly closes cleanly doesn't reset the backoff."""
+    assert await _reconnect_sleeps(monkeypatch, ["connected"] * 4) == [0.5, 1.0, 2.0, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_spreads_a_clean_going_away_close_like_a_recycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A clean 1001 close is a server recycle: spread, prompt and not escalated."""
+    going_away = serve_module._CloseDetails(code=1001, reason="going away")
+    sleeps = await _reconnect_sleeps(monkeypatch, [going_away, ConnectionError("blip")])
+    assert sleeps == [1.75, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_waits_for_rate_limit_hints_and_backs_off_without_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429 and 1013 waits follow the server's hint; without one the wait doubles.
+
+    An unrelated failure in between neither resets the limit's backoff nor
+    escalates from it.
+    """
+    hinted_close = ConnectionClosedError(
+        Close(1013, '{"code":"rate_limited","retry_after_s":4}'), None
+    )
+    sleeps = await _reconnect_sleeps(
+        monkeypatch,
+        [
+            _upgrade_429("7"),
+            hinted_close,
+            _upgrade_429(),
+            ConnectionError("blip"),
+            _upgrade_429(),
+        ],
+    )
+    assert sleeps == [7.0, 4.0, 2.0, 0.5, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_backs_off_past_a_repeated_short_rate_limit_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A short ``Retry-After`` is a floor: repeated 429s keep backing off past it."""
+    sleeps = await _reconnect_sleeps(monkeypatch, [_upgrade_429("1")] * 5)
+    # The larger of the 1 s hint and half the doubling step (1, 2, 4, 8, 16 s).
+    assert sleeps == [1.0, 1.0, 2.0, 4.0, 8.0]
 
 
 @pytest.mark.asyncio
@@ -1326,6 +1452,8 @@ async def test_serve_tunnel_once_sends_bearer_header(
 
     hello = decode_frame(captured["sent"])
     assert isinstance(hello, HelloFrame)
+    # The server learns the same startup time the runner's own row reports.
+    assert hello.process_age_ms == attributes["process_age_ms"]
     assert CAP_FILESYSTEM_ATTACHMENTS in hello.capabilities
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
@@ -1362,6 +1490,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
     assert reconnected["downtime_s"] >= 1.5
     assert reconnected["process_age_ms"] is None
     assert json.loads(captured["sent"])["connection_id"] == "conn-reconnect"
+    assert "process_age_ms" not in json.loads(captured["sent"])
 
 
 async def test_serve_tunnel_once_sends_org_header(
@@ -3003,15 +3132,18 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
 
     A runner that already completed an upgrade proved its credentials, so a
     later 403 is almost always a network-path artifact (a dropped VPN whose
-    proxy answers the upgrade before it reaches the server). Exiting would
-    take down every conversation on the runner, so the fatal streak applies
-    only before the first successful upgrade — mirroring both the
-    login-redirect path here and the host tunnel's status classification.
+    proxy answers the upgrade before it reaches the server) or a credential
+    that needs a new sign-in. Exiting would take down every conversation on the
+    runner, so the fatal streak applies only before the first successful upgrade.
+    Past the first, refreshed retry it waits the slower auth backoff instead, up to
+    its 5 minute cap, and keeps retrying there.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :returns: None.
     """
-    rejections_after_connect = 5
+    from omnigent.util.tunnel_limits import TUNNEL_AUTH_RETRY_BASE_ENV_VAR
+
+    rejections_after_connect = 12
     attempts: list[int] = []
     sleeps: list[float] = []
 
@@ -3019,7 +3151,6 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
         app: Any,
         *,
         tunnel_url: str,
-        server_url: str = "",
         runner_id: str,
         runner_version: str,
         auth_token: str | None = None,
@@ -3027,12 +3158,12 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
         on_connected: Any = None,
         **_kwargs: Any,
     ) -> None:
-        """Connect once, then reject every reconnect with HTTP 403.
+        """Connect once, then reject every later upgrade with HTTP 403.
 
         :param app: Runner ASGI app.
-        :param tunnel_url: WebSocket URL.
-        :param runner_id: Stable runner id.
-        :param runner_version: Runner version string.
+        :param tunnel_url: Tunnel URL.
+        :param runner_id: Runner id.
+        :param runner_version: Runner version.
         :param auth_token: Optional bearer token.
         :param tunnel_token: Optional tunnel binding token.
         :param on_connected: Successful-upgrade callback from the loop.
@@ -3056,6 +3187,7 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
         """
         sleeps.append(delay)
 
+    monkeypatch.delenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, raising=False)
     monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
     monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
     # Pin jitter to 0 so sleep delays are the unjittered backoff curve.
@@ -3067,14 +3199,92 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
         await serve_tunnel(
             _noop_app,
             server_url="http://127.0.0.1:8000",
-            runner_id="runner_403_connected_retry",
+            runner_id="runner_retry_403_forever",
             runner_version="0.1.0",
         )
 
     assert len(attempts) == 2 + rejections_after_connect
-    # Backoff escalates to the cap instead of resetting to the base delay on
-    # every rejection — a reset would retry every ~0.5s for the whole outage.
-    assert sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 10.0]
+    # The clean close and the first refusal keep the usual short delays; later
+    # refusals wait the auth backoff, doubling from 5 s to its 5 min cap and staying
+    # there, instead of the 10 s reconnect cap.
+    assert sleeps == [0.5, 1.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, *[300.0] * 5]
+
+
+@pytest.mark.asyncio
+async def test_connected_runner_backoff_grows_through_other_failures_until_it_connects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a successful upgrade resets a connected runner's refused-upgrade backoff.
+
+    A 429 or a network failure between refusals keeps the count, so the auth backoff
+    keeps growing through the mix instead of falling back to its first step.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    from omnigent.util.tunnel_limits import (
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
+        tunnel_auth_retry_delay_s,
+    )
+
+    steps = ["connect", "403", "403", "429", "403", "network", "403", "connect", "403"]
+    streaks: list[int] = []
+    auth_waits: list[float | None] = []
+    sleeps: list[float] = []
+
+    def _auth_wait(refusals: int) -> float | None:
+        streaks.append(refusals)
+        auth_waits.append(tunnel_auth_retry_delay_s(refusals))
+        return auth_waits[-1]
+
+    async def _serve_once(app: Any, *, on_connected: Any = None, **_kwargs: Any) -> None:
+        """Play the next scripted attempt.
+
+        :param app: Runner ASGI app.
+        :param on_connected: Successful-upgrade callback from the loop.
+        :raises InvalidStatus: For a scripted refusal or rate limit.
+        :raises OSError: For a scripted network failure.
+        :raises asyncio.CancelledError: Once the script is exhausted.
+        """
+        del app
+        if not steps:
+            raise asyncio.CancelledError
+        step = steps.pop(0)
+        if step == "connect":
+            on_connected()
+            return
+        if step == "network":
+            raise OSError("network unreachable")
+        raise InvalidStatus(Response(int(step), "Refused", Headers(), b""))
+
+    async def _sleep(delay: float) -> None:
+        """Record retry backoff delays without waiting.
+
+        :param delay: Reconnect delay.
+        :returns: None.
+        """
+        sleeps.append(delay)
+
+    monkeypatch.delenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, raising=False)
+    monkeypatch.setattr(serve_module, "tunnel_auth_retry_delay_s", _auth_wait)
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(serve_module.random, "uniform", lambda *_args, **_kw: 0.0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_backoff_through_other_failures",
+            runner_version="0.1.0",
+        )
+
+    assert steps == []
+    # The 429 and the network failure kept the count; the second connection reset it.
+    assert streaks == [1, 2, 3, 4, 1]
+    assert auth_waits == [None, 5.0, 10.0, 20.0, None]
+    # The runner slept those waits after the 2nd, 3rd and 4th refusals (attempts 3, 5, 7).
+    assert [sleeps[2], sleeps[4], sleeps[6]] == [5.0, 10.0, 20.0]
 
 
 @pytest.mark.asyncio
@@ -3977,50 +4187,3 @@ async def test_pending_sign_in_cancellation_clears_launch_marker(tmp_path, monke
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-
-
-def test_linux_process_age_ms_uses_the_boot_relative_clock(tmp_path: Path) -> None:
-    """Age is uptime minus the process start time, both boot-relative."""
-    (tmp_path / "self").mkdir()
-    (tmp_path / "uptime").write_text("1000.50 4000.00\n")
-    ticks_per_s = os.sysconf("SC_CLK_TCK")
-    start_ticks = int(998.25 * ticks_per_s)
-    # A command name with spaces and ")" must not shift the fields.
-    fields = ["S", *["0"] * 18, str(start_ticks), "0"]
-    (tmp_path / "self" / "stat").write_text(f"123 (python (x) y) {' '.join(fields)}\n")
-
-    assert serve_module._linux_process_age_ms(str(tmp_path)) == 2250
-
-
-def test_linux_process_age_ms_is_none_without_procfs(tmp_path: Path) -> None:
-    assert serve_module._linux_process_age_ms(str(tmp_path / "missing")) is None
-
-
-def test_process_age_ms_falls_back_to_psutil_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without procfs, the age is wall time since psutil's creation time."""
-
-    class _Process:
-        def create_time(self) -> float:
-            return 1_000.0
-
-    monkeypatch.setattr(serve_module, "_linux_process_age_ms", lambda: None)
-    monkeypatch.setattr("psutil.Process", _Process)
-    monkeypatch.setattr(serve_module.time, "time", lambda: 1_002.5)
-
-    assert serve_module._process_age_ms() == 2_500
-
-
-def test_process_age_ms_is_none_when_the_process_is_unreadable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A psutil failure leaves the age unknown instead of failing the connect row."""
-    import psutil
-
-    class _Process:
-        def create_time(self) -> float:
-            raise psutil.AccessDenied()
-
-    monkeypatch.setattr(serve_module, "_linux_process_age_ms", lambda: None)
-    monkeypatch.setattr("psutil.Process", _Process)
-
-    assert serve_module._process_age_ms() is None

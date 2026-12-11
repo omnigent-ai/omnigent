@@ -56,6 +56,7 @@ from omnigent.server.schemas import (
     SandboxStatus,
     ServerStreamEvent,
 )
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL as _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
     StateUpdate,
 )
@@ -657,6 +658,11 @@ _session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]
 )
 
 
+def running_session_ids() -> list[tuple[int, str]]:
+    """Snapshot this replica's running sessions across workspaces without SQL."""
+    return [key for key, status in _session_status_cache.all_items() if status == "running"]
+
+
 def _next_status_intake() -> int:
     """Order status intake across all sessions without reusing numbers after cleanup."""
     return next(_status_intake_sequence)
@@ -1027,6 +1033,13 @@ _CURSOR_FORK_HISTORY_HARNESSES: frozenset[str] = _fork_history_harness_ids(ForkH
 _DENY_SENTINEL_PREFIX = "[Denied by policy: "
 
 
+def deny_sentinel(reason: str) -> str:
+    """Bracket denial text without repeating an existing policy prefix."""
+    if reason.startswith("Denied by policy '"):
+        return f"[{reason}]"
+    return f"{_DENY_SENTINEL_PREFIX}{reason}]"
+
+
 _MAX_TERMINAL_LAUNCH_ARGS = 256
 
 
@@ -1297,6 +1310,7 @@ __all__ = [
     "_SUBAGENT_STATUS_TYPE",
     "_TERMINAL_RESPONSE_EVENT_TYPES",
     "_TURN_ACTOR_LABEL",
+    "_TURN_LEVEL_CAP_LABEL",
     "_UI_ADDED_AGENT_TITLE_PREFIX",
     "_UPLOAD_READ_CHUNK_BYTES",
     "_WATCHER_TASKS",
@@ -1345,9 +1359,11 @@ __all__ = [
     "_session_terminal_pending_cache",
     "_session_turn_end_notifications",
     "_unbound_managed_launch_tasks",
+    "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",
     "host_interactive_shells_for_request",
+    "running_session_ids",
     "set_server_host_registry",
     "set_server_runner_router",
 ]

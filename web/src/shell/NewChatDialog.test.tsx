@@ -93,7 +93,8 @@ import {
   NewChatLandingScreen,
   resetLandingDraft,
 } from "./NewChatDialog";
-import { newSessionHoldsSpaceDraft } from "./landingDrafts";
+import { landingDrafts, newSessionHoldsSpaceDraft } from "./landingDrafts";
+import { writeProjectLaunchDefaults } from "@/lib/projectLaunchPreferences";
 import {
   useSandboxModelOptions,
   useSandboxUnsupportedAgents,
@@ -136,6 +137,7 @@ import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/ide
 import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import {
+  useHostFileMentions,
   useHostModelOptions,
   fetchHosts,
   useHosts,
@@ -306,6 +308,7 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
   const fetchHostsMock = vi.fn(async (_includeSandbox?: boolean): Promise<Host[]> => []);
   return {
     useHosts: vi.fn(),
+    useHostFileMentions: vi.fn(),
     useHostModelOptions: vi.fn(),
     fetchHosts: fetchHostsMock,
     // The on-demand refresh reads through the mocked fetch; filtering stays real.
@@ -1098,6 +1101,16 @@ describe("deriveHomeDir", () => {
 // A failed POST /v1/sessions must surface a reason, not silently
 // reset the button. These pin the message the screen shows.
 describe("describeCreateError", () => {
+  it("says a rate-limited create wasn't made, from its status and Retry-After", async () => {
+    const res = new Response(JSON.stringify({ message: "Too many requests." }), {
+      status: 429,
+      headers: { "Retry-After": "3" },
+    });
+    expect(await describeCreateError(res)).toBe(
+      "Rate limited: session not created. Try again in 3s.",
+    );
+  });
+
   it("uses FastAPI's detail string", async () => {
     const res = fakeResponse(400, async () => ({ detail: "host is offline" }));
     expect(await describeCreateError(res)).toBe("host is offline");
@@ -1328,6 +1341,7 @@ function setupLandingMocks() {
   resolveIdentityMock.mockReset();
   resolveIdentityMock.mockResolvedValue(null);
   useHostsMock.mockReset();
+  vi.mocked(useHostFileMentions).mockReset();
   useConversationsMock.mockReset();
   useConversationsMock.mockReturnValue({ data: undefined });
   useProjectsMock.mockReset();
@@ -1447,6 +1461,12 @@ function LandingNavigationProbe() {
       </output>
       <button type="button" onClick={() => navigate("?debug=1")}>
         Change unrelated query
+      </button>
+      <button type="button" onClick={() => navigate("/")}>
+        Open a plain new chat
+      </button>
+      <button type="button" onClick={() => navigate("/?project=Beta")}>
+        Open project Beta
       </button>
       <button type="button" onClick={() => navigate("?prompt=Another+request")}>
         Open another prompt link
@@ -2361,7 +2381,7 @@ describe("NewChatLandingScreen initial picker loading", () => {
     });
     editDraft("Waiting for the pinned agent");
     expect(expectLoading()).toBe(loading);
-    expect(useAvailableAgentsMock).toHaveBeenCalledWith({ pinnedAgentIds: ["a1"] });
+    expect(useAvailableAgentsMock).toHaveBeenCalledWith({ pinnedAgentIds: ["a1", "a2"] });
 
     pinnedAgentsReady = true;
     editDraft("Waiting for the configured host's models");
@@ -2378,6 +2398,232 @@ describe("NewChatLandingScreen initial picker loading", () => {
     expect(expectReadyPicker()).toHaveTextContent("Fable 5.1");
     expect(expectReadyPicker()).toHaveTextContent("Max");
     expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(/machine-2/);
+  });
+
+  /** The session list never answers; each stored agent id stands as `statuses` says. */
+  function mockPendingListWith(statuses: Record<string, "found" | "absent" | "pending">) {
+    useAvailableAgentsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: DEFAULT_LANDING_AGENTS,
+      isPlaceholderData: true,
+      pinnedAgentStatus: statuses,
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+  }
+
+  function openProject() {
+    mockHosts([host("online")]);
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "proj_alpha", name: "Alpha" }],
+    });
+    useProjectConfigMock.mockImplementation((id: string | null) =>
+      id === null
+        ? DISABLED_QUERY_RESULT
+        : ({
+            ...SUCCESS_QUERY_STATE,
+            data: { host_id: "host_1" },
+          } as unknown as ReturnType<typeof useProjectConfigMock>),
+    );
+    mockModelQueries(() => preferredModels);
+  }
+
+  it.each([
+    { status: "found", ready: true },
+    { status: "pending", ready: false },
+  ] as const)(
+    "shows a project's picker while the session list is pending only once its last-used agent is $status",
+    ({ status, ready }) => {
+      localStorage.setItem(LAST_AGENT_KEY, "a1");
+      openProject();
+      mockPendingListWith({ a1: status });
+      renderLanding({}, "/?project=Alpha");
+
+      if (ready) expectReadyPicker();
+      else expectLoading();
+    },
+  );
+
+  it("waits on the remembered agent once the project's stale last start agent is gone", () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a2");
+    writeProjectLaunchDefaults("proj_alpha", { agentId: "a_stale_start" }, { host_id: "host_1" });
+    openProject();
+    mockPendingListWith({ a_stale_start: "absent", a2: "pending" });
+    const { rerenderWith } = renderLanding({}, "/?project=Alpha");
+
+    expectLoading();
+    // Once the remembered agent resolves it is the one selected, not the default.
+    mockPendingListWith({ a_stale_start: "absent", a2: "found" });
+    rerenderWith({});
+    expect(expectReadyPicker()).toHaveAccessibleName(
+      new RegExp(DEFAULT_LANDING_AGENTS.find((agent) => agent.id === "a2")!.display_name),
+    );
+  });
+
+  it("does not let a draft another project discarded stand in for the project's own agent", () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a1");
+    landingDrafts.set(null, {
+      draft: { project: "Beta", message: "", pickedAgentId: "a1", mcpRegistryServices: [] },
+      revision: 0,
+    } as unknown as ReturnType<typeof landingDrafts.get> & object);
+    writeProjectLaunchDefaults("proj_beta", { agentId: "a2" }, { host_id: "host_1" });
+    openProject();
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [
+        { id: "proj_alpha", name: "Alpha" },
+        { id: "proj_beta", name: "Beta" },
+      ],
+    });
+    mockPendingListWith({ a1: "found", a2: "pending" });
+    try {
+      const { rerenderWith } = renderLanding({}, "/?project=Alpha");
+      // Moving to Beta without remounting discards the draft's agent, so Beta's own
+      // last start is the one waited on, not the listed agent the draft named.
+      fireEvent.click(screen.getByText("Open project Beta"));
+      expectLoading();
+
+      mockPendingListWith({ a1: "found", a2: "found" });
+      rerenderWith({});
+      expect(expectReadyPicker()).toHaveAccessibleName(
+        new RegExp(DEFAULT_LANDING_AGENTS.find((agent) => agent.id === "a2")!.display_name),
+      );
+    } finally {
+      landingDrafts.delete(null);
+    }
+  });
+
+  it("ignores a stale global preference when the project's last start agent is known", () => {
+    // The project's last start outranks the global preference, whose lookup is still open.
+    localStorage.setItem(LAST_AGENT_KEY, "a_stale");
+    writeProjectLaunchDefaults("proj_alpha", { agentId: "a1" }, { host_id: "host_1" });
+    openProject();
+    mockPendingListWith({ a1: "found", a_stale: "pending" });
+    renderLanding({}, "/?project=Alpha");
+
+    expectReadyPicker();
+  });
+});
+
+describe("NewChatLandingScreen remembered agent while the session list is pending", () => {
+  const pendingModels = { ...PENDING_QUERY_STATE, data: undefined };
+
+  beforeEach(() => {
+    setupLandingMocks();
+    mockHosts([host("online")]);
+    mockModelQueries(() => pendingModels);
+  });
+
+  /** The list holds only catalog rows; a pin is resolved once every pinned id is listed. */
+  function listWithPinsResolvedOnlyWhenListed() {
+    useAvailableAgentsMock.mockImplementation(
+      (options) =>
+        ({
+          ...SUCCESS_QUERY_STATE,
+          data: DEFAULT_LANDING_AGENTS,
+          isPlaceholderData: true,
+          pinnedAgentStatus: Object.fromEntries(
+            (options?.pinnedAgentIds ?? []).map((id) => [
+              id,
+              DEFAULT_LANDING_AGENTS.some((agent) => agent.id === id) ? "found" : "pending",
+            ]),
+          ),
+        }) as unknown as ReturnType<typeof useAvailableAgents>,
+    );
+  }
+
+  it("selects no other agent in place of a remembered one that is not yet resolved", () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a_only_in_a_session");
+    listWithPinsResolvedOnlyWhenListed();
+    renderLanding();
+
+    expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(
+      DEFAULT_LANDING_AGENTS[0]!.display_name,
+    );
+  });
+
+  it("waits on the agent remembered when a project visit becomes a plain new chat", () => {
+    localStorage.setItem(LAST_AGENT_KEY, DEFAULT_LANDING_AGENTS[1]!.id);
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "proj_alpha", name: "Alpha" }],
+    });
+    useProjectConfigMock.mockImplementation((id: string | null) =>
+      id === null
+        ? DISABLED_QUERY_RESULT
+        : ({
+            ...SUCCESS_QUERY_STATE,
+            data: { host_id: "host_1" },
+          } as unknown as ReturnType<typeof useProjectConfigMock>),
+    );
+    listWithPinsResolvedOnlyWhenListed();
+    renderLanding({}, "/?project=Alpha");
+
+    // Another tab remembers an agent only a session lists, then this composer
+    // moves to a plain new chat without remounting.
+    localStorage.setItem(LAST_AGENT_KEY, "a_only_in_a_session");
+    fireEvent.click(screen.getByText("Open a plain new chat"));
+
+    expect(
+      useAvailableAgentsMock.mock.calls.flatMap(([options]) => options?.pinnedAgentIds ?? []),
+    ).toContain("a_only_in_a_session");
+    expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(
+      DEFAULT_LANDING_AGENTS[0]!.display_name,
+    );
+  });
+
+  it("does not wait on the agent of a draft another project discarded", () => {
+    localStorage.setItem(LAST_AGENT_KEY, DEFAULT_LANDING_AGENTS[0]!.id);
+    landingDrafts.set(null, {
+      draft: {
+        project: "Beta",
+        message: "kept text",
+        pickedAgentId: "a_gone",
+        mcpRegistryServices: [],
+      },
+      revision: 0,
+    } as unknown as ReturnType<typeof landingDrafts.get> & object);
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "proj_alpha", name: "Alpha" }],
+    });
+    useProjectConfigMock.mockImplementation((id: string | null) =>
+      id === null
+        ? DISABLED_QUERY_RESULT
+        : ({
+            ...SUCCESS_QUERY_STATE,
+            data: { host_id: "host_1" },
+          } as unknown as ReturnType<typeof useProjectConfigMock>),
+    );
+    mockModelQueries(() => ({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "opus", displayName: "Opus", isDefault: true }],
+    }));
+    listWithPinsResolvedOnlyWhenListed();
+    try {
+      renderLanding({}, "/?project=Alpha");
+
+      expect(screen.queryByTestId("new-chat-landing-picker-loading")).toBeNull();
+    } finally {
+      landingDrafts.delete(null);
+    }
+  });
+
+  it("keeps waiting on the agent it mounted with when another tab changes the preference", () => {
+    localStorage.setItem(LAST_AGENT_KEY, "a_only_in_a_session");
+    listWithPinsResolvedOnlyWhenListed();
+    renderLanding();
+
+    localStorage.setItem(LAST_AGENT_KEY, DEFAULT_LANDING_AGENTS[1]!.id);
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hi" } });
+
+    const pinnedIds = useAvailableAgentsMock.mock.calls.flatMap(
+      ([options]) => options?.pinnedAgentIds ?? [],
+    );
+    expect(pinnedIds).toContain("a_only_in_a_session");
+    expect(pinnedIds).not.toContain(DEFAULT_LANDING_AGENTS[1]!.id);
+    expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveTextContent(
+      DEFAULT_LANDING_AGENTS[0]!.display_name,
+    );
   });
 });
 
@@ -10393,6 +10639,51 @@ describe("NewChatLandingScreen @-file-mention", () => {
       testAgent("sdk1", "my-sdk-agent", { display_name: "SDK Agent", harness: "claude-sdk" }),
     ]);
     renderLanding();
+    fireEvent.change(input(), { target: { value: "@", selectionStart: 1 } });
+    expect(screen.queryByTitle("Open omnigent")).not.toBeInTheDocument();
+  });
+
+  it("opens the menu and delivers [Attached: …] for an acp:<slug> agent when the host advertises workspace_file_mentions", async () => {
+    mockAgents([testAgent("acp1", "Demo ACP", { display_name: "Demo ACP", harness: "acp:demo" })]);
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "acp:demo": true },
+        workspace_file_mentions: null,
+      },
+    ]);
+    vi.mocked(useHostFileMentions).mockImplementation((id) =>
+      id === "host_1" ? { "acp:demo": true } : null,
+    );
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_acp" }),
+    } as unknown as Response);
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+    fireEvent.change(input(), { target: { value: "Read @", selectionStart: 6 } });
+    expect(screen.getByTitle("Open omnigent")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("Attach README.md"));
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(setPendingInitialPromptMock).toHaveBeenCalled());
+    const [, payload] = setPendingInitialPromptMock.mock.calls[0]!;
+    expect((payload as { text: string }).text).toBe("Read [Attached: README.md]");
+  });
+
+  it("does NOT open the file menu for an acp:<slug> agent when the host omits workspace_file_mentions", async () => {
+    mockAgents([testAgent("acp1", "Demo ACP", { display_name: "Demo ACP", harness: "acp:demo" })]);
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: { "acp:demo": true },
+      },
+    ]);
+    renderLanding();
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
     fireEvent.change(input(), { target: { value: "@", selectionStart: 1 } });
     expect(screen.queryByTitle("Open omnigent")).not.toBeInTheDocument();
   });

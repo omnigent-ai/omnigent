@@ -10,6 +10,10 @@ implements them separately, so a fix for one harness does not reach the others.
 ## Sub-features
 
 - `launch-web`: pick the harness in the new-session composer and start a session.
+  For automatically created Claude agent terminals, `claude_empty_stdin_shell`
+  (off by default) gives the Bash tool empty stdin through packaged shell scripts.
+  The runner reads the flag at each launch. Local `omnigent claude` commands and
+  REST-created terminals are excluded and keep their existing behavior.
 - `picker-curation`: server config `restrict_to_agent_names` limits and orders
   what New Chat offers, and `default_agent_name` pre-selects one for a user
   with no remembered pick. Curated, the menu is one flat list with no Harnesses
@@ -1666,8 +1670,14 @@ against the real app, including retries and independent calls that share a call 
   kept, and a Claude Code session started outside Omnigent still uses its own. Its
   host-local notes can then answer a recall question by themselves and make
   `long-term-memory` look like it works when it doesn't, so recall from a
-  different harness for a cross-harness check. Codex asks for approval before
-  each memory tool call unless it has been allowed for the session.
+  different harness for a cross-harness check. The built-in `memory_get`,
+  `memory_list`, and `memory_search` MCP tools are marked read-only;
+  `memory_write` and `memory_delete` are not. In Claude's `dontAsk` mode, the
+  managed Omnigent relay allows enabled built-in reads and writes automatically;
+  it does not automatically allow deletes or change other modes. This applies
+  to the dynamic relay and to the enterprise relay when configured, not to
+  colliding proxy tools. Codex may ask for approval according to its permission
+  settings.
 
 - For user/project defaults and startup-argument precedence, use
   [Preferences and config defaults](./preferences.md). The read-only Startup

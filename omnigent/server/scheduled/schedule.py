@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import random
 import re
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -125,6 +128,20 @@ def scheduled_trigger_key(scheduled_at: int) -> str:
     return f"schedule:{scheduled_at}"
 
 
+def fire_offset_seconds(task_id: str, window_s: float) -> int:
+    """A task's stable fire-stagger delay within *window_s* seconds; 0 when it is 0.
+
+    The sha256 of the task ID keeps one task's offset identical across
+    processes and replicas; ``hash()`` is randomized per process and must not
+    be used. Callers clamp *window_s* so an offset never reaches the task's
+    next occurrence.
+    """
+    window = int(window_s)
+    if window <= 0:
+        return 0
+    return int.from_bytes(hashlib.sha256(task_id.encode("utf-8")).digest()[:8], "big") % window
+
+
 def manual_trigger_key(authorized_session_id: str | None = None) -> str:
     """A fresh key for one Run now request; each request is its own occurrence."""
     key = f"manual:{uuid.uuid4().hex}"
@@ -160,8 +177,22 @@ RETRYABLE_STARTUP_ERROR_CODES = frozenset(
         "sandbox_registration_timeout",
         "launch_failed",
         "session_cleanup_failed",
+        "rate_limited",
     }
 )
+
+# A startup whose runner launched but couldn't connect while its host reported it alive,
+# as under a rate limit. It never started, so it is deferred with backoff, not dropped.
+RATE_LIMITED_STARTUP_ERROR_CODE = "rate_limited"
+# Jittered waits before each deferred start, and how long after the occurrence they stop.
+DEFERRED_START_STEPS_S = (30, 60, 120, 240, 300)
+DEFERRED_START_DEADLINE_S = 30 * 60
+
+
+def deferred_start_delay_s(attempt: int, *, jitter: Callable[[], float] = random.random) -> float:
+    """Seconds before deferred start *attempt* (1-based): half to all of its step."""
+    step = DEFERRED_START_STEPS_S[min(attempt, len(DEFERRED_START_STEPS_S)) - 1]
+    return step / 2 + jitter() * step / 2
 
 
 def retry_attempt(trigger_key: str | None) -> int:
@@ -177,6 +208,15 @@ def original_trigger_key(trigger_key: str) -> str:
     if retry_attempt(trigger_key) == 0:
         return trigger_key
     return trigger_key[len(_RETRY_TRIGGER_PREFIX) :].partition(":")[2]
+
+
+def earlier_trigger_keys(trigger_key: str) -> list[str]:
+    """The keys of the tries of its occurrence before a run with *trigger_key*, first one first."""
+    attempt = retry_attempt(trigger_key)
+    if attempt == 0:
+        return []
+    original = original_trigger_key(trigger_key)
+    return [original, *(f"{_RETRY_TRIGGER_PREFIX}{n}:{original}" for n in range(1, attempt))]
 
 
 def retry_trigger_key(trigger_key: str) -> str:

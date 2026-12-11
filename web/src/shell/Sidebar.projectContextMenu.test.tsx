@@ -1,5 +1,7 @@
 import type * as ToastModule from "@/components/ui/toast";
+import type * as ClipboardModule from "@/lib/clipboard";
 import { projectHomePath } from "@/projectHome/projectHomeNavigation";
+import { supersededWriteError } from "@/lib/supersededWrite";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { conversationPage, setConversationMutedMock } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
@@ -8,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
+import { toast } from "sonner";
 
 const PROJECT_NAME = "Sprint 42";
 const PROJECT_ID = "p_sprint42";
@@ -34,6 +37,12 @@ const mocks = vi.hoisted(() => ({
   },
   projectConfig: { host_id: "h1" } as Record<string, unknown>,
   showToast: vi.fn(),
+  copyText: vi.fn((_text: string) => Promise.resolve()),
+}));
+
+vi.mock("@/lib/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  copyText: mocks.copyText,
 }));
 
 vi.mock("@/components/ui/toast", async (importOriginal) => ({
@@ -396,6 +405,37 @@ describe("project folder header context menu", () => {
     expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
       { id: PROJECT_ID, name: PROJECT_NAME },
       expect.anything(),
+    );
+  });
+
+  it("copies the project's absolute link from above the Delete divider", async () => {
+    const success = vi.spyOn(toast, "success");
+    renderSidebar();
+
+    fireEvent.pointerDown(screen.getByTestId("project-actions"), { button: 0 });
+    const copyLink = screen.getByTestId("copy-project-link");
+    const divider = screen.getAllByRole("separator").at(-1)!;
+    expect(copyLink.compareDocumentPosition(divider)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    fireEvent.click(copyLink);
+
+    expect(mocks.copyText).toHaveBeenCalledWith(
+      `${window.location.origin}/projects/Sprint%2042?projectId=p_sprint42`,
+    );
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Link copied"));
+  });
+
+  it("shows the link when the clipboard refuses it", async () => {
+    const error = vi.spyOn(toast, "error");
+    mocks.copyText.mockRejectedValueOnce(new Error("denied"));
+    renderSidebar();
+
+    fireEvent.contextMenu(folderHeader());
+    fireEvent.click(screen.getByTestId("copy-project-link"));
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Couldn’t copy the link", {
+        description: `${window.location.origin}/projects/Sprint%2042?projectId=p_sprint42`,
+      }),
     );
   });
 
@@ -764,6 +804,20 @@ describe("project folder inline rename", () => {
       ),
     );
     expect(folderHeader()).toBeInTheDocument();
+  });
+
+  it("says nothing when a newer rename replaced this one while it waited out a rate limit", async () => {
+    mocks.renameProject.mutateAsync.mockRejectedValueOnce(supersededWriteError());
+    renderSidebar();
+
+    fireEvent.doubleClick(folderHeader());
+    fireEvent.change(inlineInput(), { target: { value: "Sprint 43" } });
+    fireEvent.keyDown(inlineInput(), { key: "Enter" });
+
+    await waitFor(() => expect(mocks.renameProject.mutateAsync).toHaveBeenCalled());
+    // The header shows the committed name again while the newer rename owns the outcome.
+    await waitFor(() => expect(folderHeader()).toBeInTheDocument());
+    expect(mocks.showToast).not.toHaveBeenCalled();
   });
 
   it("leaves the chevron's double-click to the collapse toggle", () => {

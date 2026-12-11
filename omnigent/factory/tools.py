@@ -8,10 +8,12 @@ Factory session, asks its runner for every call, and passes the turn's actor.
 Calls act as the turn's user (``run_as``) through the calling session, their one
 verified source, recorded on any activity they cause. Ticket and identity tools
 work on that session's project. Foreign board reads also check the target project's
-grant and board readers. Tools call the same service functions as the board's routes,
-in process, so every level and rule is the service's own. A side chat of a role's
-session (the Lead or an identity) keeps the role's persona but not its authority, so
-it reads and comments but makes no coordination writes.
+grant and board readers. A session created with a level cap below its user's level
+acts at the cap, and never as the project's owner. Tools call the same service
+functions as the board's routes, in process, so every level and rule is the service's
+own. A side chat of a role's session (the Lead or an identity) keeps the role's
+persona but not its authority, so it reads and comments but makes no coordination
+writes.
 
 Deleting, retiring and restoring identities, and choosing the router or the reviewers,
 take the owner in person, so no tool offers them. File names and contents that people and
@@ -35,10 +37,12 @@ from omnigent.factory import file_comments, file_folders, files, identities, tic
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.intake import FileTicket, file_ticket
+from omnigent.factory.notifications import tool_turn, turn_level
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_routes import (
@@ -152,6 +156,11 @@ class _IdentityStart(_Arguments):
 
 
 class _ArtifactSave(_Arguments):
+    replace_id: str | None = Field(
+        default=None,
+        max_length=_ID_MAX_CHARS,
+        description="An existing artifact to update, keeping its id and URL.",
+    )
     filename: str = Field(
         min_length=1,
         max_length=files.FILENAME_MAX_CHARS,
@@ -300,6 +309,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         "project_id": project.id,
         "name": project.name,
         "mandate": mandate if isinstance(mandate, str) else "",
+        MAX_CONCURRENT_HELPERS_SETTING: max_concurrent_helpers(settings),
         "stages": project_stages(settings).view(),
         "identity": (
             {
@@ -368,6 +378,7 @@ async def _artifact_save(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         description=arguments.description,
         ticket_id=arguments.ticket_id,
         folder=arguments.folder,
+        replace_id=arguments.replace_id,
     )
     kept = ("id", "filename", "content_type", "bytes", "ticket_id", "folder")
     return {key: saved[key] for key in kept}
@@ -397,12 +408,17 @@ async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     stored = await asyncio.to_thread(
         files.stored_file, call.factory, call.caller, arguments.file_id
     )
+    content: bytes | None = None
+    if files.is_text(stored):
+        stored, content = await asyncio.to_thread(
+            files.read_file, call.factory, call.caller, stored
+        )
     found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
     if not files.is_text(stored):
         found["text"] = None
         found["note"] = "This tool returns the text of text files only."
         return _ToolText(files.fenced(found))
-    content = await asyncio.to_thread(files.file_bytes, call.factory, stored)
+    assert content is not None
     text = content.decode("utf-8", errors="replace")
     end = arguments.offset + FILE_VIEW_MAX_CHARS
     found["offset"] = arguments.offset
@@ -467,8 +483,8 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "project_get",
         "Read this project's mandate, its ordered stages with the end stages (done or "
-        "cancelled) last, and the identity this session works as with its "
-        "project-specific instructions. Re-read it when they may have "
+        "cancelled) last, its max_concurrent_helpers limit, and the identity this session "
+        "works as with its project-specific instructions. Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,
@@ -530,7 +546,8 @@ TOOLS: tuple[_Tool, ...] = (
         "ticket_create",
         "File a ticket; only title is needed. It starts in the first stage; labels, "
         "related tickets or a later stage need Editor. Tickets outlive sessions and "
-        "can't be deleted. Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
+        "can't be deleted. Optional external_ref is an HTTP or HTTPS URL saved as a ticket link. "
+        "Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
         TicketCreate,
         _in_thread(tickets.create_ticket),
     ),
@@ -539,8 +556,8 @@ TOOLS: tuple[_Tool, ...] = (
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or one of the project's reviewers. Returns the ticket with completed_at, as "
-        "ticket_get does." + _SCOPE,
+        "owner or one of the project's reviewers acting for an owner or Manager. Returns "
+        "the ticket with completed_at, as ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
     ),
@@ -555,7 +572,7 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "ticket_link_session",
         "Link a session, this one unless named, to a ticket, or change what it did there "
-        "(Editor)." + _SCOPE,
+        "(Editor). This records involvement, not delivery or work starting." + _SCOPE,
         _SessionLink,
         _link,
     ),
@@ -596,7 +613,9 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "identity_session",
         "Start an identity's session, or get its live one, to hand it a workstream; then "
-        "message that session. The session runs with the identity's own settings. Only "
+        "message that session and verify ticket-specific uptake. A returned session_id "
+        "or created flag is not a delivery or work-start receipt. "
+        "The session runs with the identity's own settings. Only "
         "the owner's sessions may, and never for the Lead." + _SCOPE,
         _IdentityStart,
         _start,
@@ -673,6 +692,23 @@ def _error(message: str) -> dict[str, Any]:
     return {"result": {"output": message}, "isError": True}
 
 
+def parse_tool_arguments(name: str, arguments: dict[str, Any]) -> BaseModel | None:
+    """Validate a core Factory tool without reading session or project storage."""
+    tool = _BY_NAME.get(name)
+    if tool is None:
+        return None
+    try:
+        return tool.arguments.model_validate(arguments)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(map(str, error['loc'])) or 'arguments'}: {error['msg']}"
+            for error in exc.errors(include_context=False)
+        )
+        raise OmnigentError(
+            f"Invalid arguments: {problems}", code=ErrorCode.INVALID_INPUT
+        ) from exc
+
+
 class FactoryTools:
     """The board's ticket and identity tools, served to Factory sessions.
 
@@ -706,13 +742,10 @@ class FactoryTools:
         if tool is None:
             return _error(f"Unknown Factory tool {name!r}")
         try:
-            parsed = tool.arguments.model_validate(arguments)
-        except ValidationError as exc:
-            problems = "; ".join(
-                f"{'.'.join(map(str, error['loc'])) or 'arguments'}: {error['msg']}"
-                for error in exc.errors(include_context=False)
-            )
-            return _error(f"Invalid arguments: {problems}")
+            parsed = parse_tool_arguments(name, arguments)
+        except OmnigentError as exc:
+            return _error(exc.message)
+        assert parsed is not None
         try:
             if isinstance(parsed, (BoardRead, FileTicket)):
                 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
@@ -758,16 +791,23 @@ class FactoryTools:
         As on the board's routes, the project must be active, which needs the owner's
         Factory flag, and the user needs a level on it. The user's own flag isn't
         checked: it limits only who creates factories, so a grantee whose flag is off
-        still works on a shared factory at their level.
+        still works on a shared factory at their level. The session's level cap lowers
+        that level, and a cap that can't be read refuses the call.
         """
-        user_id = (actor or {}).get("run_as") or None
+        turn = tool_turn((actor or {}).get("run_as") or None, actor)
         factory = self._factory
         if not conversation.project_id:
             raise not_found()
         project = factory.project(conversation.project_id)
         if project is None or not factory.project_active(project):
             raise not_found()
-        level = factory.project_level(project, user_id)
+        level = turn_level(factory, project, turn)
         if level is None:
             raise not_found()
-        return FactoryCaller(user_id, project, level, source_session_id=conversation.id)
+        return FactoryCaller(
+            turn.user_id,
+            project,
+            level,
+            source_session_id=conversation.id,
+            level_cap=turn.level_cap,
+        )

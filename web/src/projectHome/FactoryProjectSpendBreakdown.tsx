@@ -169,7 +169,7 @@ function SpendTable({
     ...readOptions,
     queryKey: spendKeys.names(projectId),
     enabled: active && dimension === "role" && !!head.data,
-    queryFn: ({ signal }) => read(signal, () => listIdentities(projectId, signal)),
+    queryFn: ({ signal }) => read(signal, () => listIdentities(projectId, { signal })),
   });
   if (head.isPending) return <p role="status">Loading spend snapshot…</p>;
   if (head.isError)
