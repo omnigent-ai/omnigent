@@ -27,17 +27,22 @@ rows queued just before the server is stopped; inside the server, uploads start
 once what is left of the linger after the sender takes the batch's first row has
 passed (the linger counts from when that row was logged), with the p95 excess over
 that within ``IN_SINK_EXCESS_P95_S``;
-as a coarse end-to-end guard, each row reaches the stand-in within
-``LINGER_BOUND_S`` plus ``DELAY_EPSILON_S`` of its creation; and no POST
+as a coarse end-to-end guard, each row written from the measured window on reaches
+the stand-in within ``LINGER_BOUND_S`` plus ``DELAY_EPSILON_S`` of its creation
+(startup rows are left out of both checks: while the server starts up, the sender
+thread waits on the interpreter like every other thread); and no POST
 carries more than ``_BATCH_MAX_RECORDS`` rows, after a burst that queues more than
 that. The test stops the server with SIGTERM, as a deployment does. That exit skips
 the interpreter's exit hooks (uvicorn re-raises the signal once its graceful
 shutdown ends), so the sink's own shutdown drain never runs then, and a row still
 waiting to be uploaded when the process ends is lost: every row queued before the
 signal must arrive, and rows written during the shutdown must not be held back.
-Two smaller servers cover the other stops: one served by a bare uvicorn server
-(nothing marks its shutdown before the app's own), stopped with SIGTERM, and one
-stopped with SIGINT, whose exit does run the sink's drain. A test-owned bootstrap,
+Three smaller servers cover the other stops: one stopped with SIGTERM
+``QUIET_BEFORE_STOP_S`` after its last request, so no batch is waiting and the rows
+it writes during the shutdown start one of their own, which must reach the stand-in
+within ``SHUTDOWN_UPLOAD_BOUND_S``; one served by a bare uvicorn server (nothing marks
+its shutdown before the app's own), stopped with SIGTERM; and one stopped with
+SIGINT, whose exit does run the sink's drain. A test-owned bootstrap,
 identical on every branch, writes each row to a file as the sink queues it.
 
 Two mechanism checks always run too: at this row rate the sink sends at most
@@ -105,8 +110,11 @@ BURST_REQUESTS = 80
 BURST_WORKERS = 16
 # Requests sent right before the server is stopped, whose rows must still ship.
 SHUTDOWN_BURST_REQUESTS = 20
-# Paced requests the SIGINT-stopped server answers before its stop.
+# Paced requests the smaller stopped servers answer before their stop.
 SIGINT_REQUESTS = 10
+# Quiet time before a stop that lands with no batch waiting, so rows the server
+# writes once the signal arrives start a batch of their own.
+QUIET_BEFORE_STOP_S = 0.75
 # Quiet time before the shutdown burst, so earlier rows have all been uploaded.
 SETTLE_S = 2.0
 
@@ -689,6 +697,14 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
         "delay_ms_p50": round(1000 * statistics.median(delays), 1),
         "delay_ms_p95": round(1000 * _percentile(delays, 0.95), 1),
         "delay_ms_max": round(1000 * max(delays), 1),
+        "delay_from_window_ms": _spread(
+            [
+                post["received"] - row[2] / 1e6
+                for post in posts
+                for row in post["rows"]
+                if window_started <= row[2] / 1e6 < shutdown_burst_started - SETTLE_S / 2
+            ]
+        ),
         "first_row_age_at_post_ms": _spread(
             [started - created for _, created, started, _ in sink_posts]
         ),
@@ -758,13 +774,18 @@ def test_sigterm_stop_ships_rows_queued_just_before_it(measured: Measured) -> No
 
 
 def test_rows_upload_within_the_linger_bound(measured: Measured) -> None:
-    """Each row reaches the endpoint soon after the server writes it."""
+    """Each row written from the measured window on reaches the endpoint soon after.
+
+    Rows from server startup are left out, as in the in-sink check: while the
+    server starts up, the sender thread waits on the interpreter like every other
+    thread, and a startup upload can be held several hundred milliseconds.
+    """
     settled_before = measured.shutdown_burst_started - SETTLE_S / 2
     received_at = {row[0]: post["received"] for post in measured.posts for row in post["rows"]}
     late = []
     for log_id, _digest, client_time in measured.queued:
         created = client_time / 1e6
-        if created >= settled_before:
+        if not measured.window_started <= created < settled_before:
             continue
         delay = received_at.get(log_id, float("inf")) - created
         if delay > LINGER_BOUND_S + DELAY_EPSILON_S:
@@ -849,8 +870,10 @@ class StopCase:
     stopped_at: float
 
 
-def _stop_case(tmp_path: Path, sig: signal.Signals, *, bare_uvicorn: bool = False) -> StopCase:
-    """Pace a few requests at a server, send a quick burst, then stop it with *sig*."""
+def _stop_case(
+    tmp_path: Path, sig: signal.Signals, *, bare_uvicorn: bool = False, quiet_s: float = 0.0
+) -> StopCase:
+    """Pace a few requests at a server, send a quick burst, wait *quiet_s*, then send *sig*."""
     rows_file = tmp_path / "queued-rows.txt"
     prefix = _BARE_UVICORN_PREFIX if bare_uvicorn else ""
     with _stand_in(tmp_path) as stand_in:
@@ -872,11 +895,12 @@ def _stop_case(tmp_path: Path, sig: signal.Signals, *, bare_uvicorn: bool = Fals
             for _ in range(SHUTDOWN_BURST_REQUESTS):
                 name, call = next(mix)
                 sent.append(_send(client, name, call))
+            time.sleep(quiet_s)
             stopped_at = time.time()
             _stop(pid, sig)
         dump = stand_in.dump()
     imported_from, queued = _read_queued(rows_file)
-    received = [row for post in dump["posts"] for row in post["rows"]]
+    received = [[*row, post["received"]] for post in dump["posts"] for row in post["rows"]]
     return StopCase(sent, imported_from, queued, received, stopped_at)
 
 
@@ -891,6 +915,28 @@ def _assert_every_row_shipped(case: StopCase) -> None:
     lost = {row[0] for row in case.queued} - {row[0] for row in case.received}
     assert not lost, f"{len(lost)} of {len(case.queued)} queued rows were lost"
     assert [row[:2] for row in case.received] == [row[:2] for row in case.queued]
+
+
+def test_rows_written_after_a_quiet_sigterm_reach_the_endpoint_at_once(tmp_path: Path) -> None:
+    """With no batch waiting when SIGTERM lands, the shutdown's own rows aren't held back.
+
+    They start a batch of their own; uvicorn re-raises the signal once its graceful
+    shutdown ends, which skips the sink's drain, so a row held for company is lost.
+    """
+    case = _stop_case(tmp_path, signal.SIGTERM, quiet_s=QUIET_BEFORE_STOP_S)
+    assert all(200 <= r.status < 300 for r in case.sent), [(r.name, r.status) for r in case.sent]
+    assert case.imported_from.startswith(str(_REPO / "omnigent")), case.imported_from
+    lost = {row[0] for row in case.queued} - {row[0] for row in case.received}
+    assert not lost, f"{len(lost)} of {len(case.queued)} queued rows were lost"
+    assert [row[:2] for row in case.received] == [row[:2] for row in case.queued]
+    after = [row for row in case.received if row[2] / 1e6 >= case.stopped_at]
+    assert after, "the server wrote no rows while shutting down"
+    slow = [
+        round(received - created / 1e6, 3)
+        for _log_id, _digest, created, _event, received in after
+        if received - created / 1e6 > SHUTDOWN_UPLOAD_BOUND_S
+    ]
+    assert not slow, f"{len(slow)} of {len(after)} shutdown rows were held back: {slow}"
 
 
 def test_sigterm_stop_of_a_bare_uvicorn_server_ships_every_queued_row(tmp_path: Path) -> None:
