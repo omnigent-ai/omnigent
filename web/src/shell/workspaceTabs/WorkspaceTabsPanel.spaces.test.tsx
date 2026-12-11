@@ -111,7 +111,8 @@ function applyLink(spaceId: string, show: boolean): SpaceApiModule.Space[] {
 
 /**
  * Puts back the real read of the session's spaces and the real show and hide, answered over
- * fetch as the server answers them, so their paging and parsing run. Other requests go on out.
+ * fetch as the server answers them, so their paging and parsing run. Any other request about a
+ * session's spaces is refused and kept in `unexpected`; requests about anything else go on out.
  */
 async function serveSessionSpacesOverFetch() {
   const actual = await vi.importActual<typeof SpaceApiModule>("@/spaces/api/spaceApi");
@@ -119,11 +120,17 @@ async function serveSessionSpacesOverFetch() {
   vi.mocked(linkSpaceToSession).mockImplementation(actual.linkSpaceToSession);
   const sendOnward = globalThis.fetch;
   const linkBodies: unknown[] = [];
-  const answer = (body: unknown) =>
-    new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  const unexpected: string[] = [];
+  const answer = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
   const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    const href = input instanceof Request ? input.url : String(input);
-    const request = new Request(new URL(href, "http://localhost"), init);
+    const request =
+      input instanceof Request
+        ? new Request(input, init)
+        : new Request(new URL(String(input), "http://localhost"), init);
     const { pathname } = new URL(request.url);
     if (request.method === "GET" && pathname === `/v1/spaces/sessions/${SESSION}`)
       return answer({ items: shown });
@@ -133,10 +140,15 @@ async function serveSessionSpacesOverFetch() {
       linkBodies.push(body);
       return answer({ items: applyLink(decodeURIComponent(link[1]!), body.linked) });
     }
+    // A caller may swallow a failed request, so the test checks `unexpected` itself.
+    if (pathname.startsWith("/v1/spaces/sessions/") || link !== null) {
+      unexpected.push(`${request.method} ${pathname}`);
+      return answer({ detail: "unexpected request" }, 500);
+    }
     return sendOnward(input, init);
   });
   onTestFinished(() => fetchSpy.mockRestore());
-  return { linkBodies };
+  return { linkBodies, unexpected };
 }
 
 /** Holds each show or hide until the test answers it, in the order they reach the server. */
@@ -559,7 +571,7 @@ describe("space tabs in the tabs sidebar", () => {
   });
 
   it("doesn't show a space again that the session stops showing as it fills the screen", async () => {
-    const { linkBodies } = await serveSessionSpacesOverFetch();
+    const { linkBodies, unexpected } = await serveSessionSpacesOverFetch();
     const { queryClient } = renderFullScreen();
     // Board fills the screen and the panel asks for the URL naming it; the list drops Board before
     // that URL lands.
@@ -580,6 +592,7 @@ describe("space tabs in the tabs sidebar", () => {
     }
     expect(locationWhenDropped).toBe(`/c/${SESSION}`);
     expect(linkBodies).toEqual([]);
+    expect(unexpected).toEqual([]);
     expect(spaceTabsInStore()).toHaveLength(0);
     // The URL no longer names the gone space, so a reload or Back doesn't show it again.
     expect(screen.getByLabelText("location").textContent).toBe(`/c/${SESSION}`);
@@ -591,7 +604,7 @@ describe("space tabs in the tabs sidebar", () => {
       navigate = useNavigate();
       return null;
     }
-    const { linkBodies } = await serveSessionSpacesOverFetch();
+    const { linkBodies, unexpected } = await serveSessionSpacesOverFetch();
     const { queryClient } = renderWithSpaces(
       <>
         <FullScreenPanel {...panelProps()} />
@@ -616,6 +629,7 @@ describe("space tabs in the tabs sidebar", () => {
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
     await waitFor(() => expect(fullScreenShown()).toHaveTextContent("true"));
     expect(screen.getByLabelText("location").textContent).toBe(`/c/${SESSION}?space=board`);
+    expect(unexpected).toEqual([]);
   });
 
   it("keeps full screen when another space's tab takes a closed one's place", async () => {
