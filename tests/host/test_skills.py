@@ -103,6 +103,54 @@ def test_a_slow_bundle_read_does_not_hold_up_other_discoveries(tmp_path: Path) -
         slow.join(10)
 
 
+def test_a_failed_bundle_read_reports_without_waiting_for_other_discoveries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that fails while another discovery holds the lock reports at once."""
+    from omnigent.host import skills as skill_sources
+
+    reading = threading.Event()
+    scanning = threading.Event()
+    release = threading.Event()
+
+    def slow_scan(*_args: object) -> list[object]:
+        scanning.set()
+        release.wait(10)
+        return []
+
+    def fetch(_frame: HostSkillsFrame) -> httpx.Response:
+        reading.set()
+        assert scanning.wait(5)
+        return httpx.Response(429, request=httpx.Request("GET", "http://server/bundle"))
+
+    monkeypatch.setattr(skill_sources, "resolve_harness_skills", slow_scan)
+    discovery = HostSkillDiscovery(fetch)
+    session = HostSkillsFrame("a", "session", str(tmp_path), "session", "agent", "1")
+    directory = HostSkillsFrame("b", "claude-native", str(tmp_path))
+    failures: list[int] = []
+
+    def discover_session() -> None:
+        try:
+            discovery.discover(session, tmp_path)
+        except httpx.HTTPStatusError as exc:
+            failures.append(exc.response.status_code)
+
+    reader = threading.Thread(target=discover_session)
+    scanner = threading.Thread(target=discovery.discover, args=(directory, tmp_path))
+    reader.start()
+    try:
+        assert reading.wait(5)
+        scanner.start()
+        reader.join(5)
+        assert failures == [429]
+        # The directory scan still held the lock the whole time.
+        assert scanner.is_alive()
+    finally:
+        release.set()
+        reader.join(10)
+        scanner.join(10)
+
+
 @pytest.mark.parametrize(
     "skill_filter,expected",
     [("all", ["bundled", "local"]), ("none", ["bundled"]), (["local"], ["bundled", "local"])],
