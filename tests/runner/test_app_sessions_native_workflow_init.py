@@ -974,6 +974,34 @@ async def test_ensure_native_terminal_missing_workspace_returns_410_without_stac
 
 
 @pytest.mark.asyncio
+async def test_ensure_native_terminal_rate_limited_returns_429_without_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A launch rate limited past its wait is not a startup defect: a 429, no stack."""
+    from omnigent.runner.native import _ensure_native_terminal
+
+    async def _rate_limited(ctx: NativeLaunchContext) -> object:
+        raise OmnigentError("rate limited by the server.", code=ErrorCode.RATE_LIMITED)
+
+    monkeypatch.setattr("omnigent.runner.native._launch_goose", _rate_limited)
+    with caplog.at_level(logging.INFO, logger="omnigent.runner.app"):
+        resp = await _ensure_native_terminal(
+            "goose", _ensure_ctx(_FakeEnsureRegistry(existing=None)), ensure_locks={}
+        )
+
+    assert resp is not None and resp.status_code == 429
+    assert json.loads(bytes(resp.body))["error"]["code"] == ErrorCode.RATE_LIMITED
+    failure_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "terminal_start_failed"
+    ]
+    assert failure_records == []
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_ensure_native_terminal_model_outside_allowlist_returns_412_without_stack(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
