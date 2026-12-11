@@ -701,8 +701,10 @@ class MainActivity : AppCompatActivity() {
         val session = workspaceSession ?: return
         val page =
             runCatching {
-                webView.url?.takeIf { databricksWorkspaceUiUrl(it) == null }
-                    ?.let(::URI)?.let(session::navigationUri)
+                webView.url
+                    ?.takeIf { databricksWorkspaceUiUrl(it) == null }
+                    ?.let(::URI)
+                    ?.let(session::navigationUri)
             }.getOrNull() ?: lastWorkspacePageUri
                 ?: session.pageUri
         if (!workspaceRecoveryPolicy.begin()) {

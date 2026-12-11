@@ -52,6 +52,7 @@ internal class OmnigentWebViewClient(
     // Bare-root -> /omnigent bounces since the last app page loaded; see
     // workspaceRootTarget for why they're capped.
     private var rootBounces = 0
+
     // A root can be reported by both page-start and history callbacks.
     private var rootBouncePending = false
 
@@ -228,6 +229,8 @@ internal class OmnigentWebViewClient(
         val pinned = pinnedOrigin()
         if (origin == pinned) {
             if (handlesNavigation(url.toString())) return true
+            // An override is a new navigation, not a duplicate history callback.
+            rootBouncePending = false
             val target = workspaceRootTarget(url.toString()) ?: return false
             bounce(view, target)
             return true
@@ -317,8 +320,7 @@ internal class OmnigentWebViewClient(
             return null
         }
         rootBounces++
-        // Generic connections retain their existing callback behavior.
-        rootBouncePending = workspaceSession() != null
+        rootBouncePending = true
         return target
     }
 

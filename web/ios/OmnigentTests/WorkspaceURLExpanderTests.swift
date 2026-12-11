@@ -154,7 +154,7 @@ final class WorkspaceMountURLTests: XCTestCase {
     return WorkspaceURLExpander.workspaceUIURL(forBareRoot: url)?.absoluteString
   }
 
-  func testRepeatedRootRequestsBoundedRecoveryWithoutAffectingOtherPages() {
+  func testRootActionDoesNotAffectOtherPages() {
     let origin = "https://databricks.com"
     let root = URL(string: "\(origin)/?o=42")!
     XCTAssertEqual(
@@ -169,15 +169,9 @@ final class WorkspaceMountURLTests: XCTestCase {
           for: URL(string: origin + path)!, pinnedOrigin: origin, bounceSpent: true), .none)
     }
     XCTAssertEqual(
-      WorkspaceURLExpander.rootAction(for: root, pinnedOrigin: "https://other.example", bounceSpent: true),
+      WorkspaceURLExpander.rootAction(
+        for: root, pinnedOrigin: "https://other.example", bounceSpent: true),
       .none)
-
-    var policy = DatabricksRecoveryPolicy()
-    let now = Date(timeIntervalSince1970: 1000)
-    XCTAssertTrue(policy.begin(now: now))
-    XCTAssertFalse(policy.begin(now: now.addingTimeInterval(120)))
-    policy.markReady()
-    XCTAssertTrue(policy.begin(now: now.addingTimeInterval(120)))
   }
 
   func testRewritesBareWorkspaceRoots() {

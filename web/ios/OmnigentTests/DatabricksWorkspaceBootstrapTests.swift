@@ -699,6 +699,31 @@ final class DatabricksLifecycleTests: XCTestCase {
       session.isAuthenticationURL(URL(string: "https://workspace.databricks.com/omnigent")!))
   }
 
+  func testCoordinatorRecoversSecondRootAfterDuplicateObservation() async throws {
+    var recoveryURLs: [URL] = []
+    let h = try await coordinatorFixture(
+      recover: { recoveryURLs.append($0) }, failure: { _ in XCTFail("Unexpected failure") })
+    let root = URL(string: h.context.scope.workspaceOrigin.absoluteString + "/?o=123")!
+    h.view.requests.append(URLRequest(url: root))
+    let bounced = expectation(description: "root bounce")
+    h.view.onLoad = { bounced.fulfill() }
+
+    h.coordinator.webView(h.view, didCommit: nil)
+    // The same landing may be observed more than once before the posted load runs.
+    h.coordinator.webView(h.view, didCommit: nil)
+    XCTAssertTrue(recoveryURLs.isEmpty)
+    await fulfillment(of: [bounced], timeout: 2)
+    XCTAssertEqual(h.view.requests.last?.url, h.context.pageURL)
+
+    h.view.requests.append(URLRequest(url: root))
+    h.coordinator.webView(h.view, didCommit: nil)
+    XCTAssertEqual(recoveryURLs, [h.context.pageURL])
+    h.coordinator.detach()
+    h.view.removeFromSuperview()
+    await h.coordinator.websiteDataStore.removeData(
+      ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+  }
+
   func testCoordinatorRecovers401ButDoesNotRetry403() async throws {
     for status in [401, 403] {
       let restored = expectation(description: "recovery or failure")
