@@ -466,7 +466,11 @@ class SessionPullRequestStore:
     """SQLAlchemy-backed store of the pull requests linked to each session."""
 
     def __init__(
-        self, storage_location: str, conversation_storage_location: str | None = None
+        self,
+        storage_location: str,
+        conversation_storage_location: str | None = None,
+        *,
+        summaries_enabled: Callable[[], bool] = lambda: False,
     ) -> None:
         """Open the store.
 
@@ -474,8 +478,12 @@ class SessionPullRequestStore:
             ``omnigent_conversation_metadata``, e.g. ``"sqlite:///omnigent.db"``.
         :param conversation_storage_location: SQLAlchemy URI of the database holding
             ``conversation_labels``, when it is not ``storage_location``.
+        :param summaries_enabled: Whether writes keep a compact summary and listings
+            read it, read on every call. Writes clear the summary while it is off, so a
+            summary exists only while every writer keeps it.
         """
         self.storage_location = storage_location
+        self._summaries_enabled = summaries_enabled
         engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.session_pull_request_store"
@@ -540,6 +548,8 @@ class SessionPullRequestStore:
         if apply(current) == current:
             return _result(current)
 
+        keep_summary = self._summaries_enabled()
+
         def write(session: Session) -> _Document | None:
             current = self._load(session, conversation_id, lock=True)
             if current is None:
@@ -552,9 +562,10 @@ class SessionPullRequestStore:
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.id == conversation_id,
                     )
+                    # With summaries off, clear it so it never describes an older document.
                     .values(
                         pull_requests=_encode(updated),
-                        pull_request_summary=_encode_summary(updated),
+                        pull_request_summary=_encode_summary(updated) if keep_summary else None,
                     )
                 )
             return updated
@@ -615,19 +626,18 @@ class SessionPullRequestStore:
                 result[row.id] = SessionPullRequests(entries=[], synced=False)
         return result
 
-    def summaries(
-        self, conversation_ids: Sequence[str], *, compact: bool = False
-    ) -> dict[str, SessionSummary]:
+    def summaries(self, conversation_ids: Sequence[str]) -> dict[str, SessionSummary]:
         """Return each session's first linked PR and whether it is synced, in one query.
 
+        While summaries are enabled, reads the stored summaries and the document only
+        for sessions without one; otherwise reads every session's document.
+
         :param conversation_ids: Sessions to summarize; ones without a metadata row are absent.
-        :param compact: Read the stored summaries, and the document only for sessions
-            without one. Otherwise every session's document is read.
         """
         if not conversation_ids:
             return {}
         ids = list(dict.fromkeys(conversation_ids))
-        if not compact:
+        if not self._summaries_enabled():
             with self._session("list_session_pull_request_summaries") as session:
                 rows = session.execute(self._rows(ids)).all()
             return {row.id: self._summary_from_document(row.pull_requests) for row in rows}

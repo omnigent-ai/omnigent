@@ -404,3 +404,15 @@ def test_any_open_or_unknown_pr_past_freshness_makes_a_session_stale(
 ) -> None:
     stored = SessionPullRequests(entries=list(entries), synced=synced)
     assert server_prs.has_stale_state(stored, now=1_000.0) is expected
+
+
+async def test_the_app_reads_the_summary_flag_live_while_it_runs(app: Any) -> None:
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    async with app.router.lifespan_context(app):
+        assert not server_prs._summaries_enabled()
+        app.state.feature_flags = FeatureFlags(
+            enabled_features=frozenset({Feature.PULL_REQUEST_SUMMARY_READS})
+        )
+        assert server_prs._summaries_enabled()
+    assert not server_prs._summaries_enabled()

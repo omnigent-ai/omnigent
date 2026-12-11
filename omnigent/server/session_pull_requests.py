@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.git_providers import provider_display
+from omnigent.server.feature_flags import deployment_gate_enabled
 from omnigent.server.schemas import SessionPullRequest, SessionPullRequestList
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
@@ -82,7 +83,9 @@ def open_store(conversation_store: object) -> SessionPullRequestStore | None:
         store = _stores.get(key)
         if store is None:
             try:
-                store = SessionPullRequestStore(location, conversation_location)
+                store = SessionPullRequestStore(
+                    location, conversation_location, summaries_enabled=_summaries_enabled
+                )
             except Exception:
                 _logger.warning("Session pull request storage is unavailable", exc_info=True)
                 return None
@@ -486,6 +489,19 @@ class PullRequestRefresher:
 
 # The app's refresher, for turn ends published outside a request.
 _installed: PullRequestRefresher | None = None
+# Whether stores keep and read compact PR summaries; read on every write and listing.
+_summary_gate: Callable[[], bool] | None = None
+
+
+def install_summary_gate(gate: Callable[[], bool] | None) -> None:
+    """Make ``gate`` decide whether stores keep and read summaries; ``None`` turns them off."""
+    global _summary_gate
+    _summary_gate = gate
+
+
+def _summaries_enabled() -> bool:
+    gate = _summary_gate
+    return gate is not None and deployment_gate_enabled(gate, "pull_request_summary_reads")
 
 
 def install_refresher(refresher: PullRequestRefresher | None) -> None:

@@ -2851,6 +2851,9 @@ def create_app(
                 await managed_sandbox_reaper.start()
 
         session_pull_requests.install_refresher(pull_request_refresher)
+        session_pull_requests.install_summary_gate(
+            lambda: app.state.feature_flags.enabled(Feature.PULL_REQUEST_SUMMARY_READS)
+        )
         install_background_title_coordinator(background_title_coordinator)
         # Reads only for forks, so other sessions' inits need no worker thread.
         unregister_fork_environment_instructions = register_session_instructions_provider(
@@ -2922,6 +2925,7 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
+            session_pull_requests.install_summary_gate(None)
             await pull_request_refresher.aclose()
             if app.state.factory_retention_task is not None:
                 app.state.factory_retention_task.cancel()
@@ -4965,9 +4969,6 @@ def create_app(
             project_store=project_store,
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
-            pull_request_summary_reads=lambda: app.state.feature_flags.enabled(
-                Feature.PULL_REQUEST_SUMMARY_READS
-            ),
             register_startup_dispatch=lambda handler: (
                 setattr(factory_inputs, "dispatch", handler)
                 if factory_inputs is not None

@@ -129,7 +129,6 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
 )
 from omnigent.server.bundles import bundle_location, validate_agent_bundle
-from omnigent.server.feature_flags import DeploymentGate
 from omnigent.server.host_registry import HostRegistry, RunnerExitReports
 from omnigent.server.mcp_pool import ServerMcpPool
 from omnigent.server.permissions import check_session_access
@@ -828,7 +827,6 @@ def create_sessions_router(
     project_store: ProjectStore | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: PullRequestRefresher | None = None,
-    pull_request_summary_reads: DeploymentGate = False,
     read_only_code_hosts: Sequence[str] = (),
     register_runner_ingest: Callable[..., None] | None = None,
     register_startup_dispatch: Callable[..., None] | None = None,
@@ -904,8 +902,6 @@ def create_sessions_router(
         background titles in focused router tests.
     :param pull_request_refresher: The app-owned refresher of stored session
         PRs; ``None`` builds one for this router, as focused router tests do.
-    :param pull_request_summary_reads: Whether session lists read each session's
-        compact PR summary instead of its whole PR document, read on each listing.
     :param read_only_code_hosts: Host patterns whose pull requests are served read-only.
     :param register_session_create: Receives the JSON create, for server routes that
         start a session for the person making their request.
@@ -948,7 +944,6 @@ def create_sessions_router(
         project_store=project_store,
         background_title_coordinator=background_title_coordinator,
         pull_request_refresher=pull_request_refresher,
-        pull_request_summary_reads=pull_request_summary_reads,
         register_session_create=register_session_create,
         register_session_archive=register_session_archive,
     )

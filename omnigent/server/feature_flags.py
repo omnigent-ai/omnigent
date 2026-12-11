@@ -159,8 +159,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.PULL_REQUEST_SUMMARY_READS,
         description=(
-            "Session lists read each session's compact PR summary instead of its whole PR "
-            "document. Enable only once every server sharing the database writes the summary"
+            "Keep a compact PR summary on every PR write and list sessions from it. Enable "
+            "only once every server sharing the database runs a release that has this flag"
         ),
         owner="server",
         review_by_release="0.33.0",
