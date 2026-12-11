@@ -80,7 +80,7 @@ from omnigent.runner.launch_failure import (
     diagnose_content_policy_refusal,
     turn_error_display_message,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_id
 from omnigent.runner.transports.ws_tunnel.frames import (
     EventAckFrame,
     EventBatchFrame,
@@ -1147,6 +1147,7 @@ def register_events_routes(
     | None = None,
     register_role_session_stop: Callable[[Callable[[Request, str, str], Awaitable[None]]], None]
     | None = None,
+    register_session_interrupt: Callable[..., None] | None = None,
 ) -> None:
     """Register the events, stream, and delete routes on router.
 
@@ -4654,6 +4655,35 @@ def register_events_routes(
 
     if register_startup_dispatch is not None:
         register_startup_dispatch(_post_event_impl)
+
+    if register_session_interrupt is not None:
+
+        async def interrupt_session(
+            request: Request, session_id: str, *, route_only: bool = False
+        ) -> Any:
+            if runner_router is None:
+                raise OmnigentError("Runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+            conversation = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+            )
+            if conversation is not None and not conversation.runner_id:
+                raise OmnigentError(
+                    "This session isn't bound to a runner",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+            await asyncio.to_thread(
+                runner_router.client_for_session_control,
+                session_id,
+                conversation=conversation,
+                label_keys=ROUTING_LABEL_KEYS,
+            )
+            if route_only:
+                return {}
+            return await post_event(
+                request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
+            )
+
+        register_session_interrupt(interrupt_session)
 
     if register_role_session_stop is not None:
 

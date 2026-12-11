@@ -71,6 +71,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     DeletedConversation,
 )
@@ -109,6 +110,12 @@ _logger = logging.getLogger(__name__)
 _ROLE_FINISH_TTL = 600.0
 _ROLE_FINISH_LIMIT = 1024
 _ROLE_LINEAGE_MAX = 32
+COORDINATION_LABEL_KEYS = (
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+)
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
@@ -1169,10 +1176,19 @@ class FactoryRuntime:
             code=ErrorCode.CONFLICT,
         )
 
-    def require_coordination(self, source_session_id: str | None, action: str) -> None:
+    def require_coordination(
+        self,
+        source_session_id: str | None,
+        action: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        conversation: Conversation | None = None,
+    ) -> None:
         """Keep role side chats and their descendants limited to reads and comments.
 
         Unreadable creator provenance denies coordination, including after deletion.
+        A projected conversation must include coordination and owner-lookup labels.
+        Extra owner-lookup keys can be passed in label_keys; None keeps full reads.
         """
         if source_session_id is None:
             return
@@ -1193,7 +1209,14 @@ class FactoryRuntime:
                 if len(sessions) >= _ROLE_LINEAGE_MAX:
                     raise unavailable()
                 assert self._sessions is not None
-                sessions[session_id] = self._sessions.get_conversation(session_id)
+                sessions[session_id] = (
+                    self._sessions.get_conversation(session_id)
+                    if label_keys is None
+                    else self._sessions.get_conversation(
+                        session_id,
+                        label_keys=tuple(sorted({*COORDINATION_LABEL_KEYS, *label_keys})),
+                    )
+                )
             return sessions[session_id]
 
         def visit(current: Conversation) -> None:
@@ -1237,8 +1260,11 @@ class FactoryRuntime:
             visiting.remove(current.id)
             checked.add(current.id)
 
-        source = load(source_session_id)
+        source = conversation or load(source_session_id)
         if source is not None:
+            if source.id != source_session_id:
+                raise unavailable()
+            sessions[source.id] = source
             visit(source)
 
     def check_identity_start(
