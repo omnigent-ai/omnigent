@@ -251,21 +251,28 @@ def tab_requests_path(state_file: Path) -> Path:
 
 
 def read_tab_requests(state_file: Path) -> ChromeTabRequestsFile:
-    """Read the request file beside *state_file*; missing or invalid reads as empty."""
+    """Read the request file beside *state_file*; missing or invalid reads as empty.
+
+    :raises OSError: The file is there but can't be read now. Unlike the state file's, its
+        answers can't be read as none: a request asked again would open a second tab.
+    """
     path = tab_requests_path(state_file)
     try:
         return ChromeTabRequestsFile.model_validate_json(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return ChromeTabRequestsFile()
-    except (OSError, ValidationError) as exc:
-        _logger.warning("Ignoring unreadable Chrome browser tab requests %s: %s", path, exc)
+    except (UnicodeDecodeError, ValidationError) as exc:
+        _logger.warning("Ignoring invalid Chrome browser tab requests %s: %s", path, exc)
         return ChromeTabRequestsFile()
 
 
 def update_tab_requests(
     state_file: Path, change: Callable[[ChromeTabRequestsFile], None]
 ) -> ChromeTabRequestsFile:
-    """Read the request file beside *state_file*, apply *change* in place, and write it back."""
+    """Read the request file beside *state_file*, apply *change* in place, and write it back.
+
+    :raises OSError: The file can't be read now; it is left as it is.
+    """
     path = tab_requests_path(state_file)
     path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(path) + ".lock", timeout=_LOCK_TIMEOUT_S):
@@ -273,6 +280,17 @@ def update_tab_requests(
         change(requests)
         _write_model(path, requests)
         return requests
+
+
+def forget_tab_requests(state_file: Path) -> None:
+    """Empty the request file beside *state_file*, as when every tab it names is gone.
+
+    Written without reading it, so a file that can't be read is emptied too.
+    """
+    path = tab_requests_path(state_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock", timeout=_LOCK_TIMEOUT_S):
+        _write_model(path, ChromeTabRequestsFile())
 
 
 def host_chrome_turned_off(state_file: Path | None) -> bool:

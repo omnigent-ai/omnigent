@@ -495,18 +495,29 @@ class TabOwnership:
             signature: tuple[int, int, int] | None = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         except FileNotFoundError:
             signature = None
-        except OSError:
-            # A passing filesystem error: the answers last read hold until the file can be seen
-            # again, rather than none, which would open a request's tab a second time.
-            if "file" in self._requests_seen:
-                return self._requests_seen["file"]
-            raise
+        except OSError as error:
+            return self._last_good_requests(error)
         seen = self._requests_seen
         if "file" in seen and seen.get("signature") == signature:
             return seen["file"]
-        requests = read_tab_requests(self.state_file)
+        try:
+            requests = read_tab_requests(self.state_file)
+        except OSError as error:
+            # Not kept under this signature, so the next read tries the file again.
+            return self._last_good_requests(error)
         seen.update(signature=signature, file=requests)
         return requests
+
+    def _last_good_requests(self, error: OSError) -> ChromeTabRequestsFile:
+        """The request file as last read, while a passing filesystem *error* hides it.
+
+        Never none in its place, which would open a request's tab a second time.
+
+        :raises OSError: *error*, when nothing has been read yet.
+        """
+        if "file" in self._requests_seen:
+            return self._requests_seen["file"]
+        raise error
 
     async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
         """Record how *request_id* ended; returns the session's requests."""
@@ -519,7 +530,7 @@ class TabOwnership:
             requests.sessions[self.session_id] = recorded
             requests.keep_recent_sessions()
 
-        await asyncio.to_thread(update_tab_requests, self.state_file, change)
+        self._wrote(await asyncio.to_thread(update_tab_requests, self.state_file, change))
         return recorded
 
     async def generation(self) -> str | None:
@@ -536,7 +547,13 @@ class TabOwnership:
             requests.keep_recent_sessions()
 
         written = await asyncio.to_thread(update_tab_requests, self.state_file, change)
+        self._wrote(written)
         return written.sessions.get(self.session_id, ChromeTabRequests()).generation
+
+    def _wrote(self, requests: ChromeTabRequestsFile) -> None:
+        """Keep what was just written as the request file last read, should the file then be
+        hidden; its signature is left unknown, so the next read still looks at the file."""
+        self._requests_seen.update(signature=object(), file=requests)
 
     async def launch_error(self) -> str | None:
         """Why the host couldn't start Chrome, if it said."""

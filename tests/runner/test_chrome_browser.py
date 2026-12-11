@@ -1866,8 +1866,9 @@ async def test_a_new_tab_whose_viewer_leaves_while_its_answer_is_written_opens_o
     await _finish(second, second_task)
 
 
+@pytest.mark.parametrize("fault", ["stat", "read_text"], ids=["its_metadata", "its_contents"])
 async def test_a_request_file_unreadable_for_a_while_keeps_the_stream_and_its_answers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
     state_file = tmp_path / "state.json"
@@ -1878,32 +1879,39 @@ async def test_a_request_file_unreadable_for_a_while_keeps_the_stream_and_its_an
         lambda: viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"}, timeout_s=5
     )
     requests_file = tab_requests_path(state_file)
-    fault = {"on": True, "hits": 0}
-    real_stat = Path.stat
+    # What another runner writes meanwhile: the session's answers, and one more.
+    replaced = read_tab_requests(state_file)
+    replaced.sessions["session-fs"] = replaced.sessions["session-fs"].with_answer("r2", None)
+    failing = {"on": True, "hits": 0}
+    real = getattr(Path, fault)
 
-    def flaky_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
-        if self == requests_file and fault["on"]:
-            fault["hits"] += 1
+    def flaky(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == requests_file and failing["on"]:
+            failing["hits"] += 1
             raise PermissionError("the disk is busy")
-        return real_stat(self, *args, **kwargs)
+        return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "stat", flaky_stat)
-    # A few ticks of the ownership clock can't see the file; another runner answers meanwhile.
-    await poll_until_async(lambda: fault["hits"] >= 3, timeout_s=5)
-    update_tab_requests(
-        state_file,
-        lambda requests: requests.sessions.__setitem__(
-            "session-fs", requests.sessions["session-fs"].with_answer("r2", None)
-        ),
-    )
+    monkeypatch.setattr(Path, fault, flaky)
+    # Another runner answers meanwhile, replacing the file, so each tick looks at it afresh.
+    chrome_browser_state._write_model(requests_file, replaced)
+    await poll_until_async(lambda: failing["hits"] >= 3, timeout_s=5)
+    if fault == "read_text":
+        # Nothing writes over a file it can't read.
+        with pytest.raises(OSError):
+            update_tab_requests(state_file, lambda requests: requests.sessions.clear())
+    # Asked again meanwhile, the request keeps its answer: no second tab.
+    viewer.say(type="new_tab", request_id="r1")
+    await _settle()
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank", "newWindow": True}]
     assert not task.done()
 
-    fault["on"] = False
-    # Readable again: the stream kept going and hears the new answer beside the old one.
+    failing["on"] = False
+    # Readable again: the stream kept going, and hears the new answer beside the old one.
     await poll_until_async(
         lambda: viewer.of_type("state")[-1]["failed_requests"] == ["r2"], timeout_s=5
     )
     assert viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"}
+    assert read_tab_requests(state_file).sessions["session-fs"].opened == {"r1": "page-2"}
     await _finish(viewer, task)
 
 

@@ -47,6 +47,7 @@ from omnigent.runner.chrome_browser_state import (
     ChromeBrowserState,
     ChromeTabRequestsFile,
     chrome_browser_dir,
+    forget_tab_requests,
     read_state,
     state_file_path,
     update_state,
@@ -899,7 +900,7 @@ class ChromeBrowserHost:
             state.closing_tabs = []
 
         # The requests' answers name the old tabs too.
-        update_tab_requests(self._state_file, lambda requests: requests.sessions.clear())
+        forget_tab_requests(self._state_file)
         return update_state(self._state_file, forget)
 
     def _record_launched(self) -> None:

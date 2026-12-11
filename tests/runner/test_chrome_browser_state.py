@@ -18,11 +18,13 @@ from omnigent.runner.chrome_browser_state import (
     ChromeBrowserState,
     ChromeTabRequests,
     ChromeTabRequestsFile,
+    forget_tab_requests,
     host_chrome_turned_off,
     read_state,
     read_tab_requests,
     record_host_chrome_turned_off,
     state_file_path,
+    tab_requests_path,
     update_state,
     update_tab_requests,
     write_state,
@@ -198,3 +200,42 @@ def test_the_request_file_keeps_the_sessions_answered_most_recently() -> None:
     assert len(requests.sessions) == MAX_TAB_REQUEST_SESSIONS
     assert "session-0" in requests.sessions
     assert not {"session-1", "session-2", "session-3"} & requests.sessions.keys()
+
+
+def test_an_unreadable_request_file_is_not_read_as_empty_nor_written_over_but_can_be_emptied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_file = tmp_path / "state.json"
+    answered = ChromeTabRequests().with_answer("r1", "t1")
+    update_tab_requests(state_file, lambda requests: requests.sessions.update(s=answered))
+    requests_file = tab_requests_path(state_file)
+    real_read_text = Path.read_text
+
+    def unreadable(self: Path, *args: object, **kwargs: object) -> str:
+        if self == requests_file:
+            raise PermissionError("the disk is busy")
+        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    with pytest.raises(OSError):
+        read_tab_requests(state_file)
+    with pytest.raises(OSError):
+        update_tab_requests(state_file, lambda requests: requests.sessions.clear())
+    monkeypatch.undo()
+    assert read_tab_requests(state_file).sessions["s"].opened == {"r1": "t1"}
+
+    # As when Chrome restarts: every answer goes, unreadable or not.
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    forget_tab_requests(state_file)
+    monkeypatch.undo()
+    assert read_tab_requests(state_file).sessions == {}
+
+
+@pytest.mark.parametrize("contents", [b"not json", b"\xff\xfe not text"], ids=["json", "text"])
+def test_a_request_file_with_invalid_contents_reads_as_empty(
+    tmp_path: Path, contents: bytes
+) -> None:
+    state_file = tmp_path / "state.json"
+    tab_requests_path(state_file).write_bytes(contents)
+
+    assert read_tab_requests(state_file) == ChromeTabRequestsFile()
