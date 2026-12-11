@@ -177,63 +177,20 @@ function pairsDiff(pairs: EditPair[], path: string): FileEditDiff | null {
   };
 }
 
-/** Paths a write or patch created or replaced in full, deleted, or renamed. */
-export interface FileWriteEffects {
-  written: string[];
-  removed: string[];
-  moved: { from: string; to: string }[];
-}
-
 /**
- * The whole files an edit call's arguments create, replace or remove, without diffing them.
- * Edits to part of a file are neither; whether the call succeeded is up to the caller.
- */
-export function fileWriteEffects(name: string, args: Record<string, unknown>): FileWriteEffects {
-  const tool = stripOmnigentPrefix(name);
-  const effects: FileWriteEffects = { written: [], removed: [], moved: [] };
-  if (WRITE_TOOLS.has(tool)) {
-    const path = editPath(args);
-    if (path && typeof args.content === "string") effects.written.push(path);
-  } else if (tool === "apply_patch" && Array.isArray(args.changes)) {
-    for (const change of args.changes) {
-      const parsed = patchChange(change);
-      if (!parsed || parsed.path === "") continue;
-      if (parsed.kind === "add") effects.written.push(parsed.newPath);
-      else if (parsed.kind === "delete") effects.removed.push(parsed.path);
-      else if (parsed.newPath !== parsed.path) {
-        effects.moved.push({ from: parsed.path, to: parsed.newPath });
-      }
-    }
-  }
-  return effects;
-}
-
-/**
- * One Codex `fileChange` entry: `{path, kind: {type, move_path?}, diff}`, where
- * `move_path` names a rename's destination.
- */
-function patchChange(
-  change: unknown,
-): { path: string; newPath: string; kind: unknown; diff: string } | null {
-  if (!isRecord(change) || typeof change.path !== "string") return null;
-  const kind = isRecord(change.kind) ? change.kind.type : change.kind;
-  const movePath = isRecord(change.kind) ? (change.kind.move_path ?? change.kind.movePath) : null;
-  const newPath = typeof movePath === "string" && movePath !== "" ? movePath : change.path;
-  const diff = typeof change.diff === "string" ? change.diff : "";
-  return { path: change.path, newPath, kind, diff };
-}
-
-/**
- * Codex `fileChange` entries, where `diff` is the new file's content for `add`,
- * the old content for `delete`, and a unified diff for `update`.
+ * Codex `fileChange` entries: `{path, kind: {type, move_path?}, diff}`, where
+ * `diff` is the new file's content for `add`, the old content for `delete`, and
+ * a unified diff for `update`; `move_path` names a rename's destination.
  */
 function patchChangesDiff(changes: unknown): FileEditDiff | null {
   if (!Array.isArray(changes)) return null;
   const files: FileDiffSection[] = [];
-  for (const entry of changes) {
-    const change = patchChange(entry);
-    if (!change) continue;
-    const { kind, newPath, diff } = change;
+  for (const change of changes) {
+    if (!isRecord(change) || typeof change.path !== "string") continue;
+    const kind = isRecord(change.kind) ? change.kind.type : change.kind;
+    const movePath = isRecord(change.kind) ? (change.kind.move_path ?? change.kind.movePath) : null;
+    const newPath = typeof movePath === "string" && movePath !== "" ? movePath : change.path;
+    const diff = typeof change.diff === "string" ? change.diff : "";
     const moved = newPath === change.path ? {} : { newPath };
     if (kind === "add" || kind === "delete") {
       const prefix = kind === "add" ? "+" : "-";

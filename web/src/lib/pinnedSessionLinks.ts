@@ -1,21 +1,17 @@
-// Per-user pins above a session's composer, kept on this device. A pin keeps its own target and
-// label, so it outlives the loaded transcript; only the most recently pinned sessions keep pins.
+// Pins are kept per user and session on this device, independently of transcript history.
 
 import { useMemo } from "react";
 import { z } from "zod";
 
 import { createDeviceRecentList } from "@/lib/deviceRecentList";
-import { isLoopbackUrl, normalizeArtifactUrl } from "@/lib/sessionArtifacts";
 
 export interface PinnedSessionLink {
-  /** `url` opens in a browser tab; `file` opens in the session's file viewer. */
-  kind: "url" | "file";
-  /** The http(s) URL or the file path as the agent wrote it. */
+  kind: "url";
   target: string;
   label: string;
 }
 
-/** How many pins one session keeps; the composer bar has room for this many icons. */
+/** How many pins one session keeps. */
 export const MAX_PINNED_SESSION_LINKS = 8;
 
 /** How many sessions keep pins for one user; pinning in another drops the least recent. */
@@ -23,35 +19,16 @@ const MAX_PINNED_SESSIONS = 200;
 const MAX_TARGET_CHARS = 2048;
 const MAX_LABEL_CHARS = 200;
 
-const pinSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("url"),
-    target: z
-      .string()
-      .max(MAX_TARGET_CHARS)
-      .refine((target) => normalizeArtifactUrl(target)?.href === target),
-    label: z.string().min(1).max(MAX_LABEL_CHARS),
-  }),
-  z.object({
-    kind: z.literal("file"),
-    target: z.string().min(1).max(MAX_TARGET_CHARS),
-    label: z.string().min(1).max(MAX_LABEL_CHARS),
-  }),
-]);
+const pinSchema = z.object({
+  kind: z.literal("url"),
+  target: z
+    .string()
+    .max(MAX_TARGET_CHARS)
+    .refine((target) => normalizePinnableUrl(target)?.href === target),
+  label: z.string().min(1).max(MAX_LABEL_CHARS),
+});
 
-/** Maps a file path to the file it names, so two spellings of one file match. */
-export type FileIdentity = (path: string) => string;
-const samePath: FileIdentity = (path) => path;
-
-const samePin = (
-  left: PinnedSessionLink,
-  right: PinnedSessionLink,
-  fileIdentity: FileIdentity = samePath,
-) =>
-  left.kind === right.kind &&
-  (left.kind === "file"
-    ? fileIdentity(left.target) === fileIdentity(right.target)
-    : left.target === right.target);
+const samePin = (left: PinnedSessionLink, right: PinnedSessionLink) => left.target === right.target;
 
 const list = createDeviceRecentList<PinnedSessionLink>({
   storagePrefix: "omnigent:pinned-session-links",
@@ -75,12 +52,8 @@ export function usePinnedSessionLinks(sessionId: string | null | undefined): Pin
   );
 }
 
-export function isPinned(
-  pins: readonly PinnedSessionLink[],
-  link: PinnedSessionLink,
-  fileIdentity: FileIdentity = samePath,
-): boolean {
-  return pins.some((pin) => samePin(pin, link, fileIdentity));
+export function isPinned(pins: readonly PinnedSessionLink[], link: PinnedSessionLink): boolean {
+  return pins.some((pin) => samePin(pin, link));
 }
 
 export type PinResult = "pinned" | "full" | "invalid" | "unavailable" | "unsaved";
@@ -91,15 +64,11 @@ export type UnpinResult = "unpinned" | "unsaved";
  * one; `invalid` means the link can't be kept, such as one too long to store; `unavailable`
  * means no signed-in user is known yet; and `unsaved` means browser storage refused the write.
  */
-export function pinSessionLink(
-  sessionId: string,
-  link: PinnedSessionLink,
-  fileIdentity: FileIdentity = samePath,
-): PinResult {
+export function pinSessionLink(sessionId: string, link: PinnedSessionLink): PinResult {
   const owner = list.owner();
   if (owner === null) return "unavailable";
   const pins = list.read([sessionId]);
-  if (isPinned(pins, link, fileIdentity)) return "pinned";
+  if (isPinned(pins, link)) return "pinned";
   if (pins.length >= MAX_PINNED_SESSION_LINKS) return "full";
   const label =
     link.label.trim().slice(0, MAX_LABEL_CHARS) || link.target.slice(0, MAX_LABEL_CHARS);
@@ -109,19 +78,54 @@ export function pinSessionLink(
   return isPinned(list.read([sessionId]), parsed.data) ? "pinned" : "unsaved";
 }
 
-/** Unpin `link` and any pin naming the same file; `unsaved` means browser storage refused it. */
-export function unpinSessionLink(
-  sessionId: string,
-  link: PinnedSessionLink,
-  fileIdentity: FileIdentity = samePath,
-): UnpinResult {
+/** `unsaved` means browser storage refused the change. */
+export function unpinSessionLink(sessionId: string, link: PinnedSessionLink): UnpinResult {
   const pins = list.read([sessionId]);
-  if (!isPinned(pins, link, fileIdentity)) return "unpinned";
+  if (!isPinned(pins, link)) return "unpinned";
   list.write(
     [sessionId],
-    pins.filter((pin) => !samePin(pin, link, fileIdentity)),
+    pins.filter((pin) => !samePin(pin, link)),
   );
-  return isPinned(list.read([sessionId]), link, fileIdentity) ? "unsaved" : "unpinned";
+  return isPinned(list.read([sessionId]), link) ? "unsaved" : "unpinned";
+}
+
+export function normalizePinnableUrl(raw: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password)
+    return null;
+  // Servers bound to all interfaces advertise addresses browsers cannot open.
+  if (url.hostname === "0.0.0.0" || url.hostname === "[::]") url.hostname = "localhost";
+  return url;
+}
+
+export function isLoopbackUrl(url: URL): boolean {
+  const host = url.hostname;
+  return (
+    host === "localhost" ||
+    host === "[::1]" ||
+    host.endsWith(".localhost") ||
+    /^127(?:\.\d+){3}$/.test(host)
+  );
+}
+
+export function shortUrlLabel(url: URL): string {
+  const path = url.pathname === "/" ? "" : url.pathname;
+  return `${url.host}${path}${url.search}`.slice(0, MAX_LABEL_CHARS);
+}
+
+export function pinResultMessage(result: PinResult | UnpinResult): string | null {
+  if (result === "full")
+    return `Unpin a link to pin another (${MAX_PINNED_SESSION_LINKS} at most).`;
+  if (result === "invalid") return "That link is too long to pin.";
+  if (result === "unavailable") return "Pins are saved once you're signed in.";
+  if (result === "unsaved")
+    return "This browser couldn't save the change. Check its storage settings.";
+  return null;
 }
 
 /**
@@ -132,13 +136,13 @@ export function unpinSessionLink(
 export function parsePinnableUrl(input: string): URL | null {
   const text = input.trim();
   if (!text || /\s/.test(text)) return null;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return normalizeArtifactUrl(text);
-  const asLocal = normalizeArtifactUrl(`http://${text}`);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return normalizePinnableUrl(text);
+  const asLocal = normalizePinnableUrl(`http://${text}`);
   if (!asLocal) return null;
   if (isLoopbackUrl(asLocal) || isIpAddressHost(asLocal.hostname)) return asLocal;
   // A bare word like "dashboard" parses as a host; require a dot or a local name.
   if (!asLocal.hostname.includes(".")) return null;
-  return normalizeArtifactUrl(`https://${text}`);
+  return normalizePinnableUrl(`https://${text}`);
 }
 
 function isIpAddressHost(hostname: string): boolean {

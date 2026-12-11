@@ -409,9 +409,8 @@ def test_forwarder_posts_codex_file_change_tool_call() -> None:
             {"path": "/repo/greeting.py", "kind": {"type": "add"}, "diff": "print('hi')\n"}
         ]
     }
-    # Output says the change applied, then summarizes each as "<kind> <path>".
-    output = posted[1]["data"]["item_data"]["output"]
-    assert output == "File change applied.\nadd /repo/greeting.py"
+    # Output summarizes each change as "<kind> <path>" from real fields.
+    assert posted[1]["data"]["item_data"]["output"] == "add /repo/greeting.py"
 
 
 @pytest.mark.parametrize("original", ["old", "x" * 1_048_576], ids=["small", "oversized"])

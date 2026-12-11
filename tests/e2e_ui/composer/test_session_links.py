@@ -1,45 +1,30 @@
-"""E2E: the Session links menu lists what the agent shared and pins it above the composer.
-
-A real runner turn writes a file and replies with a local dashboard link; the user pins both and
-opens them from the chips. Typed addresses and unpinning are covered by the component tests.
-"""
+"""Session links can be pinned from chat or typed, opened, and unpinned."""
 
 from __future__ import annotations
 
-import json
-import shutil
-import tempfile
+import os
 import threading
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import (
-    _create_bundled_session,
-    configure_mock_llm,
-    set_fallback_mock_llm,
-)
+from tests.e2e_ui.conftest import _create_bundled_session, set_fallback_mock_llm
 
 _COMPOSER = "Send a message…"
 _ASSISTANT = '[data-testid="message-bubble"][data-role="assistant"]'
-_WORKING = '[data-testid="working-indicator"]'
 _DASHBOARD_TITLE = "Preview dashboard"
-_PLAN_FILE = "launch-plan.md"
-_PLAN_BODY = "# Launch plan\n\n- Ship the preview build.\n"
 _VIEWPORT = {"width": 1280, "height": 720}
 
 _AGENT_YAML = """\
 spec_version: 1
 name: {name}
 prompt: |
-  You are a deterministic test assistant. When asked to start the preview you
-  call sys_os_write once, then reply with one short sentence.
+  You are a deterministic test assistant. Reply with the preview link.
 
 executor:
   model: {model}
@@ -73,13 +58,11 @@ class _DashboardHandler(BaseHTTPRequestHandler):
 class _LinksSession:
     base_url: str
     session_id: str
-    workspace: Path
     dashboard_url: str
 
 
 @pytest.fixture
 def dashboard_url() -> Iterator[str]:
-    """A local web page standing in for the dev server the agent started."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), _DashboardHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -91,127 +74,114 @@ def dashboard_url() -> Iterator[str]:
 
 
 @pytest.fixture
-def links_session(
-    live_server: str,
-    runner_id: str,
-    mock_llm_server_url: str,
-    dashboard_url: str,
-) -> Iterator[_LinksSession]:
-    """A runner-bound session whose turn writes a plan file and links the local dashboard."""
-    workspace = Path(tempfile.mkdtemp(prefix="omnigent-e2e-session-links-"))
-    session_id: str | None = None
-    reply = f"Wrote {_PLAN_FILE}. The [preview dashboard]({dashboard_url}) is running."
+def links_session(live_server, runner_id, mock_llm_server_url, dashboard_url, tmp_path):
+    model = f"session-links-probe-{uuid.uuid4().hex[:8]}"
+    set_fallback_mock_llm(
+        mock_llm_server_url, model, f"The [preview dashboard]({dashboard_url}) is running."
+    )
+    yaml_text = _AGENT_YAML.format(
+        name=f"session_links_probe_{uuid.uuid4().hex[:8]}", model=model, cwd=tmp_path
+    )
+    session_id = _create_bundled_session(live_server, runner_id, yaml_text, operator_authored=True)
     try:
-        model = f"session-links-probe-{uuid.uuid4().hex[:8]}"
-        arguments = json.dumps({"path": _PLAN_FILE, "content": _PLAN_BODY})
-        configure_mock_llm(
-            mock_llm_server_url,
-            [
-                {
-                    "tool_calls": [
-                        {
-                            "call_id": "call_write_plan",
-                            "name": "sys_os_write",
-                            "arguments": arguments,
-                        }
-                    ]
-                }
-            ],
-            key=model,
-        )
-        set_fallback_mock_llm(mock_llm_server_url, model, reply)
-        name = f"session_links_probe_{uuid.uuid4().hex[:8]}"
-        yaml_text = _AGENT_YAML.format(name=name, model=model, cwd=str(workspace))
-        session_id = _create_bundled_session(
-            live_server, runner_id, yaml_text, operator_authored=True
-        )
-        yield _LinksSession(live_server, session_id, workspace, dashboard_url)
+        yield _LinksSession(live_server, session_id, dashboard_url)
     finally:
-        try:
-            if session_id is not None:
-                httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
-        finally:
-            shutil.rmtree(workspace, ignore_errors=True)
+        httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
+
+
+def _pause(page: Page) -> None:
+    if os.environ.get("OMNIGENT_E2E_RECORD_DIR"):
+        page.wait_for_timeout(1800)
+
+
+def _visit(page: Page, session: _LinksSession) -> None:
+    page.goto(f"{session.base_url}/c/{session.session_id}")
+    expect(page.get_by_placeholder(_COMPOSER)).to_be_visible(timeout=30_000)
+    _pause(page)
 
 
 def _run_turn(page: Page) -> None:
-    """Ask the agent to start the preview and wait for its finished reply."""
-    composer = page.get_by_placeholder(_COMPOSER)
-    expect(composer).to_be_visible(timeout=30_000)
-    composer.fill("Start the preview and write the launch plan.")
+    page.get_by_placeholder(_COMPOSER).fill("Start the preview dashboard.")
     page.get_by_role("button", name="Send", exact=True).click()
     expect(page.locator(_ASSISTANT, has_text="is running").first).to_be_visible(timeout=90_000)
-    expect(page.locator(_WORKING)).to_have_count(0, timeout=30_000)
+    expect(page.locator('[data-testid="working-indicator"]')).to_have_count(0, timeout=30_000)
+    _pause(page)
+
+
+def _pin_from_message(page: Page) -> None:
+    message = page.locator(_ASSISTANT, has_text="is running").first
+    message.get_by_role("link", name="preview dashboard").hover()
+    _pause(page)
+    message.get_by_role("button", name="Pin preview dashboard").click()
+    expect(message.get_by_role("button", name="Unpin preview dashboard")).to_be_visible()
+    _pause(page)
 
 
 def _open_menu(page: Page):
     page.get_by_test_id("composer-session-links").click()
     menu = page.get_by_test_id("composer-session-links-menu")
     expect(menu).to_be_visible()
+    _pause(page)
     return menu
 
 
 @pytest.mark.timeout(300)
 @pytest.mark.browser_context_args(viewport=_VIEWPORT, record_video_size=_VIEWPORT)
-def test_pin_shared_local_link_opens_and_survives_reload(
-    request: pytest.FixtureRequest,
-    links_session: _LinksSession,
-) -> None:
-    """A dashboard link the agent shared pins above the composer, opens a tab and stays pinned."""
-    # Open the recorded page only after the session and runner are ready.
+def test_pin_shared_local_link_opens_and_survives_reload(request, links_session):
     page: Page = request.getfixturevalue("page")
-    page.goto(f"{links_session.base_url}/c/{links_session.session_id}")
+    _visit(page, links_session)
     _run_turn(page)
-
+    _pin_from_message(page)
     menu = _open_menu(page)
-    links = menu.get_by_role("region", name="Links")
-    expect(links.get_by_test_id("session-links-link-row")).to_contain_text("preview dashboard")
-    links.get_by_role("button", name="Pin preview dashboard").click()
-    expect(links.get_by_role("button", name="Unpin preview dashboard")).to_be_visible()
-    page.keyboard.press("Escape")
-    expect(menu).to_be_hidden()
-
-    chip = page.get_by_test_id("composer-pinned-links").get_by_role(
-        "link", name="preview dashboard"
-    )
-    expect(chip).to_be_visible()
-    expect(chip).to_have_attribute("href", links_session.dashboard_url)
+    row = menu.get_by_test_id("session-links-pinned-row")
+    link = row.get_by_role("link", name="preview dashboard")
+    expect(link).to_have_attribute("href", links_session.dashboard_url)
     with page.context.expect_page() as opened:
-        chip.click()
+        link.click()
     dashboard = opened.value
     dashboard.wait_for_url(links_session.dashboard_url, timeout=15_000)
     expect(dashboard.get_by_role("heading", name=_DASHBOARD_TITLE)).to_be_visible()
+    _pause(page)
     dashboard.close()
-
     page.reload()
     expect(page.get_by_placeholder(_COMPOSER)).to_be_visible(timeout=30_000)
-    chip = page.get_by_test_id("composer-pinned-links").get_by_role(
-        "link", name="preview dashboard"
-    )
-    expect(chip).to_be_visible(timeout=15_000)
+    menu = _open_menu(page)
+    expect(menu.get_by_role("link", name="preview dashboard")).to_be_visible()
+    _pause(page)
 
 
 @pytest.mark.timeout(300)
 @pytest.mark.browser_context_args(viewport=_VIEWPORT, record_video_size=_VIEWPORT)
-def test_pin_written_file_opens_file_viewer(
-    request: pytest.FixtureRequest,
-    links_session: _LinksSession,
-) -> None:
-    """A file the agent wrote is listed under Files; its pinned chip opens it in the viewer."""
+def test_pin_typed_address_and_unpin_from_row(request, links_session):
     page: Page = request.getfixturevalue("page")
-    page.goto(f"{links_session.base_url}/c/{links_session.session_id}")
-    _run_turn(page)
-    assert (links_session.workspace / _PLAN_FILE).read_text() == _PLAN_BODY
-
+    _visit(page, links_session)
     menu = _open_menu(page)
-    files = menu.get_by_role("region", name="Files")
-    expect(files.get_by_test_id("session-links-file-row")).to_contain_text(_PLAN_FILE)
-    files.get_by_role("button", name=f"Pin {_PLAN_FILE}").click()
-    page.keyboard.press("Escape")
+    expect(menu.get_by_text("Nothing pinned yet", exact=False)).to_be_visible()
+    menu.get_by_label("Link to pin").fill("localhost:3000")
+    _pause(page)
+    menu.get_by_role("button", name="Pin", exact=True).click()
+    row = menu.get_by_test_id("session-links-pinned-row")
+    expect(row.get_by_role("link")).to_have_attribute("href", "http://localhost:3000/")
+    _pause(page)
+    row.get_by_role("button", name="Unpin localhost:3000").click()
+    expect(menu.get_by_text("Nothing pinned yet", exact=False)).to_be_visible()
+    _pause(page)
 
-    chip = page.get_by_test_id("composer-pinned-links").get_by_role("button", name=_PLAN_FILE)
-    expect(chip).to_be_enabled()
-    chip.click()
-    viewer = page.locator('[data-testid="file-viewer"]:visible')
-    expect(viewer).to_be_visible(timeout=20_000)
-    expect(viewer.get_by_text("Ship the preview build.").first).to_be_visible(timeout=20_000)
+
+@pytest.mark.timeout(300)
+@pytest.mark.browser_context_args(viewport=_VIEWPORT, record_video_size=_VIEWPORT)
+def test_unpin_from_message_removes_popover_row(request, links_session):
+    page: Page = request.getfixturevalue("page")
+    _visit(page, links_session)
+    _run_turn(page)
+    _pin_from_message(page)
+    menu = _open_menu(page)
+    expect(menu.get_by_role("link", name="preview dashboard")).to_be_visible()
+    page.keyboard.press("Escape")
+    message = page.locator(_ASSISTANT, has_text="is running").first
+    message.get_by_role("button", name="Unpin preview dashboard").click()
+    expect(message.get_by_role("button", name="Pin preview dashboard")).to_be_visible()
+    _pause(page)
+    menu = _open_menu(page)
+    expect(menu.get_by_text("Nothing pinned yet", exact=False)).to_be_visible()
+    _pause(page)

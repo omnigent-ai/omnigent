@@ -1,4 +1,4 @@
-// Pins above a session's composer: kept per session for the signed-in user, in pin order,
+// Pins are kept per session for the signed-in user, in pin order,
 // capped without dropping older pins, and validated so stored junk never renders.
 
 import { act, renderHook } from "@testing-library/react";
@@ -40,13 +40,30 @@ describe("pinned session links", () => {
     const { result } = renderHook(() => usePinnedSessionLinks("session-a"));
     act(() => {
       pinSessionLink("session-a", url("http://localhost:3004/", "dashboard"));
-      pinSessionLink("session-a", { kind: "file", target: "/ws/plan.md", label: "plan.md" });
+      pinSessionLink("session-a", url("https://example.com/plan", "plan"));
       pinSessionLink("session-b", url("https://example.com/"));
     });
-    expect(result.current.map((pin) => pin.label)).toEqual(["dashboard", "plan.md"]);
+    expect(result.current.map((pin) => pin.label)).toEqual(["dashboard", "plan"]);
 
     act(() => unpinSessionLink("session-a", url("http://localhost:3004/")));
-    expect(result.current.map((pin) => pin.label)).toEqual(["plan.md"]);
+    expect(result.current.map((pin) => pin.label)).toEqual(["plan"]);
+  });
+
+  it("refreshes pins after another window writes to storage", () => {
+    pinSessionLink("s", url("https://example.com/first"));
+    const { result } = renderHook(() => usePinnedSessionLinks("s"));
+    const key = Array.from({ length: localStorage.length }, (_, index) =>
+      localStorage.key(index),
+    ).find((candidate) => candidate?.startsWith("omnigent:pinned-session-links:"));
+    expect(key).toBeTruthy();
+    act(() => {
+      localStorage.setItem(
+        key!,
+        JSON.stringify({ usedAt: Date.now(), pins: [url("https://example.com/second")] }),
+      );
+      window.dispatchEvent(new StorageEvent("storage", { key, storageArea: localStorage }));
+    });
+    expect(result.current.map((pin) => pin.target)).toEqual(["https://example.com/second"]);
   });
 
   it("refuses a pin past the cap instead of dropping an older one", () => {
@@ -98,18 +115,12 @@ describe("pinned session links", () => {
     expect(result.current).toHaveLength(2);
   });
 
-  it("matches a file pin however the file's path is spelled", () => {
-    const workspacePath = (path: string) => path.replace(/^\/ws\//, "");
-    const file = (target: string): PinnedSessionLink => ({
-      kind: "file",
-      target,
-      label: "plan.md",
-    });
-    pinSessionLink("s", file("/ws/docs/plan.md"));
-    expect(pinSessionLink("s", file("docs/plan.md"), workspacePath)).toBe("pinned");
+  it("matches a pin by target even when its label changes", () => {
+    pinSessionLink("s", url("https://example.com/", "first"));
+    expect(pinSessionLink("s", url("https://example.com/", "second"))).toBe("pinned");
     const { result } = renderHook(() => usePinnedSessionLinks("s"));
     expect(result.current).toHaveLength(1);
-    act(() => void unpinSessionLink("s", file("docs/plan.md"), workspacePath));
+    act(() => void unpinSessionLink("s", url("https://example.com/", "second")));
     expect(result.current).toEqual([]);
   });
 

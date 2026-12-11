@@ -7587,9 +7587,8 @@ def test_forwarder_posts_codex_file_change_tool_call() -> None:
             {"path": "/repo/greeting.py", "kind": {"type": "add"}, "diff": "print('hi')\n"}
         ]
     }
-    # Output says the change applied, then summarizes each as "<kind> <path>".
-    output = posted[1]["data"]["item_data"]["output"]
-    assert output == "File change applied.\nadd /repo/greeting.py"
+    # Output summarizes each change as "<kind> <path>" from real fields.
+    assert posted[1]["data"]["item_data"]["output"] == "add /repo/greeting.py"
 
 
 def test_forwarder_sends_file_change_to_observer(
@@ -7660,8 +7659,7 @@ def test_forwarder_sends_file_change_to_observer(
 def test_forwarder_does_not_observe_unsuccessful_file_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
-    """Failed or declined patches must not create phantom change records or read as applied."""
-    posted: list[dict[str, Any]] = []
+    """Failed or declined patches must not create phantom change records."""
     (tmp_path / "tool_relay.json").write_text(
         json.dumps({"url": "http://relay.local", "token": "relay-secret"}),
         encoding="utf-8",
@@ -7680,13 +7678,9 @@ def test_forwarder_does_not_observe_unsuccessful_file_change(
                 "changes": [{"path": "/repo/not-applied.py", "kind": {"type": "add"}}],
                 "status": status,
             },
-            _capture_handler(posted),
+            lambda _request: httpx.Response(202, json={"queued": False}),
             bridge_dir=tmp_path,
         )
-    )
-
-    assert posted[1]["data"]["item_data"]["output"] == (
-        f"Error: File change ended with status {status}.\nadd /repo/not-applied.py"
     )
 
 

@@ -368,26 +368,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   breakdown refreshes when a turn starts, when it ends, and when the measured
   total or the context window changes. A server without the breakdown route
   still shows the measured header.
-- `session-links`: the link button in the in-session workspace bar (left of the
-  task indicators) opens a Session links menu built from the loaded transcript:
-  links the agent's replies shared (named by their markdown text), local
-  addresses (`localhost`, `127.x.x.x`, `[::1]`, `0.0.0.0`, `[::]`,
-  `*.localhost`) printed by tool output, files the agent created or overwrote
-  with a result saying the write applied (and didn't later delete; a renamed
-  file is listed under its new name; Pi's and OpenCode's released write tools
-  don't say, so their files aren't listed), and the session's open pull
-  requests, newest first. A file is listed once however its path is spelled, and
-  files that share a name are labelled by their path. Any listed link or file
-  can be pinned; pull request rows only open the PR, which already has its own
-  chip. An address typed into "Paste a link to pin" (`localhost:3000`,
-  `192.168.1.5:5173`, `example.com/path`) is pinned directly; a local or IP
-  address gets `http://`, and addresses with a user name or password are
-  refused. Pins show as chips after the PR link, in pin order (eight at most); a
-  link chip opens where links open and a file chip opens the file viewer. Pins
-  are kept per session in this browser's storage for the signed-in user, for the
-  200 sessions pinned in most recently; the menu lists only loaded history and
-  says so when older messages are not loaded. Desktop only, like the rest of the
-  workspace bar.
+- `session-links`: the link button in the in-session workspace bar opens a menu
+  containing only links the user pinned. Pin or unpin an HTTP(S) link from its
+  message control, or paste an address into the menu. Bare local or IP addresses
+  use HTTP; credentials are rejected. Each row opens its link and can unpin it.
+  Up to eight pins are kept per session in owner-scoped browser storage, for the
+  200 most recently pinned sessions. Pins are not displayed as composer chips.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
   to the session composer. Hover previews the comment, click reveals it in
   Changes, and X deletes the saved comment. Failed deletion retains the chip.
@@ -775,9 +761,9 @@ the context ring at the right end of the workspace bar above the composer for
 the measured summary, then click its headline or the ring to open the Context
 usage tray above the composer.
 
-**Session links** (open any session at desktop width): click the link button
-left of the context ring above the composer, then pin a listed link or file, or
-paste an address and press Enter. The pins appear as chips beside the PR link.
+**Session links** (open any session at desktop width): pin a chat message link
+with its pin control, or paste an address into the link menu above the composer.
+Open or unpin a saved link from that menu, or unpin it in the message.
 
 **Fork dialog** (Fork in the session header menu, or Fork from here on a
 message, with a native target): the same model, effort, and permission mode
@@ -884,15 +870,12 @@ composer with its prompt`).
   `tests/runtime/test_prompt.py`; read access and measured total:
   `tests/server/integration/test_sessions_permissions.py::test_context_breakdown_requires_read_access`.
 
-- **`session-links`:** in a session whose agent wrote a file and replied with a
-  local link (for example `[preview](http://localhost:3000/)`), open the link
-  button above the composer. Check the Links and Files sections, pin both, and
-  check that the chips open a new tab and the file viewer, that they survive a
-  reload, that another session has none, and that Unpin removes a chip. Typing
-  `not a link` explains the expected format. E2E coverage:
-  `tests/e2e_ui/composer/test_session_links.py`; component coverage:
-  `web/src/components/composer/ComposerSessionLinks.test.tsx`; extraction and
-  storage: `web/src/lib/sessionArtifacts.test.ts` and
+- **`session-links`:** pin an agent's local link from its message; open it from
+  the menu and reload to check persistence. Pin a typed address and unpin its
+  row, then unpin a message link from the message and verify the menu is empty.
+  E2E: `tests/e2e_ui/composer/test_session_links.py`; components:
+  `web/src/components/composer/ComposerSessionLinks.test.tsx` and
+  `web/src/components/blocks/ChatMarkdown.pinnedLinks.test.tsx`; storage:
   `web/src/lib/pinnedSessionLinks.test.ts`.
 
 - **`blocked-start`:** on a fresh new-session page with no working directory,
