@@ -223,8 +223,10 @@ the registry config. Each grant gets one MCP `initialize`, which refreshes it fi
 when expired and once on a 401, so a grant the provider refuses is deleted before
 anyone opens the catalog. Grants are checked one at a time in primary-key pages of
 100, across workspaces. Replicas start at a random point in the first interval and
-jitter later ones. Each replica sweeps independently, so a deployment with several
-replicas makes that many calls per grant per interval.
+jitter later ones. Before checking a grant, a replica writes `swept_at` into its
+metadata with the same conditional write as a refresh claim, and skips a grant swept
+less than half an interval ago or one with a live `refresh_claim`. So each grant gets
+about one check per interval, however many replicas run.
 
 ## Sessions the server creates
 

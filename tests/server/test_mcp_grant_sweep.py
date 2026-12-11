@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from builtins import ExceptionGroup
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
@@ -201,6 +202,59 @@ async def test_loop_reads_nothing_while_off_and_sweeps_once_turned_on(registry, 
         assert all(810 <= delay <= 990 for delay in sleep.delays[1:]), sleep.delays
     finally:
         await sweep.shutdown()
+
+
+def _replica_of(registry, db_uri):
+    return McpRegistry(registry.config, CredentialStore(db_uri, _FakeCipher()))
+
+
+@pytest.mark.asyncio
+async def test_replicas_sweeping_together_check_each_grant_once(registry, db_uri, monkeypatch):
+    users = [f"user-{index}" for index in range(6)]
+    for user_id in users:
+        _store_grant(registry, user_id, "tracker")
+    replicas = [registry, _replica_of(registry, db_uri)]
+    checked = [_recording_execute(replica, monkeypatch) for replica in replicas]
+
+    results = await asyncio.gather(
+        *(
+            McpGrantSweep(registry=replica, app_state=None, enabled=lambda: True).sweep_once()
+            for replica in replicas
+        )
+    )
+
+    swept = sorted(user for calls in checked for _, _, user, _ in calls)
+    assert swept == users
+    assert sum(result.checked for result in results) == len(users)
+    assert sum(result.skipped for result in results) == len(users)
+
+
+@pytest.mark.asyncio
+async def test_a_grant_swept_recently_or_being_refreshed_is_skipped(registry, monkeypatch):
+    now = time.time()
+    registry.store.upsert(
+        "alice", "mcp:tracker", secret={"access_token": "a"}, metadata={"swept_at": now - 60}
+    )
+    registry.store.upsert(
+        "bob",
+        "mcp:tracker",
+        secret={"access_token": "b"},
+        metadata={"refresh_claim": {"id": "other", "until": now + 60}},
+    )
+    # More than half the 900 s interval ago: due again.
+    registry.store.upsert(
+        "carol", "mcp:tracker", secret={"access_token": "c"}, metadata={"swept_at": now - 600}
+    )
+    checked = _recording_execute(registry, monkeypatch)
+
+    result = await McpGrantSweep(
+        registry=registry, app_state=None, enabled=lambda: True
+    ).sweep_once()
+
+    assert [user for _, _, user, _ in checked] == ["carol"]
+    assert (result.checked, result.skipped) == (1, 2)
+    assert registry.store.get("carol", "mcp:tracker").metadata["swept_at"] >= now
+    assert registry.store.get("bob", "mcp:tracker").metadata["refresh_claim"]["id"] == "other"
 
 
 # Last in the file: locally, a server lifespan in a test can stall later thread hand-offs.

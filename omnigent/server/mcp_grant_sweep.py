@@ -5,18 +5,26 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
 from omnigent.db.db_models import workspace_scope
-from omnigent.server.mcp_registry import McpRegistry, McpSignInExpiredError, McpUpstreamError
+from omnigent.server.mcp_registry import (
+    McpRegistry,
+    McpSignInExpiredError,
+    McpUpstreamError,
+    refresh_claim_active,
+)
 from omnigent.server.routes.connections_base import ConnectionError
 
 _logger = logging.getLogger(__name__)
 
 _PAGE_SIZE = 100
+# Metadata key of the time a replica last swept a grant.
+SWEPT_AT_KEY = "swept_at"
 # Later sweeps wait the interval scaled by a random factor in [0.9, 1.1].
 _SWEEP_INTERVAL_JITTER = 0.1
 
@@ -28,6 +36,8 @@ class GrantSweepResult:
     checked: int = 0
     signed_out: int = 0
     failed: int = 0
+    # Grants another replica swept recently or is refreshing now.
+    skipped: int = 0
 
 
 class McpGrantSweep:
@@ -39,7 +49,10 @@ class McpGrantSweep:
 
     Every server replica runs this loop. Like the managed sandbox reaper, it waits a
     random part of one interval before its first sweep and jitters later intervals,
-    so replicas sweep at independent times.
+    so replicas sweep at independent times. Before checking a grant, a replica marks it
+    swept with a conditional write; a grant marked within the last half interval, or
+    one a replica is refreshing, is skipped. So each grant is checked about once per
+    interval however many replicas run.
     """
 
     def __init__(
@@ -103,8 +116,11 @@ class McpGrantSweep:
                 service = services[provider]
                 if not service.permits(user_id):
                     continue
-                result.checked += 1
                 with workspace_scope(workspace_id):
+                    if not await asyncio.to_thread(self._mark_swept, provider, user_id):
+                        result.skipped += 1
+                        continue
+                    result.checked += 1
                     outcome = await self._check(service.id, user_id)
                 if outcome == "signed_out":
                     result.signed_out += 1
@@ -114,6 +130,28 @@ class McpGrantSweep:
                 break
             after = page[-1]
         return result
+
+    def _mark_swept(self, provider: str, user_id: str) -> bool:
+        """Claim this interval's check of a grant; ``False`` when another replica has it."""
+        store = self._registry.store
+        assert store is not None
+        conn = store.get(user_id, provider)
+        if conn is None:
+            return False
+        metadata = dict(conn.metadata)
+        if refresh_claim_active(metadata):
+            return False
+        now = time.time()
+        swept_at = metadata.get(SWEPT_AT_KEY)
+        recent = now - self._registry.config.grant_sweep_interval_s / 2
+        if isinstance(swept_at, int | float) and swept_at > recent:
+            return False
+        return store.replace_if_metadata(
+            user_id,
+            provider,
+            expected_metadata=metadata,
+            metadata={**metadata, SWEPT_AT_KEY: now},
+        )
 
     async def _check(self, service_id: str, user_id: str) -> str:
         try:
@@ -135,10 +173,11 @@ class McpGrantSweep:
                 try:
                     result = await self.sweep_once()
                     _logger.info(
-                        "MCP grant sweep checked=%s signed_out=%s failed=%s",
+                        "MCP grant sweep checked=%s signed_out=%s failed=%s skipped=%s",
                         result.checked,
                         result.signed_out,
                         result.failed,
+                        result.skipped,
                     )
                 except asyncio.CancelledError:
                     raise
