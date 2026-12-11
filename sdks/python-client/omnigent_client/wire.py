@@ -1096,7 +1096,7 @@ class SessionCreatedEvent(_SSEEventBase):
 
 
 # Why a session's work moved to another session (``session.superseded``).
-SupersessionReason = Literal["clear", "rewind"]
+SupersessionReason = Literal["clear", "rewind", "role_restart"]
 
 
 class SessionSupersededEvent(_SSEEventBase):
@@ -1129,7 +1129,8 @@ class SessionSupersededEvent(_SSEEventBase):
     :param target_conversation_id: The conversation to follow to, e.g.
         ``"conv_new"``.
     :param reason: Why the session was superseded: ``"clear"`` (a
-        ``/clear``) or ``"rewind"`` (a ``/rewind`` onto a truncated fork).
+        ``/clear``), ``"rewind"`` (a ``/rewind`` onto a truncated fork),
+        or ``"role_restart"`` (a teammate replacement keeping its history).
     """
 
     type: Literal["session.superseded"]

@@ -14,21 +14,18 @@ import {
 import { ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
 import { create } from "zustand";
 import { skipToken, useQuery } from "@tanstack/react-query";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useProjects } from "@/hooks/useConversations";
+import type { Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { useNavigate, useParams, useSearchParams } from "@/lib/routing";
+import { useParams, useSearchParams } from "@/lib/routing";
 import { AttentionDot } from "./FactoryAttentionBadges";
-import { isProjectSessionPanelOpen } from "./ProjectLeadButton";
-import {
-  PROJECT_LEAD_TRIGGER_ATTRIBUTE,
-  PROJECT_ID_PARAM,
-  PROJECT_PANEL_SESSION_PARAM,
-  projectBoardSessionPanelSearch,
-} from "./projectHomeNavigation";
-import { useFactoryLead } from "./useFactoryLead";
+import { FactoryAvatar } from "./FactoryAvatar";
+import { useProjectLeadToggle } from "./ProjectLeadButton";
+import { PROJECT_LEAD_TRIGGER_ATTRIBUTE, PROJECT_ID_PARAM } from "./projectHomeNavigation";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 
 /**
@@ -115,6 +112,7 @@ export function FactoryProjectToolsRail({
   renderTool,
   unavailableTools = NO_UNAVAILABLE_TOOLS,
   attention = NO_ATTENTION,
+  onLeadOpen,
 }: {
   children: ReactNode;
   /** The wrapper around the board and ticket panel, which bounds the ticket's width. */
@@ -134,6 +132,8 @@ export function FactoryProjectToolsRail({
   unavailableTools?: ReadonlySet<FactoryProjectToolId>;
   /** What waits on the viewer in a tool, which marks its tab and joins the tab's name. */
   attention?: Partial<Record<FactoryProjectToolId | "lead", string>>;
+  /** Runs just before the Lead's chat opens, for closing anything it replaces. */
+  onLeadOpen?: () => void;
 }) {
   const phone = useIsMobileViewport();
   const { projectName = "" } = useParams<{ projectName: string }>();
@@ -148,12 +148,22 @@ export function FactoryProjectToolsRail({
     search.get(PROJECT_ID_PARAM) ??
     projects.data?.find((project) => project.name === projectName)?.id ??
     shared.data;
-  const { lead } = useFactoryLead(projectId ?? "", false);
-  const navigate = useNavigate();
-  const leadSessionId = projectId ? lead?.active_session_id : null;
-  const leadOpen = Boolean(leadSessionId && isProjectSessionPanelOpen(search, leadSessionId));
+  // Wider screens open the Lead from here, so the board view reads the roster; phones use
+  // the header's button instead.
+  const leadToggle = useProjectLeadToggle(projectId ?? "", {
+    enabled: Boolean(projectId) && !phone && !search.has("tab"),
+    onOpen: onLeadOpen,
+  });
+  const { lead } = leadToggle;
+  const leadSessionId = projectId ? leadToggle.sessionId : null;
+  const leadOpen = Boolean(leadSessionId) && leadToggle.open;
   const leadAttention = attention.lead;
   const leadLabel = leadAttention ? `Lead chat: ${leadAttention}` : "Lead chat";
+  // Reads the Lead session's harness only from the cache, so the badge never adds a request.
+  const { data: leadSession } = useQuery<Session>({
+    queryKey: ["session", leadSessionId ?? null],
+    queryFn: skipToken,
+  });
   const panelId = useId();
   const tools = FACTORY_PROJECT_TOOLS.filter(
     (tool) => tool.available && !unavailableTools.has(tool.id),
@@ -217,19 +227,23 @@ export function FactoryProjectToolsRail({
                 "relative flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
                 leadOpen && "bg-muted text-foreground",
               )}
-              onClick={() => {
-                if (leadOpen) {
-                  const next = new URLSearchParams(search);
-                  next.delete(PROJECT_PANEL_SESSION_PARAM);
-                  void navigate({ search: next.size ? `?${next}` : "" }, { replace: true });
-                } else {
-                  void navigate({
-                    search: `?${projectBoardSessionPanelSearch(search, leadSessionId)}`,
-                  });
-                }
-              }}
+              onClick={() => void leadToggle.toggle()}
             >
-              <MessageCircleIcon aria-hidden className="size-4" />
+              {lead?.name ? (
+                <span aria-hidden className="relative inline-flex" data-testid="rail-lead-avatar">
+                  <FactoryAvatar name={lead.name} colorKey={lead.id} className="size-6" />
+                  {leadSession?.harness && (
+                    <span className="absolute -right-1 -bottom-1 grid size-3.5 place-items-center rounded-full border border-border/70 bg-background">
+                      <ComposerAgentIcon
+                        agent={{ name: leadSession.agentName ?? "", harness: leadSession.harness }}
+                        className="size-2.5"
+                      />
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <MessageCircleIcon aria-hidden className="size-4" />
+              )}
               {leadAttention && <AttentionDot corner />}
             </button>
           </TooltipTrigger>

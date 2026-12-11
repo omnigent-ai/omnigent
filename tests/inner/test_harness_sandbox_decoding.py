@@ -1,4 +1,4 @@
-"""Harness startup must restore typed credential policies after JSON transport."""
+"""Harness startup preserves sandbox fields and typed credentials after JSON transport."""
 
 from __future__ import annotations
 
@@ -175,6 +175,7 @@ def test_harness_preserves_host_write_grant_marker(
 ) -> None:
     sandbox = OSEnvSandboxSpec(
         type="linux_bwrap",
+        docker_build=True,
         write_paths=[WritePathSpec(".", copy_on_write=True), "/srv/example/project"],
         host_write_paths=["/srv/example/project"],
     )

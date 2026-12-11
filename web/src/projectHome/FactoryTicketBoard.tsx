@@ -675,6 +675,7 @@ function FactoryProjectHome({
       coversTicket={toolCoversTicket}
       unavailableTools={unavailableTools}
       attention={reviewerSetupNeeded ? { team: reviewerEmptyStateText(true) } : undefined}
+      onLeadOpen={() => useProjectComposerStore.getState().setOpen(false)}
       renderTool={(tool) =>
         tool === "files" ? (
           <ProjectFilesView

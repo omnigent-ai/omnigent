@@ -4362,10 +4362,28 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class HarnessModelOptionsEvent(_SSEEventBase):
+    """
+    Runner-internal marker: the models the harness agent itself offers.
+
+    Emitted by the adapter from a
+    :class:`~omnigent.inner.executor.ModelOptionsReported`. The runner POSTs it to
+    the server as ``external_model_options`` so the session's model picker lists
+    them. **Never** relayed to external clients.
+
+    :param type: Always ``"harness.model_options"``.
+    :param models: Picker rows; ``isDefault`` marks the model a reset returns to.
+    """
+
+    type: Literal["harness.model_options"]
+    models: list[NativeModelOption]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
+    | HarnessModelOptionsEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent

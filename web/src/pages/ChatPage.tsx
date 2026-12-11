@@ -1119,8 +1119,9 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
-  // Opening an asleep sandbox's session presses Reconnect host for the user. The
-  // snapshot's launch stage counts too: the chat store may not have loaded it yet.
+  // Explicit host-requiring view actions (Files, Changes, Pull Requests) wake
+  // an asleep sandbox through Reconnect host; merely opening a session does not.
+  // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
   const sandboxAutoWakeAllowed: boolean | null =
     !sessionConvId || !activeSession || liveness.kind === "unknown"
@@ -2653,6 +2654,8 @@ function ComposerImpl(
   // A settled /btw side-chat overlay is open, so Escape dismisses it here
   // (before the "Esc cancels turn" branch) rather than interrupting a turn.
   const btwSidechat = useChatStore((s) => s.btwSidechat);
+  // An Interrupt already on its way: pressing it again would send nothing new.
+  const stopRequested = useChatStore((s) => s.stopRequested);
   const dismissBtwSidechat = useChatStore((s) => s.dismissBtwSidechat);
   // While the /btw "Claude Quick Answer" overlay is open, lock the composer:
   // the side chat is modal (like the terminal overlay), so the next input is
@@ -5514,7 +5517,7 @@ function ComposerImpl(
                       interrupt={showInterruptButton}
                       disabled={
                         showInterruptButton
-                          ? isReadOnly
+                          ? isReadOnly || stopRequested
                           : !hasDraft ||
                             disabled ||
                             isReadOnly ||

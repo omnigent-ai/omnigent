@@ -674,6 +674,23 @@ describe("where was I template", () => {
     expect(byId("notice").getAttribute("data-kind")).toBeNull();
   });
 
+  it("keeps loading, not the empty state, when its first read of the work fails", async () => {
+    const { emit, emitSnapshot, ready } = startRadar();
+    await waitFor(() => expect(ready()).toBe(true));
+    emitSnapshot("radar", {
+      status: "stale",
+      items: [],
+      error: { code: "UNAVAILABLE", message: "The server is unreachable." },
+    } as { status: string; items: unknown[] });
+
+    await waitFor(() => expect(byId("notice").getAttribute("data-kind")).toBe("error"));
+    expect(byId("empty").hidden).toBe(true);
+    expect(byId("loading").hidden).toBe(false);
+    emit("radar", [{ id: "current", version: "v1", value: RADAR }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect(byId("empty").hidden).toBe(true);
+  });
+
   it("leaves out next steps the viewer hid", async () => {
     const { emit, ready } = startRadar();
     await waitFor(() => expect(ready()).toBe(true));

@@ -5,7 +5,7 @@ import { journalEntry, journalPage } from "@/test/journalFixtures";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
-import { RATE_LIMITED_RETRIES_MAX } from "@/lib/rateLimitedRetry";
+import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
 
 import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
@@ -8614,6 +8614,397 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
+  it("drops a waiting interrupt when a reconnect finds its turn ended", async () => {
+    seedSession("conv_stop_gap", []);
+    const sinks: ReturnType<typeof pushableStream>[] = [];
+    let interrupts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_stop_gap/stream") {
+        const sink = pushableStream();
+        sinks.push(sink);
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url === "/v1/sessions/conv_stop_gap/events" && init?.method === "POST") {
+        interrupts += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_stop_gap", {
+      abortController: controller,
+      sessionStatus: "running",
+      status: "idle",
+    });
+    const loop = startStreamPump("conv_stop_gap", controller, bound.set, bound.get);
+    await drainAsync();
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(interrupts).toBe(1);
+    // The stream drops, the turn ends in the gap, and the reconnect reads it idle.
+    sinks[0]!.error();
+    await vi.waitFor(() => expect(sinks.length).toBeGreaterThan(1), {
+      timeout: 10_000,
+      interval: 100,
+    });
+    await vi.waitFor(() => expect(bound.get().sessionStatus).toBe("idle"));
+    expect(bound.get().stopRequested).toBe(false);
+    const sentBeforeIdle = interrupts;
+    // The next turn starts; the old interrupt's resends would still be due.
+    bound.set({ sessionStatus: "running" });
+    await advanceWithHeartbeats(sinks.at(-1)!, 40_000);
+    await drainAsync();
+
+    expect(interrupts).toBe(sentBeforeIdle);
+    expect(bound.get().stopRequested).toBe(false);
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("drops a waiting stop when a reconcile finds a later turn running", async () => {
+    seedSession("conv_stop_later", []);
+    const sink = pushableStream();
+    let later = false;
+    let interrupts = 0;
+    let answerInterrupt: (response: Response) => void = () => {};
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_stop_later/stream") {
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url === "/v1/sessions/conv_stop_later/events" && init?.method === "POST") {
+        interrupts += 1;
+        return new Promise<Response>((resolve) => {
+          answerInterrupt = resolve;
+        });
+      }
+      if (url.startsWith("/v1/sessions/conv_stop_later?") && (init?.method ?? "GET") === "GET") {
+        return (async () => {
+          const snapshot = await (await defaultFetchHandler(input, init)).json();
+          return mockResponse({
+            ...snapshot,
+            status: "running",
+            active_response_id: later ? "resp_2" : "resp_1",
+          });
+        })();
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_stop_later", {
+      abortController: controller,
+      sessionStatus: "running",
+      status: "idle",
+      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+    });
+    const loop = startStreamPump("conv_stop_later", controller, bound.set, bound.get);
+    await drainAsync();
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(interrupts).toBe(1);
+    // Another client's turn replaces the stopped one; this stream carries none of its edges.
+    later = true;
+    await advanceWithHeartbeats(sink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS + 5_000);
+    await drainAsync();
+    expect(bound.get()).toMatchObject({
+      stopRequested: false,
+      activeResponse: { responseId: "resp_2", state: "streaming" },
+    });
+    // The old interrupt's late answer leaves the newer turn alone.
+    answerInterrupt(mockResponse({ queued: false }));
+    await drainAsync();
+
+    expect(bound.get()).toMatchObject({
+      sessionStatus: "running",
+      activeResponse: { responseId: "resp_2", state: "streaming" },
+    });
+    expect(interrupts).toBe(1);
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("drops a stop sent before its turn's id when a reconcile can't tell its turn", async () => {
+    seedSession("conv_stop_unknown", []);
+    const sink = pushableStream();
+    let interrupts = 0;
+    let answerInterrupt: (response: Response) => void = () => {};
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_stop_unknown/stream") {
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url === "/v1/sessions/conv_stop_unknown/events" && init?.method === "POST") {
+        interrupts += 1;
+        return new Promise<Response>((resolve) => {
+          answerInterrupt = resolve;
+        });
+      }
+      if (url.startsWith("/v1/sessions/conv_stop_unknown?") && (init?.method ?? "GET") === "GET") {
+        return (async () => {
+          const snapshot = await (await defaultFetchHandler(input, init)).json();
+          return mockResponse({
+            ...snapshot,
+            status: "running",
+            active_response_id: "resp_2",
+          });
+        })();
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_stop_unknown", {
+      abortController: controller,
+      // Just sent: no response id yet, and this stream will miss the turn's edges.
+      sessionStatus: "idle",
+      status: "streaming",
+      activeResponse: null,
+    });
+    const loop = startStreamPump("conv_stop_unknown", controller, bound.set, bound.get);
+    await drainAsync();
+
+    const noticed = vi.spyOn(toast, "info");
+    onTestFinished(() => noticed.mockRestore());
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(interrupts).toBe(1);
+    // The snapshot names a running turn this tab can't match to the stop.
+    await advanceWithHeartbeats(sink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS + 5_000);
+    await drainAsync();
+    expect(bound.get()).toMatchObject({
+      stopRequested: false,
+      activeResponse: { responseId: "resp_2", state: "streaming" },
+    });
+    // It gives the turn back, saying the stop may not have landed rather than that it failed.
+    expect(noticed).toHaveBeenCalledWith(
+      "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
+    );
+    // The old interrupt's late answer leaves the newer turn alone.
+    answerInterrupt(mockResponse({ queued: false }));
+    await drainAsync();
+
+    expect(bound.get()).toMatchObject({
+      sessionStatus: "running",
+      activeResponse: { responseId: "resp_2", state: "streaming" },
+    });
+    expect(interrupts).toBe(1);
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
+  /**
+   * Bind `id` with `state` behind a pumped stream whose first open connects and whose reopens
+   * hang, answering status snapshots as running on `snapshotResponseId`. Each interrupt is
+   * refused with a 429, or, with `hangStops`, left unanswered.
+   */
+  async function pumpRefusedStop(
+    id: string,
+    state: Parameters<typeof bindConversationForTest>[1],
+    snapshotResponseId: string | null,
+    { hangStops = false } = {},
+  ) {
+    seedSession(id, []);
+    const sinks: StreamSink[] = [];
+    const seen = { interrupts: 0 };
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === `/v1/sessions/${id}/stream`) {
+        if (sinks.length > 0) {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          });
+        }
+        const sink = pushableStream();
+        sinks.push(sink);
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url === `/v1/sessions/${id}/events` && init?.method === "POST") {
+        seen.interrupts += 1;
+        if (hangStops) return new Promise<Response>(() => {});
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+        );
+      }
+      if (url.startsWith(`/v1/sessions/${id}?`) && (init?.method ?? "GET") === "GET") {
+        return (async () => {
+          const snapshot = await (await defaultFetchHandler(input, init)).json();
+          return mockResponse({
+            ...snapshot,
+            status: "running",
+            active_response_id: snapshotResponseId,
+          });
+        })();
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest(id, { abortController: controller, ...state });
+    const loop = startStreamPump(id, controller, bound.set, bound.get);
+    await drainAsync();
+    const noticed = vi.spyOn(toast, "info");
+    onTestFinished(() => noticed.mockRestore());
+    const finish = async () => {
+      controller.abort();
+      sinks[0]?.error(new DOMException("aborted", "AbortError"));
+      await drainAsync(2);
+      await loop;
+    };
+    return { bound, sinks, seen, noticed, finish };
+  }
+
+  const UNCONFIRMED_STOP =
+    "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.";
+
+  it("drops a waiting stop, saying so, once its stream drops", async () => {
+    const { bound, sinks, seen, noticed, finish } = await pumpRefusedStop(
+      "conv_stop_drop",
+      {
+        sessionStatus: "running",
+        status: "streaming",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+      },
+      "resp_1",
+    );
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(seen.interrupts).toBe(1);
+    // The stream drops and can't reopen before the stop's resend is due.
+    sinks[0]!.close();
+    await drainAsync(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(seen.interrupts).toBe(1);
+    expect(bound.get().stopRequested).toBe(false);
+    expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+    await finish();
+  });
+
+  it("drops a waiting stop, saying so, when its stream ends for good", async () => {
+    const { bound, seen, noticed, finish } = await pumpRefusedStop(
+      "conv_stop_teardown",
+      {
+        sessionStatus: "running",
+        status: "streaming",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+      },
+      "resp_1",
+    );
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(seen.interrupts).toBe(1);
+    // The entry stays, but its stream is torn down (a rebind, say) before the resend is due.
+    await finish();
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(seen.interrupts).toBe(1);
+    expect(bound.get().stopRequested).toBe(false);
+    expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+  });
+
+  it("drops a known turn's waiting stop when a reconcile names no running turn", async () => {
+    const { bound, sinks, seen, noticed, finish } = await pumpRefusedStop(
+      "conv_stop_unnamed",
+      {
+        sessionStatus: "running",
+        status: "streaming",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+      },
+      null,
+      { hangStops: true },
+    );
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(seen.interrupts).toBe(1);
+    // The snapshot says running but names no turn, so it can't confirm the stop's.
+    await advanceWithHeartbeats(sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS + 5_000);
+    await drainAsync();
+
+    expect(bound.get().stopRequested).toBe(false);
+    expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+    await finish();
+  });
+
+  it("ties a stop pressed before its turn's id to the id its response start names", async () => {
+    const { bound, sinks, seen, noticed, finish } = await pumpRefusedStop(
+      "conv_stop_sdk",
+      // Just sent: no response id yet.
+      { sessionStatus: "idle", status: "streaming", activeResponse: null },
+      "resp_sdk",
+      { hangStops: true },
+    );
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(seen.interrupts).toBe(1);
+    // The turn's id arrives with its response, not a status edge.
+    sinks[0]!.push(sse("response.created", { id: "resp_sdk", status: "in_progress", output: [] }));
+    await drainAsync();
+    // A reconcile naming that same turn keeps the stop.
+    await advanceWithHeartbeats(sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS + 5_000);
+    await drainAsync();
+
+    expect(bound.get().stopRequested).toBe(true);
+    expect(noticed).not.toHaveBeenCalled();
+    await finish();
+  });
+
+  it("drops a waiting stop when its conversation is disposed", async () => {
+    let interrupts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_stop_evicted/events" && init?.method === "POST") {
+        interrupts += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    bindConversationForTest("conv_stop_evicted", {
+      sessionStatus: "running",
+      status: "idle",
+      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+    });
+
+    useChatStore.getState().stop();
+    await vi.waitFor(() => expect(interrupts).toBe(1));
+    // Evicted under stream-slot pressure, the conversation can't see a later turn.
+    conversationRegistry.release("conv_stop_evicted");
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(interrupts).toBe(1);
+  });
+
   /**
    * Pump a native conversation mid-turn on `resp_live` with one posted send,
    * over fresh stream sinks, answering status snapshots with `snapshotStatus`,
@@ -14563,6 +14954,50 @@ describe("chatStore — client-side message queue", () => {
       );
     });
 
+    it("drops a waiting stop once a background flush starts the session's next turn", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      seedSession("conv_other", []);
+      let interrupts = 0;
+      const posted: string[] = [];
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/sessions/conv_abc/events") && init?.method === "POST") {
+          const body = String(init.body);
+          if (body.includes('"interrupt"')) {
+            interrupts += 1;
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }),
+                {
+                  status: 429,
+                  headers: { "Content-Type": "application/json", "Retry-After": "1" },
+                },
+              ),
+            );
+          }
+          posted.push(
+            (JSON.parse(body) as { data: { content: { text: string }[] } }).data.content[0]!.text,
+          );
+          return Promise.resolve(mockResponse({ queued: true, item_id: "item_next" }));
+        }
+        return defaultFetchHandler(input, init);
+      });
+      useChatStore.getState().enqueueMessage("next");
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(interrupts).toBe(1));
+      await useChatStore.getState().switchTo("conv_other");
+
+      // Its own stream is away: only the sidebar sees the turn end, and the flush starts the next.
+      seedConversationsCache([conv("conv_abc", "idle"), conv("conv_other", "idle")]);
+      useChatStore.getState().flushBackgroundQueues();
+      await vi.waitFor(() => expect(posted).toEqual(["next"]));
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(interrupts).toBe(1);
+    });
+
     it("keeps failed messages with their conversation and pauses background flushing after a switch", async () => {
       seedSession("conv_other", []);
       let failPost: (() => void) | undefined;
@@ -15119,13 +15554,13 @@ describe("chatStore — background cross-session flush", () => {
     await tick();
     expect(posts).toBe(1);
 
-    // Out of retries, it waits for the user's Retry instead of retrying forever.
+    // Out of time, it waits for the user's Retry instead of retrying forever.
     useChatStore.setState((s) => ({
       queuedMessages: s.queuedMessages.map((m) => ({
         ...m,
         rateLimit: {
-          retries: RATE_LIMITED_RETRIES_MAX,
-          since: Date.now(),
+          retries: 4,
+          since: Date.now() - RATE_LIMITED_WAIT_MAX_MS + 1_000,
           resendAt: null,
           order: 1,
         },

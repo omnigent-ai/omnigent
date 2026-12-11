@@ -896,6 +896,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Policy-server outage fallback the native policy hook reads in the
+        # runner (``deny`` fails closed). Governance knob, not a secret.
+        "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
         # The refused-tunnel backoff base, so the host's runners follow the same schedule.
         TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
         # Opaque request-routing headers (dev/test): a JSON header map folded by
@@ -1445,6 +1448,7 @@ class HostProcess:
         chrome_browser: ChromeBrowserHost | None = None,
         chrome_browser_requested: bool = False,
         config_path: Path | None = None,
+        zygote: ZygoteManager | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1463,6 +1467,8 @@ class HostProcess:
         :param chrome_browser_requested: Whether ``--chrome-browser`` was passed.
         :param config_path: The host's ``config.yaml``, where Settings turns
             host-owned Chrome on or off; the global config when ``None``.
+        :param zygote: A runner zygote the caller already began starting (see
+            :func:`_prestart_runner_zygote`); the host builds its own when ``None``.
         """
         self._chrome_browser: ChromeBrowserHost | None = None
         self._chrome_profile_setup: ChromeProfileSetup | None = None
@@ -1499,7 +1505,8 @@ class HostProcess:
         from omnigent.host.chrome_browser_host import saved_profile_setup
 
         self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
-        self._chrome_profile_setup_save_lock = asyncio.Lock()
+        # One rewrite of config.yaml's host: section at a time; both Chrome settings live there.
+        self._host_config_save_lock = asyncio.Lock()
         from omnigent.onboarding.provider_config import load_config
 
         config = load_config()
@@ -1636,11 +1643,10 @@ class HostProcess:
         # latches so future launches take the direct Popen path, while
         # ``_zygote`` is retained so a still-running zygote is reaped on daemon
         # shutdown. The zygote is an optimization, never required.
-        _zygote_optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
-        self._zygote_enabled = IS_POSIX and not (
-            _zygote_optout is not None and not env_truthy(_zygote_optout)
-        )
-        self._zygote: ZygoteManager | None = ZygoteManager() if self._zygote_enabled else None
+        self._zygote_enabled = _runner_zygote_enabled()
+        self._zygote: ZygoteManager | None = zygote if self._zygote_enabled else None
+        if self._zygote is None and self._zygote_enabled:
+            self._zygote = ZygoteManager()
         self._zygote_disabled = False
         # Warms the zygote at daemon start so the first launch doesn't pay
         # its one-time import; see run().
@@ -1683,6 +1689,7 @@ class HostProcess:
         self._workspace_socket_task: asyncio.Task[None] | None = None
         # Set once the first registration is sent or the first dial fails.
         self._first_dial_settled = asyncio.Event()
+        self._hello_sent = False
         self._deferred_warmup_task: asyncio.Task[None] | None = None
         # Set by _on_resume_from_suspend when it aborts a live tunnel after a
         # detected resume; read+cleared in run()'s reconnect handler to force a
@@ -4057,7 +4064,7 @@ class HostProcess:
         self._chrome_browser = chrome_browser
 
     def _new_chrome_browser(self, data_dir: Path) -> ChromeBrowserHost:
-        """The Chrome the Settings switch starts; tests swap in a fake."""
+        """The Chrome the Settings switch starts, unprepared; tests swap in a fake."""
         from omnigent.host.chrome_browser_host import ChromeBrowserHost
 
         return ChromeBrowserHost(data_dir)
@@ -4088,30 +4095,23 @@ class HostProcess:
         from omnigent.host.chrome_browser_host import (
             CHROME_NOT_INSTALLED,
             ChromeProfileInUseError,
-            configure_chrome_browser_host,
             find_chrome_binary,
+            uses_own_chrome,
         )
         from omnigent.process_logging import data_dir
 
+        if uses_own_chrome():
+            return _CHROME_BROWSER_EXTERNAL
         if await asyncio.to_thread(find_chrome_binary) is None:
             return CHROME_NOT_INSTALLED
+        chrome_browser = self._new_chrome_browser(data_dir())
         try:
-            # The same checks as at host start; a copy, as runners get the address at launch.
-            chrome_browser = await asyncio.to_thread(
-                configure_chrome_browser_host,
-                data_dir(),
-                config_path=self._chrome_browser_config_file(),
-                requested=True,
-                environ=dict(os.environ),
-                host_factory=self._new_chrome_browser,
-            )
+            await asyncio.to_thread(chrome_browser.prepare)
         except ChromeProfileInUseError as exc:
             return str(exc)
         except OSError as exc:
             _logger.exception("Could not prepare the host-owned Chrome")
             return f"The host couldn't start its Chrome: {exc}"
-        if chrome_browser is None:
-            return _CHROME_BROWSER_EXTERNAL
         self._attach_chrome_browser(chrome_browser)
         try:
             await self._run_chrome_browser()
@@ -4181,13 +4181,17 @@ class HostProcess:
 
         config_file = self._chrome_browser_config_file()
 
-        def result(status: str, error: str | None = None) -> HostChromeBrowserConfigResultFrame:
+        async def result(
+            status: str, error: str | None = None
+        ) -> HostChromeBrowserConfigResultFrame:
+            # Only the config.yaml read blocks; the rest is the host's own state.
+            saved = await asyncio.to_thread(chrome_browser_enabled, config_file)
             chrome_browser = self._chrome_browser
             return HostChromeBrowserConfigResultFrame(
                 request_id=frame.request_id,
                 status=status,
                 enabled=chrome_browser is not None,
-                saved=chrome_browser_enabled(config_file),
+                saved=saved,
                 requested_by_flag=self._chrome_browser_requested,
                 external=chrome_browser is None and configured_cdp_url() is not None,
                 error=error,
@@ -4195,39 +4199,36 @@ class HostProcess:
 
         # A read doesn't wait for a switch in progress, which may take a while to start Chrome.
         if not frame.save:
-            return await asyncio.to_thread(result, "ok")
+            return await result("ok")
         async with self._chrome_browser_switch_lock:
             if frame.enabled and self._chrome_browser is None:
                 error = await self._turn_chrome_browser_on()
                 if error is not None:
-                    return await asyncio.to_thread(result, "unavailable", error)
+                    return await result("unavailable", error)
             elif not frame.enabled and self._chrome_browser is not None:
                 setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
                 if (setup is not None and setup.busy) or (copier is not None and copier.copying):
-                    return await asyncio.to_thread(
-                        result,
+                    return await result(
                         "busy",
                         "Browser setup, a reset or a sign-in copy is running. Try again when "
                         "it finishes.",
                     )
                 error = await self._turn_chrome_browser_off(must_record=True)
                 if error is not None:
-                    return await asyncio.to_thread(result, "failed", error)
-            # Shares the profile setup's lock: both rewrite the host: section of config.yaml.
-            async with self._chrome_profile_setup_save_lock:
+                    return await result("failed", error)
+            async with self._host_config_save_lock:
                 try:
                     await asyncio.to_thread(
                         save_chrome_browser_enabled, config_file, frame.enabled
                     )
                 except (OSError, yaml.YAMLError, ValueError):
                     _logger.warning("Could not save the Chrome browser setting")
-                    return await asyncio.to_thread(
-                        result,
+                    return await result(
                         "failed",
                         "The Chrome browser changed, but the host couldn't save it to its "
                         "config.yaml, so it won't last a restart.",
                     )
-            return await asyncio.to_thread(result, "ok")
+            return await result("ok")
 
     def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
         """The server's profile setup setting, the host's saved one, then its env's."""
@@ -4282,7 +4283,7 @@ class HostProcess:
                     error=profile_setup_error(exc),
                 )
             # One save at a time, so the file and the value runners get always agree.
-            async with self._chrome_profile_setup_save_lock:
+            async with self._host_config_save_lock:
                 try:
                     await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
                 except (OSError, yaml.YAMLError, ValueError):
@@ -6690,6 +6691,8 @@ class HostProcess:
             workspace_token_key=binding.token_key if binding else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
             workspace_file_mentions=self._workspace_file_mentions,
+            # First hello only: a reconnect's age says nothing about startup.
+            process_age_ms=None if self._hello_sent else _proc.process_age_ms(),
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -6702,6 +6705,7 @@ class HostProcess:
             # is still queued, and the receive loop below would never run to read it.
             await self._raise_queued_connection_error(ws)
             raise
+        self._hello_sent = True
         self._first_dial_settled.set()
         self._start_capability_discovery()
         # A completed failed boot probe gets another best-effort chance only
@@ -7392,6 +7396,34 @@ def _generate_ucode_configs() -> None:
     )
 
 
+def _runner_zygote_enabled() -> bool:
+    """Whether runners fork from the zygote: POSIX, unless the opt-out env var is falsy."""
+    optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
+    return IS_POSIX and not (optout is not None and not env_truthy(optout))
+
+
+def _prestart_runner_zygote() -> ZygoteManager | None:
+    """Begin starting the runner zygote on a background thread.
+
+    Lets the zygote's import overlap startup work that waits on the network.
+    A failed start is left for :meth:`HostProcess._ensure_zygote_started` to
+    retry and, if it fails again, to latch the direct-spawn fallback.
+
+    :returns: The manager to hand to :class:`HostProcess`, or ``None`` when the
+        zygote is disabled.
+    """
+    if not _runner_zygote_enabled():
+        return None
+    zygote = ZygoteManager()
+
+    def start() -> None:
+        with contextlib.suppress(ZygoteUnavailable):
+            zygote.start()
+
+    threading.Thread(target=start, name="host-zygote-prestart", daemon=True).start()
+    return zygote
+
+
 def run_host_process(
     server_url: str,
     config_path: Path | None = None,
@@ -7580,6 +7612,8 @@ def _serve_host_until_exit(
     from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
 
+    # Overlaps the zygote's runner-graph import with the broker round trips below.
+    zygote = _prestart_runner_zygote()
     # The host cannot dial until both brokers answer, so the GitHub request is in
     # flight while the Databricks one runs here.
     finish_github_setup = begin_host_github_setup(server_url, identity.host_id)
@@ -7603,9 +7637,8 @@ def _serve_host_until_exit(
 
     chrome_browser_host: ChromeBrowserHost | None = None
     try:
-        # A copy: HostProcess gives runners Chrome's address at launch while Chrome is on.
         chrome_browser_host = configure_chrome_browser_host(
-            data_dir(), config_path=path, requested=chrome_browser, environ=dict(os.environ)
+            data_dir(), config_path=path, requested=chrome_browser
         )
     except ChromeProfileInUseError as exc:
         # Launching would kill the other host's Chrome and wipe its tab records.
@@ -7624,6 +7657,7 @@ def _serve_host_until_exit(
         chrome_browser=chrome_browser_host,
         chrome_browser_requested=chrome_browser,
         config_path=path,
+        zygote=zygote,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:

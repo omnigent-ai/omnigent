@@ -6,7 +6,7 @@ import { authenticatedFetch } from "@/lib/identity";
 export interface HostChromeBrowserAnswer {
   /**
    * The route's `status`; `forbidden` for anyone but the host's owner, `server_not_supported`
-   * from a server without the route, `error` when unreachable.
+   * from a server without the route, `not_found` for any other 404, `error` when unreachable.
    */
   status: string;
   /** The JSON body's fields; empty when there was none. */
@@ -38,6 +38,10 @@ export async function callHostChromeBrowserRoute(
   // FastAPI's own answer to a path it has no route for, as opposed to "host not found".
   if (response.status === 404 && fields.detail === "Not Found") {
     return { status: "server_not_supported", fields, error: errorText(fields, 404) };
+  }
+  // Any other 404, such as the feature turned off or an unknown host, says why itself.
+  if (response.status === 404 && typeof fields.status !== "string") {
+    return { status: "not_found", fields, error: errorText(fields, 404) };
   }
   const status = typeof fields.status === "string" ? fields.status : "error";
   return status === "ok"

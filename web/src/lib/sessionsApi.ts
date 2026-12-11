@@ -1884,11 +1884,14 @@ export async function postEvent(
     holdWhenHostOffline?: boolean;
     /** Off where the caller resends a rate-limited event itself. */
     retryRateLimited?: boolean;
+    /** Stops the request, including a rate-limit resend still waiting. */
+    signal?: AbortSignal;
   },
 ): Promise<PostEventResponse> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: "POST",
     retryRateLimited: opts?.retryRateLimited,
+    signal: opts?.signal,
     headers: {
       "Content-Type": "application/json",
       ...backgroundSessionTitlesRequestHeaders(),
@@ -1957,16 +1960,17 @@ export function openSessionStream(
  * stream — clients can mark the bubble interrupted from either.
  * Native side chats include their observed response id to target the exact turn.
  */
-export function interrupt(sessionId: string, responseId?: string): Promise<PostEventResponse> {
+export function interrupt(
+  sessionId: string,
+  responseId?: string,
+  opts?: { signal?: AbortSignal },
+): Promise<PostEventResponse> {
   return postEvent(
     sessionId,
-    {
-      type: "interrupt",
-      data: responseId ? { response_id: responseId } : {},
-    },
+    { type: "interrupt", data: responseId ? { response_id: responseId } : {} },
     // A main-chat interrupt names no turn: replayed after a rate limit, it could stop a turn
-    // the user started meanwhile.
-    { retryRateLimited: false },
+    // the user started meanwhile. Its caller resends it only while that turn lasts.
+    { retryRateLimited: false, signal: opts?.signal },
   );
 }
 
