@@ -16,7 +16,9 @@ Every change is additive and nullable, with no backfill: an event-triggered task
 still has its ``rrule``, so servers from before this revision keep reading and
 running it as a schedule. Deploy it before the code that writes these columns;
 the downgrade only drops what this revision added. The upgrade checks what
-already exists, so re-running it after a lost version stamp is safe.
+already exists, so re-running it after a lost version stamp is safe. On
+PostgreSQL the index builds ``CONCURRENTLY``, so task writes continue meanwhile,
+and a rerun rebuilds an index a failed build left invalid.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ _ENVELOPE = sa.LargeBinary().with_variant(VARBINARY(_JSON_MAX_STORED_BYTES), "my
 # Dialects that ignore declared lengths and store a value of any size.
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 _TRIGGER_INDEX = "ix_scheduled_tasks_trigger"
+_TRIGGER_INDEX_COLUMNS = ["workspace_id", "trigger_provider", "state", "id"]
 _PROVIDER_CHECK = "ck_scheduled_tasks_trigger_provider_bytes"
 _TRIGGER_CONFIG_CHECK = "ck_scheduled_tasks_trigger_config_bytes"
 
@@ -75,17 +78,48 @@ def upgrade() -> None:
                 _TRIGGER_CONFIG_CHECK,
                 "trigger_config IS NULL OR length(CAST(trigger_config AS BLOB)) <= 16383",
             )
-        if _TRIGGER_INDEX not in task_indexes:
-            batch_op.create_index(
-                _TRIGGER_INDEX, ["workspace_id", "trigger_provider", "state", "id"]
+    if op.get_bind().dialect.name == "postgresql":
+        _create_trigger_index_concurrently()
+    elif _TRIGGER_INDEX not in task_indexes:
+        op.create_index(_TRIGGER_INDEX, "scheduled_tasks", _TRIGGER_INDEX_COLUMNS)
+
+
+def _create_trigger_index_concurrently() -> None:
+    """Build the index without blocking task writes; a rerun replaces an invalid one."""
+    # CONCURRENTLY can't run in a transaction; autocommit lets writers proceed.
+    with op.get_context().autocommit_block():
+        # A failed concurrent build leaves an INVALID index that IF NOT EXISTS would keep.
+        # Offline SQL has no catalog to read, so it only emits the build.
+        invalid = (
+            None
+            if context.is_offline_mode()
+            else (
+                op.get_bind()
+                .execute(
+                    sa.text(
+                        "SELECT i.indexrelid::regclass::text FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
+                        "AND NOT i.indisvalid"
+                    ),
+                    {"table": "scheduled_tasks", "name": _TRIGGER_INDEX},
+                )
+                .scalar()
             )
+        )
+        if invalid:
+            op.execute(f"DROP INDEX CONCURRENTLY {invalid}")
+        op.execute(
+            f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {_TRIGGER_INDEX} "
+            f"ON scheduled_tasks ({', '.join(_TRIGGER_INDEX_COLUMNS)})"
+        )
 
 
 def downgrade() -> None:
     """Drop what the upgrade added; tasks keep every other value."""
     on_sqlite = op.get_bind().dialect.name in _SQLITE_FAMILY
+    op.drop_index(_TRIGGER_INDEX, table_name="scheduled_tasks")
     with op.batch_alter_table("scheduled_tasks") as batch_op:
-        batch_op.drop_index(_TRIGGER_INDEX)
         if on_sqlite:
             # The rebuilt table would otherwise keep CHECKs on the dropped columns.
             batch_op.drop_constraint(_PROVIDER_CHECK, type_="check")
