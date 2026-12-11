@@ -4631,11 +4631,11 @@ class HostProcess:
             await asyncio.wait_for(
                 self._first_dial_settled.wait(), timeout=_FIRST_DIAL_WARMUP_MAX_WAIT_S
             )
-        # Discovery reads the owner's Databricks profile, and its result is kept.
-        await self._wait_for_credential_setup()
         # Discovery runs whether or not the server is reachable, so the next
         # hello can carry its result.
         self._start_capability_discovery()
+        # The model probes below read the owner's Databricks profile too.
+        await self._wait_for_credential_setup()
         # The probes' imports take a few hundred ms; load them off the loop so
         # a launch that follows registration is not stuck behind them.
         with contextlib.suppress(Exception):
@@ -5767,6 +5767,8 @@ class HostProcess:
         """Collect startup metadata before registration, with bounded fallback."""
         if self._capabilities_initialized:
             return
+        # The probes read the owner's Databricks profile, and their result is kept.
+        await self._wait_for_credential_setup()
         generation = self._capability_generation
         try:
             configured, gateway = await asyncio.wait_for(

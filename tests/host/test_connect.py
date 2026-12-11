@@ -11271,6 +11271,33 @@ async def test_requests_wait_for_credential_setup(tmp_path: Path) -> None:
     ]
 
 
+async def test_capability_discovery_waits_for_credential_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery keeps its result, so it must not probe before the owner's profile exists."""
+    credential_setup = threading.Event()
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        server_url="http://localhost:8000",
+        credential_setup=credential_setup,
+    )
+    probed: list[str] = []
+
+    async def _probe(*, startup: bool) -> None:
+        probed.append("probe")
+
+    monkeypatch.setattr(host, "_probe_configured_harnesses", _probe)
+    monkeypatch.setattr(host, "_probe_gateway_inference", _probe)
+
+    discovery = asyncio.create_task(host._initialize_capabilities())
+    await asyncio.sleep(0.05)
+    assert probed == []
+
+    credential_setup.set()
+    await discovery
+    assert probed == ["probe", "probe"]
+
+
 async def test_frame_handler_failure_serializes_decoded_attribution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
