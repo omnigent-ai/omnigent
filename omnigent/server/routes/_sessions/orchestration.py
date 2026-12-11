@@ -14564,6 +14564,15 @@ async def _create_session_from_existing_agent(
     allowed_create = resolve_allowed_harnesses(request)
     if allowed_create is not None:
         require_wrapper_label_allowed(allowed_create, body.labels)
+        native_for_create = native_coding_agent_for_agent_name(agent.name)
+        if native_for_create is not None:
+            require_wrapper_label_allowed(allowed_create, native_for_create.presentation_labels)
+        elif (
+            body.sub_agent_name
+            and selection_spec is not None
+            and (_subagent_labels := _native_subagent_wrapper_labels_from_spec(selection_spec))
+        ):
+            require_wrapper_label_allowed(allowed_create, _subagent_labels)
         if harness_override != "auto":
             effective_harness = harness_override or (
                 effective_spec_harness(selection_spec, root_selection_spec)

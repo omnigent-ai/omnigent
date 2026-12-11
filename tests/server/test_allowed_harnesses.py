@@ -1771,10 +1771,16 @@ async def test_image_only_auto_preflight_is_read_only_when_startup_claim_fails(
 
 
 async def test_allowed_override_cannot_admit_disallowed_native_wrapper_agent(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Creating a disallowed native-wrapper agent with an allowed override is rejected with 400."""
-    app = _build_app(tmp_path, allowed_harnesses=["codex-native"])
+    """Disallowed native-wrapper agents with allowed overrides fail before worktree/fork."""
+    state: dict[str, Any] = {"allowed": ["codex-native"]}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    worktree_calls: list[Any] = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._host_worktree.create_worktree_on_host",
+        lambda *_a, **_kw: worktree_calls.append(1),
+    )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
@@ -1789,5 +1795,26 @@ async def test_allowed_override_cannot_admit_disallowed_native_wrapper_agent(
         assert resp.status_code == 400, resp.text
         assert resp.json()["error"]["code"] == "invalid_input"
         assert "cursor-native" in resp.text
+        assert worktree_calls == []
         sessions = (await client.get("/v1/sessions")).json()["data"]
         assert sessions == []
+
+        # Fork admission: a pre-existing source created while unrestricted with a
+        # cursor-native wrapper + codex-native override must be rejected on same-agent fork
+        # after tightening policy to codex-native only.
+        state["allowed"] = None
+        unrestricted_src = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agents["cursor-native-ui"],
+                "harness_override": "codex-native",
+                "title": "pre-existing-conflicting-source",
+            },
+        )
+        assert unrestricted_src.status_code == 201, unrestricted_src.text
+        src_id = unrestricted_src.json()["id"]
+
+        state["allowed"] = ["codex-native"]
+        fork_resp = await client.post(f"/v1/sessions/{src_id}/fork", json={})
+        assert fork_resp.status_code == 400, fork_resp.text
+        assert "cursor-native" in fork_resp.text

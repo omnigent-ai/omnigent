@@ -6252,10 +6252,20 @@ def register_core_routes(
         from omnigent.server.server_config import (
             filter_allowed_harnesses,
             require_harness_allowed,
+            require_wrapper_label_allowed,
             resolve_allowed_harnesses,
         )
 
-        if resolve_allowed_harnesses(request) is not None:
+        allowed_fork = resolve_allowed_harnesses(request)
+        if allowed_fork is not None:
+            if not switching_agent:
+                require_wrapper_label_allowed(allowed_fork, source.labels)
+            else:
+                from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+
+                target_native = native_coding_agent_for_agent_name(base_agent.name)
+                if target_native is not None:
+                    require_wrapper_label_allowed(allowed_fork, target_native.presentation_labels)
             fork_harness_override = source.harness_override if copy_model_settings else None
             if fork_harness_override == "auto":
                 from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
