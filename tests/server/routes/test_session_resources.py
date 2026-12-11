@@ -3882,6 +3882,39 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
     assert runner.post_json_calls[-1][1]["action"] == "remove"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "stamp"),
+    [(None, None), ("", True), ("-github_read_budget", False)],
+    ids=["outside-a-server", "default-on", "off"],
+)
+async def test_the_server_stamps_its_read_budget_on_every_github_request(
+    pr_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    features: str | None,
+    stamp: bool | None,
+) -> None:
+    from omnigent.server import feature_flags
+
+    if features is not None:
+        flags = feature_flags.resolve_feature_flags({feature_flags.FEATURES_ENV_VAR: features})
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+
+    for read in (path, f"{path}/changes"):
+        assert (await pr_client.get(read)).status_code == 200
+        assert (runner.get_params[-1] or {}).get("github_read_budget") is stamp
+
+    # A write's stamp also goes in the runner's query, where the runner reads it.
+    labels = {"pr_url": _FIRST_PR, "add": ["bug"], "remove": []}
+    await pr_client.post(f"{path}/prs", json={"url": _FIRST_PR, "action": "attach"})
+    assert (await pr_client.post(f"{path}/labels", json=labels)).status_code == 200
+    expected = "" if stamp is None else f"?github_read_budget={str(stamp).lower()}"
+    assert runner.post_json_calls[-1][0] == f"{path}/labels{expected}"
+
+
 def _association_reply(selected: str | None = None) -> dict[str, object]:
     """A newer runner's answer to a link or unlink that asked for only the session's links."""
     first = {**_reported_pr(_FIRST_PR, 42, "attached"), "state": "OPEN", "title": "Ship it"}
@@ -12892,9 +12925,18 @@ _SHELL_PATH = f"/v1/sessions/{_SHELL_SESSION}/resources/terminals/terminal_bash_
 _TERMINAL_NOT_FOUND = {"error": {"code": "not_found", "message": "Terminal not found"}}
 
 
+@pytest.fixture
+def _generous_shell_proxy_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a CI pause from turning a non-timeout shell test into a timeout 502."""
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 30.0)
+
+
 @pytest.mark.asyncio
 async def test_terminal_shell_rebuilds_the_runners_answer_from_expected_fields(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     """Extra fields are dropped and the name is cleaned again before it reaches the client."""
     fake_runner = _FakeRunnerClient(
@@ -12957,7 +12999,10 @@ async def test_terminal_shell_validates_the_terminal_id_before_calling_the_runne
     ids=["runner miss with detail", "runner miss", "unknown session"],
 )
 async def test_terminal_shell_answers_every_miss_with_the_same_404(
-    client: httpx.AsyncClient, path: str, runner_body: dict[str, Any] | None
+    client: httpx.AsyncClient,
+    path: str,
+    runner_body: dict[str, Any] | None,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     responses = {path: (404, runner_body)} if runner_body is not None else None
     fake_runner = _FakeRunnerClient(responses=responses)
@@ -13003,12 +13048,8 @@ async def test_terminal_shell_turns_runner_failures_into_fixed_messages(
     runner: _FakeRunnerClient,
     status: int,
     body: str,
-    monkeypatch: pytest.MonkeyPatch,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
-    from omnigent.server.routes.sessions import routes_resources
-
-    # A CI pause must not turn a mapped error into a timeout 502; that path has its own test.
-    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 30.0)
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
 
     resp = await client.get(_SHELL_PATH)
@@ -13063,7 +13104,9 @@ class _UnroutableRunnerRouter(_FakeRunnerRouter):
 
 @pytest.mark.asyncio
 async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_resend(
-    app: FastAPI, client: httpx.AsyncClient
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     from omnigent.errors import WrongReplicaError
 
@@ -13091,6 +13134,7 @@ async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_r
 @pytest.mark.asyncio
 async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     offline = OmnigentError("runner 'laptop' is offline", code=ErrorCode.RUNNER_UNAVAILABLE)
     set_runner_router(_UnroutableRunnerRouter(offline))  # type: ignore[arg-type]
@@ -13109,6 +13153,7 @@ async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
 @pytest.mark.asyncio
 async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_502(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     runner = _FakeRunnerClient(status_code=500, payload={"error": "ps failed at pid 900"})
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
@@ -13126,7 +13171,10 @@ async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_50
     ids=["no access", "read only", "edit", "owner"],
 )
 async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
-    runner_globals_reset: None, level: int | None, status: int
+    runner_globals_reset: None,
+    level: int | None,
+    status: int,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     del runner_globals_reset
     permissions = _StubPermissionStore()

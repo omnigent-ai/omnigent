@@ -9,6 +9,7 @@ import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "rea
 import type * as IdentityModule from "@/lib/identity";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
+import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
@@ -4830,7 +4831,7 @@ describe("Factory board cursor and draft handling", () => {
     const form = description.closest("form")!;
     const attachControls = () => [
       within(form).getByRole("button", { name: "Attach media" }),
-      within(form).getByLabelText("Attach images or videos"),
+      within(form).getByLabelText("Attach images, videos or text files"),
     ];
     fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
     const title = within(panel).getByRole("textbox", { name: "Title" });
@@ -4857,6 +4858,121 @@ describe("Factory board cursor and draft handling", () => {
       expect(within(panel).queryByRole("textbox", { name: "Description" })).toBeNull(),
     );
   });
+
+  it("attaches Markdown as a link that opens the file viewer, and refuses HTML", async () => {
+    const notesId = "e".repeat(32);
+    const filesPath = `/v1/projects/${PROJECT_ID}/files`;
+    const notes = {
+      id: notesId,
+      filename: "notes.md",
+      title: "notes.md",
+      description: "",
+      kind: "upload",
+      content_type: "text/markdown",
+      bytes: 7,
+      created_at: 0,
+      ticket_id: null,
+      folder: "",
+      user_id: null,
+      session_id: null,
+      url: `${filesPath}/${notesId}/content`,
+    };
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (method === "POST" && path === filesPath) return [201, notes];
+        if (method === "GET" && path === `${filesPath}/${notesId}`) return [200, notes];
+        if (method === "GET" && path === `${filesPath}/${notesId}/comments`)
+          return [200, { data: [], next_cursor: null }];
+        if (method === "GET" && path === notes.url)
+          return [
+            200,
+            new Response("# Notes", { headers: { "Content-Type": "text/plain; charset=utf-8" } }),
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const form = within(panel).getByRole("textbox", { name: "Description" }).closest("form")!;
+    const input = within(form).getByLabelText("Attach images, videos or text files");
+    const uploads = () =>
+      recorded.filter((request) => request.method === "POST" && request.path === filesPath);
+    fireEvent.change(input, {
+      target: { files: [new File(["# Notes"], "notes.md", { type: "text/markdown" })] },
+    });
+    await waitFor(() => expect(uploads()).toHaveLength(1));
+    const attached = await within(form).findByLabelText("Attached media");
+    fireEvent.click(within(attached).getByRole("button", { name: "notes.md" }));
+    const viewer = await screen.findByRole("dialog");
+    expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
+    fireEvent.click(within(viewer).getByRole("button", { name: /close/i }));
+
+    fireEvent.change(input, {
+      target: { files: [new File(["<p>Hi</p>"], "page.html", { type: "text/html" })] },
+    });
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Choose a supported image, video or text file",
+    );
+    expect(uploads()).toHaveLength(1);
+  });
+
+  it.each([
+    ["an attached text file", (url: string) => ticketMediaMarkdown("notes.md", url, true), true],
+    ["a typed project-file link", (url: string) => `[notes.md](${url})`, false],
+  ])(
+    "posted description with %s: only the attachment opens the file viewer",
+    async (_kind, link, opens) => {
+      const notesId = "f".repeat(32);
+      const filesPath = `/v1/projects/${PROJECT_ID}/files`;
+      const notes = {
+        id: notesId,
+        filename: "notes.md",
+        title: "notes.md",
+        description: "",
+        kind: "upload",
+        content_type: "text/markdown",
+        bytes: 7,
+        created_at: 0,
+        ticket_id: null,
+        folder: "",
+        user_id: null,
+        session_id: null,
+        url: `${filesPath}/${notesId}/content`,
+      };
+      const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) => {
+          if (method === "GET" && path === ticketPath)
+            return [200, ticket({ description: `Read the notes.\n\n${link(notes.url)}` })];
+          if (method === "GET" && path === `${filesPath}/${notesId}`) return [200, notes];
+          if (method === "GET" && path === `${filesPath}/${notesId}/comments`)
+            return [200, { data: [], next_cursor: null }];
+          if (method === "GET" && path === notes.url)
+            return [
+              200,
+              new Response("# Notes", { headers: { "Content-Type": "text/plain; charset=utf-8" } }),
+            ];
+          return undefined;
+        },
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      if (!opens) {
+        await within(panel).findByText("Read the notes.");
+        expect(within(panel).queryByRole("button", { name: "notes.md" })).toBeNull();
+        expect(screen.queryByRole("dialog")).toBeNull();
+        return;
+      }
+      fireEvent.click(await within(panel).findByRole("button", { name: "notes.md" }));
+      const viewer = await screen.findByRole("dialog");
+      expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
+    },
+  );
 
   it("edits the title only from its pencil; leaving the field saves, Escape and ✕ cancel", async () => {
     let current = ticket();
@@ -9906,7 +10022,7 @@ describe("Factory ticket inline media", () => {
       let textbox = await within(panel).findByRole("textbox", { name: label });
       fireEvent.change(textbox, { target: { value: "Keep this context" } });
       const editor = textbox.closest("form")!;
-      const input = within(editor).getByLabelText("Attach images or videos");
+      const input = within(editor).getByLabelText("Attach images, videos or text files");
       const clip = new File(["clip"], "clip.mp4", { type: "video/mp4" });
       if (surface === "create") fireEvent.change(input, { target: { files: [clip] } });
       else if (surface === "description")
@@ -10011,7 +10127,7 @@ describe("Factory ticket inline media", () => {
       await act(async () => {});
       expect(metadataReads()).toHaveLength(beforeTyping);
       const form = textbox.closest("form")!;
-      const attachInput = within(form).getByLabelText("Attach images or videos");
+      const attachInput = within(form).getByLabelText("Attach images, videos or text files");
       fireEvent.change(attachInput, {
         target: {
           files: [
