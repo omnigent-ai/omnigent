@@ -57,7 +57,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
-from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -3808,6 +3808,22 @@ def _pin_transcript_root(root: Path) -> tuple[str, str, int, int]:
     if (status.st_dev, status.st_ino) != (named.st_dev, named.st_ino):
         raise RuntimeError("the sandboxed transcript root changed while it was pinned")
     return trusted, resolved, status.st_dev, status.st_ino
+
+
+def transcript_root_records_writable(bridge_dir: Path, write_grants: Iterable[Path]) -> bool:
+    """
+    Whether any sandbox write grant reaches the folder of transcript-root records.
+
+    :param bridge_dir: Bridge directory path.
+    :param write_grants: The sandbox's writable folders and files, absolute.
+    :returns: ``True`` when a grant is that folder, one of its parents, or inside it.
+    """
+    records = os.path.realpath(_transcript_root_record(bridge_dir).parent)
+    for grant in write_grants:
+        granted = os.path.realpath(grant)
+        if granted == records or _under(records, granted) or _under(granted, records):
+            return True
+    return False
 
 
 def set_sandboxed_transcript_root(bridge_dir: Path, root: Path | None) -> None:

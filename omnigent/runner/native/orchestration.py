@@ -8797,6 +8797,64 @@ def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec 
     return target
 
 
+def _pin_sandboxed_claude_transcript_root(
+    bridge_dir: Path,
+    spec: TerminalEnvSpec,
+    parent_os_env: OSEnvSpec | None,
+    launch_cwd: Path,
+    launch_env: Mapping[str, str],
+    launch_env_resolved: bool,
+) -> None:
+    """
+    Pin the project folder a sandboxed Claude launch keeps its transcripts in.
+
+    :param bridge_dir: The session's bridge directory.
+    :param spec: The Claude terminal launch spec.
+    :param parent_os_env: The agent's os_env the terminal inherits from.
+    :param launch_cwd: Claude's resolved launch cwd.
+    :param launch_env: Claude's resolved launch environment.
+    :param launch_env_resolved: Whether the launch command was fully modeled.
+    :raises OmnigentError: When the wrapper hides Claude's cwd or config dir, or
+        the sandbox may write the records that hold each session's folder.
+    """
+    from omnigent.harnesses.claude_native.bridge import (
+        set_sandboxed_transcript_root,
+        transcript_root_records_writable,
+    )
+    from omnigent.inner.sandbox import _resolve_grant_root
+
+    if not launch_env_resolved:
+        # An unmodeled wrapper may change Claude's cwd or config dir out of sight.
+        raise OmnigentError(
+            "A sandboxed Claude terminal must launch Claude directly or through a "
+            "supported env wrapper.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    effective = build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env)
+    terminal_cwd = Path(effective.cwd or os.getcwd()).resolve()
+    sandbox = effective.sandbox
+    # The cwd is read-only unless a write grant names it, as ``"."`` does.
+    grants = [
+        *(
+            _resolve_grant_root(terminal_cwd, grant.path)
+            for grant in (sandbox.write_path_specs if sandbox is not None else ())
+        ),
+        *(
+            _resolve_grant_root(terminal_cwd, path)
+            for path in ((sandbox.write_files or []) if sandbox is not None else ())
+        ),
+    ]
+    if transcript_root_records_writable(bridge_dir, grants):
+        raise OmnigentError(
+            "A sandboxed Claude terminal's write grants must not include the host's "
+            "Claude bridge folder.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Its transcripts, and its sub-agents', live in the project folder its launch
+    # cwd and config dir select.
+    set_sandboxed_transcript_root(bridge_dir, _claude_launch_project_dir(launch_cwd, launch_env))
+
+
 def _claude_launch_project_dir(cwd: Path, env: Mapping[str, str]) -> Path:
     """
     Return the folder a Claude launched in *cwd* with *env* keeps its transcripts in.
@@ -10676,12 +10734,8 @@ async def _auto_create_claude_terminal(
         )
         ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
         if sandboxed:
-            from omnigent.harnesses.claude_native.bridge import set_sandboxed_transcript_root
-
-            # Its transcripts, and its sub-agents', live in the project folder its
-            # launch cwd and config dir select.
-            set_sandboxed_transcript_root(
-                bridge_dir, _claude_launch_project_dir(launch_cwd, launch_env)
+            _pin_sandboxed_claude_transcript_root(
+                bridge_dir, env_spec, agent_os_env, launch_cwd, launch_env, launch_env_resolved
             )
     except BaseException as seed_error:
         release_offer()
