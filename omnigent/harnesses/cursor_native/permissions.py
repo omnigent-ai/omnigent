@@ -491,24 +491,24 @@ def _pending_started_ms(obj: dict[str, object]) -> int | None:
 
 @dataclass
 class CursorPendingScan:
-    """Rows of one append-only store folded by :func:`read_cursor_pending_tool_calls`.
-
-    A different file or a smaller ``MAX(rowid)`` starts the fold over.
-    """
+    """State kept by :func:`read_cursor_pending_tool_calls` between polls of one store."""
 
     file_id: tuple[int, int] | None = None
     last_rowid: int = 0
     pending: dict[str, CursorPendingToolCall] = field(default_factory=dict)
     finished: set[str] = field(default_factory=set)
+    # Pending calls as of the last read that reached the end of the store.
+    published: list[CursorPendingToolCall] = field(default_factory=list)
 
     def reset(self, file_id: tuple[int, int] | None) -> None:
         self.file_id = file_id
         self.last_rowid = 0
         self.pending.clear()
         self.finished.clear()
+        self.published = []
 
     def fold_new_rows(self, con: sqlite3.Connection) -> None:
-        """Fold rows up to the current ``MAX(rowid)``, one bounded batch at a time."""
+        """Fold rows up to the current ``MAX(rowid)`` in bounded batches, then publish."""
         (max_rowid,) = con.execute("SELECT MAX(rowid) FROM blobs").fetchone()
         max_rowid = max_rowid or 0
         if max_rowid < self.last_rowid:
@@ -522,6 +522,7 @@ class CursorPendingScan:
                 self.last_rowid = rowid
             if len(rows) < _PENDING_SCAN_BATCH_ROWS:
                 break
+        self.published = list(self.pending.values())
 
     def fold_blob(self, data: object) -> None:
         raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
@@ -573,8 +574,8 @@ def read_cursor_pending_tool_calls(
 
     :param store_path: This session's cursor ``store.db``.
     :param scan: State carried between polls so only new rows are parsed. When
-        omitted, the whole store is read. A failed read keeps the state, and the
-        next call continues from the last folded row.
+        omitted, the whole store is read. A read that fails before reaching the
+        end returns the last complete result; the next call resumes where it stopped.
     :returns: Active pending tool calls (cursor shows them one at a time, but the
         list supports more than one defensively), in first-seen order.
     """
@@ -589,7 +590,7 @@ def read_cursor_pending_tool_calls(
     if scan.file_id != file_id:
         scan.reset(file_id)
     _query_store(store_path, scan.fold_new_rows)
-    return list(scan.pending.values())
+    return list(scan.published)
 
 
 def _preview_for_args(args: dict[str, object]) -> str:

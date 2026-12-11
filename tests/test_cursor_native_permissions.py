@@ -422,17 +422,65 @@ def test_read_pending_scan_starts_over_when_the_store_changes(change: str, tmp_p
     assert _pending_ids(store, scan) == expected
 
 
-def test_read_pending_scan_keeps_folded_calls_when_the_store_read_fails(
+class _ObservedStore:
+    """Wrap ``sqlite3.connect`` to count blob payloads fetched and fail statements on demand."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.read_only_opens = 0
+        self.blobs_fetched = 0
+        self.statements_left: int | None = None
+        connect = _sqlite3.connect
+
+        def open_store(database: str, *args: object, **kwargs: object) -> _ObservedConnection:
+            if "mode=ro" in database:
+                self.read_only_opens += 1
+            return _ObservedConnection(self, connect(database, *args, **kwargs))
+
+        monkeypatch.setattr(_sqlite3, "connect", open_store)
+
+
+class _ObservedConnection:
+    def __init__(self, store: _ObservedStore, con: _sqlite3.Connection) -> None:
+        self._store = store
+        self._con = con
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._con, name)
+
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> SimpleNamespace:
+        if self._store.statements_left is not None:
+            if self._store.statements_left <= 0:
+                raise _sqlite3.OperationalError("disk I/O error")
+            self._store.statements_left -= 1
+        rows = self._con.execute(sql, params).fetchall()
+        self._store.blobs_fetched += sum(isinstance(value, bytes) for row in rows for value in row)
+        return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: rows[0] if rows else None)
+
+
+def test_read_pending_scan_reports_only_reads_that_reach_the_end(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A failed read reports the calls already folded instead of dropping them."""
+    """A read that fails partway reports the last complete result until a read finishes."""
+    monkeypatch.setattr(cnp, "_PENDING_SCAN_BATCH_ROWS", 2)
     store = tmp_path / "store.db"
-    _write_store(store, [_framed(_pending_tool_call_obj("call_p\nfc", "Delete", {"path": "/a"}))])
+    _write_store(
+        store, [_framed(_pending_tool_call_obj("call_live\nfc", "Delete", {"path": "/a"}))]
+    )
     scan = cnp.CursorPendingScan()
-    assert _pending_ids(store, scan) == ["call_p\nfc"]
+    assert _pending_ids(store, scan) == ["call_live\nfc"]
 
-    monkeypatch.setattr(cnp, "_query_store", lambda *_args: None)
-    assert _pending_ids(store, scan) == ["call_p\nfc"]
+    done_call = _framed(_pending_tool_call_obj("call_done\nfc", "Write", {"path": "/b"}))
+    done_result = _json.dumps(_tool_result_obj("call_done\nfc")).encode("utf-8")
+    _append_blobs(store, [done_call, b"noise", done_result])
+    reads = _ObservedStore(monkeypatch)
+    # MAX(rowid) and the first batch succeed; the next batch and the fallback connection fail.
+    reads.statements_left = 2
+    assert _pending_ids(store, scan) == ["call_live\nfc"]
+    assert _pending_ids(store, scan) == ["call_live\nfc"]
+
+    reads.statements_left = None
+    assert _pending_ids(store, scan) == ["call_live\nfc"]
+    assert reads.blobs_fetched == 3
 
 
 def test_tool_call_elicitation_id_is_stable_and_scoped(tmp_path: Path) -> None:
@@ -781,32 +829,19 @@ def _hook_posts(posts: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
     return [(u, j) for u, j in posts if "hooks/cursor-permission-request" in u]
 
 
-async def test_supervise_transcript_parses_each_store_row_once(
+async def test_supervise_transcript_fetches_each_store_row_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Idle polls parse no stored rows again, and a gate appended later still surfaces."""
+    """Idle polls fetch no stored blob again, and a gate appended later still surfaces."""
     posts, _keys_sent = _install_supervisor_fakes(monkeypatch, tmp_path, pending=[], pane=None)
+    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", read_cursor_pending_tool_calls)
     store = tmp_path / "store.db"
     _write_store(store, [_json.dumps(_tool_result_obj(f"call_{i}")).encode() for i in range(20)])
-    polls = 0
-    parsed: list[bytes] = []
-    scan_blob = cnp._iter_embedded_json_objects
-
-    def read_pending(*args: object) -> list[CursorPendingToolCall]:
-        nonlocal polls
-        polls += 1
-        return read_cursor_pending_tool_calls(*args)  # type: ignore[arg-type]
-
-    def count_parsed(raw: bytes) -> list[dict[str, object]]:
-        parsed.append(raw)
-        return scan_blob(raw)
-
-    monkeypatch.setattr(cnp, "read_cursor_pending_tool_calls", read_pending)
-    monkeypatch.setattr(cnp, "_iter_embedded_json_objects", count_parsed)
+    reads = _ObservedStore(monkeypatch)
     task = _start_supervisor(tmp_path, session_id="conv_idle", auto_accept_approvals=False)
     try:
-        assert await _wait_for(lambda: polls >= 5)
-        assert len(parsed) == 20
+        assert await _wait_for(lambda: reads.read_only_opens >= 5)
+        assert reads.blobs_fetched == 20
 
         _append_blobs(
             store, [_framed(_pending_tool_call_obj("call_gate\nfc", "Delete", {"path": "/x"}))]
@@ -815,7 +850,7 @@ async def test_supervise_transcript_parses_each_store_row_once(
     finally:
         await _stop(task)
 
-    assert len(parsed) == 21
+    assert reads.blobs_fetched == 21
     assert _hook_posts(posts)[0][1]["elicitation_id"] == cursor_tool_call_elicitation_id(
         "conv_idle", "call_gate\nfc"
     )
