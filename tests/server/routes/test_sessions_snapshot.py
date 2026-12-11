@@ -1759,7 +1759,7 @@ async def test_session_snapshot_status_probe_bound_holds_over_the_tunnel_transpo
         await runner_client.aclose()
 
     assert snapshot.status == "idle"
-    assert elapsed < 1.0
+    assert elapsed < budget(1.0)
     tunnel = registry.get("runner_one")
     assert tunnel is not None
     assert tunnel.in_flight == {}
