@@ -1284,6 +1284,41 @@ describe("TerminalSession", () => {
     session.dispose();
   });
 
+  it("draws typed keys before a slow connection echoes them", async () => {
+    const { socket, session, container } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    socket.open();
+    const echo = async (text: string) => {
+      const data = new ArrayBuffer(text.length);
+      new Uint8Array(data).set(Array.from(text, (char) => char.charCodeAt(0)));
+      socket.emit("message", { data });
+      await new Promise<void>((resolve) => {
+        term.write("", resolve);
+      });
+    };
+    const drawn = () =>
+      Array.from(
+        container.querySelectorAll(".terminal-local-echo span"),
+        (cell) => cell.textContent,
+      );
+
+    term.input("a");
+    await new Promise((resolve) => {
+      setTimeout(resolve, 40);
+    });
+    await echo("a");
+    term.input("b");
+    expect(drawn()).toEqual(["b"]);
+    await echo("b");
+    expect(drawn()).toEqual([]);
+
+    session.sendInput(" \x1b[107;5u");
+    term.input("c");
+    expect(drawn()).toEqual([]);
+    session.dispose();
+    expect(container.querySelector(".terminal-local-echo")).toBeNull();
+  });
+
   it("writes inbound binary frames through xterm's ordered queue and fires onActivity", () => {
     // WHY: ArrayBuffer message frames are raw pane bytes — they must reach the
     // terminal through xterm's ordered public write queue and trigger the
