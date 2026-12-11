@@ -8,8 +8,8 @@ proxy reports it as a 503 for an unrelated caller.
 
 The server, its database and route are real. The poisoned lookup raises a plain bug-class
 exception from below the route, which no specific handler maps, so the catch-all answers
-it. The client is a plain HTTP/1.1 keep-alive client that reuses the connection unless
-told to close it.
+it. The client is the standard library's HTTP/1.1 keep-alive client, which reuses the
+connection unless told to close it.
 
 Run::
 
@@ -18,10 +18,8 @@ Run::
 
 from __future__ import annotations
 
-import hashlib
+import http.client
 import json
-import socket
-import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +31,7 @@ from tests._helpers.live_server import isolated_local_server
 
 _REPO = Path(__file__).resolve().parents[2]
 _EXCHANGES = 10
-_HEALTHY_PATH = "/v1/sessions?limit=1"
+_HEALTHY_PATH = "/v1/info"
 
 # The poisoned session's lookup fails with a bug-class error that reaches the catch-all.
 _BOOTSTRAP = """
@@ -69,53 +67,28 @@ class _Response:
     body: bytes
 
 
-def _read_response(sock: socket.socket) -> _Response:
-    data = b""
-    while b"\r\n\r\n" not in data:
-        chunk = sock.recv(65536)
-        if not chunk:
-            raise ConnectionError("the server closed the connection before answering")
-        data += chunk
-    head, _, body = data.partition(b"\r\n\r\n")
-    status_line, *header_lines = head.decode("latin-1").split("\r\n")
-    headers = {
-        name.strip().lower(): value.strip()
-        for name, value in (line.split(":", 1) for line in header_lines)
-    }
-    if headers.get("transfer-encoding", "").lower() == "chunked":
-        while not body.endswith(b"0\r\n\r\n"):
-            chunk = sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("the server closed the connection mid-body")
-            body += chunk
-    else:
-        while len(body) < int(headers.get("content-length", "0")):
-            chunk = sock.recv(65536)
-            if not chunk:
-                raise ConnectionError("the server closed the connection mid-body")
-            body += chunk
-    return _Response(int(status_line.split()[1]), headers, body)
-
-
-def _request(sock: socket.socket, path: str) -> _Response:
-    sock.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: */*\r\n\r\n".encode())
-    return _read_response(sock)
+def _response(response: http.client.HTTPResponse) -> _Response:
+    headers = {name.lower(): value for name, value in response.getheaders()}
+    return _Response(response.status, headers, response.read())
 
 
 def _keep_alive_pair(port: int, first: str, second: str) -> tuple[_Response, _Response | str]:
-    """Send *first*, then *second* on the same connection unless told to close it."""
-    sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+    """Send *first*, then *second* on one keep-alive connection, as http.client reuses it.
+
+    http.client keeps the socket for the next request unless the response says
+    ``Connection: close``, in which case it opens a fresh one.
+    """
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
-        answer = _request(sock, first)
-        if answer.headers.get("connection", "").lower() == "close":
-            sock.close()
-            sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+        connection.request("GET", first)
+        answer = _response(connection.getresponse())
         try:
-            return answer, _request(sock, second)
-        except OSError as exc:
+            connection.request("GET", second)
+            return answer, _response(connection.getresponse())
+        except (http.client.HTTPException, OSError) as exc:
             return answer, f"{type(exc).__name__}: {exc}"
     finally:
-        sock.close()
+        connection.close()
 
 
 def test_the_request_after_an_unhandled_error_still_gets_its_answer(tmp_path: Path) -> None:
@@ -136,10 +109,6 @@ def test_the_request_after_an_unhandled_error_still_gets_its_answer(tmp_path: Pa
     log = "".join(path.read_text(errors="replace") for path in logs)
     failed = [after for _, after in pairs if not isinstance(after, _Response)]
     summary = {
-        "commit": subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=_REPO, text=True
-        ).strip(),
-        "test_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "exchanges": _EXCHANGES,
         "error_statuses": sorted({error.status for error, _ in pairs}),
         "error_connection_headers": sorted(
