@@ -74,6 +74,8 @@ async def test_create_a_session_triggered_automation(client: httpx.AsyncClient) 
     created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
     assert created.status_code == 200, created.text
     task = created.json()
+    # The stored prompt's trigger line never reaches clients; the trigger comes apart.
+    assert "omnigent-event-trigger" not in task["prompt"]
     # It keeps a rule for servers that can't read the trigger; this one skips it.
     assert task["rrule"] == EVENT_TRIGGER_RULE
     assert task["next_run_at"] is not None

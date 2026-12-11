@@ -513,15 +513,23 @@ wrong:
 
 ## Event triggers
 
-A task with a `trigger_config` runs on events. It keeps an `rrule`
-(`EVENT_TRIGGER_RULE`, weekly) for servers that cannot read the trigger, which
-run it on that rule; this server computes its next run as usual but passes over
-each due occurrence without a run (`skip_scheduled_occurrence`), and legacy
-timers never arm it. `trigger_provider` holds the provider the trigger names;
-`ix_scheduled_tasks_trigger` on `(workspace_id, trigger_provider, state, id)`
-pages a workspace's active tasks for one provider. The JSON names a `provider`;
-each provider validates its own shape, and its encoded size is capped at 12,000
-characters (a larger one is a 400).
+A task with a `trigger_config` runs on events. No column holds the trigger: the
+store keeps it as the stored prompt's first line,
+`<!-- omnigent-event-trigger v1 {json} -->`, with `<` and `>` escaped, and splits
+it off when it reads a task (`split_event_trigger`), so a task's `prompt` is what
+the agent receives and its `trigger_config` is the trigger. A prompt edit keeps
+the trigger; `trigger_config: null` removes it. The JSON names a `provider`; each
+provider validates its own shape, and its encoded size is capped at 12,000
+characters (a larger one is a 400). The task keeps an `rrule`
+(`EVENT_TRIGGER_RULE`, weekly): this server computes its next run as usual but
+passes over each due occurrence without a run (`skip_scheduled_occurrence`), and
+legacy timers never arm it.
+
+Finding a workspace's event-triggered tasks reads its tasks in primary-key pages
+of 500 (`list_event_triggered_tasks`) and keeps the active ones whose prompt
+carries a trigger for the provider, since nothing indexed marks them. Each
+replica does this once per workspace when its 15-second cache expires and an
+event arrives, so the cost grows with the workspace's tasks of every kind.
 
 Each matching event records one `scheduled` run keyed
 `event:<provider>:<occurrence>` in `trigger_key`. The run stores nothing else
@@ -536,9 +544,12 @@ the claim is recorded as `skipped` (`trigger_inactive`); one claimed while the
 
 Event triggers need the database scheduler and the `session_triggers` feature;
 the API rejects them otherwise and advertises `scheduled_task_session_triggers`
-when it accepts them. Older servers, and clients loaded before event triggers,
-see an ordinary weekly automation. Rolling back the schema needs no data change:
-event-triggered tasks then run on their rule.
+when it accepts them. A server without this code reads an event-triggered task as
+an ordinary weekly automation whose prompt starts with the header: it runs the
+task on its rule, and it can claim a waiting event run and send the prompt
+without its event. So turn `session_triggers` on only once every server on the
+database runs this release, and before rolling a server back, turn it off and
+pause or delete the event-triggered automations.
 
 ### Session triggers
 
@@ -586,7 +597,10 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   fire; admin access and public sessions don't count. A sub-agent session is
   checked through its root.
 - By default a task ignores the sessions it created or continues, and their
-  sub-agents, so its own turns cannot trigger it again.
+  sub-agents, so its own turns cannot trigger it again. Routine events from a
+  session any event automation created or continues are ignored too, so two
+  orchestrators cannot keep waking each other; `input.requested`, `turn.failed`
+  and `ticket.ask` from such a session still fire.
 - A task records a run only while it has fewer than 10 event runs from the last
   minute. The check reads at most the task's 20 newest runs of that minute through
   the scheduled-at index, and 20 runs of any kind in a minute count as over the cap.

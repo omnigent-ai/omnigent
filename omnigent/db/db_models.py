@@ -2181,19 +2181,8 @@ class SqlScheduledTask(OmnigentBase):
     name: Mapped[str] = mapped_column(String(256), nullable=False)
     # Opaque free text, never SQL-queried — stored compressed (CompressedText).
     prompt: Mapped[str] = mapped_column(CompressedText, nullable=False)
-    # RFC 5545 recurrence rule, e.g. "FREQ=DAILY;BYHOUR=9;BYMINUTE=0". A task that
-    # runs on events (``trigger_config``) keeps one too, which servers that read
-    # ``trigger_config`` skip and older ones still run.
+    # RFC 5545 recurrence rule, e.g. "FREQ=DAILY;BYHOUR=9;BYMINUTE=0".
     rrule: Mapped[str] = mapped_column(String(512), nullable=False)
-    # JSON naming an event trigger's provider and its condition, shared by every
-    # provider, e.g. {"provider": "omnigent", "events": ["turn.completed"]}.
-    # NULL for a scheduled task. Stored in a bounded storage envelope; never SQL-filtered.
-    trigger_config: Mapped[dict[str, Any] | None] = mapped_column(
-        EnvelopedJSON(max_stored_bytes=16_383), nullable=True
-    )
-    # The provider named in trigger_config, e.g. "omnigent", or NULL for a scheduled
-    # task: the scalar SQL filters event-triggered tasks on.
-    trigger_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Session-owner identity: the spawned run's LEVEL_OWNER grant is written
     # for this user. Nullable — None in single-user/OSS mode (the fire path
     # resolves null to the reserved "local" user). String(128) to match
@@ -2281,23 +2270,6 @@ class SqlScheduledTask(OmnigentBase):
             "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
         ).ddl_if(callable_=_on_sqlite_family),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
-        # Pages a workspace's active tasks for one event-trigger provider by id.
-        Index(
-            "ix_scheduled_tasks_trigger",
-            "workspace_id",
-            "trigger_provider",
-            "state",
-            "id",
-        ),
-        # SQLite ignores VARCHAR lengths: 32 characters at up to four bytes each.
-        CheckConstraint(
-            "trigger_provider IS NULL OR length(CAST(trigger_provider AS BLOB)) <= 128",
-            name="ck_scheduled_tasks_trigger_provider_bytes",
-        ).ddl_if(callable_=_on_sqlite_family),
-        CheckConstraint(
-            "trigger_config IS NULL OR length(CAST(trigger_config AS BLOB)) <= 16383",
-            name="ck_scheduled_tasks_trigger_config_bytes",
-        ).ddl_if(callable_=_on_sqlite_family),
         # Covers a user's task listing ordered by creation time.
         Index(
             "ix_scheduled_tasks_user_scope",
