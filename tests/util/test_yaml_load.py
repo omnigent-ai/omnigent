@@ -1,0 +1,107 @@
+"""Tests for :mod:`omnigent.util.yaml_load`: libyaml parsing with the pure-Python results."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from omnigent.inner.loader import _OmnigentYamlLoader
+from omnigent.spec.parser import _FRONTMATTER_RE, _ConfigYamlLoader
+from omnigent.util import yaml_load
+
+_REPO = Path(__file__).resolve().parents[2]
+_LOADERS = [yaml.SafeLoader, _ConfigYamlLoader, _OmnigentYamlLoader]
+_LOADER_IDS = ["SafeLoader", "_ConfigYamlLoader", "_OmnigentYamlLoader"]
+
+requires_libyaml = pytest.mark.skipif(
+    not hasattr(yaml, "CSafeLoader"), reason="PyYAML was built without libyaml"
+)
+
+
+def _example_documents() -> list[tuple[str, str]]:
+    """Every YAML document under ``examples/``: whole YAML files and SKILL.md frontmatter."""
+    documents = []
+    for path in sorted((_REPO / "examples").rglob("*")):
+        relative = str(path.relative_to(_REPO))
+        if path.suffix in {".yaml", ".yml"}:
+            documents.append((relative, path.read_text(encoding="utf-8")))
+        elif path.name == "SKILL.md":
+            match = _FRONTMATTER_RE.match(path.read_text(encoding="utf-8"))
+            if match:
+                documents.append((f"{relative} frontmatter", match.group(1)))
+    assert len(documents) >= 30, "expected the examples' YAML documents"
+    return documents
+
+
+_EXAMPLES = _example_documents()
+
+
+@requires_libyaml
+@pytest.mark.parametrize("loader", _LOADERS, ids=_LOADER_IDS)
+@pytest.mark.parametrize(("name", "text"), _EXAMPLES, ids=[name for name, _ in _EXAMPLES])
+def test_examples_parse_the_same_as_the_pure_python_loader(
+    name: str, text: str, loader: type[yaml.SafeLoader]
+) -> None:
+    del name
+    # repr compares key order and value types (1 vs 1.0 vs True), not just equality.
+    assert repr(yaml_load.load(text, loader)) == repr(yaml.load(text, Loader=loader))
+
+
+@requires_libyaml
+@pytest.mark.parametrize("loader", [_ConfigYamlLoader, _OmnigentYamlLoader])
+def test_spec_loaders_keep_their_narrowed_booleans(loader: type[yaml.SafeLoader]) -> None:
+    twin = yaml_load._libyaml_twin(loader)
+    assert twin is not None and issubclass(twin, yaml.CSafeLoader)
+    text = "on: [tool_call]\noff: yes\nenabled: true\nstrict: False\nmode: no\n"
+    assert yaml_load.load(text, loader) == {
+        "on": ["tool_call"],
+        "off": "yes",
+        "enabled": True,
+        "strict": False,
+        "mode": "no",
+    }
+    # The default loader still follows YAML 1.1, as yaml.safe_load does.
+    assert yaml_load.load(text) == {
+        True: ["tool_call"],
+        False: True,
+        "enabled": True,
+        "strict": False,
+        "mode": False,
+    }
+
+
+@requires_libyaml
+@pytest.mark.parametrize("loader", _LOADERS, ids=_LOADER_IDS)
+def test_parse_errors_keep_the_pure_python_message(loader: type[yaml.SafeLoader]) -> None:
+    text = "name: demo\nprompt: |\n  ok\n tools: [a\n"
+    with pytest.raises(yaml.YAMLError) as pure:
+        yaml.load(text, Loader=loader)
+    with pytest.raises(yaml.YAMLError) as fast:
+        yaml_load.load(text, loader)
+    assert type(fast.value) is type(pure.value)
+    assert str(fast.value) == str(pure.value)
+    assert "^" in str(fast.value), "the caret snippet survives"
+
+
+@requires_libyaml
+def test_a_file_that_fails_to_parse_is_reread_from_its_start(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("name: demo\nprompt: [unclosed\n", encoding="utf-8")
+    with open(path) as f, pytest.raises(yaml.YAMLError) as pure:
+        yaml.load(f, Loader=_OmnigentYamlLoader)
+    with open(path) as f, pytest.raises(yaml.YAMLError) as fast:
+        yaml_load.load(f, _OmnigentYamlLoader)
+    assert str(fast.value) == str(pure.value)
+    assert str(path) in str(fast.value)
+
+
+def test_without_libyaml_the_pure_python_loader_parses(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(yaml_load, "_LIBYAML_SAFE_LOADER", None)
+    yaml_load._libyaml_twin.cache_clear()
+    try:
+        assert yaml_load._libyaml_twin(_ConfigYamlLoader) is None
+        assert yaml_load.load("on: [tool_call]\n", _ConfigYamlLoader) == {"on": ["tool_call"]}
+    finally:
+        yaml_load._libyaml_twin.cache_clear()
