@@ -1,4 +1,4 @@
-"""Saved managed inputs dispatch normally while live gates bound recovery scan and poll load."""
+"""Saved inputs dispatch in order past a withheld echo, and live gates bound recovery load."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -2506,6 +2507,139 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
         for item in env.conv_store.list_items(session_id).data
         if isinstance(item.data, ErrorData)
     ]
+
+
+def _echoing_dispatch(
+    env: _Env, forwarded: list[tuple[str, float]], echoes: list[asyncio.Task[None]], withheld: str
+) -> Any:
+    """Take each saved input as a native session does, and echo all but *withheld* at once."""
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        text = event.data["content"][-1]["text"]
+        assert await context.claim(env.conv_store, session_id)
+        forwarded.append((text, time.time()))
+        pending_id = pending_inputs.record(
+            session_id, [{"type": "input_text", "text": text}], stable_id=context.input_id
+        )
+        if text != withheld:
+            echo = _simulate_transcript_forwarder_echo(env.client, session_id, text)
+            echoes.append(asyncio.create_task(echo))
+        return {"queued": True, "pending_id": pending_id}
+
+    return dispatch
+
+
+def _message_event(text: str) -> SessionEventInput:
+    content = [{"type": "input_text", "text": text}]
+    return SessionEventInput.model_validate(
+        {"type": "message", "data": {"role": "user", "content": content}}
+    )
+
+
+def _tunnel_runner(env: _Env, session_id: str) -> None:
+    """Bind the session to a runner whose tunnel this server holds, so its inputs drain here."""
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+
+    runner_id = uuid4().hex
+    env.conv_store.set_runner_id(session_id, runner_id)
+    tunnels = TunnelRegistry()
+    hello = HelloFrame(runner_version="0.0.0", frame_protocol_version=1)
+    tunnels.register(runner_id, AsyncMock(), hello)
+    env.app.state.tunnel_registry = tunnels
+
+
+async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A withheld echo holds the inputs behind it one hold period; each goes out once, in order."""
+    env = startup_env
+    hold_s = 0.5
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", hold_s)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    # Automatic kinds arrive between people's messages; they must go out after all of them.
+    queued = [
+        ("Automatic ticket update", "ticket_update"),
+        ("Second message", None),
+        ("Third message", None),
+        ("Automatic digest", "ticket_update"),
+    ]
+    for text, automatic in queued:
+        await startup.enqueue(
+            session_id,
+            _message_event(text),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+            automatic=automatic,
+        )
+    await startup.deliver_pending(env.app, session_id)
+    expected = [
+        _TEXT,
+        "Second message",
+        "Third message",
+        "Automatic ticket update",
+        "Automatic digest",
+    ]
+    try:
+        await poll_until_async(lambda: len(forwarded) == len(expected), timeout_s=10)
+        assert [text for text, _ in forwarded] == expected
+        # The rest waited out the head's hold before going out.
+        assert forwarded[1][1] - forwarded[0][1] >= hold_s
+        await asyncio.gather(*echoes)
+        assert [item.status for item in env.conv_store.list_pending_inputs(session_id)] == [
+            "incomplete"
+        ]
+
+        await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        transcript = [
+            block["text"]
+            for item in items
+            if item.get("type") == "message"
+            for block in item.get("content", [])
+            if block.get("type") == "input_text"
+        ]
+        assert [transcript.count(text) for text in expected] == [1] * len(expected)
+    finally:
+        await startup.shutdown()
+
+
+async def test_restart_keeps_a_withheld_echo_holding_later_inputs(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restart keeps the recorded send time, so the input behind a withheld echo still waits."""
+    env = startup_env
+    hold_s = 0.5
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", hold_s)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    await startup.enqueue(
+        session_id, _message_event("Second message"), user_id=None, headers=Headers(), first=False
+    )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: len(forwarded) == 1, timeout_s=10)
+    await startup.shutdown()
+
+    restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    restarted.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    try:
+        await restarted.deliver_pending(env.app, session_id)
+        await poll_until_async(lambda: len(forwarded) == 2, timeout_s=10)
+        assert [text for text, _ in forwarded] == [_TEXT, "Second message"]
+        assert forwarded[1][1] - forwarded[0][1] >= hold_s
+    finally:
+        await restarted.shutdown()
 
 
 @pytest.mark.parametrize("features", ["", "saved_message_delivery"])
