@@ -9838,16 +9838,24 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.bridge import (
         read_claude_session_id as _read_csid_pre_wipe,
     )
+    from omnigent.harnesses.claude_native.main import _claude_projects_dir
 
     _pre_wipe_claude_sid = _read_csid_pre_wipe(_bridge_dir_for_bridge_id(bridge_id))
     # The agent's declared os_env.sandbox, already overridden by any
     # enforce_sandbox/force_sandbox policy verdict upstream; the terminal
     # process runs under it (env_spec below).
     agent_os_env = _agent_os_env_from_spec(agent_spec)
+    agent_sandbox = agent_os_env.sandbox if agent_os_env is not None else None
     bridge_dir = prepare_bridge_dir(
         session_id,
         bridge_id=bridge_id,
         workspace=Path(workspace),
+        # A sandboxed terminal's transcripts may only be read under its projects folder.
+        sandboxed_transcript_root=(
+            _claude_projects_dir()
+            if agent_sandbox is not None and agent_sandbox.type != "none"
+            else None
+        ),
     )
     # Cancel any surviving forwarder BEFORE wiping its cursor/seen state, else it
     # re-posts with fresh dedup state alongside the forwarder spawned below.

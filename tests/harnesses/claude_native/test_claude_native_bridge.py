@@ -19445,3 +19445,155 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
     assert "timed out after 0.08s" in json.loads(outlived["content"][0]["text"])["error"]
     assert not extended.get("isError")
     assert not covered.get("isError")
+
+
+# ── Sandboxed transcript root ─────────────────────────────────────────────────
+# A sandboxed session's bridge config names the folder its transcripts live
+# under; every host read of a child-reported transcript path stays inside it.
+
+_ASSISTANT_LINE = (
+    json.dumps(
+        {
+            "type": "assistant",
+            "uuid": "assistant-1",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "secret"}]},
+        }
+    )
+    + "\n"
+)
+
+
+def _sandboxed_bridge(tmp_path: Path, *, sandboxed: bool = True) -> tuple[Path, Path, Path]:
+    """A bridge dir, its transcript root, and a readable file outside that root."""
+    bridge_dir = tmp_path / "bridge"
+    root = tmp_path / "projects"
+    (root / "workspace").mkdir(parents=True)
+    outside = tmp_path / "outside" / "secret.jsonl"
+    outside.parent.mkdir()
+    outside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    bridge_dir.mkdir(mode=0o700)
+    config = {"token": "unused"}
+    if sandboxed:
+        config["sandboxed_transcript_root"] = str(root)
+    (bridge_dir / "bridge.json").write_text(json.dumps(config), encoding="utf-8")
+    return bridge_dir, root, outside
+
+
+def _start_session(bridge_dir: Path, transcript_path: Path) -> None:
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "session-1",
+            "transcript_path": str(transcript_path),
+        },
+    )
+
+
+def test_sandboxed_bridge_refuses_a_reported_transcript_outside_its_root(tmp_path: Path) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+
+    _start_session(bridge_dir, outside)
+
+    assert read_transcript_path(bridge_dir) is None
+    inside = root / "workspace" / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _start_session(bridge_dir, inside)
+    assert read_transcript_path(bridge_dir) == inside
+
+
+def test_sandboxed_bridge_refuses_a_transcript_symlinked_out_of_its_root(tmp_path: Path) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    link = root / "workspace" / "session-1.jsonl"
+    link.symlink_to(outside)
+
+    _start_session(bridge_dir, link)
+
+    assert read_transcript_path(bridge_dir) is None
+
+
+def test_sandboxed_read_refuses_a_transcript_swapped_for_a_symlink(tmp_path: Path) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "workspace" / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    transcript.unlink()
+    transcript.symlink_to(outside)
+
+    result = read_transcript_items_from_offset(
+        transcript, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
+    )
+
+    assert result.items == []
+
+
+def test_sandboxed_read_refuses_a_dot_dot_path_out_of_its_root(tmp_path: Path) -> None:
+    _bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    subagents = root / "workspace" / "session-1" / "subagents"
+    (subagents / "agent-..").mkdir(parents=True)
+    # A tampered sub-agent id of "../../../../../outside/secret" names this file.
+    escaping = (
+        subagents / "agent-.." / ".." / ".." / ".." / ".." / ".." / "outside" / "secret.jsonl"
+    )
+    assert escaping.read_text(encoding="utf-8") == _ASSISTANT_LINE
+
+    result = read_transcript_items_from_offset(
+        escaping, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
+    )
+
+    assert result.items == []
+
+
+def test_sandboxed_bridge_drops_a_crafted_hooks_jsonl_transcript_path(tmp_path: Path) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path)
+    envelope = {
+        "recorded_at": 1.0,
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "source": "clear",
+            "session_id": "session-2",
+            "transcript_path": str(outside),
+        },
+    }
+    (bridge_dir / "hooks.jsonl").write_text(json.dumps(envelope) + "\n", encoding="utf-8")
+
+    result = read_hook_events_from_offset(bridge_dir, 0, start_event_count=0)
+
+    assert [record.event_name for record in result.records] == ["SessionStart"]
+    assert result.records[0].transcript_path is None
+
+
+def test_unsandboxed_bridge_reads_reported_transcripts_as_before(tmp_path: Path) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+
+    _start_session(bridge_dir, outside)
+
+    assert read_transcript_path(bridge_dir) == outside
+    result = read_transcript_items_from_offset(
+        outside, 0, start_line=0, agent_name="claude-native-ui"
+    )
+    assert [item.item_type for item in result.items] == ["message"]
+
+
+def test_sandboxed_read_refuses_an_ancestor_folder_swapped_for_a_symlink(tmp_path: Path) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / "workspace" / outside.name
+    shutil.rmtree(root / "workspace")
+    (root / "workspace").symlink_to(outside.parent, target_is_directory=True)
+    assert transcript.read_text(encoding="utf-8") == _ASSISTANT_LINE
+
+    result = read_transcript_items_from_offset(
+        transcript, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
+    )
+
+    assert result.items == []
+
+
+def test_sandboxed_cursor_fingerprint_does_not_read_through_a_symlink(tmp_path: Path) -> None:
+    from omnigent.harnesses.claude_native.forwarder import _jsonl_cursor_fingerprint
+
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    link = root / "workspace" / "session-1.jsonl"
+    link.symlink_to(outside)
+    assert _jsonl_cursor_fingerprint(link, 10) is not None
+
+    assert _jsonl_cursor_fingerprint(link, 10, transcript_root=root) is None

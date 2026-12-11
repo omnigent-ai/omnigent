@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import errno
 import functools
 import hashlib
 import ipaddress
@@ -65,7 +66,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath, PureWindowsPath
 from threading import Thread as _McpRequestThread
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, TypeVar, cast
 from urllib import request
 
 from filelock import FileLock
@@ -1930,6 +1931,7 @@ def prepare_bridge_dir(
     launch_model: str | None = None,
     launch_env: Mapping[str, str] | None = None,
     picker_values: Sequence[str] | None = None,
+    sandboxed_transcript_root: Path | None = None,
 ) -> Path:
     """
     Create or refresh the bridge directory for a native Claude session.
@@ -1956,6 +1958,10 @@ def prepare_bridge_dir(
         offers, e.g. ``["system.ai.glm-5-3"]``. Persisted for the same
         translation: a gateway-managed picker names rows by served id, and
         no pin spells those.
+    :param sandboxed_transcript_root: For a session whose terminal runs in a
+        sandbox, the folder its transcripts live under. Every host read of a
+        transcript path is then confined to it. ``None`` for an unsandboxed
+        session, whose reads are unchanged.
     :returns: Bridge directory path.
     """
     resolved_bridge_id = bridge_id or conversation_id
@@ -1994,6 +2000,8 @@ def prepare_bridge_dir(
             payload["model_env"] = model_env
         if picker_values is not None:
             payload["model_picker_values"] = list(picker_values)
+        if sandboxed_transcript_root is not None:
+            payload[_SANDBOXED_TRANSCRIPT_ROOT_KEY] = os.path.realpath(sandboxed_transcript_root)
         _write_json_file(bridge_dir / _CONFIG_FILE, payload)
         if previous_session_id != conversation_id:
             # A window opened for another session must not answer this one's hooks.
@@ -3732,6 +3740,103 @@ def _merge_disallowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str
     return args
 
 
+# Config key naming the folder a sandboxed session's transcripts must stay under.
+# The runner writes it when it prepares the bridge; it is absent when unsandboxed.
+_SANDBOXED_TRANSCRIPT_ROOT_KEY = "sandboxed_transcript_root"
+
+
+def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
+    """
+    Return the transcript root recorded for a sandboxed session.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: The root every transcript read must stay under, or ``None`` for an
+        unsandboxed session, whose reads are unrestricted as before.
+    """
+    config = _read_json_file(bridge_dir / _CONFIG_FILE)
+    raw = config.get(_SANDBOXED_TRANSCRIPT_ROOT_KEY) if isinstance(config, dict) else None
+    return Path(raw) if isinstance(raw, str) and raw else None
+
+
+def contained_transcript_path(path: str | Path, root: Path | None) -> Path | None:
+    """
+    Return *path* when it lies under *root*, checked by name and by real path.
+
+    :param path: A transcript path, e.g. one a hook payload reported.
+    :param root: The session's recorded root, or ``None`` when unsandboxed.
+    :returns: The path itself when *root* is ``None``; otherwise its normalized
+        absolute form when both it and its real path are strictly under *root*,
+        else ``None``.
+    """
+    if root is None:
+        return Path(path)
+    base = os.path.normpath(str(root)).rstrip(os.sep) + os.sep
+    try:
+        named = os.path.normpath(os.path.abspath(path))
+        real = os.path.realpath(named)
+    except (OSError, ValueError):
+        return None
+    if not named.startswith(base) or not real.startswith(base):
+        return None
+    return Path(named)
+
+
+def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
+    """
+    Open a transcript for binary reading, confined to *root* when one is set.
+
+    A confined open walks from *root* one directory at a time with ``O_NOFOLLOW``,
+    so no symlink in the path is followed, and the result must be a regular file.
+
+    :param path: Transcript path to open.
+    :param root: The session's recorded root, or ``None`` when unsandboxed.
+    :returns: A binary file object.
+    :raises PermissionError: When a confined path is outside *root*, crosses a
+        symlink, or isn't a regular file.
+    """
+    if root is None:
+        return open(path, "rb")
+    contained = contained_transcript_path(path, root)
+    if contained is None:
+        raise PermissionError("transcript path is outside the session's transcript root")
+    parts = contained.relative_to(os.path.normpath(str(root))).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise PermissionError("transcript path is outside the session's transcript root")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            os.path.normpath(str(root)), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        )
+        for part in parts[:-1]:
+            child = os.open(part, directory_flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        child = os.open(
+            parts[-1],
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=descriptor,
+        )
+        os.close(descriptor)
+        descriptor = child
+    except OSError as exc:
+        if descriptor is not None:
+            os.close(descriptor)
+        if isinstance(exc, FileNotFoundError):
+            raise
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+            raise PermissionError("transcript path crosses a symlink or non-directory") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise PermissionError("transcript path is not a regular file")
+        os.set_blocking(descriptor, True)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return os.fdopen(descriptor, "rb")
+
+
 def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
     """
     Record one Claude Code hook payload in the bridge directory.
@@ -3759,6 +3864,14 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
             state["last_hook_event_name"] = event_name
         claude_session_id = payload.get("session_id")
         transcript_path = payload.get("transcript_path")
+        transcript_root = sandboxed_transcript_root(bridge_dir)
+        if (
+            transcript_root is not None
+            and isinstance(transcript_path, str)
+            and contained_transcript_path(transcript_path, transcript_root) is None
+        ):
+            # A sandboxed session never stores a path outside its transcript root.
+            transcript_path = None
         agent_id = payload.get("agent_id")
         child_identity = (isinstance(agent_id, str) and bool(agent_id)) or (
             isinstance(transcript_path, str) and "subagents" in Path(transcript_path).parts
@@ -3784,7 +3897,11 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
                 seen.add(claude_session_id)
                 state["seen_claude_session_ids"] = sorted(seen)
             if event_name == "Stop":
-                state["background_agents_after_turn"] = _background_agent_hold(payload)
+                state["background_agents_after_turn"] = (
+                    _background_agent_hold(payload, transcript_root)
+                    if transcript_path is not None
+                    else None
+                )
             elif event_name in {"UserPromptSubmit", "StopFailure", "SessionStart"}:
                 state["background_agents_after_turn"] = None
         else:
@@ -3810,6 +3927,9 @@ def read_transcript_path(bridge_dir: Path) -> Path | None:
     state = _read_json_file(bridge_dir / _STATE_FILE)
     raw = state.get("transcript_path") if isinstance(state, dict) else None
     if not isinstance(raw, str) or not raw:
+        return None
+    root = sandboxed_transcript_root(bridge_dir)
+    if root is not None and contained_transcript_path(raw, root) is None:
         return None
     return Path(raw)
 
@@ -3900,7 +4020,9 @@ class BackgroundAgentsAfterTurnReader:
         if self._released:
             return False
         try:
-            with open(transcript_path, "rb") as handle:
+            with open_transcript(
+                transcript_path, sandboxed_transcript_root(self._bridge_dir)
+            ) as handle:
                 status = os.fstat(handle.fileno())
                 if status.st_size < offset:
                     self._released = True
@@ -3962,12 +4084,36 @@ def count_transcript_lines(transcript_path: Path) -> int:
         return 0
 
 
+def _read_transcript_lines(
+    transcript_path: Path, transcript_root: Path | None
+) -> list[str] | None:
+    """
+    Read a transcript's lines, or ``None`` when it is missing or refused.
+
+    :param transcript_path: Claude transcript JSONL path.
+    :param transcript_root: The sandboxed session's root, or ``None`` when unsandboxed.
+    :returns: The file's lines, or ``None``.
+    """
+    try:
+        if transcript_root is None:
+            return transcript_path.read_text(encoding="utf-8").splitlines()
+        with open_transcript(transcript_path, transcript_root) as handle:
+            return handle.read().decode("utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if transcript_root is None:
+            raise
+        return None
+
+
 def transcript_has_recent_local_command(
     transcript_path: Path,
     *,
     claude_session_id: str,
     recorded_at: float,
     command_names: frozenset[str],
+    transcript_root: Path | None = None,
 ) -> bool:
     """
     Return whether Claude recently recorded one local command.
@@ -3980,12 +4126,13 @@ def transcript_has_recent_local_command(
         e.g. ``1779922393.222``.
     :param command_names: Slash-command names to match, including
         the leading slash, e.g. ``frozenset({"/fork", "/branch"})``.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: ``True`` when a matching ``local_command`` transcript
         record exists near ``recorded_at`` for ``claude_session_id``.
     """
-    try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
+    lines = _read_transcript_lines(transcript_path, transcript_root)
+    if lines is None:
         return False
     for line in lines[-_RECENT_LOCAL_COMMAND_LINE_LIMIT:]:
         try:
@@ -4015,6 +4162,7 @@ def transcript_has_forked_from_marker(
     *,
     claude_session_id: str,
     source_claude_session_id: str | None,
+    transcript_root: Path | None = None,
 ) -> bool:
     """
     Return whether Claude marked a transcript as a fork.
@@ -4031,12 +4179,13 @@ def transcript_has_forked_from_marker(
     :param source_claude_session_id: Expected source Claude session
         uuid, e.g. ``"9abc..."``. ``None`` accepts any different
         non-empty source id.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: ``True`` when the transcript records a fork from the
         expected source session.
     """
-    try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
+    lines = _read_transcript_lines(transcript_path, transcript_root)
+    if lines is None:
         return False
     for line in _sample_transcript_edges(lines, _FORKED_FROM_LINE_LIMIT):
         try:
@@ -4190,6 +4339,7 @@ def read_transcript_items_since_with_position(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    transcript_root: Path | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -4213,6 +4363,8 @@ def read_transcript_items_since_with_position(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: Parsed items plus line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
@@ -4220,6 +4372,7 @@ def read_transcript_items_since_with_position(
         byte_offset=0,
         start_line=0,
         emit_after_line=start_line,
+        transcript_root=transcript_root,
     )
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
@@ -4386,6 +4539,7 @@ def read_transcript_items_from_offset(
     pending_settled_at: float | None = None,
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
+    transcript_root: Path | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4419,12 +4573,15 @@ def read_transcript_items_from_offset(
         unchanged.
     :param legacy_agent_messages: Offline imports hide unproven historical
         team envelopes; preserve assistant response identity across them.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: Parsed items plus updated line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
         transcript_path,
         byte_offset=byte_offset,
         start_line=start_line,
+        transcript_root=transcript_root,
     )
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
@@ -4574,6 +4731,7 @@ def compute_transcript_cumulative_cost(
     transcript_path: Path,
     *,
     include_sidechains: bool,
+    transcript_root: Path | None = None,
 ) -> float | None:
     """
     Sum the USD cost of every assistant message in a Claude transcript.
@@ -4606,6 +4764,8 @@ def compute_transcript_cumulative_cost(
         skipped here (they are counted via the sub-agent's own
         transcript) to avoid double-billing. ``True`` for a sub-agent's
         own ``agent-<id>.jsonl``, where every record is a sidechain.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``
+        when unsandboxed; a path outside it reads as missing.
     :returns: Total USD cost across priced assistant messages, or
         ``None`` when the transcript has no assistant message that could
         be priced (missing/empty file, no usage, or pricing unavailable
@@ -4616,6 +4776,7 @@ def compute_transcript_cumulative_cost(
         transcript_path,
         byte_offset=0,
         start_line=0,
+        transcript_root=transcript_root,
     )
     from omnigent.llms.context_window import compute_llm_cost
     from omnigent.onboarding.provider_config import load_config
@@ -4735,7 +4896,10 @@ def read_hook_events_since_with_position(
         start_line=0,
         emit_after_line=start_event_count,
     )
-    records = [_hook_record_from_jsonl_record(record) for record in read_result.records]
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    records = [
+        _hook_record_from_jsonl_record(record, transcript_root) for record in read_result.records
+    ]
     return HookReadResult(
         event_cursor=read_result.line_cursor,
         byte_offset=read_result.byte_offset,
@@ -4768,7 +4932,10 @@ def read_hook_events_from_offset(
         byte_offset=byte_offset,
         start_line=start_event_count,
     )
-    records = [_hook_record_from_jsonl_record(record) for record in read_result.records]
+    transcript_root = sandboxed_transcript_root(bridge_dir)
+    records = [
+        _hook_record_from_jsonl_record(record, transcript_root) for record in read_result.records
+    ]
     return HookReadResult(
         event_cursor=read_result.line_cursor,
         byte_offset=read_result.byte_offset,
@@ -4853,7 +5020,9 @@ def _is_background_shell(raw: object) -> bool:
     return raw.get("type") not in _BACKGROUND_AGENT_TASK_TYPES
 
 
-def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
+def _background_agent_hold(
+    payload: _JsonObject, transcript_root: Path | None = None
+) -> _JsonObject | None:
     """Where the turn's last reply ends at a ``Stop`` that left an agent running, if one did.
 
     The hold also keeps the running agents' display fields, so the session can
@@ -4872,7 +5041,7 @@ def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
     ]
     if not running:
         return None
-    offset = _offset_after_last_main_reply(transcript_path)
+    offset = _offset_after_last_main_reply(transcript_path, transcript_root)
     if offset is None:
         return None
     agents = [
@@ -4883,14 +5052,16 @@ def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
     return {"transcript_path": transcript_path, "transcript_offset": offset, "agents": agents}
 
 
-def _offset_after_last_main_reply(transcript_path: str) -> int | None:
+def _offset_after_last_main_reply(
+    transcript_path: str, transcript_root: Path | None = None
+) -> int | None:
     """Byte offset just past the transcript's last main ``assistant`` entry, if near the end.
 
     Claude runs ``Stop`` hooks in parallel and may already have appended a blocking
     hook's feedback, so the file size at ``Stop`` is not the turn's end.
     """
     try:
-        with open(transcript_path, "rb") as handle:
+        with open_transcript(transcript_path, transcript_root) as handle:
             start = max(0, handle.seek(0, os.SEEK_END) - _TURN_END_SCAN_BYTES)
             handle.seek(start)
             tail = handle.read()
@@ -4963,11 +5134,15 @@ def _background_task_summary(raw: object) -> str:
     )
 
 
-def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
+def _hook_record_from_jsonl_record(
+    record: _JsonlRecord, transcript_root: Path | None = None
+) -> ClaudeHookRecord:
     """
     Convert one complete hook JSONL line into a hook record.
 
     :param record: Complete JSONL record read from ``hooks.jsonl``.
+    :param transcript_root: A sandboxed session's transcript root. A recorded
+        path outside it is dropped, as if the hook had reported none.
     :returns: Hook record with an event name when present. Malformed
         complete lines return ``event_name=None`` so callers can
         still advance durable cursors past them.
@@ -4985,6 +5160,12 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
     raw_recorded_at = envelope.get("recorded_at") if isinstance(envelope, dict) else None
     raw_claude_session_id = payload.get("session_id") if isinstance(payload, dict) else None
     raw_transcript_path = payload.get("transcript_path") if isinstance(payload, dict) else None
+    if (
+        transcript_root is not None
+        and isinstance(raw_transcript_path, str)
+        and contained_transcript_path(raw_transcript_path, transcript_root) is None
+    ):
+        raw_transcript_path = None
     raw_agent_id = payload.get("agent_id") if isinstance(payload, dict) else None
     raw_previous_claude_session_id = (
         payload.get("omnigent_previous_claude_session_id") if isinstance(payload, dict) else None
@@ -5176,6 +5357,7 @@ def _read_complete_jsonl_records(
     byte_offset: int,
     start_line: int,
     emit_after_line: int | None = None,
+    transcript_root: Path | None = None,
 ) -> _JsonlReadResult:
     """
     Read complete newline-terminated records from a JSONL file.
@@ -5192,6 +5374,8 @@ def _read_complete_jsonl_records(
     :param emit_after_line: When provided, complete records at or
         before this line number are counted for cursor migration but
         not decoded or stored.
+    :param transcript_root: A sandboxed session's transcript root. When set,
+        a path outside it, or a symlinked final component, reads as missing.
     :returns: Complete records plus updated line and byte cursors.
     """
     if byte_offset < 0:
@@ -5202,7 +5386,9 @@ def _read_complete_jsonl_records(
     cursor = start_line
     position = byte_offset
     try:
-        with path.open("rb") as handle:
+        with (
+            path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+        ) as handle:
             handle.seek(0, os.SEEK_END)
             file_size = handle.tell()
             if byte_offset > file_size:
@@ -5240,6 +5426,11 @@ def _read_complete_jsonl_records(
             byte_offset=byte_offset,
             records=[],
         )
+    except OSError:
+        if transcript_root is None:
+            raise
+        # A confined read that fails for any reason reads as missing.
+        return _JsonlReadResult(line_cursor=start_line, byte_offset=byte_offset, records=[])
     return _JsonlReadResult(
         line_cursor=cursor,
         byte_offset=position,
@@ -5546,7 +5737,15 @@ def _paste_and_submit(
     transcript_path = read_transcript_path(bridge_dir)
     native_session_id = read_claude_session_id(bridge_dir)
     submit_boundary = (
-        capture_submit_boundary(transcript_path, native_session_id)
+        capture_submit_boundary(
+            transcript_path,
+            native_session_id,
+            **(
+                {"transcript_root": root}
+                if (root := sandboxed_transcript_root(bridge_dir)) is not None
+                else {}
+            ),
+        )
         if transcript_path is not None and native_session_id is not None
         else None
     )

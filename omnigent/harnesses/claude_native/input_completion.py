@@ -5,12 +5,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from omnigent.harnesses.claude_native.bridge import _TURN_END_SCAN_BYTES
+from omnigent.harnesses.claude_native.bridge import _TURN_END_SCAN_BYTES, open_transcript
 
 
-def _first_main_entry(path: str, anchor: int) -> tuple[str, int] | None:
+def _first_main_entry(
+    path: str, anchor: int, transcript_root: Path | None = None
+) -> tuple[str, int] | None:
     try:
-        with Path(path).open("rb") as transcript:
+        with (
+            Path(path).open("rb")
+            if transcript_root is None
+            else open_transcript(Path(path), transcript_root)
+        ) as transcript:
             if transcript.seek(0, 2) < anchor:
                 return None
             transcript.seek(anchor)
@@ -46,9 +52,11 @@ class ClaudeInputBoundaries:
         self._anchors: set[tuple[str, int]] = set()
         self._posted: dict[str, int] = {}
 
-    def _describe(self, path: str, anchor: int) -> dict[str, object]:
+    def _describe(
+        self, path: str, anchor: int, transcript_root: Path | None = None
+    ) -> dict[str, object]:
         boundary: dict[str, object] = {"path": path, "anchor": anchor}
-        first = _first_main_entry(path, anchor)
+        first = _first_main_entry(path, anchor, transcript_root)
         if first is not None:
             kind, offset = first
             boundary["first_main_kind"] = kind
@@ -56,14 +64,18 @@ class ClaudeInputBoundaries:
                 boundary["next_input_offset"] = offset
         return boundary
 
-    def candidate(self, path: str, anchor: int) -> dict[str, object]:
-        boundary = self._describe(path, anchor)
+    def candidate(
+        self, path: str, anchor: int, transcript_root: Path | None = None
+    ) -> dict[str, object]:
+        """Describe a Stop boundary; ``transcript_root`` confines a sandboxed read."""
+        boundary = self._describe(path, anchor, transcript_root)
         continued = [
             old_anchor
             for old_path, old_anchor in self._anchors
             if old_path == path
             and old_anchor < anchor
-            and self._describe(path, old_anchor).get("first_main_kind") == "continued"
+            and self._describe(path, old_anchor, transcript_root).get("first_main_kind")
+            == "continued"
         ]
         boundary["continued_anchors"] = continued
         self._anchors.difference_update((path, value) for value in continued)
