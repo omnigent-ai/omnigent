@@ -8,12 +8,16 @@ TOOL_RESULT policy of the session could see the result and content capture is
 off, it now splices the runner's serialized ``output`` string into the envelope.
 The TOOL_RESULT phase still runs (fresh engine, under the session's policy lock),
 without the result. Anything else parses as before.
+
+These run the real policy builder, stores and specs; only the runner's transport
+is a fake.
 """
 
 from __future__ import annotations
 
 import json
 import random
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -21,103 +25,92 @@ import httpx
 import pytest
 from starlette.responses import JSONResponse
 
-from omnigent.policies.function import FunctionPolicy, resolve_function_policy
 from omnigent.policies.types import EvaluationContext, PolicyResult
-from omnigent.runtime import telemetry
-from omnigent.runtime.policies.builder import (
-    _ASK_ON_ADD_POLICY_SPEC,
-    _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
-)
+from omnigent.runtime import _globals, telemetry
+from omnigent.runtime.caps import RuntimeCaps
+from omnigent.runtime.policies.builder import invalidate_session_policy_specs_cache
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.server.routes import sessions as sessions_mod
-from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.orchestration import (
-    _UNREAD_TOOL_RESULT,
     _mcp_ok_text_json_response,
     _runner_mcp_output_json,
+    _UnreadToolResult,
 )
 from omnigent.server.routes.sessions import _handle_mcp_tools_call
-from omnigent.spec.types import FunctionPolicySpec, Phase, PhaseSelector
+from omnigent.spec.types import (
+    AgentSpec,
+    FunctionPolicySpec,
+    FunctionRef,
+    GuardrailsSpec,
+    Phase,
+    PhaseSelector,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+from tests._helpers.statements import recorded_statements
 
 _SESSION_ID = "5f1d0c2b9e8a47d6b3c2a1f0e9d8c7b6"
 _TOOL = "big__emit"
 _ARGUMENTS = {"n": 32, "kind": "text"}
-
-
-class _RecordingEngine(PolicyEngine):
-    """A real engine that records every context it evaluates."""
-
-    seen: list[EvaluationContext]
-
-    async def evaluate(self, ctx: EvaluationContext, *, read_only: bool = False) -> PolicyResult:
-        self.seen.append(ctx)
-        return await super().evaluate(ctx, read_only=read_only)
+_UPPER = f"{__name__}._upper_results"
+# The spawn-tree listing every engine build makes.
+_TREE_LISTING = re.compile(r"FROM conversations\b.*\broot_conversation_id\b", re.S)
 
 
 def _upper_results(event: dict[str, Any]) -> dict[str, object]:
-    """A TOOL_RESULT policy that rewrites the result, so a test can see it ran on it."""
+    """A policy that rewrites a tool's result, so a test can see it read it."""
     if event.get("type") != "tool_result":
         return {"result": "ALLOW"}
     return {"result": "ALLOW", "data": str(event["data"]["result"]).upper()}
 
 
-def _result_policy(on: list[PhaseSelector] | None) -> FunctionPolicy:
-    return FunctionPolicy(FunctionPolicySpec(name="upper_results", on=on), _upper_results)
+def _upper_policy(on: list[PhaseSelector] | None) -> FunctionPolicySpec:
+    return FunctionPolicySpec(name="upper_results", on=on, function=FunctionRef(path=_UPPER))
 
 
-@pytest.fixture()
-def store(db_uri: str) -> SqlAlchemyConversationStore:
-    store = SqlAlchemyConversationStore(db_uri)
-    store.create_conversation(
-        conversation_id=_SESSION_ID, agent_id="a6b5c4d3e2f14a0b9c8d7e6f5a4b3c2d"
-    )
-    return store
+def _spec(*policies: FunctionPolicySpec) -> AgentSpec:
+    guardrails = GuardrailsSpec(policies=list(policies)) if policies else None
+    return AgentSpec(spec_version=1, name="relay-agent", guardrails=guardrails)
 
 
-def _engine(store: SqlAlchemyConversationStore, policies: list[Any]) -> _RecordingEngine:
-    engine = _RecordingEngine(
-        policies=policies,
-        label_defs={},
-        ask_timeout=30,
-        conversation_id=_SESSION_ID,
-        initial_labels={},
-        conversation_store=store,
-    )
-    engine.seen = []
-    return engine
+class _Call:
+    """One ``tools/call`` through the handler with the real builder and stores.
 
-
-def _guards() -> list[FunctionPolicy]:
-    """The approval guards every engine carries, as the builder appends them."""
-    return [
-        resolve_function_policy(_ASK_ON_ADD_POLICY_SPEC),
-        resolve_function_policy(_ASK_ON_SCHEDULED_TASK_CHANGE_SPEC),
-    ]
-
-
-class _Harness:
-    """Runs ``_handle_mcp_tools_call`` against a mock runner and a sequence of engines.
-
-    The handler builds an engine for TOOL_CALL, then a fresh one for TOOL_RESULT (and
-    once more if it has to parse after all); ``engines`` supplies them in order.
+    Counts engine builds and parses of the runner's reply, and snapshots every
+    TOOL_RESULT context as the engine evaluates it.
     """
 
-    def __init__(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        store: SqlAlchemyConversationStore,
-        runner_body: bytes,
-    ):
-        self.store = store
-        self.engines: list[_RecordingEngine] = []
-        self.built = 0
-        self.parses = 0
-        self.runner_body = runner_body
-        monkeypatch.setattr(
-            sessions_mod, "_load_agent_spec_for_session", lambda conv, agent_store: "spec"
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, db_uri: str, spec: AgentSpec) -> None:
+        self.db_uri = db_uri
+        self.store = SqlAlchemyConversationStore(db_uri)
+        self.store.create_conversation(
+            conversation_id=_SESSION_ID, agent_id="a6b5c4d3e2f14a0b9c8d7e6f5a4b3c2d"
         )
-        monkeypatch.setattr(sessions_mod, "_build_policy_engine_from_spec", self._build)
+        self.policy_store = SqlAlchemyPolicyStore(db_uri)
+        self.builds = 0
+        self.parses = 0
+        self.tool_results: list[tuple[type, dict[str, Any]]] = []
+        self.during_runner_call: Callable[[], None] = lambda: None
+        monkeypatch.setattr(_globals, "_caps", RuntimeCaps())
+        monkeypatch.setattr(_globals, "_policy_store", self.policy_store)
+        monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda conv, store: spec)
+        build = sessions_mod._build_policy_engine_from_spec
+
+        def counting_build(*args: Any, **kwargs: Any) -> PolicyEngine:
+            self.builds += 1
+            return build(*args, **kwargs)
+
+        monkeypatch.setattr(sessions_mod, "_build_policy_engine_from_spec", counting_build)
+        evaluate = PolicyEngine.evaluate
+
+        async def snapshot(
+            engine: PolicyEngine, ctx: EvaluationContext, **kwargs: Any
+        ) -> PolicyResult:
+            if ctx.phase == Phase.TOOL_RESULT:
+                self.tool_results.append((type(ctx.content), dict(ctx.content)))
+            return await evaluate(engine, ctx, **kwargs)
+
+        monkeypatch.setattr(PolicyEngine, "evaluate", snapshot)
         parse = httpx.Response.json
 
         def counting_parse(response: httpx.Response, **kwargs: Any) -> Any:
@@ -125,23 +118,14 @@ class _Harness:
             return parse(response, **kwargs)
 
         monkeypatch.setattr(httpx.Response, "json", counting_parse)
+        self.monkeypatch = monkeypatch
 
-    def _build(
-        self,
-        spec: object,
-        session_id: str,
-        conversation_store: object,
-        conversation: object = None,
-    ) -> PolicyEngine:
-        engine = self.engines[min(self.built, len(self.engines) - 1)]
-        self.built += 1
-        return engine
-
-    async def call(self, monkeypatch: pytest.MonkeyPatch) -> tuple[bytes, dict[str, Any]]:
+    async def run(self, runner_body: bytes) -> tuple[bytes, dict[str, Any]]:
         def runner(request: httpx.Request) -> httpx.Response:
             assert request.url.path == f"/v1/sessions/{_SESSION_ID}/mcp/execute"
+            self.during_runner_call()
             return httpx.Response(
-                200, content=self.runner_body, headers={"content-type": "application/json"}
+                200, content=runner_body, headers={"content-type": "application/json"}
             )
 
         async with httpx.AsyncClient(
@@ -151,7 +135,7 @@ class _Harness:
             async def get_runner(*args: object) -> httpx.AsyncClient:
                 return client
 
-            monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
+            self.monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
             response = await _handle_mcp_tools_call(
                 rpc_id=7,
                 session_id=_SESSION_ID,
@@ -169,116 +153,113 @@ def _runner_reply(output: str) -> bytes:
     return bytes(JSONResponse(content={"result": {"output": output}}).body)
 
 
-def _tool_result_contexts(engine: _RecordingEngine) -> list[EvaluationContext]:
-    return [ctx for ctx in engine.seen if ctx.phase == Phase.TOOL_RESULT]
-
-
 _OUTPUT = 'rows: [{"id": 1, "note": "a \\"quoted\\" word"}] caf\u00e9 \u4e2d'
-_EXPECTED = {"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": _OUTPUT}]}}
+_EXPECTED = {
+    "jsonrpc": "2.0",
+    "id": 7,
+    "result": {"content": [{"type": "text", "text": _OUTPUT}]},
+}
 
 
+@pytest.mark.parametrize(
+    "spec",
+    [
+        _spec(),
+        _spec(_upper_policy([PhaseSelector(Phase.TOOL_CALL)])),
+        _spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT, "other__tool")])),
+    ],
+    ids=["no-policy", "tool-call-policy", "other-tool-result-policy"],
+)
 async def test_relays_the_runner_string_when_no_tool_result_policy_can_see_it(
-    monkeypatch: pytest.MonkeyPatch, store: SqlAlchemyConversationStore
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, spec: AgentSpec
 ) -> None:
-    """No TOOL_RESULT policy and content capture off: the reply is relayed unparsed.
+    """No policy could see this result and capture is off: it's relayed unparsed.
 
     The response carries the runner's serialized string byte for byte, the client
-    gets the same JSON as before, and the TOOL_RESULT phase still ran on the
-    fresh engine, without the result.
+    gets the same JSON as before, and the TOOL_RESULT phase still ran on a fresh
+    engine (two builds, as before), without the result.
     """
     reply = _runner_reply(_OUTPUT)
-    harness = _Harness(monkeypatch, store, reply)
-    tool_call_engine, tool_result_engine = _engine(store, _guards()), _engine(store, _guards())
-    harness.engines = [tool_call_engine, tool_result_engine]
+    call = _Call(monkeypatch, db_uri, spec)
 
-    body, payload = await harness.call(monkeypatch)
+    body, payload = await call.run(reply)
 
     assert payload == _EXPECTED
-    assert harness.parses == 0, "the runner's reply was parsed"
+    assert call.parses == 0, "the runner's reply was parsed"
     serialized = reply[len(b'{"result":{"output":') : -2]
-    assert serialized in body, "the response doesn't carry the runner's string as it sent it"
-    results = _tool_result_contexts(tool_result_engine)
-    assert len(results) == 1
-    assert results[0].content is _UNREAD_TOOL_RESULT
-    assert results[0].request_data == {"name": _TOOL, "arguments": _ARGUMENTS}
-    assert not _tool_result_contexts(tool_call_engine)
+    assert serialized in body, "the response doesn't carry the runner's string as sent"
+    assert call.tool_results == [(_UnreadToolResult, {"result": None})]
+    assert call.builds == 2
 
 
 @pytest.mark.parametrize(
     "on",
-    [
-        [PhaseSelector(Phase.TOOL_RESULT)],
-        [PhaseSelector(Phase.TOOL_RESULT, _TOOL)],
-        None,
-    ],
-    ids=["tool_result", "tool_result-this-tool", "self-selecting"],
+    [[PhaseSelector(Phase.TOOL_RESULT)], [PhaseSelector(Phase.TOOL_RESULT, _TOOL)], None],
+    ids=["tool-result", "tool-result-this-tool", "self-selecting"],
 )
 async def test_parses_when_a_tool_result_policy_can_see_the_result(
-    monkeypatch: pytest.MonkeyPatch,
-    store: SqlAlchemyConversationStore,
-    on: list[PhaseSelector] | None,
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, on: list[PhaseSelector] | None
 ) -> None:
-    """A policy that could see the result gets it, parsed, as before."""
-    harness = _Harness(monkeypatch, store, _runner_reply(_OUTPUT))
-    engine = _engine(store, [*_guards(), _result_policy(on)])
-    harness.engines = [engine]
+    """A policy that could see the result gets it, parsed, on the fresh engine."""
+    call = _Call(monkeypatch, db_uri, _spec(_upper_policy(on)))
 
-    _body, payload = await harness.call(monkeypatch)
+    _body, payload = await call.run(_runner_reply(_OUTPUT))
 
     assert payload["result"]["content"][0]["text"] == _OUTPUT.upper()
-    assert harness.parses == 1
-    results = _tool_result_contexts(engine)
-    assert [ctx.content for ctx in results] == [{"result": _OUTPUT}]
-
-
-async def test_relays_when_the_only_tool_result_policy_selects_another_tool(
-    monkeypatch: pytest.MonkeyPatch, store: SqlAlchemyConversationStore
-) -> None:
-    """A TOOL_RESULT policy for another tool can't see this result."""
-    harness = _Harness(monkeypatch, store, _runner_reply(_OUTPUT))
-    harness.engines = [
-        _engine(store, [_result_policy([PhaseSelector(Phase.TOOL_RESULT, "other__tool")])])
-    ]
-
-    _body, payload = await harness.call(monkeypatch)
-
-    assert payload == _EXPECTED
-    assert harness.parses == 0
+    assert call.parses == 1
+    assert [content for _, content in call.tool_results] == [{"result": _OUTPUT}]
+    assert call.builds == 2
 
 
 async def test_parses_when_content_capture_is_on(
-    monkeypatch: pytest.MonkeyPatch, store: SqlAlchemyConversationStore
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
     """With content capture on, the TOOL_RESULT span records the real result."""
     monkeypatch.setattr(telemetry, "should_capture_content", lambda: True)
-    harness = _Harness(monkeypatch, store, _runner_reply(_OUTPUT))
-    engine = _engine(store, _guards())
-    harness.engines = [engine]
+    call = _Call(monkeypatch, db_uri, _spec())
 
-    _body, payload = await harness.call(monkeypatch)
+    _body, payload = await call.run(_runner_reply(_OUTPUT))
 
     assert payload == _EXPECTED
-    assert harness.parses == 1
-    assert [ctx.content for ctx in _tool_result_contexts(engine)] == [{"result": _OUTPUT}]
+    assert call.parses == 1
+    assert [content for _, content in call.tool_results] == [{"result": _OUTPUT}]
 
 
 async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
-    monkeypatch: pytest.MonkeyPatch, store: SqlAlchemyConversationStore
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
-    """The decision is re-made on the fresh TOOL_RESULT engine, under the lock.
+    """A session policy added while the tool ran reads the parsed result.
 
-    The TOOL_CALL engine has no TOOL_RESULT policy, but one exists by the time
-    the result comes back: it must see the parsed result, never the unread one.
+    The decision is re-made on the fresh TOOL_RESULT engine, which then parses
+    and evaluates the result itself: two engine builds and two tree listings,
+    exactly as when the policy existed from the start. ``detect_thrashing``
+    records each result it sees as an error (1) or not (0), so the recorded
+    window shows it read the real, error-looking text.
     """
-    harness = _Harness(monkeypatch, store, _runner_reply(_OUTPUT))
-    added = _engine(store, [*_guards(), _result_policy([PhaseSelector(Phase.TOOL_RESULT)])])
-    harness.engines = [_engine(store, _guards()), added, added]
+    output = "Error: the build failed"
+    call = _Call(monkeypatch, db_uri, _spec())
 
-    _body, payload = await harness.call(monkeypatch)
+    def add_policy() -> None:
+        call.policy_store.create(
+            policy_id="0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a",
+            session_id=_SESSION_ID,
+            name="thrashing",
+            type="python",
+            handler="omnigent.policies.builtins.context.detect_thrashing",
+            factory_params={"consecutive_threshold": 50},
+        )
+        invalidate_session_policy_specs_cache(_SESSION_ID)
 
-    assert payload["result"]["content"][0]["text"] == _OUTPUT.upper()
-    assert harness.parses == 1
-    assert [ctx.content for ctx in _tool_result_contexts(added)] == [{"result": _OUTPUT}]
+    call.during_runner_call = add_policy
+    with recorded_statements(db_uri) as statements:
+        _body, payload = await call.run(_runner_reply(output))
+
+    assert payload["result"]["content"][0]["text"] == output
+    assert call.parses == 1
+    assert [content for _, content in call.tool_results] == [{"result": output}]
+    assert call.store.get_conversation(_SESSION_ID).session_state["_thrashing_results"] == [1]
+    assert call.builds == 2
+    assert len([s for s in statements if _TREE_LISTING.search(s)]) == 2, statements
 
 
 @pytest.mark.parametrize(
@@ -300,23 +281,44 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
     ids=["error", "extra-member", "other-spacing"],
 )
 async def test_other_runner_replies_parse_as_before(
-    monkeypatch: pytest.MonkeyPatch,
-    store: SqlAlchemyConversationStore,
-    reply: bytes,
-    expected: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, reply: bytes, expected: dict[str, Any]
 ) -> None:
     """Only the runner's exact ``{"result":{"output":"..."}}`` shape is relayed."""
-    harness = _Harness(monkeypatch, store, reply)
-    harness.engines = [_engine(store, _guards())]
+    call = _Call(monkeypatch, db_uri, _spec())
 
-    _body, payload = await harness.call(monkeypatch)
+    _body, payload = await call.run(reply)
 
-    assert harness.parses == 1
+    assert call.parses == 1
     for key, value in expected.items():
         assert payload[key] == value
 
 
-# --- the in-place check of the runner's string ----------------------------------
+# Replies in the runner's shape whose string isn't valid JSON: each must fail the
+# way it did before, with the parse path's error, not reach the client undecodable.
+_MALFORMED_STRINGS: list[tuple[str, bytes]] = [
+    ("unknown-escape", b'"\\q"'),
+    ("raw-newline", b'"a\nb"'),
+    ("raw-control-byte", b'"a\x01b"'),
+    ("short-unicode-escape", b'"\\u12"'),
+    ("bad-unicode-escape", b'"\\u12g4"'),
+    ("invalid-utf8", b'"caf\xff"'),
+]
+
+
+@pytest.mark.parametrize(
+    "string", [s for _, s in _MALFORMED_STRINGS], ids=[n for n, _ in _MALFORMED_STRINGS]
+)
+async def test_a_malformed_runner_string_fails_as_before(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, string: bytes
+) -> None:
+    call = _Call(monkeypatch, db_uri, _spec())
+
+    _body, payload = await call.run(b'{"result":{"output":' + string + b"}}")
+
+    assert payload["error"] == {"code": -32000, "message": "Runner MCP execute failed."}
+
+
+# --- the check of the runner's string -------------------------------------------
 
 _ALPHABET = [
     "a",
@@ -354,8 +356,8 @@ def test_any_runner_string_relays_to_the_same_json(seed: int) -> None:
 
 
 @pytest.mark.parametrize("seed", [4, 5, 6])
-def test_a_corrupted_reply_never_relays_another_structure(seed: int) -> None:
-    """A reply whose string was tampered with is refused, or still one text block."""
+def test_a_corrupted_reply_is_refused_or_relays_one_valid_text_block(seed: int) -> None:
+    """A tampered reply is refused, or relays valid JSON with one text block."""
     rng = random.Random(seed)
     edits: list[bytes] = [
         b'"',
@@ -365,21 +367,21 @@ def test_a_corrupted_reply_never_relays_another_structure(seed: int) -> None:
         b"\\\\",
         b'\\"',
         b'"}]},"id":9,"z":{"a":[{"b":"',
+        b"\\q",
+        b"\n",
+        b"\\u12",
+        b"\xff",
     ]
     for _ in range(3000):
-        reply = bytearray(
-            _runner_reply("".join(rng.choice(_ALPHABET) for _ in range(rng.randint(1, 90))))
-        )
+        text = "".join(rng.choice(_ALPHABET) for _ in range(rng.randint(1, 90)))
+        reply = bytearray(_runner_reply(text))
         for _ in range(rng.randint(1, 3)):
             at = rng.randrange(len(b'{"result":{"output":'), len(reply) - 2)
             reply[at : at + 1] = rng.choice(edits)
         output_json = _runner_mcp_output_json(bytes(reply))
         if output_json is None:
             continue
-        try:
-            payload = json.loads(bytes(_mcp_ok_text_json_response(3, output_json).body))
-        except ValueError:
-            continue  # malformed, never a forged structure
+        payload = json.loads(bytes(_mcp_ok_text_json_response(3, output_json).body))
         assert set(payload) == {"jsonrpc", "id", "result"}, bytes(reply)
         assert payload["id"] == 3 and set(payload["result"]) == {"content"}
         assert len(payload["result"]["content"]) == 1
@@ -396,11 +398,12 @@ _BAD_REPLIES: list[tuple[str, bytes]] = [
     ("error", b'{"error":{"code":1}}'),
     ("extra-member", b'{"result":{"output":"x"},"y":"z"}}'),
     ("truncated", b'{"result":{"output":"}}'),
+    *[(name, b'{"result":{"output":' + string + b"}}") for name, string in _MALFORMED_STRINGS],
 ]
 
 
 @pytest.mark.parametrize("reply", [r for _, r in _BAD_REPLIES], ids=[n for n, _ in _BAD_REPLIES])
-def test_replies_that_are_not_one_output_string_are_refused(reply: bytes) -> None:
+def test_replies_that_are_not_one_valid_output_string_are_refused(reply: bytes) -> None:
     assert _runner_mcp_output_json(reply) is None
 
 
@@ -412,7 +415,7 @@ def test_replies_that_are_not_one_output_string_are_refused(reply: bytes) -> Non
         "backslash",
         "quote",
         "prose",
-        "long-even-backslash-run",
+        "long-even-run",
         "trailing-quote",
         "trailing-backslash",
     ],
@@ -420,25 +423,6 @@ def test_replies_that_are_not_one_output_string_are_refused(reply: bytes) -> Non
 def test_edge_strings_relay(text: str) -> None:
     output_json = _runner_mcp_output_json(_runner_reply(text))
     assert output_json is not None
-    assert json.loads(bytes(_mcp_ok_text_json_response(1, output_json).body)) == {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "result": {"content": [{"type": "text", "text": text}]},
+    assert json.loads(bytes(_mcp_ok_text_json_response(1, output_json).body)) == _wrapped(text) | {
+        "id": 1
     }
-
-
-def test_tool_result_policy_check_covers_every_selector_shape(
-    store: SqlAlchemyConversationStore,
-) -> None:
-    """Only policies that could see this tool's result count, plus content capture."""
-    may_fire: Callable[[PolicyEngine, str], bool] = orchestration._tool_result_policy_may_fire
-    assert not may_fire(_engine(store, _guards()), _TOOL)
-    assert not may_fire(_engine(store, [_result_policy([PhaseSelector(Phase.TOOL_CALL)])]), _TOOL)
-    assert not may_fire(
-        _engine(store, [_result_policy([PhaseSelector(Phase.TOOL_RESULT, "x__y")])]), _TOOL
-    )
-    assert may_fire(
-        _engine(store, [_result_policy([PhaseSelector(Phase.TOOL_RESULT, _TOOL)])]), _TOOL
-    )
-    assert may_fire(_engine(store, [_result_policy([PhaseSelector(Phase.TOOL_RESULT)])]), _TOOL)
-    assert may_fire(_engine(store, [_result_policy(None)]), _TOOL)

@@ -41,12 +41,19 @@ _VALID_TASK = {
     "permission_mode": None,
     "rrule": "FREQ=DAILY;BYHOUR=9",
 }
+# Well-formed arguments for each gated tool; a reminder takes a message and a time.
+_VALID_ARGUMENTS: dict[str, dict[str, Any]] = {
+    "sys_reminder_set": {"message": "check the deploy", "delay_seconds": 1800},
+}
 
 # (tool name, arguments): every gated tool with a well-formed and a malformed call,
 # sys_add_policy, and calls the guards don't gate.
 _CALLS: list[tuple[str | None, dict[str, Any]]] = [
     ("sys_add_policy", {"name": "block_exports", "handler": "omnigent.policies.x"}),
-    *[(tool, _VALID_TASK) for tool in sorted(SCHEDULED_TASK_APPROVAL_TOOLS)],
+    *[
+        (tool, _VALID_ARGUMENTS.get(tool, _VALID_TASK))
+        for tool in sorted(SCHEDULED_TASK_APPROVAL_TOOLS)
+    ],
     *[(tool, {}) for tool in sorted(SCHEDULED_TASK_APPROVAL_TOOLS)],
     ("github__search", {"q": "is:open"}),
     (None, {}),
@@ -84,22 +91,18 @@ def _decision(result: PolicyResult) -> tuple[object, ...]:
     )
 
 
-def test_guards_select_tool_calls_only() -> None:
-    """Each guard now names its one phase instead of self-selecting."""
-    for spec in _GUARDS:
-        assert spec.on == [PhaseSelector(Phase.TOOL_CALL)], spec.name
-
-
 @pytest.mark.parametrize("spec", _GUARDS, ids=[s.name for s in _GUARDS])
 async def test_guard_decides_the_same_on_every_phase(
     spec: FunctionPolicySpec, db_uri: str
 ) -> None:
     """Self-selecting (as before) and TOOL_CALL-selected guards agree everywhere."""
+    assert spec.on == [PhaseSelector(Phase.TOOL_CALL)], spec.name
     store = SqlAlchemyConversationStore(db_uri)
     before = _engine(dataclasses.replace(spec, on=None), store)
     after = _engine(spec, store)
     compared = 0
     gated_on_tool_calls = 0
+    gated_tools: set[str | None] = set()
     for phase, (tool, arguments) in itertools.product(list(Phase), _CALLS):
         for content in _contents(tool, arguments):
             ctx = EvaluationContext(phase=phase, content=content, tool_name=tool)
@@ -109,8 +112,15 @@ async def test_guard_decides_the_same_on_every_phase(
             compared += 1
             if phase == Phase.TOOL_CALL and old.action != PolicyAction.ALLOW:
                 gated_on_tool_calls += 1
+                gated_tools.add(tool)
             if phase != Phase.TOOL_CALL:
                 assert old.action == PolicyAction.ALLOW, (spec.name, phase, tool)
     assert compared == len(list(Phase)) * len(_CALLS) * 3
-    # The table isn't vacuous: each guard does gate some tool calls.
+    # The table isn't vacuous: each guard gates its tools' calls, reminders included.
     assert gated_on_tool_calls > 0, spec.name
+    expected = (
+        {"sys_add_policy"}
+        if spec is _ASK_ON_ADD_POLICY_SPEC
+        else set(SCHEDULED_TASK_APPROVAL_TOOLS)
+    )
+    assert expected <= gated_tools, (spec.name, sorted(expected - gated_tools))
