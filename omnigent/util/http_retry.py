@@ -115,6 +115,42 @@ def retry_wait_seconds(
     return wait
 
 
+async def wait_out_rate_limits(
+    send: Callable[[], Awaitable[httpx.Response]],
+    *,
+    budget_s: float = 60.0,
+    base_s: float = 1.0,
+    max_s: float = 60.0,
+) -> httpx.Response:
+    """Send a request, sending it again after each 429 until *budget_s* runs out.
+
+    Each wait comes from :func:`retry_wait_seconds`: ``Retry-After`` is a floor and the
+    jittered backoff doubles from *base_s* to *max_s*, so a repeated short hint still
+    spaces the sends out. A backoff that would end past the budget is cut short, so a
+    last send goes out as the budget ends; a ``Retry-After`` past it stops at once.
+
+    :param send: Builds and sends one attempt, e.g. ``lambda: client.get(path)``.
+    :param budget_s: Seconds to keep trying, counted from the first send, e.g. ``60.0``.
+    :param base_s: First backoff step in seconds, e.g. ``1.0``.
+    :param max_s: Largest backoff step in seconds, e.g. ``60.0``.
+    :returns: The first response that isn't a 429, or the last 429.
+    """
+    deadline = _clock() + budget_s
+    backoff = base_s
+    last_send = False
+    while (response := await send()).status_code == 429 and not last_send:
+        remaining = deadline - _clock()
+        if (_retry_after_seconds(response) or 0.0) > remaining:
+            break
+        wait = retry_wait_seconds(response, backoff=backoff, max_hint=remaining)
+        if wait >= remaining:
+            wait, last_send = remaining, True
+        backoff = min(backoff * 2, max_s)
+        await response.aclose()
+        await _sleep(wait)
+    return response
+
+
 class RateLimitGate:
     """Hold back every request from one client while a rate limit lasts.
 
