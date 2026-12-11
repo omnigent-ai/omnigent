@@ -742,9 +742,10 @@ jobs:
           5. the same row or store object read twice in one request or event hop on
              a hot path.
           Follow each call into its definition, and cite the `async def` caller, the
-          call chain, the blocking call and what makes it grow. Small constant work
-          is non-blocking. A blocker clears with the evidence the reference names: a
-          stated bound, or a test that shows the loop stays free. Suggest its
+          call chain, the blocking call and what makes it grow. Small constant CPU or
+          in-memory work is non-blocking; synchronous I/O never is. A blocker clears
+          with the evidence the reference names: a stated bound for CPU or in-memory
+          work, or a test that shows the loop stays free. Suggest its
           remedies: cut the work, or move it off the loop with a bound
           (`to_thread_joined` for writes). Never suggest a rate limit, a
           throttle, a longer interval or a smaller workload.
