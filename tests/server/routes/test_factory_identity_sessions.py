@@ -78,6 +78,7 @@ YOLO_AGENT_ID = "587b7cb7ac30abf4debfaa578d052ec6"
 SDK_BYPASS_AGENT_ID = "687b7cb7ac30abf4debfaa578d052ec6"
 NATIVE_PARENT_AGENT_ID = "787b7cb7ac30abf4debfaa578d052ec6"
 CURSOR_AGENT_ID = "a87b7cb7ac30abf4debfaa578d052ec6"
+BROKEN_AGENT_ID = "b87b7cb7ac30abf4debfaa578d052ec6"
 SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
 # The sub-agents each parent agent declares; all but ``careful`` opt into skipping approval.
 SUB_AGENTS = {
@@ -102,7 +103,7 @@ AGENT_SPECS = {
         "harness: claude-sdk\n    permission_mode: bypassPermissions",
     ),
     NATIVE_PARENT_AGENT_ID: ("native-parent", "harness: claude-native"),
-    CURSOR_AGENT_ID: ("cursor-agent", "harness: cursor-native\n    exec_mode: auto-review"),
+    CURSOR_AGENT_ID: ("cursor-agent", "harness: cursor-native\n    exec_mode: plan"),
     SDK_PARENT_AGENT_ID: ("sdk-parent", "harness: claude-sdk\n    permission_mode: default"),
 }
 PARENT_AGENT_IDS = (NATIVE_PARENT_AGENT_ID, SDK_PARENT_AGENT_ID)
@@ -3617,7 +3618,7 @@ async def test_a_mode_the_roles_harness_does_not_offer_is_refused_at_save(
     assert stored is not None and stored.session_overrides == placement
 
 
-async def test_a_manager_reads_each_roles_permission_mode_and_harness(
+async def test_a_manager_reads_each_roles_saved_permission_mode(
     client_for: Any, db_uri: str
 ) -> None:
     client = client_for("factory")
@@ -3635,9 +3636,6 @@ async def test_a_manager_reads_each_roles_permission_mode_and_harness(
     assert read.status_code == 200, read.text
     body = read.json()
     assert body["saved_permission_mode"] == "acceptEdits"
-    assert body["effective_permission_mode"] == "acceptEdits"
-    assert body["effective_harness"] == "claude-native"
-    assert "acceptEdits" in body["available_permission_modes"]
     # The overlay a Manager sees still omits the owner-only mode.
     assert "permission_mode" not in body["session_overrides"]
 
@@ -3665,9 +3663,6 @@ async def test_a_role_whose_agent_spec_wont_load_still_lists_and_saves(
     assert listed.status_code == 200, listed.text
     [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
     assert role["saved_permission_mode"] == "read-only"
-    assert role["effective_harness"] is None
-    assert role["effective_permission_mode"] is None
-    assert role["available_permission_modes"] == []
 
     # The write commits before its response is built, so the response must still succeed.
     saved = await client.patch(
@@ -3676,7 +3671,6 @@ async def test_a_role_whose_agent_spec_wont_load_still_lists_and_saves(
         headers=HEADERS,
     )
     assert saved.status_code == 200, saved.text
-    assert saved.json()["effective_permission_mode"] is None
     assert saved.json()["session_overrides"] == {"workspace": "/work/reviewer"}
 
 
@@ -3696,8 +3690,6 @@ async def test_codex_default_saves_as_default_and_launches_as_approve_for_me(
     assert read.status_code == 200, read.text
     body = read.json()
     assert body["saved_permission_mode"] == "default"
-    assert body["effective_permission_mode"] == "approve-for-me"
-    assert body["effective_harness"] == "codex-native"
     # The view's effective mode is the one the launch's argument builder produces.
     from omnigent.factory.role_launch import role_permission_args
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
@@ -3727,9 +3719,7 @@ async def _project_without_agents(client: Any, db_uri: str) -> tuple[str, str]:
     return project_id, identity_id
 
 
-async def test_a_role_with_no_agent_keeps_its_saved_mode_and_leaves_the_rest_unknown(
-    client_for: Any, db_uri: str
-) -> None:
+async def test_a_role_with_no_agent_keeps_its_saved_mode(client_for: Any, db_uri: str) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_without_agents(client, db_uri)
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
@@ -3742,9 +3732,6 @@ async def test_a_role_with_no_agent_keeps_its_saved_mode_and_leaves_the_rest_unk
     assert read.status_code == 200, read.text
     body = read.json()
     assert body["saved_permission_mode"] == "read-only"
-    assert body["effective_permission_mode"] is None
-    assert body["effective_harness"] is None
-    assert body["available_permission_modes"] == []
 
 
 async def test_a_role_with_no_agent_refuses_a_mode_and_takes_inherit(
@@ -3784,7 +3771,7 @@ async def test_a_role_with_no_agent_refuses_a_mode_and_takes_inherit(
     assert inherited.status_code == 200, inherited.text
 
 
-async def test_a_cursor_role_reports_the_mode_its_spec_launches_with(
+async def test_a_cursor_role_saves_only_modes_its_harness_launches(
     client_for: Any, db_uri: str
 ) -> None:
     client = client_for("factory")
@@ -3796,13 +3783,96 @@ async def test_a_cursor_role_reports_the_mode_its_spec_launches_with(
         agent_id=CURSOR_AGENT_ID,
         session_overrides={"workspace": "/work/reviewer"},
     )
-    read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
-    assert read.status_code == 200, read.text
-    body = read.json()
-    assert body["effective_harness"] == "cursor-native"
-    assert body["saved_permission_mode"] is None
-    # Launch reads exec_mode for Cursor, so the view must report the same mode.
-    assert body["effective_permission_mode"] == "auto-review"
+    url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    refused = await client.patch(
+        url,
+        json={
+            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "read-only"}
+        },
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "is not a mode of 'cursor-native'" in refused.text, refused.text
+    accepted = await client.patch(
+        url,
+        json={"session_overrides": {"workspace": "/work/reviewer", "permission_mode": "plan"}},
+        headers=HEADERS,
+    )
+    assert accepted.status_code == 200, accepted.text
+
+
+async def test_a_claude_agent_under_a_codex_project_override_takes_codex_modes_only(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    patched = await client.patch(
+        f"/v1/projects/{project_id}",
+        json={
+            "config": {
+                "agent_id": PROJECT_AGENT_ID,
+                "workspace": "/work/p",
+                "harness": "codex-native",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert patched.status_code == 200, patched.text
+    url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    accepted = await client.patch(
+        url,
+        json={
+            "session_overrides": {
+                "workspace": "/work/reviewer",
+                "permission_mode": "approve-for-me",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert accepted.status_code == 200, accepted.text
+    refused = await client.patch(
+        url,
+        json={
+            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "acceptEdits"}
+        },
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "is not a mode of 'codex-native'" in refused.text, refused.text
+
+
+async def test_a_role_whose_agent_bundle_is_missing_refuses_a_changed_mode(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    # The agent row exists, but its bundle was never stored, so the real loader fails.
+    SqlAlchemyAgentStore(db_uri).create(
+        BROKEN_AGENT_ID, "broken-agent", f"{BROKEN_AGENT_ID}/bundle"
+    )
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=BROKEN_AGENT_ID,
+        session_overrides={"workspace": "/work/reviewer"},
+    )
+    url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    refused = await client.patch(
+        url,
+        json={
+            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "read-only"}
+        },
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "can't be read right now" in refused.text, refused.text
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert stored is not None and stored.session_overrides == {"workspace": "/work/reviewer"}
+    inherited = await client.patch(
+        url, json={"session_overrides": {"workspace": "/work/reviewer"}}, headers=HEADERS
+    )
+    assert inherited.status_code == 200, inherited.text
 
 
 async def test_no_identity_session_skips_approval_even_when_its_owner_asks_in_person(

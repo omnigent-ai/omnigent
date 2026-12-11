@@ -619,8 +619,6 @@ describe("a role's session settings", () => {
           ...(legacyAgent ? { agent_id: PLACED.agent_id } : {}),
         },
         saved_permission_mode: "approve-for-me",
-        effective_permission_mode: "approve-for-me",
-        effective_harness: "codex-native",
       };
       const recorded = serve({ owned: false, level: MANAGER, identities: [LEAD, role] });
       renderHome();
@@ -633,8 +631,6 @@ describe("a role's session settings", () => {
       ).toBe(`${PROJECT}/identities?limit=100`);
       expect(within(dialog).getByText("Set by owner: Agent, Workspace.")).toBeInTheDocument();
       expect(within(dialog).getByText("Saved: approve-for-me")).toBeInTheDocument();
-      expect(within(dialog).getByText("In effect: approve-for-me")).toBeInTheDocument();
-      expect(within(dialog).getByText("Harness: codex-native")).toBeInTheDocument();
       expect(
         within(dialog).getByText("Only the project owner can change this."),
       ).toBeInTheDocument();
@@ -786,15 +782,12 @@ describe("a role's session settings", () => {
     expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
   });
 
-  it("offers the owner only the modes the server supports for the role, and resets to inherit", async () => {
+  it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {
     const supported = {
       ...DESIGNER,
       agent_id: "ag_claude",
       session_overrides: { permission_mode: "plan", workspace: "/work/design" },
       saved_permission_mode: "plan",
-      effective_permission_mode: "plan",
-      effective_harness: "claude-native",
-      available_permission_modes: ["plan", "acceptEdits"],
     };
     const recorded = serve({ owned: true, identities: [LEAD, supported] });
     renderHome();
@@ -802,8 +795,10 @@ describe("a role's session settings", () => {
     pick(dialog, "Designer");
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
       "Project / agent default",
+      "Manual",
       "Plan",
       "Accept edits",
+      "Auto",
     ]);
 
     await pickOption(dialog, "Permission mode", "Accept edits");

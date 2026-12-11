@@ -126,12 +126,9 @@ export function sameOverrides(first: SessionOverrides, second: SessionOverrides)
 
 const INHERIT = "__inherit__";
 
-/** A role's permission-mode fields from the server; absent from servers that predate them. */
+/** A role's stored permission mode from the server; absent from servers that predate it. */
 export interface IdentityPermissionView {
   saved_permission_mode?: string | null;
-  effective_permission_mode?: string | null;
-  effective_harness?: string | null;
-  available_permission_modes?: string[];
 }
 
 /** Managers edit open settings; hidden owner settings pass through unchanged. */
@@ -165,7 +162,7 @@ export function IdentitySessionSettings({
     ...OWNER_ONLY_OVERRIDE_KEYS.filter((key) => key in overrides),
   ];
   // A server that sends the permission fields shows the mode in its own row, not in this list.
-  const permissionShown = permission?.effective_harness !== undefined;
+  const permissionShown = permission?.saved_permission_mode !== undefined;
   const ownerLines = permissionShown
     ? configuredByOwner.filter((key) => key !== "permission_mode")
     : configuredByOwner;
@@ -190,11 +187,7 @@ export function IdentitySessionSettings({
         </p>
       )}
       {!owner && permission && permissionShown && (
-        <PermissionReadOnly
-          saved={permission.saved_permission_mode ?? null}
-          effective={permission.effective_permission_mode ?? null}
-          harness={permission.effective_harness ?? null}
-        />
+        <PermissionReadOnly saved={permission.saved_permission_mode ?? null} />
       )}
       <div className="grid gap-3 sm:grid-cols-2">
         <TextSetting
@@ -240,8 +233,6 @@ export function IdentitySessionSettings({
           agentSelectionSupported={agentSelectionSupported}
           onChange={onChange}
           canEdit={canEdit}
-          offeredModes={permission?.available_permission_modes}
-          savedHarness={permission?.effective_harness}
         />
       )}
     </fieldset>
@@ -340,22 +331,12 @@ function SwitchSetting({
   );
 }
 
-/** A non-owner's read-only view of a role's permission mode and the harness it runs on. */
-function PermissionReadOnly({
-  saved,
-  effective,
-  harness,
-}: {
-  saved: string | null;
-  effective: string | null;
-  harness: string | null;
-}) {
+/** A non-owner's read-only view of a role's saved permission mode. */
+function PermissionReadOnly({ saved }: { saved: string | null }) {
   return (
     <div className="flex flex-col gap-1 text-muted-foreground">
       <p className="font-medium text-foreground">Permission mode</p>
       <p>Saved: {saved ?? "inherited"}</p>
-      <p>In effect: {effective ?? "not set"}</p>
-      <p>Harness: {harness ?? "not set"}</p>
       <p>Only the project owner can change this.</p>
     </div>
   );
@@ -370,8 +351,6 @@ function OwnerSettings({
   onAgentChange,
   agentSelectionSupported,
   canEdit,
-  offeredModes,
-  savedHarness,
 }: {
   projectId: string;
   overrides: SessionOverrides;
@@ -380,8 +359,6 @@ function OwnerSettings({
   onAgentChange: (next: string | null) => void;
   agentSelectionSupported: boolean;
   canEdit: boolean;
-  offeredModes?: string[];
-  savedHarness?: string | null;
 }) {
   const project = useProjectConfig(projectId);
   const projectConfig = project.data;
@@ -400,12 +377,7 @@ function OwnerSettings({
         "",
     );
   const harness = effectiveHarness(agentId);
-  // The server's list covers the saved harness; a draft agent on another harness keeps the local list.
-  const serverModes =
-    offeredModes && harness === canonicalNativeHarness(savedHarness ?? "") ? offeredModes : null;
-  const modes = identityPermissionModes(harness).filter(
-    (option) => !serverModes || serverModes.includes(option.value),
-  );
+  const modes = identityPermissionModes(harness);
   const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
   const needsExplicitMode = harness === "cursor-native" || harness === "devin-native";
   const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;

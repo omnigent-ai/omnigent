@@ -90,17 +90,6 @@ def role_launch_mode(harness: str | None, mode: str | None) -> str | None:
     return mode
 
 
-def role_offered_permission_modes(harness: str | None) -> list[str]:
-    """The modes role_permission_args accepts for a role on *harness*."""
-    if not harness or not harness.endswith("-native"):
-        return []
-    return [
-        mode
-        for mode, args in PERMISSION_LAUNCH_ARGS.get(harness, {}).items()
-        if args and mode not in APPROVAL_SKIPPING_PERMISSION_MODES
-    ]
-
-
 def role_relaunch_args(
     harness: str, labels: Mapping[str, Any], args: list[str] | None
 ) -> list[str] | None:
