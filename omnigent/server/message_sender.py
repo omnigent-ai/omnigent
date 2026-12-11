@@ -40,14 +40,18 @@ def claude_native_content_with_sender(
     """
     from omnigent.harnesses.claude_native.bridge import is_passthrough_slash_command
 
-    text = "\n".join(str(block.get("text", "")) for block in content).strip()
-    if (
-        not names_sender(content, sender)
-        or text in {"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
-        or text.startswith("!")
-        or is_passthrough_slash_command(text)
-    ):
+    if not names_sender(content, sender):
         return content
+    # With an attachment, the executor writes its path line first, so Claude Code
+    # reads an ordinary prompt and the commands below don't apply.
+    if all(block.get("type") in {"input_text", "text"} for block in content):
+        text = "\n".join(str(block.get("text", "")) for block in content).strip()
+        if (
+            text in {"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
+            or text.startswith("!")
+            or is_passthrough_slash_command(text)
+        ):
+            return content
     return [*content, framework_text_notice_block(sender_notice(sender))]
 
 
