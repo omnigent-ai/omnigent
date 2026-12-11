@@ -199,6 +199,7 @@ async def test_full_session_family_refusal_with_and_without_the_precheck(
     project_create_client: httpx.AsyncClient,
     db_uri: str,
     precheck: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # With the precheck a full family is refused before anything is stored; without it
     # the create runs no precheck query and is refused by the family join, as before.
@@ -224,10 +225,10 @@ async def test_full_session_family_refusal_with_and_without_the_precheck(
         worker = store.create_conversation(agent_id=CUSTOM_AGENT_ID)
         store.add_new_sibling(source_id, worker.id, user_id=ALICE)
     family = {member.id for member in store.get_session_family(source_id)}
-    executed: list[tuple[str, str | None]] = []
+    executed, in_check = _record_precheck_scope(monkeypatch)
 
     def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
-        executed.append((statement, current_query_name()))
+        executed.append((statement, current_query_name(), getattr(in_check, "on", False)))
 
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "before_cursor_execute", record)
@@ -245,12 +246,16 @@ async def test_full_session_family_refusal_with_and_without_the_precheck(
     assert {member.id for member in store.get_session_family(source_id)} == family
     precheck_reads = [
         name
-        for _, name in executed
+        for _, name, _ in executed
         if name and name.rsplit(".", 1)[-1] in {"count_sibling_family", "check_sibling_room"}
     ]
-    writes = [statement for statement, _ in executed if is_write_statement(statement)]
+    writes = [statement for statement, _, _ in executed if is_write_statement(statement)]
     if precheck:
         assert precheck_reads
+        # The source lookup reads metadata only, never the source's labels.
+        in_precheck = [statement for statement, _, scoped in executed if scoped]
+        assert in_precheck
+        assert not [st for st in in_precheck if "conversation_labels" in st], in_precheck
         # Only the family lock row is upserted, in the check's rolled-back transaction.
         stored = [
             w for w in writes if not w.lstrip().upper().startswith("INSERT INTO PREFERENCES")
@@ -260,6 +265,88 @@ async def test_full_session_family_refusal_with_and_without_the_precheck(
         assert not precheck_reads, precheck_reads
         # The join refuses after the insert, and the create's undo deletes the session.
         assert any(statement.lstrip().upper().startswith("INSERT") for statement in writes)
+
+
+def _record_precheck_scope(monkeypatch: pytest.MonkeyPatch):
+    """Mark the statements the precheck itself runs, on whichever thread runs it."""
+    import threading
+
+    in_check = threading.local()
+    precheck = SqlAlchemyConversationStore.check_sibling_room
+
+    def scoped(self: SqlAlchemyConversationStore, source_id: str) -> None:
+        in_check.on = True
+        try:
+            precheck(self, source_id)
+        finally:
+            in_check.on = False
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "check_sibling_room", scoped)
+    executed: list[tuple[str, str | None, bool]] = []
+    return executed, in_check
+
+
+async def test_sibling_create_precheck_adds_only_its_own_reads(
+    project_create_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A successful sibling create with the precheck runs exactly what it runs without it,
+    # plus the precheck's reads of a family with room: no extra writes or commits.
+    import sqlalchemy as sa
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests._helpers.statements import is_write_statement
+
+    client = project_create_client
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": CUSTOM_AGENT_ID}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    body = {"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": created.json()["id"]}
+    executed, in_check = _record_precheck_scope(monkeypatch)
+
+    def record(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if not statement.lstrip().upper().startswith("PRAGMA"):
+            executed.append((statement, current_query_name(), getattr(in_check, "on", False)))
+
+    async def create(precheck: bool) -> list[tuple[str, str | None, bool]]:
+        project_create_app.state.feature_flags = resolve_feature_flags(
+            {
+                "OMNIGENT_FEATURES": "sibling_room_precheck"
+                if precheck
+                else "-sibling_room_precheck"
+            }
+        )
+        executed.clear()
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record)
+        try:
+            response = await client.post("/v1/sessions", json=body, headers=_headers())
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+        assert response.status_code == 201, response.text
+        return list(executed)
+
+    await create(precheck=False)  # warm caches the first sibling create fills
+    off = await create(precheck=False)
+    on = await create(precheck=True)
+    off_again = await create(precheck=False)
+    assert len(off) == len(off_again)
+    precheck = [statement for statement, _, scoped in on if scoped]
+    assert len(precheck) == 3, precheck
+    assert not [statement for statement in precheck if is_write_statement(statement)]
+    assert len(on) == len(off) + len(precheck)
+    writes = [statement for statement, _, _ in on if is_write_statement(statement)]
+    assert len(writes) == len(
+        [statement for statement, _, _ in off if is_write_statement(statement)]
+    )
+    assert not [
+        statement for statement, _, scoped in on if scoped and statement.upper() == "COMMIT"
+    ]
 
 
 async def test_explicit_values_are_not_overridden(

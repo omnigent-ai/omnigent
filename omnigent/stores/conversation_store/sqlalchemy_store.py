@@ -2454,7 +2454,7 @@ class SqlAlchemyConversationStore(ConversationStore):
     def check_sibling_room(self, source_id: str) -> None:
         # Refuse only what add_new_sibling's admission would refuse now, as it decides.
         source_id = self._conversation_storage_id(source_id)
-        source = self.get_conversation(source_id)
+        source = self.get_conversation(source_id, label_keys=())
         if source is None or source.family_id is None or source.archived:
             return
         family_id = source.family_id
@@ -2480,6 +2480,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             try:
                 self._lock_session_family(session, family_id)
                 members = self._family_member_ids(session, family_id)
+                if source_id not in members:
+                    # The source left this family after the read above; admission
+                    # decides from its current state.
+                    return False
                 overflow = len(set(members) | {source_id}) + 1 - MAX_SESSION_FAMILY_MEMBERS
                 if overflow <= 0:
                     return False

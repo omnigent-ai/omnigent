@@ -11343,6 +11343,43 @@ def test_sibling_room_check_follows_a_store_that_maps_ids_and_leaves_out_members
     )
 
 
+def test_sibling_room_check_defers_when_the_source_leaves_before_the_lock(
+    conversation_store, monkeypatch
+):
+    # The source leaves its full-looking family between the check's unlocked read and
+    # its locked one, and others then fill the family. Admission would give the source
+    # a family of its own, so the check must not refuse.
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS, sqlalchemy_store
+
+    store = conversation_store
+    root = store.create_conversation()
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 2):
+        worker = store.create_conversation()
+        store.add_new_sibling(root.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    source = workers[0]
+    locked_check = sqlalchemy_store.run_write_transaction
+    interleaved = []
+
+    def detach_and_fill_first(session_maker, operation, callback, **kwargs):
+        if operation == "check_sibling_room" and not interleaved:
+            interleaved.append(operation)
+            store.set_session_nest(source, None, user_id="alice")
+            for _ in range(2):
+                store.add_new_sibling(root.id, store.create_conversation().id, user_id="alice")
+            assert len(store.get_session_family(root.id)) == MAX_SESSION_FAMILY_MEMBERS
+        return locked_check(session_maker, operation, callback, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", detach_and_fill_first)
+    store.check_sibling_room(source)
+    assert interleaved
+    monkeypatch.undo()
+    joined = store.create_conversation()
+    store.add_new_sibling(source, joined.id, user_id="alice")
+    assert {member.id for member in store.get_session_family(source)} == {source, joined.id}
+
+
 @pytest.mark.parametrize("collision", [False, True], ids=["key-member", "fresh-key"])
 def test_full_family_protects_its_key_member_and_source(conversation_store, collision):
     # A fresh family key does not identify its starter, so archive order must decide.
