@@ -7,12 +7,14 @@
 // report an event (the snapshot-on-connect, heartbeats, child-session
 // summaries) carry none. A replacement opened while the old stream is still
 // subscribed joins the same topic (same token), and every event after its
-// joining position reaches it in order, after its snapshot-on-connect. So
-// switching right after the old stream hands over exactly that position, and
-// dropping the replacement's frames at or before it, gives the pump's parser and
-// reducer what one stream joining there delivers. An old stream already past it
-// can't switch: the replacement's snapshot can predate events the old stream
-// delivered, and the switch would drop the replacement's copies of them.
+// joining position reaches it in order, after its snapshot-on-connect. A
+// stream's ready frame and its replay share its joining position, so a position
+// is complete once a later frame follows. Once the old stream has handed over a
+// complete position at or past the replacement's joining one, the pump switches
+// right there. At the joining position it then gets what one stream joining
+// there delivers: the replacement's snapshot, then its later events. Past it, it
+// drops the replacement's frames through the old stream's position, snapshot
+// included: the old stream delivered all of it, and the snapshot can predate it.
 
 /** Where a frame sits in its session's stream on one server process. */
 export interface StreamPosition {
@@ -46,6 +48,14 @@ export function deliveredThrough(
 ): boolean {
   return delivered !== null && delivered.token === position.token && delivered.seq >= position.seq;
 }
+
+/**
+ * How {@link SpliceableSseBody.switchAt} ended: switched at the replacement's joining
+ * position, or past it where the old connection stood; `behind` when the old connection
+ * never got there in time, so the replacement holds nothing it handed over; `unusable`
+ * when the replacement joined another topic or the wait was aborted.
+ */
+export type SwitchOutcome = "at" | "past" | "behind" | "unusable";
 
 /** One SSE frame: its lines, each ending in `\n`, without the blank line that ends it. */
 export interface SseFrame {
@@ -123,9 +133,9 @@ export class SseFrameReader {
  * position of the last one handed over.
  *
  * A planned recycle switches it to a replacement connection with
- * {@link SpliceableSseBody.switchAt}, right after the old connection hands over the
- * replacement's joining position. Frames already handed over are still parsed;
- * the replacement's frames at or before that position are dropped.
+ * {@link SpliceableSseBody.switchAt}, right after the old connection hands over a
+ * complete position at or past the replacement's joining one. Frames already handed
+ * over are still parsed; the replacement's frames up to that position are dropped.
  */
 export class SpliceableSseBody {
   /** Pass to the SSE parser in place of the response body. */
@@ -133,7 +143,13 @@ export class SpliceableSseBody {
   private source: SseFrameReader;
   private generation = 0;
   private delivered: StreamPosition | null = null;
+  // The first position handed over, which a stream's ready frame and replay share.
+  private joinedSeq: number | null = null;
+  // Whether every frame at `delivered` has been handed over.
+  private complete = false;
   private skipThrough: StreamPosition | null = null;
+  // After a switch past the joining position: drop everything through the replacement's frame here.
+  private restatedThrough: StreamPosition | null = null;
   private readonly waiters = new Set<() => void>();
   private readonly encoder = new TextEncoder();
 
@@ -152,57 +168,60 @@ export class SpliceableSseBody {
 
   /**
    * Continue from `next`, a replacement that joined at `position` and whose first frame
-   * has already been read, right after the old connection's frame at `position`: at once
-   * if that is the last positioned frame handed over, else as the old connection hands it
-   * over, before any later frame of its own. Closes the old connection's body.
+   * has already been read, right after the old connection hands over a complete position
+   * at or past it: at once if it already has, else as it does, before any later frame of
+   * its own. Closes the old connection's body.
    *
-   * @returns `true` once switched; `false`, still on the old connection, when it already
-   *   handed over a later position or another topic's, after `timeoutMs`, or when `signal`
-   *   aborts.
+   * @returns Where it switched; `behind` after `timeoutMs` short of `position`;
+   *   `unusable` for another topic's position or when `signal` aborts.
    */
   switchAt(
     position: StreamPosition,
     next: SseFrameReader,
     timeoutMs: number,
     signal: AbortSignal,
-  ): Promise<boolean> {
-    // Switch now (`true`), never (`false`), or wait for the next positioned frame (`null`).
-    const decide = (): boolean | null => {
+  ): Promise<SwitchOutcome> {
+    // Where to switch now, or `null` to wait for more of the old connection.
+    const decide = (): SwitchOutcome | null => {
       const delivered = this.delivered;
       if (delivered === null) return null;
-      if (delivered.token !== position.token || delivered.seq > position.seq) return false;
-      if (delivered.seq < position.seq) return null;
-      this.switchTo(next);
-      return true;
+      if (delivered.token !== position.token) return "unusable";
+      if (delivered.seq < position.seq || !this.complete) return null;
+      const past = delivered.seq > position.seq;
+      this.switchTo(next, past);
+      return past ? "past" : "at";
     };
-    if (signal.aborted) return Promise.resolve(false);
+    if (signal.aborted) return Promise.resolve("unusable");
     const now = decide();
     if (now !== null) return Promise.resolve(now);
     return new Promise((resolve) => {
-      const finish = (value: boolean): void => {
+      const finish = (value: SwitchOutcome): void => {
         clearTimeout(timer);
         this.waiters.delete(check);
         signal.removeEventListener("abort", onAbort);
         resolve(value);
       };
-      // Runs as each positioned frame is handed over, before the next one is read.
+      // Runs as each frame is handed over, before the next one is read.
       const check = (): void => {
         const outcome = decide();
         if (outcome !== null) finish(outcome);
       };
-      const onAbort = (): void => finish(false);
-      const timer = setTimeout(() => finish(false), timeoutMs);
+      const onAbort = (): void => finish("unusable");
+      const timer = setTimeout(() => finish("behind"), timeoutMs);
       this.waiters.add(check);
       signal.addEventListener("abort", onAbort, { once: true });
     });
   }
 
-  // Continue from `next` after the frames handed over so far; closes the old connection's body.
-  private switchTo(next: SseFrameReader): void {
+  // Continue from `next` after the frames handed over so far; closes the old connection's
+  // body. Past the replacement's joining position, its frames through the last one handed
+  // over restate what the old connection delivered, its connect snapshot included.
+  private switchTo(next: SseFrameReader, past: boolean): void {
     this.source.cancel();
     this.source = next;
     this.generation += 1;
     this.skipThrough = this.delivered;
+    this.restatedThrough = past ? this.delivered : null;
   }
 
   private async pull(controller: ReadableStreamDefaultController<Uint8Array>): Promise<void> {
@@ -225,12 +244,24 @@ export class SpliceableSseBody {
         return;
       }
       const position = parseStreamPosition(frame.id);
+      const restated = this.restatedThrough;
+      if (restated !== null) {
+        // Everything up to and including the replacement's frame there was handed over.
+        if (position === null || position.seq < restated.seq) continue;
+        this.restatedThrough = null;
+        if (position.seq === restated.seq) continue;
+      }
       if (position !== null) {
         // Already handed over from the old connection.
         if (this.skipThrough !== null && deliveredThrough(this.skipThrough, position)) continue;
         this.delivered = position;
-        for (const check of [...this.waiters]) check();
+        this.joinedSeq ??= position.seq;
+        // Frames at the first position are the ready frame and any replay; later ones are one event each.
+        this.complete = position.seq > this.joinedSeq;
+      } else if (this.delivered !== null) {
+        this.complete = true;
       }
+      for (const check of [...this.waiters]) check();
       controller.enqueue(this.encoder.encode(`${frame.text}\n`));
       return;
     }

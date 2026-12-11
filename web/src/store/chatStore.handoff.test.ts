@@ -183,66 +183,74 @@ afterEach(() => {
 });
 
 describe("chatStore — planned stream handoff", () => {
-  it("hands an aged stream to its replacement with nothing missed or repeated", async () => {
-    const id = "conv_handoff";
-    const opens = routeStreams();
-    const { stop } = await startViewed(id, opens);
-    const old = opens[0]!.sink!;
-    // One text chunk per delta; the markers make repeats and gaps visible.
-    const delta = (marker: string, seq: number) =>
-      positioned("response.output_text.delta", { delta: `${marker.repeat(34)} ` }, seq);
-    const markers = () =>
-      useChatStore
-        .getState()
-        .blocks.flatMap((block) => (block.type === "text_chunk" ? [block.text.trim()[0]] : []));
+  // One text chunk per delta; the markers make repeats and gaps visible.
+  const delta = (marker: string, seq: number) =>
+    positioned("response.output_text.delta", { delta: `${marker.repeat(34)} ` }, seq);
+  const markers = () =>
+    useChatStore
+      .getState()
+      .blocks.flatMap((block) => (block.type === "text_chunk" ? [block.text.trim()[0]] : []));
 
-    await reachAgeCap(old);
-    expect(opens).toHaveLength(2);
-    expect(opens[0]!.signal?.aborted).toBe(false);
-    const before = reads(id);
-    // A turn starts streaming on the old connection while the replacement opens.
-    old.push(
-      positioned("response.created", { id: "resp_1", status: "in_progress", output: [] }, 1),
-    );
-    old.push(delta("A", 2));
-    await settle();
+  const orders: [string, boolean][] = [
+    ["stands at the replacement's joining position", false],
+    ["has already delivered the next event", true],
+  ];
 
-    // The replacement joined at 2: its in-flight replay restates the turn so far.
-    const next = opens[1]!.sink!;
-    next.push(ready(2));
-    next.push(
-      positioned("response.created", { id: "resp_1", status: "in_progress", output: [] }, 2),
-    );
-    next.push(delta("A", 2));
-    next.push(
-      sse("session.changed_files.invalidated", { session_id: id, environment_id: "default" }),
-    );
-    await settle();
-    // The old stream stood at 2, so the pump switched there; the turn goes on from the replacement.
-    expect(opens[0]!.signal?.aborted).toBe(true);
-    next.push(delta("B", 3));
-    next.push(delta("C", 4));
-    next.push(delta("D", 5));
-    await settle(100);
+  it.each(orders)(
+    "hands an aged stream to its replacement with nothing missed or repeated when the old stream %s",
+    async (_name, oldAhead) => {
+      const id = `conv_handoff_${oldAhead ? "past" : "at"}`;
+      const opens = routeStreams();
+      const { stop } = await startViewed(id, opens);
+      const old = opens[0]!.sink!;
+      await reachAgeCap(old);
+      expect(opens).toHaveLength(2);
+      expect(opens[0]!.signal?.aborted).toBe(false);
+      const before = reads(id);
+      // A turn starts streaming on the old connection while the replacement opens.
+      old.push(
+        positioned("response.created", { id: "resp_1", status: "in_progress", output: [] }, 1),
+      );
+      old.push(delta("A", 2));
+      // A streaming turn's next event can reach the old connection first.
+      if (oldAhead) old.push(delta("B", 3));
+      await settle();
 
-    expect(opens[1]!.signal?.aborted).toBe(false);
-    expect(markers()).toEqual(["A", "B", "C", "D"]);
-    expect(useChatStore.getState().activeResponse).toMatchObject({
-      responseId: "resp_1",
-      state: "streaming",
-    });
-    next.push(
-      positioned("response.completed", { id: "resp_1", status: "completed", output: [] }, 6),
-    );
-    await settle();
-    // Past the old reconnect follow-ups at 3, 8 and 20 s.
-    await advanceWithHeartbeats(next, 25_000);
-    const after = reads(id);
-    expect(after.items - before.items).toBe(0);
-    expect(after.slim - before.slim).toBe(1);
-    expect(after.usage - before.usage).toBe(1);
-    await stop();
-  });
+      // The replacement joined at 2: its in-flight replay restates the turn so far, then
+      // its connect snapshot, then the turn goes on.
+      const next = opens[1]!.sink!;
+      next.push(ready(2));
+      next.push(
+        positioned("response.created", { id: "resp_1", status: "in_progress", output: [] }, 2),
+      );
+      next.push(delta("A", 2));
+      next.push(
+        sse("session.changed_files.invalidated", { session_id: id, environment_id: "default" }),
+      );
+      next.push(delta("B", 3));
+      next.push(delta("C", 4));
+      next.push(delta("D", 5));
+      await settle(100);
+
+      expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+      expect(markers()).toEqual(["A", "B", "C", "D"]);
+      expect(useChatStore.getState().activeResponse).toMatchObject({
+        responseId: "resp_1",
+        state: "streaming",
+      });
+      next.push(
+        positioned("response.completed", { id: "resp_1", status: "completed", output: [] }, 6),
+      );
+      await settle();
+      // Past the old reconnect follow-ups at 3, 8 and 20 s.
+      await advanceWithHeartbeats(next, 25_000);
+      const after = reads(id);
+      expect(after.items - before.items).toBe(0);
+      expect(after.slim - before.slim).toBe(1);
+      expect(after.usage - before.usage).toBe(1);
+      await stop();
+    },
+  );
 
   it("re-arms the age cap on the replacement and hands off again", async () => {
     const id = "conv_handoff_twice";
@@ -289,6 +297,59 @@ describe("chatStore — planned stream handoff", () => {
       expect(reads(id).items).toBe(0);
       await stop();
     } finally {
+      hiddenSpy.mockRestore();
+    }
+  });
+
+  it("waits for the old stream's in-flight replay before switching at its joining position", async () => {
+    const id = "conv_handoff_replay";
+    let hidden = true;
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    const flip = async (nextHidden: boolean) => {
+      hidden = nextHidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settle(1);
+    };
+    try {
+      // Hidden long enough to report idle before the stream opens.
+      await flip(true);
+      await settle(PRESENCE_IDLE_AFTER_MS + 1_000);
+      const opens = routeStreams();
+      // Only the old stream's ready frame has arrived: its replay shares that position.
+      const { stop } = await startViewed(id, opens);
+      expect(opens[0]!.idle).toBe(true);
+      // Shown at once, so the flip hands off before the replay arrives.
+      await flip(false);
+      await settle(3_500);
+      expect(opens.map((open) => open.idle)).toEqual([true, false]);
+      const replay = [
+        positioned("response.created", { id: "resp_1", status: "in_progress", output: [] }, 0),
+        delta("A", 0),
+      ];
+      const snapshot = sse("session.changed_files.invalidated", {
+        session_id: id,
+        environment_id: "default",
+      });
+      // The replacement joins at the same position, with no event between.
+      for (const text of [ready(0), ...replay, snapshot]) opens[1]!.sink!.push(text);
+      await settle();
+      expect(opens[0]!.signal?.aborted).toBe(false);
+      // The old stream's replay, then its snapshot, which completes the position: the switch.
+      for (const text of [...replay, snapshot]) opens[0]!.sink!.push(text);
+      await settle();
+      expect(opens[0]!.signal?.aborted).toBe(true);
+      opens[1]!.sink!.push(delta("B", 1));
+      await settle(100);
+      expect(markers()).toEqual(["A", "B"]);
+      expect(useChatStore.getState().activeResponse).toMatchObject({
+        responseId: "resp_1",
+        state: "streaming",
+      });
+      expect(reads(id).items).toBe(0);
+      await stop();
+    } finally {
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
       hiddenSpy.mockRestore();
     }
   });
@@ -343,8 +404,17 @@ describe("chatStore — planned stream handoff", () => {
       child: { id: "conv_child", title: "Child", current_task_status: status },
     });
   // An open replacement that can't prove continuity: each case pushes its first frame,
-  // then a summary, both before the proof gives up.
-  const unproven: [string, Provoke][] = [
+  // then a summary, both before the proof gives up. One the old stream never caught up
+  // with holds nothing it delivered; the others can't be compared with it.
+  const behind: [string, Provoke] = [
+    "the old stream never reaches the replacement's joining position",
+    async (opens) => {
+      opens[1]!.sink!.push(ready(7));
+      opens[1]!.sink!.push(childSummary(opens[1]!.session, "from the replacement"));
+      await settle(HANDOFF_CATCHUP_TIMEOUT_MS + 100);
+    },
+  ];
+  const incomparable: [string, Provoke][] = [
     [
       "the replacement's first frame carries no position",
       async (opens) => {
@@ -361,17 +431,10 @@ describe("chatStore — planned stream handoff", () => {
         await settle();
       },
     ],
-    [
-      "the old stream never reaches the replacement's joining position",
-      async (opens) => {
-        opens[1]!.sink!.push(ready(7));
-        opens[1]!.sink!.push(childSummary(opens[1]!.session, "from the replacement"));
-        await settle(HANDOFF_CATCHUP_TIMEOUT_MS + 100);
-      },
-    ],
   ];
+  const unproven = [behind, ...incomparable];
 
-  it.each(unproven)(
+  it.each([behind])(
     "reconnects on the replacement itself, from its first byte, with the full catch-up when %s",
     async (name, provoke) => {
       // Each case its own conversation and item, so nothing carries over between cases.
@@ -441,8 +504,13 @@ describe("chatStore — planned stream handoff", () => {
     },
   );
 
-  // A replacement that never answers: reopen, as before the handoff existed.
+  // A replacement that never answers, or can't be compared: reopen, as before the handoff existed.
   const dead: [string, Provoke, ((index: number) => Response | null) | undefined][] = [
+    ...incomparable.map(([name, provoke]): [string, Provoke, undefined] => [
+      name,
+      provoke,
+      undefined,
+    ]),
     [
       "the replacement sends nothing",
       async () => {
@@ -472,6 +540,7 @@ describe("chatStore — planned stream handoff", () => {
     // The reconnect opens a stream of its own and backfills the gap.
     await settle(6_000);
     expect(opens).toHaveLength(3);
+    expect(opens[1]!.signal?.aborted).toBe(true);
     const reconnect = opens.at(-1)!;
     expect(reconnect.sink).not.toBeNull();
     reconnect.sink!.push(sse("session.heartbeat", {}));
@@ -722,11 +791,14 @@ describe("chatStore — planned stream handoff", () => {
   interface Seen {
     terminals: TerminalInfo[] | undefined;
     viewers: unknown;
+    changedFilesStale: boolean | undefined;
   }
+  const changedFilesKey = (id: string) => ["workspace-changed-files", id];
   const seen = (id: string): Seen =>
     structuredClone({
       terminals: client.getQueryData<TerminalInfo[]>(terminalsQueryKey(id)),
       viewers: useChatStore.getState().viewers,
+      changedFilesStale: client.getQueryState(changedFilesKey(id))?.isInvalidated,
     });
   const names = ({ terminals, viewers: present }: Seen) => ({
     terminals: (terminals ?? []).map((info) => info.name),
@@ -751,11 +823,11 @@ describe("chatStore — planned stream handoff", () => {
   ];
 
   it.each(changes)(
-    "falls back and ends as a fresh reopen does when the old stream delivers %s past the replacement's joining position first",
+    "switches past the replacement's joining position when the old stream delivers %s there first, ending as a fresh reopen does",
     async (name, change, expected) => {
       const slug = name.replace(/\W+/g, "_");
       // A fresh reopen: the old stream ends after event 4, and the reconnect's stream
-      // sends what the replacement does.
+      // sends what the replacement does, its changed-files prompt included.
       const reopenId = `conv_handoff_reopen_${slug}`;
       const reopenOpens = routeStreams();
       const reopen = await startViewed(reopenId, reopenOpens);
@@ -766,10 +838,13 @@ describe("chatStore — planned stream handoff", () => {
       reopenOpens[0]!.sink!.error(new Error("dropped"));
       await settle(6_000);
       expect(reopenOpens).toHaveLength(2);
+      // Fresh, so only what follows can mark it stale.
+      client.setQueryData(changedFilesKey(reopenId), []);
       for (const text of joinedAtThree(reopenId, change)) reopenOpens[1]!.sink!.push(text);
-      await settle(200);
+      await settle(1_000);
       const reopened = seen(reopenId);
       expect(names(reopened)).toEqual(expected);
+      expect(reopened.changedFilesStale).toBe(true);
       await reopen.stop();
 
       const id = `conv_handoff_past_${slug}`;
@@ -782,12 +857,14 @@ describe("chatStore — planned stream handoff", () => {
       // Event 4 reaches the client on the old stream before the replacement's first frame.
       opens[0]!.sink!.push(change(id));
       await settle();
+      client.setQueryData(changedFilesKey(id), []);
       for (const text of joinedAtThree(id, change)) opens[1]!.sink!.push(text);
-      await settle(200);
-      // Unproven: the replacement, read from its first byte, is the reconnect's stream.
+      await settle(1_000);
+      // Switched where the old stream stood, dropping the replacement's frames through
+      // event 4, its connect snapshot included: no catch-up.
       expect(opens).toHaveLength(2);
       expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
-      expect(reads(id).items).toBeGreaterThan(before.items);
+      expect(reads(id).items).toBe(before.items);
       expect(seen(id)).toEqual(reopened);
       await stop();
     },
@@ -820,6 +897,51 @@ describe("chatStore — planned stream handoff", () => {
     },
   );
 
+  it("applies a receipt the old stream delivered past the joining position once, keeping the next pending message", async () => {
+    const id = "conv_handoff_receipt";
+    const opens = routeStreams();
+    const { stop } = await startViewed(id, opens);
+    await advanceWithHeartbeats(opens[0]!.sink!, SSE_MAX_STREAM_AGE_MS - 1_000);
+    const text = (body: string) => [{ type: "input_text" as const, text: body }];
+    useChatStore.setState({
+      pendingUserMessages: [
+        { tempId: "temp_a", pendingId: "pending_a", content: text("first"), posted: true },
+        { tempId: "temp_b", pendingId: "pending_b", content: text("second"), posted: true },
+      ],
+    });
+    const pending = () => useChatStore.getState().pendingUserMessages.map((p) => p.tempId);
+    // The age cap: the replacement opens, joining at 0.
+    await settle(1_000);
+    expect(opens).toHaveLength(2);
+    const receipt = positioned(
+      "session.input.consumed",
+      {
+        data: {
+          item_id: "msg_a",
+          type: "message",
+          data: { role: "user", content: text("first") },
+          cleared_pending_id: "pending_a",
+        },
+      },
+      1,
+    );
+    // A's receipt reaches the client on the old stream before the replacement's first frame.
+    opens[0]!.sink!.push(receipt);
+    await settle();
+    expect(pending()).toEqual(["temp_b"]);
+    const snapshot = sse("session.changed_files.invalidated", {
+      session_id: id,
+      environment_id: "default",
+    });
+    for (const frame of [ready(0), snapshot, receipt]) opens[1]!.sink!.push(frame);
+    await settle(200);
+    // Switched past the joining position: the replacement's copy of the receipt was dropped,
+    // so it can't clear B as if B were next in line.
+    expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+    expect(pending()).toEqual(["temp_b"]);
+    await stop();
+  });
+
   // A stop waits for its Interrupt to land, tied to the binding's controller, which a
   // handoff keeps; a stream that drops can't confirm it.
   const UNCONFIRMED_STOP =
@@ -840,7 +962,7 @@ describe("chatStore — planned stream handoff", () => {
       });
     });
     const noticed = vi.spyOn(toast, "info");
-    const { stop } = await startViewed(id, opens);
+    const { controller, stop } = await startViewed(id, opens);
     await advanceWithHeartbeats(opens[0]!.sink!, SSE_MAX_STREAM_AGE_MS - 1_000);
     opens[0]!.sink!.push(
       positioned("response.created", { id: "resp_1", status: "in_progress", output: [] }, 1),
@@ -860,7 +982,7 @@ describe("chatStore — planned stream handoff", () => {
     // The age cap: the handoff opens the replacement.
     await settle(1_000);
     expect(opens).toHaveLength(2);
-    return { opens, interrupts, noticed, stop };
+    return { opens, interrupts, noticed, stop, controller };
   }
 
   type EndStop = (id: string, opens: StreamOpen[], answer: (response: Response) => void) => void;
@@ -883,12 +1005,14 @@ describe("chatStore — planned stream handoff", () => {
     "keeps a stop pending through a proven handoff, with no notice, until %s settles it",
     async (name, end) => {
       const id = `conv_handoff_stop_${name.replace(/\W+/g, "_")}`;
-      const { opens, interrupts, noticed, stop } = await stopPendingAtAgeCap(id);
+      const { opens, interrupts, noticed, stop, controller } = await stopPendingAtAgeCap(id);
       try {
         // The replacement joined where the old stream stands: proven.
         opens[1]!.sink!.push(ready(2));
         await settle();
         expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+        // The binding keeps its controller, the one the stop was pressed on.
+        expect(useChatStore.getState().abortController).toBe(controller);
         expect(useChatStore.getState().stopRequested).toBe(true);
         expect(interrupts[0]!.signal?.aborted).toBe(false);
         end(id, opens, interrupts[0]!.answer);
@@ -905,22 +1029,44 @@ describe("chatStore — planned stream handoff", () => {
     },
   );
 
-  it("drops a pending stop, saying so, when the handoff can't prove continuity, as a reconnect does", async () => {
-    const id = "conv_handoff_stop_unproven";
-    const { opens, interrupts, noticed, stop } = await stopPendingAtAgeCap(id);
-    try {
-      // The replacement joined another topic: it becomes the reconnect's stream.
-      opens[1]!.sink!.push(ready(0, "other"));
-      await settle(200);
-      expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
-      expect(useChatStore.getState().stopRequested).toBe(false);
-      expect(interrupts[0]!.signal?.aborted).toBe(true);
-      expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
-      await stop();
-    } finally {
-      noticed.mockRestore();
-    }
-  });
+  const stopLost: [string, Provoke, boolean[]][] = [
+    [
+      "is carried into the reconnect",
+      async (opens) => {
+        opens[1]!.sink!.push(ready(7));
+        await settle(HANDOFF_CATCHUP_TIMEOUT_MS + 100);
+      },
+      [true, false],
+    ],
+    [
+      "reopens",
+      async (opens) => {
+        opens[1]!.sink!.push(ready(0, "other"));
+        await settle(6_000);
+      },
+      [true, true, false],
+    ],
+  ];
+
+  it.each(stopLost)(
+    "drops a pending stop, saying so, when a replacement that can't prove continuity %s, as a reconnect does",
+    async (name, provoke, aborted) => {
+      const id = `conv_handoff_stop_${name.replace(/\W+/g, "_")}`;
+      const { opens, interrupts, noticed, stop, controller } = await stopPendingAtAgeCap(id);
+      try {
+        await provoke(opens);
+        expect(opens.map((open) => open.signal?.aborted)).toEqual(aborted);
+        // The binding keeps its controller, the one the stop was pressed on.
+        expect(useChatStore.getState().abortController).toBe(controller);
+        expect(useChatStore.getState().stopRequested).toBe(false);
+        expect(interrupts[0]!.signal?.aborted).toBe(true);
+        expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+        await stop();
+      } finally {
+        noticed.mockRestore();
+      }
+    },
+  );
 
   it("leaves one stream and one slot when a lift recovery rebinds during a deferred recycle", async () => {
     const slots = makeFakeSlotManager();
