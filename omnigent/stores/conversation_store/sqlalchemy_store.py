@@ -4216,10 +4216,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
-        # Only agent output can latch scheduled-run activity or end a run
-        # interruption, so other appends skip loading those labels. Output racing
-        # a run's start predates its prompt, so the snapshot read need not see
-        # that run's label.
+        # Only agent output latches scheduled-run activity or ends a run interruption,
+        # so other appends skip these labels; output racing a run's start predates
+        # its prompt, so the snapshot read need not see that run's label.
         activity_label_keys = (
             _AGENT_OUTPUT_LABEL_KEYS if any(_is_agent_output(item) for item in items) else ()
         )

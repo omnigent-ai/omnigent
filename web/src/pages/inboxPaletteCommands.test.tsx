@@ -18,6 +18,7 @@ import {
   type InboxPaletteState,
   inboxPaletteCommands,
   REPLY_SENDING_REASON,
+  RESUME_SENDING_REASON,
 } from "./inboxPaletteCommands";
 
 const row = (id: string, title: string, updatedAt = 10) => ({
@@ -86,6 +87,7 @@ function state(overrides: Partial<InboxPaletteState> = {}): InboxPaletteState {
     taskDetailsEnabled: true,
     replySending: () => false,
     canReply: () => false,
+    resumeSending: () => false,
     ...overrides,
   };
 }
@@ -144,6 +146,16 @@ describe("inboxPaletteCommands", () => {
         reason: REPLY_SENDING_REASON,
       });
     }
+  });
+
+  it("greys an interrupted card's Dismiss while its resume sends", () => {
+    const { commands } = build({ resumeSending: ({ interruptedAt }) => interruptedAt === 50 });
+    const find = (label: string) => commands.find((command) => command.label === label);
+    expect(find("Dismiss interrupted “Migrate tables”")?.availability).toEqual({
+      available: false,
+      reason: RESUME_SENDING_REASON,
+    });
+    expect(find("Open interrupted “Migrate tables”")?.availability).toEqual({ available: true });
   });
 
   it("offers Reply on an unread card only where its reply field shows, greyed while one sends", () => {

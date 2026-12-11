@@ -1992,17 +1992,29 @@ describe("interrupted runs", () => {
     expect(second![1]).toEqual(first![1]);
   });
 
-  it("reports a policy-denied resume and keeps the card", async () => {
+  it("reports a policy-denied resume, and drops that failure once a new interruption arrives", async () => {
     const row = interruptedConversation("sess_interrupted_denied");
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
     vi.mocked(sessionsApi.postEvent).mockResolvedValueOnce({ queued: false, denied: true });
-    renderPage();
+    const { rerenderPage } = renderPage();
 
     const item = await screen.findByTestId("inbox-interrupted");
     fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
     expect(await within(item).findByRole("alert")).toHaveTextContent(
       "A policy blocked this message.",
     );
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([{ ...row, labels: { "omnigent.run_interrupted_at": "1700000900" } }]),
+    );
+    rerenderPage();
+    const later = await screen.findByTestId("inbox-interrupted");
+    expect(within(later).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(later).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    // The new interruption's Resume is a new message, not a retry of the denied one.
+    const [denied, fresh] = vi.mocked(sessionsApi.postEvent).mock.calls;
+    expect(fresh![1].data).not.toEqual(denied![1].data);
   });
 
   it("dismisses one interruption, and shows a later one again", async () => {

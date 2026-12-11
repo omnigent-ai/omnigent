@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useMemo, useRef } from "react";
 
+import type { InterruptedRunItem } from "@/lib/inbox";
 import type { InboxFilter } from "@/lib/inboxFilterPreferences";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { useQuickPickPaletteCommands } from "@/shell/screenCommands/useQuickPickPaletteCommands";
@@ -27,6 +28,7 @@ import type { InboxEntry } from "./InboxPage";
 export const INBOX_FILTER_SETTING_LABEL = "Inbox filter";
 /** Why an unread card's actions wait, as its buttons do while a reply sends. */
 export const REPLY_SENDING_REASON = "Wait for the reply to send.";
+export const RESUME_SENDING_REASON = "Wait for the resume to send.";
 
 export type InboxCardActionKind = "open" | "mark-read" | "reply";
 
@@ -52,6 +54,8 @@ export interface InboxCardContext {
   replySending: (sessionId: string) => boolean;
   /** The card shows its reply field: the viewer can edit the session and no answer is pending. */
   canReply: (sessionId: string) => boolean;
+  /** This interruption's Resume is on its way. */
+  resumeSending: (item: InterruptedRunItem) => boolean;
 }
 
 const ICONS: Record<InboxCardActionKind, LucideIcon> = {
@@ -115,7 +119,10 @@ export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): 
           kind: "mark-read",
           label: `Dismiss interrupted “${title}”`,
           keywords: ["inbox", "interrupted", "disconnected", "dismiss", "read", title],
-          availability: AVAILABLE,
+          // As on the card: a failed send hands the run back.
+          availability: context.resumeSending(entry.item)
+            ? unavailableBecause(RESUME_SENDING_REASON)
+            : AVAILABLE,
           entry,
         },
       ];

@@ -104,6 +104,7 @@ import {
   RESUME_INTERRUPTED_RUN_PROMPT,
   type CommentInboxItem,
   type InboxItem,
+  interruptedRunKey,
   type InterruptedRunItem,
   type UnreadInboxItem,
 } from "@/lib/inbox";
@@ -175,7 +176,7 @@ const INTERRUPTED_RUN_DETAIL =
 const INTERRUPTED_RUN_HOST_OFFLINE_DETAIL =
   "The host disconnected while the agent was working, so the run stopped before it finished. The host is still offline; resume once it reconnects.";
 
-/** Per-session Resume state; absent means idle. `retryStableId` lets a retry dedupe. */
+/** Per-interruption Resume state; absent means idle. `retryStableId` lets a retry dedupe. */
 type ResumeStatus =
   { state: "sending" } | { state: "failed"; message: string; retryStableId: string };
 
@@ -445,7 +446,7 @@ export function InboxPage() {
   );
   // A run whose Resume is sending stays: a failed send hands it back.
   const interruptedToDismiss = visibleInterrupted.filter(
-    ({ row }) => resumeStatuses[row.id]?.state !== "sending",
+    (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
   );
   // Outside the advisor tab the server's unread total covers what the tab
   // lists, so it also counts unread suggestions past the loaded pages.
@@ -614,19 +615,20 @@ export function InboxPage() {
   };
   /** Hide this interruption; a later one shows again. The session counts as read. */
   const dismissInterruptedRun = (item: InterruptedRunItem) => {
-    setResumeStatuses(({ [item.row.id]: _status, ...rest }) => rest);
+    setResumeStatuses(({ [interruptedRunKey(item)]: _status, ...rest }) => rest);
     interruptedRuns.dismiss(item);
     markConversationRead(item.row.id, item.row.updated_at);
   };
   const resumeInterruptedRun = (item: InterruptedRunItem) => {
     const sessionId = item.row.id;
-    const previous = resumeStatuses[sessionId];
+    const statusKey = interruptedRunKey(item);
+    const previous = resumeStatuses[statusKey];
     if (previous?.state === "sending") return;
     // An untouched retry reuses the failed id, so a send that did land runs once.
     const stableId =
       previous?.state === "failed" ? previous.retryStableId : randomUUID().replace(/-/g, "");
     const title = conversationDisplayLabel(item.row);
-    setResumeStatuses((prev) => ({ ...prev, [sessionId]: { state: "sending" } }));
+    setResumeStatuses((prev) => ({ ...prev, [statusKey]: { state: "sending" } }));
     void postEvent(
       sessionId,
       {
@@ -644,7 +646,7 @@ export function InboxPage() {
         if (result.denied) {
           setResumeStatuses((prev) => ({
             ...prev,
-            [sessionId]: {
+            [statusKey]: {
               state: "failed",
               message: "A policy blocked this message.",
               retryStableId: stableId,
@@ -665,7 +667,7 @@ export function InboxPage() {
             : describeSendFailure(error).message;
         setResumeStatuses((prev) => ({
           ...prev,
-          [sessionId]: { state: "failed", message, retryStableId: stableId },
+          [statusKey]: { state: "failed", message, retryStableId: stableId },
         }));
       },
     );
@@ -840,7 +842,7 @@ export function InboxPage() {
     if (entry.kind === "interrupted") {
       const { item } = entry;
       const sessionId = item.row.id;
-      const resumeStatus = resumeStatuses[sessionId];
+      const resumeStatus = resumeStatuses[interruptedRunKey(item)];
       const resuming = resumeStatus?.state === "sending";
       // The server refuses user messages below edit access.
       const canResume = isEditorLevel(item.row.permission_level);
@@ -1423,6 +1425,7 @@ export function InboxPage() {
           taskDetailsEnabled={taskDetailsEnabled}
           replySending={(sessionId) => replyStatuses[sessionId]?.state === "sending"}
           canReply={canReplyTo}
+          resumeSending={(item) => resumeStatuses[interruptedRunKey(item)]?.state === "sending"}
           handlers={{
             chooseFilter,
             navigate,
