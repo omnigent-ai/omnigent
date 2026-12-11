@@ -13,9 +13,9 @@ from fastapi import FastAPI
 
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.scheduled import session_triggers
+from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.conftest import ControllableMockClient
 from tests.server.integration import test_scheduled_tasks_routes as routes_tests
 from tests.server.integration.test_scheduled_tasks_routes import (
@@ -71,31 +71,28 @@ async def test_create_a_session_triggered_automation(client: httpx.AsyncClient) 
     created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
     assert created.status_code == 200, created.text
     task = created.json()
-    assert task["rrule"] is None
-    assert task["next_run_at"] is None
+    # It keeps a rule for servers that can't read the trigger; this one skips it.
+    assert task["rrule"] == EVENT_TRIGGER_RULE
+    assert task["next_run_at"] is not None
     # Stored normalized: events sorted, defaults filled in.
     assert task["trigger_config"] == {
         "provider": "omnigent",
         "events": ["session.created", "turn.completed"],
         "include_own_sessions": False,
     }
-    listed = (await client.get("/v1/scheduled-tasks?event_triggers=1", headers=_headers())).json()[
+    listed = (await client.get("/v1/scheduled-tasks", headers=_headers())).json()[
         "scheduled_tasks"
     ]
     assert [t["trigger_config"] for t in listed] == [task["trigger_config"]]
-    url = f"/v1/scheduled-tasks/{task['id']}"
-    assert (await client.get(f"{url}?event_triggers=1", headers=_headers())).status_code == 200
-    # Clients that predate event triggers expect a rule on every task, so they don't see it.
-    older = (await client.get("/v1/scheduled-tasks", headers=_headers())).json()
-    assert older["scheduled_tasks"] == []
-    assert (await client.get(url, headers=_headers())).status_code == 404
+    fetched = await client.get(f"/v1/scheduled-tasks/{task['id']}", headers=_headers())
+    assert fetched.json()["trigger_config"] == task["trigger_config"]
 
 
 @pytest.mark.parametrize(
     ("body", "status", "message"),
     [
-        (_create_body(trigger_config=_TRIGGER), 422, "exactly one of rrule"),
-        ({k: v for k, v in _create_body().items() if k != "rrule"}, 422, "exactly one of rrule"),
+        (_create_body(trigger_config=_TRIGGER), 422, "takes no rrule"),
+        ({k: v for k, v in _create_body().items() if k != "rrule"}, 422, "needs an rrule"),
         (_trigger_body(trigger_config={"provider": "jira", "events": []}), 400, "provider"),
         (
             _trigger_body(trigger_config={"provider": "omnigent", "events": ["turn.started"]}),
@@ -109,8 +106,20 @@ async def test_create_a_session_triggered_automation(client: httpx.AsyncClient) 
             400,
             "invalid trigger_config: x",
         ),
+        (
+            _trigger_body(
+                trigger_config={
+                    "provider": "omnigent",
+                    "events": ["turn.failed"],
+                    "session_ids": [uuid.uuid4().hex for _ in range(128)],
+                    "muted_session_ids": [uuid.uuid4().hex for _ in range(256)],
+                }
+            ),
+            400,
+            "larger than",
+        ),
     ],
-    ids=["both", "neither", "provider", "event-type", "unknown-field"],
+    ids=["both", "neither", "provider", "event-type", "unknown-field", "too-large"],
 )
 async def test_create_rejects_invalid_triggers(
     client: httpx.AsyncClient, body: dict[str, object], status: int, message: str
@@ -126,7 +135,7 @@ async def test_create_rejects_invalid_triggers(
 async def test_event_triggers_need_the_scheduler_and_the_feature(
     client: httpx.AsyncClient,
 ) -> None:
-    # Older servers would pause event tasks, so the feature stays off until all have it.
+    # Only the database scheduler claims event runs, and the feature gates it live.
     info = (await client.get("/v1/info", headers=_headers())).json()
     assert info["scheduled_task_session_triggers"] is False
     response = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
@@ -137,26 +146,27 @@ async def test_event_triggers_need_the_scheduler_and_the_feature(
 async def test_patch_switches_between_schedule_and_events(client: httpx.AsyncClient) -> None:
     created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
     url = f"/v1/scheduled-tasks/{created.json()['id']}"
-    # Removing the trigger without a schedule to fall back on is refused.
-    refused = await client.patch(url, json={"trigger_config": None}, headers=_headers())
-    assert refused.status_code == 400, refused.text
-    scheduled = await client.patch(url, json={"rrule": "FREQ=DAILY"}, headers=_headers())
+    # A rule alone, or removing the trigger without one, is refused.
+    for body in ({"rrule": "FREQ=DAILY"}, {"trigger_config": None}):
+        refused = await client.patch(url, json=body, headers=_headers())
+        assert refused.status_code == 400, refused.text
+    scheduled = await client.patch(
+        url, json={"rrule": "FREQ=DAILY", "trigger_config": None}, headers=_headers()
+    )
     assert scheduled.status_code == 200, scheduled.text
     assert (scheduled.json()["rrule"], scheduled.json()["trigger_config"]) == ("FREQ=DAILY", None)
-    assert scheduled.json()["next_run_at"] is not None
     evented = await client.patch(
         url,
         json={"trigger_config": {"provider": "omnigent", "events": ["turn.failed"]}},
         headers=_headers(),
     )
     assert evented.status_code == 200, evented.text
-    assert evented.json()["rrule"] is None
+    assert evented.json()["rrule"] == EVENT_TRIGGER_RULE
     assert evented.json()["trigger_config"]["events"] == ["turn.failed"]
-    assert evented.json()["next_run_at"] is None
     both = await client.patch(
         url, json={"rrule": "FREQ=DAILY", "trigger_config": _TRIGGER}, headers=_headers()
     )
-    assert both.status_code == 422, both.text
+    assert both.status_code == 400, both.text
 
 
 async def test_a_session_event_shows_as_a_pending_run(
@@ -173,8 +183,8 @@ async def test_a_session_event_shows_as_a_pending_run(
     runs = (await client.get(f"/v1/scheduled-tasks/{task_id}/runs", headers=_headers())).json()
     [run] = runs["runs"]
     assert run["status"] == "scheduled"
-    [event] = run["event"]["events"]
-    assert (event["type"], event["session_id"]) == ("turn.completed", conv.id)
+    # The run carries no event payload; its prompt lists the event when it fires.
+    assert "event" not in run
 
 
 async def test_a_sandbox_session_trigger_must_continue_one_session(
@@ -226,33 +236,6 @@ async def test_a_failed_reader_lookup_does_not_stop_a_session_delete(
     assert sent == []
     runs = (await client.get(f"/v1/scheduled-tasks/{task_id}/runs", headers=_headers())).json()
     assert runs["runs"] == []
-
-
-async def test_the_inbox_lists_an_event_automations_failure_only_to_opted_in_clients(
-    client: httpx.AsyncClient, db_uri: str
-) -> None:
-    created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
-    task_id = created.json()["id"]
-    run_id = uuid.uuid4().hex
-    SqlAlchemyScheduledTaskStore(db_uri).create_run(
-        run_id=run_id,
-        scheduled_task_id=task_id,
-        status="failed",
-        scheduled_at=100,
-        finished_at=101,
-        error_code="host_offline",
-    )
-    # An older client opens an Inbox item's task, which it would get as 404.
-    older = await client.get("/v1/scheduled-tasks/inbox", headers=_headers())
-    assert older.status_code == 200, older.text
-    assert older.json()["data"] == []
-    current = await client.get("/v1/scheduled-tasks/inbox?event_triggers=1", headers=_headers())
-    assert [(item["task_id"], item["run_id"]) for item in current.json()["data"]] == [
-        (task_id, run_id)
-    ]
-    url = f"/v1/scheduled-tasks/{task_id}"
-    assert (await client.get(url, headers=_headers())).status_code == 404
-    assert (await client.get(f"{url}?event_triggers=1", headers=_headers())).status_code == 200
 
 
 async def test_continued_session_can_edit_only_its_own_omnigent_trigger_subscription(

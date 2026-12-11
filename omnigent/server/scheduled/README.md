@@ -513,33 +513,32 @@ wrong:
 
 ## Event triggers
 
-A task with a `trigger_config` runs on events instead of a schedule. It has no
-`rrule` and no `next_run_at`, and `trigger_provider` holds the provider its
-trigger names. `ix_scheduled_tasks_trigger` on `(state, trigger_provider,
-next_run_at, workspace_id, id)` finds a workspace's active tasks for one provider
-by equality, and lets the search for scheduled tasks without a next run time
-skip event-triggered ones. The scheduler never lists such a task as due or fills
-in its next run time, and legacy timers never arm it. The JSON names a `provider`;
-each provider validates its own shape. An event records a `scheduled` run with
-the event's IDs in the run's `event` column, keyed `event:<provider>:<occurrence>`
-in `trigger_key`. Every accepted occurrence also gets a row in
-`scheduled_task_event_receipts`, unique per task, so a repeated event records
-nothing, including one that joined another event's run. Receipts older than 7
-days are removed a few at a time as new events arrive, and with the task's
-history when it is deleted. The host owner claims a pending run
-on a later poll like a Run now request, and the run sends the task's prompt
-followed by the events as JSON lines. A run whose task was paused, or lost its
-trigger, before the claim is recorded as `skipped` (`trigger_inactive`).
+A task with a `trigger_config` runs on events. It keeps an `rrule`
+(`EVENT_TRIGGER_RULE`, weekly) for servers that cannot read the trigger, which
+run it on that rule; this server computes its next run as usual but passes over
+each due occurrence without a run (`skip_scheduled_occurrence`), and legacy
+timers never arm it. `trigger_provider` holds the provider the trigger names;
+`ix_scheduled_tasks_trigger` on `(workspace_id, trigger_provider, state, id)`
+pages a workspace's active tasks for one provider. The JSON names a `provider`;
+each provider validates its own shape, and its encoded size is capped at 12,000
+characters (a larger one is a 400).
 
-Lists and reads return event-triggered tasks only to clients that pass
-`event_triggers=1`, since clients loaded before them expect every task to have
-a rule. Event triggers need the database scheduler and the `session_triggers` feature;
+Each matching event records one `scheduled` run keyed
+`event:<provider>:<occurrence>` in `trigger_key`. The run stores nothing else
+about the event: the key names it, and runs are unique per key, so a repeated
+event records nothing. The host owner claims the run on a later poll like a Run
+now request (within `poll_seconds`, 15 s by default). When it fires,
+`render_event_prompt` rebuilds the event from the key, a retry's from the key it
+retries, and appends it to the task's prompt as a JSON line, with details the
+owner can read then. A run whose task was paused, or lost its trigger, before
+the claim is recorded as `skipped` (`trigger_inactive`); one claimed while the
+`session_triggers` feature is off is skipped as `session_triggers_off`.
+
+Event triggers need the database scheduler and the `session_triggers` feature;
 the API rejects them otherwise and advertises `scheduled_task_session_triggers`
-when it accepts them. Turn the feature on only once no server older than this
-change runs against the database: an older server reads a task with no `rrule`
-as an invalid schedule and pauses it. A rollback to such a server needs the
-event-triggered tasks deleted first, and the migration's downgrade refuses
-until they are.
+when it accepts them. Older servers, and clients loaded before event triggers,
+see an ordinary weekly automation. Rolling back the schema needs no data change:
+event-triggered tasks then run on their rule.
 
 ### Session triggers
 
@@ -566,10 +565,11 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   maps its kind, and records a run for each matching task whose owner can read
   the project (`project_level`). A ticket event written by the task's own
   continued session is ignored unless `include_own_sessions` is set.
-- At fire time `render_event_prompt` adds display metadata the owner can read
-  then (session title, live status, the last error or the pending question, a
-  ticket's title, stage, assignee and `needs-human` label). The stored `event`
-  stays IDs only.
+- At fire time `render_event_prompt` adds what the owner can read then: a
+  session's title, live status, agent, project, parent, and the last error or
+  the pending question; a ticket's title, stage, assignee, `needs-human` label,
+  and who wrote the event and what it changed or asked. A session or project the
+  owner cannot read is listed by ID only.
 
 - The server queues each event where it happens; one background worker matches
   it and records runs, so matching and recording happen off the request path
@@ -586,18 +586,14 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   checked through its root.
 - By default a task ignores the sessions it created or continues, and their
   sub-agents, so its own turns cannot trigger it again.
-- A task starts a new run only while its receipts show fewer than 10 accepted
-  events in the last minute; an event that would start a run past that is
-  dropped, and one `skipped` run (`rate_limited`) per minute records the drop.
-  Events that join a waiting run are always accepted and count toward the 10.
-- A task that continues one session adds new events to the run its
-  `pending_event_run_id` names while that run waits for a claim, instead of
-  recording another (up to 20 listed, the rest counted, and the
-  document kept under the column's size). The
-  scheduler holds that run while the session is running or waiting on an
-  approval, for at most 10 minutes, so a busy session gets one prompt.
-- A run's event carries IDs and metadata (session, response, elicitation or
-  comment ID, agent, project, parent session), never titles or text.
+- A task records a run only while it has fewer than 10 event runs from the last
+  minute (read from the task's newest runs through the scheduled-at index); an
+  event past that is dropped, and one `skipped` run (`rate_limited`) per minute
+  records the drop.
+- A task that continues one session sends each event's run into that session
+  as it is claimed, also while the session is busy: a native CLI holds the
+  message until its turn ends, and other harnesses take it into the running
+  turn. Nothing batches events on the server.
 
 ## Run states and interruptions
 

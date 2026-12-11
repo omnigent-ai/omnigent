@@ -52,10 +52,12 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
 # the session, another session got there first, or the task changed under the run.
 AdoptOutcome = Literal["adopted", "taken", "stale"]
 
-# How :meth:`ScheduledTaskStore.record_event_run` resolved: a new pending run, the
-# event added to the task's unclaimed pending run, an occurrence already recorded,
-# the task's per-minute cap reached, or a task no longer active with that trigger.
-EventRunOutcome = Literal["recorded", "coalesced", "duplicate", "rate_limited", "inactive"]
+# How :meth:`ScheduledTaskStore.record_event_run` resolved: a new pending run, an
+# occurrence already recorded, the task's per-minute cap reached, or a task no longer
+# active with that trigger.
+EventRunOutcome = Literal["recorded", "duplicate", "rate_limited", "inactive"]
+# Encoded trigger configs stay well below their column's 16,383 stored bytes once sealed.
+MAX_TRIGGER_CONFIG_CHARS = 12_000
 
 
 @dataclass(frozen=True)
@@ -144,7 +146,7 @@ class ScheduledTaskStore(ABC):
         scheduled_task_id: str,
         name: str,
         prompt: str,
-        rrule: str | None,
+        rrule: str,
         user_id: str | None,
         agent_id: str,
         timezone: str,
@@ -180,9 +182,8 @@ class ScheduledTaskStore(ABC):
             :meth:`allocate_scheduled_task_id`.
         :param name: Human-readable task name.
         :param prompt: The instruction dispatched to the agent on each firing.
-        :param rrule: The RFC 5545 recurrence rule for the recurring trigger,
-            e.g. ``"FREQ=DAILY;BYHOUR=9;BYMINUTE=0"``; ``None`` when
-            ``trigger_config`` is set.
+        :param rrule: The required RFC 5545 recurrence rule for the recurring
+            trigger, e.g. ``"FREQ=DAILY;BYHOUR=9;BYMINUTE=0"``.
         :param user_id: User the spawned session's ``LEVEL_OWNER`` grant
             is written for; ``None`` in single-user mode.
         :param agent_id: The agent bound to this task.
@@ -219,8 +220,8 @@ class ScheduledTaskStore(ABC):
             once a schedule has no remaining occurrences.
         :param delegation_ref: Names the authorization grant a deployment uses to
             act as the owner when the task fires; never a credential.
-        :param trigger_config: The event trigger the task runs on instead of a
-            schedule, already validated by its provider.
+        :param trigger_config: The event trigger the task runs on, already
+            validated by its provider. Servers that read it skip the task's rule.
         :param first_run_at: Epoch seconds the first run must fall at, checked
             against the schedule computed from the task's recorded creation timestamp, in
             the same write. ``None`` skips the check. A timer requires it and saves it as
@@ -291,18 +292,15 @@ class ScheduledTaskStore(ABC):
         check_generation: bool = False,
         after: tuple[int, str] | None = None,
         limit: int = 50,
-        include_event_triggered: bool = True,
         exclude_agent_ids: frozenset[str] = frozenset(),
     ) -> tuple[builtins.list[AutomationFailure], tuple[int, str] | None]:
         """Page owned tasks and return their latest failures without a session.
 
-        The cursor advances over examined tasks, including healthy/deleted tasks
-        and, without ``include_event_triggered``, event-triggered ones, so an
-        empty page can still have a continuation. Legacy stores return empty.
+        The cursor advances over examined tasks, including healthy/deleted tasks,
+        so an empty page can still have a continuation. Legacy stores return empty.
         Tasks bound to ``exclude_agent_ids`` are left out.
         """
-        del owner_user_id, generation, check_generation, after, limit
-        del include_event_triggered, exclude_agent_ids
+        del owner_user_id, generation, check_generation, after, limit, exclude_agent_ids
         return [], None
 
     def list_for_agent(
@@ -389,8 +387,8 @@ class ScheduledTaskStore(ABC):
 
         Passing ``rrule`` updates the recurring trigger; ``None``
         leaves it unchanged. Passing a ``trigger_config`` makes the task event
-        triggered and clears its rule; an explicit ``None`` removes the trigger,
-        so switching back to a schedule passes ``rrule`` with it. ``mcp_services``
+        triggered; an explicit ``None`` removes the trigger, so the task runs on
+        its rule again. ``mcp_services``
         replaces the task's MCP services (an empty tuple clears them); ``None``
         leaves them unchanged.
 
@@ -514,34 +512,28 @@ class ScheduledTaskStore(ABC):
         now: int,
         trigger_key: str,
         host_id: str | None,
-        event: dict[str, Any],
-        coalesce: bool,
         max_runs_per_minute: int,
     ) -> EventRunOutcome:
         """Record a pending run for one provider event, under the task lock.
 
         The run waits for the host owner's scheduler to claim it, like a Run now
-        request. ``trigger_key`` is the event's occurrence key; every accepted
-        occurrence keeps a receipt, so a redelivered event is a ``"duplicate"``,
-        also after the run it joined was claimed. With ``coalesce``, an event for
-        a task whose latest event run still waits for a claim is added to that run
-        instead. Once the task has accepted ``max_runs_per_minute`` events in the
-        last minute, a further event that would start a run is dropped as
-        ``"rate_limited"``, and one ``skipped`` run per minute records that. A task
-        no longer active, or whose trigger or continued session changed since
-        *task* was read, records nothing.
+        request. ``trigger_key`` is the event's occurrence key, which also names
+        the event, so the run stores no other event data. Runs are unique per key,
+        so a redelivered event is a ``"duplicate"``. Once the task has
+        ``max_runs_per_minute`` runs from the last minute, a further event is
+        dropped as ``"rate_limited"``, and one ``skipped`` run per minute records
+        that. A task no longer active, or whose trigger or continued session
+        changed since *task* was read, records nothing.
 
         :param task: The matched task, as listed.
         :param now: Unix epoch seconds the event is recorded at.
         :param trigger_key: The event's occurrence key.
         :param host_id: The run's host, as for any occurrence of the task.
-        :param event: The event's JSON description, with IDs and metadata only.
-        :param coalesce: Whether a pending run of this task can take the event.
-        :param max_runs_per_minute: The task's per-minute cap on accepted events.
+        :param max_runs_per_minute: The task's per-minute cap on runs.
         :returns: How the event was recorded. Stores without event triggers
             return ``"inactive"``.
         """
-        del task, now, trigger_key, host_id, event, coalesce, max_runs_per_minute
+        del task, now, trigger_key, host_id, max_runs_per_minute
         return "inactive"
 
     def get_default_timezone(self, user_id: str | None) -> str | None:

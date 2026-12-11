@@ -69,15 +69,16 @@ class ScheduledTask:
     A scheduled task persisted in the ``scheduled_tasks`` table.
 
     A task runs on a recurring ``rrule``, or on events when it has a
-    ``trigger_config``.
+    ``trigger_config``. An event-triggered task keeps a rule too: servers that
+    read ``trigger_config`` skip its occurrences, and older ones still run them.
 
     :param id: Primary key from the store's allocator; by default a bare 32-char hex UUID.
     :param workspace_id: Tenant partition key that owns this row.
     :param name: Human-readable task name, e.g. ``"nightly triage"``.
     :param prompt: The instruction dispatched to the agent on each firing.
-    :param rrule: The RFC 5545 recurrence rule for the recurring trigger,
-        e.g. ``"FREQ=DAILY;BYHOUR=9;BYMINUTE=0"``, evaluated in ``timezone``.
-        ``None`` for an event-triggered task.
+    :param rrule: The required RFC 5545 recurrence rule for the recurring
+        trigger, e.g. ``"FREQ=DAILY;BYHOUR=9;BYMINUTE=0"``. Evaluated in
+        ``timezone``.
     :param user_id: User the spawned session's ``LEVEL_OWNER`` grant is
         written for, e.g. ``"alice@example.com"``. ``None`` in single-user mode.
     :param agent_id: The agent bound to this task, e.g. ``"ag_..."``.
@@ -152,7 +153,7 @@ class ScheduledTask:
     id: str
     name: str
     prompt: str
-    rrule: str | None
+    rrule: str
     user_id: str | None
     agent_id: str
     timezone: str
@@ -214,9 +215,6 @@ class ScheduledTaskRun:
     :param error_code: Short failure classification (e.g. ``"timeout"``,
         ``"rate_limited"``) for future retry logic; ``None`` unless
         ``status == "failed"``.
-    :param event: What an event-triggered run was recorded for, e.g.
-        ``{"events": [{"type": "turn.completed", "session_id": "..."}]}``, or
-        ``None`` for scheduled and Run now runs.
     :param prompt_dispatch: ``"not_started"`` from the claim until the run's
         prompt is about to leave its executor, then ``"started"``. ``None`` on a
         run that was never claimed, or was claimed by a release that doesn't
@@ -236,5 +234,4 @@ class ScheduledTaskRun:
     trigger_key: str | None = None
     host_id: str | None = None
     lease_expires_at: int | None = None
-    event: dict[str, Any] | None = None
     prompt_dispatch: str | None = None

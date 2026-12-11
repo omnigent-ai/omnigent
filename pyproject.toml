@@ -501,6 +501,7 @@ include = ["omnigent*"]
 "omnigent.resources.pi" = ["*.cjs"]
 "omnigent.resources.pi_native" = ["*.js", "*.cjs"]
 "omnigent.resources.pi_gateway" = ["*.js"]
+"omnigent.resources.chrome_browser" = ["*.mjs"]
 "omnigent.resources.scripts" = ["*.sh"]
 "omnigent.resources.skills" = ["*/SKILL.md", "*/references/*"]
 # include UI assets in build, plus the static API-only landing page served

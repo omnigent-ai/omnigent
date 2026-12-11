@@ -266,9 +266,7 @@ def create_comments_router(
             # client's Edit/Delete affordances key off ``created_by is None``.
             created_by=attribution_user(user_id),
         )
-        session_triggers.notify(
-            "comment.created", session_id, occurrence=comment.id, comment_id=comment.id
-        )
+        session_triggers.notify("comment.created", session_id, occurrence=comment.id)
         return asdict(comment)
 
     @router.get("/sessions/{session_id}/comments")

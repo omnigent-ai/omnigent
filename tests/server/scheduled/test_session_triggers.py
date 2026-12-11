@@ -7,6 +7,7 @@ IDs-only prompt a run sends.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -22,6 +23,8 @@ from omnigent.server.auth import (
 )
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.session_triggers import (
+    EVENT_TRIGGER_RULE,
+    event_from_trigger_key,
     parse_session_trigger,
     render_event_prompt,
 )
@@ -52,7 +55,7 @@ class _Stores:
             uuid.uuid4().hex,
             "watcher",
             "Review the session.",
-            None,
+            EVENT_TRIGGER_RULE,
             owner,
             AGENT,
             "UTC",
@@ -72,8 +75,13 @@ class _Stores:
         return conv
 
     def events(self, task: ScheduledTask) -> list[dict[str, Any]]:
+        """The events the task's runs were recorded for, oldest first."""
         runs, _ = self.tasks.list_runs(task.id)
-        return [event for run in runs for event in (run.event or {}).get("events", [])]
+        return [
+            event
+            for run in sorted(runs, key=lambda run: run.scheduled_at)
+            if (event := event_from_trigger_key(run.trigger_key)) is not None
+        ]
 
 
 @pytest.fixture()
@@ -92,24 +100,17 @@ def _notify(event_type: str, session_id: str, **kwargs: Any) -> None:
     future.result(timeout=10)
 
 
-def test_a_matching_event_records_a_pending_run_with_ids_only(stores: _Stores) -> None:
+def test_a_matching_event_records_one_pending_run_named_by_its_key(stores: _Stores) -> None:
     task = stores.task()
     conv = stores.session(title="Secret plans")
-    _notify("turn.completed", conv.id, occurrence="resp_1", response_id="resp_1")
-    _notify("turn.completed", conv.id, occurrence="resp_1", response_id="resp_1")
+    _notify("turn.completed", conv.id, occurrence="resp_1")
+    _notify("turn.completed", conv.id, occurrence="resp_1")
     _notify("session.renamed", conv.id)
-    [event] = stores.events(task)
-    assert event == {
-        "provider": "omnigent",
-        "type": "turn.completed",
-        "session_id": conv.id,
-        "response_id": "resp_1",
-        "agent_id": AGENT,
-        "occurred_at": event["occurred_at"],
-        "key": f"event:omnigent:{conv.id}:turn.completed:resp_1",
-    }
     [pending] = stores.tasks.list_pending_runs()
+    # The key names the event; the run stores nothing else about it.
+    assert pending.trigger_key == f"event:omnigent:{conv.id}:turn.completed:resp_1"
     assert pending.host_id == task.host_id
+    assert stores.events(task) == [{"type": "turn.completed", "session_id": conv.id}]
 
 
 def test_filters_narrow_the_sessions_that_fire(stores: _Stores) -> None:
@@ -162,15 +163,6 @@ def test_events_without_an_occurrence_never_collide(
     _notify("session.renamed", conv.id)
     _notify("session.renamed", conv.id)
     assert [e["type"] for e in stores.events(task)] == ["session.renamed"] * 2
-
-
-def test_long_ids_reach_the_run_as_hashes(stores: _Stores) -> None:
-    task = stores.task()
-    conv = stores.session()
-    _notify("turn.completed", conv.id, occurrence="r" * 400, response_id="r" * 400)
-    [event] = stores.events(task)
-    assert event["response_id"].startswith("sha256:")
-    assert len(event["response_id"]) == len("sha256:") + 64
 
 
 def test_a_full_queue_drops_new_events(monkeypatch: pytest.MonkeyPatch, stores: _Stores) -> None:
@@ -233,10 +225,6 @@ def test_only_sessions_the_owner_holds_a_grant_on_fire(stores: _Stores) -> None:
         _notify("turn.completed", conv.id, occurrence="r")
     # A sub-agent is read through its root session's grants.
     assert {e["session_id"] for e in stores.events(task)} == {shared.id, child.id}
-    assert (
-        next(e for e in stores.events(task) if e["session_id"] == child.id)["parent_session_id"]
-        == shared.id
-    )
 
 
 @pytest.mark.parametrize("event_type", ["turn.completed", "session.deleted"])
@@ -290,31 +278,32 @@ def test_parse_rejects_other_providers_and_bad_configs() -> None:
     assert config is not None and config.events == ["turn.completed", "turn.failed"]
 
 
-def test_the_prompt_lists_events_after_the_task_prompt() -> None:
-    assert render_event_prompt("Review.", None) == "Review."
-    events = {
-        "events": [
-            {"type": "turn.completed", "session_id": "s1", "key": "event:omnigent:s1"},
-            {"type": "turn.failed", "session_id": "s2", "key": "event:omnigent:s2"},
-        ],
-        "omitted": 3,
-    }
-    rendered = render_event_prompt("Review.\n", events)
+def test_the_prompt_lists_the_event_its_key_names() -> None:
+    assert render_event_prompt("Review.", None, owner_user_id=None) == "Review."
+    assert render_event_prompt("Review.", "schedule:1", owner_user_id=None) == "Review."
+    rendered = render_event_prompt(
+        "Review.\n", "event:omnigent:s1:input.requested:el_1", owner_user_id=None
+    )
     assert rendered == (
         "Review.\n\n<omnigent-trigger-events>\n"
-        "This run was started by the following Omnigent events.\n"
-        '{"session_id": "s1", "type": "turn.completed"}\n'
-        '{"session_id": "s2", "type": "turn.failed"}\n'
-        "(and 3 more events, not listed)\n"
-        "</omnigent-trigger-events>"
-    )
-    # Every event too large to list: the run still says that events started it.
-    assert render_event_prompt("Review.", {"events": [], "omitted": 1}) == (
-        "Review.\n\n<omnigent-trigger-events>\n"
         "This run was started by the following Omnigent event.\n"
-        "(1 event, too large to list)\n"
+        '{"elicitation_id": "el_1", "provider": "omnigent", "session_id": "s1", '
+        '"type": "input.requested"}\n'
         "</omnigent-trigger-events>"
     )
+    # A retry names the event of the run it retries.
+    assert event_from_trigger_key("retry:2:event:omnigent:s1:turn.failed:resp_1") == {
+        "type": "turn.failed",
+        "session_id": "s1",
+    }
+    assert event_from_trigger_key("event:omnigent:ticket:p1:t1:7:ticket.ask") == {
+        "type": "ticket.ask",
+        "project_id": "p1",
+        "ticket_id": "t1",
+        "position": 7,
+    }
+    assert event_from_trigger_key("event:omnigent:s1:not.an.event:x") is None
+    assert event_from_trigger_key("event:other:s1:turn.completed:x") is None
 
 
 def test_status_edges_report_turn_ends_with_their_response(
@@ -381,28 +370,16 @@ def test_status_edges_report_turn_ends_with_their_response(
         session, "idle", response_id="resp_4", turn_completed=True, reports_turn_end=True
     )
     assert seen == [
-        ("turn.completed", session, {"occurrence": "resp_0", "response_id": "resp_0"}),
-        ("turn.completed", session, {"occurrence": "resp_1", "response_id": "resp_1"}),
-        (
-            "turn.failed",
-            session,
-            {"occurrence": None, "response_id": None, "error_code": "runner_error"},
-        ),
-        ("turn.failed", session, {"occurrence": None, "response_id": None, "error_code": None}),
-        (
-            "turn.failed",
-            session,
-            {"occurrence": "resp_6", "response_id": "resp_6", "error_code": None},
-        ),
-        ("turn.completed", session, {"occurrence": "resp_5", "response_id": "resp_5"}),
-        ("turn.completed", session, {"occurrence": "resp_5", "response_id": "resp_5"}),
+        ("turn.completed", session, {"occurrence": "resp_0"}),
+        ("turn.completed", session, {"occurrence": "resp_1"}),
+        ("turn.failed", session, {"occurrence": None}),
+        ("turn.failed", session, {"occurrence": None}),
+        ("turn.failed", session, {"occurrence": "resp_6"}),
+        ("turn.completed", session, {"occurrence": "resp_5"}),
+        ("turn.completed", session, {"occurrence": "resp_5"}),
         # The late failure carries no response of its own, so none is reported.
-        (
-            "turn.failed",
-            session,
-            {"occurrence": None, "response_id": None, "error_code": None},
-        ),
-        ("turn.completed", session, {"occurrence": "resp_4", "response_id": "resp_4"}),
+        ("turn.failed", session, {"occurrence": None}),
+        ("turn.completed", session, {"occurrence": "resp_4"}),
     ]
 
 
@@ -414,7 +391,7 @@ async def test_legacy_timers_never_arm_an_event_triggered_task() -> None:
         id=uuid.uuid4().hex,
         name="watcher",
         prompt="p",
-        rrule=None,
+        rrule=EVENT_TRIGGER_RULE,
         user_id=None,
         agent_id=AGENT,
         timezone="UTC",
@@ -428,49 +405,13 @@ async def test_legacy_timers_never_arm_an_event_triggered_task() -> None:
 def test_a_long_occurrence_is_hashed_into_the_key() -> None:
     from omnigent.server.scheduled.session_triggers import SessionEvent
 
-    event = SessionEvent(
-        type="turn.completed", session_id="s" * 32, occurrence="r" * 500, occurred_at=0
-    )
-    assert len(event.trigger_key) <= 256
-    assert (
-        event.trigger_key
-        == SessionEvent(
-            type="turn.completed", session_id="s" * 32, occurrence="r" * 500, occurred_at=1
-        ).trigger_key
-    )
-
-
-async def test_the_event_hold_checks_the_continued_sessions_activity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from types import SimpleNamespace
-
-    from omnigent.server.scheduled.fire import build_event_session_busy
-
-    task = SimpleNamespace(continues_session=True, session_id="conv_1")
-    activity: dict[str, Any] = {}
-    deps = SimpleNamespace(
-        scheduled_task_store=SimpleNamespace(get=lambda _id: task),
-        conversation_store=SimpleNamespace(get_session_activity=lambda ids: activity),
-    )
-    busy = build_event_session_busy(deps)  # type: ignore[arg-type]
-    run = SimpleNamespace(scheduled_task_id="st_1")
-
-    def session(**fields: Any) -> SimpleNamespace:
-        return SimpleNamespace(
-            **{"live_status": "idle", "runner_id": None, "pending_elicitation_count": 0, **fields}
-        )
-
-    assert await busy(run) is False  # no session recorded activity
-    activity["conv_1"] = session()
-    assert await busy(run) is False
-    activity["conv_1"] = session(live_status="running")
-    assert await busy(run) is True
-    # An idle native session waiting on an approval or a question is busy too.
-    activity["conv_1"] = session(runner_id="runner_1", pending_elicitation_count=1)
-    assert await busy(run) is True
-    task.continues_session = False
-    assert await busy(run) is False
+    event = SessionEvent(type="turn.completed", session_id="s" * 32, occurrence="r" * 500)
+    digest = hashlib.sha256(("r" * 500).encode()).hexdigest()
+    assert event.trigger_key == f"event:omnigent:{'s' * 32}:turn.completed:{digest}"
+    assert event_from_trigger_key(event.trigger_key) == {
+        "type": "turn.completed",
+        "session_id": "s" * 32,
+    }
 
 
 def test_a_mirrored_approval_is_reported_once_by_the_session_that_asked(
@@ -504,23 +445,10 @@ def test_a_mirrored_approval_is_reported_once_by_the_session_that_asked(
         "solo", {"type": "response.elicitation_resolved", "elicitation_id": "elic_2"}
     )
     assert seen == [
-        ("input.requested", "child", {"occurrence": "elic_1", "elicitation_id": "elic_1"}),
-        (
-            "input.resolved",
-            "child",
-            {
-                "occurrence": "elic_1",
-                "elicitation_id": "elic_1",
-                "action": "accept",
-                "reason": None,
-            },
-        ),
-        ("input.requested", "solo", {"occurrence": "elic_2", "elicitation_id": "elic_2"}),
-        (
-            "input.resolved",
-            "solo",
-            {"occurrence": "elic_2", "elicitation_id": "elic_2", "action": None, "reason": None},
-        ),
+        ("input.requested", "child", {"occurrence": "elic_1"}),
+        ("input.resolved", "child", {"occurrence": "elic_1"}),
+        ("input.requested", "solo", {"occurrence": "elic_2"}),
+        ("input.resolved", "solo", {"occurrence": "elic_2"}),
     ]
 
 
@@ -621,25 +549,29 @@ def test_render_event_prompt_enriches_owner_authorized_metadata(stores: _Stores)
     other = conversations.create_conversation(agent_id=agent_id, title="Secret other user")
     permissions.grant(ALICE, owned.id, LEVEL_OWNER)
     permissions.grant(BOB, other.id, LEVEL_OWNER)
-
-    rendered = render_event_prompt(
-        "Watch.",
-        {
-            "events": [
-                {"type": "turn.failed", "session_id": owned.id},
-                {"type": "turn.completed", "session_id": other.id},
-            ]
-        },
-        conversation_store=conversations,
-        permission_store=permissions,
-        owner_user_id=ALICE,
-        status_lookup=lambda sid: "failed" if sid == owned.id else "idle",
+    child = conversations.create_conversation(
+        agent_id=agent_id, parent_conversation_id=owned.id, kind="sub_agent"
     )
+
+    def render(session_id: str, event_type: str) -> str:
+        return render_event_prompt(
+            "Watch.",
+            f"event:omnigent:{session_id}:{event_type}:resp_1",
+            owner_user_id=ALICE,
+            status_lookup=lambda sid: "failed" if sid == owned.id else "idle",
+        )
+
+    rendered = render(owned.id, "turn.failed")
     assert '"title": "Build feature"' in rendered
     assert '"error": "runner exited 1"' in rendered
     assert '"status": "failed"' in rendered
-    # Session whose grant alice does not hold must not leak title or status.
+    assert f'"agent_id": "{agent_id}"' in rendered
+    # A sub-agent is read through its root's grant and names its parent.
+    assert f'"parent_session_id": "{owned.id}"' in render(child.id, "turn.completed")
+    # A session whose grant alice does not hold leaks no title, status or agent.
+    rendered = render(other.id, "turn.completed")
     assert "Secret other user" not in rendered
+    assert '"status"' not in rendered and agent_id not in rendered
 
 
 def test_factory_ticket_events_fire_matching_tasks_and_respect_project_access(
@@ -661,7 +593,7 @@ def test_factory_ticket_events_fire_matching_tasks_and_respect_project_access(
         uuid.uuid4().hex,
         "alice-watcher",
         "Watch tickets.",
-        None,
+        EVENT_TRIGGER_RULE,
         ALICE,
         uuid.uuid4().hex,
         "UTC",
@@ -677,7 +609,7 @@ def test_factory_ticket_events_fire_matching_tasks_and_respect_project_access(
         uuid.uuid4().hex,
         "bob-watcher",
         "Watch tickets.",
-        None,
+        EVENT_TRIGGER_RULE,
         BOB,
         uuid.uuid4().hex,
         "UTC",
@@ -731,10 +663,28 @@ def test_factory_ticket_events_fire_matching_tasks_and_respect_project_access(
         bob_runs, _ = tasks_store.list_runs(task_bob.id)
         assert len(alice_runs) == 1
         assert bob_runs == []
-        rendered = render_event_prompt("Watch tickets.", alice_runs[0].event, owner_user_id=ALICE)
+        assert (
+            alice_runs[0].trigger_key
+            == f"event:omnigent:ticket:{proj_id}:{ticket_id}:3:ticket.ask"
+        )
+        rendered = render_event_prompt(
+            "Watch tickets.", alice_runs[0].trigger_key, owner_user_id=ALICE
+        )
         assert '"type": "ticket.ask"' in rendered
         assert '"ticket_title": "Investigate flake"' in rendered
         assert '"needs_human": true' in rendered
+        assert '"ask_reason": "needs_decision"' in rendered
+        # Bob can't read the project, so his render names the ticket but nothing more.
+        assert "Investigate flake" not in render_event_prompt(
+            "Watch tickets.", alice_runs[0].trigger_key, owner_user_id=BOB
+        )
+        # An event the task's own session wrote doesn't wake it.
+        ask_event.position = 4
+        ask_event.actor = SimpleNamespace(session_id=orch_session)
+        fut = session_triggers.notify_ticket_change(TicketActivityChange(0, proj_id, ticket_id, 4))
+        assert fut is not None
+        fut.result(timeout=5)
+        assert len(tasks_store.list_runs(task_alice.id)[0]) == 1
     finally:
         session_triggers.configure(None)
         assert listeners == []

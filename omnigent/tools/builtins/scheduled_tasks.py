@@ -104,8 +104,8 @@ class SysScheduledTaskCreateTool(Tool):
         return (
             "Create an automation: a saved prompt that runs an agent session on a "
             "recurring schedule (rrule) or on Omnigent events (trigger_config). "
-            "Provide the agent to run, the prompt to send it, and exactly one of "
-            "rrule or trigger_config. The workspace is optional: a connected-host "
+            "Provide the agent to run, the prompt to send it, and either an rrule "
+            "or a trigger_config. The workspace is optional: a connected-host "
             "directory (defaulting to its home), or a repository URL for "
             "managed_sandbox (defaulting to the provider's repository). With "
             "connected_host, optionally pin a host and/or a workspace on it; with no "
@@ -139,9 +139,10 @@ class SysScheduledTaskCreateTool(Tool):
                         "trigger_config": {
                             "type": "object",
                             "description": (
-                                "Event trigger config in place of rrule (pass exactly one of "
-                                "rrule or trigger_config). For Omnigent session and Factory "
-                                "events, pass {'provider': 'omnigent', 'events': [...]} with "
+                                "Event trigger config in place of rrule; each matching event "
+                                "starts one run whose prompt lists the event. For Omnigent "
+                                "session and Factory events, pass "
+                                "{'provider': 'omnigent', 'events': [...]} with "
                                 "optional filters: agent_id, agent_ids, project_id, project_ids, "
                                 "session_ids, created_by_session_id, labels, title_contains, "
                                 "muted_session_ids, include_own_sessions. Events: "

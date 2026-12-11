@@ -152,6 +152,7 @@ from omnigent.server.scheduled.schedule import (
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
+    is_event_trigger_key,
     is_trigger_automation,
     joins_session_sandbox,
     manual_session_id,
@@ -160,7 +161,6 @@ from omnigent.server.scheduled.schedule import (
     task_timezone,
     timer_origin,
 )
-from omnigent.server.scheduled.session_triggers import render_event_prompt
 from omnigent.server.scheduled.source_session import (
     SourceCopyIncompleteError,
     SourceHistoryUnsupportedError,
@@ -628,8 +628,6 @@ def build_on_missed(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[
     from omnigent.server.scheduled.rrule import get_next_fire_time
 
     async def on_missed(task: ScheduledTask, observed_at: int) -> None:
-        if task.rrule is None:
-            return
         with workspace_scope(task.workspace_id):
             store = deps.scheduled_task_store
             current = await asyncio.to_thread(store.get, task.id)
@@ -798,37 +796,6 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
         return min(until, backstop) if backstop > now else None
 
     return busy_until
-
-
-def build_event_session_busy(
-    deps: FireDeps,
-) -> Callable[[ScheduledTaskRun], Awaitable[bool]]:
-    """Build the persistent scheduler's check that holds an event run for a busy session.
-
-    Only a task that continues a recorded session waits, while that session shows as
-    running or has an approval or question pending, so the events that arrive
-    meanwhile join the waiting run and reach the session as one prompt.
-    """
-
-    async def event_session_busy(run: ScheduledTaskRun) -> bool:
-        from omnigent.server.routes._sessions.helpers import _session_status_from_cache
-
-        task = await asyncio.to_thread(deps.scheduled_task_store.get, run.scheduled_task_id)
-        if task is None or not task.continues_session:
-            return False
-        session_id = task.session_id
-        assert session_id is not None
-        activity = await asyncio.to_thread(
-            deps.conversation_store.get_session_activity, [session_id]
-        )
-        session = activity.get(session_id)
-        if session is None:
-            return False
-        if _session_status_from_cache(session_id, session.live_status) == "running":
-            return True
-        return session.runner_id is not None and bool(session.pending_elicitation_count)
-
-    return event_session_busy
 
 
 def build_run_now(
@@ -1068,7 +1035,7 @@ async def _run_fire_for_task(
 
     if (
         task.continues_session
-        and (task.rrule is None or not is_one_time_rule(task.rrule))
+        and not is_one_time_rule(task.rrule)
         and authorized_session_id is None
     ):
         # A one-time task, such as a reminder, belongs to its session: with the
@@ -1672,11 +1639,7 @@ _ONE_TIME_HINT = "it has no later run; set a new reminder or create a new automa
 
 def _recovery_hint(task: ScheduledTask) -> str:
     """What the owner can do about a continued run that failed."""
-    return (
-        _ONE_TIME_HINT
-        if task.rrule is not None and is_one_time_rule(task.rrule)
-        else _NEW_SESSION_HINT
-    )
+    return _ONE_TIME_HINT if is_one_time_rule(task.rrule) else _NEW_SESSION_HINT
 
 
 UNATTENDED_PERMISSION_ERROR_CODE = "permission_mode_not_allowed"
@@ -4067,19 +4030,6 @@ class ClaimedRunExecutor:
 
     async def fire(self, task: ScheduledTask, lease: StartupLease) -> None:
         """``on_fire``: start the claimed run and record its startup outcome."""
-        if lease.run.event is not None:
-            from omnigent.server.routes._sessions.helpers import _session_status_from_cache
-
-            enriched_prompt = await asyncio.to_thread(
-                render_event_prompt,
-                task.prompt,
-                lease.run.event,
-                conversation_store=self._deps.conversation_store,
-                permission_store=self._deps.permission_store,
-                owner_user_id=task.user_id,
-                status_lookup=_session_status_from_cache,
-            )
-            task = replace(task, prompt=enriched_prompt)
         recorder = _ClaimedRunRecorder(
             self._deps, task, lease, registration_timeout_s=self._registration_timeout_s
         )
@@ -4109,12 +4059,32 @@ class ClaimedRunExecutor:
                     error="Could not act as the automation's owner. "
                     + (
                         "It has no later run, so set it again."
-                        if task.rrule is not None and is_one_time_rule(task.rrule)
+                        if is_one_time_rule(task.rrule)
                         else "The next run tries again."
                     ),
                     error_code="owner_identity_unavailable",
                 )
                 return
+            if is_event_trigger_key(lease.run.trigger_key):
+                if not session_triggers.enabled():
+                    await recorder.finish(
+                        "skipped",
+                        error="Omnigent event triggers are off on this server, so the "
+                        "event was not delivered.",
+                        error_code="session_triggers_off",
+                    )
+                    return
+                # The run's key names its event; details are read now, as the owner.
+                task = replace(
+                    task,
+                    prompt=await asyncio.to_thread(
+                        session_triggers.render_event_prompt,
+                        task.prompt,
+                        lease.run.trigger_key,
+                        owner_user_id=task.user_id,
+                        status_lookup=_session_status_from_cache,
+                    ),
+                )
             if task.kind == "timer":
                 await _fire_timer(
                     self._deps,
