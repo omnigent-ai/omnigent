@@ -11,8 +11,11 @@ import {
   type ComponentProps,
 } from "react";
 import { parseMarkdownIntoBlocks } from "streamdown";
-import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
-import { WORKSPACE_IMAGE_ATTR } from "@/components/ai-elements/streamdown-security";
+import { MarkdownLink, ProseMarkdown } from "@/components/blocks/ChatMarkdown";
+import {
+  WORKSPACE_FILE_LINK_ATTR,
+  WORKSPACE_IMAGE_ATTR,
+} from "@/components/ai-elements/streamdown-security";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { markdownPreviewText } from "@/lib/markdownPreviewText";
@@ -23,6 +26,7 @@ import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerConte
 import { citedFilePosition } from "@/shell/filePositionState";
 import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 
+import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
@@ -86,7 +90,22 @@ function TicketMarkdownImage({
     <span>{alt || "Attachment unavailable"}</span>
   );
 }
-const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage };
+function TicketMarkdownLink(props: ComponentProps<"a">) {
+  const projectId = useContext(TicketMediaProjectContext);
+  // File-path links park their href and keep the path on the marked attribute.
+  const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
+  const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
+    typeof marked === "string" ? marked : (props.href ?? ""),
+  );
+  return projectId && match?.[1] === projectId ? (
+    <FactoryTicketFileLink projectId={projectId} fileId={match[2]}>
+      {props.children}
+    </FactoryTicketFileLink>
+  ) : (
+    <MarkdownLink {...props} />
+  );
+}
+const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage, a: TicketMarkdownLink };
 
 /** Ticket Markdown whose file paths open in *sessionId*'s file viewer. */
 export function TicketMarkdown({

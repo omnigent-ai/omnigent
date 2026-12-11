@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   appendTicketMedia,
   FACTORY_MEDIA_MAX_BYTES,
+  isTicketTextType,
   ticketMediaError,
   ticketMediaMarkdown,
   ticketMediaReferences,
@@ -21,12 +22,32 @@ describe("Factory ticket media", () => {
     ["clip.mp4", "video/mp4", null],
     ["clip.mov", "", null],
     ["clip.webm", "application/octet-stream", null],
-    ["clip.mp4", "text/html", "supported image or video"],
-    ["archive.zip", "application/zip", "supported image or video"],
+    ["notes.md", "text/markdown", null],
+    ["notes.txt", "text/plain", null],
+    ["notes.md", "", null],
+    ["notes.md", "text/x-markdown", null],
+    ["page.html", "text/html", "supported image, video or text file"],
+    ["icon.svg", "image/svg+xml", null],
+    ["clip.mp4", "text/html", "supported image, video or text file"],
+    ["archive.zip", "application/zip", "supported image, video or text file"],
   ])("validates %s (%s) without changing chat attachments", (name, type, error) => {
     const result = ticketMediaError(new File(["bytes"], name!, { type: type! }));
     if (error) expect(result).toContain(error);
     else expect(result).toBeNull();
+  });
+  it("treats any text type as a file link, and images as inline media", () => {
+    expect(isTicketTextType("text/x-markdown")).toBe(true);
+    expect(isTicketTextType("text/markdown")).toBe(true);
+    expect(isTicketTextType("image/png")).toBe(false);
+    expect(isTicketTextType(undefined)).toBe(false);
+  });
+  it("links attached text by name and keeps it out of the inline media", () => {
+    const link = ticketMediaMarkdown("notes [v2].md", url, true);
+    expect(link).toBe(`[notes  v2 .md](${url})`);
+    expect(ticketMediaReferences(link, project)).toEqual([
+      { start: 0, end: link.length, fileId, alt: "notes  v2 .md", kind: "file" },
+    ]);
+    expect(ticketMediaReferences(`[Docs](https://example.test${url})`, project)).toEqual([]);
   });
   it("bounds empty and oversized media before upload", () => {
     expect(ticketMediaError(new File([], "shot.png", { type: "image/png" }))).toContain("Empty");
@@ -45,7 +66,7 @@ describe("Factory ticket media", () => {
     );
     expect(replaceTicketMediaText("Context", "Blank lines\n", project)).toBe("Blank lines\n");
     expect(ticketMediaReferences(text, project)).toEqual([
-      { start: 9, end: text.length, fileId, alt: "shot 1  .png" },
+      { start: 9, end: text.length, fileId, alt: "shot 1  .png", kind: "image" },
     ]);
     expect(
       ticketMediaReferences(`\`${markdown}\`\n\n\`\`\`md\n${markdown}\n\`\`\``, project),
