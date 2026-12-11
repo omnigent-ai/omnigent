@@ -90,9 +90,8 @@ function clamp(
 // restoring the larger choice when space returns — without touching disk.
 // Both start null: the active session's saved width is loaded once the hook
 // learns its storage key (see loadSession), since width is scoped by the caller.
-// `currentShared` is whether that load used the width every session shares.
 let currentSessionId: string | null = null;
-let currentShared = false;
+let currentShared = false; // Whether the loaded width is the one every session shares.
 let preferredWidth: number | null = null;
 let storedWidth: number | null = null;
 const listeners = new Set<() => void>();
@@ -101,14 +100,14 @@ const listeners = new Set<() => void>();
 function readSavedWidth(sessionId: string | null, shared: boolean): number | null {
   if (sessionId === null) return null;
   const own = readSessionWorkspaceState(sessionId).widthPx ?? null;
-  return shared ? (readPanelSizePreference("inlinePanelWidthPx") ?? own) : own;
+  return shared ? (readPanelSizePreference("sharedWorkspacePanelWidthPx") ?? own) : own;
 }
 
 function persistWidth(value: number | null) {
   preferredWidth = value;
   if (currentSessionId === null || value === null) return;
   // Sharing leaves each session's own width in place for when sharing is turned off.
-  if (currentShared) writePanelSizePreference("inlinePanelWidthPx", value);
+  if (currentShared) writePanelSizePreference("sharedWorkspacePanelWidthPx", value);
   else writeSessionWorkspaceState(currentSessionId, { widthPx: value });
 }
 

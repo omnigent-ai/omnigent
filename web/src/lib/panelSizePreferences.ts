@@ -7,8 +7,10 @@
 export interface PanelSizePreferences {
   /** Shared width for right-side push panels such as file viewer/terminals. */
   pushPanelWidthPx?: number;
-  /** Width for the right Workspace panel while every session shares one width. */
+  /** Width for the always-visible desktop right rail. */
   inlinePanelWidthPx?: number;
+  /** Width for the right Workspace panel while every session shares one width. */
+  sharedWorkspacePanelWidthPx?: number;
   /** Width for the always-visible desktop left sidebar (conversations). */
   sidebarWidthPx?: number;
   /** Width for the comments panel inside the file viewer. */
@@ -34,6 +36,7 @@ export interface PanelSizePreferences {
 const WIDTH_KEYS = [
   "pushPanelWidthPx",
   "inlinePanelWidthPx",
+  "sharedWorkspacePanelWidthPx",
   "sidebarWidthPx",
   "commentsPanelWidthPx",
   "projectSessionPanelWidthPx",

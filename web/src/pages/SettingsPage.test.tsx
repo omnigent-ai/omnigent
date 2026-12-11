@@ -2339,7 +2339,6 @@ describe("SettingsPage", () => {
       "workspace-panel-default",
       "workspace-tabs",
       "default-workspace-tab",
-      "share-workspace-panel-width",
       "session-row-quick-actions",
       "project-folder-pagination",
     ]) {

@@ -11,8 +11,6 @@ import { resetWidthStoreForTesting, useResizableInlinePanel } from "./useResizab
 // between tests so cases are fully independent. A 2000px viewport gives a
 // 1512px clamp ceiling (2000 - 480 chat minimum - 8 gap); the default width
 // there is 600 (0.36 * 2000 = 720, clamped to the [420, 600] band).
-// Most cases keep a width per session; "shared width" covers the default, where
-// every session uses one.
 
 const SESSION = "conv_test";
 const originalInnerWidth = window.innerWidth;
@@ -420,6 +418,7 @@ describe("useResizableInlinePanel drag overlay", () => {
   });
 });
 
+// The other blocks keep a width per session; this one covers the default, one shared width.
 describe("useResizableInlinePanel shared width", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -432,7 +431,7 @@ describe("useResizableInlinePanel shared width", () => {
     });
 
     expect(nudgeWiderOnce(result)).toBe(620);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(620);
+    expect(readPanelSizePreference("sharedWorkspacePanelWidthPx")).toBe(620);
     expect(readSessionWorkspaceState("conv_first").widthPx).toBeUndefined();
 
     rerender({ sessionId: "conv_other" });
@@ -443,6 +442,8 @@ describe("useResizableInlinePanel shared width", () => {
   });
 
   it("keeps each session's own width until a shared width is chosen", () => {
+    // A rail width an older build may have left behind is not a shared choice.
+    writePanelSizePreference("inlinePanelWidthPx", 900);
     writeSessionWorkspaceState("conv_narrow", { widthPx: 320 });
     const { result, rerender } = renderHook(({ sessionId }) => useResizableInlinePanel(sessionId), {
       initialProps: { sessionId: "conv_narrow" },
@@ -454,7 +455,7 @@ describe("useResizableInlinePanel shared width", () => {
 
   it("switches between the shared and the session's width when the setting changes", () => {
     writeSessionWorkspaceState(SESSION, { widthPx: 320 });
-    writePanelSizePreference("inlinePanelWidthPx", 700);
+    writePanelSizePreference("sharedWorkspacePanelWidthPx", 700);
     const { result } = renderHook(() => useResizableInlinePanel(SESSION));
     expect(result.current.panelWidth).toBe(700);
 
@@ -464,7 +465,7 @@ describe("useResizableInlinePanel shared width", () => {
     expect(result.current.panelWidth).toBe(320);
     expect(nudgeWiderOnce(result)).toBe(340);
     expect(readSessionWorkspaceState(SESSION).widthPx).toBe(340);
-    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(700);
+    expect(readPanelSizePreference("sharedWorkspacePanelWidthPx")).toBe(700);
 
     act(() => {
       writeShareWorkspacePanelWidth(true);
@@ -477,7 +478,7 @@ describe("useResizableInlinePanel shared width", () => {
     expect(result.current.panelWidth).toBe(600);
 
     // Another window's write reaches this one only as a storage event.
-    writePanelSizePreference("inlinePanelWidthPx", 900);
+    writePanelSizePreference("sharedWorkspacePanelWidthPx", 900);
     act(() => {
       window.dispatchEvent(
         new StorageEvent("storage", {

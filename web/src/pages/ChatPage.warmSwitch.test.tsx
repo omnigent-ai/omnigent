@@ -765,11 +765,9 @@ describe("ChatPage warm switch", () => {
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
     expect(headerSnapshot()).toMatchObject({ urlConvId: "conv_b", railWidth: "340px" });
-    expect(
-      frames
-        .filter((frame) => frame.transcript.includes("beta transcript"))
-        .every((frame) => frame.railWidth === "340px"),
-    ).toBe(true);
+    const betaFrames = frames.filter((frame) => frame.transcript.includes("beta transcript"));
+    expect(betaFrames.length).toBeGreaterThan(0);
+    expect(betaFrames.map((frame) => frame.railWidth)).toEqual(betaFrames.map(() => "340px"));
     expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
     expect(readSessionWorkspaceState("conv_b").widthPx).toBe(420);
   });

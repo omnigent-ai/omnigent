@@ -1286,7 +1286,7 @@ function ProjectFolderPaginationControl() {
   );
 }
 
-/** On by default: sidebar rows show hover Pin and Archive buttons beside the "…" menu. */
+/** On by default: one Workspace panel width is shared across every session. */
 function ShareWorkspacePanelWidthControl() {
   const shared = useShareWorkspacePanelWidth();
   const toggle = useCallback((next: boolean) => {
@@ -1312,6 +1312,7 @@ function ShareWorkspacePanelWidthControl() {
   );
 }
 
+/** On by default: sidebar rows show hover Pin and Archive buttons beside the "…" menu. */
 function SessionRowQuickActionsControl() {
   const shown = useSessionRowQuickActions();
   return (
