@@ -64,6 +64,19 @@ leaving it unset keeps backoff enabled. The host forwards it through the
 daemon to spawned runners, where the watcher reads it, so set it once on the
 host.
 
+## Extended keys behind a multiplexer
+
+Native terminals run in a private tmux that reads no user config. tmux asks the
+attached terminal for extended keys, such as Shift+Enter, only when it detects
+support, which it cannot do through another multiplexer or an SSH hop. There,
+Shift+Enter reaches the pane as plain Enter.
+
+Set `OMNIGENT_TMUX_TERMINAL_FEATURES` before launching the host to append a
+tmux `terminal-features` entry, for example `xterm*:extkeys`. Leaving it unset
+keeps support negotiated with the attached terminal. Like the backoff switch,
+the host forwards it to spawned runners. New terminals pick it up; existing
+ones keep their tmux options.
+
 ## Verification
 
 ```sh

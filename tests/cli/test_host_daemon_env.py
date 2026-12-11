@@ -297,6 +297,34 @@ def test_idle_poll_backoff_switch_reaches_daemon_and_runner(
     assert runner_env["OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF"] == "0"
 
 
+@pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
+def test_tmux_terminal_features_reach_daemon_and_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    server_url: str | None,
+) -> None:
+    """The opt-in tmux ``terminal-features`` entry survives both env strips.
+
+    Users behind a multiplexer export
+    ``OMNIGENT_TMUX_TERMINAL_FEATURES=xterm*:extkeys`` so Shift+Enter reaches
+    native terminals; the private tmux is launched in the runner, so the value
+    must pass both the host->daemon and daemon->runner allowlists.
+    """
+    monkeypatch.setenv("OMNIGENT_TMUX_TERMINAL_FEATURES", "xterm*:extkeys")
+
+    daemon_env = _build_host_daemon_env(server_url=server_url)
+    runner_env = _build_runner_env(
+        daemon_env,
+        server_url=_REMOTE_SERVER_URL,
+        runner_id="runner_tmux_features",
+        binding_token="binding-tmux-features",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+
+    assert daemon_env["OMNIGENT_TMUX_TERMINAL_FEATURES"] == "xterm*:extkeys"
+    assert runner_env["OMNIGENT_TMUX_TERMINAL_FEATURES"] == "xterm*:extkeys"
+
+
 _CLAUDE_TOOL_SEARCH_ENV: Final = {
     "CLAUDE_CODE_USE_GATEWAY": "1",
     "ENABLE_TOOL_SEARCH": "true",
