@@ -1,9 +1,13 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+// Guards session space selection, hiding, and URL/full-screen ordering.
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import {
   exitSpaceRailFullScreen,
@@ -40,10 +44,10 @@ import {
   resetSpaceTabOrders,
   useSpaceRailTabState,
 } from "./SpaceRailTabs";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ApiError } from "@/lib/sessionsApi";
-import { spaceKey } from "./spaceQueries";
-import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
+import { sessionSpacesKey, spaceKey } from "./spaceQueries";
+import { LocationProbe, SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { resetSpaceDrafts } from "./spaceDrafts";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
@@ -660,6 +664,89 @@ describe("space tabs in a session's side panel", () => {
       expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1"),
     );
     expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("1");
+  });
+
+  it("keeps a newer hide when an older full-screen URL or show response arrives", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    let completeNavigation: () => void = () => undefined;
+    const navigation = new Promise<void>((resolve) => {
+      completeNavigation = resolve;
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          path: "*",
+          loader: ({ request }) =>
+            new URL(request.url).searchParams.get("space") === "1" ? navigation : null,
+          element: (
+            <>
+              <Rail conversationId="conv_1" />
+              <LocationProbe />
+            </>
+          ),
+        },
+      ],
+      { initialEntries: ["/c/conv_1"] },
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CapabilitiesProvider info={SPACES_INFO}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("tab", { name: "Board" });
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    await waitFor(() => expect(router.state.navigation.location?.search).toBe("?space=1"));
+
+    let completeHide: (spaces: Space[]) => void = () => undefined;
+    vi.mocked(getSessionSpaces).mockReturnValueOnce(
+      new Promise<Space[]>((resolve) => {
+        completeHide = resolve;
+      }),
+    );
+    let refresh = Promise.resolve();
+    act(() => {
+      refresh = queryClient.invalidateQueries({ queryKey: sessionSpacesKey("conv_1") });
+    });
+    await act(async () => {
+      completeHide([]);
+      await refresh;
+    });
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "Board" })).toBeNull());
+    await act(async () => completeNavigation());
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("?space=1"));
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(queryClient.getQueryData(sessionSpacesKey("conv_1"))).toEqual([]);
+    expect(screen.queryByRole("tab", { name: "Board" })).toBeNull();
+
+    let completeShow: (spaces: Space[]) => void = () => undefined;
+    vi.mocked(linkSpaceToSession).mockReturnValueOnce(
+      new Promise<Space[]>((resolve) => {
+        completeShow = resolve;
+      }),
+    );
+    await act(async () => {
+      await router.navigate("/c/conv_1?space=2");
+    });
+    await waitFor(() =>
+      expect(linkSpaceToSession).toHaveBeenCalledWith("2", "conv_1", true, {
+        handlesActions: false,
+      }),
+    );
+    vi.mocked(getSessionSpaces).mockResolvedValue([]);
+    await act(() => queryClient.invalidateQueries({ queryKey: sessionSpacesKey("conv_1") }));
+    await act(async () => completeShow([REPORT]));
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(queryClient.getQueryData(sessionSpacesKey("conv_1"))).toEqual([]);
+    expect(screen.queryByRole("tab", { name: "Report" })).toBeNull();
+    expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
+    router.dispose();
   });
 
   it("covers the session with a requested space on a phone", async () => {

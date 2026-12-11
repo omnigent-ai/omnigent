@@ -659,6 +659,7 @@ export function useSpaceRailTabState(
     : null;
   const fullScreenSpaceId = fullScreen && selected !== null ? spaceIdFromRailKey(selected) : null;
   const handledUrlRef = useRef<string | null>(null);
+  const publishedUrlRef = useRef<string | null>(null);
   const keepSidebar = spaceOpenKeepsSidebar(location);
   // A URL naming a space this panel can't show leaves the session showing; the page then
   // marks its messages read again.
@@ -693,6 +694,11 @@ export function useSpaceRailTabState(
     }
     const marker = `${location.key}\n${urlSpace}`;
     if (handledUrlRef.current === marker) return;
+    if (publishedUrlRef.current === `${conversationId}\n${location.search}`) {
+      publishedUrlRef.current = null;
+      handledUrlRef.current = marker;
+      return;
+    }
     // Asked for only once the session's spaces are known, and only with spaces on: a stale
     // link, or one on a server without spaces, never opens the workspace for nothing.
     if (loading || !enabled) return;
@@ -729,6 +735,7 @@ export function useSpaceRailTabState(
   }, [
     urlSpace,
     location.key,
+    location.search,
     conversationId,
     fullScreenSpaceId,
     keepSidebar,
@@ -748,6 +755,7 @@ export function useSpaceRailTabState(
     const current = params.get(SPACE_FULL_SCREEN_PARAM);
     if (fullScreenSpaceId !== null && current !== fullScreenSpaceId) {
       params.set(SPACE_FULL_SCREEN_PARAM, fullScreenSpaceId);
+      publishedUrlRef.current = `${conversationId}\n?${params.toString()}`;
       replaceSearchParams(params);
     } else if (fullScreenSpaceId === null && previous !== null && current === previous) {
       params.delete(SPACE_FULL_SCREEN_PARAM);

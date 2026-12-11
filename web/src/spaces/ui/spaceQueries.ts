@@ -293,7 +293,7 @@ const SESSION_SHELF_SCOPE = { id: "spaces-session-shelf" } as const;
 export function useShowSpaceInSession() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       spaceId,
       sessionId,
       shown,
@@ -303,10 +303,18 @@ export function useShowSpaceInSession() {
       sessionId: string;
       shown: boolean;
       handlesActions?: boolean;
-    }) => linkSpaceToSession(spaceId, sessionId, shown, { handlesActions }),
+    }) => {
+      const queryKey = sessionSpacesKey(sessionId);
+      await queryClient.cancelQueries({ queryKey });
+      const dataUpdateCount = queryClient.getQueryState(queryKey)?.dataUpdateCount;
+      const spaces = await linkSpaceToSession(spaceId, sessionId, shown, { handlesActions });
+      if (!shown || queryClient.getQueryState(queryKey)?.dataUpdateCount === dataUpdateCount) {
+        queryClient.setQueryData(queryKey, spaces);
+      }
+      return spaces;
+    },
     scope: SESSION_SHELF_SCOPE,
-    onSuccess: (spaces, { spaceId, sessionId, shown, handlesActions = true }) => {
-      queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
+    onSuccess: (_spaces, { spaceId, sessionId, shown, handlesActions = true }) => {
       void queryClient.invalidateQueries({ queryKey: sessionSpaceChoicesKey(sessionId) });
       // A session shown the space to take its actions may now be the viewer's space session.
       if (shown && handlesActions) refreshSpaceSession(queryClient, spaceId, sessionId);
