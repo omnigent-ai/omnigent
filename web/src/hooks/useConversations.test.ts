@@ -5113,6 +5113,134 @@ describe("useArchiveConversation", () => {
     expect(toasts).toEqual([]);
   });
 
+  it("supersedes a queued middle archive write that hits 429 when a third write is already queued", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const writes: boolean[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return mockResponse(staleListPage);
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      writes.push(archived);
+      if (writes.length === 1) await firstGate;
+      if (archived === false) {
+        // Middle write (unarchive) hits a 429: it is already superseded by the third write.
+        return mockResponse(
+          { error: { code: "rate_limited", message: "slow down" } },
+          { ok: false, status: 429 },
+        );
+      }
+      return mockResponse({
+        id: "conv_a",
+        object: "conversation",
+        title: "A",
+        created_at: 0,
+        updated_at: 20,
+        labels: {},
+        archived,
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useArchiveConversation(), { wrapper });
+
+    // A (archive) in flight; B (unarchive) and C (archive) both queued before A finishes.
+    result.current.mutate({ id: "conv_a", archived: true });
+    await waitFor(() => expect(writes).toEqual([true]));
+    result.current.mutate({ id: "conv_a", archived: false });
+    result.current.mutate({ id: "conv_a", archived: true });
+    releaseFirst();
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Wait past B's 0.5 s retry delay: B must NOT retry after being superseded by C.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+    // On base, B runs once and gets 429 then is superseded (no retry); on fix, B either
+    // is skipped or runs once without retrying — never two `false` writes!
+    expect(writes.filter((v) => v === false).length).toBeLessThanOrEqual(1);
+    expect(writes.at(-1)).toBe(true);
+    expect(result.current.data?.archived).toBe(true);
+  });
+
+  it("supersedes a queued bulk-archive row that hits 429 after Undo was already clicked", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const ids = Array.from({ length: 9 }, (_, i) => `conv_${i}`);
+    const ninthWrites: boolean[] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return mockResponse(staleListPage);
+      const id = String(input).split("/v1/sessions/")[1]!.split("?")[0]!;
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      if (id === "conv_8") {
+        ninthWrites.push(archived);
+        if (archived === true) {
+          // The 9th row's stale archive hits 429 after Undo was already requested.
+          return mockResponse(
+            { error: { code: "rate_limited", message: "slow down" } },
+            { ok: false, status: 429 },
+          );
+        }
+      } else if (archived === true) {
+        await new Promise<void>((resolve) => {
+          held.push(resolve);
+        });
+      }
+      return mockResponse({
+        id,
+        object: "conversation",
+        title: id,
+        created_at: 0,
+        updated_at: 20,
+        labels: {},
+        archived,
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useBulkArchiveConversations(), { wrapper });
+
+    const bulk = result.current.mutateAsync({ ids, archived: true }).catch(() => undefined);
+    await waitFor(() => expect(held).toHaveLength(8));
+
+    // Undo while conv_8 is still queued behind the first eight archive slots.
+    const undo = undoArchiveConversations(
+      queryClient,
+      ids.map((id) => ({
+        id,
+        object: "conversation" as const,
+        title: id,
+        created_at: 0,
+        updated_at: 10,
+      })),
+    );
+    for (const release of held) release();
+    await Promise.all([bulk, undo]);
+
+    // Wait past a 0.5 s retry delay: conv_8's superseded archive must not retry.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+    expect(ninthWrites.filter((v) => v === true).length).toBeLessThanOrEqual(1);
+    expect(ninthWrites.at(-1)).toBe(false);
+  });
+
   it("PATCHes archived, overlays the flag optimistically, and doesn't race the reindex", async () => {
     fetchMock.mockResolvedValueOnce(
       mockResponse({
