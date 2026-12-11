@@ -15,6 +15,11 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { resetChromeBrowserTabsForTests, useChromeBrowserTab } from "./useChromeBrowserTab";
+import { chromeBrowserDesignTabId, isChromeBrowserDrawing } from "./chromeBrowserDrawing";
+import {
+  closeTool,
+  resetDesignTools,
+} from "@/components/BrowserPane/designTools/core/designToolsStore";
 import type * as SetupApiModule from "./chromeBrowserSetupApi";
 import { PAGE_AWAY_GRACE_MS } from "./ChromeBrowserDrawTools";
 import {
@@ -2105,6 +2110,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
   });
   afterEach(() => {
     resetChromeBrowserTabsForTests();
+    resetDesignTools();
     localStorage.clear();
   });
 
@@ -2416,6 +2422,29 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
         expect(screen.getByRole("textbox", { name: "Address bar" })).toBeInTheDocument();
       },
     );
+
+    it("holds what the rail asks while Draw is open, and sends it once Draw closes", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      await openDrawOnFrame();
+      expect(isChromeBrowserDrawing("conv_1")).toBe(true);
+
+      // Asked meanwhile, as by an agent's or another part of the app's request.
+      act(() => rail?.openTab({ url: "https://example.net/" }));
+      act(() => rail?.select("t2"));
+      act(() => rail?.close("t1"));
+      await receive({ ...stateOn("t1"), title: "Home again" });
+      expect(socket().sentOfType("select_tab")).toEqual([]);
+      expect(socket().sentOfType("new_tab")).toEqual([]);
+      expect(socket().sentOfType("close_tab")).toEqual([]);
+
+      act(() => closeTool(chromeBrowserDesignTabId("conv_1")));
+
+      expect(socket().sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t2" }]);
+      expect(urlsOf(socket().sentOfType("new_tab"))).toEqual(["https://example.net/"]);
+      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t1" }]);
+    });
 
     it("waits for the reconnect's first state when ready arrives first", async () => {
       vi.useFakeTimers();

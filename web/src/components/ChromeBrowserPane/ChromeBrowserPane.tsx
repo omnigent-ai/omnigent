@@ -438,6 +438,8 @@ export function ChromeBrowserPane({
       dropNewTabs();
       return;
     }
+    // Draw holds a still of the page on screen: what the rail asked waits until it closes.
+    if (isChromeBrowserDrawing(sessionRef.current)) return;
     const listed = (id: string) => state.tabs.some((tab) => tab.id === id);
     const picked = pickedTabRef.current;
     if (picked !== null && picked !== state.tabId && picked !== rail.pickSent && listed(picked)) {
@@ -912,6 +914,10 @@ export function ChromeBrowserPane({
   }, [drawing]);
   // Input reaches the page only while it's visible, editable and not held still by Draw.
   const interactive = pageVisible && !viewOnly && !drawing;
+  // What the rail asked while Draw was open goes once it closes.
+  useEffect(() => {
+    if (!drawing) sendRailCommands();
+  }, [drawing, sendRailCommands]);
 
   // Move focus off the hidden page onto the card, unless the user is typing elsewhere.
   const cardStatus = cardProfile?.status ?? null;

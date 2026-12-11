@@ -50,6 +50,12 @@ import { writeDefaultBrowser } from "@/lib/linkOpenPreferences";
 import type { ChromeBrowserPaneProps } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
 import { takeChromeBrowserNewTabs } from "@/lib/chromeBrowserCommands";
 import { resetChromeBrowserTabsForTests } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
+import { chromeBrowserDesignTabId } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
+import {
+  closeTool,
+  openTool,
+  resetDesignTools,
+} from "@/components/BrowserPane/designTools/core/designToolsStore";
 
 // The server info links read when they open; null leaves the cached value as it is.
 const cachedInfo = vi.hoisted(() => ({ value: null as ServerInfo | null }));
@@ -3694,6 +3700,67 @@ describe("WorkspacePanel desktop menu commands", () => {
       writeDefaultBrowser("system");
     });
     const closing = () => readSessionWorkspaceState("conv_ws").closingChromeBrowserTabs ?? [];
+
+    describe("while Draw is open on the Chrome tab on screen", () => {
+      const drawOn = () => act(() => openTool(chromeBrowserDesignTabId("conv_ws"), "draw"));
+      afterEach(() => resetDesignTools());
+
+      it("doesn't switch, close or open Chrome tabs from the rail, menus or commands", async () => {
+        writeDefaultBrowser("chrome");
+        offerChromeBrowserToLinks();
+        renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+        drawOn();
+
+        // Another Chrome tab can't be picked, and none can be closed.
+        expect(screen.getByRole("tab", { name: "Guide" })).toBeDisabled();
+        fireEvent.click(screen.getByRole("tab", { name: "Guide" }));
+        expect(screen.getByRole("tab", { name: "Docs" })).toHaveAttribute("aria-selected", "true");
+        expect(screen.getByRole("button", { name: "Close Docs" })).toBeDisabled();
+        fireEvent.mouseUp(screen.getByRole("tab", { name: "Guide" }), { button: 1 });
+        fireEvent(
+          screen.getByRole("tab", { name: "Guide" }),
+          new MouseEvent("auxclick", { bubbles: true, button: 1 }),
+        );
+        focusRail();
+        act(() => close());
+        act(() => sendCommand({ command: "next-tab", browserViewId: null }));
+        act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
+        expect(closing()).toEqual([]);
+        expect(chromePane.props?.pickedTabId ?? null).toBeNull();
+        expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+        // Open new keeps the item, unusable for now.
+        fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+        expect(await screen.findByRole("menuitem", { name: "Chrome browser" })).toHaveAttribute(
+          "aria-disabled",
+          "true",
+        );
+      });
+
+      it("keeps a closed Chrome tab to reopen once Draw closes", () => {
+        renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+        fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
+        drawOn();
+
+        act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+        expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+
+        act(() => closeTool(chromeBrowserDesignTabId("conv_ws")));
+        act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+        expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([
+          { url: "https://example.org/guide", requestId: expect.any(String) },
+        ]);
+      });
+
+      it("lets the rail switch Chrome tabs again once Draw closes", () => {
+        renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
+        drawOn();
+        act(() => closeTool(chromeBrowserDesignTabId("conv_ws")));
+
+        fireEvent.click(screen.getByRole("tab", { name: "Guide" }));
+
+        expect(chromePane.props?.pickedTabId).toBe("t2");
+      });
+    });
 
     it("closes the Chrome tab on screen for Close", () => {
       renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
