@@ -4,18 +4,22 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { factoryKeys, formatMicroUsd, formatUtcDay, getFactoryTicketSpend } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { readFactorySettings } from "./useFactoryProject";
+import { useSpendBuild } from "./useSpendBuild";
 
 const DAYS = 30;
 const denied = (error: unknown) =>
   error instanceof ApiError && [401, 403, 404].includes(error.status);
+const notBuilt = (error: unknown) => error instanceof ApiError && error.status === 409;
 
-/** A read of an existing snapshot only; opening a ticket never starts a calculation. */
+/** Reads the saved snapshot; only an Editor's explicit Calculate click runs a build step. */
 export function FactoryTicketSpend({
   projectId,
   ticketId,
+  permissionLevel,
 }: {
   projectId: string;
   ticketId: string;
+  permissionLevel: number;
 }) {
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
@@ -34,10 +38,18 @@ export function FactoryTicketSpend({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
+  const { canBuild, status, build } = useSpendBuild(projectId, DAYS, permissionLevel, available);
   if (!available || denied(spend.error)) return null;
+  const missing = spend.isError && notBuilt(spend.error);
+  let label = "Cost unavailable";
+  if (missing) label = "Not calculated yet";
+  else if (spend.data && spend.data.micros !== null)
+    label =
+      (spend.data.micros === 0 ? "No cost recorded" : `≈ ${formatMicroUsd(spend.data.micros)}`) +
+      (spend.data.partial ? " (partial)" : "");
   return (
     <>
-      <dt className="text-muted-foreground">Ticket cost · Beta</dt>
+      <dt className="text-muted-foreground">Ticket cost · 30-day estimate · Beta</dt>
       <dd className="min-w-0">
         {spend.isPending ? (
           <span className="text-xs text-muted-foreground">Loading cost…</span>
@@ -45,16 +57,18 @@ export function FactoryTicketSpend({
           <Popover>
             <PopoverTrigger asChild>
               <Button variant="ghost" size="xs" className="tabular-nums">
-                {spend.isError || spend.data.micros === null
-                  ? "Cost unavailable"
-                  : `≈ ${formatMicroUsd(spend.data.micros)}${spend.data.partial ? " (partial)" : ""}`}
+                {label}
               </Button>
             </PopoverTrigger>
             <PopoverContent aria-label="Ticket cost details" className="space-y-2 text-xs">
               <h2 className="font-medium">Approximate ticket cost · {DAYS}-day snapshot</h2>
               {spend.isError ? (
                 <p role="status">
-                  {spend.error instanceof Error ? spend.error.message : "Cost could not be read."}
+                  {missing
+                    ? "No cost snapshot has been calculated for the last 30 days yet."
+                    : spend.error instanceof Error
+                      ? spend.error.message
+                      : "Cost could not be read."}
                 </p>
               ) : (
                 <>
@@ -62,6 +76,12 @@ export function FactoryTicketSpend({
                     {formatUtcDay(spend.data.first_day)} – {formatUtcDay(spend.data.last_day)} UTC
                   </p>
                   <p>Calculated {new Date(spend.data.as_of * 1000).toISOString()}</p>
+                  {spend.data.micros === 0 && (
+                    <p>This snapshot attributes no spend to this ticket.</p>
+                  )}
+                  {spend.data.micros === null && (
+                    <p>Damaged records make this ticket's share unknown in this snapshot.</p>
+                  )}
                   <p>
                     Root session-day costs allocated by ticket activity, then overlapping links.
                     This is an estimate.
@@ -78,10 +98,39 @@ export function FactoryTicketSpend({
                   )}
                 </>
               )}
-              <p>
-                Ask a project Editor to refresh spend attribution when a new snapshot is needed.
-                Retry only reads the last completed result.
-              </p>
+              {canBuild ? (
+                <>
+                  {status?.building && (
+                    <p role="status">
+                      The calculation is part done. Continue to run its next bounded step.
+                    </p>
+                  )}
+                  {build.isError && (
+                    <p role="status">
+                      {build.error instanceof ApiError && build.error.status === 403
+                        ? "Calculating is not allowed. You can still read saved costs."
+                        : build.error instanceof ApiError && build.error.status === 409
+                          ? build.error.message
+                          : "The calculation could not finish. Try again."}
+                    </p>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={build.isPending}
+                    onClick={() => build.mutate(DAYS)}
+                  >
+                    {status?.building ? "Continue calculating" : "Calculate"}
+                  </Button>
+                </>
+              ) : (
+                missing && (
+                  <p>
+                    A project Editor can calculate it from this ticket or the project's spend
+                    breakdown.
+                  </p>
+                )
+              )}
               <Button
                 variant="outline"
                 size="xs"

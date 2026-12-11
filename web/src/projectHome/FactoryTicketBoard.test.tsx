@@ -1611,63 +1611,68 @@ describe("Factory ticket owner", () => {
 });
 
 describe("Factory ticket cost", () => {
+  const costPath = `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution/tickets/${TICKET_ID}`;
+  const refreshPath = `/v1/projects/${PROJECT_ID}/factory/beta/kpis/attribution/refresh`;
+  const snapshot = (micros: number | null, partial: boolean) => ({
+    generation: "a".repeat(32),
+    ticket_id: TICKET_ID,
+    micros,
+    first_day: 19977,
+    last_day: 20006,
+    as_of: 1728600000,
+    partial,
+    skipped: partial ? 1 : 0,
+    page_skipped: 0,
+    approximate: true,
+    approximation_reasons: ["lossy_spend_collection"],
+    limitations: "Historical role changes are not reconstructed.",
+  });
+  const notCalculated: Reply = [
+    409,
+    { error: { code: "conflict", message: "This hasn't been calculated yet" } },
+  ];
+
   it.each([
-    { micros: 1234567, partial: false, error: false },
-    { micros: 1234567, partial: true, error: false },
-    { micros: null, partial: true, error: false },
-    { micros: null, partial: false, error: true },
+    { micros: 1234567, partial: false, error: false, name: "≈ $1.23" },
+    { micros: 1234567, partial: true, error: false, name: "≈ $1.23 (partial)" },
+    { micros: 0, partial: false, error: false, name: "No cost recorded" },
+    { micros: 0, partial: true, error: false, name: "No cost recorded (partial)" },
+    { micros: null, partial: true, error: false, name: "Cost unavailable" },
+    { micros: null, partial: false, error: true, name: "Not calculated yet" },
   ])(
-    "reads the exact allocation, retains drafts and hides denied cache (%s)",
-    async ({ micros, partial, error }) => {
+    "reads the exact allocation for a Viewer, never builds, and hides denied cache (%s)",
+    async ({ micros, partial, error, name }) => {
       let refuse = false;
-      const path = `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution/tickets/${TICKET_ID}`;
       const recorded = serve({
         owned: false,
         level: LEVEL_READ,
         betaAvailable: true,
         override: (_method, target) =>
-          target === path
+          target === costPath
             ? refuse
               ? [403, { error: { code: "forbidden", message: "Denied" } }]
               : error
-                ? [409, { error: { code: "conflict", message: "An Editor can refresh it." } }]
-                : [
-                    200,
-                    {
-                      generation: "a".repeat(32),
-                      ticket_id: TICKET_ID,
-                      micros,
-                      first_day: 19977,
-                      last_day: 20006,
-                      as_of: 1728600000,
-                      partial,
-                      skipped: partial ? 1 : 0,
-                      page_skipped: 0,
-                      approximate: true,
-                      approximation_reasons: ["lossy_spend_collection"],
-                      limitations: "Historical role changes are not reconstructed.",
-                    },
-                  ]
+                ? notCalculated
+                : [200, snapshot(micros, partial)]
             : undefined,
       });
       const client = renderHome(true);
       const panel = await openTicketCard();
-      fireEvent.click(
-        await within(panel).findByRole("button", {
-          name: micros === null ? "Cost unavailable" : `≈ $1.23${partial ? " (partial)" : ""}`,
-        }),
-      );
+      expect(within(panel).getByText("Ticket cost · 30-day estimate · Beta")).toBeInTheDocument();
+      fireEvent.click(await within(panel).findByRole("button", { name }));
       const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
+      expect(within(details).queryByRole("button", { name: "Calculate" })).toBeNull();
       if (error) {
-        expect(details).toHaveTextContent("An Editor can refresh it.");
-        expect(details).not.toHaveTextContent("Not saved");
+        expect(details).toHaveTextContent("No cost snapshot has been calculated");
+        expect(details).toHaveTextContent("A project Editor can calculate it");
       } else {
         expect(details).toHaveTextContent("2024-09-11 – 2024-10-10 UTC");
         expect(details).toHaveTextContent("Root session-day costs allocated by ticket activity");
+        if (micros === 0) expect(details).toHaveTextContent("attributes no spend to this ticket");
         if (partial) expect(details).toHaveTextContent("Missing allocation is unknown");
       }
-      expect(recorded.filter((r) => r.path.startsWith(path)).map((r) => r.path)).toEqual([
-        path + "?days=30",
+      expect(recorded.filter((r) => r.path.startsWith(costPath)).map((r) => r.path)).toEqual([
+        costPath + "?days=30",
       ]);
       expect(recorded.some((r) => r.method === "POST" && r.path.includes("attribution"))).toBe(
         false,
@@ -1681,9 +1686,48 @@ describe("Factory ticket cost", () => {
       await waitFor(() =>
         expect(screen.queryByRole("dialog", { name: "Ticket cost details" })).toBeNull(),
       );
-      expect(within(panel).queryByText("Ticket cost · Beta")).toBeNull();
+      expect(within(panel).queryByText("Ticket cost · 30-day estimate · Beta")).toBeNull();
     },
   );
+
+  it("lets an Editor calculate a missing snapshot one bounded step per click, then shows the cost", async () => {
+    let steps = 0;
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, target) => {
+        if (target === refreshPath && method === "POST") {
+          steps += 1;
+          return [
+            200,
+            steps === 1
+              ? {
+                  complete: false,
+                  building: true,
+                  generation: null,
+                  progress: { phase: "ticket_events", sources_read: 600 },
+                }
+              : { complete: true, building: false, generation: "a".repeat(32), progress: null },
+          ];
+        }
+        if (target === costPath) return steps < 2 ? notCalculated : [200, snapshot(1234567, false)];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Not calculated yet" }));
+    const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
+    expect(recorded.some((r) => r.path.startsWith(refreshPath))).toBe(false);
+    fireEvent.click(within(details).getByRole("button", { name: "Calculate" }));
+    fireEvent.click(await within(details).findByRole("button", { name: "Continue calculating" }));
+    expect(await within(panel).findByRole("button", { name: "≈ $1.23" })).toBeInTheDocument();
+    expect(
+      recorded.filter((r) => r.method === "POST" && r.path.startsWith(refreshPath)),
+    ).toHaveLength(2);
+    expect(recorded.filter((r) => r.path.startsWith(costPath))).toHaveLength(2);
+  });
 });
 
 describe("Factory project spend", () => {

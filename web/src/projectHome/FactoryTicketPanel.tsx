@@ -415,7 +415,11 @@ export function FactoryTicketPanel({
             </dd>
           </div>
           <div className="flex min-w-0 items-center gap-2 empty:hidden group-data-[columns=2]/ticket:contents">
-            <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
+            <FactoryTicketSpend
+              projectId={projectId}
+              ticketId={ticketId}
+              permissionLevel={permissionLevel ?? 0}
+            />
           </div>
           {typeof ticket.completed_at === "number" && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">

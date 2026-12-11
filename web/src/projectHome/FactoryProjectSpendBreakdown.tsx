@@ -1,22 +1,15 @@
 import { useState } from "react";
-import {
-  skipToken,
-  useInfiniteQuery,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { canEditBoard, formatMicroUsd, formatUtcDay, listIdentities } from "@/lib/factoryApi";
+import { formatMicroUsd, formatUtcDay, listIdentities } from "@/lib/factoryApi";
 import {
-  buildSpendAttribution,
   getSpendAttribution,
   spendKeys,
   type SpendAttributionPage,
-  type SpendBuild,
   type SpendDimension,
 } from "@/lib/factorySpendApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { useSpendBuild } from "./useSpendBuild";
 
 const readOptions = {
   retry: false,
@@ -285,22 +278,12 @@ export function FactoryProjectSpendBreakdown({
   active: boolean;
 }) {
   const [dimension, setDimension] = useState<SpendDimension>("role");
-  const client = useQueryClient();
-  const refusal = useQuery({
-    queryKey: spendKeys.refusal(projectId),
-    queryFn: skipToken,
-    initialData: false,
-    gcTime: Infinity,
-  });
-  const status = useQuery({
-    queryKey: spendKeys.build(projectId, days),
-    queryFn: skipToken,
-    initialData: null as SpendBuild | null,
-  });
-  function refuse() {
-    client.setQueryData(spendKeys.refusal(projectId), true);
-    void client.cancelQueries({ queryKey: spendKeys.root(projectId) });
-  }
+  const { canBuild, refused, status, build, refuse } = useSpendBuild(
+    projectId,
+    days,
+    permissionLevel,
+    active,
+  );
   async function read<T>(signal: AbortSignal, action: () => Promise<T>): Promise<T> {
     try {
       return await action();
@@ -309,21 +292,7 @@ export function FactoryProjectSpendBreakdown({
       throw error;
     }
   }
-  const build = useMutation({
-    mutationFn: async (windowDays: number) => {
-      if (!canEditBoard(permissionLevel) || !active || refusal.data)
-        throw new Error("Build unavailable");
-      return buildSpendAttribution(projectId, windowDays);
-    },
-    onSuccess: (data, windowDays) => {
-      client.setQueryData(spendKeys.build(projectId, windowDays), data);
-      void client.invalidateQueries({ queryKey: spendKeys.heads(projectId, windowDays) });
-    },
-    onError: (error) => {
-      if (error instanceof ApiError && [401, 404].includes(error.status)) refuse();
-    },
-  });
-  if (refusal.data)
+  if (refused)
     return (
       <p role="status">Spend breakdown is unavailable. Reload the page to check access again.</p>
     );
@@ -346,21 +315,21 @@ export function FactoryProjectSpendBreakdown({
         >
           By ticket
         </Button>
-        {canEditBoard(permissionLevel) && (
+        {canBuild && (
           <Button
             variant="outline"
             size="sm"
             disabled={!active || build.isPending}
             onClick={() => build.mutate(days)}
           >
-            {status.data?.building ? "Continue" : "Build"}
+            {status?.building ? "Continue" : "Build"}
           </Button>
         )}
       </div>
-      {status.data?.building && (
+      {status?.building && (
         <p role="status">
           The last build step is incomplete. Continue manually to advance one bounded step
-          {status.data.progress ? ` (${words(status.data.progress.phase)})` : ""}.
+          {status.progress ? ` (${words(status.progress.phase)})` : ""}.
         </p>
       )}
       {build.isError && build.variables === days && (
