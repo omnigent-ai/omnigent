@@ -25,7 +25,12 @@ from omnigent.factory.helper_limit import (
     MAX_CONCURRENT_HELPERS_SETTING,
     max_concurrent_helpers,
 )
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import (
+    EXTRA_REVIEWERS_SETTING,
+    LEAD_IDENTITY_UUID,
+    REVIEWER_SETTING,
+    SqlAlchemyProjectIdentityStore,
+)
 from omnigent.factory.project_settings import (
     MAX_BOARD_READERS,
     NON_OWNER_SETTINGS,
@@ -765,9 +770,10 @@ def test_writes_change_only_the_keys_they_name(
         (LEVEL_MANAGE, True),
     ],
 )
-def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
+def test_manager_settings_need_manage_from_anyone_but_the_owner(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
+    db_uri: str,
     level: int | None,
     allowed: bool,
 ) -> None:
@@ -778,14 +784,26 @@ def test_mandate_and_router_settings_need_manage_from_anyone_but_the_owner(
         "stages": LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
         "router_identity": LEVEL_MANAGE,
+        REVIEWER_SETTING: LEVEL_MANAGE,
+        EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
     # No key needs more than MANAGE, so the owner's rights are only the owner-only keys.
     assert set(NON_OWNER_SETTINGS.values()) <= set(GRANTABLE_LEVELS)
+    extra = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=OWNER, name="Extra reviewer"
+    )
     for change in (
         {"mandate": "Ship it."},
         {"router_identity": LEAD_IDENTITY_UUID},
+        {REVIEWER_SETTING: LEAD_IDENTITY_UUID},
+        {
+            EXTRA_REVIEWERS_SETTING: {
+                "first": LEAD_IDENTITY_UUID,
+                "ids": [extra.id],
+            }
+        },
         {MAX_CONCURRENT_HELPERS_SETTING: 4},
     ):
         if allowed:
@@ -1202,7 +1220,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "7e13396192a404ef40a134ed9e4614b147e2d455e57c75c819d1c777a96f326e"
+    assert digest == "d0cd104ea036718984655ef6f3ae4dc248799cf0eb1e6491298866cf72e701b7"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):

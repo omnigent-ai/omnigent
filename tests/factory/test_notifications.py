@@ -2000,7 +2000,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
         with recorded_statements(engines=[sa.Engine]) as statements:
             await wait_for(checked.wait(), 2)
         assert statements == []
-        assert intervals == [60.0]
+        assert intervals == pytest.approx([60.0], abs=1e-6)
         # The callback must survive starting disabled and wake without owning the polling lease.
         board.flags = resolve_feature_flags({FEATURES_ENV_VAR: f"factory,{features}"})
         checked.clear()
@@ -2154,7 +2154,7 @@ async def test_outbox_election_statement_budget(
             with recorded_statements(engines=[sa.Engine]) as loop_statements:
                 worker.start(turn_end_enabled=lambda: not background_closed)
                 await asyncio.wait_for(checked.wait(), 5)
-            assert intervals == [5.0 if digests else 30.0]
+            assert intervals == pytest.approx([5.0 if digests else 30.0], abs=1e-6)
             scanner_due = digests and not background_closed and state != "flip-off"
             assert sum("beta_factory_queue" in s for s in loop_statements) == (
                 2 if scanner_due else 0
@@ -2238,7 +2238,7 @@ async def test_unavailable_beta_preserves_legacy_cadence(
     try:
         worker.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(checked.wait(), 5)
-        assert intervals == [5.0 if digests and not scan_error else 30.0]
+        assert intervals == pytest.approx([5.0 if digests and not scan_error else 30.0], abs=1e-6)
     finally:
         await worker.stop()
         if scan_error:
@@ -3027,6 +3027,59 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
     assert board.states(project, first["id"], "created") == [NOTIFICATION_SKIPPED]
     assert board.states(project, second["id"], "created") == [NOTIFICATION_SKIPPED]
     assert len(board.sent.turns) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outage",
+    [SQLAlchemyError, envelope.EnvelopeCipherUnavailableError],
+    ids=["database", "cipher"],
+)
+async def test_an_expired_refused_digest_counts_once_its_receipt_outage_clears(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, outage: type[Exception]
+) -> None:
+    """A receipt outage holds an expired digest pending; it counts once the receipt reads."""
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
+
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    project = board.project()
+    lead = board.lead(project)
+    ticket = tickets.create_ticket(board.factory, board.person(project), title="Receipt outage")
+    [source] = board.factory.tickets.list_events(project.id, ticket["id"]).items
+    board.factory.tickets.set_notification_state(
+        source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
+    )
+    batch = board.factory.tickets.reserve_notification_batch(
+        [source], session_id=lead, text=ticket_batch_turn([source])
+    )
+    assert batch is not None
+    board.sent.refused.add(lead)
+    worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    assert await worker._deliver_digest(project, batch, batch.input_id)
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+
+    receipt = board.factory.notification_input_saved
+    storage_down = [True]
+
+    def receipt_when_storage_is_up(*args: Any) -> bool:
+        if storage_down[0]:
+            raise outage("Receipt storage unavailable")
+        return receipt(*args)
+
+    monkeypatch.setattr(board.factory, "notification_input_saved", receipt_when_storage_is_up)
+    worker._attempted_batches.clear()
+    assert await worker._deliver_digest(project, batch, batch.input_id)
+    assert board.states(project, ticket["id"], "created") == [
+        ticket_store.NOTIFICATION_BATCH_PENDING
+    ]
+    assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
+
+    storage_down[0] = False
+    worker._attempted_batches.clear()
+    assert not await worker._deliver_digest(project, batch, batch.input_id)
+    assert board.states(project, ticket["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
 
 
 @pytest.mark.asyncio

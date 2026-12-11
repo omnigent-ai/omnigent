@@ -4579,6 +4579,54 @@ describe("on the new pull request page", () => {
     });
   });
 
+  it("keeps the PR and a half-written comment through a read that comes back without it", async () => {
+    state.realPrHooks = true;
+    const url = state.info!.data!.pr!.url;
+    const loaded = {
+      ...state.info!.data!,
+      selected_pr_url: url,
+      capabilities: {
+        account_switching: true,
+        base_remote_selection: true,
+        line_counts: true,
+        linked_pr_diff: true,
+        comment_posting: true,
+      },
+    };
+    // What the host answers once `gh pr view` fails, as when gh is rate limited: its account
+    // still checks out, but the repository didn't open.
+    const account = { login: "octocat", host: "github.com", active: true, state: "success" };
+    const unopened = { ...loaded, authenticated: false, accounts: [account], pr: null };
+    let answer: object = loaded;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response(JSON.stringify(answer)))),
+    );
+    const { client } = renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+    const box = await screen.findByRole("textbox", { name: "New PR comment" });
+    fireEvent.change(box, { target: { value: "Looks good once CI passes" } });
+
+    answer = unopened;
+    await act(() => client.refetchQueries({ queryKey: ["pr-page-github-info", "conv_1"] }));
+
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("alert")
+          .some((alert) =>
+            /^Couldn’t update this pull request: .+ Showing what was loaded before\.$/.test(
+              alert.textContent ?? "",
+            ),
+          ),
+      ).toBe(true),
+    );
+    expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+    // The same editor, never remounted: a restored copy would be a new node.
+    expect(screen.getByRole("textbox", { name: "New PR comment" })).toBe(box);
+    expect(box).toHaveValue("Looks good once CI passes");
+  });
+
   it("keeps a half-written comment when the page switches", async () => {
     state.info!.data!.selected_pr_url = "https://github.com/acme/app/pull/6000";
     state.info!.data!.capabilities = {

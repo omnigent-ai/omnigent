@@ -130,6 +130,9 @@ if repo_lookup and not subprocess.run(["git", "remote"], capture_output=True, te
     finish(1, err="no git remotes found")
 if branch_view and not on_branch():
     finish(1, err="no pull requests found for branch")
+# GitHub's own rate limit, as `gh pr view` reports it once the account's budget is spent.
+if args[:2] == ["pr", "view"] and state.get("rate_limited"):
+    finish(1, err="GraphQL: API rate limit exceeded for user ID 1.")
 if args[:2] == ["pr", "view"]:
     fields = args[args.index("--json") + 1].split(",") if "--json" in args else []
     named = [pr for pr in config.get("others", []) if {pr["url"], str(pr["number"])} & set(args)]
@@ -201,7 +204,8 @@ if args[:1] == ["api"] and "graphql" in args:
     # No review conversations, and no pending review of the viewer's.
     if "reviewThreads(" in query:
         answer({"data": {"repository": {"pullRequest": {**heads, "reviewThreads": {
-            "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
+            "nodes": config.get("threads", []),
+            "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
     if "states: [PENDING]" in query:
         answer({"data": {"repository": {"pullRequest": {
             "id": "PR_kwDOAAAA", **heads, "reviews": {"nodes": []}}}}})
@@ -265,10 +269,55 @@ def take_pull_request_off_branch(binary: Path) -> None:
     (binary / "pending.json").write_text(json.dumps({**state, "on_branch": False}))
 
 
+def rate_limit_pull_request_reads(binary: Path) -> None:
+    """From now on, every ``gh pr view`` fails as GitHub's rate limit makes it fail."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "rate_limited": True}))
+
+
 def slow_label_list(binary: Path) -> None:
     """From now on, the repository's label list answers only after a long wait."""
     state = fake_state(binary)
     (binary / "pending.json").write_text(json.dumps({**state, "slow_labels": True}))
+
+
+def review_thread(thread_id: str, path: str, line: int, body: str) -> dict[str, Any]:
+    """One open review conversation on ``path``'s new ``line``, as GraphQL names it."""
+    comment = {
+        "id": f"{thread_id}-comment",
+        "fullDatabaseId": "1",
+        "author": {"login": "reviewer"},
+        "body": body,
+        "createdAt": "2026-12-01T00:00:00Z",
+        "url": f"https://github.com/acme/app/pull/7#discussion_r{thread_id}",
+        "isMinimized": False,
+        "state": "SUBMITTED",
+        "diffHunk": "",
+        "originalLine": line,
+        "originalStartLine": None,
+        "viewerCanReact": True,
+        "viewerCanUpdate": False,
+        "viewerCanDelete": False,
+        "viewerDidAuthor": False,
+        "reactionGroups": [],
+    }
+    return {
+        "id": thread_id,
+        "path": path,
+        "diffSide": "RIGHT",
+        "line": line,
+        "startLine": None,
+        "startDiffSide": None,
+        "originalLine": line,
+        "originalStartLine": None,
+        "subjectType": "LINE",
+        "isResolved": False,
+        "isOutdated": False,
+        "viewerCanReply": True,
+        "viewerCanResolve": True,
+        "viewerCanUnresolve": False,
+        "comments": {"nodes": [comment], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+    }
 
 
 HEAD = "a" * 40
@@ -290,6 +339,7 @@ def pull_request_config(
     head_ref: str | None = None,
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
+    threads: list[dict[str, Any]] | None = None,
     size: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
@@ -304,6 +354,7 @@ def pull_request_config(
     :param head_ref: The head branch's name as GitHub reports it; ``feature`` by default.
     :param body: The PR's description, in place of the stand-in's own.
     :param comments: The PR's conversation comments, as ``gh pr view`` and GraphQL read them.
+    :param threads: The PR's review conversations, as GraphQL's ``reviewThreads`` nodes.
     :param size: The ``additions``, ``deletions``, ``changedFiles`` and ``updatedAt`` the PR's
         overview reports, as newer hosts read them; absent, the overview has none.
     """
@@ -316,6 +367,7 @@ def pull_request_config(
     if comments is not None:
         pr["comments"] = comments
     return {
+        "threads": list(threads or []),
         "repo": repo,
         "login": login,
         "other_logins": list(other_logins or []),

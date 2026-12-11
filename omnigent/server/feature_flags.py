@@ -2,8 +2,8 @@
 
 Release feature defaults can be overridden by comma-separated names in
 ``OMNIGENT_FEATURES``; prefix a name with ``-`` to disable it. Values are
-resolved once when an application, route factory or runner resource registry
-is built, giving each one an immutable snapshot.
+returned as immutable snapshots. Application and registry instances may retain
+one, while launch-time gates resolve a fresh snapshot for each launch.
 """
 
 from __future__ import annotations
@@ -43,12 +43,14 @@ class Feature(StrEnum):
     IMPORT_REVIEW = "import_review"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
+    CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
     WORKSPACE_CONTENT_SEARCH = "workspace_content_search"
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
+    AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
@@ -88,6 +90,7 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -248,6 +251,20 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.AUTOMATION_DEFERRED_STARTS,
+        description=(
+            "Defer an automation run whose runner a rate limit kept from connecting while "
+            "its host reported it alive: it starts again after a growing, jittered wait, "
+            "for up to 30 minutes, with or without retries. Safe beside older database "
+            "schedulers: one that claims a deferred run cancels it past max_retries or "
+            "starts it at once, as it does any retry, and never runs it twice"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
         feature=Feature.AUTOMATION_OVERLAP_MODE,
         description=(
             "Save an overlap_mode other than allow on automations, so a scheduled run is "
@@ -383,6 +400,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.20.0",
         frontend_visible=False,
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.CLAUDE_EMPTY_STDIN_SHELL,
+        description=(
+            "Run Claude's Bash commands through a packaged wrapper with empty stdin, "
+            "so a command that reads input ends at once"
+        ),
+        owner="runner",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.WORKSPACE_CONTENT_SEARCH,
@@ -624,6 +652,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMPARISON_PATCH_DIFFS,
+        description=(
+            "Show the Changes review's diffs from the host's patch of the comparison, "
+            "reading whole files only to expand them"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
+        default_enabled=True,
     ),
 )
 

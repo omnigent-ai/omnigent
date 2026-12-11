@@ -1580,16 +1580,16 @@ function registerSessionExpiryAccess() {
  * name AND icon are read from the generic prebuilt Electron.app bundle, so they
  * show "Electron" + the atom logo; the correct name/icon only land in a
  * packaged build (electron-builder reads productName + icon.icns). We can't
- * change the dock NAME in dev, but `app.dock.setIcon` lets us at least show the
- * real icon. No-op off macOS / if the image fails to load.
+ * change the dock NAME in dev, but `app.dock.setIcon` lets us at least show an
+ * icon. Dev builds, packaged or not, show the amber dev icon so they stand
+ * apart from an installed Omnigent. No-op off macOS / if the image fails to load.
  */
 function applyDockIcon() {
   if (process.platform !== "darwin" || !app.dock) return;
-  // Packaged builds get the bundle icon (Assets.car / icon.icns), which has
-  // the standard margins and dynamic-icon support; overriding it with the
-  // full-bleed PNG would render oversized in the Dock.
-  if (app.isPackaged) return;
-  const img = nativeImage.createFromPath(ICON_PNG);
+  // Release builds keep the bundle icon (Assets.car / icon.icns), which has
+  // dynamic-icon support.
+  if (!isDevBuild) return;
+  const img = nativeImage.createFromPath(path.join(__dirname, "..", "icons", "dev", "icon.png"));
   if (!img.isEmpty()) app.dock.setIcon(img);
 }
 

@@ -8,6 +8,7 @@ tests cover the bookkeeping behind each; these check the rendered result.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 from pathlib import Path
 
@@ -405,6 +406,47 @@ def test_the_review_follows_the_file_a_person_is_looking_at(
     files.get_by_role("button", name="Show changes").click()
     expect(file_header(review, "src/mod2.py")).to_be_in_viewport(timeout=30_000)
     expect(file_header(review, "src/mod0.py")).not_to_be_in_viewport()
+
+
+def test_the_tree_selects_the_file_the_reader_scrolls_to(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """A file picked in the changed-files tree stays selected only while the review shows it: as
+    the reader scrolls on, the file whose header is pinned at the top becomes the selected row."""
+    base_url, session_id = git_session
+    commit_then_edit(_repository(tmp_path), _MODULES)
+    sidebar, review = open_diffs(page, base_url, session_id, WIDE)
+    set_rail_width(page, sidebar, 760)
+    expect(file_header(review, "src/mod0.py")).to_be_in_viewport(timeout=30_000)
+    tree = sidebar.get_by_role("complementary", name="Changed files")
+
+    def row(name: str) -> Locator:
+        return tree.get_by_role("treeitem", name=re.compile(rf"^{re.escape(name)}"))
+
+    choose_in_tree(page, sidebar, "src/mod1.py")
+    expect(row("mod1.py")).to_have_attribute("aria-selected", "true")
+
+    # The reader scrolls on, past the file they picked, to the end. The last file is too short
+    # to reach the top, so the one above it keeps its header pinned there.
+    _wheel_down_to(page, review, "new 3 40")
+    expect(file_header(review, "src/mod2.py")).to_be_in_viewport()
+    _capture_sidebar_both_schemes(page, sidebar, "tree-follows-review")
+    expect(row("mod2.py")).to_have_attribute("aria-selected", "true", timeout=10_000)
+    expect(row("mod1.py")).to_have_attribute("aria-selected", "false")
+
+
+def _capture_sidebar_both_schemes(page: Page, sidebar: Locator, name: str) -> None:
+    """Save the sidebar as ``name``-light/-dark.png under OMNIGENT_E2E_CAPTURES, when it's set."""
+    target = os.environ.get("OMNIGENT_E2E_CAPTURES")
+    if not target:
+        return
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        page.wait_for_timeout(200)
+        sidebar.screenshot(path=str(Path(target, f"{name}-{scheme}.png")))
+    page.emulate_media(color_scheme="light")
 
 
 # The header's box and its title and ⋯ menu, read across the diff's shadow root.

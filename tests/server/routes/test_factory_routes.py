@@ -78,6 +78,43 @@ async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = T
     return project_id
 
 
+@pytest.mark.asyncio
+async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None:
+    """HTTP sign-offs enforce project isolation, human authority and stale-view refusal."""
+    client, _provider, _app = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    path = f"/v1/projects/{project}/tickets"
+    created = await client.post(
+        path, json={"title": "Rollout", "labels": [{"key": "risk"}]}, headers=AS_ALICE
+    )
+    assert created.status_code == 200, created.text
+    ticket = created.json()["id"]
+    action = path + f"/{ticket}/sign-offs"
+    read = await client.get(action, headers=AS_BOB)
+    assert read.status_code == 200, read.text
+    submission = {"key": "risk-ok", "snapshot": read.json()["snapshot"]}
+    assert (
+        await client.post(action, json=submission, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    other = await _project(client, db_uri)
+    foreign = f"/v1/projects/{other}/tickets/{ticket}/sign-offs"
+    assert (await client.get(foreign, headers=AS_ALICE)).status_code == 404
+    assert (await client.post(foreign, json=submission, headers=AS_ALICE)).status_code == 404
+    accepted = await client.post(action, json=submission, headers=AS_BOB)
+    assert accepted.status_code == 200 and accepted.json()["pending"] == []
+    assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 409
+    events = (await client.get(path + f"/{ticket}/events", headers=AS_ALICE)).json()["data"]
+    assert events[-1]["user_id"] == BOB and events[-1]["session_id"] is None
+    assert events[-1]["payload"]["sign_off"]["key"] == "risk-ok"
+    assert (
+        await client.post(action, json={**submission, "key": "owner-ok"}, headers=AS_ALICE)
+    ).status_code == 422
+    # A downgraded reader can inspect requirements, but cannot replay an old Manager action.
+    _share(db_uri, project, LEVEL_READ)
+    assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
+
+
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None

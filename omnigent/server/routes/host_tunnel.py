@@ -36,14 +36,19 @@ from omnigent.db.utils import now_epoch
 from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase
 from omnigent.host.frames import (
+    CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
+    HostChromeBrowserConfigResultFrame,
+    HostChromeCopySignInsResultFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelResultFrame,
     HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupConfigResultFrame,
     HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupSettingsFrame,
     HostChromeProfileSetupStatusResultFrame,
@@ -424,6 +429,7 @@ def create_host_tunnel_router(
             raw = await receive_tunnel_hello(ws, peer_kind="host", peer_id=host_id)
             if raw is None:
                 return
+            hello_received_at = time.monotonic()
             frame = decode_host_frame(raw)
             if not isinstance(frame, HostHelloFrame):
                 error = "expected host.hello frame"
@@ -511,12 +517,27 @@ def create_host_tunnel_router(
             # started learns the host's gateway backing here, so a server
             # restart converges as soon as each host reconnects.
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
-            if chrome_profile_setup is not None and CAP_CHROME_PROFILE_SETUP in frame.capabilities:
+            if (
+                chrome_profile_setup is not None
+                and CAP_CHROME_PROFILE_SETUP in frame.capabilities
+                # A setting with only copy_sign_in_domains is invalid to an older host,
+                # which would then drop its own setting for it.
+                and (
+                    chrome_profile_setup.guides_sign_in
+                    or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
+                )
+            ):
                 # Queued ahead of any launch, so every runner the host spawns gets it.
+                # A host that predates `*_match` reads every pattern as a regex.
+                sent_setup = (
+                    chrome_profile_setup
+                    if CAP_CHROME_PROFILE_SETUP_CONFIG in frame.capabilities
+                    else chrome_profile_setup.regex_only()
+                )
                 conn.enqueue(
                     encode_host_frame(
                         HostChromeProfileSetupSettingsFrame(
-                            profile_setup=chrome_profile_setup.model_dump(mode="json")
+                            profile_setup=sent_setup.to_json_object()
                         )
                     )
                 )
@@ -528,16 +549,26 @@ def create_host_tunnel_router(
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             conn.diagnostics.frame_received()
+            # Splits the time since accept: waiting on the host, then registering it here.
+            hello_wait_ms = round((hello_received_at - connected_at) * 1000)
+            registration_ms = round((time.monotonic() - hello_received_at) * 1000)
             _logger.info(
-                "Host %s connected (version=%s, name=%s, runners=%s)",
+                "Host %s connected (version=%s, name=%s, runners=%s, process_age_ms=%s, "
+                "hello_wait_ms=%s, registration_ms=%s)",
                 host_id,
                 frame.version,
                 frame.name,
                 frame.runners,
+                frame.process_age_ms,
+                hello_wait_ms,
+                registration_ms,
                 extra=debug_event(
                     "host_tunnel",
                     phase="connected",
                     version=frame.version,
+                    process_age_ms=frame.process_age_ms,
+                    hello_wait_ms=hello_wait_ms,
+                    registration_ms=registration_ms,
                     **connection_attrs(),
                 ),
             )
@@ -1234,7 +1265,10 @@ async def _receive_loop(
             HostChromeProfileSetupResultFrame
             | HostChromeProfileSetupCancelResultFrame
             | HostChromeProfileSetupStatusResultFrame
-            | HostChromeProfileResetResultFrame,
+            | HostChromeProfileResetResultFrame
+            | HostChromeProfileSetupConfigResultFrame
+            | HostChromeCopySignInsResultFrame
+            | HostChromeBrowserConfigResultFrame,
         ):
             if isinstance(frame, HostChromeProfileSetupResultFrame):
                 pending = conn.pending_chrome_profile_setup_starts
@@ -1242,6 +1276,12 @@ async def _receive_loop(
                 pending = conn.pending_chrome_profile_setup_cancels
             elif isinstance(frame, HostChromeProfileSetupStatusResultFrame):
                 pending = conn.pending_chrome_profile_setup_statuses
+            elif isinstance(frame, HostChromeProfileSetupConfigResultFrame):
+                pending = conn.pending_chrome_profile_setup_configs
+            elif isinstance(frame, HostChromeCopySignInsResultFrame):
+                pending = conn.pending_chrome_copy_sign_ins
+            elif isinstance(frame, HostChromeBrowserConfigResultFrame):
+                pending = conn.pending_chrome_browser_configs
             else:
                 pending = conn.pending_chrome_profile_resets
             chrome_future = pending.pop(frame.request_id, None)

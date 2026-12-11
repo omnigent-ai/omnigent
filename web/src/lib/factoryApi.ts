@@ -520,7 +520,23 @@ export interface StageCount extends TicketCount {
 
 export interface TicketActions {
   needs?: "you" | "input";
-  owner?: string;
+  owner?: string | readonly string[];
+  onUnsupportedOwnerFilter?: () => void;
+}
+
+function ownerFiltered<T>(value: T, actions: TicketActions): T {
+  const owners = [...new Set(Array.isArray(actions.owner) ? actions.owner : [])];
+  const applied = (value as { applied_owners?: unknown }).applied_owners;
+  if (
+    owners.length > 1 &&
+    (!Array.isArray(applied) ||
+      applied.length !== owners.length ||
+      owners.some((owner) => !applied.includes(owner)))
+  ) {
+    actions.onUnsupportedOwnerFilter?.();
+    throw new ApiError("This server can filter by one owner at a time.", 409, null);
+  }
+  return value;
 }
 
 function actionParams(actions: TicketActions) {
@@ -611,6 +627,15 @@ export const factoryKeys = {
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
+  ownerFilterCandidates: (projectId: string, viewer: string) =>
+    [
+      "factory",
+      projectId,
+      "owner-filter-candidates",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
   boardView: (projectId: string, viewer: string | null, actions: TicketActions) =>
     [
       "factory",
@@ -982,10 +1007,10 @@ export function getTicketSummary(
   q?: string,
   signal?: AbortSignal,
 ): Promise<{ stages: StageCount[] }> {
-  return request(
+  return request<{ stages: StageCount[] }>(
     projectPath(projectId, `/tickets/summary${query({ ...actionParams(actions), q })}`),
     { signal },
-  );
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 /** Replace the project's stages, moving removed stages' tickets (Editor). */
@@ -994,8 +1019,12 @@ export function editStages(projectId: string, edit: StageEdit): Promise<FactoryS
 }
 
 /** Renew live-state freshness only after a successful page read. */
-async function ticketPage(path: string, signal?: AbortSignal): Promise<Page<Ticket>> {
-  const page = await request<Page<Ticket>>(path, { signal });
+async function ticketPage(
+  path: string,
+  signal?: AbortSignal,
+  actions: TicketActions = {},
+): Promise<Page<Ticket>> {
+  const page = ownerFiltered(await request<Page<Ticket>>(path, { signal }), actions);
   const receivedAt = Date.now();
   return {
     ...page,
@@ -1021,6 +1050,7 @@ export function listTickets(
       `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
     ),
     signal,
+    actions,
   );
 }
 
@@ -1054,18 +1084,21 @@ export async function listCellTickets(
   signal?: AbortSignal,
   actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
-  // An Owner lane and Yours intersect only when their exact owner ids match.
-  if (filter.group === "owner" && actions.owner !== undefined && filter.value !== actions.owner) {
+  const owners = typeof actions.owner === "string" ? [actions.owner] : actions.owner;
+  if (filter.group === "owner" && owners?.length && !owners.includes(filter.value)) {
     return { data: [], next_cursor: null };
   }
   const params = {
+    ...actionParams(actions),
     stage_id: stageId,
     [filter.group]: filter.value,
     after,
     limit: CELL_PAGE,
-    ...actionParams(actions),
   };
-  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal, {
+    ...actions,
+    owner: params.owner,
+  });
   if (filter.group === "kind") {
     const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
     if (applied.group !== "kind" || applied.value !== filter.value)
@@ -1099,7 +1132,7 @@ export function getTicketCounts(
     projectId,
     `/tickets/counts${query({ group, value: values, ...actionParams(actions) })}`,
   );
-  return request(path, { signal });
+  return request<TicketGroupCounts>(path, { signal }).then((page) => ownerFiltered(page, actions));
 }
 
 /** A capped count as shown: "100+" past the cap. */
@@ -1126,10 +1159,10 @@ export function searchTickets(
   signal?: AbortSignal,
   actions: TicketActions = {},
 ): Promise<Page<TicketSearchResult>> {
-  return request(
+  return request<Page<TicketSearchResult>>(
     projectPath(projectId, `/tickets/search${query({ q, after, ...actionParams(actions) })}`),
     { signal },
-  );
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
@@ -1173,6 +1206,42 @@ export function listTicketSessionNames(
       `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
     ),
   );
+}
+
+export interface TicketSignOffs {
+  snapshot: string;
+  last_position: number;
+  pending: {
+    key: string;
+    scope: "ticket" | "commit";
+    eligible: boolean;
+    action: "approve" | null;
+    unavailable_reason: string | null;
+  }[];
+  stored_commits: { key: string; sha: string; freshness: "unverified" }[];
+}
+
+export interface TicketSignOffSubmission {
+  key: "product-ok" | "risk-ok";
+  snapshot: string;
+}
+
+/** Requirements and caller eligibility, independent of whether an ask is open. */
+export function getTicketSignOffs(
+  projectId: string,
+  ticketId: string,
+  signal?: AbortSignal,
+): Promise<TicketSignOffs> {
+  return request(ticketPath(projectId, ticketId, "/sign-offs"), { signal });
+}
+
+/** An explicit human decision against a requirement snapshot; never retried automatically. */
+export function approveTicketSignOff(
+  projectId: string,
+  ticketId: string,
+  submission: TicketSignOffSubmission,
+): Promise<TicketSignOffs> {
+  return send(ticketPath(projectId, ticketId, "/sign-offs"), "POST", submission);
 }
 
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */
@@ -1525,7 +1594,7 @@ export function setFactoryRouter(
   return send(projectPath(projectId, "/factory/router"), "PUT", { identity_id: identityId });
 }
 
-/** Only the owner chooses which role may review changes on their behalf. */
+/** A project owner or Manager chooses which role may review changes. */
 export function setFactoryReviewer(
   projectId: string,
   identityId: string | null,
@@ -1536,7 +1605,7 @@ export function setFactoryReviewer(
 /** The server permits at most five reviewers, with review-stage work sent to the first. */
 export const FACTORY_REVIEWERS_MAX = 5;
 
-/** Only the owner, in person, may choose the ordered reviewers; an empty list means owner only. */
+/** An owner or Manager, in person, may choose reviewers; an empty list means owner only. */
 export function setFactoryReviewers(
   projectId: string,
   identityIds: readonly string[],

@@ -1,7 +1,8 @@
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { copyText } from "@/lib/clipboard";
+import { copyLink } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
+import { useFactoryTicketLink } from "./useFactoryTicketLink";
 
 /** The optional per-project display number assigned to a Factory ticket. */
 export function factoryTicketNumberLabel(number: number | null | undefined): string | null {
@@ -40,13 +41,20 @@ export function FactoryTicketNumberLabel({
   );
 }
 
-/** Copies the open ticket's project-scoped number as plain text. */
-export function FactoryTicketNumberCopy({ number }: { number: number | null | undefined }) {
+/** Copies the open ticket's number with its link for rich-text paste targets. */
+export function FactoryTicketNumberCopy({
+  number,
+  ticketId,
+}: {
+  number: number | null | undefined;
+  ticketId: string;
+}) {
+  const url = useFactoryTicketLink(ticketId);
   const label = factoryTicketNumberLabel(number);
   if (label === null) return null;
   const copyLabel = label;
   function copy() {
-    void copyText(copyLabel).then(
+    void copyLink(copyLabel, url).then(
       () => toast.success(`${copyLabel} copied`),
       () => toast.error(`Couldn’t copy ${copyLabel}`),
     );

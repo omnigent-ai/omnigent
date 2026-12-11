@@ -14,11 +14,11 @@ export function projectSessionPanelSearch(sessionId: string): string {
   return `?${new URLSearchParams({ [PROJECT_PANEL_SESSION_PARAM]: sessionId })}`;
 }
 
-/** The board search with its Lead session open and conflicting side surfaces closed. */
-export function projectLeadPanelSearch(search: URLSearchParams, sessionId: string): string {
+/** The board search with a team session open and conflicting side surfaces closed. */
+export function projectBoardSessionPanelSearch(search: URLSearchParams, sessionId: string): string {
   const next = new URLSearchParams(search);
   next.set(PROJECT_PANEL_SESSION_PARAM, sessionId);
-  for (const key of LEAD_PANEL_CLOSES) next.delete(key);
+  for (const key of SESSION_PANEL_CLOSES) next.delete(key);
   return next.toString();
 }
 
@@ -55,7 +55,7 @@ export function projectTicketChatSearch(
 /** The Factory project home's query parameter naming its open tool: Files or Team. */
 export const PROJECT_TOOL_PARAM = "tool";
 
-const LEAD_PANEL_CLOSES = [
+const SESSION_PANEL_CLOSES = [
   PROJECT_PANEL_TICKET_PARAM,
   PROJECT_PANEL_CHAT_PARAM,
   "event",
@@ -63,9 +63,12 @@ const LEAD_PANEL_CLOSES = [
   "tab",
 ];
 
-/** Whether side-panel state changed while the current Lead session was resolving. */
-export function leadPanelSurfaceChanged(before: URLSearchParams, after: URLSearchParams): boolean {
-  return [PROJECT_PANEL_SESSION_PARAM, ...LEAD_PANEL_CLOSES].some(
+/** Whether side-panel state changed while a project session was resolving. */
+export function sessionPanelSurfaceChanged(
+  before: URLSearchParams,
+  after: URLSearchParams,
+): boolean {
+  return [PROJECT_PANEL_SESSION_PARAM, ...SESSION_PANEL_CLOSES].some(
     (key) => before.get(key) !== after.get(key),
   );
 }

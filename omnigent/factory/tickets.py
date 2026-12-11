@@ -108,6 +108,7 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_EVENT_CAP,
     TICKET_PAGE_MAX,
+    OwnerSelection,
     Ticket,
     TicketChange,
     TicketEvent,
@@ -686,6 +687,8 @@ def _reads(
     caller: FactoryCaller,
     labels: Sequence[Mapping[str, Any]],
     removed: Collection[str] = (),
+    *,
+    session: Session | None = None,
 ) -> _Reads:
     keys = {label["key"] for label in labels} | set(removed)
     members: Mapping[str, int] = {}
@@ -695,7 +698,12 @@ def _reads(
         role_names = tuple(project_roles(factory.identities, caller.project).names.values())
     acting_as = None
     if keys & {APPROVED_LABEL, RISK_LABEL, KIND_LABEL} and caller.source_session_id is not None:
-        acting_as = factory.session_identity(caller.source_session_id, caller.project.id)
+        acting_as = factory.session_identity(
+            caller.source_session_id,
+            caller.project.id,
+            session=session,
+            lock=session is not None and APPROVED_LABEL in keys,
+        )
     if acting_as is None:
         return _Reads(members, role_names)
     settings = factory_settings(caller.project.config)
@@ -711,6 +719,25 @@ def _reads(
         from_reviewer=acting_as in reviewer_identities(settings),
         from_router=from_router,
     )
+
+
+def _approval_context(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    project: Project,
+    session: Session,
+    labels: Sequence[Mapping[str, Any]],
+    removed: Collection[str] = (),
+) -> tuple[FactoryCaller, _Reads]:
+    """Recheck approval authority under the project's lock, retaining the turn cap."""
+    if not factory.project_active(project):
+        raise _ticket_not_found()
+    level = factory.project_level(project, caller.user_id, session=session) or 0
+    if caller.level_cap is not None:
+        level = min(level, caller.level_cap)
+    current = replace(caller, project=project, level=level)
+    require_level(current, LEVEL_EDIT)
+    return current, _reads(factory, current, labels, removed, session=session)
 
 
 @dataclass(frozen=True)
@@ -882,6 +909,18 @@ def create_ticket(
         explicit=True,
         original_labels=validated_labels,
     )
+    current = caller
+
+    def check_project(session: Session, project: Project) -> None:
+        nonlocal current
+        current, reads = _approval_context(factory, caller, project, session, stored)
+        given_sign_offs(
+            current,
+            (),
+            stored,
+            from_reviewer=reads.from_reviewer,
+            from_router=reads.from_router,
+        )
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
@@ -896,6 +935,9 @@ def create_ticket(
             title=title,
             description=description,
             choose_stage=choose,
+            check_project=check_project
+            if APPROVED_LABEL in {label["key"] for label in stored}
+            else None,
             actor=caller.actor,
             labels=stored,
             related_ids=related,
@@ -911,7 +953,7 @@ def create_ticket(
         session_id=caller.source_session_id,
         subject_id=ticket.id,
     )
-    return _with_ask(factory, caller, ticket)
+    return _with_ask(factory, current, ticket)
 
 
 def update_ticket(
@@ -977,6 +1019,15 @@ def update_ticket(
     if all(value is None for value in requested) and not (added or removed or linked):
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
+    current, current_reads = caller, reads
+    approving = APPROVED_LABEL in {label["key"] for label in added}
+
+    def check_project(session: Session, project: Project) -> None:
+        nonlocal current, current_reads
+        current, current_reads = _approval_context(
+            factory, caller, project, session, added, removed
+        )
+
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
     ask_field = next(
         (
@@ -995,8 +1046,8 @@ def update_ticket(
             _require_complete(target or previous)
         moved_to = target if target is not None and target.id != ticket.stage_id else None
         settled = _settle(
-            caller,
-            reads,
+            current,
+            current_reads,
             before=ticket.labels,
             after=labels_after(ticket.labels, added, sorted(removed)),
             requested_by=ticket.requested_by,
@@ -1012,13 +1063,13 @@ def update_ticket(
         ask_redacted = [entry for entry in found if labels is None and entry["field"] == ask_field]
         changes: dict[str, Any] = {
             name: value
-            for name, value, current in (
+            for name, value, previous_value in (
                 ("title", new_title, ticket.title),
                 ("description", new_description, ticket.description),
                 ("labels", labels, ticket.labels),
                 ("related_ids", related, ticket.related_ids),
             )
-            if value is not None and value != current
+            if value is not None and value != previous_value
         }
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
@@ -1045,7 +1096,7 @@ def update_ticket(
             payload=payload,
             comment=comment_payload,
             comment_with_move=final and moved_to is not None,
-            settles_handoffs_for=_settles_handoffs(caller, comment_payload, answering),
+            settles_handoffs_for=_settles_handoffs(current, comment_payload, answering),
             events=(*_ask_events(settled, redacted=ask_redacted), *linked),
         )
 
@@ -1055,7 +1106,8 @@ def update_ticket(
             ticket_key,
             actor=caller.actor,
             edit=edit,
-            lock_project=stage_id is not None or final,
+            lock_project=stage_id is not None or final or approving,
+            check_project=check_project if approving else None,
             latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
         )
     if written is None:
@@ -1063,7 +1115,7 @@ def update_ticket(
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket)
-    return _with_ask(factory, caller, ticket, asked)
+    return _with_ask(factory, current, ticket, asked)
 
 
 def comment_on_ticket(
@@ -1518,7 +1570,10 @@ def _require_exact(factory: FactoryRuntime, field: str) -> None:
 
 def _filter_fingerprint(lane: TicketFilter, stage_id: str | None) -> str:
     """A short digest of one filtered listing, so its cursors resume only that listing."""
-    listing = json.dumps([lane.field, lane.value, stage_id], separators=(",", ":"))
+    listing = json.dumps(
+        [lane.field, lane.values if lane.values is not None else lane.value, stage_id],
+        separators=(",", ":"),
+    )
     return hashlib.sha256(listing.encode()).hexdigest()[:16]
 
 
@@ -1567,7 +1622,7 @@ def _board_mark(
     selected: _BoardFilter,
     mode: str,
     stage_id: str | None,
-    owner: str | None,
+    owner: OwnerSelection,
     kind: str | None = None,
 ) -> str:
     scope = [
@@ -1583,6 +1638,14 @@ def _board_mark(
     if kind is not None:
         scope.extend(["kind", kind])
     return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def _owner_contains(owner: OwnerSelection, value: str | None) -> bool:
+    return (
+        owner is None
+        or owner == ()
+        or (value or "") in ((owner,) if isinstance(owner, str) else owner)
+    )
 
 
 def _board_hit(
@@ -1613,7 +1676,7 @@ def _board_scan(
     selected: _BoardFilter,
     *,
     stage_id: str | None,
-    owner: str | None,
+    owner: OwnerSelection,
     after: str | None,
     limit: int,
     budget: list[int],
@@ -1651,7 +1714,7 @@ def _board_scan(
         more = page.next_cursor is not None
         for index, ticket in enumerate(page.items):
             cursor = ticket_cursor(ticket)
-            if kind is not None and owner is not None and ticket.owner_id != (owner or None):
+            if kind is not None and not _owner_contains(owner, ticket.owner_id):
                 continue
             hit = _board_hit(ticket, caller, selected, asks)
             if hit is not None:
@@ -1668,7 +1731,7 @@ def _board_listing(
     selected: _BoardFilter,
     *,
     stage_id: str | None,
-    owner: str | None,
+    owner: OwnerSelection,
     after: str | None,
     limit: int,
     mode: str,
@@ -1707,17 +1770,19 @@ def _board_counts(
     factory: FactoryRuntime,
     caller: FactoryCaller,
     selected: _BoardFilter,
-    owners: Sequence[str | None],
+    owners: Sequence[OwnerSelection],
     *,
-    owner_filter: str | None = None,
+    owner_filter: OwnerSelection = None,
     field: str = "owner",
-) -> dict[tuple[str | None, str], dict[str, Any]]:
+) -> dict[tuple[OwnerSelection, str], dict[str, Any]]:
     """Count cells with one shared candidate budget; unknown is never zero or a guess."""
     budget = [SCAN_MAX]
-    result: dict[tuple[str | None, str], dict[str, Any]] = {}
+    result: dict[tuple[OwnerSelection, str], dict[str, Any]] = {}
     for owner in owners:
         for stage in _stages(caller.project).stages:
-            if field == "owner" and owner_filter is not None and owner != owner_filter:
+            if field == "owner" and not _owner_contains(
+                owner_filter, owner if isinstance(owner, str) else None
+            ):
                 n, exhausted = 0, True
             elif budget[0] > 1:
                 found, cursor = _board_scan(
@@ -1726,7 +1791,7 @@ def _board_counts(
                     selected,
                     stage_id=stage.id,
                     owner=owner if field == "owner" else owner_filter,
-                    kind=owner if field == "kind" else None,
+                    kind=owner if field == "kind" and isinstance(owner, str) else None,
                     after=None,
                     limit=FILTER_COUNT_MAX + 1,
                     budget=budget,
@@ -1748,7 +1813,7 @@ def list_tickets(
     caller: FactoryCaller,
     *,
     stage_id: str | None = None,
-    owner: str | None = None,
+    owner: OwnerSelection = None,
     kind: str | None = None,
     after: str | None = None,
     limit: int = 50,
@@ -1953,7 +2018,7 @@ def ticket_summary(
     caller: FactoryCaller,
     *,
     needs: str | None = None,
-    owner: str | None = None,
+    owner: OwnerSelection = None,
     query: str | None = None,
 ) -> dict[str, Any]:
     """How many tickets each of the project's stages holds, counted up to
@@ -2074,7 +2139,7 @@ def ticket_counts(
     values: Sequence[str],
     *,
     needs: str | None = None,
-    owner: str | None = None,
+    owner: OwnerSelection = None,
     query: str | None = None,
 ) -> dict[str, Any]:
     """How many tickets each of *values* (lanes of filter *field*) holds in each of the
@@ -2249,7 +2314,7 @@ def search_tickets(
     after: str | None = None,
     limit: int = SEARCH_PAGE_DEFAULT,
     needs: str | None = None,
-    owner: str | None = None,
+    owner: OwnerSelection = None,
 ) -> dict[str, Any]:
     """Tickets whose title or description holds every word of *query*, newest first.
 

@@ -22,11 +22,13 @@ from typing import Any, Generic, TypeVar, cast
 
 from sqlalchemy import (
     LargeBinary,
+    case,
     delete,
     func,
     insert,
     inspect,
     literal,
+    or_,
     select,
     text,
     tuple_,
@@ -247,6 +249,9 @@ class TicketNumberBackfillProgress:
     next_cursor: str | None
 
 
+OwnerSelection = str | tuple[str, ...] | None
+
+
 @dataclass(frozen=True)
 class TicketFilter:
     """One indexed filter: a field of :data:`FILTER_FIELDS` and its stored value, or
@@ -254,6 +259,7 @@ class TicketFilter:
 
     field: str
     value: str | None
+    values: tuple[str | None, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -269,7 +275,7 @@ class FilterLanes:
     has_more: bool
 
 
-def ticket_filter(*, owner: str | None = None, kind: str | None = None) -> TicketFilter | None:
+def ticket_filter(*, owner: OwnerSelection = None, kind: str | None = None) -> TicketFilter | None:
     """One indexed filter in its stored form; an empty value selects SQL NULL."""
     if owner is not None and kind is not None:
         raise TicketStoreError("give one indexed ticket filter")
@@ -281,6 +287,19 @@ def ticket_filter(*, owner: str | None = None, kind: str | None = None) -> Ticke
         return TicketFilter("kind", kind)
     if owner is None:
         return None
+    if isinstance(owner, tuple):
+        if not owner:
+            return None
+        values = tuple(
+            selected.value
+            for value in sorted(set(owner))
+            if (selected := ticket_filter(owner=value)) is not None
+        )
+        return (
+            TicketFilter("owner", values[0])
+            if len(values) == 1
+            else TicketFilter("owner", None, values)
+        )
     if owner == FILTER_NULL:
         return TicketFilter("owner", None)
     # The writer's own projection, so a filter follows it exactly.
@@ -364,6 +383,14 @@ class PendingNotification:
     actor: EventActor
     created_at: int
     notification_state: int
+
+
+@dataclass(frozen=True)
+class ScanEvent(PendingNotification):
+    """Activity metadata with label provenance opened inside the scan's gates."""
+
+    payload: dict[str, Any] | None = None
+    payload_unreadable: bool = False
 
 
 @dataclass(frozen=True)
@@ -826,6 +853,7 @@ class SqlAlchemyProjectTicketStore:
         actor: EventActor,
         stage_id: str | None = None,
         choose_stage: StageChoice | None = None,
+        check_project: Callable[[Session, Project], None] | None = None,
         labels: Iterable[dict[str, str]] = (),
         related_ids: Sequence[str] = (),
         requested_by: str | None = None,
@@ -837,7 +865,8 @@ class SqlAlchemyProjectTicketStore:
         Give its stage as *stage_id*, or *choose_stage* to pick it with the project row
         locked first, the order a stage edit locks in, so the stage can't be removed
         before the ticket commits. *events* are ``(kind, payload)`` pairs recorded
-        after the ``created`` event.
+        after the ``created`` event. *check_project* runs under the project lock
+        using the write session, before the ticket is created.
         """
         project_id = _require_id(project_id, "project")
         if (stage_id is None) == (choose_stage is None):
@@ -854,6 +883,8 @@ class SqlAlchemyProjectTicketStore:
             project = _lock_project(session, project_id)
             if project is None:
                 raise TicketProjectNotFoundError("project not found")
+            if check_project is not None:
+                check_project(session, project)
             stage, recorded = (
                 choose_stage(project) if choose_stage is not None else (stage_id or "", {})
             )
@@ -1212,7 +1243,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
-        owner: str | None = None,
+        owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
@@ -1298,11 +1329,13 @@ class SqlAlchemyProjectTicketStore:
         return Page(items, next_cursor)
 
     def scan_ticket_activity(
-        self, project_id: str, ticket_ids: Sequence[str]
-    ) -> dict[str, list[PendingNotification]]:
-        """Twenty indexed metadata rows per ticket, combined in one statement."""
+        self, project_id: str, ticket_ids: Sequence[str], *, payload_ticket_ids: Sequence[str] = ()
+    ) -> dict[str, list[ScanEvent]]:
+        """Read twenty indexed rows per ticket, opening payloads only for due waits."""
         if not ticket_ids or len(ticket_ids) > 100:
             raise TicketStoreError("scan activity needs one to a hundred tickets")
+        if not set(payload_ticket_ids).issubset(ticket_ids):
+            raise TicketStoreError("scan payloads must belong to its activity page")
         event = SqlProjectTicketEvent
         columns = [
             event.workspace_id,
@@ -1316,6 +1349,10 @@ class SqlAlchemyProjectTicketStore:
             event.agent_id,
             event.created_at,
             event.notification_state,
+            case(
+                (event.ticket_id.in_(payload_ticket_ids), type_coerce(event.payload, LargeBinary)),
+                else_=None,
+            ).label("stored_payload"),
         ]
         ranges = [
             select(
@@ -1335,11 +1372,21 @@ class SqlAlchemyProjectTicketStore:
             for ticket_id in ticket_ids
         ]
         stmt = union_all(*ranges) if len(ranges) > 1 else ranges[0]
-        result: dict[str, list[PendingNotification]] = {}
+        result: dict[str, list[ScanEvent]] = {}
         with self._session("scan_ticket_activity") as session:
-            for row in session.execute(stmt):
+            rows = list(session.execute(stmt))
+            opened = iter(
+                open_json_envelope_page(
+                    current_workspace_id(),
+                    [row.stored_payload for row in rows if row.stored_payload is not None],
+                    max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+                    domain=FACTORY_ENVELOPE_DOMAIN,
+                )
+            )
+            for row in rows:
+                payload = next(opened) if row.stored_payload is not None else None
                 result.setdefault(row.ticket_id, []).append(
-                    PendingNotification(
+                    ScanEvent(
                         row.workspace_id,
                         row.project_id,
                         row.ticket_id,
@@ -1353,15 +1400,30 @@ class SqlAlchemyProjectTicketStore:
                         ),
                         row.created_at,
                         row.notification_state,
+                        payload if isinstance(payload, dict) else None,
+                        isinstance(payload, EnvelopeDecodeError),
                     )
                 )
         return result
 
     def append_scan_reminder(
-        self, snapshot: Ticket, *, event_id: str, actor: EventActor, text: str
+        self,
+        snapshot: Ticket,
+        *,
+        event_id: str,
+        actor: EventActor,
+        text: str,
+        waiting: str | None = None,
+        recipient: str | None = None,
     ) -> bool:
         """Append once under the ticket lock, only while its snapshot is current."""
         _check_actor(actor, self._session_ids)
+        if (waiting is None) != (recipient is None):
+            raise TicketStoreError("a waiting wake requires both its label and recipient")
+        if recipient is not None:
+            recipient = self._session_ids.to_public(
+                _stored_session(self._session_ids, recipient, "singleton recipient")
+            )
         key = (current_workspace_id(), snapshot.project_id, snapshot.id)
 
         def write(session: Session) -> bool:
@@ -1374,13 +1436,22 @@ class SqlAlchemyProjectTicketStore:
                 return False
             if not _has_room(row, stage_move=False):
                 return False
+            payload: dict[str, Any] = {"text": text, "system_actor": "board-stall-scanner"}
+            if waiting is not None:
+                if not any(label == {"key": "waiting", "value": waiting} for label in row.labels):
+                    return False
+                row.labels = [label for label in row.labels if label["key"] != "waiting"]
+                payload["changes"] = {"labels": row.labels}
+                payload[BATCH_PAYLOAD_KEY] = {"version": 1, "singleton": recipient}
             event = _append(
                 session,
                 row,
                 "execution",
-                {"text": text, "system_actor": "board-stall-scanner"},
+                payload,
                 actor,
-                NOTIFICATION_DIGEST_PENDING,
+                NOTIFICATION_SINGLETON_PENDING
+                if waiting is not None
+                else NOTIFICATION_DIGEST_PENDING,
                 session_ids=self._session_ids,
             )
             event.id = _require_id(event_id, "event")
@@ -1396,7 +1467,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
-        owner: str | None = None,
+        owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
@@ -1419,7 +1490,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
-        owner: str | None = None,
+        owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
@@ -1445,6 +1516,10 @@ class SqlAlchemyProjectTicketStore:
         if after is not None:
             created_at, last_id = _split_cursor(after, 2)
             cursor = (_cursor_int(created_at), _require_id(last_id, "cursor"))
+        if lane is not None and lane.values is not None and stage_id is not None:
+            return self._list_across_stages(
+                project_id, lane, [stage_id], cursor, limit, include_roles=include_roles
+            )
         if lane is not None and stage_id is None:
             stages = list(dict.fromkeys(stage_ids))
             if not stages or len(stages) > STAGES_MAX:
@@ -1511,26 +1586,37 @@ class SqlAlchemyProjectTicketStore:
         """One filter's page across *stages*: each stage's next keys from the filter's
         index, read in one statement so a ticket moving between stages is seen once, merged
         newest first, then only the rows the page returns, by primary key."""
+        lanes = (
+            [lane]
+            if lane.values is None
+            else [TicketFilter(lane.field, value) for value in lane.values]
+        )
         ranges = [
             select(
                 _cell(
                     select(SqlProjectTicket.created_at, SqlProjectTicket.id),
                     project_id,
-                    lane,
+                    selected,
                     stage,
                 )
                 .where(*self._newest_after(cursor))
-                .order_by(*_newest_in_cell(lane, self._dialect))
+                .order_by(*_newest_in_cell(selected, self._dialect))
                 .limit(limit + 1)
                 .subquery()
             )
             for stage in stages
+            for selected in lanes
         ]
+        statement = (
+            (union_all(*ranges) if len(ranges) > 1 else ranges[0])
+            if lane.values is None
+            else _merge_key_ranges(ranges, limit)
+        )
         rows: list[SqlProjectTicket] = []
         names: dict[str, str | EnvelopeDecodeError] = {}
         numbers_ready = self._ticket_numbers_ready()
         with self._session("list_filtered_tickets") as session:
-            keys = session.execute(union_all(*ranges) if len(ranges) > 1 else ranges[0])
+            keys = session.execute(statement)
             newest = sorted({(created_at, ticket_id) for created_at, ticket_id in keys})
             newest = newest[::-1][: limit + 1]
             chosen = [ticket_id for _created_at, ticket_id in newest[:limit]]
@@ -2883,6 +2969,34 @@ class SqlAlchemyProjectTicketStore:
                 )
             )
 
+    def scan_linked_tickets(self, project_id: str, ticket_ids: Sequence[str]) -> set[str]:
+        """Return which of up to a hundred tickets have at least one linked session."""
+        if len(ticket_ids) > 100:
+            raise TicketStoreError("linked-ticket scan takes at most a hundred tickets")
+        project = parse_id(project_id)
+        keys = {parse_id(ticket_id): ticket_id for ticket_id in ticket_ids}
+        if project is None or not keys or None in keys:
+            return set()
+        link = SqlProjectTicketSession
+        # One primary-key probe per ticket, each stopping at its first link.
+        ranges = [
+            select(
+                select(link.ticket_id)
+                .with_hint(link, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .where(
+                    link.workspace_id == current_workspace_id(),
+                    link.project_id == project,
+                    link.ticket_id == ticket,
+                )
+                .limit(1)
+                .subquery()
+            )
+            for ticket in keys
+        ]
+        stmt = union_all(*ranges) if len(ranges) > 1 else ranges[0]
+        with self._session("scan_linked_tickets") as session:
+            return {keys[found] for found in session.scalars(stmt) if found in keys}
+
     # ── Deletes ─────────────────────────────────────────────────────────────
 
     def delete_ticket(self, project_id: str, ticket_id: str) -> bool:
@@ -3133,7 +3247,28 @@ def _newest_in_cell(lane: TicketFilter, dialect: str) -> tuple[Any, ...]:
 
 def _matches(lane: TicketFilter) -> Any:
     column, _index = _filter_index(lane.field)
+    if lane.values is not None:
+        return or_(
+            *(column.is_(None) if value is None else column == value for value in lane.values)
+        )
     return column.is_(None) if lane.value is None else column == lane.value
+
+
+def _merge_key_ranges(ranges: list[Any], limit: int) -> Any:
+    while True:
+        merged: list[Any] = []
+        for offset in range(0, len(ranges), 100):
+            branches = ranges[offset : offset + 100]
+            combined = (union_all(*branches) if len(branches) > 1 else branches[0]).subquery()
+            statement = (
+                select(combined.c.created_at, combined.c.id)
+                .order_by(combined.c.created_at.desc(), combined.c.id.desc())
+                .limit(limit + 1)
+            )
+            merged.append(statement)
+        if len(merged) == 1:
+            return merged[0]
+        ranges = [select(statement.subquery()) for statement in merged]
 
 
 def _cell(stmt: Any, project_id: str, lane: TicketFilter, stage_id: str) -> Any:

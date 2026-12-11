@@ -337,6 +337,13 @@ function serve({
       }
       return json(state.ticket);
     }
+    if (path === `${TICKET}/sign-offs` && method === "GET")
+      return json({
+        snapshot: "a".repeat(64),
+        last_position: state.ticket.last_position,
+        pending: [],
+        stored_commits: [],
+      });
     if (path === `${TICKET}/events`) {
       const offset = Number(requestUrl.searchParams.get("after") ?? 0);
       const events = [...state.events].reverse();
@@ -452,6 +459,9 @@ function serve({
       state.links = state.links.filter((link) => link.id !== path.slice(LINKS.length + 1));
       return json({ deleted: true });
     }
+    // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
+    if (path === `${PROJECT}/factory/mandate-proposals` && method === "GET")
+      return json({ items: [], next_cursor: null });
     unhandled.push(`${method} ${path}`);
     return json(
       { error: { code: "not_found", message: `Unexpected request: ${method} ${path}` } },
@@ -639,6 +649,16 @@ const CONNECTIONS_INFO = {
   scheduled_task_session_modes: true,
   enabled_connections: ["github", "mcp"],
 };
+
+function mountBoard() {
+  return mount(
+    <Routes>
+      <Route path="/projects/:projectName" element={<BoardView />} />
+    </Routes>,
+    "/projects/Payments",
+    CONNECTIONS_INFO,
+  );
+}
 
 // Permission and visibility boundaries must not become a background task inventory.
 it.each([
@@ -1209,7 +1229,10 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   fireEvent.keyDown(box, { key: "Enter" });
   expect(box).toHaveValue("Ask @Engineer ");
   fireEvent.keyDown(box, { key: "Enter" });
-  expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
+  const postedMention = await screen.findByTestId("role-mention-pill");
+  expect(postedMention).toBeVisible();
+  expect(postedMention).toHaveTextContent("@Engineer");
+  expect(postedMention.closest("p")).toHaveTextContent(/^Ask .*@Engineer$/);
   expect(box).toHaveValue("");
 
   const prs = await screen.findByRole("region", { name: "Pull requests" });
@@ -1285,7 +1308,10 @@ it.each([
       1,
     );
     await act(async () => release());
-    expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
+    const postedMention = await screen.findByTestId("role-mention-pill");
+    expect(postedMention).toBeVisible();
+    expect(postedMention).toHaveTextContent("@Engineer");
+    expect(postedMention.closest("p")).toHaveTextContent(/^Ask .*@Engineer$/);
     expect(box).toHaveValue("Next draft");
     expect(server.ticket.comment_count).toBe(1);
 
@@ -1384,11 +1410,7 @@ it("shows a question once, as its full comment, and lands a link and unread mark
     screen
       .getAllByTestId("factory-ticket-event")
       .find((item) => item.dataset.ticketEventPosition === position)!;
-  // Until its comment loads, the ask shows on its own.
-  await waitFor(() => expect(entry("2")).toHaveAttribute("aria-current", "true"));
-  expect(entry("2")).toHaveTextContent(/asked a question.*Which release window/);
-  expect(unreadBefore()).toBe(entry("2"));
-  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+  // The link targets the ask, whose comment is on the next page, so that page loads on its own.
   await screen.findByText("Initial report");
   expect(
     screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
@@ -1401,23 +1423,113 @@ it("shows a question once, as its full comment, and lands a link and unread mark
   expect(entry("3")).toHaveTextContent(/asked a question.*Ship it\?/);
 });
 
+it("folds a long ask on its card, then jumps to and expands the whole comment", async () => {
+  // The card's question is capped at 500 characters, so the rest exists only in the ask's
+  // comment, which may not be on the loaded activity page yet.
+  const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
+  const server = serve();
+  server.events.push(
+    { ...comment(1, text), payload: { text, audience: "human", ask: true } },
+    {
+      ...comment(2, ""),
+      kind: "ask",
+      payload: { reason: "question", question: text.slice(0, 500) },
+    },
+    // Pages hold two entries, so the first page is [3, 2]: the ask without its comment.
+    comment(3, "Noted"),
+  );
+  server.ticket = {
+    ...server.ticket,
+    last_position: 3,
+    ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 2 },
+  };
+  await resolveIdentity();
+  mount(<TicketView />);
+  const card = await screen.findByRole("region", { name: "Question for you" });
+  await screen.findByText("Noted");
+  expect(card).not.toHaveTextContent("Reply by Friday.");
+  const fold = within(card).getByRole("button", { name: "Show more" });
+  expect(fold).toHaveAttribute("aria-expanded", "false");
+  expect(document.getElementById(fold.getAttribute("aria-controls")!)).toHaveTextContent(
+    "Which release window",
+  );
+  fireEvent.click(fold);
+  expect(fold).toHaveAttribute("aria-expanded", "true");
+  expect(card).toHaveTextContent("The rest of this question hasn’t loaded here.");
+  const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+  fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
+  const entry = (position: string) =>
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .find((item) => item.dataset.ticketEventPosition === position);
+  await waitFor(() => expect(entry("1")).toHaveAttribute("aria-current", "true"));
+  // The comment arrived on a later page, and the timeline scrolls to it once it shows.
+  await waitFor(() => expect(scroll.mock.contexts).toContain(entry("1")));
+  expect(card).toHaveTextContent("Reply by Friday.");
+  expect(card).not.toHaveTextContent("hasn’t loaded");
+  // Following it again scrolls back to the comment the timeline shows, not the hidden ask.
+  const scrolled = scroll.mock.calls.length;
+  fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
+  expect(scroll.mock.calls.length).toBeGreaterThan(scrolled);
+  expect(scroll.mock.contexts.at(-1)).toBe(entry("1"));
+  scroll.mockRestore();
+  fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
+  expect(fold).toHaveAttribute("aria-expanded", "false");
+  expect(card).not.toHaveTextContent("Reply by Friday.");
+});
+
+// The comment and its ask show as one entry, so relinking from one to the other changes nothing
+// the timeline watches; and from any other link, the old entry must not take the click's scroll.
+it.each([
+  ["the ask's comment", "1"],
+  ["another entry", "3"],
+])(
+  "scrolls to the ask's comment on the first full-ask click from a link to %s",
+  async (_case, linked) => {
+    const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
+    const server = serve();
+    server.events.push(
+      { ...comment(1, text), payload: { text, audience: "human", ask: true } },
+      {
+        ...comment(2, ""),
+        kind: "ask",
+        payload: { reason: "question", question: text.slice(0, 500) },
+      },
+      comment(3, "Noted"),
+    );
+    server.ticket = {
+      ...server.ticket,
+      last_position: 3,
+      ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 2 },
+    };
+    await resolveIdentity();
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    mount(<TicketView />, `/projects/Payments?ticket=${TICKET_ID}&event=${linked}`);
+    const card = await screen.findByRole("region", { name: "Question for you" });
+    const entry = (position: string) =>
+      screen
+        .getAllByTestId("factory-ticket-event")
+        .find((item) => item.dataset.ticketEventPosition === position);
+    // The link lands first; the click must then scroll again by itself.
+    await waitFor(() => expect(scroll.mock.contexts).toContain(entry(linked)));
+    const landed = scroll.mock.calls.length;
+    fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
+    await waitFor(() => expect(scroll.mock.contexts.slice(landed)).toContain(entry("1")));
+    expect(scroll.mock.contexts.slice(landed)).not.toContain(entry("3"));
+    scroll.mockRestore();
+  },
+);
+
 it.each(["", "login"])(
-  "uses both header rows and preserves settings drafts (pending query %j)",
+  "keeps search focus and both header rows when Factory loads (pending query %j)",
   async (pendingQuery) => {
-    // One HTTP journey catches header controls losing the board state or permission gates.
     const server = serve({ headerControls: true });
     let loadSettings!: () => void;
     server.settingsGate = new Promise<void>((resolve) => {
       loadSettings = resolve;
     });
     await resolveIdentity();
-    const view = mount(
-      <Routes>
-        <Route path="/projects/:projectName" element={<BoardView />} />
-      </Routes>,
-      "/projects/Payments",
-      CONNECTIONS_INFO,
-    );
+    mountBoard();
     const pendingSearch = await screen.findByRole("searchbox", { name: "Search project" });
     pendingSearch.focus();
     fireEvent.change(pendingSearch, { target: { value: pendingQuery } });
@@ -1434,130 +1546,155 @@ it.each(["", "login"])(
     expect(header.getByRole("button", { name: "New ticket" })).toBeVisible();
     expect(header.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(header.queryByRole("searchbox")).toBeNull();
-    // A saved Factory toggle must not remount the real header's unsaved settings form.
-    fireEvent.click(header.getByRole("button", { name: "Project settings" }));
-    const settingsDialog = await screen.findByRole("dialog", { name: "Project settings" });
-    const settingsFields = within(settingsDialog);
-    const worktree = settingsFields.getByTestId("project-settings-worktree");
-    if (worktree.getAttribute("aria-checked") !== "true") fireEvent.click(worktree);
-    const branch = settingsFields.getByTestId("project-settings-base-branch");
-    fireEvent.change(branch, { target: { value: "unsaved-header-branch" } });
-    const toggleFactory = async (enabled: boolean) => {
-      await waitFor(() =>
-        expect(settingsFields.getByRole("switch", { name: "Factory" })).toBeEnabled(),
-      );
-      fireEvent.click(settingsFields.getByRole("switch", { name: "Factory" }));
-      await waitFor(() =>
-        expect(settingsFields.getByRole("switch", { name: "Factory" })).toHaveAttribute(
-          "aria-checked",
-          String(enabled),
-        ),
-      );
-      await waitFor(() => {
-        const newTicketButton = header.queryByText("New ticket");
-        if (enabled) expect(newTicketButton).not.toBeNull();
-        else expect(newTicketButton).toBeNull();
-      });
-      expect(screen.getByRole("dialog", { name: "Project settings" })).toBe(settingsDialog);
-      expect(branch).toHaveValue("unsaved-header-branch");
-      expect(server.enabled).toBe(enabled);
-    };
-    await toggleFactory(false);
-    await toggleFactory(true);
-    fireEvent.click(settingsFields.getByRole("button", { name: "Cancel" }));
-    const controls = within(await screen.findByRole("region", { name: "Board controls" }));
-    expect(controls.getByRole("navigation", { name: "Project views" })).toBeVisible();
-    const filters = within(controls.getByRole("group", { name: "Filter tickets" }));
-    expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    fireEvent.click(filters.getByRole("button", { name: "Needs input" }));
-    expect(filters.getByRole("button", { name: "Needs input" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    fireEvent.click(filters.getByRole("button", { name: "Yours" }));
-    expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "true");
-    await waitFor(() =>
-      expect(
-        server.ticketQueries.some(
-          (params) => params.get("needs") === "input" && params.get("owner") === OWNER,
-        ),
-      ).toBe(true),
-    );
-    const beforeReset = server.ticketQueries.length;
-    fireEvent.click(filters.getByRole("button", { name: "All tickets" }));
-    expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "false");
-    expect(filters.getByRole("button", { name: "Needs input" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    await waitFor(() =>
-      expect(
-        server.ticketQueries
-          .slice(beforeReset)
-          .some((params) => !params.has("needs") && !params.has("owner")),
-      ).toBe(true),
-    );
-    fireEvent.pointerDown(controls.getByRole("button", { name: "Group tickets into lanes" }), {
-      button: 0,
-    });
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: "None" }));
-    fireEvent.click(controls.getByRole("button", { name: "Edit stages" }));
-    const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
-    const stage = await within(dialog).findByRole("textbox", { name: "Stage name 1" });
-    fireEvent.change(stage, { target: { value: "Queued" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await screen.findByText("Queued");
-    expect(server.stages[0].name).toBe("Queued");
-    // The relocated header must pass the current project stage into its preset.
-    fireEvent.click(header.getByRole("button", { name: "Connections" }));
-    fireEvent.click(
-      within(await screen.findByRole("region", { name: "Jira" })).getByRole("button", {
-        name: "Set up automation",
-      }),
-    );
-    const instructions = await screen.findByTestId<HTMLTextAreaElement>(
-      "task-trigger-instructions",
-    );
-    expect(instructions.value).toContain('initial stage "Queued" (stage_id "open")');
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    fireEvent.change(controls.getByRole("searchbox", { name: "Search tickets" }), {
-      target: { value: "login" },
-    });
-    const results = await screen.findByRole("region", { name: "Ticket search results" });
-    const link = await within(results).findByRole("link", { name: /Fix the login redirect/ });
-    fireEvent.click(link);
-    expect(await screen.findByRole("region", { name: "Fix the login redirect" })).toBeVisible();
-    expect(screen.getByLabelText("Current route")).toHaveTextContent(`ticket=${TICKET_ID}`);
-    server.permissionLevel = LEVEL_READ;
-    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) }));
-    expect(header.queryByRole("button", { name: "New ticket" })).toBeNull();
-    expect(controls.queryByRole("button", { name: "Edit stages" })).toBeNull();
-    expect(controls.getByRole("searchbox", { name: "Search tickets" })).toHaveValue("login");
-    view.unmount();
-    vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: query.startsWith("(max-width:"),
-      addEventListener() {},
-      removeEventListener() {},
-    }));
-    mount(<BoardView />, "/projects/Payments", CONNECTIONS_INFO);
-    const phoneControls = within(await screen.findByRole("region", { name: "Board controls" }));
-    fireEvent.click(phoneControls.getByRole("button", { name: "Search tickets" }));
-    const phoneSearch = await screen.findByRole("searchbox", { name: "Search tickets" });
-    expect(phoneSearch).toHaveValue("login");
-    fireEvent.keyDown(phoneSearch, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("searchbox")).toBeNull());
-    expect(phoneControls.getByRole("button", { name: "Search tickets" })).toHaveFocus();
   },
 );
+
+it("preserves settings drafts while saving Factory off and on from the header", async () => {
+  const server = serve({ headerControls: true });
+  await resolveIdentity();
+  mountBoard();
+  const header = within(screen.getByRole("banner", { name: "Project header" }));
+  await header.findByRole("button", { name: "New ticket" });
+  // A saved Factory toggle must not remount the real header's unsaved settings form.
+  fireEvent.click(header.getByRole("button", { name: "Project settings" }));
+  const settingsDialog = await screen.findByRole("dialog", { name: "Project settings" });
+  const settingsFields = within(settingsDialog);
+  const worktree = settingsFields.getByTestId("project-settings-worktree");
+  if (worktree.getAttribute("aria-checked") !== "true") fireEvent.click(worktree);
+  const branch = settingsFields.getByTestId("project-settings-base-branch");
+  fireEvent.change(branch, { target: { value: "unsaved-header-branch" } });
+  const toggleFactory = async (enabled: boolean) => {
+    await waitFor(() =>
+      expect(settingsFields.getByRole("switch", { name: "Factory" })).toBeEnabled(),
+    );
+    fireEvent.click(settingsFields.getByRole("switch", { name: "Factory" }));
+    await waitFor(() =>
+      expect(settingsFields.getByRole("switch", { name: "Factory" })).toHaveAttribute(
+        "aria-checked",
+        String(enabled),
+      ),
+    );
+    await waitFor(() => {
+      const newTicketButton = header.queryByText("New ticket");
+      if (enabled) expect(newTicketButton).not.toBeNull();
+      else expect(newTicketButton).toBeNull();
+    });
+    expect(screen.getByRole("dialog", { name: "Project settings" })).toBe(settingsDialog);
+    expect(branch).toHaveValue("unsaved-header-branch");
+    expect(server.enabled).toBe(enabled);
+  };
+  await toggleFactory(false);
+  await toggleFactory(true);
+  fireEvent.click(settingsFields.getByRole("button", { name: "Cancel" }));
+});
+
+it("combines and clears board filters beside the header's grouping control", async () => {
+  const server = serve({ headerControls: true });
+  await resolveIdentity();
+  mountBoard();
+  const controls = within(await screen.findByRole("region", { name: "Board controls" }));
+  expect(controls.getByRole("navigation", { name: "Project views" })).toBeVisible();
+  // One Filter menu beside Group holds the filters; no selection shows every ticket.
+  const funnel = controls.getByRole("button", { name: "Filter tickets" });
+  expect(funnel.nextElementSibling).toBe(
+    controls.getByRole("button", { name: "Group tickets into lanes" }),
+  );
+  expect(controls.queryByRole("button", { name: "All tickets" })).toBeNull();
+  fireEvent.keyDown(funnel, { key: "ArrowDown" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Ticket action" }));
+  fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Needs input" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Owner/ }));
+  fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Yours" }));
+  await waitFor(() =>
+    expect(
+      server.ticketQueries.some(
+        (params) => params.get("needs") === "input" && params.get("owner") === OWNER,
+      ),
+    ).toBe(true),
+  );
+  expect(funnel).toHaveAccessibleName("Filter tickets, 2 applied");
+  const beforeReset = server.ticketQueries.length;
+  fireEvent.click(screen.getByRole("menuitem", { name: "Clear filters" }));
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(funnel).toHaveAccessibleName("Filter tickets");
+  await waitFor(() =>
+    expect(
+      server.ticketQueries
+        .slice(beforeReset)
+        .some((params) => !params.has("needs") && !params.has("owner")),
+    ).toBe(true),
+  );
+});
+
+it("passes the current stage from the header's stage editor into a Connections preset", async () => {
+  const server = serve({ headerControls: true });
+  await resolveIdentity();
+  mountBoard();
+  const header = within(screen.getByRole("banner", { name: "Project header" }));
+  const controls = within(await screen.findByRole("region", { name: "Board controls" }));
+  fireEvent.pointerDown(controls.getByRole("button", { name: "Group tickets into lanes" }), {
+    button: 0,
+  });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "None" }));
+  expect(controls.queryByRole("button", { name: "Edit stages" })).toBeNull();
+  fireEvent.pointerDown(header.getByRole("button", { name: /^Project actions for/ }), {
+    button: 0,
+  });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit stages" }));
+  const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
+  const stage = await within(dialog).findByRole("textbox", { name: "Stage name 1" });
+  fireEvent.change(stage, { target: { value: "Queued" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await screen.findByText("Queued");
+  expect(server.stages[0].name).toBe("Queued");
+  // The relocated header must pass the current project stage into its preset.
+  fireEvent.click(header.getByRole("button", { name: "Connections" }));
+  fireEvent.click(
+    within(await screen.findByRole("region", { name: "Jira" })).getByRole("button", {
+      name: "Set up automation",
+    }),
+  );
+  const instructions = await screen.findByTestId<HTMLTextAreaElement>("task-trigger-instructions");
+  expect(instructions.value).toContain('initial stage "Queued" (stage_id "open")');
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+it("keeps ticket search through permission changes and a phone header remount", async () => {
+  const server = serve({ headerControls: true });
+  await resolveIdentity();
+  const view = mountBoard();
+  const header = within(screen.getByRole("banner", { name: "Project header" }));
+  const controls = within(await screen.findByRole("region", { name: "Board controls" }));
+  fireEvent.change(controls.getByRole("searchbox", { name: "Search tickets" }), {
+    target: { value: "login" },
+  });
+  const results = await screen.findByRole("region", { name: "Ticket search results" });
+  const link = await within(results).findByRole("link", { name: /Fix the login redirect/ });
+  fireEvent.click(link);
+  expect(await screen.findByRole("region", { name: "Fix the login redirect" })).toBeVisible();
+  expect(screen.getByLabelText("Current route")).toHaveTextContent(`ticket=${TICKET_ID}`);
+  server.permissionLevel = LEVEL_READ;
+  await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) }));
+  await waitFor(() => expect(header.queryByRole("button", { name: "New ticket" })).toBeNull());
+  expect(controls.queryByRole("button", { name: "Edit stages" })).toBeNull();
+  expect(controls.getByRole("searchbox", { name: "Search tickets" })).toHaveValue("login");
+  view.unmount();
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query.startsWith("(max-width:"),
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  mount(<BoardView />, "/projects/Payments", CONNECTIONS_INFO);
+  const phoneControls = within(await screen.findByRole("region", { name: "Board controls" }));
+  fireEvent.click(phoneControls.getByRole("button", { name: "Search tickets" }));
+  const phoneSearch = await screen.findByRole("searchbox", { name: "Search tickets" });
+  expect(phoneSearch).toHaveValue("login");
+  fireEvent.keyDown(phoneSearch, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("searchbox")).toBeNull());
+  expect(phoneControls.getByRole("button", { name: "Search tickets" })).toHaveFocus();
+});
 
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
 it("keeps pending sharing open until its error is visible", async () => {
