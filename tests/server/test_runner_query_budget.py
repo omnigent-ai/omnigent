@@ -19,6 +19,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.db_models import SqlConversation, current_workspace_id
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
@@ -28,11 +29,16 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_live_state
 from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes import sessions
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.automatic_updates import (
+    EXPIRED_AUTOMATIC_LABEL,
+    parse_automatic_expiry,
+    record_expired_automatic,
+)
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -102,6 +108,8 @@ def _recovery_queries(store: SqlAlchemyConversationStore) -> Iterator[list[tuple
         name = current_query_name() or ""
         if statement.lstrip().upper().startswith("SELECT") and name.rsplit(".", 1)[-1] in {
             "list_conversations_by_runner_id",
+            "list_runner_session_statuses",
+            "get_conversations",
             "sessions_with_pending_inputs",
         }:
             queries.append((time.monotonic(), statement))
@@ -486,7 +494,7 @@ async def test_runner_recovery_retries_transient_pending_read(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("features", [""], ids=["200-sessions-one-pass"])
-async def test_runner_recovery_pass_reads_only_four_statements_per_page(
+async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_page(
     budget_app: FastAPI,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -508,19 +516,39 @@ async def test_runner_recovery_pass_reads_only_four_statements_per_page(
             )
         )
         store = app.state.runner_router._conversation_store
-        for _ in range(200):
-            store.create_conversation(runner_id=runner_id, agent_id=generate_agent_id())
+        expected = {
+            store.create_conversation(runner_id=runner_id, agent_id=generate_agent_id()).id
+            for _ in range(200)
+        }
+        visited: set[str] = set()
+
+        def record_visits(_connection, _cursor, _statement, parameters, *_args):
+            if (current_query_name() or "").rsplit(".", 1)[-1] == "sessions_with_pending_inputs":
+                values = parameters.values() if isinstance(parameters, dict) else parameters
+                for value in values:
+                    if isinstance(value, (bytes, bytearray, memoryview)):
+                        value = bytes(value).hex()
+                    if isinstance(value, str) and value in expected:
+                        visited.add(value)
+
         app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
-        with _recovery_queries(store) as queries:
-            inputs.runner_changed(app, runner_id)
-            worker = next(iter(inputs._runner_workers.values()))[1]
-            await poll_until_async(lambda: worker.done() or len(queries) > 28, timeout_s=10)
-            assert len(queries) <= 28, len(queries)
-            await asyncio.wait_for(asyncio.shield(worker), timeout=10)
-            completed = len(queries)
-            await asyncio.sleep(1)  # custom-lint: disable=sleep-then-assert -- No repeats.
-            assert len(queries) == completed
-        print(f"RECOVERY_PAGE_BOUND statements={completed} sessions=200 pages=7", flush=True)
+        sa.event.listen(store._conv_engine, "before_cursor_execute", record_visits)
+        try:
+            with _recovery_queries(store) as queries:
+                inputs.runner_changed(app, runner_id)
+                worker = next(iter(inputs._runner_workers.values()))[1]
+                await asyncio.wait_for(asyncio.shield(worker), timeout=10)
+                assert visited == expected
+                completed = len(queries)
+                assert completed == 35
+                await asyncio.sleep(1)  # custom-lint: disable=sleep-then-assert -- No repeats.
+                assert len(queries) == completed
+            print(
+                f"RECOVERY_PAGE_BOUND statements={completed} sessions={len(visited)} pages=7",
+                flush=True,
+            )
+        finally:
+            sa.event.remove(store._conv_engine, "before_cursor_execute", record_visits)
     finally:
         await inputs.shutdown()
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
@@ -723,3 +751,128 @@ def test_pending_batch_query_plan(db_uri: str, history_count: int, record_proper
     record_property("pending_batch_plan", plan)
     assert "ix_conversation_items_response_id" in plan or "pending_status" in plan
     assert "ix_conversation_items_conversation_id_position" not in plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", [""])
+async def test_runner_recovery_crosses_an_orphan_metadata_page(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Durable orphan rows must not hide saved work beyond a completely missing page.
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        convs = sorted([env.session() for _ in range(40)], key=lambda conv: conv.id)
+        text = "Recover the saved input beyond the orphaned page."
+        await env.save(convs[-1], text)
+        orphan_ids = [conv.id for conv in convs[:32]]
+        with env.store._conv_engine.begin() as connection:
+            connection.execute(
+                sa.delete(SqlConversation).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(orphan_ids),
+                )
+            )
+        assert len(env.store.list_runner_session_statuses(env.runner_id, limit=32)) == 32
+        assert env.store.get_conversations(orphan_ids) == {}
+        await env.connect()
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_recovery"
+                and row.attributes.get("outcome") == "completed"
+                for row in caplog.records
+            ),
+            timeout_s=10,
+        )
+        env.app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
+        inputs = env.app.state.session_inputs
+        inputs.runner_changed(env.app, env.runner_id)
+        worker = next(iter(inputs._runner_workers.values()))[1]
+        await asyncio.wait_for(asyncio.shield(worker), timeout=15)
+        async with asyncio.timeout(15):
+            while not any(text in json.dumps(row) for row in await env.requests()):
+                await asyncio.sleep(0.05)
+            await poll_until_async(
+                lambda: not env.store.list_pending_inputs(convs[-1].id), timeout_s=10
+            )
+        assert sum(text in json.dumps(row) for row in await env.requests()) == 1
+        print("RECOVERY_ORPHAN_PAGE orphaned=32 delivered=True pass_ended=True", flush=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("features", [""])
+async def test_runner_recovery_retries_a_failed_catch_up_read(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A swallowed ledger fault otherwise loses the only recovery attempt until reconnect.
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        conv = env.session()
+        record_expired_automatic(env.store, conv.id, trigger=conv.id, since=int(time.time()) - 60)
+        assert env.store.list_pending_inputs(conv.id) == []
+        hydrated = env.store.get_conversations([conv.id], label_keys=(EXPIRED_AUTOMATIC_LABEL,))
+        assert parse_automatic_expiry(hydrated[conv.id].labels[EXPIRED_AUTOMATIC_LABEL]).count == 1
+        await env.connect()
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_recovery"
+                and row.attributes.get("outcome") == "completed"
+                for row in caplog.records
+            ),
+            timeout_s=10,
+        )
+        attempts: list[float] = []
+
+        def fail_first_catch_up(_connection, _cursor, statement, parameters, *_args):
+            if (current_query_name() or "").rsplit(".", 1)[
+                -1
+            ] == "get_automatic_expiry" and statement.lstrip().upper().startswith("SELECT"):
+                attempts.append(time.monotonic())
+                if len(attempts) == 1:
+                    raise sa.exc.OperationalError(
+                        statement, parameters, RuntimeError("Injected catch-up read failure")
+                    )
+
+        sa.event.listen(env.store._conv_engine, "before_cursor_execute", fail_first_catch_up)
+        try:
+            env.app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
+            inputs = env.app.state.session_inputs
+            inputs.runner_changed(env.app, env.runner_id)
+            worker = next(iter(inputs._runner_workers.values()))[1]
+            await asyncio.wait_for(asyncio.shield(worker), timeout=20)
+            assert len(attempts) >= 2, attempts
+            assert attempts[1] - attempts[0] >= 5
+            async with asyncio.timeout(15):
+                while not any("Catch-up:" in json.dumps(row) for row in await env.requests()):
+                    await asyncio.sleep(0.05)
+                await poll_until_async(
+                    lambda: not env.store.list_pending_inputs(conv.id), timeout_s=10
+                )
+            history = env.store.list_items(conv.id).data
+            assert any("Catch-up:" in str(item.data) for item in history)
+            assert parse_automatic_expiry(env.store.get_automatic_expiry(conv.id)).count == 0
+            print(
+                f"RECOVERY_CATCH_UP_RETRY seconds={attempts[1] - attempts[0]:.3f} "
+                "saved=True delivered=True pass_ended=True",
+                flush=True,
+            )
+        finally:
+            sa.event.remove(env.store._conv_engine, "before_cursor_execute", fail_first_catch_up)

@@ -3427,6 +3427,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         else ["From the first server"]
     )
     if race_kind in {"input", "input-after-connect"}:
+        from omnigent.db.query_context import current_query_name
         from omnigent.server.startup_inputs import initial_input_id
         from tests._helpers.polling import poll_until_async
 
@@ -3448,14 +3449,16 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         inputs.dispatch = dispatch
         monkeypatch.setattr(app.state, "tunnel_registry", {"race-runner": object()})
         scanned = threading.Event()
-        list_bound = conversations.list_conversations_by_runner_id
 
-        def observe_scan(*args, **kwargs):
-            rows = list_bound(*args, **kwargs)
-            scanned.set()
-            return rows
+        def observe_scan(_connection, _cursor, statement, *_args):
+            if (current_query_name() or "").rsplit(".", 1)[
+                -1
+            ] == "list_runner_session_statuses" and statement.lstrip().upper().startswith(
+                "SELECT"
+            ):
+                scanned.set()
 
-        monkeypatch.setattr(conversations, "list_conversations_by_runner_id", observe_scan)
+        sa.event.listen(conversations._engine, "after_cursor_execute", observe_scan)
         try:
             late_bind = race_kind == "input-after-connect"
             if not late_bind:
@@ -3486,6 +3489,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             )
         finally:
             await inputs.shutdown()
+            sa.event.remove(conversations._engine, "after_cursor_execute", observe_scan)
         assert sent == ["From the second"]
         assert conversations.list_pending_inputs(winner) == []
 
