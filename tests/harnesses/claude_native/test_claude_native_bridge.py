@@ -11074,6 +11074,29 @@ def _redirect_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> Path:
     return home / ".claude.json"
 
 
+def test_ensure_trusted_keys_projects_with_forward_slashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The ``projects`` key is the POSIX-form resolved path Claude Code writes.
+
+    On Windows ``str()`` yields backslashes, which Claude Code never writes, so
+    the trust gate would miss. ``as_posix()`` makes the key match on every host.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    workspace = tmp_path / "worktrees" / "feature-y"
+    workspace.mkdir(parents=True)
+
+    ensure_claude_workspace_trusted(workspace)
+
+    projects = json.loads(config_path.read_text())["projects"]
+    expected_key = workspace.resolve().as_posix()
+    assert expected_key in projects
+    assert projects[expected_key]["hasTrustDialogAccepted"] is True
+    assert not any("\\" in key for key in projects)
+
+
 def test_ensure_trusted_creates_config_when_missing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
