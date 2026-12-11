@@ -908,14 +908,27 @@ describe("Factory files", () => {
             : "";
       const contentLink = (id: string, query = "") =>
         `${authoredBase}/v1/projects/project/files/${id}/content${query}`;
-      state.content = `[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](${contentLink("other")})\n\n[Download](${contentLink("other", "?download=1")})\n\n[Same-file review](${contentLink("file", "?comment=target")})`;
+      state.content = `[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](${contentLink("other")})\n\n[Download](${contentLink("other", "?download=1")})\n\n[Same-file review](${contentLink("file", "?comment=target")})\n\n[Session conversation](/c/conversation-id)\n\n[Other project](/projects/Other?projectId=other&artifact=file)\n\n[Protocol-relative guide](//docs.example.test/guide)`;
       state.comments = [
         comment,
         { ...comment, id: "target", body: "Target review", status: "addressed" },
         { ...comment, id: "linked", body: "Linked review", status: "addressed" },
       ];
       let failContinuation = bounded;
+      let copiedComment = "";
       state.onRequest = (request) => {
+        if (request.url.pathname.endsWith("/files/other/content")) {
+          const relative = copiedComment
+            ? new URL(copiedComment).pathname + new URL(copiedComment).search
+            : "";
+          return new Response(
+            `# Related document\n\n[Copied review](${copiedComment})\n\n[Origin-relative review](${relative})`,
+            {
+              headers: { "Content-Type": "text/markdown" },
+            },
+          );
+        }
+        if (request.url.pathname.endsWith("/files/other/comments")) return json(page([]));
         if (request.method !== "GET" || !request.url.pathname.endsWith("/files/file/comments"))
           return undefined;
         const cursor = request.url.searchParams.get("after");
@@ -980,9 +993,19 @@ describe("Factory files", () => {
           : [null, "empty", "linked"],
       );
       expect(commentReads.every((r) => r.url.searchParams.get("limit") === "50")).toBe(true);
+      const linkedCard = screen.getByText("Linked review").closest(".rounded-lg")!;
+      fireEvent.click(
+        within(linkedCard as HTMLElement).getByRole("button", { name: "Copy link to comment" }),
+      );
+      copiedComment = await navigator.clipboard.readText();
+      expect(new URL(copiedComment).searchParams.get("comment")).toBe("linked");
       await mode("Preview");
-      const contentPath = `${deploymentBase}/v1/projects/project/files/other/content`;
       const related = await screen.findByRole("link", { name: "Related notes" });
+      // Copied URLs and ordinary links take different renderer and capture paths.
+      for (const name of ["Session conversation", "Other project", "Protocol-relative guide"]) {
+        expect.soft(screen.queryByRole("link", { name })).not.toBeNull();
+      }
+      const contentPath = `${deploymentBase}/v1/projects/project/files/other/content`;
       expect
         .soft(related)
         .toHaveAttribute(
@@ -1035,6 +1058,26 @@ describe("Factory files", () => {
         expect(state.requests.some((r) => r.url.pathname.endsWith("/files/other"))).toBe(true),
       );
       expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
+      expect(await screen.findByRole("heading", { name: "Related document" })).toBeVisible();
+      if (!bounded) {
+        const followCopied = async (name: string) => {
+          const before = opened.length;
+          const permalink = await screen.findByRole("link", { name });
+          fireEvent.click(permalink);
+          await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=file"));
+          expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
+          expect(await screen.findByText("Linked review")).toBeVisible();
+          expect(screen.getByText("Linked review").closest(".rounded-lg")).toHaveClass(
+            "border-primary",
+          );
+          expect(screen.getAllByRole("dialog")).toHaveLength(1);
+          expect(opened).toHaveLength(before);
+          fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+          expect(await screen.findByRole("heading", { name: "Related document" })).toBeVisible();
+        };
+        await followCopied("Copied review");
+        await followCopied("Origin-relative review");
+      }
       expect(paths).toEqual([]);
     },
   );
