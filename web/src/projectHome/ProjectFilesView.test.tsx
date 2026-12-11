@@ -318,22 +318,30 @@ describe("Factory files", () => {
   });
 
   // Explicit Reply changes the intended target, unlike passive comment navigation.
-  it("keeps a typed body but adopts the chosen comment's anchor on Reply", async () => {
-    const state = await serve();
-    state.comments = [{ ...comment }];
-    mount();
-    await select(0, 7);
-    fill("File comment", "Reply to checklist");
-    click("Reply");
-    click("Post comment");
-    await waitFor(() => expect(state.posted).toHaveLength(1));
-    expect(state.posted[0]).toMatchObject({
-      body: "Reply to checklist",
-      start_index: 8,
-      end_index: 17,
-      anchor_content: "checklist",
-    });
-  });
+  it.each(["draft", "addressed"] as const)(
+    "keeps a typed body and reveals the composer on %s Reply",
+    async (status) => {
+      const state = await serve();
+      state.comments = [{ ...comment, status }];
+      mount();
+      await select(0, 7);
+      fill("File comment", "Reply to checklist");
+      if (status === "addressed")
+        fireEvent.click(
+          within(screen.getByTestId("comments-panel")).getByRole("button", { name: /^Resolved/ }),
+        );
+      click("Reply");
+      await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveFocus());
+      click("Post comment");
+      await waitFor(() => expect(state.posted).toHaveLength(1));
+      expect(state.posted[0]).toMatchObject({
+        body: "Reply to checklist",
+        start_index: 8,
+        end_index: 17,
+        anchor_content: "checklist",
+      });
+    },
+  );
 
   it.each([
     [OWNER, 2, true, true],

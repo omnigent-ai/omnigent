@@ -141,6 +141,11 @@ export function CommentsPanel({
   const isComposingRef = useRef(false);
   const selectedCardRef = useRef<HTMLDivElement>(null);
   const autoRouteRef = useRef<{ selection: ActiveSelection; tab: Tab } | null>(null);
+  const forceReplyOpenRef = useRef(false);
+  const replyTo = (comment: Comment) => {
+    forceReplyOpenRef.current = true;
+    projectOptions?.onReply(comment);
+  };
   const { width, containerRef, isDesktop, handleProps } = useResizableCommentsPanel();
 
   // Editing or deleting a comment is author-only (the backend enforces this
@@ -243,10 +248,14 @@ export function CommentsPanel({
       addressedComments.some((c) => c.id === navigationSelection?.comment_id)
         ? "addressed"
         : "open";
+    const forceOpen = forceReplyOpenRef.current;
+    forceReplyOpenRef.current = false;
     const previous = autoRouteRef.current;
-    if (previous?.selection === navigationSelection && previous.tab === nextTab) return;
+    if (!forceOpen && previous?.selection === navigationSelection && previous.tab === nextTab)
+      return;
     autoRouteRef.current = { selection: navigationSelection, tab: nextTab };
-    setTab(nextTab);
+    setTab(forceOpen ? "open" : nextTab);
+    if (forceOpen) requestAnimationFrame(() => addCommentTextareaRef.current?.focus());
   }, [navigationSelection, navigationSelection?.comment_id, addressedComments]);
 
   // Scroll the active comment's card into view within the panel, so selecting a
@@ -519,9 +528,7 @@ export function CommentsPanel({
                     onStatus={
                       projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
                     }
-                    onReply={
-                      projectOptions && canEdit ? () => projectOptions.onReply(c) : undefined
-                    }
+                    onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
                     projectComment={!!projectOptions}
                     now={currentTime}
                   />
@@ -559,7 +566,7 @@ export function CommentsPanel({
                   onStatus={
                     projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
                   }
-                  onReply={projectOptions && canEdit ? () => projectOptions.onReply(c) : undefined}
+                  onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
                   projectComment={!!projectOptions}
                   now={currentTime}
                 />
