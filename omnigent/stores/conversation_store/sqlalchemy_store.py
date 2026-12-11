@@ -8810,15 +8810,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationLabel.conversation_id.in_(batch_ids),
                 )
             )
-            # Items were already deleted in chunks; this removes only those an append
-            # committed meanwhile. The row delete above waits for such an append.
-            ap_sess.execute(
-                delete(SqlConversationItem).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id.in_(batch_ids),
+
+        def delete_search_rows(deleted: Sequence[str]) -> None:
+            # The SQLite search index can only be filtered by scanning it, so it is
+            # cleared once rows are gone, one statement per batch of conversations.
+            for search_ids in batched(deleted, _SUBTREE_PARENT_BATCH_SIZE):
+                run_write_transaction(
+                    self._conv_session_immediate,
+                    "delete_conversation_search_rows",
+                    lambda ap_sess, batch=search_ids: delete_fts_by_conversation_ids(
+                        ap_sess, list(batch)
+                    ),
                 )
-            )
-            delete_fts_by_conversation_ids(ap_sess, list(batch_ids))
+
+        def delete_items(batch_ids: Sequence[str]) -> None:
+            for batch_id in batch_ids:
+                self._delete_conversation_items_in_chunks(
+                    batch_id, "delete_conversation_item_chunk"
+                )
 
         def delete_root(ap_sess: Session, *, allow_children: bool) -> bool:
             if not allow_children and (
@@ -8853,21 +8862,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                     # Gone before this call deleted anything, or a concurrent delete won.
                     return list(subtree_ids) or None
                 subtree_ids.update(dict.fromkeys(pass_ids))
+                pass_start = len(deleted_ids)
                 # Reversed breadth-first order deletes every child before its parent.
                 for batch_ids in batched(pass_ids[:0:-1], _DELETE_CONVERSATION_BATCH_SIZE):
-                    for batch_id in batch_ids:
-                        self._delete_conversation_items_in_chunks(
-                            batch_id, "delete_conversation_item_chunk"
-                        )
+                    delete_items(batch_ids)
                     run_write_transaction(
                         self._conv_session_immediate,
                         "delete_conversation_rows",
                         lambda ap_sess, batch=batch_ids: delete_rows(ap_sess, batch),
                     )
                     deleted_ids.extend(batch_ids)
-                self._delete_conversation_items_in_chunks(
-                    conversation_id, "delete_conversation_item_chunk"
-                )
+                    # Appends do not check the row, so drain any committed meanwhile.
+                    delete_items(batch_ids)
+                delete_items((conversation_id,))
                 # A child created after collection would be orphaned; collect again.
                 if run_write_transaction(
                     self._conv_session_immediate,
@@ -8877,7 +8884,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ),
                 ):
                     deleted_ids.append(conversation_id)
+                    delete_items((conversation_id,))
+                    delete_search_rows(deleted_ids[pass_start:])
                     break
+                delete_search_rows(deleted_ids[pass_start:])
             return list(subtree_ids)
 
         def delete_metadata(
@@ -9021,6 +9031,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     raise
                 ap_error = exc
                 subtree_ids = list(deleted_ids)
+                with suppress(SQLAlchemyError):
+                    delete_search_rows(subtree_ids)
             if subtree_ids is None:
                 return None, None
             # Batches that committed before a failure still notify their hooks.

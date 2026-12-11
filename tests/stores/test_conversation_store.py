@@ -4379,6 +4379,21 @@ def test_subtree_delete_bounds_the_rows_of_every_transaction(
     tree_ids = _conversation_tree(conversation_store)
     engine = conversation_store._conv_engine
     transactions: list[dict[str, int]] = [{}]
+    drain_items = conversation_store._delete_conversation_items_in_chunks
+    late_appends: list[str] = []
+
+    def drain_then_append_late(conversation_id: str, operation_name: str) -> None:
+        drain_items(conversation_id, operation_name)
+        if not late_appends:
+            # Five appends land after the first drain, before the row is deleted.
+            late_appends.append(conversation_id)
+            conversation_store.append(
+                conversation_id, [_user_message(f"late {index}") for index in range(5)]
+            )
+
+    monkeypatch.setattr(
+        conversation_store, "_delete_conversation_items_in_chunks", drain_then_append_late
+    )
 
     def count_deleted(conn, cursor, statement, parameters, context, executemany) -> None:
         match = re.match(r"\s*DELETE FROM (\w+)", statement, re.IGNORECASE)
@@ -4398,10 +4413,12 @@ def test_subtree_delete_bounds_the_rows_of_every_transaction(
         event.remove(engine, "after_cursor_execute", count_deleted)
         event.remove(engine, "commit", next_transaction)
 
+    assert late_appends
     assert max(tx.get("conversation_items", 0) for tx in transactions) == 2
     assert max(tx.get("conversations", 0) for tx in transactions) == 1
-    # Twelve items need at least six item transactions at two rows each.
-    assert sum(1 for tx in transactions if tx.get("conversation_items")) >= 6
+    # Seventeen items need at least nine item transactions at two rows each.
+    assert sum(1 for tx in transactions if tx.get("conversation_items")) >= 9
+    assert sum(tx.get("conversation_items", 0) for tx in transactions) == 17
     child_lookups = [
         statement for statement in statements if "parent_conversation_id IN" in statement
     ]
@@ -4413,6 +4430,22 @@ def test_subtree_delete_bounds_the_rows_of_every_transaction(
         "labels": 0,
         "metadata": 0,
     }
+    assert _search_rows(conversation_store, tree_ids) in (0, None)
+
+
+def _search_rows(store: SqlAlchemyConversationStore, conversation_ids: list[str]) -> int | None:
+    """Count SQLite full-text rows for the conversations, or ``None`` without FTS5."""
+    if store._conv_engine.dialect.name != "sqlite":
+        return None
+    placeholders = ", ".join(f":id{index}" for index in range(len(conversation_ids)))
+    with store._conv_engine.connect() as conn:
+        return conn.execute(
+            text(
+                "SELECT COUNT(*) FROM conversation_items_fts "
+                f"WHERE conversation_id IN ({placeholders})"
+            ),
+            {f"id{index}": value for index, value in enumerate(conversation_ids)},
+        ).scalar_one()
 
 
 def test_subtree_delete_that_fails_part_way_finishes_on_retry(
@@ -4422,25 +4455,30 @@ def test_subtree_delete_that_fails_part_way_finishes_on_retry(
     """A failed chunk leaves the root and the rest of its tree for a retry to finish."""
     _small_subtree_delete_batches(monkeypatch)
     root_id, child_a_id, child_b_id, grandchild_id = _conversation_tree(conversation_store)
+    conversation_store.set_labels(grandchild_id, {PROJECT_IDENTITY_LABEL_KEY: "a" * 32})
+    notified: list[str] = []
+    conversation_store.on_delete(lambda deleted: notified.extend(entry.id for entry in deleted))
     engine = conversation_store._conv_engine
     item_deletes = 0
 
-    def fail_fifth_item_delete(conn, cursor, statement, parameters, context, executemany):
+    def fail_fourth_item_delete(conn, cursor, statement, parameters, context, executemany):
         nonlocal item_deletes
         if re.match(r"\s*DELETE FROM conversation_items\b", statement, re.IGNORECASE):
             item_deletes += 1
-            if item_deletes == 5:
+            if item_deletes == 4:
                 raise RuntimeError("item chunk fails")
 
-    event.listen(engine, "before_cursor_execute", fail_fifth_item_delete)
+    event.listen(engine, "before_cursor_execute", fail_fourth_item_delete)
     try:
         with pytest.raises(RuntimeError, match="item chunk fails"):
             asyncio.run(conversation_store.delete_conversation(root_id))
     finally:
-        event.remove(engine, "before_cursor_execute", fail_fifth_item_delete)
+        event.remove(engine, "before_cursor_execute", fail_fourth_item_delete)
 
-    # The grandchild went first (two chunks and the straggler sweep) and its
-    # metadata went with it; the next leaf lost one two-item chunk and is still reachable.
+    # The grandchild went first (two chunks) and its metadata and delete hook ran
+    # before the error escaped; the next leaf lost one two-item chunk and is still reachable.
+    assert notified == [grandchild_id]
+    assert _search_rows(conversation_store, [grandchild_id]) in (0, None)
     assert _remaining_rows(conversation_store, [grandchild_id]) == {
         "conversations": 0,
         "items": 0,
@@ -6735,27 +6773,29 @@ def test_fork_interrupted_before_cleanup_stays_hidden_and_retries_cleanly(
     source = conversation_store.create_conversation()
     conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
     fork_id = "cd" * 16
-    real_discard = conversation_store._discard_fork_items
     item_inserts = 0
 
-    def fail_second_chunk(conn, cursor, statement, parameters, context, executemany):
+    def fail_copy_and_cleanup(conn, cursor, statement, parameters, context, executemany):
         nonlocal item_inserts
         if statement.lstrip().startswith("INSERT INTO conversation_items "):
             item_inserts += 1
             if item_inserts == 2:
                 raise RuntimeError("process stops")
+        # The cleanup never reaches the database either, as when the process stops.
+        if statement.lstrip().startswith("DELETE FROM conversation_items"):
+            raise RuntimeError("cleanup unreachable")
 
-    # A process that stops mid-copy never runs its cleanup.
-    monkeypatch.setattr(conversation_store, "_discard_fork_items", lambda _fork_id: None)
-    event.listen(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", fail_copy_and_cleanup)
     try:
         with pytest.raises(RuntimeError, match="process stops"):
             conversation_store.fork_conversation(source.id, conversation_id=fork_id)
     finally:
-        event.remove(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
-    monkeypatch.setattr(conversation_store, "_discard_fork_items", real_discard)
+        event.remove(
+            conversation_store._conv_engine, "before_cursor_execute", fail_copy_and_cleanup
+        )
 
     assert _stored_positions(conversation_store, fork_id) == [0, 1]
+    assert _search_rows(conversation_store, [fork_id]) in (2, None)
     assert conversation_store.get_conversation(fork_id) is None
     assert fork_id not in {conv.id for conv in conversation_store.list_conversations().data}
 
@@ -6763,6 +6803,7 @@ def test_fork_interrupted_before_cleanup_stays_hidden_and_retries_cleanly(
 
     assert fork.id == fork_id
     assert _stored_positions(conversation_store, fork_id) == list(range(5))
+    assert _search_rows(conversation_store, [fork_id]) in (5, None)
     assert [item.data for item in conversation_store.list_items(fork_id).data] == [
         item.data for item in conversation_store.list_items(source.id).data
     ]
@@ -6801,9 +6842,26 @@ def test_fork_copies_history_in_bounded_chunks(
     )
     source_items = conversation_store.list_items(source.id).data
 
-    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
-        fork = conversation_store.fork_conversation(source.id)
+    engine = conversation_store._conv_engine
+    inserted_per_commit: list[int] = [0]
 
+    def count_inserted(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().startswith("INSERT INTO conversation_items "):
+            inserted_per_commit[-1] += cursor.rowcount
+
+    def next_commit(conn) -> None:
+        inserted_per_commit.append(0)
+
+    event.listen(engine, "after_cursor_execute", count_inserted)
+    event.listen(engine, "commit", next_commit)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            fork = conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(engine, "after_cursor_execute", count_inserted)
+        event.remove(engine, "commit", next_commit)
+
+    assert [count for count in inserted_per_commit if count] == [2, 2, 2]
     item_inserts = [
         s for s in statements if s.lstrip().startswith("INSERT INTO conversation_items ")
     ]
