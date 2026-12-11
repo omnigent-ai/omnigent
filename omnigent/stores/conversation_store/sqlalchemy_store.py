@@ -7433,7 +7433,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if after is not None:
             query = query.where(SqlConversationMetadata.id > after)
-        query = query.order_by(SqlConversationMetadata.id).limit(limit)
+        # MySQL may otherwise pick PRIMARY for ORDER BY id and filter runner_id row by row.
+        query = (
+            query.with_hint(
+                SqlConversationMetadata,
+                "FORCE INDEX (ix_conversation_metadata_runner_id)",
+                dialect_name="mysql",
+            )
+            .order_by(SqlConversationMetadata.id)
+            .limit(limit)
+        )
         with self._session("list_conversations_by_runner_id") as session:
             meta_rows = session.execute(query).scalars().all()
         if not meta_rows:
