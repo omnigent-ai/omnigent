@@ -8,7 +8,9 @@ later one.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Callable
 
 import pytest
 
@@ -102,19 +104,16 @@ def _archiver(
     *,
     now: int = _SWEEP_AT,
     idle_seconds: int = _WINDOW,
+    enabled: Callable[[], bool] | None = None,
     session_page_size: int = 200,
 ) -> AutomationIdleArchiver:
-    async def _no_sleep(seconds: float) -> None:
-        raise AssertionError(f"the sweep loop should not sleep during a test ({seconds}s)")
-
     return AutomationIdleArchiver(
         conversations=conversations,
         scheduled_tasks=tasks,
         idle_seconds=idle_seconds,
         sweep_interval_s=30,
-        enabled=lambda: True,
+        enabled=enabled or (lambda: True),
         clock=lambda: now,
-        sleep=_no_sleep,
         session_page_size=session_page_size,
     )
 
@@ -330,6 +329,32 @@ async def test_keeps_a_child_whose_creator_resumed_after_the_scan(
     assert not _is_archived(conversations, grandchild)
 
 
+async def test_keeps_a_formerly_continued_interactive_session(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """A human session a task used to continue is never automation-created.
+
+    The per-run label is stamped on whatever session the task continues — a
+    human-created one included — so it proves automation work, not creation.
+    After the task retargets away, that session and anything it created must
+    stay: only the creation-time origin label marks automation creation.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
+
+    formerly_continued = conversations.create_conversation(
+        labels={SCHEDULED_TASK_RUN_LABEL_KEY: "run-1"}, title="a person's continued chat"
+    )
+    its_child = _child_of(conversations, formerly_continued)
+    kept = _automation_session(conversations, "task-1")
+
+    archived = await _archiver(conversations, tasks).sweep_once()
+
+    assert archived == 1
+    assert not _is_archived(conversations, formerly_continued)
+    assert not _is_archived(conversations, its_child)
+    assert _is_archived(conversations, kept)
+
+
 async def test_keeps_a_descendant_whose_ancestor_is_recently_active(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
@@ -407,6 +432,84 @@ async def test_a_flag_off_sweep_reads_nothing(
         assert await archiver.sweep_once() == 0
 
     assert statements == []
+
+
+async def test_a_closed_gate_at_startup_starts_retention_when_it_opens(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """The scheduler poll trigger starts retention at the first due poll after the flag opens.
+
+    Covers the off-at-startup to enabled-live transition: while the gate is
+    closed the polls read nothing, and once it opens the next polls arm and
+    run a sweep — with no timer of the archiver's own.
+    """
+    automation = _automation_session(conversations, "task-1")
+    gate = {"open": False}
+    clock = {"now": _SWEEP_AT}
+    archiver = AutomationIdleArchiver(
+        conversations=conversations,
+        scheduled_tasks=tasks,
+        idle_seconds=_WINDOW,
+        sweep_interval_s=30,
+        enabled=lambda: gate["open"],
+        clock=lambda: clock["now"],
+    )
+
+    with recorded_statements(
+        engines=[conversations._conv_engine, conversations._engine]
+    ) as statements:
+        for _ in range(3):  # Polls while the flag is off read nothing.
+            await archiver.poll_due()
+    assert statements == []
+
+    gate["open"] = True
+    await archiver.poll_due()  # Arms a random part of one interval; no sweep yet.
+    clock["now"] += 31
+    await archiver.poll_due()
+    sweep = archiver._sweep_task
+    assert sweep is not None
+    await asyncio.wait_for(sweep, 10)
+
+    assert _is_archived(conversations, automation)
+
+
+async def test_a_due_poll_holds_the_next_sweep_while_one_runs(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """A still-running sweep is not joined or doubled by the next due poll."""
+    gate = {"open": True}
+    release = asyncio.Event()
+    archiver = AutomationIdleArchiver(
+        conversations=conversations,
+        scheduled_tasks=tasks,
+        idle_seconds=_WINDOW,
+        sweep_interval_s=30,
+        enabled=lambda: gate["open"],
+        clock=lambda: _SWEEP_AT,
+    )
+
+    original = archiver.sweep_page
+
+    async def held_page(*args: object, **kwargs: object) -> int:
+        await release.wait()
+        return await original(*args, **kwargs)  # type: ignore[arg-type]
+
+    archiver.sweep_page = held_page  # type: ignore[method-assign]
+    await archiver.poll_due()  # Arms the interval.
+    # Advance the clock past the interval on every poll; the sweep starts.
+    for _ in range(2):
+        archiver._next_sweep_at = _SWEEP_AT - 1  # due now
+        await archiver.poll_due()
+    first = archiver._sweep_task
+    assert first is not None and not first.done()
+
+    archiver._next_sweep_at = _SWEEP_AT - 1  # another due poll while it runs
+    await archiver.poll_due()
+    assert archiver._sweep_task is first  # held, not doubled
+
+    release.set()
+    await asyncio.wait_for(first, 10)
+    assert first.cancelled() is False
 
 
 async def test_a_gate_that_closes_mid_sweep_stops_after_the_current_page(

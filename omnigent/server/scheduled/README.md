@@ -928,12 +928,19 @@ scheduled_task_scheduler:
 
 `automation_idle_archive_seconds` is unset or `0` by default, which keeps every
 session. The sweep also needs the `automation_idle_archive` feature flag
-(default off, set in `OMNIGENT_FEATURES`): the loop starts only when the
-window is set and the flag is on at startup, and each sweep re-checks the
-flag before every page, so a closed gate stops a running sweep at its next
-bounded batch. Every server replica runs the loop, at an interval of half the
-idle window (never faster than a scheduler poll or slower than thirty
-minutes), with jitter so replicas do not sweep together.
+(default off, set in `OMNIGENT_FEATURES`). Retention runs on the database
+scheduler (the `automations_v2` default); the timer scheduler has no poll loop
+to drive it, so it reads the setting only in database-scheduler mode. The
+archiver keeps no timer of its own: each scheduler poll checks the flag and,
+when a sweep is due — every half the idle window, never faster than a poll or
+slower than thirty minutes, jittered so replicas do not sweep together — starts
+one, so the flag turning on starts retention at the next poll and turning off
+stops a running sweep at its next page. A closed flag reads nothing.
+
+Roll out the setting with the binary: upgrade every replica before adding
+`automation_idle_archive_seconds` to the server configuration — an older
+server rejects the whole section as unknown — and remove the setting before
+rolling back to one.
 
 A sweep archives a session when it, or a session its `created_by` provenance
 chain roots in, was created by an automation, and every unarchived member of

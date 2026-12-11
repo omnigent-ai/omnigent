@@ -666,7 +666,6 @@ _INTERRUPTION_ERROR_LABEL_KEY = "omnigent.last_task_error_code"
 # fetching every label would examine an unbounded number of rows per session.
 _RETENTION_LABEL_KEYS = (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-    SCHEDULED_TASK_RUN_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
 )
 
@@ -6134,12 +6133,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             # '.' + 1 == '/', so every key in the range starts with the prefix.
             upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
             found = session.execute(
-                select(SqlConversationLabel.key).where(
+                select(SqlConversationLabel.key)
+                .where(
                     SqlConversationLabel.workspace_id == workspace,
                     SqlConversationLabel.conversation_id == conversation_id,
                     SqlConversationLabel.key >= prefix,
                     SqlConversationLabel.key < upper,
                 )
+                # The range holds only matching keys, so the first examined row
+                # settles the probe; without a SQL limit the fetch would return
+                # one row per pinning user while the write holds its locks.
+                .limit(1)
             ).first()
             if found is not None:
                 return True

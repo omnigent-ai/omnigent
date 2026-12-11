@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from contextlib import suppress
 
 from omnigent.db.db_models import workspace_scope
@@ -14,7 +14,6 @@ from omnigent.entities import Conversation
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-    SCHEDULED_TASK_RUN_LABEL_KEY,
     ConversationStore,
 )
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -32,7 +31,6 @@ _MAX_SWEEP_INTERVAL_S = 1800.0
 # cap, so every label read is restricted to these exact keys.
 _PROVENANCE_LABEL_KEYS = (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-    SCHEDULED_TASK_RUN_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
 )
 
@@ -52,21 +50,23 @@ def session_is_busy(session: Conversation) -> bool:
 
 
 def _created_by_automation(session: Conversation) -> bool:
-    """Whether the session itself was started by an automation firing."""
-    return (
-        SCHEDULED_TASK_ORIGIN_LABEL_KEY in session.labels
-        or SCHEDULED_TASK_RUN_LABEL_KEY in session.labels
-    )
+    """Whether the session itself was created by an automation firing.
+
+    Only the creation-time origin label counts. The run label is also stamped
+    on the human-created sessions a continue-mode task is retargeted onto, so
+    it proves the session ran automation work, not that an automation made it.
+    """
+    return SCHEDULED_TASK_ORIGIN_LABEL_KEY in session.labels
 
 
 class AutomationIdleArchiver:
     """Archive automation-created sessions idle past a configured window.
 
     See the scheduled-task README's retention section for the full rules. The
-    loop needs both a positive ``automation_idle_archive_seconds`` window and a
-    live feature flag that is checked before every sweep, so an enabled
-    deployment can stop the sweeps without a restart. Store reads and writes
-    run on worker threads; the decision between them is pure Python.
+    archiver adds no timer of its own: the scheduler's poll loop calls
+    :meth:`poll_due`, which starts a sweep only while the live flag is open, so
+    the flag can turn the work on and off at the next trigger. Store reads and
+    writes run on worker threads; the decision between them is pure Python.
     """
 
     def __init__(
@@ -78,20 +78,18 @@ class AutomationIdleArchiver:
         sweep_interval_s: float,
         enabled: Callable[[], bool],
         clock: Callable[[], int] = now_epoch,
-        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         session_page_size: int = _SESSION_PAGE_SIZE,
         task_page_size: int = _TASK_PAGE_SIZE,
     ) -> None:
         """
-        Configure the archiver without starting its loop.
+        Configure the archiver; :meth:`poll_due` drives it.
 
         :param conversations: Store whose idle sessions are swept.
         :param scheduled_tasks: Store whose continuation targets are protected.
         :param idle_seconds: Idle age at which a session may be archived.
         :param sweep_interval_s: Average seconds between this replica's sweeps.
-        :param enabled: Live gate checked before every sweep's I/O.
-        :param clock: Returns the current epoch second for each sweep.
-        :param sleep: Awaits a delay in seconds. Tests substitute a recorder.
+        :param enabled: Live gate checked before any I/O and between pages.
+        :param clock: Returns the current epoch second for each check.
         :param session_page_size: Sessions read per idle-scan page.
         :param task_page_size: Task rows read per continuation-target page.
         """
@@ -107,22 +105,41 @@ class AutomationIdleArchiver:
         self._sweep_interval_s = sweep_interval_s
         self._enabled = enabled
         self._clock = clock
-        self._sleep = sleep
         self._session_page_size = session_page_size
         self._task_page_size = task_page_size
-        self._task: asyncio.Task[None] | None = None
+        self._sweep_task: asyncio.Task[int] | None = None
+        self._next_sweep_at: int | None = None
         self._conditional_archive_supported = True
 
-    async def start(self) -> None:
-        """Start this server process's retention loop."""
-        if self._task is not None and not self._task.done():
+    async def poll_due(self) -> None:
+        """Start a sweep when the gate is open and one is due.
+
+        The scheduler's poll loop calls this; the archiver keeps no timer, so
+        an enabled deployment adds no load while the flag is closed, and the
+        flag turning on starts retention at the next poll. The first due check
+        only arms a random part of one interval, spreading replicas that open
+        the gate together; a still-running sweep holds the next one.
+        """
+        if not self._enabled():
             return
-        self._task = asyncio.create_task(self._run(), name="automation-idle-archive")
+        now = self._clock()
+        if self._next_sweep_at is None:
+            self._next_sweep_at = now + int(random.uniform(0, self._sweep_interval_s))
+            return
+        if now < self._next_sweep_at:
+            return
+        if self._sweep_task is not None and not self._sweep_task.done():
+            return
+        self._next_sweep_at = now + int(
+            self._sweep_interval_s
+            * random.uniform(1 - _SWEEP_INTERVAL_JITTER, 1 + _SWEEP_INTERVAL_JITTER)
+        )
+        self._sweep_task = asyncio.create_task(self.sweep_once(), name="automation-idle-archive")
 
     async def shutdown(self) -> None:
-        """Stop the retention loop and wait for cancellation to settle."""
-        task = self._task
-        self._task = None
+        """Stop an in-flight sweep and wait for cancellation to settle."""
+        task = self._sweep_task
+        self._sweep_task = None
         if task is None:
             return
         task.cancel()
@@ -163,6 +180,8 @@ class AutomationIdleArchiver:
                 page, idle_before=idle_before, target_cache=target_cache
             )
             if len(page) < self._session_page_size:
+                if archived:
+                    _logger.info("Idle automation retention archived %s session(s)", archived)
                 return archived
 
     async def sweep_page(
@@ -385,21 +404,3 @@ class AutomationIdleArchiver:
             )
             return 0
         return 1 if updated is not None else 0
-
-    async def _run(self) -> None:
-        # Spread the first sweeps of replicas that started together across one
-        # interval, like the managed-sandbox reaper.
-        await self._sleep(random.uniform(0, self._sweep_interval_s))
-        while True:
-            try:
-                archived = await self.sweep_once()
-                if archived:
-                    _logger.info("Idle automation retention archived %s session(s)", archived)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                _logger.exception("Idle automation retention sweep failed; retrying later")
-            await self._sleep(
-                self._sweep_interval_s
-                * random.uniform(1 - _SWEEP_INTERVAL_JITTER, 1 + _SWEEP_INTERVAL_JITTER)
-            )

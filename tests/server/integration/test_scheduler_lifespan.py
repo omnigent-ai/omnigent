@@ -865,34 +865,34 @@ async def test_shutdown_during_legacy_read_does_not_wait_or_arm_late_timers(
     assert scheduler.next_run_at(task.id) is None
 
 
-async def test_lifespan_starts_idle_automation_retention_only_when_configured(
+async def test_lifespan_wires_idle_automation_retention_to_the_scheduler_poll(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The idle-archive sweep loop runs only when the server config sets a window.
+    """The idle-archive sweep is attached only when the server config sets a window.
 
-    The disabled default starts no loop and attaches no archiver, so retention
-    adds no load until a deployment opts in. A set window starts the loop, and
-    the live flag (also default off) gates every sweep's reads.
+    The archiver keeps no timer: the database scheduler's poll loop drives it,
+    and the live flag (default off) gates every sweep, so a set window with the
+    flag closed attaches the archiver but starts nothing.
     """
     store = SqlAlchemyScheduledTaskStore(db_uri)
     app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
     async with app.router.lifespan_context(app):
         assert getattr(app.state, "automation_idle_archiver", None) is None
-        assert not any(
-            task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks()
-        )
 
     config_path = tmp_path / "server.yaml"
     config_path.write_text("scheduled_task_scheduler:\n  automation_idle_archive_seconds: 3600\n")
     monkeypatch.setenv("OMNIGENT_CONFIG", str(config_path))
-    # A set window with the flag still off attaches no archiver: the flag-off
-    # deployment gets no timer at all.
     app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
-    async with app.router.lifespan_context(app):
-        assert getattr(app.state, "automation_idle_archiver", None) is None
+    async with app.router.lifespan_context(app) as _:
+        archiver = app.state.automation_idle_archiver
+        assert archiver is not None
+        # The flag defaults to off: the poll trigger reads nothing and starts
+        # no sweep task.
+        for _ in range(3):
+            await archiver.poll_due()
         assert not any(
             task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks()
         )
@@ -900,7 +900,28 @@ async def test_lifespan_starts_idle_automation_retention_only_when_configured(
     monkeypatch.setenv("OMNIGENT_FEATURES", "automation_idle_archive")
     app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
     async with app.router.lifespan_context(app):
-        assert app.state.automation_idle_archiver is not None
+        archiver = app.state.automation_idle_archiver
+        assert archiver is not None
         assert app.state.feature_flags.enabled("automation_idle_archive")
-        assert any(task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks())
+        await archiver.poll_due()  # Arms the interval; the sweep follows the next due poll.
     assert not any(task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks())
+
+
+async def test_lifespan_legacy_scheduler_has_no_idle_retention(
+    runtime_init: None,
+    legacy_timers: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The timer scheduler has no poll loop to drive retention, so it attaches none."""
+    config_path = tmp_path / "server.yaml"
+    config_path.write_text("scheduled_task_scheduler:\n  automation_idle_archive_seconds: 3600\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config_path))
+    # Keep the timer scheduler selected while the retention flag itself is on.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-automations_v2,automation_idle_archive")
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "automation_idle_archiver", None) is None
+        assert isinstance(app.state.scheduled_task_scheduler, ScheduledTaskScheduler)
