@@ -25,8 +25,9 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Literal, cast
 
+import zstandard
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import Select, case, select, update
+from sqlalchemy import LargeBinary, Select, case, select, type_coerce, update
 from sqlalchemy.orm import Session
 
 from omnigent.db import compression
@@ -262,6 +263,17 @@ def _encode_summary(document: _Document) -> str | None:
         if len(compression.encode(text) or b"") <= PULL_REQUEST_SUMMARY_MAX_STORED_BYTES:
             return text
     return None
+
+
+def _decompress(stored: bytes | str | memoryview) -> str:
+    """Decode a raw stored value of a compressed column.
+
+    :raises UnreadablePullRequestsError: The value is not a readable frame.
+    """
+    try:
+        return compression.decode(stored) or ""
+    except (ValueError, zstandard.ZstdError) as exc:
+        raise UnreadablePullRequestsError("Unreadable stored pull request value") from exc
 
 
 def _decode_summary(text: str) -> SessionSummary:
@@ -642,13 +654,17 @@ class SessionPullRequestStore:
                 rows = session.execute(self._rows(ids)).all()
             return {row.id: self._summary_from_document(row.pull_requests) for row in rows}
         summary_column = SqlConversationMetadata.pull_request_summary
+        # Raw bytes, decoded per row below, so one damaged value can't fail the batch.
         stmt = select(
             SqlConversationMetadata.id,
-            summary_column,
+            type_coerce(summary_column, LargeBinary).label("pull_request_summary"),
             # The database skips the document wherever a summary is stored.
-            case(
-                (summary_column.is_(None), SqlConversationMetadata.pull_requests),
-                else_=None,
+            type_coerce(
+                case(
+                    (summary_column.is_(None), SqlConversationMetadata.pull_requests),
+                    else_=None,
+                ),
+                LargeBinary,
             ).label("pull_requests"),
         ).where(
             SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -662,16 +678,17 @@ class SessionPullRequestStore:
                 summaries[row.id] = self._summary_from_document(row.pull_requests)
                 continue
             try:
-                summaries[row.id] = _decode_summary(row.pull_request_summary)
+                summaries[row.id] = _decode_summary(_decompress(row.pull_request_summary))
             except UnreadablePullRequestsError:
                 _logger.warning("Unreadable session pull request summary", exc_info=True)
                 summaries[row.id] = SessionSummary(primary=None, synced=False)
         return summaries
 
     @staticmethod
-    def _summary_from_document(text: str | None) -> SessionSummary:
+    def _summary_from_document(stored: bytes | str | memoryview | None) -> SessionSummary:
+        """Summarize a document given as raw stored bytes or as decoded text."""
         try:
-            return _summary(_decode(text))
+            return _summary(_decode(None if stored is None else _decompress(stored)))
         except UnreadablePullRequestsError:
             _logger.warning("Unreadable session pull request document", exc_info=True)
             return _summary(_Document())

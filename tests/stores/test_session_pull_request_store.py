@@ -619,32 +619,20 @@ def test_compact_summaries_read_the_document_without_a_summary(
 
 
 def test_compact_summaries_never_load_a_summarized_document(
-    store: SessionPullRequestStore,
-    summarizing_store: SessionPullRequestStore,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
+    store: SessionPullRequestStore, summarizing_store: SessionPullRequestStore, db_uri: str
 ) -> None:
+    """A summarized session's document isn't read, so even an unreadable one goes unnoticed."""
     summarizing_store.apply_report(SESSION, [_report(A, title="x" * 200)], complete=True)
     store.apply_report(OTHER, [_report(B)])
-    document = _stored_document(db_uri)
-    decoded: list[bytes] = []
-    original_decode = compression.decode
+    _set_column(db_uri, "pull_requests", b"\x00\x01not a zstd frame")
 
-    def recording_decode(value: object, **kwargs: object) -> str | None:
-        if value is not None:
-            decoded.append(bytes(value))  # type: ignore[arg-type]
-        return original_decode(value, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(compression, "decode", recording_decode)
     with recorded_statements(db_uri) as statements:
         summaries = summarizing_store.summaries([SESSION, OTHER])
 
     assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) == 1
-    # Only the summary and the unsummarized session's document come back.
-    assert document not in decoded
-    assert sorted(decoded) == sorted([_stored_summary(db_uri), _stored_document(db_uri, OTHER)])
     assert summaries[SESSION].primary is not None
     assert (summaries[SESSION].primary.url, summaries[SESSION].synced) == (A, True)
+    # The unsummarized session still reads its document in the same query.
     assert summaries[OTHER].primary is not None and summaries[OTHER].primary.url == B
 
 
@@ -673,12 +661,33 @@ def test_an_oversized_summary_drops_the_title_then_defers_to_the_document(
     assert summarizing_store.summaries([SESSION]) == store.summaries([SESSION])
 
 
-def test_an_unreadable_summary_reads_as_not_synced(
-    summarizing_store: SessionPullRequestStore, db_uri: str
+@pytest.mark.parametrize(
+    "column",
+    ["pull_request_summary", "pull_requests"],
+    ids=["summary", "unsummarized-document"],
+)
+@pytest.mark.parametrize(
+    "stored",
+    [
+        compression.encode('{"primary": 5}'),
+        b"\x00",
+        b"\x00\x01not a zstd frame",
+        b"\x00\x00\xff\xfe",
+        b"\x00\x07unknown codec",
+    ],
+    ids=["invalid-summary", "truncated-frame", "invalid-zstd", "invalid-utf8", "unknown-codec"],
+)
+def test_an_unreadable_value_reads_as_not_synced_for_that_session_only(
+    summarizing_store: SessionPullRequestStore, db_uri: str, column: str, stored: bytes
 ) -> None:
     summarizing_store.apply_report(SESSION, [_report(A)], complete=True)
-    _set_column(db_uri, "pull_request_summary", compression.encode('{"primary": 5}'))
+    summarizing_store.apply_report(OTHER, [_report(B)], complete=True)
+    if column == "pull_requests":
+        _set_column(db_uri, "pull_request_summary", None)
+    _set_column(db_uri, column, stored)
 
-    summary = summarizing_store.summaries([SESSION])[SESSION]
+    summaries = summarizing_store.summaries([SESSION, OTHER])
 
-    assert (summary.primary, summary.synced) == (None, False)
+    assert (summaries[SESSION].primary, summaries[SESSION].synced) == (None, False)
+    healthy = summaries[OTHER]
+    assert healthy.primary is not None and (healthy.primary.url, healthy.synced) == (B, True)

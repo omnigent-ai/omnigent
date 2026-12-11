@@ -406,13 +406,34 @@ def test_any_open_or_unknown_pr_past_freshness_makes_a_session_stale(
     assert server_prs.has_stale_state(stored, now=1_000.0) is expected
 
 
-async def test_the_app_reads_the_summary_flag_live_while_it_runs(app: Any) -> None:
+async def test_the_app_reads_the_summary_flag_live_while_it_runs(app: Any, db_uri: str) -> None:
+    import sqlalchemy as sa
+
     from omnigent.server.feature_flags import Feature, FeatureFlags
 
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.create_conversation(conversation_id=SESSION)
+    store = server_prs.open_store(conversations)
+    assert store is not None
+
+    def stored_summary() -> bytes | None:
+        with sa.create_engine(db_uri).connect() as conn:
+            return conn.execute(
+                sa.text(
+                    "SELECT pull_request_summary FROM omnigent_conversation_metadata "
+                    "WHERE id = :id"
+                ),
+                {"id": bytes.fromhex(SESSION)},
+            ).scalar_one()
+
     async with app.router.lifespan_context(app):
-        assert not server_prs._summaries_enabled()
         app.state.feature_flags = FeatureFlags(
             enabled_features=frozenset({Feature.PULL_REQUEST_SUMMARY_READS})
         )
-        assert server_prs._summaries_enabled()
+        store.apply_report(SESSION, server_prs.parse_reports([_entry(A, 42)]))
+        assert stored_summary() is not None
+        # Turning the flag off takes effect on the next write, without a restart.
+        app.state.feature_flags = FeatureFlags()
+        store.apply_report(SESSION, server_prs.parse_reports([_entry(B, 7)]))
+        assert stored_summary() is None
     assert not server_prs._summaries_enabled()
