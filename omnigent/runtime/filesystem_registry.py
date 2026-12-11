@@ -329,7 +329,7 @@ def _read_git_marker(path: Path) -> str | None:
 
     :param path: The marker file, e.g. ``repo/.git``.
     :returns: Its text, stripped; ``None`` when it is missing, not a small regular file,
-        or can't be decoded as a filesystem path.
+        can't be decoded as a filesystem path, is empty or holds a NUL.
     """
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -348,9 +348,11 @@ def _read_git_marker(path: Path) -> str | None:
         return None
     try:
         # Decoded as the filesystem encodes names, so a link to a non-UTF-8 path still resolves.
-        return os.fsdecode(data).strip()
+        text = os.fsdecode(data).strip()
     except UnicodeDecodeError:
         return None
+    # Neither names a path git can use, and a NUL makes path resolution raise.
+    return text if text and "\x00" not in text else None
 
 
 def _git_common_dir(git_root: Path) -> Path:

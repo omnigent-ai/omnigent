@@ -36,6 +36,7 @@ from omnigent.runtime.filesystem_registry import (
     _parse_git_porcelain_line,
     _unquote_git_path,
     create_filesystem_registry,
+    detect_git_root,
 )
 
 
@@ -2114,6 +2115,21 @@ def test_multi_repo_discovery_reads_git_markers_without_blocking(
     rows = reader.list_changed_files("session", limit=100)
     assert [row["path"] for row in rows] == ["repo/file.txt"]
     assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+
+
+@pytest.mark.parametrize("commondir", [b"a\x00b\n", b"", b"  \n"], ids=["nul", "empty", "blank"])
+def test_workspace_registry_survives_a_commondir_git_cannot_use(
+    tmp_path: Path, commondir: bytes
+) -> None:
+    """A ``commondir`` git can't use makes no repository, and never stops discovery."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _init_git_with_commit(workspace, "file.txt", "original")
+    (workspace / ".git" / "commondir").write_bytes(commondir)
+
+    assert detect_git_root(workspace) is None
+    registry = create_filesystem_registry(workspace)
+    assert isinstance(registry, MultiRepositoryFilesystemRegistry)
 
 
 @pytest.mark.parametrize("target", ["absolute", "relative"])
