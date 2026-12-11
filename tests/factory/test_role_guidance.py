@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,7 +27,9 @@ from omnigent.factory.role_guidance import (
     ROUTER_GUIDANCE,
     ROUTING_SECTION,
     TICKET_WORK_INSTRUCTIONS,
+    for_session,
     helper_limit_section,
+    home_space_section,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -310,3 +313,66 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert "keep authorized implementation in the accountable role's session" in text
     assert "The Lead hands substantial work to that role and continues coordinating" in text
     assert "proxying it through another session" in text
+
+
+DEFAULT_HELPERS = helper_limit_section(DEFAULT_MAX_CONCURRENT_HELPERS)
+HOME_SPACE_HEADING = "## Home space"
+OFFERED_TEXT = home_space_section(None)
+LINKED_TEXT = home_space_section("project-overview")
+LEAD = SimpleNamespace(id=LEAD_IDENTITY_UUID, is_lead=True)
+
+
+def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> None:
+    base = for_session(LEAD, router_id=None)
+    assert HOME_SPACE_HEADING not in base
+    assert for_session(LEAD, router_id=None, spaces_on=False, project_shared=False) == base
+    assert for_session(LEAD, router_id=None, spaces_on=True, project_shared=True) == base
+    offered = for_session(LEAD, router_id=None, spaces_on=True, project_shared=False)
+    assert offered == f"{LEAD_SKILL}\n\n{OFFERED_TEXT}\n\n{DEFAULT_HELPERS}"
+    # What the Lead must do, checked apart from the helper that writes it.
+    for rule in (
+        "`sys_space_list` before creating one",
+        "`tickets.read`",
+        "Don't copy ticket data",
+        "ask the owner to link it",
+        "**Home space**",
+    ):
+        assert rule in offered, rule
+
+
+def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
+    linked = for_session(
+        LEAD,
+        router_id=None,
+        settings={"home_space_id": "project-overview"},
+        spaces_on=True,
+        project_shared=False,
+    )
+    assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
+    assert "`project-overview`" in linked and "Keep it current" in linked
+    assert "Never delete it or replace it with another Space unless the owner asks" in linked
+    assert OFFERED_TEXT not in linked
+
+
+@pytest.mark.parametrize("invalid", ["Bad Id!", "x" * 65, "", None, 7])
+def test_an_invalid_stored_home_space_id_counts_as_unset(invalid: object) -> None:
+    text = for_session(
+        LEAD,
+        router_id=None,
+        settings={"home_space_id": invalid},
+        spaces_on=True,
+        project_shared=False,
+    )
+    assert OFFERED_TEXT in text and "Keep it current" not in text
+
+
+@pytest.mark.parametrize("identity", [None, SimpleNamespace(id="reviewer-id", is_lead=False)])
+def test_only_the_lead_gets_home_space_guidance(identity: SimpleNamespace | None) -> None:
+    text = for_session(identity, router_id=None, spaces_on=True, project_shared=False)
+    assert HOME_SPACE_HEADING not in text
+
+
+def test_the_router_gets_no_home_space_guidance() -> None:
+    router = SimpleNamespace(id="router-id", is_lead=False)
+    text = for_session(router, router_id="router-id", spaces_on=True, project_shared=False)
+    assert HOME_SPACE_HEADING not in text

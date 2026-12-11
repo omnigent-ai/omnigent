@@ -1205,6 +1205,42 @@ def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "chrome_browser"], ids=["off", "on"])
+async def test_create_app_mounts_the_chrome_browser_routes_and_says_when_theyre_off(
+    db_uri: str, tmp_path: Path, features: str
+) -> None:
+    """Always mounted, so a server with the feature off says so instead of a bare 404."""
+    from httpx import ASGITransport, AsyncClient
+
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes.chrome_browser_setup import CHROME_BROWSER_TURNED_OFF
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        host_store=HostStore(db_uri),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+    )
+    path = "/v1/hosts/0123456789abcdef0123456789abcdef/chrome_browser/host_chrome"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(path)
+
+    message = (response.json().get("error") or {}).get("message")
+    if features:
+        # On: the route runs, and answers for the unknown host itself.
+        assert (response.status_code, response.json()) == (404, {"detail": "host not found"})
+    else:
+        assert (response.status_code, message) == (404, CHROME_BROWSER_TURNED_OFF)
+
+
+@pytest.mark.asyncio
 async def test_health_unbound_imported_session_reads_offline(
     db_uri: str,
     tmp_path: Path,

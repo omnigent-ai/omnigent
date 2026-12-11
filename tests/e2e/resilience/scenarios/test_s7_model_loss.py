@@ -83,12 +83,7 @@ def test_s7_model_loss(
             report.check("short_loss_is_retried", outcome == "completed", f"outcome={outcome}")
         user = driver.count_text(turn.marker, role="user")
         report.check("user_message_committed_once", user == 1, f"{user} copies")
-        next_turn = contract.eventually_round_trip(driver)
-        report.check(
-            "next_turn_round_trips",
-            next_turn is not None,
-            "" if next_turn else "a new message after recovery got no reply",
-        )
+        contract.eventually_round_trip(driver, report)
     report.require()
 
 

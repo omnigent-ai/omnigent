@@ -742,10 +742,21 @@ class SqlAlchemyProjectIdentityStore:
                 is not None
             )
 
-    def get_identity(self, project_id: str, identity_id: str) -> ProjectIdentity | None:
+    def get_identity(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        session: Session | None = None,
+        lock: bool = False,
+    ) -> ProjectIdentity | None:
+        """Read one identity, optionally on and locked by the caller's transaction."""
         key = self._key(project_id, identity_id)
         if key is None:
             return None
+        if session is not None:
+            row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=lock)
+            return _identity(row, self._session_ids) if row is not None else None
         with self._session("select_project_identity") as session:
             row = get_envelope_row(session, SqlProjectIdentity, key)
             return _identity(row, self._session_ids) if row is not None else None

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import threading
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 
 import anyio
 import pytest
@@ -181,6 +183,50 @@ async def _send_hello_and_wait(
         },
     )
     await wait_for_tunnel_registration(communicator, registry, host_id)
+
+
+async def test_connected_log_line_reports_the_host_process_age(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The connect line reports the host's process age, the hello wait and registration time."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.host_tunnel")
+    app, registry, store = host_app
+    upsert_on_connect = store.upsert_on_connect
+
+    def slow_upsert(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.05)
+        return upsert_on_connect(*args, **kwargs)
+
+    monkeypatch.setattr(store, "upsert_on_connect", slow_upsert)
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    # The host is slow to say hello, then the server is slow to register it.
+    await asyncio.sleep(0.1)
+    hello = {**json.loads(_make_hello()), "process_age_ms": 850}
+    await comm.send_input({"type": "websocket.receive", "text": json.dumps(hello)})
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    try:
+        (connected,) = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "host_tunnel"
+            and record.attributes.get("phase") == "connected"
+        ]
+        assert connected.attributes["process_age_ms"] == 850
+        assert "process_age_ms=850" in connected.getMessage()
+        # Each delay lands in its own number, so a slow connect names its side.
+        hello_wait_ms = connected.attributes["hello_wait_ms"]
+        registration_ms = connected.attributes["registration_ms"]
+        assert hello_wait_ms >= 100
+        assert registration_ms >= 50
+        assert (
+            f"hello_wait_ms={hello_wait_ms}, registration_ms={registration_ms})"
+            in connected.getMessage()
+        )
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2.0))
 
 
 async def _receive_ping_and_pong(communicator: ApplicationCommunicator) -> PingFrame:
@@ -739,6 +785,7 @@ async def test_older_duplicate_host_cannot_replace_live_newer_host(
         ("diagnostics_failure", "scope"),
         ("diagnostics_blocked", "scope"),
         ("callback_blocked", "scope"),
+        ("cleanup_blocked", "scope"),
     ],
 )
 async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
@@ -755,6 +802,7 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
     app = FastAPI()
     entered = asyncio.Event()
     cleanup_completed = asyncio.Event()
+    receive_cancelled = asyncio.Event()
     real_monitoring = TunnelDiagnostics.monitoring
 
     @contextlib.asynccontextmanager
@@ -795,7 +843,7 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
 
         # Hold only the persistence boundary; registration and reads remain real.
         monkeypatch.setattr(store, "set_offline", interrupted_offline)
-    if offline_result in {"blocked", "diagnostics_blocked", "callback_blocked"}:
+    if offline_result in {"blocked", "diagnostics_blocked", "callback_blocked", "cleanup_blocked"}:
         monkeypatch.setattr(
             host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", budget(0.5), raising=False
         )
@@ -828,9 +876,19 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
     cancel_scopes: list[anyio.CancelScope] = []
 
     async def cancellable_app(scope, receive, send):
+        async def slow_receive():
+            try:
+                return await receive()
+            except asyncio.CancelledError:
+                receive_cancelled.set()
+                await asyncio.Event().wait()
+                raise
+
         with anyio.CancelScope() as cancel_scope:
             cancel_scopes.append(cancel_scope)
-            await app(scope, receive, send)
+            await app(
+                scope, slow_receive if offline_result == "cleanup_blocked" else receive, send
+            )
 
     comm = await _connect_route(cancellable_app, _TUNNEL_PATH)
     await _send_hello_and_wait(comm, registry)
@@ -867,6 +925,9 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         assert disconnected == [_HOST_ID]
         assert all(task.done() for task in helpers)
         assert registry.get(_HOST_ID) is None
+        if offline_result == "cleanup_blocked":
+            assert receive_cancelled.is_set()
+            assert "Timed out cleaning up host" in caplog.text
         persisted = HostStore(db_uri).get_host(_HOST_ID)
         assert persisted is not None
         assert persisted.status == (

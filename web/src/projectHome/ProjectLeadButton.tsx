@@ -22,21 +22,19 @@ export function isProjectSessionPanelOpen(search: URLSearchParams, sessionId: st
   );
 }
 
-/** Opens the current Lead's session beside the board; absent Leads leave no dead action. */
-export function ProjectLeadButton({
-  projectId,
-  compact = false,
-  onOpen,
-}: {
-  projectId: string;
-  compact?: boolean;
-  onOpen?: () => void;
-}) {
+/**
+ * Toggles the current Lead's session beside the board. Opening re-reads the roster first,
+ * so a replaced Lead session never leaves a dead panel link.
+ */
+export function useProjectLeadToggle(
+  projectId: string,
+  { enabled = true, onOpen }: { enabled?: boolean; onOpen?: () => void } = {},
+) {
   const navigate = useNavigate();
   const [search] = useSearchParams();
-  const identities = useFactoryLead(projectId);
+  const identities = useFactoryLead(projectId, enabled);
   const { lead } = identities;
-  const sessionId = lead?.active_session_id;
+  const sessionId = lead?.active_session_id ?? null;
   const mounted = useRef(true);
   const opening = useRef<{ projectId: string; request: symbol } | null>(null);
   const surface = useRef({ projectId, search });
@@ -53,9 +51,64 @@ export function ProjectLeadButton({
       mounted.current = false;
     };
   }, []);
+  const open = sessionId !== null && isProjectSessionPanelOpen(search, sessionId);
+  const name = lead?.name ?? "";
+
+  async function toggle() {
+    if (open) {
+      const next = new URLSearchParams(search);
+      next.delete(PROJECT_PANEL_SESSION_PARAM);
+      void navigate({ search: next.size ? `?${next}` : "" }, { replace: true });
+      return;
+    }
+    if (opening.current?.projectId === projectId) return;
+    const request = Symbol();
+    opening.current = { projectId, request };
+    const initialSearch = new URLSearchParams(search);
+    try {
+      const result = await identities.refetch();
+      const current = surface.current;
+      if (
+        opening.current?.request !== request ||
+        !mounted.current ||
+        current.projectId !== projectId ||
+        sessionPanelSurfaceChanged(initialSearch, current.search)
+      )
+        return;
+      if (result.isError) {
+        toast.error(`Couldn’t open ${name} chat. Try again.`);
+        return;
+      }
+      const nextSessionId = result.data?.data.find(
+        (identity) => identity.is_lead,
+      )?.active_session_id;
+      if (!nextSessionId) {
+        toast.info(`${name} has no session`);
+        return;
+      }
+      onOpen?.();
+      void navigate({
+        search: `?${projectBoardSessionPanelSearch(current.search, nextSessionId)}`,
+      });
+    } finally {
+      if (opening.current?.request === request) opening.current = null;
+    }
+  }
+
+  return { lead, sessionId, open, toggle };
+}
+
+/** The phone header's Lead button, since phones don't show the board's tool rail. */
+export function ProjectLeadButton({
+  projectId,
+  onOpen,
+}: {
+  projectId: string;
+  onOpen?: () => void;
+}) {
+  const { lead, sessionId, open, toggle } = useProjectLeadToggle(projectId, { onOpen });
   if (!lead || !sessionId) return null;
   const name = lead.name;
-  const open = isProjectSessionPanelOpen(search, sessionId);
   const label = open ? `Close ${name} chat` : `Open ${name} chat`;
 
   return (
@@ -64,56 +117,15 @@ export function ProjectLeadButton({
         <Button
           type="button"
           variant="outline"
-          size={compact ? "icon" : "default"}
-          aria-label={compact ? label : undefined}
+          size="icon"
+          aria-label={label}
           aria-expanded={open}
           aria-controls={open ? "project-session-panel" : undefined}
           data-testid="project-lead-button"
           {...{ [PROJECT_LEAD_TRIGGER_ATTRIBUTE]: "" }}
-          className={compact ? undefined : "gap-1.5 pl-1.5"}
-          onClick={async () => {
-            if (open) {
-              const next = new URLSearchParams(search);
-              next.delete(PROJECT_PANEL_SESSION_PARAM);
-              void navigate({ search: next.size ? `?${next}` : "" }, { replace: true });
-              return;
-            }
-            if (opening.current?.projectId === projectId) return;
-            const request = Symbol();
-            opening.current = { projectId, request };
-            const initialSearch = new URLSearchParams(search);
-            try {
-              const result = await identities.refetch();
-              const current = surface.current;
-              if (
-                opening.current?.request !== request ||
-                !mounted.current ||
-                current.projectId !== projectId ||
-                sessionPanelSurfaceChanged(initialSearch, current.search)
-              )
-                return;
-              if (result.isError) {
-                toast.error(`Couldn’t open ${name} chat. Try again.`);
-                return;
-              }
-              const nextSessionId = result.data?.data.find(
-                (identity) => identity.is_lead,
-              )?.active_session_id;
-              if (!nextSessionId) {
-                toast.info(`${name} has no session`);
-                return;
-              }
-              onOpen?.();
-              void navigate({
-                search: `?${projectBoardSessionPanelSearch(current.search, nextSessionId)}`,
-              });
-            } finally {
-              if (opening.current?.request === request) opening.current = null;
-            }
-          }}
+          onClick={() => void toggle()}
         >
           <FactoryAvatar name={name} colorKey={lead.id} />
-          {!compact && <span className="max-w-32 truncate">{name}</span>}
         </Button>
       </TooltipTrigger>
       <TooltipContent side="bottom">{label}</TooltipContent>

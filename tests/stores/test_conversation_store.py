@@ -244,6 +244,20 @@ def test_overlapping_run_attempts_preserve_the_last_sent_run(
     assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels)
 
 
+def test_fork_drops_the_run_interruption_label(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork is a new run, so the source's interrupted turn must not list it in the Inbox."""
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(source.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert RUN_INTERRUPTED_AT_LABEL_KEY not in fork.labels
+
+
 def test_fork_drops_the_automation_run_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -1333,11 +1347,14 @@ def test_append_and_list_items(conversation_store: SqlAlchemyConversationStore) 
 
 
 @pytest.mark.parametrize("scheduled_run", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
 def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
-    conversation_store: SqlAlchemyConversationStore, scheduled_run: bool
+    conversation_store: SqlAlchemyConversationStore, scheduled_run: bool, interrupted: bool
 ) -> None:
-    """Agent output reads the row and run labels with the lock, and still latches activity."""
+    """Agent output reads the row and run labels with the lock, still latches activity,
+    and ends a run interruption."""
     from omnigent.stores.conversation_store import (
+        RUN_INTERRUPTED_AT_LABEL_KEY,
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     )
@@ -1346,6 +1363,10 @@ def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
     if scheduled_run:
         conversation_store.set_labels(
             conversation.id, {SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run_1"}
+        )
+    if interrupted:
+        conversation_store.set_labels(
+            conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"}
         )
     reply = NewConversationItem(
         type="message",
@@ -1370,6 +1391,70 @@ def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
     assert len(label_set_reads) == 1, reads
     labels = conversation_store.get_conversation(conversation.id).labels
     assert labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == ("run_1" if scheduled_run else None)
+    assert labels.get(RUN_INTERRUPTED_AT_LABEL_KEY) == ("" if interrupted else None)
+
+
+def test_agent_output_append_keeps_a_newer_run_interruption(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Output ends only the interruption it read, not one committed after that read."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    conversation = conversation_store.create_conversation()
+    conversation_store.set_labels(conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+    real_load = conversation_store._lock_and_load_conversation
+
+    def load_then_interrupt_again(*args: Any, **kwargs: Any) -> Any:
+        loaded = real_load(*args, **kwargs)
+        # Stands in for a disconnect committing a newer marker after the append's read.
+        args[0].execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.conversation_id == conversation.id,
+                SqlConversationLabel.key == RUN_INTERRUPTED_AT_LABEL_KEY,
+            )
+            .values(value="1700000900")
+        )
+        return loaded
+
+    monkeypatch.setattr(
+        conversation_store, "_lock_and_load_conversation", load_then_interrupt_again
+    )
+    reply = NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(
+            role="assistant", agent="agent", content=[{"type": "output_text", "text": "done"}]
+        ),
+    )
+
+    conversation_store.append(conversation.id, [reply])
+
+    labels = conversation_store.get_conversation(conversation.id).labels
+    assert labels[RUN_INTERRUPTED_AT_LABEL_KEY] == "1700000900"
+
+
+def test_user_message_append_keeps_run_interruption(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Only agent output shows an interrupted run continued; a queued user message doesn't."""
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    conversation = conversation_store.create_conversation()
+    conversation_store.set_labels(conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+    message = NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(role="user", content=[{"type": "input_text", "text": "hello"}]),
+    )
+
+    conversation_store.append(conversation.id, [message])
+
+    labels = conversation_store.get_conversation(conversation.id).labels
+    assert labels[RUN_INTERRUPTED_AT_LABEL_KEY] == "1700000000"
 
 
 def test_append_records_human_author_attribution(
@@ -5784,10 +5869,18 @@ def test_find_conversation_by_external_session_id_returns_earliest(
     monkeypatch.setattr(store_mod, "now_epoch", lambda: 2000)
     second = conversation_store.create_conversation(title="second")
     conversation_store.set_external_session_id(second.id, "sid-dupe")
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: 500)
+    earliest = conversation_store.create_conversation(title="earliest")
+    conversation_store.set_external_session_id(earliest.id, "sid-dupe")
 
-    found = conversation_store.find_conversation_by_external_session_id("sid-dupe")
+    with recorded_statements(
+        engines=[conversation_store._conv_engine, conversation_store._engine]
+    ) as statements:
+        found = conversation_store.find_conversation_by_external_session_id("sid-dupe")
     assert found is not None
-    assert found.id == first.id
+    assert found.id == earliest.id
+    # Every duplicate hydrates through one batched conversation-row read.
+    assert len([s for s in statements if re.search(r"\bFROM conversations\b", s)]) == 1
 
 
 def test_set_external_session_id_rejects_overwrite_with_different_value(
@@ -10919,6 +11012,45 @@ def test_spawn_tree_read_examines_rows_through_the_root_index(
             )
             assert "ix_conversations_root_conversation_id" in plan, plan
             assert "TEMP B-TREE" not in plan, plan
+
+
+def test_spawn_tree_usage_maps_public_ids(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """Guard mapped trees and usage together, which identity-only store tests cannot expose."""
+
+    class PublicIdStore(SqlAlchemyConversationStore):
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return conversation_id.removeprefix("public-")
+
+        def _public_conversation_id(self, stored: str) -> str:
+            return f"public-{stored}"
+
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id
+    )
+    for index, conversation in enumerate((root, child, grandchild), start=1):
+        conversation_store.set_session_usage(conversation.id, {"total_cost_usd": index * 0.5})
+    identity = conversation_store.list_spawn_tree_usage(root.id, limit=10)
+    store = PublicIdStore(db_uri)
+
+    page = store.list_spawn_tree_usage(f"public-{root.id}", limit=10)
+
+    assert len(page.data) == 3 and not page.has_more
+    assert [(row.id, row.parent_conversation_id, row.session_usage) for row in page.data] == [
+        (
+            f"public-{row.id}",
+            f"public-{row.parent_conversation_id}" if row.parent_conversation_id else None,
+            row.session_usage,
+        )
+        for row in identity.data
+    ]
+    assert page.first_id == f"public-{identity.first_id}"
+    assert page.last_id == f"public-{identity.last_id}"
 
 
 def test_spawn_tree_usage_reads_hierarchy_and_usage_without_labels(

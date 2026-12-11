@@ -24,10 +24,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from omnigent.factory.access import FactoryAuthority
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
@@ -162,6 +165,11 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     return dict(settings) if isinstance(settings, dict) else {}
 
 
+def home_space_id_or_none(value: object) -> str | None:
+    """*value* as the stored Home space ID, or ``None`` when unset or not a valid ID."""
+    return value if isinstance(value, str) and _SPACE_ID.fullmatch(value) else None
+
+
 @dataclass
 class FactorySettingsSnapshot:
     """Settings for one project read, shared by callers for the life of a request."""
@@ -289,7 +297,7 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
-    if key == HOME_SPACE_SETTING and not (isinstance(value, str) and _SPACE_ID.fullmatch(value)):
+    if key == HOME_SPACE_SETTING and home_space_id_or_none(value) is None:
         raise _invalid("home_space_id must be a space id")
     if key == MAX_CONCURRENT_HELPERS_SETTING:
         return validate_max_concurrent_helpers(value)
@@ -707,6 +715,7 @@ class SqlAlchemyFactorySettingsStore:
         document: object,
         moves: Mapping[str, str],
         actor_level: int | None = None,
+        authority: FactoryAuthority | None = None,
     ) -> Stages | None:
         """Replace the project's stages with *document*, moving removed stages' tickets.
 
@@ -732,16 +741,17 @@ class SqlAlchemyFactorySettingsStore:
         project_id = parsed
 
         found: list[dict[str, Any]] = []
+        writer = authority.user_id if authority is not None else actor.user_id
 
         def write(session: Session) -> Stages | None:
             found.clear()
-            require_active_account(session, actor.user_id)
+            require_active_account(session, writer)
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
             if row is None:
                 return None
-            _require_allowed(row, [STAGES_SETTING], actor.user_id, actor_level)
+            _require_allowed(row, [STAGES_SETTING], writer, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
             before = project_stages(settings)

@@ -1,13 +1,15 @@
-"""E2E: ``omnigent run`` waits out a rate-limited send, and stops at once on a ban.
+"""E2E: ``omnigent run`` waits out a rate-limited request, and stops at once on a ban.
 
 A real server with a registered agent and its runner (``_start_local_server``), and the
 real ``omnigent`` CLI, entered through ``main()`` as the console script does. The CLI
-reaches the server through an in-test door: an HTTP proxy that answers the prompt's send
-with a rejection the first few times, or every time, and forwards everything else,
-event streams included.
+reaches the server through an in-test door: an HTTP proxy that answers one route (the
+prompt's send, or a lookup the CLI makes before it) with a rejection the first few
+times, or every time, and forwards everything else, event streams included.
 
 - A 429 is retryable. ``omnigent run`` waits out ``Retry-After``, says so on stderr and
-  re-sends, so the prompt is answered once the limit lifts, with no user action.
+  re-sends, so the prompt is answered once the limit lifts, with no user action. That
+  holds for the send and for the start-up lookups before it: the session that
+  ``--resume`` reads, and the agent that ``--agent`` names.
 - The administrator ban (403 ``Execution is temporarily disabled by an administrator.``)
   is terminal: the run fails after one send, with no retry.
 
@@ -41,7 +43,18 @@ from tests.e2e.conftest import configure_mock_llm, find_free_port, reset_mock_ll
 _BAN_DETAIL = "Execution is temporarily disabled by an administrator."
 # The prompt's send: the user's message posted to its session.
 _SEND_ROUTE = r"/v1/sessions/[^/]+/events"
+# Start-up lookups: the session --resume reads, and the agent list --agent is checked in.
+_SESSION_ROUTE = r"/v1/sessions/[^/]+"
+_AGENTS_ROUTE = r"/v1/agents"
 _RETRY_AFTER_S = 1
+_RATE_LIMIT_HEADERS = {"retry-after": str(_RETRY_AFTER_S), "content-type": "application/json"}
+_RATE_LIMIT_BODY = {
+    "error": {
+        "code": "rate_limited",
+        "message": f"Too many requests; retry in {_RETRY_AFTER_S} s.",
+        "limit": {"name": "requests", "scope": "user", "retry_after_s": _RETRY_AFTER_S},
+    }
+}
 _RETRY_LINE = re.compile(r"Rate limited by the server; retrying in \d+ s\.")
 # Hop-by-hop headers the door sets itself.
 _HOP_HEADERS = {"connection", "content-length", "transfer-encoding", "keep-alive", "host"}
@@ -57,6 +70,9 @@ class _Door:
     :param body: JSON body of that answer.
     :param times: Answer only the first this many matching requests, then forward them;
         ``None`` answers every one.
+    :param route: Method and path pattern of the route to answer.
+    :param after: Forward this many matching requests before answering any, e.g. to
+        let an earlier lookup of the same route through.
     """
 
     backend_url: str
@@ -64,12 +80,15 @@ class _Door:
     headers: dict[str, str]
     body: dict[str, object]
     times: int | None
+    route: tuple[str, str] = ("POST", _SEND_ROUTE)
+    after: int = 0
     rejected: list[float] = field(default_factory=list)
     forwarded: list[float] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._backend = httpx.Client(timeout=None, trust_env=False)
         self._lock = threading.Lock()
+        self._matched = 0
         door = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -92,9 +111,12 @@ class _Door:
         length = int(handler.headers.get("content-length") or 0)
         content = handler.rfile.read(length) if length else b""
         path = handler.path.split("?", 1)[0]
-        if handler.command == "POST" and re.fullmatch(_SEND_ROUTE, path):
+        if handler.command == self.route[0] and re.fullmatch(self.route[1], path):
             with self._lock:
-                reject = self.times is None or len(self.rejected) < self.times
+                self._matched += 1
+                reject = self._matched > self.after and (
+                    self.times is None or len(self.rejected) < self.times
+                )
                 (self.rejected if reject else self.forwarded).append(time.monotonic())
             if reject:
                 payload = json.dumps(self.body).encode()
@@ -183,9 +205,9 @@ def server(mock_llm_server_url: str, tmp_path: Path) -> Iterator[_Server]:
 
 
 def _run(
-    home: Path, door: _Door, agent_name: str
+    home: Path, server_url: str, *args: str
 ) -> tuple[subprocess.CompletedProcess[str], float]:
-    """Run ``omnigent run`` through *door* headlessly, with CLI state isolated under *home*."""
+    """Run ``omnigent run *args`` against *server_url*, with CLI state isolated under *home*."""
     home.mkdir(parents=True, exist_ok=True)
     env = isolated_process_env(home, {"TERM": "dumb"}, None)
     started = time.monotonic()
@@ -194,7 +216,7 @@ def _run(
             sys.executable,
             "-c",
             "from omnigent.cli import main\n\nmain()\n",
-            *("run", "--server", door.url, "--agent", agent_name, "-p", "Say hello briefly."),
+            *("run", "--server", server_url, *args),
         ],
         env=env,
         stdin=subprocess.DEVNULL,
@@ -206,17 +228,16 @@ def _run(
 
 
 def test_run_waits_out_a_rate_limited_send_and_answers(server: _Server, tmp_path: Path) -> None:
-    body = {
-        "error": {
-            "code": "rate_limited",
-            "message": f"Too many requests; retry in {_RETRY_AFTER_S} s.",
-            "limit": {"name": "requests", "scope": "user", "retry_after_s": _RETRY_AFTER_S},
-        }
-    }
-    headers = {"retry-after": str(_RETRY_AFTER_S), "content-type": "application/json"}
-    door = _Door(server.base_url, 429, headers, body, times=2)
+    door = _Door(server.base_url, 429, _RATE_LIMIT_HEADERS, _RATE_LIMIT_BODY, times=2)
     try:
-        proc, elapsed = _run(tmp_path / "cli-home", door, server.agent_name)
+        proc, elapsed = _run(
+            tmp_path / "cli-home",
+            door.url,
+            "--agent",
+            server.agent_name,
+            "-p",
+            "Say hello briefly.",
+        )
     finally:
         door.close()
     output = proc.stdout + proc.stderr
@@ -241,6 +262,56 @@ def test_run_waits_out_a_rate_limited_send_and_answers(server: _Server, tmp_path
     assert "Traceback (most recent call last)" not in output, output
 
 
+@pytest.mark.parametrize(
+    ("flag", "route"),
+    [("--resume", _SESSION_ROUTE), ("--agent", _AGENTS_ROUTE)],
+    ids=["resume-session-lookup", "agent-lookup"],
+)
+def test_run_waits_out_rate_limited_startup_lookups(
+    server: _Server, tmp_path: Path, mock_llm_server_url: str, flag: str, route: str
+) -> None:
+    home = tmp_path / "cli-home"
+    # Positive control, and the session to resume: a run with no door.
+    first, _ = _run(home, server.base_url, "--agent", server.agent_name, "-p", "Say hello.")
+    assert first.returncode == 0 and server.marker in first.stdout, first.stdout + first.stderr
+    sessions = httpx.get(
+        f"{server.base_url}/v1/sessions", params={"visibility": "all"}, trust_env=False
+    ).json()["data"]
+    assert len(sessions) == 1, sessions
+    token = f"LOOKUP_WAITED_{uuid.uuid4().hex[:8].upper()}"
+    configure_mock_llm(mock_llm_server_url, [{"text": f"ACK {token}"}], match=token)
+    door = _Door(
+        server.base_url,
+        429,
+        _RATE_LIMIT_HEADERS,
+        _RATE_LIMIT_BODY,
+        times=2,
+        route=("GET", route),
+    )
+    target = sessions[0]["id"] if flag == "--resume" else server.agent_name
+    try:
+        proc, elapsed = _run(home, door.url, flag, target, "-p", f"Reply with {token}")
+    finally:
+        door.close()
+    output = proc.stdout + proc.stderr
+    print(
+        f"run {flag}: exit {proc.returncode} in {elapsed:.1f}s; lookups rejected "
+        f"{len(door.rejected)}, forwarded {len(door.forwarded)}\n{output}"
+    )
+
+    assert door.rejected, f"the run never made the lookup through the door:\n{output}"
+    assert proc.returncode == 0, (
+        f"`run {flag}` failed at a rate-limited start-up lookup instead of waiting:\n{output}"
+    )
+    assert f"ACK {token}" in proc.stdout, output
+    # Both rejected lookups were waited out, each wait told, and re-sent after the hint.
+    assert len(door.rejected) == 2, output
+    assert len(_RETRY_LINE.findall(proc.stderr)) == 2, output
+    gaps = [door.rejected[1] - door.rejected[0], door.forwarded[0] - door.rejected[1]]
+    assert all(gap >= _RETRY_AFTER_S for gap in gaps), gaps
+    assert "Traceback (most recent call last)" not in output, output
+
+
 def test_run_stops_at_a_ban_without_retrying(server: _Server, tmp_path: Path) -> None:
     door = _Door(
         server.base_url,
@@ -250,7 +321,14 @@ def test_run_stops_at_a_ban_without_retrying(server: _Server, tmp_path: Path) ->
         times=None,
     )
     try:
-        proc, _ = _run(tmp_path / "cli-home", door, server.agent_name)
+        proc, _ = _run(
+            tmp_path / "cli-home",
+            door.url,
+            "--agent",
+            server.agent_name,
+            "-p",
+            "Say hello briefly.",
+        )
     finally:
         door.close()
     output = proc.stdout + proc.stderr

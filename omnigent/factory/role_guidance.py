@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.helper_limit import max_concurrent_helpers
+from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
 from omnigent.factory.work_rules import WORK_RULES_SETTING, has_default_landing, project_work_rules
 
 if TYPE_CHECKING:
@@ -45,9 +46,9 @@ _BOARD_BASICS = """\
 ### The board's tools
 The board's tools are the `omnigent_factory__*` tools. Your harness may show them with a
 prefix, as in `mcp__omnigent__omnigent_factory__ticket_get`. Each one works on this
-session's project as the person whose turn it is, so it can do only what that person's
-access allows. When a call is refused, the reply says why; don't look for another way
-to make the same change.
+session's project under your own role and the project's grants, not the asker's access.
+The asker is recorded for audit. When a call is refused, the reply says why; don't look
+for another way to make the same change.
 
 ### Your instructions are a snapshot
 This session received the project's instructions and its role's instructions when it
@@ -305,7 +306,8 @@ with its accountable role; the Lead continues coordinating rather than implement
 When the project has a Reviewer and a review stage (the stages' names and instructions say
 which one), every change gets an independent review. The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
-ran. Only the Reviewer or the owner sets `approved`, naming that SHA, and a newer commit
+ran. Only the owner in person or the project's current Reviewer sets
+`approved`, naming that SHA, and a newer commit
 needs a new review. If the worker and the Reviewer still disagree after a few rounds,
 decide or ask the owner.
 
@@ -487,21 +489,58 @@ def _kind_policy_applied(text: str, settings: Mapping[str, Any] | None) -> str:
     return text
 
 
+def home_space_section(home_space_id: str | None) -> str:
+    """The Lead's Home space guidance: build and offer one, or keep the linked one current."""
+    if home_space_id is not None:
+        return (
+            "## Home space\n"
+            f"The project's Home tab shows Space `{home_space_id}`, which the owner linked. "
+            "Keep it current: refine it when the project's shape changes and when the owner "
+            "asks. Never delete it or replace it with another Space unless the owner asks.\n"
+            "The `space` skill explains building and publishing. The viewer's browser asks once "
+            "before the Space's first ticket read."
+        )
+    return (
+        "## Home space\n"
+        "The project's Home tab shows a Space the owner links. Build one only while none is "
+        "linked and none is waiting for the owner to link it.\n"
+        "- Look for a Space you made earlier for this project with `sys_space_list` before "
+        "creating one.\n"
+        '- Name it "<project name> overview", so you can tell it from another project\'s. '
+        "Choose its contents from what the project is about, such as what needs the owner, "
+        "the workstreams, what is blocked and what shipped.\n"
+        "- Declare the `tickets.read` capability so it reads tickets live. Don't copy ticket "
+        "data into its records.\n"
+        "- Publish it, then ask the owner to link it: open the project's ⋯ menu, choose "
+        "**Home space** and pick it by name. Ask in your reply, or with `needs-human` on a "
+        "ticket as in Asking a person.\n"
+        "The `space` skill explains building and publishing. The viewer's browser asks once "
+        "before the Space's first ticket read."
+    )
+
+
 def for_session(
     identity: ProjectIdentity | None,
     *,
     router_id: str | None,
     settings: Mapping[str, Any] | None = None,
+    spaces_on: bool = False,
+    project_shared: bool = True,
 ) -> str:
     """The guidance for a session working as *identity*, or as no role.
 
     Only a role session gets the helper limit. A session with no role, such as a helper
     session or a person's own chat, keeps :data:`TICKET_WORK_INSTRUCTIONS` unchanged.
+    The Lead gets the Home space section only when Spaces are on and the project has no
+    other editors, since the Space is built only for a project its owner works alone in.
     """
     if identity is None:
         return TICKET_WORK_INSTRUCTIONS
     if identity.is_lead:
         text = _kind_policy_applied(LEAD_SKILL, settings)
+        if spaces_on and not project_shared:
+            home_space_id = home_space_id_or_none((settings or {}).get(HOME_SPACE_SETTING))
+            text = f"{text}\n\n{home_space_section(home_space_id)}"
     elif identity.id == router_id:
         text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
     else:

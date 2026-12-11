@@ -1,3 +1,12 @@
+import { useEffect, useMemo } from "react";
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import {
+  listProjectFileComments,
+  addProjectFileComment,
+  updateProjectFileComment,
+  deleteProjectFileComment,
+  factoryKeys,
+} from "@/lib/factoryApi";
 import {
   isLocalReviewComment,
   sameLocalReviewAnchor,
@@ -16,7 +25,13 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 // agent may not be registered, see `CommentSenderProvider` /
 // `useOptionalCommentSender` in `CommentSenderContext.tsx`.
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { useChatStore } from "@/store/chatStore";
 
@@ -88,13 +103,119 @@ export async function fetchComments(
  *
  * Disabled when `sessionId` is falsy.
  */
-export function useComments(sessionId: string | undefined, path?: string) {
-  return useQuery({
+type FileCommentsQuery = Omit<UseQueryResult<Comment[]>, "data"> & {
+  data: Comment[] | undefined;
+  projectPaging?: {
+    hasMore: boolean;
+    loading: boolean;
+    error?: Error | null;
+    retry: () => void;
+    load: () => void;
+  };
+};
+const receiptKey = (scope: string) => ["project-comment-receipts", scope];
+type CommentReceipts = Record<string, Comment | null>;
+
+export function useComments(sessionId: string | undefined, path?: string): FileCommentsQuery {
+  const project = useProjectFileScope(sessionId);
+  const regular = useQuery({
     queryKey: commentsQueryKey(sessionId ?? "", path),
     queryFn: ({ signal }) => fetchComments(sessionId!, path, signal),
-    enabled: !!sessionId,
+    enabled: !!sessionId && !project,
     staleTime: 2_000,
   });
+  // Mutation receipts remain visible even if the new row is beyond the loaded pages.
+  const receipts = useQuery<CommentReceipts>({
+    queryKey: receiptKey(sessionId ?? ""),
+    queryFn: () => ({}),
+    enabled: false,
+  });
+  const pages = useInfiniteQuery({
+    queryKey: [...factoryKeys.file(project?.projectId ?? "", project?.file.id ?? ""), "comments"],
+    queryFn: ({ pageParam }) =>
+      listProjectFileComments(project!.projectId, project!.file.id, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+    select: (data) => data.pages.flatMap((page) => page.data),
+    enabled: !!project,
+    retry: false,
+  });
+  const data = useMemo(() => {
+    if (!project) return [];
+    const values = new Map((pages.data ?? []).map((comment) => [comment.id, comment] as const));
+    for (const [id, comment] of Object.entries(receipts.data ?? {})) {
+      if (
+        comment &&
+        (!values.has(id) ||
+          (values.get(id)!.updated_at <= comment.updated_at &&
+            (values.get(id)!.body !== comment.body || values.get(id)!.status !== comment.status)))
+      )
+        values.set(id, comment);
+      else if (comment === null) values.delete(id);
+    }
+    return [...values.values()]
+      .map((comment) => ({ ...comment, path: project!.renderPath ?? project!.file.filename }))
+      .sort((left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id));
+  }, [pages.data, receipts.data, project]);
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (!project || !pages.isSuccess || pages.isFetching || !receipts.data) return;
+    const raw = queryClient.getQueryData<{ pages: { data: Comment[] }[] }>([
+      ...factoryKeys.file(project.projectId, project.file.id),
+      "comments",
+    ]);
+    const loaded = new Map(
+      raw?.pages.flatMap((page) => page.data).map((comment) => [comment.id, comment]),
+    );
+    // Retire receipts only after a newer server read acknowledges them or exhausts the list.
+    if (pages.dataUpdatedAt <= receipts.dataUpdatedAt) return;
+    const current = queryClient.getQueryData<CommentReceipts>(receiptKey(sessionId!));
+    if (!current) return;
+    const remaining = Object.fromEntries(
+      Object.entries(current).filter(([id, receipt]) => {
+        const row = loaded.get(id);
+        if (receipt === null) return row !== undefined;
+        if (
+          row &&
+          (row.updated_at > receipt.updated_at ||
+            (row.updated_at === receipt.updated_at &&
+              row.body === receipt.body &&
+              row.status === receipt.status))
+        )
+          return false;
+        return pages.hasNextPage || row !== undefined;
+      }),
+    );
+    if (Object.keys(remaining).length !== Object.keys(current).length)
+      queryClient.setQueryData(receiptKey(sessionId!), remaining);
+  }, [
+    project,
+    pages.dataUpdatedAt,
+    pages.isSuccess,
+    pages.isFetching,
+    pages.data,
+    pages.hasNextPage,
+    receipts.data,
+    receipts.dataUpdatedAt,
+    queryClient,
+    sessionId,
+  ]);
+  if (!project) return regular;
+  return {
+    ...pages,
+    data,
+    projectPaging: {
+      hasMore: pages.hasNextPage,
+      loading: pages.isFetching,
+      error: pages.error,
+      retry: () => {
+        void (pages.isFetchNextPageError ? pages.fetchNextPage() : pages.refetch());
+      },
+      load: () => {
+        void pages.fetchNextPage();
+      },
+    },
+  };
 }
 
 export interface AddCommentPayload {
@@ -150,10 +271,28 @@ async function deleteComment(sessionId: string, commentId: string): Promise<void
 
 /** POST /v1/sessions/{id}/comments */
 export function useAddComment(sessionId: string) {
+  const project = useProjectFileScope(sessionId);
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (payload: AddCommentPayload) => createComment(sessionId, payload),
+    mutationFn: (payload: AddCommentPayload) =>
+      project
+        ? addProjectFileComment(project.projectId, project.file.id, {
+            body: payload.body,
+            start_index: payload.start_index,
+            end_index: payload.end_index,
+            anchor_content: payload.anchor_content ?? null,
+          })
+        : createComment(sessionId, payload),
     onSuccess: (comment) => {
+      if (project) {
+        queryClient.setQueryData<CommentReceipts>(receiptKey(sessionId), (current) => ({
+          ...current,
+          [comment.id]: comment,
+        }));
+        void queryClient.invalidateQueries({
+          queryKey: [...factoryKeys.file(project.projectId, project.file.id), "comments"],
+        });
+      }
       // Invalidate both the full-session list and the per-file list
       // so the sidebar and any per-file views refresh.
       void queryClient.invalidateQueries({
@@ -168,10 +307,25 @@ export function useAddComment(sessionId: string) {
 
 /** DELETE /v1/sessions/{id}/comments/{commentId} */
 export function useDeleteComment(sessionId: string) {
+  const project = useProjectFileScope(sessionId);
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (commentId: string) => deleteComment(sessionId, commentId),
+    mutationFn: (commentId: string) =>
+      project
+        ? deleteProjectFileComment(project.projectId, project.file.id, commentId).then(
+            () => undefined,
+          )
+        : deleteComment(sessionId, commentId),
     onSuccess: (_, commentId) => {
+      if (project) {
+        queryClient.setQueryData<CommentReceipts>(receiptKey(sessionId), (current) => ({
+          ...current,
+          [commentId]: null,
+        }));
+        void queryClient.invalidateQueries({
+          queryKey: [...factoryKeys.file(project.projectId, project.file.id), "comments"],
+        });
+      }
       removeLocalReviewContext(sessionId, commentId);
       void queryClient.invalidateQueries({
         queryKey: ["comments", sessionId],
@@ -182,10 +336,18 @@ export function useDeleteComment(sessionId: string) {
 
 /** PATCH /v1/sessions/{id}/comments/{commentId} */
 export function useUpdateComment(sessionId: string) {
+  const project = useProjectFileScope(sessionId);
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (payload: { commentId: string; status?: string; body?: string }) => {
       const { commentId, ...fields } = payload;
+      if (project)
+        return updateProjectFileComment(
+          project.projectId,
+          project.file.id,
+          commentId,
+          fields as { body?: string; status?: Comment["status"] },
+        );
       const res = await authenticatedFetch(
         `/v1/sessions/${encodeURIComponent(sessionId)}/comments/${encodeURIComponent(commentId)}`,
         {
@@ -204,6 +366,15 @@ export function useUpdateComment(sessionId: string) {
       return comment;
     },
     onSuccess: (comment) => {
+      if (project) {
+        queryClient.setQueryData<CommentReceipts>(receiptKey(sessionId), (current) => ({
+          ...current,
+          [comment.id]: comment,
+        }));
+        void queryClient.invalidateQueries({
+          queryKey: [...factoryKeys.file(project.projectId, project.file.id), "comments"],
+        });
+      }
       updateLocalReviewContext(comment);
       void queryClient.invalidateQueries({
         queryKey: ["comments", sessionId],

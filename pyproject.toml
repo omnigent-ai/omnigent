@@ -103,7 +103,9 @@ dependencies = [
     "zstandard>=0.22,<1",
     "tiktoken>=0.7,<1",
     # Server performance metrics use the no-op API even when tracing is off.
-    "opentelemetry-api>=1.20,<2",
+    # 1.46.0 made get_logger's arguments keyword-only (1.46.1 reverted that), so
+    # FastAPI's native telemetry before 0.165.2 failed every request with it.
+    "opentelemetry-api>=1.20,<2,!=1.46.0",
     # The Claude Code and OpenAI Agents harnesses are part of the
     # baseline install — every CUJ command in the README depends on at
     # least one of them, so making them optional just forces every user
@@ -186,8 +188,9 @@ vertex = ["google-auth>=2.0,<3"]
 modal = ["modal>=1.0,<2"]
 # Daytona sandbox launcher (`omnigent sandbox --provider daytona` and
 # server-managed `sandbox.provider: daytona`).
-# Same lazy-import posture as the modal extra. Pre-1.0 SDK: pin minor.
-daytona = ["daytona>=0.204,<1"]
+# Same lazy-import posture as the modal extra. The launcher uses SDK 2.x's
+# v0 namespace, which needs the v0-sdk extra.
+daytona = ["daytona[v0-sdk]>=2,<3"]
 # Blaxel sandbox launcher (`omnigent sandbox --provider blaxel` and
 # server-managed `sandbox.provider: blaxel`).
 blaxel = ["blaxel>=0.4.1,<0.5"]
@@ -460,6 +463,14 @@ conflicts = [
     [{ group = "lint" }, { extra = "antigravity" }],
 ]
 
+# wcmatch 10.1 has CVE-2026-132276 (GHSA-53pm-wgxf-c6qf), fixed in 11.2. e2b
+# 2.26 caps wcmatch below 11, and every e2b release that lifts the cap needs
+# connectrpc<0.13, which the `databricks` and `workspace-api` extras and the
+# test group cannot use. e2b only calls wcmatch's glob when building a
+# template, which omnigent never does, and that path behaves the same on 11.2.
+# Drop this once an e2b release accepts connectrpc 0.13.
+override-dependencies = ["wcmatch>=11.2,<12"]
+
 # Share the repository lockfile with standalone automation packages.
 [tool.uv.workspace]
 members = [".github/triage_v2"]
@@ -482,6 +493,7 @@ where = ["."]
 include = ["omnigent*"]
 
 [tool.setuptools.package-data]
+"omnigent.harnesses.claude_native" = ["shells/bash", "shells/zsh"]
 "omnigent.db" = ["alembic.ini"]
 "omnigent.db.migrations" = ["script.py.mako"]
 "omnigent.resources.examples" = ["*.yaml", "*.sh", "debby/**/*", "polly/**/*"]
@@ -489,6 +501,7 @@ include = ["omnigent*"]
 "omnigent.resources.pi" = ["*.cjs"]
 "omnigent.resources.pi_native" = ["*.js", "*.cjs"]
 "omnigent.resources.pi_gateway" = ["*.js"]
+"omnigent.resources.chrome_browser" = ["*.mjs"]
 "omnigent.resources.scripts" = ["*.sh"]
 "omnigent.resources.skills" = ["*/SKILL.md", "*/references/*"]
 # include UI assets in build, plus the static API-only landing page served

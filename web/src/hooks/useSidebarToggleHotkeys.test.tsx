@@ -7,6 +7,9 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { RUN_IN_BACKGROUND_KEY_OWNER } from "@/components/chat/runInBackground";
+import { COMPOSER_INPUT_ATTRIBUTE } from "@/components/composer/engine/composerInput";
+
 import { useSidebarToggleHotkeys } from "./useSidebarToggleHotkeys";
 
 /** Dispatch a keydown that reaches window from body (default: Ctrl+Alt+[). */
@@ -246,11 +249,37 @@ describe("useSidebarToggleHotkeys in the desktop app", () => {
     expect(onToggleRight).toHaveBeenCalledTimes(1);
   });
 
-  it("leaves Ctrl+B to a terminal off macOS, where tmux uses it", () => {
+  it("toggles the left sidebar from the focused composer input (plain text, no Bold binding)", () => {
+    const { onToggleLeft, onToggleRight } = setupNative(true);
+    const composer = document.createElement("div");
+    composer.setAttribute("contenteditable", "true");
+    composer.setAttribute(COMPOSER_INPUT_ATTRIBUTE, "");
+    composer.tabIndex = 0;
+    document.body.append(composer);
+    composer.focus();
+    pressB({ metaKey: true }, composer);
+    expect(onToggleLeft).toHaveBeenCalledTimes(1);
+    pressB({ metaKey: true, shiftKey: true, key: "B" }, composer);
+    expect(onToggleRight).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "a terminal off macOS, where tmux uses it",
+      (owner: HTMLElement) => (owner.className = "xterm"),
+    ],
+    [
+      "a composer input that runs a task in the background with it",
+      (owner: HTMLElement, input: HTMLElement) => {
+        owner.setAttribute(RUN_IN_BACKGROUND_KEY_OWNER, "");
+        input.setAttribute(COMPOSER_INPUT_ATTRIBUTE, "");
+      },
+    ],
+  ])("leaves Ctrl+B to %s", (_owner, markOwner) => {
     const { onToggleLeft, onToggleRight } = setupNative(false);
     const terminal = document.createElement("div");
-    terminal.className = "xterm";
     const input = document.createElement("textarea");
+    markOwner(terminal, input);
     terminal.append(input);
     document.body.append(terminal);
     input.focus();
@@ -258,5 +287,19 @@ describe("useSidebarToggleHotkeys in the desktop app", () => {
     expect(onToggleLeft).not.toHaveBeenCalled();
     pressB({ ctrlKey: true, shiftKey: true, key: "B" }, input);
     expect(onToggleRight).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Ctrl+B for the sidebar on a backgrounding composer's buttons", () => {
+    const { onToggleLeft } = setupNative(false);
+    const composer = document.createElement("form");
+    composer.setAttribute(RUN_IN_BACKGROUND_KEY_OWNER, "");
+    const input = document.createElement("textarea");
+    input.setAttribute(COMPOSER_INPUT_ATTRIBUTE, "");
+    const interrupt = document.createElement("button");
+    composer.append(input, interrupt);
+    document.body.append(composer);
+    interrupt.focus();
+    pressB({ ctrlKey: true }, interrupt);
+    expect(onToggleLeft).toHaveBeenCalledTimes(1);
   });
 });

@@ -29,6 +29,14 @@ export interface ChromeBrowserTab {
   url: string;
 }
 
+/** How this connection's new-tab requests ended, by request id. */
+export interface TabRequestAnswers {
+  /** Request id -> the tab it opened. */
+  opened: Record<string, string>;
+  /** Requests no tab opened for. */
+  failed: string[];
+}
+
 export interface ChromeBrowserState {
   url: string;
   title: string;
@@ -37,6 +45,8 @@ export interface ChromeBrowserState {
   loading: boolean;
   tabId: string | null;
   tabs: ChromeBrowserTab[];
+  /** From a host that answers requests by id; an older one leaves it out. */
+  requests?: TabRequestAnswers;
 }
 
 /** Whether the host's Chrome profile can open the shown page; see the runner's `chrome_browser_profile.py`. */
@@ -59,15 +69,35 @@ export interface ChromeBrowserProfile {
   closeWhenDone?: boolean;
 }
 
+/** A `select_tab`, `new_tab` or `close_tab` the runner couldn't carry out. */
+export interface FailedTabAction {
+  action: "select_tab" | "new_tab" | "close_tab";
+  tabId?: string;
+}
+
+const TAB_ACTIONS: readonly FailedTabAction["action"][] = ["select_tab", "new_tab", "close_tab"];
+
+function failedTabAction(message: Record<string, unknown>): FailedTabAction | undefined {
+  const action = TAB_ACTIONS.find((known) => known === message.failed_tab_action);
+  if (!action) return undefined;
+  return typeof message.tab_id === "string" ? { action, tabId: message.tab_id } : { action };
+}
+
 export type ChromeBrowserServerMessage =
-  | { type: "ready"; readOnly: boolean }
+  /**
+   * `tabControls`: the runner opens and closes tabs; an older one only selects them.
+   * `tabRequests`: it also answers each new tab's `request_id`, in every `state`.
+   */
+  | { type: "ready"; readOnly: boolean; tabControls: boolean; tabRequests: boolean }
   | { type: "state"; state: ChromeBrowserState }
-  | { type: "notice"; message: string }
+  /** `failed`: the tab action the notice says the runner couldn't carry out. */
+  | { type: "notice"; message: string; failed?: FailedTabAction }
   | { type: "profile"; profile: ChromeBrowserProfile };
 
 export type ChromeBrowserClientMessage =
   | { type: "frame_ack"; seq: number }
-  | { type: "resize"; width: number; height: number }
+  /** Size in CSS pixels; runners that predate `device_scale_factor` ignore it. */
+  | { type: "resize"; width: number; height: number; device_scale_factor: number }
   | {
       type: "mouse";
       event: "move" | "down" | "up" | "wheel";
@@ -92,7 +122,10 @@ export type ChromeBrowserClientMessage =
   | { type: "text"; text: string }
   | { type: "navigate"; url: string }
   | { type: "back" | "forward" | "reload" }
-  | { type: "select_tab"; id: string };
+  | { type: "select_tab"; id: string }
+  /** Open a tab, blank without `url`, and show it; one `request_id` opens one tab. */
+  | { type: "new_tab"; url?: string; request_id?: string }
+  | { type: "close_tab"; id: string };
 
 export type MouseButtonName = "none" | "left" | "middle" | "right";
 
@@ -139,6 +172,19 @@ function tabsFrom(value: unknown): ChromeBrowserTab[] {
   );
 }
 
+function requestAnswersFrom(message: Record<string, unknown>): TabRequestAnswers | undefined {
+  const { opened_requests: opened, failed_requests: failed } = message;
+  if (typeof opened !== "object" || opened === null || Array.isArray(opened)) return undefined;
+  return {
+    opened: Object.fromEntries(
+      Object.entries(opened).filter(
+        (entry): entry is [string, string] => typeof entry[1] === "string",
+      ),
+    ),
+    failed: Array.isArray(failed) ? failed.filter((id) => typeof id === "string") : [],
+  };
+}
+
 /** Parse a text message from the runner; null for anything this build does not know. */
 export function parseServerMessage(text: string): ChromeBrowserServerMessage | null {
   let payload: unknown;
@@ -149,9 +195,19 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
   }
   if (typeof payload !== "object" || payload === null) return null;
   const message = payload as Record<string, unknown>;
-  if (message.type === "ready") return { type: "ready", readOnly: message.read_only === true };
+  if (message.type === "ready") {
+    return {
+      type: "ready",
+      readOnly: message.read_only === true,
+      tabControls: message.tab_controls === true,
+      tabRequests: message.tab_requests === true,
+    };
+  }
   if (message.type === "notice" && typeof message.message === "string") {
-    return { type: "notice", message: message.message };
+    const failed = failedTabAction(message);
+    return failed
+      ? { type: "notice", message: message.message, failed }
+      : { type: "notice", message: message.message };
   }
   if (message.type === "profile") {
     const status = PROFILE_STATUSES.find((known) => known === message.status);
@@ -175,6 +231,7 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
         loading: message.loading === true,
         tabId: typeof message.tab_id === "string" ? message.tab_id : null,
         tabs: tabsFrom(message.tabs),
+        ...(requestAnswersFrom(message) && { requests: requestAnswersFrom(message) }),
       },
     };
   }

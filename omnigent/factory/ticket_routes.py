@@ -482,7 +482,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
         Sign-offs need their giver: ``product-ok``, ``risk-ok`` and ``push-ok`` a
         Manager in person, ``owner-ok`` the owner in person, and ``approved`` the owner
-        or one of its reviewers.
+        or one of its reviewers acting for an owner or Manager.
         """
         fields = body.model_dump(exclude_unset=True)
         return await run(request, caller, tickets.update_ticket, ticket_id, **fields)

@@ -70,13 +70,17 @@ def space_with_session(
         base, name, html=html, capabilities=capabilities, collections=collections
     )
     session_id = session(base)
-    linked = httpx.put(
+    show_in_session(base, space_id, session_id)
+    return space_id, session_id
+
+
+def show_in_session(base: str, space_id: str, session_id: str) -> None:
+    """Shows a space beside a session."""
+    httpx.put(
         f"{base}/v1/spaces/{space_id}/sessions/{session_id}",
         json={"linked": True},
         timeout=10.0,
-    )
-    linked.raise_for_status()
-    return space_id, session_id
+    ).raise_for_status()
 
 
 def shown_in(base: str, session_id: str) -> list[str]:
