@@ -21,6 +21,7 @@ from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, Scheduled
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.schedule import (
+    MAX_CONSECUTIVE_FAILED_RUNS,
     fire_offset_seconds,
     host_ownership_key,
     is_queued_trigger_key,
@@ -1275,6 +1276,22 @@ class PersistentTaskScheduler:
                                 scheduled_at=task.next_run_at,
                                 trigger_key=scheduled_trigger_key(task.next_run_at),
                                 target=task.execution_target,
+                            ),
+                        )
+                    elif run.status == "skipped":
+                        _log_event(
+                            _logger.warning,
+                            "Paused task %s: its last %d runs failed",
+                            task.id,
+                            MAX_CONSECUTIVE_FAILED_RUNS,
+                            extra=debug_event(
+                                "scheduled_task_paused_after_failures",
+                                task_id=task.id,
+                                task_workspace_id=task.workspace_id,
+                                scheduled_at=task.next_run_at,
+                                trigger_key=scheduled_trigger_key(task.next_run_at),
+                                target=task.execution_target,
+                                run_id=run.id,
                             ),
                         )
                     else:

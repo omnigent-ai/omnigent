@@ -1187,6 +1187,25 @@ describe("automations started from this session", () => {
     expect(screen.queryByTestId("header-create-automation")).toBeNull();
   });
 
+  it("links a session an automation run started to that automation", async () => {
+    renderWithInfo(
+      {
+        automations_enabled: true,
+        features: { ...FALLBACK_SERVER_INFO.features, automations_v2: true },
+      },
+      {
+        ...AGENT_SESSION,
+        labels: {
+          "omnigent.scheduled_task_origin": "st_1",
+          "omnigent.scheduled_task_initial_run": "run_1",
+        },
+      },
+    );
+    openMenu();
+
+    await waitFor(() => expect(document.querySelector('a[href="/tasks/st_1"]')).not.toBeNull());
+  });
+
   it("deletes the automation that runs from a session before the session", async () => {
     renderWithInfo({}, { ...AGENT_SESSION, labels: { "omnigent.scheduled_task_source": "st_1" } });
     openMenu();

@@ -7,6 +7,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import type { Conversation } from "@/hooks/useConversations";
 import { forgetScheduledTasks, refreshAutomationSourceSession } from "@/hooks/useScheduledTasks";
+import { SCHEDULED_TASK_ORIGIN_LABEL_KEY } from "@/lib/automationSessions";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { useLocation, useNavigate } from "@/lib/routing";
 import {
@@ -44,6 +45,14 @@ export function automationSourceFromConversation(
     workspace: conversation.workspace ?? null,
     labels: conversation.labels ?? {},
   };
+}
+
+/** The automation whose run created a session (or the session it forked from), or `null`. */
+export function automationOriginTaskId(
+  conversation: Pick<Conversation, "labels"> | null | undefined,
+): string | null {
+  const taskId = conversation?.labels?.[SCHEDULED_TASK_ORIGIN_LABEL_KEY];
+  return typeof taskId === "string" && taskId !== "" ? taskId : null;
 }
 
 /** The automation that runs from a session, or `null`. */

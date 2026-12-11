@@ -291,6 +291,10 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Schedule",
     reason: "Another run was already queued behind the previous run.",
   },
+  consecutive_failures: {
+    stage: "Schedule",
+    reason: "The last 3 runs failed, so the automation paused. Fix the cause, then resume it.",
+  },
 };
 
 /**

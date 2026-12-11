@@ -2789,14 +2789,20 @@
             "type": "boolean"
           },
           "overlap_mode": {
-            "default": "allow",
-            "enum": [
-              "allow",
-              "skip",
-              "queue"
+            "anyOf": [
+              {
+                "enum": [
+                  "allow",
+                  "skip",
+                  "queue"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ],
-            "title": "Overlap Mode",
-            "type": "string"
+            "title": "Overlap Mode"
           },
           "permission_mode": {
             "anyOf": [

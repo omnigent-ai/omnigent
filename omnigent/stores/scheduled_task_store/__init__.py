@@ -151,7 +151,7 @@ class ScheduledTaskStore(ABC):
         max_cost_usd: float | None = None,
         notifications: bool = True,
         max_retries: int = 0,
-        overlap_mode: str = "allow",
+        overlap_mode: str = "skip",
         session_mode: str = "new",
         session_id: str | None = None,
         source_session_id: str | None = None,
@@ -191,8 +191,9 @@ class ScheduledTaskStore(ABC):
         :param max_retries: How many times a run whose startup failed before
             its prompt reached the agent is started again; ``0`` never retries.
         :param overlap_mode: What a due occurrence does while the previous run
-            is still going: ``"allow"`` starts it anyway, ``"skip"`` skips it, and
-            ``"queue"`` starts it once the previous run finishes (at most one waits).
+            is still going: ``"allow"`` starts it anyway, ``"skip"`` (default) skips
+            it, and ``"queue"`` starts it once the previous run finishes (at most one
+            waits).
         :param session_mode: ``"new"`` (default) starts a new session per
             firing; ``"continue"`` sends each firing's prompt into one session.
         :param session_id: The existing session a ``"continue"`` task sends
@@ -285,6 +286,8 @@ class ScheduledTaskStore(ABC):
         exclude_agent_ids: frozenset[str] = frozenset(),
     ) -> tuple[builtins.list[AutomationFailure], tuple[int, str] | None]:
         """Page owned tasks and return their latest failures without a session.
+
+        A task paused for failures in a row is listed by the occurrence it skipped.
 
         The cursor advances over examined tasks, including healthy/deleted tasks,
         so an empty page can still have a continuation. Legacy stores return empty.

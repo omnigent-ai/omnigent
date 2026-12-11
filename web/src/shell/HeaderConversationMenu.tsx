@@ -4,6 +4,7 @@ import {
   ArchiveIcon,
   ArchiveRestoreIcon,
   ChevronLeftIcon,
+  ClockIcon,
   ClockPlusIcon,
   DownloadIcon,
   EllipsisIcon,
@@ -69,6 +70,8 @@ import { AutomationSourceDeleteNotice } from "@/components/scheduled/AutomationS
 import {
   canCreateAutomationFromSession,
   automationDeletedWith,
+  automationOriginTaskId,
+  automationPagePath,
   useDeleteSourceAutomations,
 } from "@/lib/automationFromSession";
 import { type OpenSessionCommandId, useOpenSessionPaletteCommands } from "./openSessionCommands";
@@ -83,7 +86,7 @@ import { useRevealSpaceInSession, useSessionSpaceChoices } from "@/spaces/ui/spa
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { supportsDesktopCommands } from "@/lib/nativeBridge";
-import { useNavigate } from "@/lib/routing";
+import { Link, useNavigate } from "@/lib/routing";
 import { showArchiveUndoToast } from "./archiveUndoToast";
 import { leaveSessionView } from "./sessionCommands/archiveNavigation";
 import { unpinWithUndo } from "./unpinUndoToast";
@@ -168,6 +171,7 @@ export function HeaderConversationMenu({
     conversation,
     isOwner: true,
   });
+  const originAutomationId = automationsEnabled ? automationOriginTaskId(conversation) : null;
   const automationSourceOf = automationDeletedWith(info, conversation);
   const deleteSourceAutomations = useDeleteSourceAutomations();
   const previousConversationId = useRef(conversation.id);
@@ -475,6 +479,17 @@ export function HeaderConversationMenu({
         >
           <MailIcon className="size-3.5" />
           Mark as unread
+        </DropdownMenuItem>
+      )}
+      {originAutomationId !== null && (
+        <DropdownMenuItem asChild className={itemClass}>
+          <Link
+            to={automationPagePath(info, { id: originAutomationId })}
+            data-testid="header-open-automation"
+          >
+            <ClockIcon className="size-3.5" />
+            Open automation
+          </Link>
         </DropdownMenuItem>
       )}
       {canCreateAutomation && (

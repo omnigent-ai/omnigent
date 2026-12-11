@@ -599,7 +599,8 @@ function ScheduledTaskDialogContent({
   const [baseBranch, setBaseBranch] = useState<string | null>(null);
   const [notifications, setNotifications] = useState(true);
   const [maxRetries, setMaxRetries] = useState(DEFAULT_SCHEDULED_TASK_RETRIES);
-  const [overlapMode, setOverlapMode] = useState<ScheduledTaskOverlapMode>("allow");
+  // Null until picked on a create, which shows the server's default.
+  const [overlapMode, setOverlapMode] = useState<ScheduledTaskOverlapMode | null>(null);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -732,7 +733,7 @@ function ScheduledTaskDialogContent({
       setTimezone(editingTask?.timezone ?? localTimezone());
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
-      setOverlapMode(editingTask?.overlapMode ?? "allow");
+      setOverlapMode(editingTask ? (editingTask.overlapMode ?? "allow") : null);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1380,6 +1381,7 @@ function ScheduledTaskDialogContent({
   const retriesShown = retriesSupported && !usesTriggerSchedule;
   // A trigger has its own check for a busy polling session.
   const overlapShown = overlapModes.length > 1 && !usesTriggerSchedule;
+  const shownOverlapMode = overlapMode ?? (overlapModes.includes("skip") ? "skip" : "allow");
   const compatibleTriggerSchedule =
     validateSchedule(defaultTriggerSchedule, {
       sessionMode,
@@ -1886,8 +1888,9 @@ function ScheduledTaskDialogContent({
         timezone,
         ...(maxCostUsd !== (editingTask?.maxCostUsd ?? null) ? { maxCostUsd } : {}),
         ...(sendsRetries ? { maxRetries: retriesShown ? maxRetries : 0 } : {}),
-        ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
-          ? { overlapMode }
+        ...(overlapShown &&
+        (!editingTask || shownOverlapMode !== (editingTask.overlapMode ?? "allow"))
+          ? { overlapMode: shownOverlapMode }
           : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
@@ -2775,7 +2778,7 @@ function ScheduledTaskDialogContent({
 
                           {overlapShown && (
                             <AutomationOverlapField
-                              overlapMode={overlapMode}
+                              overlapMode={shownOverlapMode}
                               modes={overlapModes}
                               onChange={setOverlapMode}
                               triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}

@@ -733,10 +733,8 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.notifications === false) body.notifications = false;
   // Sent whenever it is given, 0 included, so the server doesn't pick its own default.
   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
-  // Only sent when not the default, so a server without the field still accepts the create.
-  if (input.overlapMode !== undefined && input.overlapMode !== "allow") {
-    body.overlap_mode = input.overlapMode;
-  }
+  // Left out, the server picks its own default; give it only to a server with overlap modes.
+  if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
