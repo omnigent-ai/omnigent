@@ -612,6 +612,54 @@ async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -
     await call("GET", "/lanes?group=owner&after=" + "x" * 1401, status=422)
 
 
+async def test_number_search_puts_the_named_ticket_first_without_longer_numbers(
+    board: Any, server: Any, db_uri: str
+) -> None:
+    """Guards number search: direct read, exact-number mentions, access and word search."""
+    call = board.request
+    made = [await call("POST", title=f"Filler {index}") for index in range(12)]
+    target = made[1]
+    number = target["number"]
+    assert number is not None
+    longer = await call(
+        "POST", title="Release notes", description=f"Production T-{number}65 rolled out"
+    )
+    mention = await call(
+        "POST",
+        title="Follow-up",
+        description=f"Supersedes T-{number}3. " + "Notes. " * 60 + f"Blocked on #{number} today",
+    )
+    await call("PATCH", "/" + target["id"], stage_id="done", comment=FINAL, final=True)
+    for form in (f"T-{number}", f"t-{number}", f"T{number}", f"#{number}", f" T-{number} "):
+        found = (await call("GET", "/search?q=" + form.replace("#", "%23")))["data"]
+        assert [item["id"] for item in found] == [target["id"], mention["id"]], form
+        assert found[0]["match"] == {"field": "number", "snippet": ""}
+        assert found[1]["match"]["snippet"].endswith(f"Blocked on #{number} today")
+    counts = (await call("GET", f"/summary?q=T-{number}"))["stages"]
+    assert {stage["id"]: stage["count"] for stage in counts if stage["count"]} == {
+        "open": 1,
+        "done": 1,
+    }
+    owned = (await call("GET", f"/search?q=T-{number}&owner={ALICE}"))["data"]
+    assert [item["id"] for item in owned] == [target["id"], mention["id"]]
+    assert (await call("GET", f"/search?q=T-{number}&owner=missing"))["data"] == []
+    assert (await call("GET", "/search?q=T-999"))["data"] == []
+    words = (await call("GET", f"/search?q=production+T-{number}65"))["data"]
+    assert [item["id"] for item in words] == [longer["id"]]
+    fillers = (await call("GET", "/search?q=filler&limit=50"))["data"]
+    assert sorted(item["id"] for item in fillers) == sorted(item["id"] for item in made)
+    assert all(item["match"]["field"] == "title" for item in fillers)
+    one = await call("GET", f"/search?q=T-{number}&limit=1")
+    assert [item["id"] for item in one["data"]] == [target["id"], mention["id"]]
+    cursor, later = one["next_cursor"], []
+    while cursor:
+        page = await call("GET", f"/search?q=T-{number}&limit=1&after={cursor}")
+        later += page["data"]
+        cursor = page["next_cursor"]
+    assert later == []
+    await call("GET", f"/search?q=T-{number}", user=AS_BOB, status=404)
+
+
 async def test_activity_capacity_preserves_stage_moves_and_final_updates(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

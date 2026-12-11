@@ -441,7 +441,7 @@ export interface Ticket {
 
 /** Where the search matched, with server-truncated context for description hits. */
 export interface TicketSearchMatch {
-  field: "title" | "description";
+  field: "title" | "description" | "number";
   snippet: string;
 }
 

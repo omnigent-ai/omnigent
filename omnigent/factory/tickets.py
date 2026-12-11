@@ -21,6 +21,7 @@ secret. People's own writes are stored as written.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import logging
@@ -1598,6 +1599,7 @@ def _store_cursor(after: str | None, fingerprint: str | None) -> str | None:
 class _BoardFilter:
     needs: str | None = None
     terms: tuple[str, ...] = ()
+    number: int | None = None
 
     @property
     def active(self) -> bool:
@@ -1614,7 +1616,7 @@ def _board_filter(
     terms = tuple(search_terms(query)) if query is not None else ()
     if query is not None and not terms:
         raise _invalid("Search for at least one word")
-    return _BoardFilter(needs, terms)
+    return _BoardFilter(needs, terms, _number_query(query) if query is not None else None)
 
 
 def _board_mark(
@@ -1635,6 +1637,8 @@ def _board_mark(
         stage_id,
         owner,
     ]
+    if selected.number is not None:
+        scope.extend(["number", selected.number])
     if kind is not None:
         scope.extend(["kind", kind])
     return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
@@ -1667,7 +1671,7 @@ def _board_hit(
             caller.user_id not in ask.responders or caller.user_id == ask.asker
         ):
             return None
-    return _match(ticket, list(selected.terms)) if selected.terms else {}
+    return _query_match(ticket, list(selected.terms), selected.number) if selected.terms else {}
 
 
 def _board_scan(
@@ -1681,6 +1685,7 @@ def _board_scan(
     limit: int,
     budget: list[int],
     kind: str | None = None,
+    skip_number: int | None = None,
 ) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
     """Filter bounded source pages, resuming at the last candidate actually examined.
 
@@ -1716,6 +1721,8 @@ def _board_scan(
             cursor = ticket_cursor(ticket)
             if kind is not None and not _owner_contains(owner, ticket.owner_id):
                 continue
+            if skip_number is not None and ticket.number == skip_number:
+                continue
             hit = _board_hit(ticket, caller, selected, asks)
             if hit is not None:
                 found.append((ticket, hit))
@@ -1723,6 +1730,33 @@ def _board_scan(
                     return found, cursor if more or index + 1 < len(page.items) else None
         cursor = page.next_cursor
     return found, cursor if more else None
+
+
+def _named_board_hit(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    selected: _BoardFilter,
+    number: int,
+    *,
+    stage_id: str | None,
+    owner: OwnerSelection,
+) -> tuple[Ticket, dict[str, str]] | None:
+    """The ticket a number search names, read directly, when it passes the board filter."""
+    with _store_errors():
+        ticket = factory.tickets.get_ticket_by_number(caller.project.id, number)
+        if (
+            ticket is None
+            or (stage_id is not None and ticket.stage_id != stage_id)
+            or not _owner_contains(owner, ticket.owner_id)
+        ):
+            return None
+        asks = (
+            factory.tickets.board_asks(caller.project.id, [ticket])
+            if selected.needs == "you"
+            else {}
+        )
+    hit = _board_hit(ticket, caller, selected, asks)
+    return (ticket, hit) if hit is not None else None
 
 
 def _board_listing(
@@ -1745,6 +1779,12 @@ def _board_listing(
     if owner is not None:
         _require_exact(factory, "owner")
     mark = _board_mark(caller, selected, mode, stage_id, owner, kind)
+    number = selected.number if mode == "search" and kind is None else None
+    named = (
+        _named_board_hit(factory, caller, selected, number, stage_id=stage_id, owner=owner)
+        if number is not None and after is None
+        else None
+    )
     found, cursor = _board_scan(
         factory,
         caller,
@@ -1752,10 +1792,12 @@ def _board_listing(
         stage_id=stage_id,
         owner=owner,
         after=_store_cursor(after, mark),
-        limit=_page(limit),
+        limit=max(1, _page(limit) - (named is not None)),
         budget=[SCAN_MAX],
         kind=kind,
+        skip_number=number,
     )
+    found = [named, *found] if named is not None else found
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
     return {
         "data": [
@@ -2206,10 +2248,14 @@ def search_terms(query: str) -> list[str]:
     return list(dict.fromkeys(word.casefold() for word in query.split()))[:SEARCH_TERMS_MAX]
 
 
-def search_snippet(text: str, term: str) -> str:
+def search_snippet(text: str, term: str | re.Pattern[str]) -> str:
     """A one-line excerpt of *text* around the first *term*, clipped with ellipses."""
     flat = " ".join(text.split())
-    at = flat.casefold().find(term)
+    if isinstance(term, str):
+        at = flat.casefold().find(term)
+    else:
+        found = term.search(flat)
+        at = found.start() if found else -1
     if at < 0 or len(flat) <= SEARCH_SNIPPET_CHARS:
         return flat[:SEARCH_SNIPPET_CHARS]
     end = min(len(flat), max(0, at - SEARCH_SNIPPET_CHARS // 3) + SEARCH_SNIPPET_CHARS)
@@ -2225,6 +2271,37 @@ def _match(ticket: Ticket, terms: list[str]) -> dict[str, str] | None:
     if terms[0] in title:
         return {"field": "title", "snippet": ""}
     return {"field": "description", "snippet": search_snippet(ticket.description, terms[0])}
+
+
+# "T-12", "T12" and "#12", in any case. A bare number such as "12" stays a word search.
+_NUMBER_QUERY = re.compile(r"\s*(?:t-?|#)([1-9][0-9]{0,14})\s*", re.IGNORECASE)
+
+
+def _number_query(query: str) -> int | None:
+    """The ticket number *query* names on its own, or ``None`` for an ordinary search."""
+    matched = _NUMBER_QUERY.fullmatch(query)
+    return int(matched.group(1)) if matched else None
+
+
+@functools.lru_cache(maxsize=64)
+def _number_pattern(number: int) -> re.Pattern[str]:
+    """Mentions of ticket *number* in any accepted form, but not of a longer number."""
+    return re.compile(rf"(?<![0-9a-z])(?:t-?|#){number}(?![0-9])", re.IGNORECASE)
+
+
+def _query_match(ticket: Ticket, terms: list[str], number: int | None) -> dict[str, str] | None:
+    """Where a search hits *ticket*: by its own number, by a mention of that number,
+    or, for an ordinary query, by every word in its title or description."""
+    if number is None:
+        return _match(ticket, terms)
+    if ticket.number == number:
+        return {"field": "number", "snippet": ""}
+    pattern = _number_pattern(number)
+    if pattern.search(ticket.title):
+        return {"field": "title", "snippet": ""}
+    if pattern.search(ticket.description) is None:
+        return None
+    return {"field": "description", "snippet": search_snippet(ticket.description, pattern)}
 
 
 class _ScanStop(Exception):
@@ -2305,6 +2382,36 @@ def _finished_since(
     }
 
 
+def _number_search(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    number: int,
+    *,
+    stage_id: str | None,
+    after: str | None,
+    limit: int,
+) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
+    """The ticket numbered *number* first on the first page, read directly, then the
+    newest tickets that mention that number. A one-ticket page can hold both."""
+    named = None
+    if after is None:
+        with _store_errors():
+            named = factory.tickets.get_ticket_by_number(caller.project.id, number)
+        if named is not None and stage_id is not None and named.stage_id != stage_id:
+            named = None
+    found, cursor = _scan(
+        factory,
+        caller,
+        lambda ticket: None if ticket.number == number else _query_match(ticket, [], number),
+        stage_id=stage_id,
+        after=after,
+        limit=max(1, limit - (named is not None)),
+    )
+    if named is None:
+        return found, cursor
+    return [(named, {"field": "number", "snippet": ""}), *found], cursor
+
+
 def search_tickets(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -2318,8 +2425,10 @@ def search_tickets(
 ) -> dict[str, Any]:
     """Tickets whose title or description holds every word of *query*, newest first.
 
-    One call reads at most :data:`SCAN_MAX` tickets; ``next_cursor`` resumes
-    from the last one it read, so a long board is searched page by page.
+    A query that names a ticket number ("T-12", "T12" or "#12") puts that ticket
+    first, then the tickets that mention that exact number. One call reads at most
+    :data:`SCAN_MAX` tickets; ``next_cursor`` resumes from the last one it read, so a
+    long board is searched page by page.
     """
     require_level(caller, LEVEL_READ)
     selected = _board_filter(caller, needs, query)
@@ -2337,14 +2446,20 @@ def search_tickets(
     terms = search_terms(query)
     if not terms:
         raise _invalid("Search for at least one word")
-    found, cursor = _scan(
-        factory,
-        caller,
-        lambda ticket: _match(ticket, terms),
-        stage_id=stage_id,
-        after=after,
-        limit=_page(limit),
-    )
+    number = _number_query(query)
+    if number is None:
+        found, cursor = _scan(
+            factory,
+            caller,
+            lambda ticket: _match(ticket, terms),
+            stage_id=stage_id,
+            after=after,
+            limit=_page(limit),
+        )
+    else:
+        found, cursor = _number_search(
+            factory, caller, number, stage_id=stage_id, after=after, limit=_page(limit)
+        )
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
     return {
         "data": [{**ticket_view(ticket, roles), "match": hit} for ticket, hit in found],
