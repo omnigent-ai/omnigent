@@ -1944,6 +1944,17 @@ class TestResolveGatewayEnv(unittest.TestCase):
         self.assertNotIn("CLAUDE_CODE_USE_GATEWAY", env)
         self.assertNotIn("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", env)
 
+    def test_runner_gateway_opt_in_keeps_betas_on_generic_gateway(self):
+        """A runner's ``CLAUDE_CODE_USE_GATEWAY=1`` keeps tool search on, as in claude-native."""
+        from omnigent.inner.claude_sdk_executor import _resolve_gateway_env
+
+        with patch.dict("os.environ", {"CLAUDE_CODE_USE_GATEWAY": "1"}, clear=True):
+            env = _resolve_gateway_env(
+                base_url_override="https://llm-gateway.example.com/anthropic",
+                auth_command_override="printf sk-test",
+            )
+        self.assertNotIn("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", env)
+
     def test_strips_trailing_slash(self):
         from omnigent.inner.claude_sdk_executor import _resolve_gateway_env
         from omnigent.inner.databricks_executor import DatabricksCredentials
@@ -6637,6 +6648,53 @@ async def test_result_message_auth_failure_remediation_follows_the_transport(
     assert expected in error.remediation
     assert unexpected not in error.remediation
     assert error.remediation in error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize(
+    ("runner_env", "expected_disable"),
+    [
+        pytest.param({"CLAUDE_CODE_USE_GATEWAY": "1"}, None, id="runner-opt-in"),
+        pytest.param({}, "1", id="default"),
+    ],
+)
+async def test_generic_gateway_cli_env_follows_runner_gateway_opt_in(
+    monkeypatch: pytest.MonkeyPatch, runner_env: dict[str, str], expected_disable: str | None
+) -> None:
+    """A runner's gateway opt-in also clears an inherited beta disable before the CLI starts."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    monkeypatch.delenv("CLAUDE_CODE_USE_GATEWAY", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1")
+    for name, value in runner_env.items():
+        monkeypatch.setenv(name, value)
+    fake_sdk = _failed_result_sdk("done")
+    cli_env: dict[str, str] = {}
+
+    class _CapturingClient(fake_sdk.ClaudeSDKClient):
+        async def connect(self):
+            cli_env.update({**os.environ, **self.options.env})
+
+    fake_sdk.ClaudeSDKClient = _CapturingClient
+    executor = ClaudeSDKExecutor(
+        gateway=True,
+        gateway_host="https://gateway.example.com",
+        base_url_override="https://gateway.example.com/anthropic",
+        gateway_auth_command="printf token",
+    )
+    try:
+        with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+            [
+                event
+                async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+            ]
+    finally:
+        await executor.close()
+
+    assert cli_env
+    cli_beta_disable = cli_env.get("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
+    assert cli_beta_disable == expected_disable
 
 
 @pytest.mark.asyncio
