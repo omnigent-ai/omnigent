@@ -28,7 +28,12 @@ import { randomUUID } from "@/lib/randomUUID";
 import { isPageHidden, nextReconnectDelay, RECONNECT_MAX_MS } from "@/lib/reconnectBackoff";
 import { subscribeServerRecovered } from "@/lib/serverRestart";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
-import { closeReasonRetryAfterMs, noteRateLimited, rateLimitWaitMs } from "@/lib/throttleWindow";
+import {
+  closeReasonRetryAfterMs,
+  noteRateLimited,
+  rateLimitRefusalCount,
+  rateLimitWaitMs,
+} from "@/lib/throttleWindow";
 import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import {
@@ -141,6 +146,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   // Set once the pending reconnect has waited for a rate-limit window that
   // opened or grew after it was scheduled; it then dials, whatever comes next.
   private redialDeferred = false;
+  // Set while the pending reconnect timer is waiting out the page's rate-limit window.
+  private waitingOutWindow = false;
+  // The page's 429 count when a request got through while the pending reconnect
+  // waited: the window those 429s opened doesn't hold it back, a later 429's does.
+  private recoveredAtRefusals: number | null = null;
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   // Watch-sets sent on this connection that the server hasn't answered yet, oldest first.
@@ -185,6 +195,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     }
     this.hiddenRetryPending = false;
     this.redialDeferred = false;
+    this.waitingOutWindow = false;
+    this.recoveredAtRefusals = null;
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -392,17 +404,25 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       const waitMs = rateLimitWaitMs();
       if (waitMs > 0) {
         this.redialDeferred = true;
+        this.waitingOutWindow = true;
         this.reconnectTimer = setTimeout(this.redial, waitMs);
       } else this.connect();
     }
   };
 
   /**
-   * A request got through after refused ones, so the limit may have lifted: a wait the
-   * stretched cap made longer than usual goes back to the usual cap.
+   * A request got through after refused ones, so the limit may have lifted: a reconnect
+   * waiting out the page's rate-limit window goes now, and an ordinary one keeps its
+   * backoff (at most the usual cap) but no longer waits out that window.
    */
   private readonly onServerRecovered = (): void => {
-    if (this.reconnectTimer === null || this.hiddenRetryPending || this.redialDeferred) return;
+    if (this.reconnectTimer === null || this.hiddenRetryPending) return;
+    if (this.waitingOutWindow) {
+      clearTimeout(this.reconnectTimer);
+      this.redial();
+      return;
+    }
+    this.recoveredAtRefusals = rateLimitRefusalCount();
     const usualDueAt = this.reconnectScheduledAt + RECONNECT_MAX_MS;
     if (this.reconnectDueAt <= usualDueAt) return;
     clearTimeout(this.reconnectTimer);
@@ -413,18 +433,22 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private readonly redial = (): void => {
     this.reconnectTimer = null;
     this.hiddenRetryPending = false;
+    this.waitingOutWindow = false;
     if (!this.started) return;
     // Another request's 429 may have opened or extended the page's rate-limit
     // window while this retry waited. Wait that out, but only once: other
     // panels' 429s keep extending it, and rechecking every time would hold the
     // socket back for as long as the limit lasts.
-    const waitMs = this.redialDeferred ? 0 : rateLimitWaitMs();
+    const recovered = this.recoveredAtRefusals === rateLimitRefusalCount();
+    const waitMs = this.redialDeferred || recovered ? 0 : rateLimitWaitMs();
     if (waitMs > 0) {
       this.redialDeferred = true;
+      this.waitingOutWindow = true;
       this.reconnectTimer = setTimeout(this.redial, waitMs);
       return;
     }
     this.redialDeferred = false;
+    this.recoveredAtRefusals = null;
     this.connect();
   };
 
@@ -439,6 +463,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
     const delay = nextReconnectDelay(this.failedAttempts, hidden, true);
+    this.waitingOutWindow = false;
     this.reconnectScheduledAt = Date.now();
     this.reconnectDueAt = this.reconnectScheduledAt + delay;
     this.reconnectTimer = setTimeout(this.redial, delay);
