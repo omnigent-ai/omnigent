@@ -1,7 +1,7 @@
 """Index conversation items by response id, then position.
 
 Revision ID: 5edec2531dd2
-Revises: 6f11a0d98172
+Revises: oe1a2b3c4d5f
 
 Add (workspace_id, conversation_id, response_id, position, id, created_at) so
 the pending input page, which filters on the pending response id and orders by
@@ -23,7 +23,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "5edec2531dd2"
-down_revision: str | None = "6f11a0d98172"
+down_revision: str | None = "oe1a2b3c4d5f"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
