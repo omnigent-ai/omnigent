@@ -5,16 +5,17 @@ for only 60 s. After the native-pane idle reaper reclaims the idle pane, a termi
 ensure (``POST /v1/sessions/{id}/resources/terminals`` with ``ensure_native_terminal``)
 has to read the launch config from ``GET /v1/sessions/{id}``. If the server rate limits
 that read with HTTP 429, the runner must wait a short limit out and re-create the pane.
-A limit longer than the runner can wait must come back as a rate limit, not as
-"Native Codex terminal failed to start ... see the runner log".
+A limit longer than the runner can wait must come back as a rate limit that says when to
+retry, not as "Native Codex terminal failed to start ... see the runner log".
 
 The test runs a real server and runner, the real ``codex`` CLI in tmux, and the mock
 LLM as codex's model provider. The runner reaches the server only through a TCP door.
 The door pipes the runner's WebSocket tunnel unchanged, and forwards each plain HTTP
 request with ``Connection: close`` so it sees every request head. While a limit is
-armed, the door answers the runner's ``GET /v1/sessions/<id>`` with 429 and a
-``Retry-After``. The runner reaps a pane 70 s after its 120 s output-busy window,
-checking every 60 s, so the test first waits about 4 min for the reap.
+armed, for a time or for a number of reads, the door answers the runner's
+``GET /v1/sessions/<id>`` with 429 and a ``Retry-After``. The runner reaps a pane 70 s
+after its 120 s output-busy window, checking every 60 s, so the test first waits about
+4 min for the reap.
 
 Run with::
 
@@ -45,10 +46,11 @@ from tests._helpers.native_session import create_native_session
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 
-# Runners wait out a rate-limited launch-config read from 0.26.0; the runner-compat CI
-# pins older ones.
+# Runners wait out a rate-limited launch-config read from 0.26.0, and servers pass its
+# 429 and Retry-After on from 0.26.0; the compat CI pins older ones.
 pytestmark = [
     pytest.mark.posix_only,
+    pytest.mark.min_server_version("0.26.0"),
     pytest.mark.min_runner_version("0.26.0"),
     pytest.mark.skipif(
         shutil.which("codex") is None or shutil.which("tmux") is None,
@@ -91,6 +93,7 @@ class _SessionReadDoor:
     def __init__(self, backend_port: int) -> None:
         self._backend = ("127.0.0.1", backend_port)
         self._until = 0.0
+        self._refuse_reads = 0
         self._retry_after_s = 1
         self._lock = threading.Lock()
         # (when, refused) for every runner GET /v1/sessions/<id>.
@@ -117,9 +120,18 @@ class _SessionReadDoor:
             self._retry_after_s = retry_after_s
         return started
 
+    def refuse_reads(self, count: int, *, retry_after_s: int) -> float:
+        """Answer the next *count* session reads with 429; return when that started."""
+        with self._lock:
+            started = time.monotonic()
+            self._refuse_reads = count
+            self._retry_after_s = retry_after_s
+        return started
+
     def lift(self) -> None:
         with self._lock:
             self._until = 0.0
+            self._refuse_reads = 0
 
     def refused_since(self, started: float) -> list[float]:
         with self._lock:
@@ -135,7 +147,8 @@ class _SessionReadDoor:
         if method == "GET" and _SESSION_READ.fullmatch(rest.split(" ", 1)[0].split("?", 1)[0]):
             now = time.monotonic()
             with self._lock:
-                refused = now < self._until
+                refused = now < self._until or self._refuse_reads > 0
+                self._refuse_reads = max(0, self._refuse_reads - 1)
                 retry_after_s = self._retry_after_s
                 self.reads.append((now, refused))
             if refused:
@@ -204,7 +217,13 @@ class _ReapedSession:
 
     def ensure_during_limit(self, seconds: float) -> dict[str, Any]:
         """Ensure the terminal while session reads are limited for *seconds*."""
-        limited_at = self.door.limit(seconds, retry_after_s=1)
+        return self._ensure_limited(self.door.limit(seconds, retry_after_s=1))
+
+    def ensure_refusing_reads(self, count: int) -> dict[str, Any]:
+        """Ensure the terminal while the next *count* session reads are refused."""
+        return self._ensure_limited(self.door.refuse_reads(count, retry_after_s=1))
+
+    def _ensure_limited(self, limited_at: float) -> dict[str, Any]:
         resp = self.ensure()
         answered_s = time.monotonic() - limited_at
         self.door.lift()
@@ -214,6 +233,7 @@ class _ReapedSession:
             "code": error.get("code"),
             "message": error.get("message", ""),
             "terminal": resp.json().get("id") if resp.status_code == 200 else None,
+            "retry_after": resp.headers.get("retry-after"),
             "answered_s": round(answered_s, 1),
             "refused_at_s": [
                 round(at - limited_at, 1) for at in self.door.refused_since(limited_at)
@@ -333,11 +353,12 @@ def test_reaped_codex_pane_waits_out_a_short_429_and_names_a_long_one(
     tmp_path: Path, mock_llm_server_url: str
 ) -> None:
     with _reaped_codex_session(tmp_path, mock_llm_server_url) as session:
-        # Longer than the runner waits: the ensure must say the server rate limited it.
+        # Longer than the runner waits: the ensure must say the server rate limited it,
+        # and pass on the limit's own Retry-After.
         long = session.ensure_during_limit(30.0)
-        # Shorter than the runner waits (the server gives the runner 10 s): the pane
-        # must come back.
-        short = session.ensure_during_limit(4.5)
+        # Three refused reads, then the limit lifts. That's within what the runner waits
+        # (the server gives the runner 10 s), so the pane must come back.
+        short = session.ensure_refusing_reads(3)
         launch_log = _launch_lines(session.log())
     print(f"long limit: {long}\nshort limit: {short}\n" + "\n".join(launch_log))
     assert long["refused_at_s"] and short["refused_at_s"], (
@@ -349,6 +370,7 @@ def test_reaped_codex_pane_waits_out_a_short_429_and_names_a_long_one(
         and long["code"] == "rate_limited"
         and "rate limited by the server" in long["message"]
         and "runner log" not in long["message"]
+        and long["retry_after"] == "1"
     ):
         problems.append(f"a limit longer than the runner's wait wasn't named as one: {long}")
     if not (short["status"] == 200 and short["terminal"] == "terminal_codex_main"):
