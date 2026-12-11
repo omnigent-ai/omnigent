@@ -3007,19 +3007,8 @@ async def _auto_create_pi_terminal(
             build_native_relay_tool_schemas(spec_for_tools),
             enabled=await server_workflows_enabled(server_client),
         )
-        from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
-        from omnigent.runner.chrome_browser_agent_routing import host_chrome_browser_enabled
-
-        # Always False for Pi today (it registers its tools once, at launch); asked
-        # anyway so the routing decision stays in one place.
-        host_chrome = await host_chrome_browser_enabled(
-            server_client, spec_for_tools, harness="pi-native"
-        )
         pi_tools = await filter_native_relay_browser_tools(
-            relay_tools,
-            session_id=session_id,
-            server_client=server_client,
-            host_chrome_tools=HOST_CHROME_BROWSER_TOOLS if host_chrome else None,
+            relay_tools, session_id=session_id, server_client=server_client
         )
     except Exception:  # tool registration is additive
         _logger.warning(

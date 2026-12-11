@@ -68,11 +68,36 @@ _CONTROLS_PAGE = (
 )
 
 
+# Each button opens a blank pop-up and fills it where its markup doesn't show.
+_OPENER_PAGE = (
+    "<html><head><title>Opener</title></head><body>"
+    "<button id=open onclick=\"fill(window.open(''), 'open')\">Open</button>"
+    "<button id=closed onclick=\"fill(window.open(''), 'closed')\">Closed</button>"
+    "<button id=sheet onclick=\"fill(window.open(''), 'sheet')\">Sheet</button>"
+    "<script>"
+    "function fill(popup, how) {"
+    "  const secret = '<p style=\"font: 80px sans-serif; color: red\">secret</p>';"
+    "  if (how === 'sheet') {"
+    "    const sheet = new popup.CSSStyleSheet();"
+    "    sheet.replaceSync("
+    "      'body::before { content: \"secret\"; font: 80px sans-serif; color: red }');"
+    "    popup.document.adoptedStyleSheets = [sheet];"
+    "  } else {"
+    "    popup.document.body.attachShadow({mode: how}).innerHTML = secret;"
+    "  }"
+    "}"
+    "</script></body></html>"
+)
+_EMPTY_MARKUP = "<html><head></head><body></body></html>"
+
+
 class _PageHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         body = f"<html><head><title>{_PAGE_TITLE}</title></head><body>ok</body></html>"
         if self.path == "/form":
             body = _FORM_PAGE
+        elif self.path == "/opener":
+            body = _OPENER_PAGE
         elif self.path == "/controls":
             body = _CONTROLS_PAGE.replace("{port}", str(self.server.server_address[1]))
         encoded = body.encode()
@@ -323,14 +348,121 @@ async def test_real_chrome_keeps_the_desktop_apps_guards_on_the_agents_tools(
     await poll_until_async(lambda: _tab_url(real_chrome) == "about:blank", timeout_s=10)
 
 
+async def test_real_chrome_shows_the_agent_no_blank_page_another_page_filled(
+    real_chrome: ChromeBrowserHost, page_url: str
+) -> None:
+    viewer, bridge = await _attach(real_chrome, "session-a")
+
+    async def act(tool_name: str, **args: object) -> dict[str, object]:
+        output = await run_host_chrome_browser_action(
+            tool_name,
+            args,
+            session_id="session-a",
+            cdp_url=real_chrome.cdp_url,
+            state_file=real_chrome.state_file,
+            mode="on",
+        )
+        return json.loads(output)
+
+    def show(tab_id: str) -> Awaitable[object]:
+        viewer.say(type="select_tab", id=tab_id)
+        return poll_until_async(
+            lambda: viewer.of_type("state") and viewer.of_type("state")[-1]["tab_id"] == tab_id,
+            timeout_s=10,
+        )
+
+    assert (await act("browser_navigate", url=f"{page_url}opener"))["ok"] is True
+    opener_id = _tab_id(real_chrome)
+    known = {opener_id}
+    popup_id = ""
+    for how in ("open", "closed", "sheet"):
+        await show(opener_id)
+        clicked = await act("browser_click", selector=f"#{how}")
+        assert clicked["ok"] is True, clicked
+        await poll_until_async(lambda: _new_blank_tab(real_chrome, known), timeout_s=10)
+        popup_id = str(_new_blank_tab(real_chrome, known))
+        known.add(popup_id)
+        # The markup a check would read is empty, though the pop-up shows the secret.
+        assert await _evaluate_in(real_chrome, popup_id, "document.documentElement.outerHTML") == (
+            _EMPTY_MARKUP
+        )
+        await show(popup_id)
+
+        for tool_name in ("browser_screenshot", "browser_snapshot"):
+            refused = await act(tool_name)
+            assert refused["ok"] is False, (how, refused)
+            assert "another page may have written into" in str(refused["error"])
+            assert "data_url" not in refused
+        # Left as the opener made it, for the user.
+        shown = "document.body.getBoundingClientRect().height > 0"
+        assert await _evaluate_in(real_chrome, popup_id, shown) is True
+
+    # A page can blank and fill a tab no page opened, through a window it opened: the
+    # agent gets a blank page of the runner's own instead, which the page can't reach.
+    fill_opener = (
+        "new Promise(done => { opener.location.href = 'about:blank'; setTimeout(() => {"
+        " opener.document.body.attachShadow({mode: 'closed'}).innerHTML ="
+        " '<p style=\"font: 80px sans-serif\">secret</p>'; done(true); }, 500); })"
+    )
+    assert await _evaluate_in(real_chrome, popup_id, fill_opener) is True
+    assert (
+        await _evaluate_in(
+            real_chrome, opener_id, "document.body.getBoundingClientRect().height > 0"
+        )
+        is True
+    )
+    await show(opener_id)
+    shot = await act("browser_screenshot")
+    assert shot["ok"] is True, shot
+    png = base64.b64decode(str(shot["data_url"]).split(",", 1)[1])
+    # One colour throughout (the theme's blank page): nothing the page wrote is drawn.
+    darkest, lightest = Image.open(io.BytesIO(png)).convert("L").getextrema()
+    assert darkest == lightest
+    reach = (
+        "(() => { try { return String(opener.document.body); } catch (e) { return e.name; } })()"
+    )
+    assert await _evaluate_in(real_chrome, popup_id, reach) == "SecurityError"
+
+    viewer.disconnect()
+    await asyncio.wait_for(bridge, timeout=10)
+
+
+async def _evaluate_in(chrome_host: ChromeBrowserHost, tab_id: str, expression: str) -> object:
+    """What *expression* gives in a tab's page, run outside the runner."""
+    cdp = await connect_cdp(await resolve_browser_websocket_url(chrome_host.cdp_url))
+    try:
+        session_id = await attach_to_tab(cdp, tab_id)
+        result = await cdp.command(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": True},
+            session_id=session_id,
+        )
+    finally:
+        await cdp.close()
+    return result.get("result", {}).get("value")
+
+
+def _new_blank_tab(chrome_host: ChromeBrowserHost, known: set[str]) -> str | None:
+    """A blank tab not among *known*: a pop-up just opened."""
+    with urllib.request.urlopen(f"{chrome_host.cdp_url}/json/list") as response:
+        targets = json.load(response)
+    return next(
+        (
+            str(t["id"])
+            for t in targets
+            if t.get("type") == "page" and t.get("url") == "about:blank" and t["id"] not in known
+        ),
+        None,
+    )
+
+
 async def _assert_screenshots_are_css_sized(
     chrome_host: ChromeBrowserHost, act: Callable[..., Awaitable[dict[str, object]]]
 ) -> None:
     """A Chrome started at 2x still gives the agent a CSS-pixel-sized screenshot."""
     cdp = await connect_cdp(await resolve_browser_websocket_url(chrome_host.cdp_url))
     try:
-        tab_id = read_state(chrome_host.state_file).tabs["session-a"][0]
-        session_id = await attach_to_tab(cdp, tab_id)
+        session_id = await attach_to_tab(cdp, _tab_id(chrome_host))
         # As a viewer does: keep the scale Chrome was started with (2x on the host).
         metrics = {"width": 640, "height": 480, "deviceScaleFactor": 0, "mobile": False}
         await cdp.command("Emulation.setDeviceMetricsOverride", metrics, session_id=session_id)
@@ -344,9 +476,13 @@ async def _assert_screenshots_are_css_sized(
     assert 600 <= width <= 640
 
 
+def _tab_id(chrome_host: ChromeBrowserHost) -> str:
+    return read_state(chrome_host.state_file).tabs["session-a"][0]
+
+
 def _tab_url(chrome_host: ChromeBrowserHost) -> str:
     """The URL of session-a's first tab, from Chrome's target list."""
     with urllib.request.urlopen(f"{chrome_host.cdp_url}/json/list") as response:
         targets = json.load(response)
-    tab_id = read_state(chrome_host.state_file).tabs["session-a"][0]
+    tab_id = _tab_id(chrome_host)
     return next(str(t.get("url")) for t in targets if t.get("id") == tab_id)

@@ -130,10 +130,6 @@ _WATCH_ENDED_ERROR: Final[str] = (
 _HISTORY_TIMEOUT_ERROR: Final[str] = (
     "the page didn't respond in time, so the tab wasn't moved; take a snapshot to see where it is"
 )
-# A blank tab's markup, before anything (an opener, say) writes into it.
-_EMPTY_DOCUMENT_JS: Final[str] = (
-    "document.documentElement.outerHTML === '<html><head></head><body></body></html>'"
-)
 _DROP_SNAPSHOT_JS: Final[str] = (
     "(() => { delete window.__omni_refs__; delete window.__omni_snapshot_id__; })()"
 )
@@ -512,24 +508,6 @@ class _AgentTab:
             self._builder_context = context_id
         return self._builder_context
 
-    async def is_blank(self) -> bool:
-        """Whether the document holds nothing: judged where the page can't fake it."""
-        try:
-            result = await self.evaluate(
-                _EMPTY_DOCUMENT_JS, context_id=await self._isolated_world()
-            )
-        except CdpCommandError as exc:
-            if not _GONE_OBJECT.search(str(exc)):
-                raise
-            # The document was replaced since the world was made: make one in the new one.
-            frame = (await self.command("Page.getFrameTree")).get("frameTree", {}).get("frame", {})
-            self._main_frame_id = frame.get("id", self._main_frame_id)
-            self._builder_context = None
-            result = await self.evaluate(
-                _EMPTY_DOCUMENT_JS, context_id=await self._isolated_world()
-            )
-        return result.get("value") is True
-
     async def build(
         self,
         kind: Literal["browser", "agent"],
@@ -662,7 +640,6 @@ async def _navigate(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
         raise BrowserActionError(error)
     tab.forget_events()
     with tab.driving():
-        # The viewer's held keys and buttons would otherwise outlast their input.
         await release_viewer_input(tab.target_id)
         # The policy check can take a while (DNS); the guard may have gone meanwhile.
         tab.require_guard()
@@ -779,7 +756,6 @@ def _input_action(
 ) -> _Action:
     async def run(tab: _AgentTab, args: Mapping[str, Any]) -> dict[str, Any]:
         with tab.driving():
-            # The viewer's held keys and buttons would otherwise outlast their input.
             await release_viewer_input(tab.target_id)
             result = await handler(tab, args)
             await asyncio.sleep(_FILE_CHOOSER_SETTLE_S)
@@ -879,17 +855,28 @@ def _raise_if_cancelled(watch: TabWatch) -> None:
         )
 
 
+async def _replace_foreign_blank(tab: _AgentTab, watch: TabWatch) -> None:
+    """
+    Start a blank tab afresh, unless a page opened it.
+
+    A page with a handle on a blank tab can fill it through shadow roots and stylesheets
+    that no markup check sees, so only a blank page the watch made is shown. A tab no
+    page opened (Chrome's first, the runner's) loses nothing by being replaced; a pop-up
+    may show what its opener wrote for the user, so it is left as it is, and refused.
+    """
+    frame = (await tab.command("Page.getFrameTree")).get("frameTree", {}).get("frame", {})
+    if not watch.is_foreign_blank(frame.get("loaderId"), str(frame.get("url", ""))):
+        return
+    info = await tab.cdp.command("Target.getTargetInfo", {"targetId": tab.target_id})
+    if info.get("targetInfo", {}).get("openerId"):
+        return
+    await watch.blank_page()
+
+
 async def _refuse_unseen_page(tab: _AgentTab, watch: TabWatch) -> None:
     """Refuse to act on, or hand back, a page the agent may not see."""
     frame = (await tab.command("Page.getFrameTree")).get("frameTree", {}).get("frame", {})
-    url = str(frame.get("url", ""))
-    error = await watch.document_error(frame.get("loaderId"), url)
-    if error is None and url in {"", "about:blank"} and not await tab.is_blank():
-        # Another page (an opener) wrote into it; nothing says where that came from.
-        error = (
-            "this blank tab shows content another page wrote into it, which the agent "
-            "hasn't seen loaded"
-        )
+    error = await watch.document_error(frame.get("loaderId"), str(frame.get("url", "")))
     if error is not None:
         raise BrowserActionError(
             f"this tab shows a page agents can't open ({error}); navigate it elsewhere first"
@@ -1026,6 +1013,9 @@ async def _perform(
         timeout = max(0.0, deadline - time.monotonic()) + _LOAD_WAIT_S
         with watch.agent_acting():
             async with asyncio.timeout(timeout):
+                if not leaves_page:
+                    # Before open(), which takes the document it finds as the action's.
+                    await _replace_foreign_blank(tab, watch)
                 await tab.open()
                 if not leaves_page:
                     await _refuse_unseen_page(tab, watch)

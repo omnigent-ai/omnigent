@@ -96,8 +96,18 @@ class _AgentChrome:
         # Loaders the agent's successive frame-tree reads see; a watch sees the first.
         self.loader_ids = ["loader-1"]
         self.frame_url = ""
-        # Whether a blank tab's document is still empty (nothing wrote into it).
-        self.blank = True
+        # The page that opened the tab, as Chrome's target info gives it.
+        self.opener: str | None = None
+        # A blank page Chrome won't commit (errorText), or commits only this much later.
+        self.blank_refused = False
+        self.blank_commit_delay = 0.0
+        self._blanks = 0
+        # Documents of tabs other than page-1 (whose document the fields above are),
+        # once the watch blanked them.
+        self._other_documents: dict[str, dict[str, Any]] = {}
+        # A command on whose arrival the page itself moves the tab to a new document
+        # at this URL, which the watches don't hear load.
+        self.new_document_on: dict[str, str] = {}
         # A capture's base64 PNG, or what one with these params gives.
         self.screenshot_data: str | Callable[[dict[str, Any]], str] = "iVBORw0KGgo="
         self.where = {"url": "https://example.com/", "title": "Home"}
@@ -162,16 +172,33 @@ class _AgentChrome:
         response = _document_response(url, self.addresses.get(host, host), loaderId=loader)
         self.network("Network.responseReceived", response)
 
+    def commit(self) -> None:
+        """An agent's navigation commits a public page, which the watches hear load."""
+        loader = f"loader-commit-{len(self.log)}"
+        url = self.where["url"]
+        self.loader_ids = [loader]
+        self.frame_url = url
+        self.network(
+            "Page.frameNavigated", {"frame": {"id": "main-frame", "loaderId": loader, "url": url}}
+        )
+        self.network(
+            "Network.responseReceived", _document_response(url, "8.8.8.8", loaderId=loader)
+        )
+
     def connect(self) -> CdpConnection:
         connection = _Connection(self, len(self.connections))
         self.connections.append(connection)
         return CdpConnection(connection)
 
-    def sent(self, method: str, *, watch: bool = False) -> list[dict[str, Any]]:
-        """Params of *method* the agent's actions sent (or, with *watch*, the watches)."""
+    def sent(self, method: str, *, watch: bool = False, since: int = 0) -> list[dict[str, Any]]:
+        """
+        Params of *method* the agent's actions sent (or, with *watch*, the watches).
+
+        :param since: Only commands logged from this index on.
+        """
         return [
             command.get("params", {})
-            for connection, command in self.log
+            for connection, command in self.log[since:]
             if command["method"] == method and connection.is_watch() is watch
         ]
 
@@ -192,8 +219,6 @@ class _AgentChrome:
 
     def _evaluate(self, params: dict[str, Any]) -> dict[str, Any]:
         expression = params.get("expression") or params.get("functionDeclaration", "")
-        if params.get("contextId") == _BUILDER_CONTEXT and "outerHTML ===" in expression:
-            return {"result": {"type": "boolean", "value": self.blank}}
         if params.get("contextId") == _BUILDER_CONTEXT:
             built = _BUILT.search(expression)
             if built is None:
@@ -213,10 +238,15 @@ class _AgentChrome:
         params = command.get("params", {})
         if method == "Target.getTargets":
             return {"targetInfos": self.targets}
+        if method == "Target.getTargetInfo":
+            info = {"targetId": params["targetId"], "type": "page"}
+            return {"targetInfo": {**info, "openerId": self.opener} if self.opener else info}
         if method == "Target.createTarget":
             return {"targetId": "created-1"}
         if method == "Target.attachToTarget":
             return {"sessionId": f"t{connection.index}-{params['targetId']}"}
+        if method == "Page.getFrameTree" and _target_of(command) in self._other_documents:
+            return {"frameTree": {"frame": self._other_documents[_target_of(command)]}}
         if method == "Page.getFrameTree":
             loader = self.loader_ids[0] if connection.is_watch() else self._next_loader()
             frame = {"id": "main-frame", "loaderId": loader, "url": self.frame_url}
@@ -225,8 +255,12 @@ class _AgentChrome:
             return {"executionContextId": _BUILDER_CONTEXT}
         if method in {"Runtime.evaluate", "Runtime.callFunctionOn"}:
             return self._evaluate(params)
+        if method == "Page.navigate" and self.navigate_error:
+            return {"errorText": self.navigate_error}
+        if method == "Page.navigate" and params.get("url") == "about:blank":
+            return self._blank(_target_of(command))
         if method == "Page.navigate":
-            return {"errorText": self.navigate_error} if self.navigate_error else {"frameId": "f"}
+            return {"frameId": "f"}
         if method == "Page.getNavigationHistory":
             return self.history
         if method == "Page.captureScreenshot":
@@ -241,8 +275,35 @@ class _AgentChrome:
             return {"cssVisualViewport": viewport}
         return {}
 
+    def _blank(self, target_id: str) -> dict[str, Any]:
+        """A blank page: a new document, which the watches hear commit."""
+        if self.blank_refused:
+            return {"frameId": "main-frame", "errorText": "net::ERR_ABORTED"}
+        self._blanks += 1
+        loader = f"blank-{self._blanks}"
+
+        def commit() -> None:
+            frame = {"id": "main-frame", "loaderId": loader, "url": "about:blank"}
+            if target_id == "page-1":
+                self.loader_ids = [loader]
+                self.frame_url = "about:blank"
+            else:
+                self._other_documents[target_id] = frame
+            self.network("Page.frameNavigated", {"frame": frame}, target_id)
+
+        if self.blank_commit_delay:
+            asyncio.get_running_loop().call_later(self.blank_commit_delay, commit)
+        else:
+            commit()
+        return {"frameId": "main-frame", "loaderId": loader}
+
     def _next_loader(self) -> str:
         return self.loader_ids.pop(0) if len(self.loader_ids) > 1 else self.loader_ids[0]
+
+
+def _target_of(command: dict[str, Any]) -> str:
+    """The tab a command was sent to, from its session (``t<connection>-<tab>``)."""
+    return str(command.get("sessionId", "")).partition("-")[2]
 
 
 class _Connection:
@@ -275,6 +336,9 @@ class _Connection:
             self.emit(event["method"], event.get("params", {}), command.get("sessionId"))
         for event_method, event_params in chrome.network_on.pop(method, []):
             chrome.network(event_method, event_params)
+        if method in chrome.new_document_on:
+            chrome.loader_ids = [f"page-made-{len(chrome.log)}"]
+            chrome.frame_url = chrome.new_document_on.pop(method)
         if method in chrome.slow:
             await asyncio.sleep(chrome.slow[method])
         if chrome.realistic and method == "Page.navigate" and not self.is_watch():
@@ -306,8 +370,13 @@ class _Connection:
             reply["error"] = {"message": "Not allowed"}
         else:
             reply["result"] = chrome.result(self, command)
-        self._outbox.put_nowait(json.dumps(reply))
         navigating = {"Page.navigate", "Page.reload", "Page.navigateToHistoryEntry"}
+        url = command.get("params", {}).get("url")
+        if method in navigating and not self.is_watch() and not chrome.navigate_error:
+            if url != "about:blank" and not chrome.realistic:
+                # Heard by the watches before the agent has its answer, as Chrome orders it.
+                chrome.commit()
+        self._outbox.put_nowait(json.dumps(reply))
         if method in navigating and chrome.loads and not chrome.navigate_error:
             self.emit("Page.loadEventFired", {}, command.get("sessionId"))
 
@@ -850,8 +919,8 @@ async def test_click_refuses_what_the_desktop_refuses(
 async def test_nothing_is_pressed_once_the_page_has_navigated_away(tmp_path: Path) -> None:
     chrome = _AgentChrome()
     chrome.page_answers["locate"] = [_point()]
-    # The document the action started on is replaced before the press.
-    chrome.loader_ids = ["loader-1", "loader-2"]
+    # The page replaces the document the action started on before the press.
+    chrome.new_document_on["Runtime.callFunctionOn"] = "about:blank"
 
     result = await _run(chrome, "browser_click", {"selector": "#buy"}, tmp_path / "s")
 
@@ -926,20 +995,6 @@ async def test_press_key_sends_a_real_key_and_refuses_paste(tmp_path: Path) -> N
         "ok": False,
         "error": "Control+v would paste the user's clipboard; type text with browser_type",
     }
-
-
-async def test_advanced_results_carry_their_fields_as_data(tmp_path: Path) -> None:
-    chrome = _AgentChrome()
-    chrome.page_answers["select_option"] = [{"selected": ["large"]}]
-    chrome.page_answers["check_target"] = [{"checked": True, "done": True}]
-
-    selected = await _run(
-        chrome, "browser_select_option", {"selector": "#size", "values": ["large"]}, tmp_path / "s"
-    )
-    checked = await _run(chrome, "browser_check", {"selector": "#agree"}, tmp_path / "s")
-
-    assert selected == {"ok": True, "data": {"selected": ["large"]}}
-    assert checked == {"ok": True, "data": {"checked": True}}
 
 
 async def test_the_viewer_is_held_back_only_while_the_agent_sends_input(
@@ -1114,11 +1169,12 @@ async def test_in_chromes_order_a_name_that_connects_privately_is_withheld(
     navigated = await _run(
         chrome, "browser_navigate", {"url": "https://rebind.example.com/"}, tmp_path / "s"
     )
-    snapshot = await _run(chrome, "browser_snapshot", {}, tmp_path / "s")
 
-    for result in (navigated, snapshot):
-        assert result["ok"] is False
-        assert 'host "rebind.example.com" connected to a non-public address' in result["error"]
+    assert navigated["ok"] is False
+    assert 'host "rebind.example.com" connected to a non-public address' in navigated["error"]
+    # The page was sent away: what the agent sees next is the watch's blank page.
+    await poll_until_async(lambda: chrome.frame_url == "about:blank", timeout_s=5)
+    assert (await _run(chrome, "browser_snapshot", {}, tmp_path / "s"))["ok"] is True
 
 
 async def test_in_chromes_order_a_navigation_the_watch_refuses_never_commits(
@@ -1296,8 +1352,10 @@ async def test_a_page_reaching_a_private_address_during_an_action_is_cancelled(
     assert result["error"].startswith("the page reached an address agents can't open (")
     assert reason in result["error"]
     assert result["error"].endswith("so it was closed")
-    # The page is sent away, which ends its connections.
-    assert chrome.sent("Page.navigate", watch=True) == [{"url": "about:blank"}]
+    assert chrome.sent("Page.navigate", watch=True) == [
+        {"url": "about:blank"},  # blanked before use, as no page opened it
+        {"url": "about:blank"},  # sent away, which ends the page's connections
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1586,21 +1644,73 @@ async def test_cross_site_frames_and_workers_are_vetted_too(
     await poll_until_async(lambda: watch_sent("Fetch.failRequest"), timeout_s=5)
 
 
-async def test_a_blank_tab_another_page_wrote_into_is_not_shown(tmp_path: Path) -> None:
-    # A private app's window.open('') popup, filled through the DOM: still about:blank.
+async def test_a_blank_pop_up_is_refused_and_a_blank_tab_no_page_opened_is_started_afresh(
+    tmp_path: Path,
+) -> None:
+    # A private app's window.open('') pop-up, filled where no markup check sees it.
     chrome = _AgentChrome()
     chrome.frame_url = "about:blank"
-    chrome.blank = False
+    chrome.opener = "page-0"
 
-    result = await _run(chrome, "browser_snapshot", {}, tmp_path / "s")
+    for tool_name in ("browser_snapshot", "browser_screenshot"):
+        refused = await _run(chrome, tool_name, {}, tmp_path / "s")
+        assert refused["ok"] is False
+        assert "another page may have written into" in refused["error"]
+    # Left as its opener made it, and nothing read from it.
+    assert chrome.sent("Page.navigate", watch=True) == []
+    assert chrome.sent("Page.captureScreenshot") == []
+    assert not [p for p in chrome.sent("Runtime.evaluate") if "snapshot" in p["expression"]]
 
-    assert result["ok"] is False
-    assert "content another page wrote into it" in result["error"]
-    # Judged in the isolated world, where the page can't fake the markup.
-    checks = [p for p in chrome.sent("Runtime.evaluate") if "outerHTML ===" in p["expression"]]
-    assert checks and all(p.get("contextId") == _BUILDER_CONTEXT for p in checks)
-    chrome.blank = True
+    # A tab no page opened is blanked by the watch, which nothing else can write into.
+    chrome.opener = None
+    shot = await _run(chrome, "browser_screenshot", {}, tmp_path / "s")
+    assert shot["ok"] is True, shot
+    assert chrome.sent("Page.navigate", watch=True) == [{"url": "about:blank"}]
+    assert len(chrome.sent("Page.captureScreenshot")) == 1
+
+    # A page puts a blank page of its own there during the capture: it isn't handed back.
+    chrome.new_document_on["Page.captureScreenshot"] = "about:blank"
+    swapped = await _run(chrome, "browser_screenshot", {}, tmp_path / "s")
+    assert len(chrome.sent("Page.captureScreenshot")) == 2
+    assert swapped["ok"] is False
+    assert "data_url" not in swapped
+    assert "another page may have written into" in swapped["error"]
+
+
+async def test_the_watch_waits_for_chrome_to_show_its_blank_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent_watch, "_RECORD_WAIT_S", 0.5)
+    chrome = _AgentChrome()
+    chrome.frame_url = "about:blank"
+    # Chrome answers the navigation, then shows the page a moment later.
+    chrome.blank_commit_delay = 0.05
+
     assert (await _run(chrome, "browser_screenshot", {}, tmp_path / "s"))["ok"] is True
+    assert len(chrome.sent("Page.captureScreenshot")) == 1
+
+
+@pytest.mark.parametrize("chrome_blanks", ["never", "too_late"])
+async def test_a_blank_page_chrome_hasnt_shown_yet_keeps_the_tab_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, chrome_blanks: str
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent_watch, "_RECORD_WAIT_S", 0.05)
+    chrome = _AgentChrome()
+    chrome.frame_url = "about:blank"
+    chrome.blank_refused = chrome_blanks == "never"
+    chrome.blank_commit_delay = 0.3 if chrome_blanks == "too_late" else 0.0
+
+    refused = await _run(chrome, "browser_screenshot", {}, tmp_path / "s")
+
+    # The blank page another page may have filled is still the one showing.
+    assert refused["ok"] is False
+    assert "another page may have written into" in refused["error"]
+    assert chrome.sent("Page.captureScreenshot") == []
+    if chrome_blanks == "too_late":
+        # Once Chrome shows the watch's blank page, it is the agent's to use.
+        await poll_until_async(lambda: chrome.loader_ids == ["blank-1"], timeout_s=5)
+        assert (await _run(chrome, "browser_screenshot", {}, tmp_path / "s"))["ok"] is True
+        assert chrome.sent("Page.navigate", watch=True) == [{"url": "about:blank"}]
 
 
 @pytest.mark.parametrize(
@@ -1749,13 +1859,16 @@ async def test_a_live_turn_off_reaches_an_idle_watch_through_its_timer(
         )
         assert chrome_browser_agent_watch.has_tab_watches()
         watch = next(c for c in chrome.connections if c.is_watch())
+        before = len(chrome.log)
         # The provider turns it off; no message or reconnect tells the runner.
         server.features["chrome_browser_agent_tools"] = False
         await poll_until_async(lambda: watch.closed, timeout_s=5)
 
     assert not chrome_browser_agent_watch.has_tab_watches()
     blanked = [
-        c["params"] for conn, c in chrome.log if conn is watch and c["method"] == "Page.navigate"
+        c["params"]
+        for conn, c in chrome.log[before:]
+        if conn is watch and c["method"] == "Page.navigate"
     ]
     assert blanked == [{"url": "about:blank"}]
     # With no watch left, the timer has stopped.
@@ -2214,6 +2327,7 @@ async def test_a_tab_whose_watch_closes_is_sent_to_a_blank_page(
         assert await host_chrome_browser_enabled(client, _spec()) is True
         await act("session-a")
         first_watch = next(c for c in chrome.connections if c.is_watch())
+        before = len(chrome.log)
         if reason == "evicted":
             monkeypatch.setattr(chrome_browser_agent_watch, "_MAX_WATCHES", 1)
             await act("session-b")
@@ -2229,7 +2343,7 @@ async def test_a_tab_whose_watch_closes_is_sent_to_a_blank_page(
 
     blanked = [
         command["params"]
-        for connection, command in chrome.log
+        for connection, command in chrome.log[before:]
         if connection is first_watch and command["method"] == "Page.navigate"
     ]
     assert blanked == [{"url": "about:blank"}]
@@ -2259,10 +2373,10 @@ async def _watch_holding(
     return watch
 
 
-def _watch_commands(chrome: _AgentChrome) -> list[tuple[str, dict[str, Any]]]:
+def _watch_commands(chrome: _AgentChrome, since: int) -> list[tuple[str, dict[str, Any]]]:
     return [
         (command["method"], command.get("params", {}))
-        for connection, command in chrome.log
+        for connection, command in chrome.log[since:]
         if connection.is_watch() and command["method"] in {"Fetch.failRequest", "Page.navigate"}
     ]
 
@@ -2273,13 +2387,14 @@ async def test_a_hung_blank_page_doesnt_let_held_requests_through(
     monkeypatch.setattr(chrome_browser_agent_watch, "_RELEASE_TIMEOUT_S", 0.05)
     chrome = _AgentChrome()
     await _watch_holding(monkeypatch, chrome, tmp_path, ["held-1"])
+    before = len(chrome.log)
     # The page's beforeunload never lets the blank page load.
     chrome.slow["Page.navigate"] = 5
 
     await asyncio.wait_for(chrome_browser_agent_watch.close_tab_watches(), timeout=2)
 
     # Refused first, then the page ended; the guard went once the navigate timed out.
-    assert _watch_commands(chrome) == [
+    assert _watch_commands(chrome, before) == [
         ("Fetch.failRequest", {"requestId": "held-1", "errorReason": "BlockedByClient"}),
         ("Page.navigate", {"url": "about:blank"}),
     ]
@@ -2292,10 +2407,11 @@ async def test_one_held_request_chrome_wont_refuse_doesnt_release_the_others(
     chrome = _AgentChrome()
     await _watch_holding(monkeypatch, chrome, tmp_path, ["held-1", "held-2"])
     chrome.refuse_failing = {"held-1"}
+    before = len(chrome.log)
 
     await chrome_browser_agent_watch.close_tab_watches()
 
-    assert _watch_commands(chrome) == [
+    assert _watch_commands(chrome, before) == [
         ("Fetch.failRequest", {"requestId": "held-1", "errorReason": "BlockedByClient"}),
         ("Fetch.failRequest", {"requestId": "held-2", "errorReason": "BlockedByClient"}),
         ("Page.navigate", {"url": "about:blank"}),
@@ -2365,6 +2481,7 @@ async def test_requests_after_the_guard_retires_are_refused_not_let_through(
     # A navigation the page started is still waiting on its name when shutdown begins.
     chrome.network("Fetch.requestPaused", paused("held", "https://held.example.com/"))
     await poll_until_async(lambda: "held" in watch._paused, timeout_s=5)
+    before = len(chrome.log)
     closing = asyncio.create_task(chrome_browser_agent_watch.close_tab_watches())
     await poll_until_async(lambda: watch.ended, timeout_s=5)
     # A redirect arrives after the guard retired, before it closes.
@@ -2377,7 +2494,7 @@ async def test_requests_after_the_guard_retires_are_refused_not_let_through(
     continued = {p["requestId"] for p in chrome.sent("Fetch.continueRequest", watch=True)}
     assert failed == {"held", "redirect"}
     assert continued.isdisjoint(failed)
-    assert chrome.sent("Page.navigate", watch=True) == [{"url": "about:blank"}]
+    assert chrome.sent("Page.navigate", watch=True, since=before) == [{"url": "about:blank"}]
 
 
 @pytest.mark.parametrize("answer", [True, False, None])

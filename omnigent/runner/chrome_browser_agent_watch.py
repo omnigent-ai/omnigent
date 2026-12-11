@@ -78,6 +78,10 @@ _UNSEEN_ERROR: Final[str] = (
     "the agent hasn't seen where this page was loaded from; reload it with "
     "browser_reload, or navigate to it, first"
 )
+_FOREIGN_BLANK_ERROR: Final[str] = (
+    "it's a blank page another page may have written into, which the agent can't check"
+)
+_BLANK_URLS: Final[frozenset[str]] = frozenset({"", "about:blank"})
 
 
 @dataclass
@@ -89,6 +93,10 @@ class _Document:
     connected: bool = False
     # Why the agent may not see it, once anything it loaded failed the policy.
     error: str | None = None
+    # The watch blanked the tab itself. Chrome gives a blank page it navigates to
+    # (rather than a page's script) an origin of its own, so no other page can write
+    # into it: not its markup, nor shadow roots or stylesheets markup doesn't show.
+    blanked_by_watch: bool = False
 
 
 class TabWatch:
@@ -195,6 +203,7 @@ class TabWatch:
                         session_id=session_id,
                     )
         if blank:
+            # Not blank_page(): the watch is ending, so no one is shown the page again.
             # A page's beforeunload can hold this; it is bounded and the guard still goes.
             with contextlib.suppress(*_RELEASE_ERRORS):
                 async with asyncio.timeout(_RELEASE_TIMEOUT_S):
@@ -307,7 +316,10 @@ class TabWatch:
         if self.ended:
             # Nothing is watching any more: earlier approvals no longer hold.
             return _ENDED_ERROR
-        if url in {"", "about:blank"}:
+        if self.is_foreign_blank(loader_id, url):
+            return _FOREIGN_BLANK_ERROR
+        if url in _BLANK_URLS:
+            # Its own origin, so nothing else wrote into it.
             return None
         if self._websocket_checks:
             # A verdict pending on a WebSocket the page opened: wait briefly, else refuse.
@@ -327,15 +339,20 @@ class TabWatch:
     async def _wait_for(self, loader_id: str | None) -> _Document | None:
         if loader_id is None:
             return None
+        await self._wait_until(lambda: loader_id in self._documents)
+        return self._documents.get(loader_id)
+
+    async def _wait_until(self, heard: Callable[[], bool]) -> bool:
+        """Wait briefly for the watch to hear what *heard* looks for; whether it did."""
         deadline = asyncio.get_running_loop().time() + _RECORD_WAIT_S
-        while (document := self._documents.get(loader_id)) is None:
+        while not heard():
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0 or self.ended:
-                return None
+                return False
             self._recorded.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._recorded.wait(), timeout=remaining)
-        return document
+        return True
 
     async def _command(
         self, method: str, params: Mapping[str, Any] | None = None
@@ -371,7 +388,25 @@ class TabWatch:
     async def _cancel_page(self) -> None:
         """End the page's connections by sending it to ``about:blank``."""
         with contextlib.suppress(CdpCommandError, ConnectionError, TimeoutError):
-            await self._command("Page.navigate", {"url": "about:blank"})
+            await self.blank_page()
+
+    def is_foreign_blank(self, loader_id: str | None, url: str) -> bool:
+        """Whether the document is a blank page the watch didn't make, which pages can fill."""
+        document = self._documents.get(loader_id) if loader_id is not None else None
+        return url in _BLANK_URLS and (document is None or not document.blanked_by_watch)
+
+    async def blank_page(self) -> None:
+        """Send the tab to a blank page of the watch's own, waiting until the watch hears it."""
+        started = await self._command("Page.navigate", {"url": "about:blank"})
+        loader_id = started.get("loaderId")
+        if not loader_id:
+            # Not committed (a page's beforeunload, say): the tab keeps what it showed.
+            return
+        loader_id = str(loader_id)
+        self._document(loader_id, "about:blank").blanked_by_watch = True
+        # Until Chrome commits it, the tab still shows the old page, which stays refused.
+        if not await self._wait_until(lambda: self._current_loader == loader_id):
+            _logger.debug("Host Chrome hasn't shown the watch's blank page yet")
 
     def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(work)
