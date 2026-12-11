@@ -83,20 +83,20 @@ class FileStore(ABC):
         ...
 
     @abstractmethod
-    def create_shared_image(
+    def create_with_preferred_id(
         self,
         filename: str,
         bytes: int,
         content_type: str,
         session_id: str,
-        blob_key: str,
+        file_id: str,
         source_metadata: dict[str, Any] | None = None,
     ) -> StoredFile:
         """
-        Record an image upload whose bytes are kept once per session under *blob_key*.
+        Record a new file under *file_id*, or under a fresh id when another file has it.
 
-        The first upload of the bytes gets *blob_key* as its id, so a later copy of the
-        same image finds that row by id. Each later upload gets a fresh id.
+        The bytes go under a fresh blob key, so deleting an earlier file that had
+        *file_id* cannot remove them.
         """
         ...
 

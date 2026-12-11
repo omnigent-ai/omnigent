@@ -60,9 +60,7 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.native_attachments import (
-    DELIVERY_KEY,
     FRAMEWORK_NOTICE_BLOCK_TYPE,
-    NATIVE_IMAGE_DELIVERY,
     attachment_reference_line,
     cache_terminal_attachment,
     claude_image_data,
@@ -824,11 +822,7 @@ def _content_to_input(content: EnqueuedContent, bridge_dir: Path) -> NativeUserI
                 text = block.get("text")
                 if isinstance(text, str):
                     text_parts.append(text)
-            elif (
-                block_type == "input_image"
-                and block.get(DELIVERY_KEY) == NATIVE_IMAGE_DELIVERY
-                and claude_image_data(block) is not None
-            ):
+            elif claude_image_data(block) is not None:
                 path = cache_terminal_attachment(block, session_id)
                 if path is None:
                     attachment_lines.append(unresolved_attachment_marker(block))
