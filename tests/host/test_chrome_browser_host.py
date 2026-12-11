@@ -759,8 +759,10 @@ async def test_a_launch_failure_the_state_file_cant_record_still_reaches_the_swi
 
     chrome_host = _new_host(tmp_path)
     chrome_host.prepare()
+    failed_writes: list[str] = []
 
     def unwritable(*_args: object, **_kwargs: object) -> None:
+        failed_writes.append("launch error")
         raise OSError("No space left on device")
 
     monkeypatch.setattr("omnigent.host.chrome_browser_host.update_state", unwritable)
@@ -772,7 +774,9 @@ async def test_a_launch_failure_the_state_file_cant_record_still_reaches_the_swi
             await chrome_host.start()
             error = await chrome_host.first_launch_error(timeout=budget(10))
             assert error is not None and "in use by another program" in error
-            assert chrome_host._supervisor is not None and not chrome_host._supervisor.done()
+            # Still supervising after the failed write: it tries again, and fails to record
+            # that one too.
+            await poll_until_async(lambda: len(failed_writes) >= 2, timeout_s=budget(10))
         finally:
             await chrome_host.stop()
 

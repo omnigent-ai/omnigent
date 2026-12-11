@@ -296,6 +296,35 @@ describe("Run a Chrome browser on this host", () => {
     expect(screen.queryByRole("switch")).not.toBeInTheDocument();
   });
 
+  it("stops retrying a failing read after six retries", async () => {
+    // No waiting between retries, so all of them run now.
+    vi.mocked(nextReconnectDelay).mockReturnValue(0);
+    const { table } = renderGroup([
+      hostsRoute([host("h1", "laptop")]),
+      {
+        url: "/v1/hosts/h1/chrome_browser/host_chrome",
+        status: 504,
+        body: { detail: "host did not read the host's Chrome browser within 15s" },
+      },
+      profileSetupRoute("h1"),
+    ]);
+    const reads = () =>
+      table
+        .answered()
+        .filter((request) => request === "GET /v1/hosts/h1/chrome_browser/host_chrome").length;
+
+    await waitFor(() => expect(reads()).toBe(7));
+    // The last read's answer is in once its promise settles; it schedules no further retry.
+    await act(async () => {
+      await vi.mocked(hostChromeApi.getHostChrome).mock.results.at(-1)?.value;
+    });
+    expect(nextReconnectDelay).toHaveBeenCalledTimes(6);
+    expect(reads()).toBe(7);
+    expect(
+      row().getByRole("button", { name: "Try reading this host's Chrome browser again" }),
+    ).toBeInTheDocument();
+  });
+
   it("offers Try again for a read that may pass, which reads afresh", async () => {
     const { table } = renderGroup([
       hostsRoute([host("h1", "laptop")]),
