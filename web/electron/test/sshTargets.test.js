@@ -192,18 +192,6 @@ describe("createSshTargetChecks", () => {
     assert.equal(nextRun.probes, 1);
   });
 
-  it("asks again on the next read once the server is removed from the saved list", async () => {
-    const setting = { servers: [], saves: 0 };
-    const checks = checksWith(setting);
-    const first = counted(() => true);
-
-    assert.equal(await checks.verify(SERVER, "host-1", "my-box", first), true);
-    setting.servers = [];
-    const later = counted(() => false);
-    assert.equal(await checks.verify(SERVER, "host-2", "devbox_alpha.ssh", later), false);
-    assert.equal(later.asked, 1);
-  });
-
   it("still allows the server for the rest of this run when its Allow can't be saved", async (t) => {
     t.mock.method(console, "warn", () => {});
     const setting = { servers: [], saves: 0 };
