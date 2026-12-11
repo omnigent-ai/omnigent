@@ -714,34 +714,48 @@ def test_bulk_id_reads_split_long_id_lists_without_changing_results(
         )
     requested = [*ids, ids[0], "5eca720dc2bc6cdc3a99028d7bd0f917"]
 
-    def read_all() -> tuple[Any, ...]:
-        conversations_by_id = conversation_store.get_conversations(requested)
-        return (
-            {key: (row.title, row.labels) for key, row in conversations_by_id.items()},
-            conversation_store.get_runner_ids(requested),
-            conversation_store.get_session_connectivity(requested),
-            conversation_store.get_session_activity(requested),
-            conversation_store.get_profile_labels(requested),
+    readers: list[Callable[[], Any]] = [
+        lambda: {
+            key: (row.title, row.labels)
+            for key, row in conversation_store.get_conversations(requested).items()
+        },
+        lambda: conversation_store.get_runner_ids(requested),
+        lambda: conversation_store.get_session_connectivity(requested),
+        lambda: conversation_store.get_session_activity(requested),
+        lambda: conversation_store.get_profile_labels(requested),
+    ]
+    unbatched = [read() for read in readers]
+    monkeypatch.setattr(sqlalchemy_store_module, "_ID_READ_BATCH_SIZE", 2)
+    ids_per_statement: list[int] = []
+
+    def count_bound_ids(_conn: Any, _cursor: Any, _sql: str, parameters: Any, *_: Any) -> None:
+        values = parameters.values() if isinstance(parameters, dict) else parameters
+        # Ids bind as 16 bytes, UUIDs or 32-character hex, depending on the dialect.
+        ids_per_statement.append(
+            sum(
+                (isinstance(value, bytes | memoryview) and len(value) == 16)
+                or (isinstance(value, str) and len(value) == 32)
+                or isinstance(value, uuid.UUID)
+                for value in values
+            )
         )
 
-    unbatched = read_all()
-    monkeypatch.setattr(sqlalchemy_store_module, "_ID_READ_BATCH_SIZE", 2)
-    with recorded_statements(
-        engines=[conversation_store._engine, conversation_store._conv_engine]
-    ) as statements:
-        batched_reads = read_all()
+    engines = {conversation_store._engine, conversation_store._conv_engine}
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", count_bound_ids)
+    batched_reads = []
+    try:
+        for read in readers:
+            ids_per_statement.clear()
+            batched_reads.append(read())
+            # 6 unique ids at 2 per statement: no statement binds more than 2.
+            assert ids_per_statement and max(ids_per_statement) == 2, ids_per_statement
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", count_bound_ids)
 
     assert batched_reads == unbatched
     assert set(batched_reads[1]) == set(ids)
-    # 6 unique ids at 2 per statement: 3 statements for each by-id read.
-    runner_reads = [
-        statement
-        for statement in statements
-        if "runner_id" in statement
-        and "host_id" not in statement
-        and "live_status" not in statement
-    ]
-    assert len(runner_reads) == 3, runner_reads
 
 
 def test_get_conversations_empty_input_skips_query(
@@ -4187,6 +4201,52 @@ def test_child_conversation_ids_by_parent_reads_newest_children_per_parent(
         conversation_store.list_child_conversation_ids_by_parent([busy.id], limit_per_parent=0)
 
 
+@pytest.mark.parametrize(
+    ("build", "binds_per_arm"),
+    [
+        (
+            lambda ids: sqlalchemy_store_module._newest_children_query(ids, 100),
+            sqlalchemy_store_module._NEWEST_CHILDREN_BINDS_PER_ARM,
+        ),
+        (
+            lambda ids: sqlalchemy_store_module._latest_message_items_query(ids, 10),
+            sqlalchemy_store_module._LATEST_MESSAGES_BINDS_PER_ARM,
+        ),
+    ],
+)
+def test_per_id_arm_batches_fit_the_bind_ceiling(
+    build: Callable[[list[str]], Any], binds_per_arm: int
+) -> None:
+    """A full batch of per-id arms compiles within each SQLite-family bind ceiling."""
+    from sqlalchemy.dialects import sqlite
+
+    for dialect_name, ceiling in (("cloudflare_d1", 100), ("sqlite", 999)):
+        arms = sqlalchemy_store_module._per_id_arms_per_statement(dialect_name, binds_per_arm)
+        compiled = build([uuid.uuid4().hex for _ in range(arms)]).compile(dialect=sqlite.dialect())
+        assert len(compiled.params) <= ceiling, (dialect_name, arms, len(compiled.params))
+
+
+def test_id_batches_fit_the_bind_ceiling() -> None:
+    """IN-list batches leave room for the statement's other binds on Cloudflare D1."""
+    from types import SimpleNamespace
+
+    def session(dialect_name: str) -> Any:
+        dialect = SimpleNamespace(name=dialect_name)
+        return SimpleNamespace(get_bind=lambda: SimpleNamespace(dialect=dialect))
+
+    ids = [uuid.uuid4().hex for _ in range(1200)]
+    for dialect_name, extra_binds, largest in (
+        ("cloudflare_d1", 0, 96),
+        ("cloudflare_d1", 6, 90),
+        ("sqlite", 0, 500),
+    ):
+        sizes = sqlalchemy_store_module._read_in_id_batches(
+            session(dialect_name), ids, lambda batch: [len(batch)], extra_binds=extra_binds
+        )
+        assert max(sizes) == largest
+        assert sum(sizes) == len(ids)
+
+
 def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -4909,6 +4969,19 @@ def test_runner_conversations_read_in_bounded_pages(
     assert page_reads == [(2, None), (2, bound_ids[1]), (2, bound_ids[3])]
     with pytest.raises(ValueError, match="limit"):
         list_page("runner_paged", limit=0)
+
+    # Bindings left behind by a deleted conversation must not end the walk early,
+    # even when they fill a whole metadata page.
+    from omnigent.db.db_models import SqlConversation
+
+    with conversation_store._conv_session("test_delete_conversation_rows") as session:
+        for orphan_id in bound_ids[:2]:
+            session.query(SqlConversation).filter_by(id=orphan_id).delete()
+        session.commit()
+    assert [row.id for row in list_page("runner_paged", limit=2)] == bound_ids[2:4]
+    assert [
+        row.id for row in conversation_store.list_all_conversations_by_runner_id("runner_paged")
+    ] == bound_ids[2:]
 
 
 def test_list_conversations_by_runner_id_hydrates_labels(

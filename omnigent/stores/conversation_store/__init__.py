@@ -2682,7 +2682,8 @@ class ConversationStore(ABC):
         :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities with
-            ``runner_id`` matching the given value.
+            ``runner_id`` matching the given value, in id order. Fewer than
+            *limit* means no later session is bound to the runner.
         """
         ...
 
