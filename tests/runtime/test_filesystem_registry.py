@@ -2035,6 +2035,7 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
     [
         "stray_git_directory",
         "orphaned_worktree",
+        "undecodable_worktree_link",
         pytest.param("unreadable", marks=pytest.mark.posix_only),
     ],
 )
@@ -2051,6 +2052,9 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
     entry = tmp_path / "tooling"
     if entry_kind == "stray_git_directory":
         (entry / ".git").mkdir(parents=True)
+    elif entry_kind == "undecodable_worktree_link":
+        entry.mkdir()
+        (entry / ".git").write_bytes(b"gitdir: \xff\xfe\n")
     elif entry_kind == "orphaned_worktree":
         entry.mkdir()
         (entry / ".git").write_text(

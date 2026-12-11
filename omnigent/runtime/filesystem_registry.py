@@ -404,14 +404,16 @@ def _is_git_repo(git_root: Path) -> bool:
 def _is_readable_git_repo(git_root: Path) -> bool:
     """Return whether git can read *git_root* as a repository, without raising.
 
-    A stray ``.git`` folder, an orphaned worktree link or a directory this user
-    may not enter is an ordinary folder here, as it is to git.
+    A stray ``.git`` folder, an orphaned or unreadable worktree link, or a
+    directory this user may not enter is an ordinary folder here, as it is to git.
 
     :param git_root: Directory whose ``.git`` entry to validate.
     """
     try:
         return _is_git_repo(git_root)
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
+        # ValueError: an undecodable link or a NUL in its path; RuntimeError: a
+        # symlink loop while resolving it, on Python before 3.13.
         return False
 
 
