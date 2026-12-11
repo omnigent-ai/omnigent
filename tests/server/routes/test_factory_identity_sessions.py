@@ -313,7 +313,7 @@ async def test_role_creation_off_path_matches_mains_statement_count(
             f"/v1/projects/{project_id}/identities", json={"name": "Not started"}, headers=HEADERS
         )
     assert response.status_code == 404, response.text
-    assert len(statements) == {"flag-off": 0, "project-off": 3}[state], statements
+    assert len(statements) == {"flag-off": 0, "project-off": 1}[state], statements
 
 
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(

@@ -1459,7 +1459,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         crashed with ``IntegrityError``. Issuing an UPDATE here
         escalates this transaction to ``RESERVED`` immediately,
         so a second concurrent transaction blocks on
-        ``busy_timeout`` (20s, set in :func:`make_managed_session_maker`)
+        ``busy_timeout`` (20s, set per connection in :func:`_create_engine`)
         rather than racing the read, and re-reads the up-to-date
         ``next_position`` counter (or, for a pre-counter conversation,
         ``max(position)``) once the holder commits.

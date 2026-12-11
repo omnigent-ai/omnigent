@@ -97,11 +97,7 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
     limit = " LIMIT ? OFFSET ?" if dialect == "sqlite" else " LIMIT ?"
     hint = " FORCE INDEX (PRIMARY)" if dialect == "mysql" else ""
     preference_key = "key" if dialect in {"postgresql", "cockroachdb"} else '"key"'
-    expected = (
-        ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"]
-        if dialect == "sqlite"
-        else []
-    ) + [
+    expected = (["BEGIN IMMEDIATE"] if dialect == "sqlite" else []) + [
         "SELECT projects.workspace_id AS projects_workspace_id, projects.id AS projects_id, "
         "projects.name AS projects_name, projects.user_id AS projects_user_id, "
         "projects.created_at AS projects_created_at, projects.updated_at AS projects_updated_at, "

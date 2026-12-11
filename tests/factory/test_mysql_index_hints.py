@@ -392,6 +392,9 @@ def test_event_continuations_seek_both_ranges_with_the_primary_key(
             with store._engine.begin() as connection:
                 connection.execute(sa.insert(SqlBetaFactoryEvent.__table__), rows)
                 connection.exec_driver_sql("ANALYZE beta_factory_events")
+            # A pooled connection keeps statements compiled under the statistics it last saw,
+            # and which one serves the read depends on the pool, so count on fresh connections.
+            store._engine.dispose()
             instructions.clear()
             connections.clear()
             reads.clear()
