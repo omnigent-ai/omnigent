@@ -738,3 +738,39 @@ def test_factory_ticket_events_fire_matching_tasks_and_respect_project_access(
     finally:
         session_triggers.configure(None)
         assert listeners == []
+
+
+def test_apply_trigger_subscription_update_mutes_filters_and_rejects_disallowed_fields() -> None:
+    from omnigent.server.scheduled.session_triggers import (
+        SessionTriggerConfig,
+        apply_trigger_subscription_update,
+    )
+
+    base = SessionTriggerConfig(
+        provider="omnigent",
+        events=["turn.completed", "input.requested"],
+        agent_id="ag_legacy",
+        include_own_sessions=False,
+    )
+    muted = apply_trigger_subscription_update(base, {"mute_session_ids": ["s2", "s1"]})
+    assert muted.muted_session_ids == ["s1", "s2"]
+    assert muted.include_own_sessions is False
+
+    partial = apply_trigger_subscription_update(
+        muted, {"mute_session_ids": ["s3"], "unmute_session_ids": ["s1"]}
+    )
+    assert partial.muted_session_ids == ["s2", "s3"]
+
+    cleared = apply_trigger_subscription_update(
+        partial, {"muted_session_ids": None, "agent_ids": ["ag_new"]}
+    )
+    assert cleared.muted_session_ids is None
+    assert cleared.agent_id is None
+    assert cleared.agent_ids == ["ag_new"]
+
+    with pytest.raises(ValueError, match="unsupported subscription fields"):
+        apply_trigger_subscription_update(base, {"include_own_sessions": True})
+    with pytest.raises(ValueError, match="not both"):
+        apply_trigger_subscription_update(
+            base, {"muted_session_ids": ["s1"], "mute_session_ids": ["s2"]}
+        )

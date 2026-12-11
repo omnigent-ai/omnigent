@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -314,6 +314,97 @@ def parse_session_trigger(trigger_config: dict[str, Any] | None) -> SessionTrigg
     except ValidationError:
         _logger.warning("Ignoring a session trigger that no longer validates", exc_info=True)
         return None
+
+
+_SUBSCRIPTION_MUTABLE_FIELDS = frozenset(
+    {
+        "events",
+        "agent_ids",
+        "project_ids",
+        "session_ids",
+        "created_by_session_id",
+        "labels",
+        "title_contains",
+        "muted_session_ids",
+        "mute_session_ids",
+        "unmute_session_ids",
+    }
+)
+
+
+def apply_trigger_subscription_update(
+    current: SessionTriggerConfig, patch: Mapping[str, Any]
+) -> SessionTriggerConfig:
+    """Merge a scoped subscription/mute update into *current* and re-validate.
+
+    Never changes ``provider`` or ``include_own_sessions``. When ``mute_session_ids``
+    or ``unmute_session_ids`` are supplied they mutate ``muted_session_ids``
+    incrementally; safety events (:data:`UNMUTABLE_EVENTS`) remain unmutable at
+    match time regardless of what is muted.
+    """
+    unknown = set(patch) - _SUBSCRIPTION_MUTABLE_FIELDS
+    if unknown:
+        raise ValueError(f"unsupported subscription fields: {', '.join(sorted(unknown))}")
+    if "muted_session_ids" in patch and (
+        "mute_session_ids" in patch or "unmute_session_ids" in patch
+    ):
+        raise ValueError(
+            "pass either muted_session_ids or mute_session_ids/unmute_session_ids, not both"
+        )
+
+    merged: dict[str, Any] = current.model_dump(exclude_none=True)
+    for field in (
+        "events",
+        "agent_ids",
+        "project_ids",
+        "session_ids",
+        "created_by_session_id",
+        "labels",
+        "title_contains",
+    ):
+        if field not in patch:
+            continue
+        value = patch[field]
+        if value is None:
+            merged.pop(field, None)
+        else:
+            merged[field] = value
+        # Clearing/updating the multi-value list also clears its legacy scalar form.
+        if field == "agent_ids":
+            merged.pop("agent_id", None)
+        elif field == "project_ids":
+            merged.pop("project_id", None)
+
+    if "muted_session_ids" in patch:
+        value = patch["muted_session_ids"]
+        if value is None or value == []:
+            merged.pop("muted_session_ids", None)
+        else:
+            merged["muted_session_ids"] = value
+    elif "mute_session_ids" in patch or "unmute_session_ids" in patch:
+        muted = set(current.muted_session_ids or ())
+        to_mute = patch.get("mute_session_ids") or []
+        to_unmute = patch.get("unmute_session_ids") or []
+        if not isinstance(to_mute, list) or not isinstance(to_unmute, list):
+            raise ValueError(
+                "mute_session_ids and unmute_session_ids must be lists of session IDs"
+            )
+        for sid in to_mute:
+            if not isinstance(sid, str) or not sid or len(sid) > 64:
+                raise ValueError(
+                    "mute_session_ids entries must be non-empty strings of at most 64 chars"
+                )
+            muted.add(sid)
+        for sid in to_unmute:
+            if not isinstance(sid, str) or not sid:
+                raise ValueError("unmute_session_ids entries must be non-empty strings")
+            muted.discard(sid)
+        if muted:
+            merged["muted_session_ids"] = sorted(muted)
+        else:
+            merged.pop("muted_session_ids", None)
+
+    return SessionTriggerConfig.model_validate(merged)
 
 
 @dataclass(frozen=True)

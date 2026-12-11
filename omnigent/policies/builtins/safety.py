@@ -398,6 +398,9 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
 # Agent tools that create or reshape unattended work. The builder injects
 # ``ask_on_scheduled_task_change`` into every engine and exempts these names
 # from its no-policy fast path; both read this set so they cannot drift.
+# ``sys_trigger_subscription_update`` is intentionally excluded: the server
+# restricts it to filter/mute conditions on the calling session's own continued
+# ``omnigent`` trigger, never touching prompts, permission modes, or other tasks.
 SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
     {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set"}
 )
@@ -409,6 +412,7 @@ _SCHEDULED_TASK_SETTINGS = (
     "name",
     "agent_id",
     "rrule",
+    "trigger_config",
     "timezone",
     "state",
     "host_id",
