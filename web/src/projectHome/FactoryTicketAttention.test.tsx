@@ -12,6 +12,7 @@ import { askAttentionText } from "./factoryTicketDecision";
 
 const VIEWER = "viewer@example.test";
 const OTHER = "pat@example.test";
+const THIRD = "sam.lee@example.test";
 vi.mock("@/lib/identity", async (original) => ({
   ...(await original<typeof IdentityModule>()),
   getCurrentUserId: () => VIEWER,
@@ -55,7 +56,6 @@ function Attention({
         <FactoryTicketDecision
           ask={ask}
           viewerId={VIEWER}
-          requestedBy={VIEWER}
           identities={undefined}
           canAnswer
           answer={answer}
@@ -131,4 +131,41 @@ it("does not identify an unknown viewer or an ask's author as its responder", ()
   expect(askAttentionText({ ...question, raised_by_user_id: VIEWER }, VIEWER)).toBe(
     "Question · Waiting on a person",
   );
+});
+
+// The "for" line names the ask's responders, never the ticket's requester or the asker.
+it.each([
+  ["only the viewer", [VIEWER], "From Pat"],
+  ["the viewer and another person", [VIEWER, THIRD], "From Pat, for you and Sam Lee"],
+  [
+    "the viewer, another person and the asker",
+    [VIEWER, THIRD, OTHER],
+    "From Pat, for you and Sam Lee",
+  ],
+] as const)("names who the question waits on: %s", (_case, responders, line) => {
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <Attention ask={{ ...question, responders: [...responders] }} post={vi.fn()} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  const detail = screen.getByRole("region", { name: "Question for you" });
+  expect(
+    within(detail)
+      .getByText(/^From /)
+      .textContent?.split(" · ")[0],
+  ).toBe(line);
+});
+
+it("names nobody on a question that waits on no one", () => {
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <Attention ask={{ ...question, responders: [] }} post={vi.fn()} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  const detail = screen.getByRole("region", { name: "Question · Waiting on a person" });
+  expect(detail).not.toHaveTextContent(/\bfor\b/);
 });
