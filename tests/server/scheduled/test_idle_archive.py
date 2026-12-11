@@ -18,11 +18,13 @@ from omnigent.entities import ScheduledTask
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.scheduled.idle_archive import (
     MAX_ARCHIVES_PER_RUN,
+    RUN_SESSION_SCAN,
     archive_idle_launched_sessions,
     idle_launched_sessions,
 )
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    family_pinned_label_key,
     pinned_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -73,10 +75,15 @@ def _family_member(
 
 
 def _run_session(
-    db_uri: str, conversations: SqlAlchemyConversationStore, tasks: Any, task: ScheduledTask
+    db_uri: str,
+    conversations: SqlAlchemyConversationStore,
+    tasks: Any,
+    task: ScheduledTask,
+    *,
+    scheduled_at: int = 0,
 ) -> str:
     root = conversations.create_conversation(runner_id="runner_root")
-    tasks.create_run(uuid.uuid4().hex, task.id, "succeeded", 0, conversation_id=root.id)
+    tasks.create_run(uuid.uuid4().hex, task.id, "succeeded", scheduled_at, conversation_id=root.id)
     set_updated_at(db_uri, root.id, _IDLE_BEFORE - 3600)
     return root.id
 
@@ -100,11 +107,12 @@ def _idle_ids(task, tasks, conversations) -> list[str]:
         ("active_since", False),
         ("busy", False),
         ("pinned_by_owner", False),
+        ("family_pinned_by_owner", False),
         ("launched_by_another_automation", False),
-        ("not_launched", False),
         ("already_archived", False),
-        # Archiving stops the runner, which the run session still uses.
+        # Archiving can stop a runner another live family member still uses.
         ("shares_a_runner", False),
+        ("shares_a_runner_with_another_idle_worker", False),
     ],
 )
 def test_a_run_archives_only_idle_sessions_its_automation_launched(
@@ -117,10 +125,18 @@ def test_a_run_archives_only_idle_sessions_its_automation_launched(
         root_id = _run_session(db_uri, conversations, tasks, task)
     labels = {
         "launched_by_another_automation": {SCHEDULED_TASK_LAUNCH_LABEL_KEY: uuid.uuid4().hex},
-        "not_launched": {},
     }.get(case, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: task.id})
     if case == "pinned_by_owner":
         labels[pinned_label_key(_OWNER)] = "1"
+    if case == "shares_a_runner_with_another_idle_worker":
+        _family_member(
+            db_uri,
+            conversations,
+            root_id,
+            updated_at=_IDLE_BEFORE,
+            labels=dict(labels),
+            runner_id="runner_worker",
+        )
     member_id = _family_member(
         db_uri,
         conversations,
@@ -129,12 +145,34 @@ def test_a_run_archives_only_idle_sessions_its_automation_launched(
         labels=labels,
         runner_id="runner_root" if case == "shares_a_runner" else "runner_worker",
     )
+    if case == "family_pinned_by_owner":
+        conversations.set_family_pin(root_id, "1", user_id=_OWNER)
+        # A family pin is written onto its members, not the session's own pin key.
+        assert family_pinned_label_key(_OWNER) in conversations.get_conversation(member_id).labels
     if case == "busy":
         conversations.set_session_live_status(member_id, "running")
     elif case == "already_archived":
         conversations.update_conversation(member_id, archived=True)
 
     assert _idle_ids(task, tasks, conversations) == ([member_id] if archives else [])
+
+
+def test_a_run_finds_idle_workers_of_a_run_more_than_its_scan_ago(
+    db_uri, tasks, conversations, task
+) -> None:
+    root_id = _run_session(db_uri, conversations, tasks, task)
+    worker_id = _family_member(
+        db_uri,
+        conversations,
+        root_id,
+        updated_at=_IDLE_BEFORE,
+        labels={SCHEDULED_TASK_LAUNCH_LABEL_KEY: task.id},
+    )
+    # Runs scheduled after the cutoff cannot have launched an idle session.
+    for offset in range(RUN_SESSION_SCAN + 2):
+        _run_session(db_uri, conversations, tasks, task, scheduled_at=_IDLE_BEFORE + 1 + offset)
+
+    assert _idle_ids(task, tasks, conversations) == [worker_id]
 
 
 def test_a_run_archives_the_longest_idle_sessions_first_up_to_its_limit(
@@ -167,15 +205,16 @@ async def test_a_run_archives_nothing_unless_the_setting_and_feature_are_on(
     if case == "setting_off":
         task = tasks.update(task.id, idle_archive_minutes=None)
     state = _app_state(case != "feature_off", None if case == "no_archive_hook" else archive)
-    store = Mock(wraps=tasks)
+    store, conversation_store = Mock(wraps=tasks), Mock()
 
     archived = await archive_idle_launched_sessions(
-        task, app_state=state, scheduled_task_store=store, conversation_store=Mock()
+        task, app_state=state, scheduled_task_store=store, conversation_store=conversation_store
     )
 
     assert archived == 0
     # Off means no reads, not just no archives.
-    assert store.mock_calls == [] and archive.mock_calls == []
+    assert store.mock_calls == [] and conversation_store.mock_calls == []
+    assert archive.mock_calls == []
 
 
 async def test_a_run_goes_ahead_when_archiving_fails(

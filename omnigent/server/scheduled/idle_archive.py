@@ -6,10 +6,14 @@ are the members of its recent run sessions' families (the sessions a trigger wor
 ``sys_session_create`` call joins) labelled as launched by the automation. Archiving
 them frees room in a family that new workers would otherwise fill.
 
-The pass reads only the automation's newest :data:`RUN_SESSION_SCAN` runs and their
-families, so it is bounded however many sessions the owner has, and does nothing for
-an automation without the setting or while ``automation_idle_archive`` is off. It
-never raises: a failure is logged and the run goes ahead.
+A session cannot have been idle since before its run was scheduled, so the pass reads
+the newest :data:`RUN_SESSION_SCAN` runs scheduled at or before the idle cutoff. That
+window moves forward as runs age past the cutoff, so each run's sessions are checked
+on the runs that follow it. A session that stays active through more than that many
+later runs is left for its owner. The reads load only the labels the pass needs and
+are bounded however many sessions the owner has. The pass does nothing for an
+automation without the setting or while ``automation_idle_archive`` is off. It never
+raises: a failure is logged and the run goes ahead.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,7 +31,9 @@ from omnigent.entities import Conversation, ScheduledTask
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature
 from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    family_pinned_label_key,
     pinned_label_key,
 )
 from omnigent.util.uuid import normalize_uuid
@@ -60,45 +67,51 @@ def idle_launched_sessions(
     """The sessions *task*'s runs launched that have been idle since *idle_before*.
 
     Oldest activity first, at most :data:`MAX_ARCHIVES_PER_RUN`. Skips the run sessions
-    themselves, archived, busy and owner-pinned sessions, and any session on a runner
-    another live member of its family uses, since archiving stops the runner. Blocking.
+    themselves, archived, busy, and session- or family-pinned sessions, and any session
+    whose runner another live member of its family uses, since archiving one session
+    can stop a runner the other still needs. Blocking.
 
     :param task: The automation, whose ``id`` the launched sessions are labelled with.
-    :param scheduled_task_store: Lists the automation's newest runs.
+    :param scheduled_task_store: Lists the automation's runs scheduled by the cutoff.
     :param conversation_store: Reads the run sessions and their families.
     :param idle_before: Epoch seconds; a session updated after it is not idle.
     :returns: The sessions to archive.
     """
-    runs, _ = scheduled_task_store.list_runs(task.id, limit=RUN_SESSION_SCAN)
+    runs, _ = scheduled_task_store.list_runs(
+        task.id, limit=RUN_SESSION_SCAN, scheduled_through=idle_before
+    )
     root_ids = {run.conversation_id for run in runs if run.conversation_id}
     if task.session_id:
         root_ids.add(task.session_id)
     if not root_ids:
         return []
-    roots = conversation_store.get_conversations(sorted(root_ids))
+    roots = conversation_store.get_conversations(sorted(root_ids), label_keys=())
     root_keys = {normalize_uuid(root_id) or root_id for root_id in root_ids}
     family_ids = sorted({root.family_id for root in roots.values() if root.family_id})
     if not family_ids:
         return []
-    families = conversation_store.get_session_families(family_ids)
-    pin_key = pinned_label_key(task.user_id)
-    candidates: list[Conversation] = []
-    kept_runners: set[str] = set()
+    pin_keys = (pinned_label_key(task.user_id), family_pinned_label_key(task.user_id))
+    # The conditional archive compares the project identity label it was given.
+    label_keys = (SCHEDULED_TASK_LAUNCH_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY, *pin_keys)
+    families = conversation_store.get_session_families(family_ids, label_keys=label_keys)
+    idle: list[Conversation] = []
     for members in families.values():
+        live_on_runner = Counter(
+            member.runner_id
+            for member in members
+            if not member.archived and member.runner_id is not None
+        )
         for member in members:
-            launched = _same_id(member.labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY), task.id)
             if (
-                launched
+                _same_id(member.labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY), task.id)
                 and not member.archived
                 and (normalize_uuid(member.id) or member.id) not in root_keys
                 and member.updated_at <= idle_before
-                and not member.labels.get(pin_key)
+                and not any(member.labels.get(key) for key in pin_keys)
+                and (member.runner_id is None or live_on_runner[member.runner_id] == 1)
                 and not _is_busy(member)
             ):
-                candidates.append(member)
-            elif not member.archived and member.runner_id is not None:
-                kept_runners.add(member.runner_id)
-    idle = [member for member in candidates if member.runner_id not in kept_runners]
+                idle.append(member)
     idle.sort(key=lambda member: (member.updated_at, member.id))
     return idle[:MAX_ARCHIVES_PER_RUN]
 

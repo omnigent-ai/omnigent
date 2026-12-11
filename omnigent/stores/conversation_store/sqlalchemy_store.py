@@ -928,7 +928,7 @@ def _fetch_labels_bulk(
         Conversations with no label rows are absent from the
         outer map (callers should default to ``{}``).
     """
-    if not conversation_ids:
+    if not conversation_ids or keys == ():
         return {}
     statement = select(
         SqlConversationLabel.conversation_id,
@@ -2478,7 +2478,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return [source]
         return self.get_session_families([family_id])[family_id]
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
@@ -2493,7 +2495,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                     .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                 ).all()
-            members = self.get_conversations([row.id for row in rows])
+            members = self.get_conversations([row.id for row in rows], label_keys=label_keys)
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])

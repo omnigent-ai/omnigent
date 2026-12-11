@@ -1877,8 +1877,13 @@ class ConversationStore(ABC):
         """Return family members in stable creation order, including archived members."""
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
-        """Batch-load bounded families in stable creation order, including archived members."""
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
+        """Batch-load bounded families in stable creation order, including archived members.
+
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
+        """
         raise NotImplementedError
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:

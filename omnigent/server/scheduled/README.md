@@ -341,14 +341,20 @@ A task with `idle_archive_minutes` set runs `idle_archive.archive_idle_launched_
 in `_run_fire_for_task`, before it creates or wakes the run's session, so the archives
 free room in the family the run's workers join. The gate is the
 `automation_idle_archive` release feature, read on each run; with it off, or the
-field unset, the pass returns before any read. A pass lists the task's newest 10
-runs, reads their sessions (plus a continue task's kept session) and those sessions'
-families, each in one bounded query, and picks members labelled
-`omnigent.scheduled_task_launch` with the task id. It archives at most 25 per run
-through the routes' owner archive (`app.state.session_archive`), which checks owner
-access and the runner replica, archives only if the session is still on the same
-runner and has had no activity since the cutoff, and stops it like a hand archive.
-Every failure is logged and the run goes ahead. Older servers ignore the column, so
+field unset, the pass returns before any read. A session can't be idle since before
+its run was scheduled, so a pass lists the task's newest 10 runs scheduled at or
+before the idle cutoff (the task/time index), not its newest 10 runs. It then reads
+their sessions without labels (plus a continue task's kept session) and those
+sessions' families (at most 100 members each) with only the launch, project
+identity and pin labels. Each store read is a few batched statements: rows,
+metadata and the selected labels. It picks unpinned members labelled
+`omnigent.scheduled_task_launch` with the task id whose runner no other live family
+member uses. It archives at most 25 per run through the routes' owner archive
+(`app.state.session_archive`), which checks owner access and the runner replica,
+archives only if the session is still on the same runner and has had no activity
+since the cutoff, and stops it like a hand archive. A session whose runner is
+attached to another replica is refused there and left for a later run, which may
+land on that replica. Every failure is logged and the run goes ahead. Older servers ignore the column, so
 no rollback step is needed.
 
 ## Startup leases

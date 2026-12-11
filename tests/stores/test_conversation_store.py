@@ -11183,6 +11183,9 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert query_sizes and max(query_sizes) <= 4
     assert [member.id for member in families[source.id]] == [first.id, second.id, later.id]
     assert [member.id for member in families[another.id]] == [another.id, another_sibling.id]
+    store.set_labels(another_sibling.id, {"kept": "1", "skipped": "2"})
+    projected = store.get_session_families([another.id], label_keys=("kept",))[another.id]
+    assert [member.labels for member in projected] == [{}, {"kept": "1"}]
 
 
 @pytest.mark.asyncio
