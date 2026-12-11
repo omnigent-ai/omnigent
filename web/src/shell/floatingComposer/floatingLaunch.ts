@@ -95,8 +95,13 @@ async function launchMessageForShell(
   }
 }
 
+/** A route held for an offer, and the page location it was held against. */
+interface HeldRoute {
+  route: { navigate: () => void; href: string } | null;
+}
+
 /** Routes held for an offer, by the path they open. The shell sends an offer before its route. */
-const heldLaunchRoutes = new Map<string, { route: (() => void) | null }>();
+const heldLaunchRoutes = new Map<string, HeldRoute>();
 
 /**
  * Open a path the shell routes to this window. A route for a launch whose offer is still open
@@ -105,7 +110,12 @@ const heldLaunchRoutes = new Map<string, { route: (() => void) | null }>();
 export function routeOpenedPath(path: string, navigate: (path: string) => void): void {
   const held = heldLaunchRoutes.get(path);
   if (held === undefined) navigate(path);
-  else held.route = () => navigate(path);
+  else held.route = { navigate: () => navigate(path), href: window.location.href };
+}
+
+/** Whether a route is still held for an offer: nothing has navigated since it was held. */
+function holdsRoute(held: HeldRoute): boolean {
+  return held.route !== null && window.location.href === held.route.href;
 }
 
 /**
@@ -127,13 +137,13 @@ export async function acceptLaunchOffer({
   };
   // The offer lands before the session's route, which waits here until the message is shown.
   const path = `/c/${sessionId}`;
-  const held: { route: (() => void) | null } = { route: null };
+  const held: HeldRoute = { route: null };
   heldLaunchRoutes.set(path, held);
   try {
     const message = await bridge.takeLaunchOffer(offerId);
     if (message === null) return;
     // The page isn't on the session to send it, so the panel delivers instead.
-    if (held.route === null && !routedTo(sessionId)) {
+    if (!holdsRoute(held) && !routedTo(sessionId)) {
       decline();
       return;
     }
@@ -144,16 +154,17 @@ export async function acceptLaunchOffer({
     };
     if (!(await bridge.confirmLaunchOffer(offerId))) return;
     // A held route opens the session right after this, so the page counts as on it. A page that
-    // moved on during the confirm sends it when the session next opens.
-    if (held.route !== null || routedTo(sessionId)) showHandedOffPrompt(sessionId, prompt);
+    // moved on during the offer sends it when the session next opens.
+    if (holdsRoute(held) || routedTo(sessionId)) showHandedOffPrompt(sessionId, prompt);
     else setPendingInitialPrompt(sessionId, prompt);
   } catch (err) {
     console.warn("[floatingComposer] couldn't take a launch's message:", err);
     decline();
   } finally {
     if (heldLaunchRoutes.get(path) === held) heldLaunchRoutes.delete(path);
-    // Same task as the store update above, so no React commit sees the session without its route.
-    held.route?.();
+    // Only a route nothing has navigated away from. Same task as the store update above, so no
+    // React commit sees the session without its route.
+    if (holdsRoute(held)) held.route?.navigate();
   }
 }
 

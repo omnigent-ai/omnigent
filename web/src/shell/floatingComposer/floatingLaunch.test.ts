@@ -522,44 +522,27 @@ describe("routeOpenedPath with a launch offer", () => {
     navigate.mockReset();
   });
 
-  it("holds the route until the offered message is shown, then routes once", async () => {
-    let replyToTake: (reply: typeof message) => void = () => {};
-    bridge.takeLaunchOffer.mockReturnValue(
-      new Promise((resolve) => {
-        replyToTake = resolve;
-      }),
-    );
-    bridge.confirmLaunchOffer.mockResolvedValue(true);
-
-    const accepted = acceptLaunchOffer(offer);
-    routeOpenedPath("/c/conv_1", navigate);
-    expect(navigate).not.toHaveBeenCalled();
-    replyToTake(message);
-    await accepted;
-
-    expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
-    expect(showHandedOffPrompt).toHaveBeenCalledTimes(1);
-    expect(navigate).toHaveBeenCalledTimes(1);
-    expect(navigate).toHaveBeenCalledWith("/c/conv_1");
-    // The message is on the store before the route commits, so no commit lacks it.
-    expect(vi.mocked(showHandedOffPrompt).mock.invocationCallOrder[0]!).toBeLessThan(
-      navigate.mock.invocationCallOrder[0]!,
-    );
-  });
-
-  it("routes a path that no offer holds at once", () => {
+  it("routes unheld paths at once, and a later route once its offer has settled", async () => {
     routeOpenedPath("/c/conv_2", navigate);
-
     expect(navigate).toHaveBeenCalledWith("/c/conv_2");
-  });
 
-  it("routes once more at once after its offer has settled", async () => {
     bridge.takeLaunchOffer.mockResolvedValue(null);
-
     await acceptLaunchOffer(offer);
     routeOpenedPath("/c/conv_1", navigate);
 
-    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledTimes(2);
+    expect(navigate).toHaveBeenLastCalledWith("/c/conv_1");
+  });
+
+  it("does not open an offer's session once the page has navigated away", async () => {
+    bridge.takeLaunchOffer.mockResolvedValue(null);
+
+    const accepted = acceptLaunchOffer(offer);
+    routeOpenedPath("/c/conv_1", navigate);
+    window.history.replaceState({}, "", "/settings");
+    await accepted;
+
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -604,19 +587,5 @@ describe("routeOpenedPath with a launch offer", () => {
     expect(setPendingInitialPrompt).not.toHaveBeenCalled();
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(navigate).toHaveBeenCalledWith("/c/conv_1");
-  });
-
-  it("keeps the old order: a route taken before the offer opens at once and the offer shows on it", async () => {
-    navigate.mockImplementation((path) => window.history.pushState({}, "", path));
-    bridge.takeLaunchOffer.mockResolvedValue(message);
-    bridge.confirmLaunchOffer.mockResolvedValue(true);
-
-    routeOpenedPath("/c/conv_1", navigate);
-    expect(navigate).toHaveBeenCalledTimes(1);
-    await acceptLaunchOffer(offer);
-
-    expect(navigate).toHaveBeenCalledTimes(1);
-    expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
-    expect(showHandedOffPrompt).toHaveBeenCalledTimes(1);
   });
 });

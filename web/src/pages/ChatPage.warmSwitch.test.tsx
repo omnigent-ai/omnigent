@@ -1045,16 +1045,27 @@ describe("ChatPage warm switch", () => {
         declineLaunchOffer: vi.fn().mockResolvedValue(true),
       };
 
-      // The shell routes the page, then offers it the launch's message, usually while the route
-      // still renders, so no page is listening for conv_c yet.
-      window.history.pushState({}, "", "/c/conv_c");
-      const commitRoute = () =>
+      // The route is held until the offer shows the message. Routed first (an older shell), it
+      // commits at once and the page shows the placeholder until the offer lands.
+      const shownAtRoute: boolean[] = [];
+      const routeToSession = vi.fn(() => {
+        shownAtRoute.push(
+          useChatStore.getState().pendingUserMessages.some((p) => p.initialDraft !== undefined),
+        );
+        window.history.pushState({}, "", "/c/conv_c");
         fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+      });
       if (routeFirst) {
-        commitRoute();
+        routeOpenedPath("/c/conv_c", routeToSession);
         expect(screen.getByText("Loading conversation…")).toBeInTheDocument();
+        await act(() => acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" }));
+      } else {
+        const offered = acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" });
+        routeOpenedPath("/c/conv_c", routeToSession);
+        await act(() => offered);
       }
-      await act(() => acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" }));
+      expect(routeToSession).toHaveBeenCalledTimes(1);
+      expect(shownAtRoute).toEqual([!routeFirst]);
 
       expect(launchShell.current.declineLaunchOffer).not.toHaveBeenCalled();
       expect(launchShell.current.confirmLaunchOffer).toHaveBeenCalledWith(1);
@@ -1062,11 +1073,6 @@ describe("ChatPage warm switch", () => {
         conversationId: "conv_c",
         loadingConversation: true,
       });
-      expect(screen.queryByText("Loading conversation…")).toBeNull();
-      expect(screen.getByText("Fix the build")).toBeInTheDocument();
-      expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
-
-      if (!routeFirst) commitRoute();
       expect(commitLog.at(-1)).toMatchObject({
         urlConvId: "conv_c",
         activeConversationId: "conv_c",
@@ -1114,11 +1120,12 @@ describe("ChatPage warm switch", () => {
     const mutations: MutationRecord[] = [];
     const observer = new MutationObserver((records) => mutations.push(...records));
     observer.observe(document.body, { childList: true, subtree: true });
-    const offered = acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" });
-    routeOpenedPath("/c/conv_c", () => {
+    const routeToSession = vi.fn(() => {
       window.history.pushState({}, "", "/c/conv_c");
       fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
     });
+    const offered = acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" });
+    routeOpenedPath("/c/conv_c", routeToSession);
     await act(() => offered);
     const placeholderMounted = [...mutations, ...observer.takeRecords()].some((record) =>
       [...record.addedNodes].some((node) => node.textContent?.includes("Loading conversation…")),
@@ -1126,11 +1133,69 @@ describe("ChatPage warm switch", () => {
     observer.disconnect();
 
     expect(placeholderMounted).toBe(false);
+    expect(routeToSession).toHaveBeenCalledTimes(1);
     expect(launchShell.current.confirmLaunchOffer).toHaveBeenCalledWith(1);
     expect(commitLog.at(-1)).toMatchObject({ urlConvId: "conv_c", activeConversationId: "conv_c" });
     expect(screen.getByText("Fix the build")).toBeInTheDocument();
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
     expect(send).not.toHaveBeenCalled();
+
+    // Unmounting hands the unsent prompt back to the store, where the next visit finds it.
+    cleanup();
+    expect(consumePendingInitialPrompt("conv_c")).toMatchObject({ text: "Fix the build" });
+  });
+
+  it("lets a newer navigation win over a held launch route, and queues its prompt", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(qc);
+    seedLiveEntry("conv_a", "alpha transcript");
+    seedLiveEntry("conv_b", "beta transcript");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    const send = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ send });
+    renderPage(qc, { deferNavigation: true });
+    await screen.findByText("alpha transcript");
+    // The shell's confirm stays pending until the test resolves it.
+    let replyToConfirm: (confirmed: boolean) => void = () => {};
+    const shell = {
+      takeLaunchOffer: vi.fn().mockResolvedValue({ text: "Fix the build", skill: null, files: [] }),
+      confirmLaunchOffer: vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            replyToConfirm = resolve;
+          }),
+      ),
+      declineLaunchOffer: vi.fn().mockResolvedValue(true),
+    };
+    launchShell.current = shell;
+    const routeToSession = vi.fn(() => {
+      window.history.pushState({}, "", "/c/conv_c");
+      fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+    });
+    const offered = acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" });
+    routeOpenedPath("/c/conv_c", routeToSession);
+    await waitFor(() => expect(shell.confirmLaunchOffer).toHaveBeenCalledWith(1));
+
+    // The user opens beta while the offer is still being confirmed.
+    window.history.pushState({}, "", "/c/conv_b");
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    replyToConfirm(true);
+    await act(() => offered);
+
+    expect(routeToSession).not.toHaveBeenCalled();
+    expect(window.location.pathname).toBe("/c/conv_b");
+    expect(useChatStore.getState().conversationId).toBe("conv_b");
+    expect(screen.getByText("beta transcript")).toBeInTheDocument();
+    expect(commitLog.some((commit) => commit.urlConvId === "conv_c")).toBe(false);
+    expect(screen.queryByText("Fix the build")).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+
+    // The prompt waits for conv_c, to be sent when the session next opens.
+    cleanup();
+    expect(consumePendingInitialPrompt("conv_c")).toMatchObject({ text: "Fix the build" });
   });
 
   it("keeps C mounted through two warm clicks before the router commits", async () => {

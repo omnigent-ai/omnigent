@@ -207,10 +207,8 @@ export function useIdleNotifications(activeConversationId?: string): void {
     // navigateRef is stable; the listener is mounted once for the app's life.
   }, []);
 
-  // Desktop shell only: native menu actions and same-server deep links send a
-  // basename-less in-app path here, so route it with the same navigate used for
-  // notification clicks. The router rebases it under the current mount. A floating launch's route
-  // waits for its offer to show the message (see routeOpenedPath).
+  // Desktop shell only: native menu actions and same-server deep links send a basename-less
+  // in-app path; route it like notification clicks (floating launches wait for their offer).
   useEffect(() => {
     return onOpenPath((path) => routeOpenedPath(path, (to) => navigateRef.current(to)));
   }, []);
