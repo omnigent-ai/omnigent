@@ -7,6 +7,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Iterator
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -31,6 +32,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _TURN_LEVEL_CAP_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.spec.types import AgentSpec, MCPServerConfig
@@ -62,6 +64,18 @@ from tests.server.routes.test_factory_routes import BOB, _share
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def _restore_intentional_stop_markers() -> Iterator[None]:
+    """Put back the server's runner-stop markers, which these tests' stops add to."""
+    markers = sessions._intentional_stop_sessions
+    before = dict(markers.items())
+    yield
+    for session_id in set(markers) - before.keys():
+        markers.pop(session_id, None)
+    markers.update(before)
+
 
 #: How a native harness names a Factory tool.
 NATIVE_PREFIX = f"mcp__omnigent__{FACTORY_MCP_SERVICE}__"
