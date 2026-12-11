@@ -87,9 +87,10 @@ class OutboundFrame:
     abandoned upload's bytes leave memory at once and the sender skips the frame.
     """
 
-    data: str
+    data: str | bytes
     queued_at: float
     app_ping_ts: int | None = None
+    on_sent: Callable[[], None] | None = None
 
 
 @dataclass
@@ -270,8 +271,8 @@ class TunnelDiagnostics:
 
     async def send(
         self,
-        send_text: Callable[[str], Awaitable[None]],
-        data: str,
+        send_text: Callable[..., Awaitable[None]],
+        data: str | bytes,
         *,
         app_ping_ts: int | None = None,
     ) -> None:
