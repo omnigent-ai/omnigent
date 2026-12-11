@@ -1020,3 +1020,27 @@ async def test_a_member_that_starts_watching_mid_read_waits_for_that_read() -> N
     ]
     assert min(starts_after_ends) >= interval * 0.9, spans
     assert all(result == {"a": {"id": "a"}} for result in late_results), late_results
+
+
+async def test_members_waking_for_the_same_tick_all_share_its_read() -> None:
+    """Every member gets each tick's result from one shared read, so no socket goes silent."""
+    hub = session_updates_hub.SessionUpdatesHub()
+    interval, read_s, ticks = 0.05, 0.05, 3
+    reads: list[float] = []
+
+    async def read(watched: list[str]) -> dict[str, Any]:
+        reads.append(time.monotonic())
+        await asyncio.sleep(read_s)
+        return {"a": {"id": "a"}}
+
+    async def member() -> list[float]:
+        last: float | None = None
+        started: list[float] = []
+        for _ in range(ticks):
+            last = await hub.wait_for_tick(interval, last)
+            started.append((await hub.tick(last, read))[0])
+        return started
+
+    results = await asyncio.wait_for(asyncio.gather(member(), member(), member()), timeout=5)
+    assert len(reads) == ticks, reads
+    assert results[0] == results[1] == results[2], results

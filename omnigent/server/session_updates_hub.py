@@ -76,8 +76,9 @@ class SessionUpdatesHub:
             due = self._due if last is None else max(self._due, last + interval)
             if due > now:
                 await asyncio.sleep(due - now)
-            elif reading and self._result is not None:
-                # One read at a time: wait for it, then take the schedule it sets.
+            elif reading and self._result is not None and (self._tick or 0.0) < due:
+                # An earlier tick's read is still running: wait for it, then take
+                # the schedule it sets. A read for this tick is shared in tick().
                 await asyncio.wait({self._result})
             else:
                 return due
