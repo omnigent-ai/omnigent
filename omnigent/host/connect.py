@@ -896,6 +896,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Policy-server outage fallback the native policy hook reads in the
+        # runner (``deny`` fails closed). Governance knob, not a secret.
+        "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
         # The refused-tunnel backoff base, so the host's runners follow the same schedule.
         TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
         # Opaque request-routing headers (dev/test): a JSON header map folded by
