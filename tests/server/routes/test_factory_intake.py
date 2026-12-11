@@ -136,7 +136,7 @@ async def test_cross_board_intake_contract(
         db_uri,
         board.target,
         BOB,
-        person,
+        ALICE,
         LEVEL_READ
         if gate == "viewer"
         else None

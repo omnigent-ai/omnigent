@@ -63,10 +63,10 @@ def authorize_person(
     target: Project,
     actor: dict[str, str] | None,
 ) -> str | None:
-    """The turn's person needs Editor on both projects through the access provider."""
+    """Use the source project's owner-scoped Editor grants, keeping requester attribution."""
     filed_for = filed_for_person(factory, source, actor)
     for project in (own, target):
-        project_access(factory, project.id, filed_for, min_level=LEVEL_EDIT)
+        project_access(factory, project.id, own.user_id, min_level=LEVEL_EDIT)
     return filed_for
 
 

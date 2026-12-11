@@ -309,12 +309,15 @@ def require_orchestration_source(
         from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 
         actor = attribution_user(source.labels.get(_TURN_ACTOR_LABEL))
-        if not actor or not actor.strip():
-            raise OmnigentError(
-                "The initiating author is required for a project message",
-                code=ErrorCode.FORBIDDEN,
-            )
         request.state.factory_message_actor = actor
+        from omnigent.factory.access import agent_caller
+
+        factory = request.app.state.factory
+        project = factory.project(source.project_id)
+        if project is None or not factory.project_active(project):
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        agent_caller(factory, project, source.id, actor)
+        request.state.factory_message_project_active = True
     if target_id is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 

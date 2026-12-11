@@ -5,8 +5,8 @@
 as ``mcp__omnigent__omnigent_factory__<name>``. The gateway offers them only to a
 Factory session, asks its runner for every call, and passes the turn's actor.
 
-Calls act as the turn's user (``run_as``) through the calling session, their one
-verified source, recorded on any activity they cause. Ticket and identity tools
+Calls use the verified session's own authority. The turn's user (``run_as``) stays
+recorded on any activity they cause. Ticket and identity tools
 work on that session's project. Foreign board reads also check the target project's
 grant and board readers. A session created with a level cap below its user's level
 acts at the cap, and never as the project's owner. Tools call the same service
@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
-from omnigent.factory.access import FactoryCaller, not_found
+from omnigent.factory.access import FactoryCaller, agent_caller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
@@ -42,7 +42,7 @@ from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.intake import FileTicket, file_ticket
-from omnigent.factory.notifications import tool_turn, turn_level
+from omnigent.factory.notifications import tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_routes import (
@@ -813,13 +813,10 @@ class FactoryTools:
         return _result(payload)
 
     def _caller(self, conversation: Conversation, actor: dict[str, str] | None) -> FactoryCaller:
-        """The turn's user on the session's project, as an agent working from the session.
+        """The session's authority on its active project, with separate audit attribution.
 
-        As on the board's routes, the project must be active, which needs the owner's
-        Factory flag, and the user needs a level on it. The user's own flag isn't
-        checked: it limits only who creates factories, so a grantee whose flag is off
-        still works on a shared factory at their level. The session's level cap lowers
-        that level, and a cap that can't be read refuses the call.
+        The project's owner-scoped Factory flag and current grants still apply.
+        Session and forwarded-input caps lower authority regardless of the asker.
         """
         turn = tool_turn((actor or {}).get("run_as") or None, actor)
         factory = self._factory
@@ -828,13 +825,10 @@ class FactoryTools:
         project = factory.project(conversation.project_id)
         if project is None or not factory.project_active(project):
             raise not_found()
-        level = turn_level(factory, project, turn)
-        if level is None:
-            raise not_found()
-        return FactoryCaller(
-            turn.user_id,
+        return agent_caller(
+            factory,
             project,
-            level,
-            source_session_id=conversation.id,
-            level_cap=turn.level_cap,
+            conversation.id,
+            turn.user_id,
+            turn.level_cap,
         )

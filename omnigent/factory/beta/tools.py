@@ -22,6 +22,7 @@ from pydantic import ValidationError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.errors import OmnigentError
+from omnigent.factory.access import agent_caller
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.kpi_values import (
     AttributionOptions,
@@ -56,7 +57,7 @@ from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaSt
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
-from omnigent.factory.notifications import tool_turn, turn_level
+from omnigent.factory.notifications import tool_turn
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -248,8 +249,11 @@ class BetaToolProvider:
             project = runtime.project(project_id)
         if project is None or not runtime.project_active(project):
             return _result("Factory is off for this session's project", error=True)
-        level = turn_level(runtime, project, turn)
-        if level is None or level < tool.min_level:
+        try:
+            caller = agent_caller(runtime, project, conversation.id, turn.user_id, turn.level_cap)
+        except OmnigentError as exc:
+            return _result(exc.message, error=True)
+        if caller.level < tool.min_level:
             return _result("You need more access to the project for this tool", error=True)
         try:
             output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))

@@ -206,6 +206,7 @@ class StartupInputContext:
     #: The input row's created_at, so claims can address it by its full primary key.
     input_created_at: int | None = None
     factory_level_cap: int | None = None
+    factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
 
@@ -569,6 +570,7 @@ class ManagedStartupInputs:
         first: bool = True,
         automatic: str | None = None,
         factory_level_cap: int | None = None,
+        factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
@@ -613,6 +615,7 @@ class ManagedStartupInputs:
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
                     factory_level_cap=factory_level_cap,
+                    factory_source_session_id=factory_source_session_id,
                 )
             }
         )
@@ -1367,6 +1370,7 @@ class ManagedStartupInputs:
                 item.id,
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
+                factory_source_session_id=options.factory_source_session_id if options else None,
             )
             event = SessionEventInput(
                 type=item.type,

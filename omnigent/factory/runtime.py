@@ -773,7 +773,7 @@ class FactoryRuntime:
                     project_access,
                     self,
                     project.id,
-                    (actor or {}).get("run_as") or None,
+                    own.user_id,
                 )
         except OmnigentError as exc:
             if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):

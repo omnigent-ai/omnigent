@@ -269,6 +269,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             caller.project.id,
             actor=caller.actor,
             actor_level=caller.level,
+            authority=caller.authority,
             # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
             document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
             moves=body.moves,

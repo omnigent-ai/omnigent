@@ -864,12 +864,16 @@ async def test_client_input_options_cannot_introduce_a_cap(capped_input):
         data={
             "role": "user",
             "content": [{"type": "input_text", "text": "Ordinary input"}],
-            "startup_options": {"factory_level_cap": LEVEL_EDIT},
+            "startup_options": {
+                "factory_level_cap": LEVEL_EDIT,
+                "factory_source_session_id": "a" * 32,
+            },
         },
     )
     inputs = ManagedStartupInputs(store, None)
     saved = await inputs.enqueue(sid, event, user_id=None, headers=Headers(), first=False)
     assert saved.data.startup_options.factory_level_cap is None
+    assert saved.data.startup_options.factory_source_session_id is None
     assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
 
 
