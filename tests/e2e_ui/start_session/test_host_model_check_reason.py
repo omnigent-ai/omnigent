@@ -37,7 +37,11 @@ _CHECK_GIVES_UP_MS = 200_000
 @contextmanager
 def _hung_claude_stack(tmp_path: Path) -> Iterator[str]:
     """A private server and real host whose ``claude`` hangs on the model check."""
-    launcher = tmp_path / "claude-launcher"
+    # The host finds ``claude`` on PATH to judge it installed, then launches the
+    # configured command for the model check: both are this launcher.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    launcher = bin_dir / "claude"
     launcher.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "2.1.200 (Claude Code)"; exit 0; fi\n'
@@ -59,6 +63,7 @@ def _hung_claude_stack(tmp_path: Path) -> Iterator[str]:
     }
     env = {
         "PYTHONPATH": str(_REPO),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         "OMNIGENT_CONFIG_HOME": str(config),
         "CLAUDE_CONFIG_DIR": str(claude_dir),
         # A gateway-style token makes the host report claude-native as configured.
