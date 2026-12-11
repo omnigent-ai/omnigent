@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { scopeCss } from "../vite.embed.config";
 import { OmnigentApp } from "./embed";
 import { getEmbedRoot } from "./lib/host";
+import { authenticatedFetch } from "./lib/identity";
 
 // Exercise the embed's real providers and native detection without loading
 // routed pages, editors, or terminals unrelated to the window chrome.
@@ -71,6 +72,7 @@ afterEach(() => {
   document.documentElement.style.colorScheme = "";
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("macOS Electron embed", () => {
@@ -152,6 +154,32 @@ describe("embed color scheme", () => {
     const portalRoot = getEmbedRoot()!;
     expect(portalRoot).toHaveClass("text-foreground");
     expect(portalRoot.classList.contains("dark")).toBe(isDarkMode);
+  });
+
+  // Native embeds need both scoped styles and the app surface's stacking context.
+  it("keeps the native embed restart notice inside the themed app scope", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+    const error = new TypeError("Failed to fetch");
+    const restartFetcher = async (input: RequestInfo | URL) => {
+      if (String(input).includes("/v1/restart-probe")) throw error;
+      return new Promise<Response>(() => {});
+    };
+    const { getByText } = render(
+      <MemoryRouter>
+        <OmnigentApp fetcher={restartFetcher} isDarkMode />
+      </MemoryRouter>,
+    );
+    await act(async () => {
+      await Promise.all(
+        Array.from({ length: 3 }, () =>
+          expect(authenticatedFetch("/v1/restart-probe")).rejects.toBe(error),
+        ),
+      );
+    });
+    const notice = getByText("Omnigent is restarting. Your session will resume shortly.");
+    expect(notice.closest(".omnigent-app")).not.toBeNull();
+    expect(getEmbedRoot()).toContainElement(notice);
   });
 });
 

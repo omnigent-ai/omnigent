@@ -10,8 +10,12 @@ import {
 import { readSavedSessionList, saveSessionList } from "@/lib/savedSessionList";
 import { filterSessionScope } from "@/lib/sessionVisibility";
 import { sidebarConfig } from "@/lib/sidebarConfig";
+import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { useViewerId } from "./useViewerId";
+import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import { isStaleCursorError } from "@/lib/staleCursor";
+import { ApiError } from "@/lib/sessionsApi";
+import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import {
   fetchConversationsPage,
   retryListFetch,
@@ -20,6 +24,8 @@ import {
   type Conversation,
   type SessionSortBy,
 } from "./useConversations";
+
+const CONNECTED_REFETCH_INTERVAL_MS = 5 * 60_000;
 
 /** Saved rows in the list's order, as one page with nothing more to load. */
 function savedScopeData(rows: Conversation[], sortBy: SessionSortBy): ScopeCacheData {
@@ -37,6 +43,7 @@ export function useScopeCache(
   sortBy: SessionSortBy = "updated_at",
 ) {
   const client = useQueryClient();
+  const streamConnected = useSessionUpdatesConnected();
   const queryKey = useMemo(
     () => [
       "conversations",
@@ -87,7 +94,18 @@ export function useScopeCache(
     select: filterData,
     retry: retryListFetch,
     staleTime: enabled ? 30_000 : "static",
-    refetchInterval: enabled ? refreshIntervalMs : false,
+    refetchInterval: (current) => {
+      if (!enabled) return false;
+      // Push cannot repair a failed list fetch; retain its normal recovery cadence.
+      return reducedUiPollingEnabled() &&
+        streamConnected &&
+        current.state.status === "success" &&
+        current.state.fetchFailureCount === 0 &&
+        refreshIntervalMs !== false &&
+        refreshIntervalMs > 0
+        ? Math.max(refreshIntervalMs, CONNECTED_REFETCH_INTERVAL_MS)
+        : refreshIntervalMs;
+    },
     enabled,
   });
   // Only the viewer's own list is saved, and its copy is offered only once the
@@ -190,6 +208,16 @@ export function useScopeCache(
     pagination.variables?.controller.signal.aborted || isStaleCursorError(pagination.error)
       ? null
       : pagination.error;
+  // A next page refused with 429 isn't in the query cache; the page's recovery retries it.
+  const pageRateLimited = pageError instanceof ApiError && pageError.status === 429;
+  useEffect(() => {
+    if (!pageRateLimited) return undefined;
+    return registerRateLimitRecovery(async () => {
+      const refusalsBefore = rateLimitRefusalCount();
+      await fetchNextPage().catch(() => {});
+      return rateLimitRefusalCount() > refusalsBefore;
+    });
+  }, [pageRateLimited, fetchNextPage]);
   const { isError: pageFailed, reset: resetPage } = pagination;
   const refetch = useCallback(() => {
     if (!enabled) return Promise.resolve();

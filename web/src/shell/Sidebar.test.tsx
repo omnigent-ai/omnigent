@@ -1,3 +1,4 @@
+// Guard sidebar navigation, ownership filters, shared-project recovery and session actions.
 import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
@@ -8,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
-import { conversationPage } from "@/test/sidebarMockHelpers";
+import { chooseSidebarOwners, conversationPage } from "@/test/sidebarMockHelpers";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
 import { rememberForkSource, takeListedForkSources } from "@/lib/forkSources";
@@ -40,7 +41,8 @@ import {
   within,
 } from "@testing-library/react";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
-import { useEffect } from "react";
+import { type ComponentType, type ContextType, type ReactNode, useEffect, useMemo } from "react";
+import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
 import * as readStateHooks from "@/hooks/useUnseenConversations";
 import { getOmnigentServerIdentity } from "@/lib/host";
@@ -68,6 +70,8 @@ import {
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { ExtensionCatalogProvider } from "@/extensions/ExtensionProvider";
 import type { ExtensionCatalogItem } from "@/extensions/types";
+import { factoryKeys, listIdentities } from "@/lib/factoryApi";
+import { Transcript, type TranscriptProps } from "@/components/chat/Transcript";
 
 // Project mocks are declared via vi.hoisted so they exist before the hoisted
 // vi.mock factory runs. projectsMock is mutated per-test to drive project
@@ -155,6 +159,7 @@ vi.mock("@/hooks/useConversations", async () => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
   return {
     ...conversationHooksMock(),
+    PROJECTS_REFETCH_INTERVAL_MS: 60_000,
     usePinnedConversations: () => {
       const idSet = new Set(pinnedIdsRef.current);
       return {
@@ -304,6 +309,8 @@ function renderSidebar(
   extensions: ExtensionCatalogItem[] = [],
   onClose = vi.fn(),
   config: SidebarConfig = sidebarConfig,
+  // Around the whole tree, as AppShell's providers are around the real sidebar.
+  wrapper?: ComponentType<{ children: ReactNode }>,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let currentOpen = open;
@@ -322,7 +329,8 @@ function renderSidebar(
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const result = render(tree());
+  onTestFinished(() => qc.clear());
+  const result = render(tree(), { wrapper });
   // Re-render the same tree, as a query does when the hook mocks return new data.
   return {
     ...result,
@@ -336,18 +344,43 @@ function renderSidebar(
   };
 }
 
-// Session scope lives in the Sessions heading's filter menu; pick an option to
-// switch the slice the list shows (the default filter is "All sessions").
+// A session on screen with Pull Requests v2's tabs sidebar, whose chat shows no PR link.
+function OnScreenSession({
+  id,
+  showPullRequests,
+  children,
+}: {
+  id: string;
+  showPullRequests: () => void;
+  children: ReactNode;
+}) {
+  const value = useMemo(
+    () =>
+      ({
+        conversationId: id,
+        showPullRequests,
+        showsPullRequestTabs: true,
+        openGithubTab: () => {},
+      }) as unknown as NonNullable<ContextType<typeof FileViewerContext>>,
+    [id, showPullRequests],
+  );
+  return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
+}
+
+// Owner and Archived live in the sidebar's filter menu; the default owner is Me.
 function selectSessionFilter(value: "all" | "mine" | "shared" | "archived") {
   fireEvent.pointerDown(screen.getByTestId("session-filter"), {
     button: 0,
     ctrlKey: false,
     pointerType: "mouse",
   });
-  // With sidebar_grouping_ui on, the Display options sit in a submenu.
-  const displayMenu = screen.queryByTestId("session-display-menu");
-  if (displayMenu) fireEvent.keyDown(displayMenu, { key: "ArrowRight" });
-  fireEvent.click(screen.getByTestId(`session-filter-${value}`));
+  const openSubmenu = (id: string) =>
+    fireEvent.keyDown(screen.getByTestId(id), { key: "ArrowRight" });
+  const archived = screen.getByTestId("session-filter-archived");
+  if ((archived.getAttribute("aria-checked") === "true") !== (value === "archived"))
+    fireEvent.click(archived);
+  openSubmenu("session-display-menu");
+  chooseSidebarOwners(value === "archived" ? "all" : value);
 }
 
 /** Show only sessions others shared with the viewer. */
@@ -508,6 +541,246 @@ describe("Sidebar scroll divider", () => {
 });
 
 describe("Sidebar session list", () => {
+  it("keeps role avatars consistent with the chat across renames, refusals and Factory off", async () => {
+    const projectId = "0123456789abcdef0123456789abcdef";
+    const roleId = "11111111111111111111111111111111";
+    const roleLabels = { "omnigent.project_identity_id": roleId };
+    const role = conv("review_session", "codex-native-ui", {
+      title: "Review work",
+      project_id: projectId,
+      labels: roleLabels,
+    });
+    const lead = conv("lead_session", "claude-native-ui", {
+      project_id: projectId,
+      labels: { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+    });
+    const ordinary = conv("ordinary_session", "codex-native-ui", { project_id: projectId });
+    const personal = conv("personal_session", "codex-native-ui", { labels: roleLabels });
+    mockConversations([role, lead, ordinary, personal]);
+    let roleName = "Reviewer";
+    let projectEnabled = true;
+    let unavailable = false;
+    let refused: "factory" | "identities" | null = null;
+    const requests: string[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.origin)
+        .pathname;
+      if (path.startsWith(`/v1/projects/${projectId}/`)) {
+        requests.push(path);
+        if (refused && path.endsWith(`/${refused}`)) {
+          return Response.json({ detail: "Forbidden" }, { status: 403 });
+        }
+        if (unavailable) return Response.json({ detail: "Unavailable" }, { status: 500 });
+        if (path.endsWith("/factory")) {
+          return Response.json({ enabled: projectEnabled, permission_level: 4 });
+        }
+        if (path.endsWith("/identities")) {
+          return Response.json({
+            data: [
+              { id: roleId, name: roleName, active_session_id: "new_review_session" },
+              { id: "orchestrator", name: "Lead", active_session_id: lead.id },
+            ],
+            next_cursor: null,
+          });
+        }
+        throw new Error(`Unexpected project request: ${path}`);
+      }
+      return originalFetch(input, init);
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    const enabledInfo = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const sidebar = renderSidebar(true, "/", undefined, enabledInfo);
+    const row = (title: string) => screen.getByText(title).closest("li")!;
+    const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
+    expect(within(row(lead.id)).getByTestId("factory-avatar")).toHaveTextContent("L");
+    for (const session of [ordinary, personal]) {
+      expect(within(row(session.id)).queryByTestId("factory-avatar")).not.toBeInTheDocument();
+    }
+    sidebar.queryClient.setQueryData<Partial<Session>>(["session", role.id], {
+      id: role.id,
+      projectId,
+      labels: roleLabels,
+      agentName: "codex-native-ui",
+      harness: "codex-native",
+    });
+    const { conversationId, loadingConversation } = useChatStore.getState();
+    onTestFinished(() => useChatStore.setState({ conversationId, loadingConversation }));
+    useChatStore.setState({ conversationId: role.id, loadingConversation: true });
+    const transcriptProps: TranscriptProps = {
+      setConversationEl: vi.fn(),
+      containerEl: null,
+      scroller: null,
+      setScroller: vi.fn(),
+      sendScrollNonce: 0,
+      hasMoreHistory: false,
+      loadingMoreHistory: false,
+      isMobileViewport: false,
+      showsWorking: false,
+      agentsError: null,
+      sandboxLaunching: false,
+      spacerMeasureRef: { current: null },
+    };
+    const chatTree = (info: ServerInfo, hasMoreHistory = false) => (
+      <QueryClientProvider client={sidebar.queryClient}>
+        <CapabilitiesProvider info={info}>
+          <TooltipProvider>
+            <MemoryRouter>
+              <Transcript {...transcriptProps} hasMoreHistory={hasMoreHistory} />
+            </MemoryRouter>
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+    const chat = render(chatTree(enabledInfo));
+    expect(screen.queryByRole("img", { name: "Reviewer agent" })).not.toBeInTheDocument();
+    chat.rerender(chatTree(enabledInfo, true));
+    act(() => useChatStore.setState({ loadingConversation: false }));
+    expect(screen.queryByRole("img", { name: "Reviewer agent" })).not.toBeInTheDocument();
+    chat.rerender(chatTree(enabledInfo));
+    const chatAvatar = within(screen.getByRole("img", { name: "Reviewer agent" })).getByTestId(
+      "factory-avatar",
+    );
+    const color = rowAvatar().querySelector("[data-slot=avatar-fallback]")!.getAttribute("style");
+    expect(chatAvatar.querySelector("[data-slot=avatar-fallback]")).toHaveAttribute("style", color);
+    expect(
+      screen.getByRole("img", { name: "Reviewer agent" }).querySelector("[data-harness-icon]"),
+    ).toHaveAttribute("data-harness-icon", "codex");
+    expect(requests.filter((path) => path.endsWith("/identities"))).toHaveLength(1);
+
+    roleName = "Code Reviewer";
+    await act(() =>
+      sidebar.queryClient.invalidateQueries({ queryKey: factoryKeys.identities(projectId) }),
+    );
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+    expect(rowAvatar().querySelector("[data-slot=avatar-fallback]")).toHaveAttribute(
+      "style",
+      color,
+    );
+    expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+
+    unavailable = true;
+    await act(() => sidebar.queryClient.invalidateQueries({ queryKey: ["factory", projectId] }));
+    expect(rowAvatar()).toHaveTextContent("CR");
+    expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+    unavailable = false;
+
+    projectEnabled = false;
+    await act(() =>
+      sidebar.queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
+    );
+    await waitFor(() => expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0));
+    projectEnabled = true;
+    await act(() =>
+      sidebar.queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
+    );
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+
+    chat.rerender(chatTree({ ...enabledInfo, factory_available: false }));
+    expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+    chat.rerender(chatTree(enabledInfo));
+    async function assertRefusalRecovery(endpoint: "factory" | "identities") {
+      const queryKey =
+        endpoint === "factory"
+          ? factoryKeys.settings(projectId)
+          : factoryKeys.identities(projectId);
+      refused = endpoint;
+      await act(() => sidebar.queryClient.invalidateQueries({ queryKey, exact: true }));
+      await waitFor(() => expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0));
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      refused = null;
+      unavailable = true;
+      await act(async () => {
+        await sidebar.queryClient.invalidateQueries({ queryKey, exact: true });
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      chat.rerender(<div />);
+      mockConversations([ordinary, personal]);
+      sidebar.refresh();
+      mockConversations([role, lead, ordinary, personal]);
+      sidebar.refresh();
+      chat.rerender(chatTree(enabledInfo));
+      await act(async () => {
+        await sidebar.queryClient.invalidateQueries({ queryKey, exact: true });
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      await act(async () => {
+        sidebar.queryClient.setQueryData(queryKey, (cached: unknown) => cached);
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      unavailable = false;
+      await act(() => sidebar.queryClient.invalidateQueries({ queryKey, exact: true }));
+      await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+      expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+    }
+    await assertRefusalRecovery("factory");
+    await assertRefusalRecovery("identities");
+
+    const rulesKey = [...factoryKeys.identities(projectId), "rules"] as const;
+    const readRulesIdentities = () =>
+      sidebar.queryClient.fetchInfiniteQuery({
+        queryKey: rulesKey,
+        queryFn: ({ pageParam, signal }) => listIdentities(projectId, { after: pageParam, signal }),
+        initialPageParam: null as string | null,
+        getNextPageParam: (page: Awaited<ReturnType<typeof listIdentities>>) => page.next_cursor,
+        retry: false,
+        staleTime: 0,
+      });
+    refused = "identities";
+    await act(async () => {
+      await expect(readRulesIdentities()).rejects.toMatchObject({ status: 403 });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+    refused = null;
+    unavailable = true;
+    await act(async () => {
+      await expect(readRulesIdentities()).rejects.toMatchObject({ status: 500 });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    unavailable = false;
+    await act(() => readRulesIdentities());
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+    expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+    sidebar.unmount();
+    chat.unmount();
+
+    mockConversations([ordinary, personal]);
+    requests.length = 0;
+    const ordinarySidebar = renderSidebar(true, "/", undefined, enabledInfo);
+    await act(async () => {});
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+    ordinarySidebar.unmount();
+
+    mockConversations([role, lead, ordinary, personal]);
+    requests.length = 0;
+    renderSidebar(true, "/", undefined, { ...enabledInfo, factory_available: false });
+    await act(async () => {});
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+  });
+
   it("does not mark sessions shared with the viewer, in the list or under Pinned", () => {
     mockConversations([
       conv("shared_running", "Claude Code", { owner: "other@example.com", status: "running" }),
@@ -629,7 +902,7 @@ describe("Sidebar session list", () => {
 
           const link = screen.getByRole("link", { name: id });
           if (pinned) fireEvent.focus(link);
-          else fireEvent.pointerMove(link, { pointerType: "mouse" });
+          else fireEvent.pointerEnter(link, { pointerType: "mouse" });
           const content = await screen.findByTestId(
             pinned ? "pinned-project-flyout" : "session-tooltip-content",
           );
@@ -904,29 +1177,49 @@ describe("Sidebar session list", () => {
     expect(slot).not.toHaveClass("w-6");
   });
 
-  it("offers the four display filters and defaults to My sessions", () => {
-    mockConversations(THREE_TYPE_CONVERSATIONS);
-    renderSidebar();
-
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    expect(screen.getByText("Display")).toBeInTheDocument();
-    for (const value of ["all", "mine", "shared", "archived"]) {
-      expect(screen.getByTestId(`session-filter-${value}`)).toBeInTheDocument();
-    }
-    // Radio semantics: exactly one option is checked, and it's "My sessions".
-    expect(screen.getByTestId("session-filter-mine")).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByTestId("session-filter-all")).toHaveAttribute("aria-checked", "false");
-  });
+  it.each([false, true])(
+    "offers Owner checkboxes and defaults to Me (local frontend: %s)",
+    (local) => {
+      isServerLocalMock.mockReturnValue(local);
+      mockConversations([
+        conv("conv_mine", "Claude Code"),
+        conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+      ]);
+      renderSidebar();
+      fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+      fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+      expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+      expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
+      // A local frontend can proxy a sharing backend; its normal menu must reach both owners.
+      fireEvent.click(screen.getByTestId("session-owner-shared"));
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.getByText("conv_mine")).toBeInTheDocument();
+      expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    },
+  );
 
   it("keeps the picked filter across a remount", () => {
+    localStorage.clear();
     mockConversations([
       conv("conv_mine", "Claude Code"),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
     ]);
+    renderSidebar();
+
+    // Archiving from the default Me view preserves the owner scope after remount.
+    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+    fireEvent.click(screen.getByTestId("session-filter-archived"));
+    cleanup();
+    renderSidebar();
+    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+    expect(screen.getByTestId("session-filter-archived")).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
+
+    cleanup();
+    localStorage.clear();
     renderSidebar();
 
     // Pick a non-default slice (default is "mine") so the remount below proves
@@ -946,7 +1239,8 @@ describe("Sidebar session list", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    expect(screen.getByTestId("session-filter-shared")).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "true");
   });
 
   it("withholds the conversation list until identity is ready", () => {
@@ -1008,18 +1302,20 @@ describe("Sidebar session list", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    expect(screen.getByTestId("session-filter-mine")).toHaveAttribute("aria-checked", "true");
-    expect(screen.queryByTestId("session-filter-shared")).toBeNull();
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByTestId("session-owner-shared")).toBeNull();
   });
 
   it("drops a persisted Shared filter on a single-user server", () => {
-    // "Shared with me" isn't in the menu on a loopback-only server, so honoring
-    // a value stored against a multi-user one would scope the list to a slice
-    // the viewer has no option to leave.
+    // A backend without sharing drops a saved Others-only scope.
     localStorage.setItem("omnigent:session-filter", "shared");
     isServerLocalMock.mockReturnValue(true);
     mockConversations([conv("conv_mine", "Claude Code")]);
-    renderSidebar();
+    renderSidebar(true, "/", undefined, undefined, [], undefined, {
+      ...sidebarConfig,
+      sharedAvailable: false,
+    });
 
     expect(screen.getByText("conv_mine")).toBeInTheDocument();
     fireEvent.pointerDown(screen.getByTestId("session-filter"), {
@@ -1027,8 +1323,9 @@ describe("Sidebar session list", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    expect(screen.getByTestId("session-filter-mine")).toHaveAttribute("aria-checked", "true");
-    expect(screen.queryByTestId("session-filter-shared")).toBeNull();
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByTestId("session-owner-shared")).toBeNull();
   });
 
   it("shows archived sessions only under the Archived filter", () => {
@@ -1048,14 +1345,22 @@ describe("Sidebar session list", () => {
     expect(screen.queryByText("conv_live")).toBeNull();
   });
 
-  it("re-scopes the list across every filter, in both directions", () => {
-    // One fixture spanning all three states the filters slice on, cycled through
-    // each option (and back) so a filter that leaks rows — or strands them after
-    // a previous selection — fails here rather than only in one direction.
+  it("re-scopes the list across Owner and Archived combinations, in both directions", () => {
     mockConversations([
-      conv("conv_owned", "Claude Code"),
-      conv("conv_from_other", "Claude Code", { owner: "other@example.com" }),
-      conv("conv_archived", "Claude Code", { archived: true }),
+      conv("conv_owned", "Claude Code", { permission_level: 4 }),
+      conv("conv_from_other", "Claude Code", {
+        owner: "other@example.test",
+        permission_level: 1,
+      }),
+      conv("conv_archived", "Claude Code", {
+        permission_level: 4,
+        archived: true,
+      }),
+      conv("conv_archived_other", "Claude Code", {
+        owner: "other@example.test",
+        permission_level: 1,
+        archived: true,
+      }),
     ]);
     renderSidebar();
 
@@ -1063,27 +1368,52 @@ describe("Sidebar session list", () => {
       owned: screen.queryByText("conv_owned") !== null,
       shared: screen.queryByText("conv_from_other") !== null,
       archived: screen.queryByText("conv_archived") !== null,
+      sharedArchived: screen.queryByText("conv_archived_other") !== null,
     });
 
-    // Default: the viewer's own sessions only ("My sessions").
-    expect(visible()).toEqual({ owned: true, shared: false, archived: false });
+    expect(visible()).toEqual({
+      owned: true,
+      shared: false,
+      archived: false,
+      sharedArchived: false,
+    });
 
-    selectSessionFilter("all");
-    expect(visible()).toEqual({ owned: true, shared: true, archived: false });
-
-    selectSessionFilter("shared");
-    expect(visible()).toEqual({ owned: false, shared: true, archived: false });
-
-    selectSessionFilter("archived");
-    expect(visible()).toEqual({ owned: false, shared: false, archived: true });
-
-    // Back to My sessions: leaving Archived restores the viewer's own rows.
-    selectSessionFilter("mine");
-    expect(visible()).toEqual({ owned: true, shared: false, archived: false });
-
-    // And Archived is still reachable a second time (state isn't one-shot).
-    selectSessionFilter("archived");
-    expect(visible()).toEqual({ owned: false, shared: false, archived: true });
+    for (const owner of ["all", "shared", "none", "mine"] as const) {
+      fireEvent.pointerDown(screen.getByTestId("session-filter"), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+      chooseSidebarOwners(owner);
+      const mine = owner === "all" || owner === "mine";
+      const shared = owner === "all" || owner === "shared";
+      for (const archived of [false, true, false]) {
+        fireEvent.pointerDown(screen.getByTestId("session-filter"), {
+          button: 0,
+          ctrlKey: false,
+        });
+        const archiveOption = screen.getByTestId("session-filter-archived");
+        if ((archiveOption.getAttribute("aria-checked") === "true") !== archived)
+          fireEvent.click(archiveOption);
+        fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+        expect(screen.getByTestId("session-owner-mine")).toHaveAttribute(
+          "aria-checked",
+          String(mine),
+        );
+        expect(screen.getByTestId("session-owner-shared")).toHaveAttribute(
+          "aria-checked",
+          String(shared),
+        );
+        fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+        fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+        expect(visible()).toEqual({
+          owned: mine && !archived,
+          shared: shared && !archived,
+          archived: mine && archived,
+          sharedArchived: shared && archived,
+        });
+      }
+    }
   });
 
   it("keeps the filter menu reachable when the chosen filter matches nothing", () => {
@@ -1772,7 +2102,7 @@ describe("Sidebar session list", () => {
     const row = screen.getByRole("link", { name: title });
     expect(row).not.toHaveAttribute("title");
 
-    fireEvent.pointerMove(row, { pointerType: "mouse" });
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
     await waitFor(() => {
       const tooltip = screen.getByTestId("session-tooltip-content");
       expect(tooltip).toHaveTextContent(title);
@@ -1823,7 +2153,7 @@ describe("Sidebar session list", () => {
     const row = screen.getByText("Worktree session").closest("a")!;
     expect(within(row).queryByText(branch)).toBeNull();
 
-    fireEvent.pointerMove(row, { pointerType: "mouse" });
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
     await waitFor(() => {
       expect(screen.getAllByTestId("session-tooltip-branch")[0]).toHaveTextContent(branch);
     });
@@ -1876,7 +2206,7 @@ describe("Sidebar session list", () => {
     mockConversations([conv("conv_location", "Codex", { host_id: hostId })]);
     renderSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_location" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_location" }), {
       pointerType: "mouse",
     });
 
@@ -2195,7 +2525,7 @@ describe("Sidebar failed session indicator", () => {
         state,
       );
       if (pinned) fireEvent.focus(row);
-      else fireEvent.pointerMove(row, { pointerType: "mouse" });
+      else fireEvent.pointerEnter(row, { pointerType: "mouse" });
       return screen.findByTestId(pinned ? "pinned-project-flyout" : "session-tooltip-content");
     }
 
@@ -2682,7 +3012,7 @@ describe("Sidebar sections", () => {
     ]);
     renderSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: /conv_parent/ }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: /conv_parent/ }), {
       pointerType: "mouse",
     });
     expect(await screen.findByTestId("session-tooltip-family")).toHaveTextContent(
@@ -2691,7 +3021,7 @@ describe("Sidebar sections", () => {
     cleanup();
 
     renderSidebar();
-    fireEvent.pointerMove(screen.getByRole("link", { name: /conv_nested_a/ }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: /conv_nested_a/ }), {
       pointerType: "mouse",
     });
     expect(await screen.findByTestId("session-tooltip-family")).toHaveTextContent(
@@ -2784,24 +3114,26 @@ describe("Sidebar tabs", () => {
     expect(screen.queryByText("conv_shared")).toBeNull();
   });
 
-  it("drops the Shared filter option on a single-user (local) server", () => {
-    // A loopback-only server can't share sessions, so that one option is
-    // meaningless there. The rest of the menu keeps working.
+  it("drops the Shared filter option on a backend without sharing", () => {
+    // A backend without sharing omits Others while retaining the archive control.
     isServerLocalMock.mockReturnValue(true);
     mockConversations([
       conv("conv_mine", "Claude Code"),
       conv("conv_done", "Claude Code", { archived: true }),
     ]);
-    renderSidebar();
+    renderSidebar(true, "/", undefined, undefined, [], undefined, {
+      ...sidebarConfig,
+      sharedAvailable: false,
+    });
 
     fireEvent.pointerDown(screen.getByTestId("session-filter"), {
       button: 0,
       ctrlKey: false,
       pointerType: "mouse",
     });
-    expect(screen.queryByTestId("session-filter-shared")).toBeNull();
-    expect(screen.getByTestId("session-filter-all")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("session-filter-archived"));
+    expect(screen.queryByTestId("session-owner-shared")).toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    selectSessionFilter("archived");
 
     // Picking a filter still re-scopes the list here — the local-server case
     // must not pin the scope and swallow the choice.
@@ -2843,22 +3175,74 @@ describe("Sidebar tabs", () => {
     expect(within(archivedPinned).getByText("conv_shared")).toBeInTheDocument();
   });
 
-  it("hides the Projects section on the Shared tab", () => {
-    // Folders only hold the viewer's own sessions, so they have nothing to show
-    // among sessions shared with the viewer.
-    projectsMock.push("Alpha");
-    mockConversations([
-      conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
-      conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
-    ]);
-    renderSidebar();
-    expect(screen.getByText("Projects")).toBeInTheDocument();
+  it.each([503, 403])(
+    "keeps cached shared projects only for retryable paging failures on Others (HTTP %i)",
+    async (failureStatus) => {
+      projectsMock.push("Alpha");
+      mockConversations([
+        conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
+        conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+      ]);
+      const first = { id: "a".repeat(32), name: "Shared planning" };
+      const second = { id: "b".repeat(32), name: "Shared delivery" };
+      let failedPage: string | null | undefined = null;
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+        if (url.pathname !== "/v1/factory/shared-projects") return originalFetch(input, init);
+        const cursor = url.searchParams.get("after");
+        if (cursor === failedPage)
+          return Response.json({ detail: "Unavailable" }, { status: failureStatus });
+        return Response.json({
+          object: "list",
+          data: cursor === null ? [first] : [second],
+          next_cursor: cursor === null ? "next-projects" : null,
+        });
+      });
+      onTestFinished(() => {
+        vi.stubGlobal("fetch", originalFetch);
+      });
+      renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, factory_available: true });
+      expect(screen.getByText("Projects")).toBeInTheDocument();
 
-    showSharedTab();
-    expect(screen.queryByText("Projects")).toBeNull();
-    expect(screen.queryByText("Alpha")).toBeNull();
-    expect(screen.getByText("conv_shared")).toBeInTheDocument();
-  });
+      showSharedTab();
+      expect(screen.getByText("Projects")).toBeInTheDocument();
+      expect(screen.queryByText("Alpha")).toBeNull();
+      expect(screen.getByText("conv_shared")).toBeInTheDocument();
+      const initialRetry = await screen.findByRole("button", { name: "Retry shared projects" });
+      failedPage = undefined;
+      fireEvent.click(initialRetry);
+      const firstLink = await screen.findByTitle(`Shared project: ${first.name}`);
+      expect(firstLink).toHaveAttribute(
+        "href",
+        `/projects/Shared%20planning?projectId=${first.id}`,
+      );
+      failedPage = "next-projects";
+      fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+      const retry = await screen.findByRole("button", { name: "Retry shared projects" });
+      if (failureStatus === 503) {
+        expect(screen.getByTitle(`Shared project: ${first.name}`)).toHaveAttribute(
+          "href",
+          `/projects/Shared%20planning?projectId=${first.id}`,
+        );
+      } else {
+        expect(screen.queryByTitle(`Shared project: ${first.name}`)).toBeNull();
+      }
+      failedPage = undefined;
+      fireEvent.click(retry);
+      await screen.findByTitle(`Shared project: ${first.name}`);
+      fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+      expect(await screen.findByTitle(`Shared project: ${second.name}`)).toHaveAttribute(
+        "href",
+        `/projects/Shared%20delivery?projectId=${second.id}`,
+      );
+      expect(screen.getByTitle(`Shared project: ${first.name}`)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Show more projects" })).toBeNull();
+      selectSessionFilter("mine");
+      expect(screen.getByRole("button", { name: "Alpha" })).toBeInTheDocument();
+      expect(screen.queryByTitle(`Shared project: ${second.name}`)).toBeNull();
+    },
+  );
 
   it("keeps a shared session in the flat list on a project-name collision", () => {
     // Filing is owner-only (UNLIKE pins), so `projectGroups` membership is
@@ -4827,8 +5211,8 @@ describe("Sidebar collapsed marker", () => {
 
 it("caps Shared display independently of Mine while revealing cached rows", async () => {
   isServerLocalMock.mockReturnValue(false);
-  const owned = Array.from({ length: 40 }, (_, i) => conv(`owned-${i}`, "agent"));
-  const shared = Array.from({ length: 70 }, (_, i) =>
+  const owned = Array.from({ length: 4 }, (_, i) => conv(`owned-${i}`, "agent"));
+  const shared = Array.from({ length: 7 }, (_, i) =>
     conv(`shared-${i}`, "agent", {
       owner: "other@example.com",
       permission_level: 1,
@@ -4838,20 +5222,30 @@ it("caps Shared display independently of Mine while revealing cached rows", asyn
   mockConversations([...owned, ...shared]);
   renderSidebar(true, "/", undefined, undefined, [], vi.fn(), {
     ...sidebarConfig,
-    sharedDisplayPageSize: 30,
+    sharedDisplayPageSize: 3,
   });
   selectSessionFilter("mine");
-  expect(screen.getByText("owned-39", { exact: true })).toBeInTheDocument();
+  expect(screen.getByText("owned-3", { exact: true })).toBeInTheDocument();
+  expect(
+    within(screen.getByTestId("sidebar-conversation-list")).getAllByText(/^owned-/),
+  ).toHaveLength(owned.length);
   showSharedTab();
-  expect(screen.getByText("shared-29", { exact: true })).toBeInTheDocument();
-  expect(screen.queryByText("shared-30", { exact: true })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-  await waitFor(() => expect(screen.getByText("shared-59", { exact: true })).toBeInTheDocument());
-  expect(screen.queryByText("shared-60", { exact: true })).toBeNull();
+  expect(screen.getByText("shared-2", { exact: true })).toBeInTheDocument();
+  expect(screen.queryByText("shared-3", { exact: true })).toBeNull();
+  fireEvent.click(
+    within(screen.getByTestId("sidebar-conversation-list")).getByRole("button", {
+      name: "Load more",
+    }),
+  );
+  await waitFor(() => expect(screen.getByText("shared-5", { exact: true })).toBeInTheDocument());
+  expect(screen.queryByText("shared-6", { exact: true })).toBeNull();
   selectSessionFilter("mine");
-  expect(screen.getByText("owned-39", { exact: true })).toBeInTheDocument();
+  expect(screen.getByText("owned-3", { exact: true })).toBeInTheDocument();
+  expect(
+    within(screen.getByTestId("sidebar-conversation-list")).getAllByText(/^owned-/),
+  ).toHaveLength(owned.length);
   showSharedTab();
-  expect(screen.queryByText("shared-30", { exact: true })).toBeNull();
+  expect(screen.queryByText("shared-3", { exact: true })).toBeNull();
 });
 
 /** Render the sidebar with the sidebar_grouping_ui release flag on. */
@@ -5340,7 +5734,7 @@ describe("Sidebar view options", () => {
 
       fireEvent.click(within(menu).getByTestId("session-filter-menu-back"));
       expect(within(menu).queryByRole("menuitemradio")).toBeNull();
-      fireEvent.click(within(menu).getByTestId("session-show-menu"));
+      fireEvent.click(within(menu).getByTestId("session-property-visibility-menu"));
       fireEvent.click(within(menu).getByTestId("session-show-branch"));
       expect(within(menu).getByTestId("session-show-repo")).toBeInTheDocument();
 
@@ -5414,7 +5808,7 @@ describe("Sidebar view options", () => {
     const controls = () => within(row).getByTestId("quick-pin-conversation").closest(".absolute");
     expect(controls()).toHaveClass("top-1/2");
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     // Checkbox items keep the menu open, so all three toggle in one visit.
     fireEvent.click(screen.getByTestId("session-show-branch"));
     fireEvent.click(screen.getByTestId("session-show-environment"));
@@ -5474,7 +5868,7 @@ describe("Sidebar view options", () => {
     expect(meta("conv_plain")!.querySelector("svg")).toHaveClass("lucide-folder");
     expect(meta("conv_unfiled")).toBeNull();
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     fireEvent.click(screen.getByTestId("session-show-project"));
     expect(meta("conv_alpha")).toBeNull();
     expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).show).toEqual([]);
@@ -5490,7 +5884,7 @@ describe("Sidebar view options", () => {
     renderGroupingSidebar();
     expect(screen.queryByTestId("session-row-harness")).toBeNull();
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     fireEvent.click(screen.getByTestId("session-show-harness"));
 
     const claude = within(screen.getByText("conv_claude").closest("li")!);
@@ -5528,7 +5922,7 @@ describe("Sidebar view options", () => {
       useSessionWorktreesMock.mock.calls.every((args) => args.every((arg) => arg === null)),
     ).toBe(true);
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     fireEvent.click(screen.getByTestId("session-show-branch"));
     const row = within(screen.getByText("conv_workspace").closest("li")!);
     expect(row.getByTestId("session-row-meta")).toHaveTextContent(/^feature\/web$/);
@@ -5576,7 +5970,7 @@ describe("Sidebar view options", () => {
     expect(meta).not.toHaveTextContent("Build Mac");
   });
 
-  it("shows a managed-sandbox session's repo name from its label when Show → Repo is on", () => {
+  it("shows a managed-sandbox session's repo name from its label when Property visibility → Repo is on", () => {
     mockConversations([
       conv("conv_sandbox", "Codex", {
         status: "idle",
@@ -5586,7 +5980,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     fireEvent.click(screen.getByTestId("session-show-repo"));
 
     const sandbox = screen.getByText("conv_sandbox").closest("li")!;
@@ -5602,8 +5996,17 @@ describe("Sidebar view options", () => {
         object: "session.github.info",
         available: true,
         branch: "onboarding-flow",
+        // An older host sends no provider, which means GitHub.
         repo: { name_with_owner: "omnigent-ai/omnigent" },
-        pr: { number: 419, state: "OPEN", is_draft: true },
+        pr: {
+          number: 419,
+          state: "OPEN",
+          is_draft: true,
+          url: "https://github.com/omnigent-ai/omnigent/pull/419",
+          // Opened from a fork, so its branch lives there, not upstream.
+          head_ref: "onboarding-flow",
+          head_repository_url: "https://github.com/contributor/omnigent",
+        },
       },
     });
     mockConversations([
@@ -5617,7 +6020,7 @@ describe("Sidebar view options", () => {
     // Closed tooltips don't fetch: rows only ask for GitHub info once opened.
     expect(usePullRequestInfoMock).not.toHaveBeenCalled();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_gh" }), { pointerType: "mouse" });
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), { pointerType: "mouse" });
     await waitFor(() => {
       const tooltip = screen.getByTestId("session-tooltip-content");
       expect(within(tooltip).getByRole("img", { name: "Claude Code harness" })).toBeTruthy();
@@ -5628,7 +6031,156 @@ describe("Sidebar view options", () => {
       );
     });
     expect(usePullRequestInfoMock).toHaveBeenCalledWith("conv_gh");
+    // Each value links to its page on the code host, and the branch's name can be copied.
+    const tooltip = screen.getByTestId("session-tooltip-content");
+    expect(tooltip).not.toHaveAttribute("role");
+    expect(within(tooltip).getByRole("link", { name: "omnigent" })).toHaveAttribute(
+      "href",
+      "https://github.com/omnigent-ai/omnigent",
+    );
+    expect(within(tooltip).getByRole("link", { name: "#419" })).toHaveAttribute(
+      "href",
+      "https://github.com/omnigent-ai/omnigent/pull/419",
+    );
+    expect(within(tooltip).getByRole("link", { name: "onboarding-flow" })).toHaveAttribute(
+      "href",
+      "https://github.com/contributor/omnigent/tree/onboarding-flow",
+    );
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    onTestFinished(() => {
+      Reflect.deleteProperty(navigator, "clipboard");
+    });
+    fireEvent.click(within(tooltip).getByRole("button", { name: "Copy branch name" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("onboarding-flow"));
   });
+
+  it.each(["javascript:alert(1)", "/settings", "https:settings", "https:/settings"])(
+    "keeps the PR and branch plain for %s",
+    async (url) => {
+      usePullRequestInfoMock.mockReturnValue({
+        data: {
+          object: "session.github.info",
+          available: true,
+          branch: "onboarding-flow",
+          provider: "github",
+          repo: { name_with_owner: "omnigent-ai/omnigent" },
+          pr: {
+            number: 419,
+            state: "OPEN",
+            url,
+            head_ref: "onboarding-flow",
+            head_repository_url: url,
+          },
+        },
+      });
+      mockConversations([conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent" })]);
+      renderGroupingSidebar();
+
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
+        pointerType: "mouse",
+      });
+      const branchRow = await screen.findByTestId("session-tooltip-branch");
+      expect(branchRow).toHaveTextContent("onboarding-flow");
+      expect(within(branchRow).queryByRole("link")).toBeNull();
+      expect(within(screen.getByTestId("session-tooltip-pr")).queryByRole("link")).toBeNull();
+    },
+  );
+
+  it.each([
+    { row: "conv_gh", url: "https://github.com/omnigent-ai/omnigent/pull/419", inSidebar: true },
+    {
+      row: "conv_other",
+      url: "https://github.com/omnigent-ai/omnigent/pull/419",
+      inSidebar: false,
+    },
+    // Offline: only the server's stored PR, on an Enterprise host no live info names.
+    { row: "conv_gh", url: "https://ghe.example.com/acme/app/pull/7", inSidebar: true },
+    // The host answers that it can't read the checkout, naming no provider.
+    {
+      row: "conv_gh",
+      url: "https://ghe.example.com/acme/app/pull/7",
+      inSidebar: true,
+      unavailable: true,
+    },
+  ])(
+    "opens a card's PR in the sidebar only for the session on screen: $row, $url",
+    async ({ row, url, inSidebar, unavailable }) => {
+      const live = url.startsWith("https://github.com/");
+      usePullRequestInfoMock.mockReturnValue(
+        live
+          ? {
+              data: {
+                object: "session.github.info",
+                available: true,
+                provider: "github",
+                repo: { name_with_owner: "omnigent-ai/omnigent" },
+                pr: { number: 419, state: "OPEN", url },
+              },
+            }
+          : {
+              data: unavailable
+                ? { object: "session.github.info", available: false, provider: null }
+                : undefined,
+            },
+      );
+      const stored = live
+        ? {}
+        : {
+            pull_request: {
+              url,
+              provider: "github",
+              repository: "acme/app",
+              number: 7,
+              title: "Ship it",
+              state: "OPEN",
+              is_draft: false,
+            },
+          };
+      mockConversations([
+        conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent", ...stored }),
+        conv("conv_other", "Codex", { workspace: "/Users/me/omnigent", ...stored }),
+      ]);
+      const showPullRequests = vi.fn();
+      renderSidebar(
+        true,
+        "/",
+        undefined,
+        {
+          ...FALLBACK_SERVER_INFO,
+          features: {
+            ...FALLBACK_SERVER_INFO.features,
+            sidebar_grouping_ui: true,
+            workspace_sidebar_v2: true,
+            pull_requests_v2: true,
+            pull_request_open_in_omnigent: true,
+          },
+        },
+        [],
+        vi.fn(),
+        sidebarConfig,
+        ({ children }) => (
+          <OnScreenSession id="conv_gh" showPullRequests={showPullRequests}>
+            {children}
+          </OnScreenSession>
+        ),
+      );
+
+      fireEvent.pointerEnter(screen.getByRole("link", { name: row }), { pointerType: "mouse" });
+      const prLink = await screen.findByRole("link", { name: live ? "#419" : "#7" });
+      expect(within(screen.getByTestId("session-tooltip-repo")).getByRole("link")).toHaveAttribute(
+        "href",
+        live ? "https://github.com/omnigent-ai/omnigent" : "https://ghe.example.com/acme/app",
+      );
+      // A click the app doesn't take follows the link to the code host.
+      expect(fireEvent.click(prLink)).toBe(!inSidebar);
+      if (inSidebar) {
+        expect(showPullRequests).toHaveBeenCalledWith({ kind: "pull", url }, { classic: "stay" });
+      } else {
+        expect(showPullRequests).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it.each([
     {
@@ -5683,7 +6235,7 @@ describe("Sidebar view options", () => {
       ]);
       renderGroupingSidebar();
 
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_gh" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
         pointerType: "mouse",
       });
       const row = await screen.findByTestId("session-tooltip-pr");
@@ -5707,7 +6259,7 @@ describe("Sidebar view options", () => {
       mockConversations([conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent" })]);
       renderGroupingSidebar();
 
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_gh" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
         pointerType: "mouse",
       });
       expect(await screen.findByTestId("session-tooltip-pr")).toHaveTextContent(/^PR#419 · Open$/);
@@ -5721,6 +6273,7 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "OPEN",
       expected: "Merged",
+      branchLinked: false,
     },
     {
       storedNumber: 420,
@@ -5728,6 +6281,7 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "OPEN",
       expected: "Ready to merge",
+      branchLinked: true,
     },
     {
       storedNumber: 419,
@@ -5735,6 +6289,7 @@ describe("Sidebar view options", () => {
       storedDraft: true,
       liveState: "OPEN",
       expected: "Draft",
+      branchLinked: true,
     },
     {
       storedNumber: 419,
@@ -5742,22 +6297,26 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "CLOSED",
       expected: "Open",
+      branchLinked: true,
     },
   ])(
     "uses a newer stored lifecycle only for the same PR: $storedNumber",
-    async ({ storedNumber, storedState, storedDraft, liveState, expected }) => {
+    async ({ storedNumber, storedState, storedDraft, liveState, expected, branchLinked }) => {
       const now = Date.now();
       usePullRequestInfoMock.mockReturnValue({
         dataUpdatedAt: now - 10_000,
         data: {
           object: "session.github.info",
           available: true,
+          branch: "fix/x",
           pr: {
             url: "https://github.com/omnigent-ai/omnigent/pull/419",
             number: 419,
             state: liveState,
             is_draft: false,
             merge_state_status: "CLEAN",
+            head_ref: "fix/x",
+            head_repository_url: "https://github.com/omnigent-ai/omnigent",
           },
         },
       });
@@ -5777,12 +6336,22 @@ describe("Sidebar view options", () => {
       ]);
       renderGroupingSidebar();
 
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_gh" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
         pointerType: "mouse",
       });
       expect(await screen.findByTestId("session-tooltip-pr")).toHaveTextContent(
         `PR#419 · ${expected}`,
       );
+      // The branch links only while the lifecycle shown is open; a merged PR's may be deleted.
+      const branchLink = within(screen.getByTestId("session-tooltip-branch")).queryByRole("link");
+      if (branchLinked) {
+        expect(branchLink).toHaveAttribute(
+          "href",
+          "https://github.com/omnigent-ai/omnigent/tree/fix/x",
+        );
+      } else {
+        expect(branchLink).toBeNull();
+      }
     },
   );
 
@@ -5810,7 +6379,7 @@ describe("Sidebar view options", () => {
     mockConversations([conv("conv_assoc", "Codex", { workspace: "/Users/me/omnigent" })]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_assoc" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_assoc" }), {
       pointerType: "mouse",
     });
     await waitFor(() => {
@@ -5837,7 +6406,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_offline" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_offline" }), {
       pointerType: "mouse",
     });
     await waitFor(() => {
@@ -5864,7 +6433,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_stale" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_stale" }), {
       pointerType: "mouse",
     });
     await waitFor(() =>
@@ -5878,7 +6447,7 @@ describe("Sidebar view options", () => {
     mockConversations([conv("conv_bare", "Codex", { owner: null })]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_bare" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_bare" }), {
       pointerType: "mouse",
     });
     await screen.findByTestId("session-tooltip-content");
@@ -5894,7 +6463,7 @@ describe("Sidebar view options", () => {
       ]);
       renderGroupingSidebar();
 
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_mine" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_mine" }), {
         pointerType: "mouse",
       });
       await waitFor(() => {
@@ -5934,7 +6503,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_worker" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_worker" }), {
       pointerType: "mouse",
     });
     const tooltip = await screen.findByTestId("session-tooltip-content");
@@ -5959,7 +6528,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_worker" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_worker" }), {
       pointerType: "mouse",
     });
     expect(await screen.findByText("Another session")).toBeInTheDocument();
@@ -5985,14 +6554,14 @@ describe("Sidebar view options", () => {
     renderGroupingSidebar();
     const row = screen.getByRole("link", { name: "conv_worker" });
 
-    fireEvent.pointerMove(row, { pointerType: "mouse" });
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
     expect(await screen.findByText("Release manager")).toBeInTheDocument();
     fireEvent.keyDown(document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("session-tooltip-content")).toBeNull());
 
     // Access was revoked after the first opening; the cached title must not reappear.
     fireEvent.pointerLeave(row, { pointerType: "mouse" });
-    fireEvent.pointerMove(row, { pointerType: "mouse" });
+    fireEvent.pointerEnter(row, { pointerType: "mouse" });
     const creator = await screen.findByTestId("session-tooltip-creator");
     expect(creator).toHaveTextContent("Created by…");
     await act(async () => rejectRecheck(new sessionsApi.ApiError("Forbidden", 403, null)));
@@ -6024,7 +6593,7 @@ describe("Sidebar view options", () => {
 
       const link = screen.getByRole("link", { name: "conv_worker" });
       if (pinned) fireEvent.focus(link);
-      else fireEvent.pointerMove(link, { pointerType: "mouse" });
+      else fireEvent.pointerEnter(link, { pointerType: "mouse" });
       const card = await screen.findByTestId(
         pinned ? "pinned-project-flyout" : "session-tooltip-content",
       );
@@ -6085,19 +6654,19 @@ describe("sidebar_grouping_ui release flag", () => {
       expect(screen.queryByTestId("session-row-meta")).toBeNull();
       expect(screen.queryByTestId("session-row-updated")).toBeNull();
 
-      // The menu offers Display alone, as a flat list.
+      // Owner and Archived stay available without grouping controls.
       fireEvent.pointerDown(screen.getByTestId("session-filter"), {
         button: 0,
         ctrlKey: false,
         pointerType: "mouse",
       });
-      expect(screen.getByText("Display")).toBeInTheDocument();
+      expect(screen.getByText("Owner")).toBeInTheDocument();
       expect(screen.queryByTestId("session-grouping-menu")).toBeNull();
-      expect(screen.queryByTestId("session-show-menu")).toBeNull();
+      expect(screen.queryByTestId("session-property-visibility-menu")).toBeNull();
       fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 
       // The tooltip is the plain one: no harness, no GitHub lookup.
-      fireEvent.pointerMove(screen.getByRole("link", { name: "conv_mine" }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_mine" }), {
         pointerType: "mouse",
       });
       const tooltip = await screen.findByTestId("session-tooltip-content");
@@ -6260,7 +6829,7 @@ describe("sidebar_grouping_ui release flag", () => {
     // Shared carries the list controls (and the filter) while Projects is hidden.
     const shared = screen.getByRole("button", { name: "Shared with me" }).closest("section")!;
     expect(within(shared).getByTestId("sessions-new-session")).toBeInTheDocument();
-    expect(within(shared).getByTestId("session-filter")).toBeInTheDocument();
+    expect(screen.getByTestId("session-filter")).toBeInTheDocument();
     fireEvent.click(within(shared).getByRole("button", { name: "Select sessions" }));
     fireEvent.click(screen.getByRole("link", { name: /conv_shared/ }));
     expect(screen.getByText("1 selected")).toBeInTheDocument();

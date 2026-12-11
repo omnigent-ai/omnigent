@@ -208,6 +208,8 @@ input[type='text']:focus-visible { outline: 2px solid var(--focus); outline-offs
 .custom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
 .custom label { font-weight: 600; font-size: 13px; }
 .custom input { flex: 1; min-width: 200px; }
+.empty-custom { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.empty-custom label { flex-basis: 100%; }
 
 /* Building */
 .building { display: grid; grid-template-columns: minmax(0, 1fr) 180px; gap: 18px; align-items: center; padding: 18px 20px; background: var(--surface); border: 1px solid var(--accent); border-radius: 14px; }
@@ -347,6 +349,7 @@ ${SPACE_KIT_HELPERS}
   var seriesDocs = dict();
   var loaded = { ideas: false, story: false };
   var actionItems = [];
+  var actionsKnown = true;
   var seen = {};
   var pending = dict();
   var openSince = dict();
@@ -470,9 +473,11 @@ ${SPACE_KIT_HELPERS}
 
   function onActions(snapshot) {
     if (snapshot.status === 'loading') return;
+    var wasUnknown = !actionsKnown;
+    actionsKnown = true;
     var items = snapshot.items || [];
     var key = items.map(function (item) { return [item.id, item.status, item.summary || ''].join(':'); }).join('|');
-    if (key === seen.actions) return;
+    if (key === seen.actions && !wasUnknown) return;
     seen.actions = key;
     actionItems = items;
     schedule();
@@ -782,11 +787,12 @@ ${SPACE_KIT_HELPERS}
     var empty = ready && !value && !found && !(build.open || build.undelivered);
     $('empty').hidden = !empty;
     $('content').hidden = !value;
-    // A built story is the whole page; the guide is for choosing and making one.
-    $('guide').hidden = Boolean(value) && !value.example;
+    // A built story is the whole page; the guide is for choosing and making one, so it waits for the
+    // records to say there is no story yet.
+    $('guide').hidden = !ready || (Boolean(value) && !value.example);
     $('guide').open = $('guide').open || empty;
     renderHeader(value, refresh);
-    renderFindStatus(found, find, empty);
+    renderFindStatus(found, find, empty, build);
     renderBuilding(build, value);
     renderRun(refresh, build);
     if (!viewDirty) return;
@@ -812,9 +818,9 @@ ${SPACE_KIT_HELPERS}
     var button = $('refresh');
     button.hidden = !value || !canAct || Boolean(value.example);
     var refreshStarting = refresh.undelivered && sessionStarting();
-    button.disabled = (refresh.open && !refresh.undelivered) || refreshStarting;
-    button.toggleAttribute('aria-busy', refreshStarting);
-    button.textContent = refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
+    button.disabled = !actionsKnown || (refresh.open && !refresh.undelivered) || refreshStarting;
+    button.toggleAttribute('aria-busy', !actionsKnown || refreshStarting);
+    button.textContent = !actionsKnown ? 'Checking…' : refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
   }
 
   function stages(listId, now) {
@@ -825,17 +831,21 @@ ${SPACE_KIT_HELPERS}
   }
 
   // Finding ideas: under the empty state's button before there are any, on the ideas box after.
-  function renderFindStatus(found, find, empty) {
+  function renderFindStatus(found, find, empty, build) {
     [$('find-empty'), $('find')].forEach(function (button) {
       var findStarting = find.undelivered && sessionStarting();
-      button.disabled = !canAct || (find.open && !find.undelivered) || findStarting;
-      button.toggleAttribute('aria-busy', findStarting);
-      button.textContent = find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
+      button.disabled = !canAct || !actionsKnown || (find.open && !find.undelivered) || findStarting;
+      button.toggleAttribute('aria-busy', !actionsKnown || findStarting);
+      button.textContent = !actionsKnown ? 'Checking…' : find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
     });
+    var buildBusy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    $('empty-custom').hidden = !canAct;
+    $('empty-custom-go').disabled = !canAct || buildBusy;
     // Once a story is built the page is that story: another story is a new space.
     var built = Boolean(story() && !story().example);
-    $('find').hidden = !canAct || !found || built;
-    $('window-label').hidden = !canAct || built;
+    var unread = !(loaded.ideas && loaded.story);
+    $('find').hidden = !canAct || !found || built || unread;
+    $('window-label').hidden = !canAct || built || unread;
     var line = find.text ? find.text + (find.working && find.since ? ' ' + elapsed(find.since) + ' · usually 1 to 3 minutes' : '') : '';
     $('empty-run').textContent = empty ? line : '';
     $('progress').hidden = !(empty && find.working);
@@ -935,11 +945,12 @@ ${SPACE_KIT_HELPERS}
   function renderIdeas(found, value, build) {
     var box = $('ideas');
     var wasHidden = box.hidden;
-    box.hidden = !found || Boolean(value && !value.example);
+    // Until the story record is read, the ideas may belong to a story already built.
+    box.hidden = !(loaded.ideas && loaded.story) || !found || Boolean(value && !value.example);
     if (box.hidden) return;
     if (wasHidden) box.open = !value;
     var list = ideaList();
-    var busy = (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    var busy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
     var note = [];
     if (found.example) note.push('Example ideas.');
     else if (found.scanned_at) note.push('From ' + (found.sessions_read || 0) + ' sessions in the last ' + found.window_days + ' days, ' + ago(found.scanned_at) + '.');
@@ -1025,6 +1036,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load the story: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!loaded[name] && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var key = stamp(snapshot.items);
     if (loaded[name] && key === seen[name]) return;
     seen[name] = key;
@@ -1060,17 +1073,21 @@ ${SPACE_KIT_HELPERS}
     // Not a form: the sandboxed frame may not submit forms, so Chrome would drop the submission.
     // The text stays until the request is sent, so a failed one can be sent again; text typed
     // since then is kept.
-    function submitCustom() {
-      if ($('custom-go').disabled) return;
-      var submitted = $('custom-text').value;
-      buildCustom(submitted).then(function (sent) {
-        if (sent && $('custom-text').value === submitted) $('custom-text').value = '';
+    function bindCustomInput(inputId, buttonId) {
+      function submit() {
+        if ($(buttonId).disabled) return;
+        var submitted = $(inputId).value;
+        buildCustom(submitted).then(function (sent) {
+          if (sent && $(inputId).value === submitted) $(inputId).value = '';
+        });
+      }
+      $(buttonId).addEventListener('click', submit);
+      $(inputId).addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submit(); }
       });
     }
-    $('custom-go').addEventListener('click', submitCustom);
-    $('custom-text').addEventListener('keydown', function (event) {
-      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitCustom(); }
-    });
+    bindCustomInput('empty-custom-text', 'empty-custom-go');
+    bindCustomInput('custom-text', 'custom-go');
     if (window.ResizeObserver) {
       new ResizeObserver(function () {
         var width = Math.round($('view').clientWidth || 0);
@@ -1094,7 +1111,10 @@ ${SPACE_KIT_HELPERS}
       collections.story.watch(function (snapshot) { onSnapshot('story', snapshot); }, { intervalMs: 4000, limit: 5 });
       watchEveryPage(collections.series, onSeries, { intervalMs: 6000, limit: 50 });
       collections.layout.watch(function (snapshot) { onSnapshot('layout', snapshot); }, { intervalMs: 8000, limit: 5 });
-      if (canAct && typeof client.agent.watch === 'function') client.agent.watch(onActions, { intervalMs: 3000 });
+      if (canAct && typeof client.agent.watch === 'function') {
+        actionsKnown = false;
+        client.agent.watch(onActions, { intervalMs: 3000 });
+      }
       schedule();
     }, function (error) {
       $('loading').hidden = true;
@@ -1139,7 +1159,7 @@ const KIT_BODY = `
       <div class="meta" id="meta" hidden></div>
     </div>
     <div class="toolbar">
-      <label class="window" id="window-label">Look back
+      <label class="window" id="window-label" hidden>Look back
         <select id="window" aria-label="Days of sessions to read">
           <option value="3">3 days</option>
           <option value="7" selected>7 days</option>
@@ -1160,14 +1180,19 @@ const KIT_BODY = `
   <section id="empty" class="empty" hidden>
     <div>
       <h2>Find the story in your data work</h2>
-      <p>Your space session reads the sessions you worked in recently for data work: the tables you queried, the metrics you checked, the analyses you ran. Then it suggests a few stories worth telling.</p>
-      <p>Pick one, or describe your own. It gathers the data, writes the story with annotated charts, and designs this page for it, so your story looks like no one else’s.</p>
+      <p>Your space session can read the sessions you worked in recently for data work and suggest stories worth telling, or you can describe the story you already have in mind.</p>
+      <p>Either way, it gathers the data, writes the story with annotated charts, and designs this page for it, so your story looks like no one else’s.</p>
       <button type="button" id="find-empty" class="primary" data-omnigent-requires="action">Find stories in my work</button>
       <ol id="progress" class="progress" hidden>
         <li>Reading your recent sessions for data work</li>
         <li>Writing story ideas</li>
       </ol>
       <p id="empty-run" class="status"></p>
+      <div id="empty-custom" class="custom empty-custom" hidden>
+        <label for="empty-custom-text">Already know your story? Describe it directly</label>
+        <input type="text" id="empty-custom-text" maxlength="500" placeholder="For example: weekly active users by plan since September">
+        <button type="button" id="empty-custom-go" class="quiet" data-omnigent-requires="action">Build story</button>
+      </div>
     </div>
     ${STORY_ART}
   </section>
@@ -1207,7 +1232,7 @@ const KIT_BODY = `
   </section>
 
   <section>
-    <details id="guide" class="guide">
+    <details id="guide" class="guide" hidden>
       <summary>How this works, and how to make it yours</summary>
       <div class="guide-grid">
         <div>
@@ -1325,7 +1350,7 @@ export const DATA_STORY_GUIDE = [
   "",
   "## Building a story",
   "",
-  "Build this story requests `build_story` with `idea_id` (and `title`); Something else sends `request`, the viewer's own words, instead. A build takes several minutes; the page shows its stages meanwhile.",
+  "Build this story requests `build_story` with `idea_id` (and `title`); describing a story directly from the empty state or Something else sends `request`, the viewer's own words, instead (without needing an `ideas` scan first). A build takes several minutes; the page shows its stages meanwhile.",
   "",
   "1. Gather the data with your own tools: run the queries the sessions ran, or read the files and tables they used. The page's CSP blocks network requests, so everything it shows comes from records. Every number must come from data you read or a result a session shows; never invent or extrapolate data. When you cannot reach the data, say so in the session and in `caveats`, and stop rather than guess.",
   '2. Write each chart\'s `series` record: `{title, kind: line|area|bar|column, unit, x_label, y_label, series: [{name, points: [{x, y}]}], annotations: [{x, series, label}]}`. `x` is a string (a date like "2026-11-02" or a category), `y` a number. Annotate the moments that matter (a launch, a spike, a change).',

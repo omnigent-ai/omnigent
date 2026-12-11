@@ -42,6 +42,16 @@ from omnigent.factory.beta.memory import (
     validate_path,
 )
 from omnigent.factory.beta.pr_metrics import RecordLineStats, record_tool
+from omnigent.factory.beta.slack_threads import (
+    ReplyRecord,
+    ReplySlot,
+)
+from omnigent.factory.beta.slack_threads import (
+    record_tool as record_slack_reply,
+)
+from omnigent.factory.beta.slack_threads import (
+    slot_tool as reserve_slack_reply,
+)
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -93,6 +103,23 @@ class BetaTool:
 
 #: Beta tools by the name sessions call them by.
 TOOLS: dict[str, BetaTool] = {
+    "slack_thread_reply_slot": BetaTool(
+        "Reserve one Slack reply for a ticket's slack-thread label. Only the current "
+        "router session may call. Give the ticket UUID and exact text to post. "
+        "No slot, no post: post once to the returned channel_id and thread_ts only. "
+        "Duplicates and hourly limits are refused. Then call slack_thread_reply_record.",
+        ReplySlot.model_json_schema(),
+        reserve_slack_reply,
+        min_level=LEVEL_EDIT,
+    ),
+    "slack_thread_reply_record": BetaTool(
+        "Record a reserved Slack post's outcome. Only the current router session may call. "
+        "Pass reservation, ok, and Slack's slack_ts when successful. "
+        "Never retry a failed or uncertain posting attempt.",
+        ReplyRecord.model_json_schema(),
+        record_slack_reply,
+        min_level=LEVEL_EDIT,
+    ),
     "line_stats_record": BetaTool(
         "Record line counts computed on your checkout for up to 50 full commit SHAs. "
         "Existing counts are kept. A rate limit may leave a committed prefix: honor "

@@ -42,6 +42,7 @@ from omnigent.server.routes.sessions import routes_events
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.sharing_settings import DefaultPublicSessions
 from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
@@ -968,6 +969,10 @@ async def test_a_continuation_keeps_its_cap_configuration_and_tools(
         if cap is not None:
             # Written as the server's capped create writes them.
             store.set_labels(source_id, {**tool_labels, _TURN_LEVEL_CAP_LABEL: str(cap)})
+        # No pending input moves to a continuation, including stale capped inputs.
+        store.set_labels(
+            source_id, {FORWARDED_INPUT_CAP_LABEL: '{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":2}'}
+        )
         source = store.get_conversation(source_id)
         assert source is not None
         runner = {RUNNER_TUNNEL_TOKEN_HEADER: token} if caller == "runner" else {}
@@ -976,6 +981,7 @@ async def test_a_continuation_keeps_its_cap_configuration_and_tools(
         assert continued.status_code == (202 if command == "clear" else 200), continued.text
         new = store.get_conversation(continued.json()["session_id"])
         assert new is not None
+        assert FORWARDED_INPUT_CAP_LABEL not in new.labels
         assert live_runner.superseded == [(source_id, new.id, command)]
         if cap is None:
             assert _TURN_LEVEL_CAP_LABEL not in new.labels
@@ -1091,6 +1097,89 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a
     assert "level cap can't be read" in unreadable.text
     assert all_session_ids(db_uri) == before_native
     store.set_labels(old_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    # With forwarded caps on, a Slack request that may still run refuses the move, so it runs
+    # and settles capped in the old session. A candidate end, which the /clear itself proves
+    # final, is dropped rather than refusing the move or capping the new session.
+    from omnigent.server.factory_turn_cap import (
+        collapse_inputs,
+        entries,
+        reserve_input,
+    )
+    from omnigent.server.startup_inputs import StartupInputContext
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL
+
+    _app.state.factory_forwarded_caps_enabled = lambda: True
+    forwarded = ManagedStartupInputs(store, None)
+
+    async def slack_request(session_id: str) -> str:
+        event = SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": "From Slack"}]},
+        )
+        saved = await forwarded.enqueue(
+            session_id,
+            event,
+            user_id=_OWNER,
+            headers=Headers(),
+            first=False,
+            factory_level_cap=LEVEL_EDIT,
+        )
+        return saved.id
+
+    def forwarded_caps(session_id: str) -> dict[str, int]:
+        return entries(
+            store.get_labels(session_id, (FORWARDED_INPUT_CAP_LABEL,)).get(
+                FORWARDED_INPUT_CAP_LABEL
+            )
+        )
+
+    waiting_id = await slack_request(old_id)
+    reserve_input(store, old_id, "e" * 32, LEVEL_EDIT)
+    collapse_inputs(store, old_id, ["e" * 32], "@" + "f" * 32)
+    capped_snapshot = (await client.get(f"/v1/sessions/{old_id}")).json()
+    waiting = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            capped_snapshot,
+            agent_id=capped_snapshot["agent_id"],
+            labels=dict(capped_snapshot["labels"]),
+        ),
+        headers=headers,
+    )
+    assert waiting.status_code == 409, waiting.text
+    assert "/clear also works once the Slack request has finished" in waiting.text
+    assert all_session_ids(db_uri) == before_native
+    assert forwarded_caps(old_id) == {waiting_id: LEVEL_EDIT}
+    assert not store.get_labels(old_id, (FORWARDED_INPUTS_CLOSED_LABEL,))
+    claim = StartupInputContext(_app, Headers(), _OWNER, waiting_id, factory_level_cap=LEVEL_EDIT)
+    assert await claim.claim(store, old_id)
+    # Once it has run it leaves the queue. Its cap is still labelled until the next move,
+    # which drops it because the input is no longer saved.
+    assert store.transition_pending_input(old_id, waiting_id, expected="incomplete", status=None)
+    assert forwarded_caps(old_id) == {waiting_id: LEVEL_EDIT}
+    # A move refused after it closed the queue, here on a copied internal label, reopens
+    # the queue: a capped input then claims normally, and the next valid move goes ahead.
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    refused_move = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            capped_snapshot,
+            agent_id=capped_snapshot["agent_id"],
+            labels={**capped_snapshot["labels"], _TURN_ACTOR_LABEL: "copied"},
+        ),
+        headers=headers,
+    )
+    assert refused_move.status_code == 400, refused_move.text
+    assert "server-internal" in refused_move.text
+    assert all_session_ids(db_uri) == before_native
+    assert not store.get_labels(old_id, (FORWARDED_INPUTS_CLOSED_LABEL,))
+    reopened_id = await slack_request(old_id)
+    reopened = StartupInputContext(
+        _app, Headers(), _OWNER, reopened_id, factory_level_cap=LEVEL_EDIT
+    )
+    assert await reopened.claim(store, old_id)
+    assert store.transition_pending_input(old_id, reopened_id, expected="incomplete", status=None)
     from omnigent.harnesses.claude_native import forwarder
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
@@ -1221,3 +1310,35 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a
     assert store.get_labels(new_id, (_TURN_LEVEL_CAP_LABEL,)) == {
         _TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)
     }
+    # A Slack request saved for the old session after the move closed its queue stays queued
+    # and capped there, never typed into the terminal the new session took over.
+    assert not store.get_labels(new_id, (FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL))
+    assert forwarded_caps(old_id) == {}
+    late_id = await slack_request(old_id)
+    late = StartupInputContext(_app, Headers(), _OWNER, late_id, factory_level_cap=LEVEL_EDIT)
+    assert not await late.claim(store, old_id)
+    assert store.get_item(old_id, late_id).status == "in_progress"
+    assert forwarded_caps(old_id) == {late_id: LEVEL_EDIT}
+    # A session keeps its forwarded cap labels when the switch is turned off, and a native
+    # /clear copies them. They are dropped rather than refusing every later /clear.
+    store.set_labels(
+        new_id,
+        {
+            FORWARDED_INPUT_CAP_LABEL: json.dumps({"@" + "a" * 32: LEVEL_EDIT}),
+            FORWARDED_INPUTS_CLOSED_LABEL: "b" * 32,
+        },
+    )
+    _app.state.factory_forwarded_caps_enabled = lambda: False
+    switched_off = (await client.get(f"/v1/sessions/{new_id}")).json()
+    assert FORWARDED_INPUT_CAP_LABEL in switched_off["labels"]
+    cleared = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            switched_off, agent_id=switched_off["agent_id"], labels=dict(switched_off["labels"])
+        ),
+        headers=headers,
+    )
+    assert cleared.is_success, cleared.text
+    assert not store.get_labels(
+        cleared.json()["id"], (FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL)
+    )

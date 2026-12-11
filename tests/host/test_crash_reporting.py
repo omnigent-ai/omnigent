@@ -273,9 +273,11 @@ def _exit_rows(rows_path: Path) -> list[dict[str, object]]:
 def test_stop_signal_reaches_sink_then_dies_by_signal(tmp_path: Path, signum: int) -> None:
     rows_path = tmp_path / "rows.jsonl"
     marker = tmp_path / "hangup"
+    stopped = tmp_path / "stopped"
     proc = _run_child(
         f"""
         cr.set_hangup_callback(lambda: open({str(marker)!r}, "w").close())
+        cr.set_signal_exit_callback(lambda: open({str(stopped)!r}, "w").close())
         cr.install_host_signal_handlers()
         print("ready", flush=True)
         while True:
@@ -296,6 +298,8 @@ def test_stop_signal_reaches_sink_then_dies_by_signal(tmp_path: Path, signum: in
     assert proc.returncode == -signum
     # A terminal hangup lets runners finish their turns first; a stop does not.
     assert marker.exists() is (signum == signal.SIGHUP)
+    # Either signal stops what the host owns, such as its Chrome.
+    assert stopped.exists()
     (row,) = _exit_rows(rows_path)
     attrs = row["attributes"]
     assert isinstance(attrs, dict)
@@ -431,7 +435,7 @@ def stuck_startup(*_args, **_kwargs):
     print("ready", flush=True)
     time.sleep(60)  # e.g. a slow credential broker
 
-git_credential_github.configure_host_git = stuck_startup
+git_credential_github.begin_host_github_setup = stuck_startup
 connect.run_host_process(
     server_url="https://app.example.databricks.com", config_path=Path(sys.argv[2])
 )

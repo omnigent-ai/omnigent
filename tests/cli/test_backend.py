@@ -50,6 +50,7 @@ from omnigent.cli import (
     cli as cli_group,
 )
 from omnigent.host.local_server import LocalServerStartup
+from omnigent.server_rejection import BAN_DETAIL, rejection_of
 from omnigent.telemetry.request_headers import client_user_agent
 
 
@@ -1314,6 +1315,75 @@ def test_host_http_json_ignores_proxy_for_loopback(
     # The SOCKS transport was never built, so this is an ordinary refused
     # connection rather than the missing-extra ImportError.
     assert "socksio" not in str(result.body)
+
+
+@pytest.fixture
+def _host_http_answers(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[float]]:
+    """Answer ``_host_http_json`` from a list of responses; return the waits it slept."""
+    import httpx
+
+    def answer(*responses: httpx.Response) -> list[float]:
+        replies = iter(responses)
+        sleeps: list[float] = []
+
+        def send(self: httpx.Client, request: httpx.Request, **kwargs: object) -> httpx.Response:
+            response = next(replies)
+            response.request = request
+            return response
+
+        monkeypatch.setattr(httpx.Client, "send", send)
+        monkeypatch.setattr("omnigent.server_rejection.time.sleep", sleeps.append)
+        monkeypatch.setitem(cli._host_http_headers_cache, ("http://127.0.0.1:9", None), {})
+        return sleeps
+
+    return answer
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_host_http_json_waits_out_a_rate_limit_only_when_asked(
+    _host_http_answers: Callable[..., list[float]], wait: bool
+) -> None:
+    import httpx
+
+    sleeps = _host_http_answers(
+        httpx.Response(429, headers={"retry-after": "1"}), httpx.Response(200, json={"id": "c"})
+    )
+
+    result = cli._host_http_json(
+        base_url="http://127.0.0.1:9",
+        method="GET",
+        path="/v1/sessions/c",
+        wait_out_rate_limits=wait,
+    )
+
+    assert result.status_code == (200 if wait else 429)
+    assert (result.rejection is None) is wait
+    assert len(sleeps) == int(wait) and all(delay >= 1 for delay in sleeps), sleeps
+
+
+@pytest.mark.parametrize(
+    ("answer", "exit_code"),
+    [
+        ({"status_code": 429, "headers": {"retry-after": "3600"}, "json": {}}, 75),
+        ({"status_code": 403, "json": {"detail": BAN_DETAIL}}, 77),
+    ],
+    ids=["limit-outlasts-budget", "banned"],
+)
+def test_attach_preflight_reports_a_rejection_not_a_missing_session(
+    _host_http_answers: Callable[..., list[float]], answer: dict[str, Any], exit_code: int
+) -> None:
+    """A rate limit or ban is not "no live session", whose advice adds load."""
+    import httpx
+
+    sleeps = _host_http_answers(httpx.Response(**answer))
+
+    with pytest.raises(click.ClickException) as excinfo:
+        cli._require_live_conversation(base_url="http://127.0.0.1:9", conversation_id="c")
+
+    rejection = rejection_of(excinfo.value)
+    assert rejection is not None and rejection.exit_code == exit_code
+    assert "No live session" not in str(excinfo.value)
+    assert sleeps == []
 
 
 def test_daemon_host_online_false_when_socks_extra_missing(

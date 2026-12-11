@@ -65,7 +65,9 @@ def is_agent_connection(connection: HTTPConnection) -> bool:
 
 
 def _parent_chain_is_unresolved(
-    session: Conversation, conversation_store: ConversationStore
+    session: Conversation,
+    conversation_store: ConversationStore,
+    conversation_cache: dict[str, Conversation | None],
 ) -> bool:
     """Check whether ownership failed before reaching a root session.
 
@@ -80,7 +82,12 @@ def _parent_chain_is_unresolved(
         seen.add(session.id)
         if session.parent_conversation_id is None:
             return False
-        parent = conversation_store.get_conversation(session.parent_conversation_id, label_keys=())
+        parent_id = session.parent_conversation_id
+        if parent_id not in conversation_cache:
+            conversation_cache[parent_id] = conversation_store.get_conversation(
+                parent_id, label_keys=()
+            )
+        parent = conversation_cache[parent_id]
         if parent is None:
             return True
         session = parent
@@ -94,6 +101,7 @@ def resolve_agent_origin(
     auth_provider: AuthProvider | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    extra_label_keys: tuple[str, ...] = (),
 ) -> AgentOrigin:
     """Verify the session and runner an agent's request claims to come from.
 
@@ -124,6 +132,9 @@ def resolve_agent_origin(
         return AgentOrigin(is_agent=False)
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
 
+    # Share reads, but keep cycle detection and the depth limit local to each walk.
+    conversation_cache: dict[str, Conversation | None] = {}
+
     def owned(session_id: str, *, allow_inactive: bool = False) -> Conversation | None:
         if owner is None or permission_store is None:
             return None
@@ -134,7 +145,8 @@ def resolve_agent_origin(
                 conversation_store,
                 permission_store,
                 allow_inactive=allow_inactive,
-                label_keys=(_TURN_LEVEL_CAP_LABEL,),
+                label_keys=(_TURN_LEVEL_CAP_LABEL, *extra_label_keys),
+                conversation_cache=conversation_cache if allow_inactive else None,
             )
         except OmnigentError:
             return None
@@ -156,7 +168,7 @@ def resolve_agent_origin(
         for session in bound:
             if auth_off or owned(session.id, allow_inactive=True) is not None:
                 verified.add(session.id)
-            elif _parent_chain_is_unresolved(session, conversation_store):
+            elif _parent_chain_is_unresolved(session, conversation_store, conversation_cache):
                 return AgentOrigin(is_agent=True, overflow=True)
         session_ids = frozenset(verified)
         return AgentOrigin(
@@ -166,10 +178,12 @@ def resolve_agent_origin(
     source_id = (connection.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
     if not source_id or (not auth_off and permission_store is None):
         return AgentOrigin(is_agent=True, missing="a source session")
-    # One local user owns every session with auth off; the runner binding is still checked.
+    # One local user owns every session with auth off; the runner binding is still checked,
+    # and the source loads the same cap labels as on the authenticated path.
     source = (
         conversation_store.get_conversation(
-            normalize_uuid(source_id) or source_id, label_keys=(_TURN_LEVEL_CAP_LABEL,)
+            normalize_uuid(source_id) or source_id,
+            label_keys=(_TURN_LEVEL_CAP_LABEL, *extra_label_keys),
         )
         if auth_off
         else owned(source_id)
@@ -278,6 +292,7 @@ def require_agent_origin(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     required: bool = False,
+    extra_label_keys: tuple[str, ...] = (),
 ) -> str | None:
     """Bind a runner-marked request to the owner's source session and runner.
 
@@ -306,6 +321,7 @@ def require_agent_origin(
         auth_provider=auth_provider,
         conversation_store=conversation_store,
         permission_store=permission_store,
+        extra_label_keys=extra_label_keys,
     )
     request.state.verified_agent_origin = origin
     if origin.missing is not None:

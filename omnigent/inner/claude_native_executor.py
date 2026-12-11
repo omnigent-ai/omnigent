@@ -384,7 +384,7 @@ class ClaudeNativeExecutor(Executor):
             and mirrored from Claude's transcript.
         :param system_prompt: Per-turn composed system prompt. Ignored here:
             claude-native delivers session startup instructions once, at terminal
-            launch, via ``--append-system-prompt`` (see
+            launch, via ``--append-system-prompt-file`` or SessionStart context (see
             ``omnigent.runner.native.orchestration`` and
             ``omnigent.harnesses.claude_native.main``) — not per-turn through this
             parameter.

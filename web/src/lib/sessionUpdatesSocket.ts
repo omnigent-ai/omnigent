@@ -16,11 +16,19 @@
 // id list is NEVER trusted from the client for authorization — the server
 // access-checks every watched id against the connection's user.
 
-import { getCachedServerInfo, isFeatureEnabled, resolveServerInfo } from "@/lib/capabilities";
+import {
+  getCachedServerInfo,
+  isFeatureEnabled,
+  resolveServerInfo,
+  refreshServerInfoIfStale,
+} from "@/lib/capabilities";
 import { getOmnigentServerIdentity, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
-import { getCurrentUserId } from "@/lib/identity";
+import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
-import { isPageHidden, nextReconnectDelay } from "@/lib/reconnectBackoff";
+import { isPageHidden, nextReconnectDelay, RECONNECT_MAX_MS } from "@/lib/reconnectBackoff";
+import { subscribeServerRecovered } from "@/lib/serverRestart";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
+import { closeReasonRetryAfterMs, noteRateLimited, rateLimitWaitMs } from "@/lib/throttleWindow";
 import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import {
@@ -63,6 +71,9 @@ type FrameListener = (frame: SessionUpdatesFrame) => void;
 // do. Exported so the watchdog test can advance fake timers to the exact
 // threshold rather than hard-coding the literal.
 export const HEARTBEAT_WATCHDOG_MS = 70_000;
+
+// The server closes a rate-limited socket with 1013, try again later.
+const RATE_LIMITED_CLOSE_CODE = 1013;
 
 // A socket must stay open this long before its close resets the backoff ramp
 // (and, while hidden, earns the fast retry), so a server that accepts and then
@@ -119,10 +130,17 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private connected = false;
   private failedAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // When the pending reconnect was scheduled, and when it is due.
+  private reconnectScheduledAt = 0;
+  private reconnectDueAt = 0;
+  private unsubscribeRecovered: (() => void) | null = null;
   // When the current socket opened; null until its handshake completes.
   private openedAt: number | null = null;
   // Set when the pending reconnect timer was scheduled on the hidden cadence.
   private hiddenRetryPending = false;
+  // Set once the pending reconnect has waited for a rate-limit window that
+  // opened or grew after it was scheduled; it then dials, whatever comes next.
+  private redialDeferred = false;
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   // Watch-sets sent on this connection that the server hasn't answered yet, oldest first.
@@ -145,6 +163,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
+    this.unsubscribeRecovered = subscribeServerRecovered(this.onServerRecovered);
     this.connect();
   }
 
@@ -157,12 +176,15 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
     }
+    this.unsubscribeRecovered?.();
+    this.unsubscribeRecovered = null;
     this.clearWatchdog();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.hiddenRetryPending = false;
+    this.redialDeferred = false;
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -303,7 +325,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     ws.onerror = () => {
       // `onerror` is always followed by `onclose`; let close drive retry.
     };
-    ws.onclose = () => {
+    ws.onclose = (event) => {
+      // A rate-limit close's reason may name how long to wait.
+      if (event.code === RATE_LIMITED_CLOSE_CODE) {
+        noteRateLimited(closeReasonRetryAfterMs(event.reason));
+      }
       const wasHealthy =
         this.openedAt !== null && Date.now() - this.openedAt >= HEALTHY_CONNECTION_MS;
       this.ws = null;
@@ -362,8 +388,44 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
       this.hiddenRetryPending = false;
-      this.connect();
+      // Skip the hidden stretch, but not the page's rate-limit window.
+      const waitMs = rateLimitWaitMs();
+      if (waitMs > 0) {
+        this.redialDeferred = true;
+        this.reconnectTimer = setTimeout(this.redial, waitMs);
+      } else this.connect();
     }
+  };
+
+  /**
+   * A request got through after refused ones, so the limit may have lifted: a wait the
+   * stretched cap made longer than usual goes back to the usual cap.
+   */
+  private readonly onServerRecovered = (): void => {
+    if (this.reconnectTimer === null || this.hiddenRetryPending || this.redialDeferred) return;
+    const usualDueAt = this.reconnectScheduledAt + RECONNECT_MAX_MS;
+    if (this.reconnectDueAt <= usualDueAt) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectDueAt = usualDueAt;
+    this.reconnectTimer = setTimeout(this.redial, Math.max(0, usualDueAt - Date.now()));
+  };
+
+  private readonly redial = (): void => {
+    this.reconnectTimer = null;
+    this.hiddenRetryPending = false;
+    if (!this.started) return;
+    // Another request's 429 may have opened or extended the page's rate-limit
+    // window while this retry waited. Wait that out, but only once: other
+    // panels' 429s keep extending it, and rechecking every time would hold the
+    // socket back for as long as the limit lasts.
+    const waitMs = this.redialDeferred ? 0 : rateLimitWaitMs();
+    if (waitMs > 0) {
+      this.redialDeferred = true;
+      this.reconnectTimer = setTimeout(this.redial, waitMs);
+      return;
+    }
+    this.redialDeferred = false;
+    this.connect();
   };
 
   /**
@@ -376,12 +438,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
-    const delay = nextReconnectDelay(this.failedAttempts, hidden);
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.hiddenRetryPending = false;
-      if (this.started) this.connect();
-    }, delay);
+    const delay = nextReconnectDelay(this.failedAttempts, hidden, true);
+    this.reconnectScheduledAt = Date.now();
+    this.reconnectDueAt = this.reconnectScheduledAt + delay;
+    this.reconnectTimer = setTimeout(this.redial, delay);
   }
 
   private sendWatch(): void {
@@ -418,13 +478,31 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   }
 }
 
+const SHARED_UPDATES_FEATURE = "shared_session_updates_socket";
+
+/**
+ * The part of a socket URL that says which tabs may share it: the endpoint and
+ * the routing key, which picks the replica. Anything else a host appends (a
+ * CSRF token, say) differs between tabs and must not reach a lock or channel name.
+ */
+function sharingScopeUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  const routingKey = parsed.searchParams.get(SLICE_KEY_PARAM);
+  return JSON.stringify([parsed.origin + parsed.pathname, routingKey]);
+}
+
 /**
  * What this tab needs to share a socket with the browser's other tabs, or
  * null to keep its own: the release flag is off, the browser lacks Web Locks
  * or BroadcastChannel, or the server or the user isn't known.
  */
 function sharedUpdatesEnvironment(path = "/v1/sessions/updates"): SharedUpdatesEnvironment | null {
-  if (!isFeatureEnabled(getCachedServerInfo() ?? "loading", "shared_session_updates_socket")) {
+  if (!isFeatureEnabled(getCachedServerInfo() ?? "loading", SHARED_UPDATES_FEATURE)) {
     return null;
   }
   if (typeof navigator === "undefined" || typeof navigator.locks?.request !== "function") {
@@ -436,27 +514,47 @@ function sharedUpdatesEnvironment(path = "/v1/sessions/updates"): SharedUpdatesE
   // socket as the same user may share one.
   const server = getOmnigentServerIdentity();
   const user = getCurrentUserId();
-  if (server === null || user === null) return null;
+  const socket = sharingScopeUrl(buildUpdatesUrl(path));
+  if (server === null || user === null || socket === null) return null;
   return {
     locks: navigator.locks,
     openChannel: (name) => new BroadcastChannel(name) as TabChannel,
-    scope: JSON.stringify([server, buildUpdatesUrl(path), user]),
+    scope: JSON.stringify([server, socket, user]),
     tabId: randomUUID(),
   };
+}
+
+/**
+ * What a tab that could not share yet is waiting for, or null when nothing is
+ * pending. The app renders before the server's features and the signed-in user
+ * have loaded, in either order. The user is only asked for once the flag is
+ * known to be on, so a server without sharing sees no extra request.
+ */
+function sharedUpdatesEligibilityPending(): Promise<unknown> | null {
+  const identityPending = (): Promise<unknown> | null =>
+    isFeatureEnabled(getCachedServerInfo() ?? "loading", SHARED_UPDATES_FEATURE) &&
+    getCurrentUserId() === null
+      ? resolveIdentity()
+      : null;
+  if (getCachedServerInfo() === null) return resolveServerInfo().then(identityPending);
+  return identityPending();
 }
 
 /** The current tab's session-updates connection: its own socket, or a share of another tab's. */
 export const sessionUpdatesSocket = new SharedSessionUpdates(
   new SessionUpdatesSocket(),
   () => sharedUpdatesEnvironment(),
-  // The app renders before the server's features have loaded, so the flag may not be readable yet.
-  () => (getCachedServerInfo() === null ? resolveServerInfo() : null),
+  sharedUpdatesEligibilityPending,
 );
+sessionUpdatesSocket.subscribeStatus(() => {
+  if (sessionUpdatesSocket.isConnected()) refreshServerInfoIfStale();
+});
 
 /** Factory watches use their own connection and tab-sharing scope. */
 export const factoryUpdatesSocket = new SharedSessionUpdates(
   new SessionUpdatesSocket("/v1/factory/updates"),
   () => sharedUpdatesEnvironment("/v1/factory/updates"),
+  sharedUpdatesEligibilityPending,
 );
 
 /**

@@ -97,6 +97,10 @@ async function sessionRailDiagnostics(window) {
         },
       };
     });
+  })().catch((error) => {
+    state.rendererError = error.message;
+  });
+  const animationFrame = (async () => {
     state.animationFrame = await window.evaluate(
       () =>
         new Promise((resolve) => {
@@ -111,12 +115,11 @@ async function sessionRailDiagnostics(window) {
         }),
     );
   })().catch((error) => {
-    state.rendererError = error.message;
     state.animationFrame = `probe failed: ${error.message}`;
   });
   try {
     await Promise.race([
-      Promise.all([nativeState, rendererState]),
+      Promise.all([nativeState, rendererState, animationFrame]),
       new Promise((resolve) => {
         deadline = setTimeout(resolve, 1250);
       }),
@@ -124,7 +127,7 @@ async function sessionRailDiagnostics(window) {
   } finally {
     clearTimeout(deadline);
   }
-  state.animationFrame ??= "probe failed: diagnostic deadline exceeded";
+  state.animationFrame ??= "not finished within 1.25 s";
   return state;
 }
 

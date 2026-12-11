@@ -117,6 +117,7 @@ import {
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  DEFAULT_BROWSER_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
@@ -413,13 +414,20 @@ import {
   type UpdateMode,
   updateBridge,
 } from "@/lib/nativeBridge";
+import { firstLine } from "@/lib/toolValue";
 import {
   desktopAppHandoffSupported,
   readOpenInDesktopApp,
   writeOpenInDesktopApp,
 } from "@/lib/desktopAppHandoff";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import { readOpenLinksInApp, writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
+import {
+  readDefaultBrowser,
+  readOpenLinksInApp,
+  writeDefaultBrowser,
+  writeOpenLinksInApp,
+  type DefaultBrowser,
+} from "@/lib/linkOpenPreferences";
 import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
@@ -428,6 +436,7 @@ import {
   writeBackgroundSessionTitlesEnabled,
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+import { ChromeBrowserSettingsGroup } from "./settings/ChromeBrowserSettingsGroup";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
 import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
@@ -2129,6 +2138,51 @@ function PullRequestOpenDestinationControl() {
 }
 
 /**
+ * Where omnigent opens a page for the user, with the Chrome browser on: chat links and the
+ * workspace's new browser tab. A plain browser has no in-app browser, so it offers two choices,
+ * and a choice this build can't use shows as the one it falls back to.
+ */
+function DefaultBrowserControl({ inAppBrowser }: { inAppBrowser: boolean }) {
+  const [choice, setChoice] = useState<DefaultBrowser>(() => {
+    const stored = readDefaultBrowser();
+    return stored === "in-app" && !inAppBrowser ? "system" : stored;
+  });
+  const update = (value: string) => {
+    if (value !== "system" && value !== "in-app" && value !== "chrome") return;
+    setChoice(value);
+    writeDefaultBrowser(value);
+  };
+
+  return (
+    <SettingsItem
+      entry={DEFAULT_BROWSER_ENTRY}
+      className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3"
+    >
+      <SettingsEntryLabel entry={DEFAULT_BROWSER_ENTRY} className="min-w-0 flex-1" />
+      <Select
+        value={choice}
+        onValueChange={update}
+        componentId="settings.general.default_browser"
+        valueHasNoPii
+      >
+        <SelectTrigger
+          {...settingsControlProps(DEFAULT_BROWSER_ENTRY)}
+          data-testid="default-browser-select"
+          className="w-48 shrink-0"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent {...settingsOverlayProps(DEFAULT_BROWSER_ENTRY)}>
+          <SelectItem value="system">System browser</SelectItem>
+          {inAppBrowser && <SelectItem value="in-app">In-app browser</SelectItem>}
+          <SelectItem value="chrome">Chrome browser</SelectItem>
+        </SelectContent>
+      </Select>
+    </SettingsItem>
+  );
+}
+
+/**
  * Whether a conversation link opened in this browser moves to the running
  * desktop app. Ordinary browsers only; off until the user accepts the page's offer.
  */
@@ -2344,6 +2398,7 @@ function ProactiveAgentGroup() {
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
+  const chromeBrowserOffered = isFeatureEnabled(info, "chrome_browser");
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   const pullRequestsV2 = usePullRequestsV2();
@@ -2379,12 +2434,17 @@ function GeneralSection() {
           <TerminalClipboardControl />
         </SettingsGroup>
         <ProactiveAgentGroup />
-        {(supportsBrowser() || pullRequestsV2) && (
+        {(chromeBrowserOffered || supportsBrowser() || pullRequestsV2) && (
           <SettingsGroup title="Links" testId="settings-group-links">
-            {supportsBrowser() && <OpenLinksInAppControl />}
+            {chromeBrowserOffered ? (
+              <DefaultBrowserControl inAppBrowser={supportsBrowser()} />
+            ) : (
+              supportsBrowser() && <OpenLinksInAppControl />
+            )}
             {pullRequestsV2 && <PullRequestOpenDestinationControl />}
           </SettingsGroup>
         )}
+        {chromeBrowserOffered && <ChromeBrowserSettingsGroup />}
         {desktopAppHandoffSupported() && (
           <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
             <OpenInDesktopAppControl />
@@ -2960,6 +3020,26 @@ function LocalCliSection() {
   );
 }
 
+// Electron prefixes errors thrown by shell IPC handlers, and older shells pass
+// electron-updater's whole HTTP error (response page and headers) through.
+const IPC_ERROR_PREFIX = /^Error invoking remote method '[^']*': (?:Error: )?/;
+const OLDER_SHELL_HTTP_STATUS = /^(?:HttpError: )?([45]\d\d)\b/;
+const MAX_UPDATE_ERROR_LENGTH = 300;
+
+function updateErrorText(message: string): string {
+  const line = firstLine(message.replace(IPC_ERROR_PREFIX, ""));
+  const httpStatus = OLDER_SHELL_HTTP_STATUS.exec(line);
+  if (httpStatus) {
+    const statusCode = Number(httpStatus[1]);
+    const retryHint = statusCode === 429 || statusCode >= 500 ? " Try again later." : "";
+    return `The update server returned HTTP ${statusCode}.${retryHint}`;
+  }
+  if (!line) return "No details were reported.";
+  return line.length > MAX_UPDATE_ERROR_LENGTH
+    ? `${line.slice(0, MAX_UPDATE_ERROR_LENGTH - 1)}…`
+    : line;
+}
+
 function UpdatesSection() {
   const bridge = updateBridge();
   const [config, setConfig] = useState<UpdateConfig | null | "loading">("loading");
@@ -2984,9 +3064,9 @@ function UpdatesSection() {
       });
     const unsubscribe = bridge.onStatus((status) => {
       if (status.state === "error-security") {
-        setLastCheckError(status.lastError ?? "Security verification failed.");
+        setLastCheckError(updateErrorText(status.lastError ?? "Security verification failed."));
       } else if (status.state === "idle" && status.lastError) {
-        setLastCheckError(status.lastError);
+        setLastCheckError(updateErrorText(status.lastError));
       } else if (
         status.state === "checking" ||
         status.state === "available" ||
@@ -3022,7 +3102,7 @@ function UpdatesSection() {
     try {
       await bridge.check();
     } catch (err) {
-      setLastCheckError(err instanceof Error ? err.message : String(err));
+      setLastCheckError(updateErrorText(err instanceof Error ? err.message : String(err)));
     } finally {
       setChecking(false);
     }

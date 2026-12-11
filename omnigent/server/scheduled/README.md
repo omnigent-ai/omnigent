@@ -93,8 +93,8 @@ flowchart TD
 `scheduled` run with its own `manual:<id>` trigger key. Its host ID is worked out
 the same way as for a scheduled occurrence.
 
-- If this server owns that host and has startup capacity, it claims and starts the
-  run right away. Otherwise the host's owner claims it on a later poll.
+- The request starts nothing itself: the host's owner claims and starts it on a
+  later poll, like every pending run.
 - Each poll reads one page (`batch_size`) of pending requests, carrying on where
   the last poll stopped and wrapping at the end. Requests for other replicas'
   hosts therefore cost each poll at most one page.
@@ -102,11 +102,25 @@ the same way as for a scheduled occurrence.
   a scheduled one.
 - Run now also works on paused tasks, and never moves `next_run_at`. Each request
   is its own run and can overlap a scheduled run.
+- Pausing a task cancels the requests still waiting: each is recorded `skipped`
+  (`task_paused`) by the time the pause commits, so none starts, even if the task
+  is resumed. Requests normally start at the next poll and wait in numbers only
+  while dispatch is off or no server can start them. The pausing write skips up
+  to a page (`_cleanup_batch_size`, 100) of each kind. If more are waiting, it is
+  rolled back, separate writes skip them a page at a time under the task lock, and
+  the pause is tried again. After three tries, or 20 of those writes that leave
+  requests waiting (about 2,000 per kind), the pause fails with 409 and the task
+  is not paused; the requests already skipped stay skipped, so pausing again
+  carries on. A request made after the pause still starts the paused task. Those
+  writes make the same guard, schedule snapshot and account checks as the pause,
+  so a rejected pause skips nothing unless the task, something its guard reads or
+  an account it checks changed after some of them ran. A server from before this change neither skips
+  requests when it pauses a task nor checks for them.
 - If the task is deleted before the claim, the run is recorded as `skipped`
   (`task_deleted`) and purged with the task. If the task's target changes first,
   the claim moves the run to the new host ID and leaves it for that host's owner.
-- Once the request is recorded, the route returns 202, even if starting it here
-  fails; a later poll starts it. It returns 503 when the scheduler is not running.
+- Once the request is recorded, the route returns 202; a later poll starts it. It
+  returns 503 when the scheduler is not running.
 
 ## Retries
 
@@ -128,6 +142,24 @@ is saved.
   `scheduled` run keyed `retry:<attempt>:<original key>`. Its `scheduled_at` is
   the failure time, or one second after the failed run's own if the startup
   failed within that second, so a retry always sorts after the run it retries.
+- **Deferred starts.** With the `automation_deferred_starts` release feature, a
+  startup whose runner launched but never connected while its host still
+  reported it alive, as under a rate limit, fails with `rate_limited`. It never
+  started, so it is deferred whatever `max_retries` allows, and deferred starts
+  don't use up the task's retries: each try is due after a jittered step from
+  `DEFERRED_START_STEPS_S` (30 s, 60, 120, 240, then 300), half to all of the
+  step, and none is recorded `DEFERRED_START_DEADLINE_S` (30 minutes) after the
+  occurrence was due, or once the task's next occurrence is due. A new-session
+  run's deferred start stops the runner it launched, which never got the prompt,
+  since the next try launches its own; a continued session keeps its runner. The
+  scheduler starts a retry only when it is due. A scheduler from before deferred
+  starts handles a deferred try as it handles any retry: it claims it on its next poll,
+  then cancels it as `retry_cancelled` once it is past `max_retries`, or starts
+  it. Either way the occurrence ends as it does today without the feature, and
+  the claim keeps it from running twice, so the feature is safe while older
+  schedulers still share the database. Off, such a startup fails
+  `launch_failed` and its host isn't asked about the runner; a deferred try
+  already waiting still starts.
 - **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
   to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
   live lease, and the built-in executor calls it just before it sends the prompt
@@ -449,7 +481,7 @@ fires. If `fire_identity` is set, it enters that first:
 
 | When entering the identity… | Result |
 | --- | --- |
-| Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, and no session is created. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
+| Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, no session is created, and an active task is paused with its run history, so a removed owner's task stops failing at every occurrence. A task completed, paused or re-authorized since the claim keeps its state. The pause skips the task's waiting Run now requests; a later Run now fails the same way. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
 | Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. A one-time (`COUNT=1`) task has no next occurrence, so its error says to set it again. |
 
 Recovery enters the same identity before inspecting a session. A temporary error
@@ -724,7 +756,7 @@ it leaves out use the defaults:
 | `on_expired(run)` | Inspects an interrupted startup, keeps delivered work, and cleans up abandoned resources. | The built-in executor |
 | `owned_hosts(keys)` | Returns the host keys this replica owns, so it only starts or recovers that work. | Every key |
 | `fire_identity(task)` | An async context manager the built-in executor enters to act as the task's owner, for example by assuming a stored delegation. | None |
-| `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll and before Run now starts a run here. See [Pausing dispatch](#pausing-dispatch). | Always on |
+| `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
 | `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
 
@@ -769,10 +801,25 @@ first poll after the check returns true again.
 - When dispatch resumes, an overdue task runs once and then moves to its next
   future time, as after downtime. Pending Run now requests start on that poll or a
   later one.
-- A check that raises is logged and counts as on, so a failing flag lookup does
-  not stop every automation.
+- A check that raises is logged (`scheduled_task_operation_failed`, operation
+  `dispatch_check`) and counts as off, so a failing flag lookup stops dispatch
+  until a check succeeds.
 - The routes stay available. To hide them too, also turn off
   [the automations gate](#turning-automations-off-for-some-callers).
+
+The check runs once, at the start of each poll, and a poll that passed it is not
+cut short: it can still claim due work and pending requests until it ends. So once
+a server's check would return false or raise, the server claims nothing after the
+poll then in progress ends. Its next poll starts one poll interval after that
+(`poll_seconds`, 15 by default, or the current `poll_interval()` value), reads
+the check and claims nothing. A check backed by a remote flag adds the time the
+flag takes to reach the server. Work already claimed is not cut off:
+
+| Work when dispatch turns off | What happens |
+| --- | --- |
+| Due occurrences, queued occurrences, retries, Run now requests | Not claimed; they wait and start on the first poll after the check returns true. |
+| Startup in progress (`starting`) | Finishes and records its outcome; one interrupted meanwhile is recovered once dispatch resumes. |
+| Running session | Keeps running its turn. |
 
 A `poll_interval()` that raises, or returns a value that is not a positive
 finite number, is logged and the scheduler waits `poll_seconds` instead.
@@ -881,10 +928,26 @@ A deployment can pass `create_app(automations=...)`: a bool, or a zero-arg
 callable checked on each request, for example a per-workspace flag. When it is
 off for a request, every `/v1/scheduled-tasks` route returns 404, including the
 agent tools that call them, and `GET /v1/info` reports `automations_enabled`
-false so clients can hide the feature. A callable that raises counts as off. The
-gate does not stop the scheduler: tasks created while it was on keep running,
-and can be paused or deleted only once it is on again. Omitting it enables
-automations.
+false so clients can hide the feature. A callable that raises counts as off.
+Omitting it enables automations.
+
+The routes that pause and delete a task are behind the gate too, so the shared
+fire path, which both schedulers use, also checks the gate as each run starts. In
+the built-in executor it runs as the owner, inside `fire_identity` when one is
+given and the owner's account and host scope, before any session is created. The
+legacy scheduler runs it in the owner's account and host scope only; any request
+there is a copy of the owner's call that set up the run, or none after a restart.
+A callable that reads the caller from a request must therefore also work in those
+scopes.
+
+While the gate is off for the owner, a run of an automation or reminder that gets
+as far as the check is recorded as `skipped` (`automations_disabled`), whether it
+is a scheduled occurrence, a queued one, a retry or a Run now request. The task
+keeps its state, and its later occurrences run once the gate is on for its owner
+again. A skipped occurrence is not repeated, so a one-time task completed by its
+claim stays completed. Agent timers, proactive tasks and Factory managers have
+their own gates and are not checked. A custom `on_fire` must check the gate
+itself.
 
 ## Sub-hour schedule rollout
 
@@ -1032,8 +1095,8 @@ investigating these cases; they do not replace a durable delivery ledger.
 `succeeded`, `failed`, `uncertain`, `superseded`, `timeout`, or `error`.
 
 `scheduled_task_operation_failed.operation` is `poll`, `initialize`, `claim`,
-`recovery`, `cleanup`, or `lease_renewal`. Claim failures and single-task
-initialization failures include `task_id` and `task_workspace_id`; failed scans
+`recovery`, `cleanup`, `lease_renewal`, or `dispatch_check`. Claim failures and
+single-task initialization failures include `task_id` and `task_workspace_id`; failed scans
 and ownership lookups have neither.
 
 Scheduler claim, session-attachment, and startup delays measure from the scheduled

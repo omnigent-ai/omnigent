@@ -555,7 +555,7 @@ async def _proxy_refresh_harnesses(
 ) -> dict[str, Any]:
     """Forward a forced harness-readiness probe and await its result."""
     request_id = secrets.token_hex(8)
-    return await _proxy_rpc(
+    return await proxy_host_rpc(
         host_registry=host_registry,
         host_conn=host_conn,
         request_id=request_id,
@@ -566,7 +566,7 @@ async def _proxy_refresh_harnesses(
     )
 
 
-async def _proxy_rpc(
+async def proxy_host_rpc(
     *,
     host_registry: HostRegistry,
     host_conn: HostConnection,
@@ -605,7 +605,7 @@ async def _proxy_harness_login_start(
     """Start a host-owned device login and await its public device fields."""
     request_id = secrets.token_hex(8)
     try:
-        return await _proxy_rpc(
+        return await proxy_host_rpc(
             host_registry=host_registry,
             host_conn=host_conn,
             request_id=request_id,
@@ -634,7 +634,7 @@ async def _proxy_harness_login_cancel(
 ) -> dict[str, Any]:
     """Cancel a host-owned device login."""
     request_id = secrets.token_hex(8)
-    return await _proxy_rpc(
+    return await proxy_host_rpc(
         host_registry=host_registry,
         host_conn=host_conn,
         request_id=request_id,
@@ -650,7 +650,7 @@ async def _proxy_harness_logout(
 ) -> dict[str, Any]:
     """Log a harness out on the host and await refreshed account state."""
     request_id = secrets.token_hex(8)
-    return await _proxy_rpc(
+    return await proxy_host_rpc(
         host_registry=host_registry,
         host_conn=host_conn,
         request_id=request_id,
@@ -1094,6 +1094,7 @@ def create_hosts_router(
                 # gateway-backed".
                 "gateway_inference": host_registry.gateway_inference(host.host_id),
                 "interactive_shells": host_registry.interactive_shells(host.host_id),
+                "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
                     conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
@@ -1160,6 +1161,7 @@ def create_hosts_router(
             # memory, so ``None`` is "no report on this replica yet".
             "gateway_inference": host_registry.gateway_inference(host.host_id),
             "interactive_shells": host_registry.interactive_shells(host.host_id),
+            "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
             "long_session_messages_supported": bool(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
             ),
