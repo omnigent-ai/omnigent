@@ -42,7 +42,8 @@ the ticket-board prototype's Summary styles using the app's theme colors.
 - `insights`: Seven days including today in UTC, collected event counts, partial
   collection notices, empty state and explicit retry after errors.
 - `pull-requests`: Recorded merged PRs and separate commit reports, pagination,
-  snapshot consistency and explicit Editor-only Rebuild / Continue rebuild.
+  snapshot consistency and explicit Editor-only Rebuild / Continue rebuild. One click
+  runs bounded steps until done, 30 steps or 90 seconds; Stop ends it and cancels any request still pending.
 - `refusal`: Denied reads hide cached section data, explain that the section is
   unavailable and stop further reads. Switching sections or Board / Summary
   does not restart refused reads.

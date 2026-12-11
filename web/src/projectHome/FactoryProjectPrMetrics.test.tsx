@@ -503,16 +503,20 @@ it("pauses after thirty steps, and Continue runs further steps", async () => {
   expect(screen.getByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
 });
 
-it("pauses at ninety seconds of wall clock even when fewer than thirty steps ran", async () => {
+it("pauses at ninety seconds even while a step response is still pending", async () => {
   vi.useFakeTimers();
   let posts = 0;
   const { requested } = setup(async (url, method) => {
     if (method === "POST") {
       posts += 1;
+      if (posts > 1)
+        return new Promise<Reply>(() => {
+          // Never settles: the budget must end the step.
+        });
       await new Promise((resolve) => {
         setTimeout(resolve, 40_000);
       });
-      return stepped(posts);
+      return stepped(1);
     }
     return url.pathname === PR ? BUILDING_WITHOUT_SNAPSHOT : emptyStats;
   }, LEVEL_EDIT);
@@ -521,13 +525,14 @@ it("pauses at ninety seconds of wall clock even when fewer than thirty steps ran
   fireEvent.click(rebuildButton());
   await tick(40_000);
   await tick(1_000);
-  await tick(40_000);
+  expect(rebuildPosts(requested)).toHaveLength(2);
+  await tick(48_000);
+  expect(screen.getByRole("button", { name: "Rebuilding…" })).toBeDisabled();
   await tick(1_000);
-  await tick(40_000);
-  expect(rebuildPosts(requested)).toHaveLength(3);
-  expect(screen.getByText("Paused after 3 steps — Continue")).toBeInTheDocument();
+  expect(screen.getByText("Paused after 1 step — Continue")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Continue rebuild" })).toBeEnabled();
   await tick(120_000);
-  expect(rebuildPosts(requested)).toHaveLength(3);
+  expect(rebuildPosts(requested)).toHaveLength(2);
 });
 
 it("Stop sends no further step, and unmount sends none either", async () => {
@@ -683,6 +688,9 @@ it("a Stop leaves the build paused, and a reload reads another Editor's finished
   await tick();
   expect(screen.getByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
   expect(screen.queryByText(/Building the PR list/)).toBeNull();
+  expect(screen.queryByText(/Paused after/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Continue rebuild" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Rebuild PR list" })).toBeEnabled();
   expect(rebuildPosts(requested)).toHaveLength(1);
 });
 
@@ -741,4 +749,26 @@ it("a failed first step is a failure, not a build in progress, and keeps no prev
   expect(screen.getByRole("alert")).not.toHaveTextContent("previous list stays");
   expect(screen.queryByText(/Building the PR list/)).toBeNull();
   expect(screen.getByRole("button", { name: "Rebuild PR list" })).toBeEnabled();
+});
+
+it("a completed list read from before the click does not end a pause whose refresh is pending", async () => {
+  vi.useFakeTimers();
+  setup(
+    (url, method) => {
+      if (method === "POST") return stepped(4);
+      if (url.pathname !== PR) return emptyStats;
+      return new Promise<Reply>(() => {
+        // Never settles: the cached finished read must not count as news.
+      });
+    },
+    LEVEL_EDIT,
+    true,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
+  await tick(500);
+  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+  await tick();
+  expect(screen.getByText("Stopped after 1 step — Continue")).toBeInTheDocument();
 });
