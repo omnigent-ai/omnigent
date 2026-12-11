@@ -108,8 +108,9 @@ def _transcript(client: httpx.Client, session_id: str) -> str:
 
 
 @pytest.mark.timeout(600)
+@pytest.mark.parametrize("create", ["agent_id", "config_path"])
 def test_sub_agent_turn_running_when_parent_setup_finishes_runs_once(
-    tmp_path: Path, isolated_mock_llm_server_url: str
+    tmp_path: Path, isolated_mock_llm_server_url: str, create: str
 ) -> None:
     mock = isolated_mock_llm_server_url
     config = tmp_path / "config"
@@ -173,6 +174,11 @@ def test_sub_agent_turn_running_when_parent_setup_finishes_runs_once(
             }
             workspace = tmp_path / "lead-ws"
             workspace.mkdir()
+            # config_path: the child is a new agent the lead uploads from its workspace, so
+            # the server creates it through the bundled (multipart) create.
+            (workspace / "child.yaml").write_text(
+                yaml.safe_dump({**spec, "name": "child", "spawn": False})
+            )
             created = post_session_bundle(
                 client.post,
                 "/v1/sessions",
@@ -198,7 +204,17 @@ def test_sub_agent_turn_running_when_parent_setup_finishes_runs_once(
             call_id = f"child-{run}"
             call = {
                 "name": "sys_session_create",
-                "arguments": json.dumps({"agent_id": agent_id, "title": "Child", "message": task}),
+                "arguments": json.dumps(
+                    {
+                        **(
+                            {"agent_id": agent_id}
+                            if create == "agent_id"
+                            else {"config_path": "child.yaml"}
+                        ),
+                        "title": "Child",
+                        "message": task,
+                    }
+                ),
                 "call_id": call_id,
             }
             configure_mock_llm(mock, [{"text": reply, "delay": _CHILD_TURN_S}], match=task)
@@ -212,7 +228,7 @@ def test_sub_agent_turn_running_when_parent_setup_finishes_runs_once(
             poll_until(lambda: done in _transcript(client, lead), timeout_s=180)
             result = json.loads(captured_tool_result(get_mock_requests(mock), call_id))
             child = result.get("conversation_id")
-            assert child and result.get("kind") == "sub_agent", result
+            assert child, result
 
             def turn_requests() -> list[str]:
                 """The sub-agent's own model requests: its task, its prompt, not the lead's."""

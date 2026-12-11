@@ -386,6 +386,7 @@ if TYPE_CHECKING:
 
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
     from omnigent.session_recovery import SessionRecovery
 
 
@@ -12662,6 +12663,7 @@ async def _notify_runner_of_bundled_child(
     conversation: Conversation | None = None,
     *,
     conversation_store: ConversationStore | None = None,
+    initializer: RunnerSessionInitializer | None = None,
 ) -> None:
     """
     Notify the inherited runner that a bundled child session exists.
@@ -12683,6 +12685,9 @@ async def _notify_runner_of_bundled_child(
         *conversation* is not given. The read is best-effort like the envelope
         build: the session is already persisted, so a failed read sends the
         id-only body instead of failing the create.
+    :param initializer: The server's session-init coordinator. When given, the
+        notify is recorded as the runner tunnel's setup of the child, so a recovery
+        of the parent's tree joins it instead of resuming the child's first turn.
     :returns: None.
     """
     runner_client = await _get_runner_client(session_id, runner_router)
@@ -12723,8 +12728,12 @@ async def _notify_runner_of_bundled_child(
                 exc_info=True,
             )
     try:
-        await runner_client.post("/v1/sessions", json=body, timeout=10.0)
-    except (httpx.HTTPError, ConnectionError):
+        send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
+        if initializer is None or conversation is None:
+            await send
+        else:
+            await initializer.record(conversation, runner_client, send)
+    except Exception:  # noqa: BLE001 — the notify is best effort, as on the JSON path.
         _logger.warning(
             "Failed to notify runner about bundled session %s",
             session_id,

@@ -23,6 +23,7 @@ _HEADERS = {"X-Forwarded-Email": OWNER}
 
 
 @pytest.mark.parametrize("notify", ["answers", "fails", "retired"])
+@pytest.mark.parametrize("create", ["json", "bundled"])
 async def test_child_create_records_its_runner_notify_and_never_fails_on_it(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
@@ -30,6 +31,7 @@ async def test_child_create_records_its_runner_notify_and_never_fails_on_it(
     caplog: pytest.LogCaptureFixture,
     db_uri: str,
     notify: str,
+    create: str,
 ) -> None:
     from omnigent.server.routes import sessions as sessions_mod
 
@@ -73,18 +75,32 @@ async def test_child_create_records_its_runner_notify_and_never_fails_on_it(
     serving.append(runner)
 
     with caplog.at_level(logging.WARNING):
-        create = asyncio.create_task(
-            auth_client.post(
+        if create == "json":
+            request = auth_client.post(
                 "/v1/sessions",
                 json={"agent_id": agent["id"], "parent_session_id": parent_id},
                 headers=_HEADERS,
             )
-        )
+        else:
+            # A child uploaded with its own agent bundle (sys_session_create's config_path).
+            request = auth_client.post(
+                "/v1/sessions",
+                data={"metadata": json.dumps({"parent_session_id": parent_id})},
+                files={
+                    "bundle": (
+                        "agent.tar.gz",
+                        build_agent_bundle(name="child"),
+                        "application/gzip",
+                    )
+                },
+                headers=_HEADERS,
+            )
+        created_child = asyncio.create_task(request)
         if notify == "retired":
             # The runner's tunnel goes away mid-notify: its attempt is retired, not the create.
             await asyncio.wait_for(entered.wait(), 10)
             auth_app.state.runner_session_initializer.invalidate_runner(RUNNER)
-        response = await asyncio.wait_for(create, 30)
+        response = await asyncio.wait_for(created_child, 30)
 
     assert response.status_code == 201, response.text
     body = response.json()
@@ -95,6 +111,6 @@ async def test_child_create_records_its_runner_notify_and_never_fails_on_it(
     initializer = auth_app.state.runner_session_initializer
     # A notify that answered is this tunnel's setup of the child; a failed or retired one is not.
     assert initializer.is_initialized(child, runner) is (notify == "answers")
-    failed = [r for r in caplog.records if "Failed to notify runner about session" in r.message]
+    failed = [r for r in caplog.records if "Failed to notify runner about" in r.message]
     assert len(failed) == (notify != "answers"), [r.message for r in caplog.records]
     await runner.aclose()

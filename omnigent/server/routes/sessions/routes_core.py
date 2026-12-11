@@ -2960,6 +2960,7 @@ def register_core_routes(
                         result.agent_id,
                         runner_router,
                         conversation_store=conversation_store,
+                        initializer=getattr(request.app.state, "runner_session_initializer", None),
                     )
                 # Grant the creator ownership BEFORE scheduling the managed
                 # launch, mirroring the JSON path: a managed-guard failure
