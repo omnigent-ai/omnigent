@@ -209,12 +209,9 @@ async def _run(
                 + ("the space it made was removed" if removed else "it kept the space it made")
                 + ", so don't use it as a template"
             )
-        # A null session_id is this session too: models that fill every optional field send
-        # null for one they mean to leave out, and a space no session shows sends its
-        # actions and replies to a new session instead of this one.
-        session_id = args.get("session_id")
+        session_id = args.get("session_id", conversation_id)
         if session_id is None:
-            session_id = conversation_id
+            return created
         try:
             await server.call(
                 "PUT",

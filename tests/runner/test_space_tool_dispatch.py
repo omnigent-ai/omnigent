@@ -134,16 +134,6 @@ async def _call(client: httpx.AsyncClient, tool: str, call_id: str | None = None
     return json.loads(output)
 
 
-async def _shown_beside(server: httpx.AsyncClient, space_id: str) -> tuple[list[str], str | None]:
-    """The sessions that show the space, and the session its actions reach."""
-    shown = []
-    for session in (SESSION, OTHER_SESSION):
-        items = (await server.get(f"/v1/spaces/sessions/{session}")).json()["items"]
-        if space_id in [item["id"] for item in items]:
-            shown.append(session)
-    return shown, (await server.get(f"/v1/spaces/{space_id}/session")).json()["session_id"]
-
-
 @pytest.mark.asyncio
 async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     server: httpx.AsyncClient,
@@ -152,7 +142,8 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     space_id = created["id"]
     assert created["browse_url"] == f"/space/{space_id}"
     assert created["shown_in_session"] == SESSION
-    assert await _shown_beside(server, space_id) == ([SESSION], SESSION)
+    shown = (await server.get(f"/v1/spaces/sessions/{SESSION}")).json()["items"]
+    assert [item["id"] for item in shown] == [space_id]
 
     revision = await _call(
         server,
@@ -297,22 +288,19 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
 
 
 @pytest.mark.asyncio
-async def test_a_new_space_is_this_sessions_space_unless_the_call_names_another(
+async def test_a_null_session_id_makes_a_space_no_session_shows(
     server: httpx.AsyncClient,
 ) -> None:
-    # Models that fill every optional field send null for one they mean to leave out.
     created = await _call(server, "sys_space_create", name="Board", session_id=None)
-    assert created["shown_in_session"] == SESSION
-    assert await _shown_beside(server, created["id"]) == ([SESSION], SESSION)
-
-    there = await _call(server, "sys_space_create", name="Board", session_id=OTHER_SESSION)
-    assert there["shown_in_session"] == OTHER_SESSION
-    assert await _shown_beside(server, there["id"]) == ([OTHER_SESSION], OTHER_SESSION)
+    assert "shown_in_session" not in created
+    shown = (await server.get(f"/v1/spaces/sessions/{SESSION}")).json()["items"]
+    assert created["id"] not in [item["id"] for item in shown]
+    assert (await server.get(f"/v1/spaces/{created['id']}/session")).json()["session_id"] is None
 
 
 @pytest.mark.asyncio
 async def test_record_calls_follow_a_publish_made_meanwhile(server: httpx.AsyncClient) -> None:
-    space_id = (await _call(server, "sys_space_create", name="Board"))["id"]
+    space_id = (await _call(server, "sys_space_create", name="Board", session_id=None))["id"]
     revisions = []
     for html in ("<main>1</main>", "<main>2</main>"):
         revisions.append(
