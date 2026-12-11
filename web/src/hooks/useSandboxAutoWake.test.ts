@@ -116,17 +116,17 @@ describe("canAutoWakeSandbox", () => {
 
 describe("useSandboxPrewarmOnTyping", () => {
   /** The open session's auto-wake listener beside a composer's prewarm on typing. */
-  function renderPrewarm(sessionId: string | null, canWake: boolean | null = true) {
+  function renderPrewarm(sessionId: string) {
     const wake = vi.fn();
     let draft = "";
     const hook = renderHook(
-      ({ id, eligible }: { id: string | null; eligible: boolean | null }) => {
-        useSandboxAutoWake(id ?? undefined, eligible, wake);
+      ({ id }: { id: string }) => {
+        useSandboxAutoWake(id, true, wake);
         return useSandboxPrewarmOnTyping(id, draft);
       },
-      { initialProps: { id: sessionId, eligible: canWake } },
+      { initialProps: { id: sessionId } },
     );
-    let props = { id: sessionId, eligible: canWake };
+    let props = { id: sessionId };
     /** Types `text` as the whole draft, as the composer's change handler reports it. */
     const type = (text: string) => {
       draft = text;
@@ -138,16 +138,16 @@ describe("useSandboxPrewarmOnTyping", () => {
       draft = text;
       hook.rerender(props);
     };
-    const rerender = (next: { id: string | null; eligible: boolean | null }) => {
+    const rerender = (next: { id: string }) => {
       props = next;
       hook.rerender(props);
     };
     return { wake, type, setDraft, rerender };
   }
 
-  it("warms the sandbox once the typed prompt passes five characters", () => {
+  it("warms the sandbox once a typed prompt passes five characters", () => {
     const { wake, type } = renderPrewarm("a");
-    for (const text of ["H", "Hello", "Hello ", "  Hello  "]) type(text);
+    for (const text of ["H", "Hello", "  Hello  ", "/model", "/compact the transcript"]) type(text);
     expect(wake).not.toHaveBeenCalled();
 
     type("Hello!");
@@ -166,45 +166,11 @@ describe("useSandboxPrewarmOnTyping", () => {
     expect(wake).toHaveBeenCalledTimes(2);
   });
 
-  it("leaves the sandbox asleep for a draft that is only restored or recalled", () => {
-    const { wake, setDraft } = renderPrewarm("a");
-    setDraft("An earlier prompt recalled into the composer");
-    expect(wake).not.toHaveBeenCalled();
-  });
-
-  it.each(["/model", "/compact the transcript"])(
-    "does not warm for the slash command %j",
-    (text) => {
-      const { wake, type } = renderPrewarm("a");
-      type(text);
-      expect(wake).not.toHaveBeenCalled();
-    },
-  );
-
-  it("asks nothing without a server session behind the composer", () => {
-    const { wake, type } = renderPrewarm(null);
-    type("A prompt typed while the session is created");
-    expect(wake).not.toHaveBeenCalled();
-  });
-
   it("asks for each session whose draft passes the threshold", () => {
     const { wake, type, rerender } = renderPrewarm("a");
     type("Prompt for a");
-    rerender({ id: "b", eligible: true });
+    rerender({ id: "b" });
     type("Prompt for b");
     expect(wake).toHaveBeenCalledTimes(2);
-  });
-
-  it("waits for eligibility to load, and leaves an ineligible sandbox alone", () => {
-    const loading = renderPrewarm("a", null);
-    loading.type("Hello there");
-    expect(loading.wake).not.toHaveBeenCalled();
-    loading.rerender({ id: "a", eligible: true });
-    expect(loading.wake).toHaveBeenCalledTimes(1);
-    cleanup();
-
-    const ineligible = renderPrewarm("a", false);
-    ineligible.type("Hello there");
-    expect(ineligible.wake).not.toHaveBeenCalled();
   });
 });

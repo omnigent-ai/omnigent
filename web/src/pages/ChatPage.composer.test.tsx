@@ -74,6 +74,7 @@ import {
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -937,20 +938,9 @@ describe("Composer session drafts", () => {
 
 describe("Composer sandbox prewarm", () => {
   /** The open session's auto-wake listener, as ChatPage mounts it for an asleep, wakeable sandbox. */
-  function WakeListener({ sessionId, wake }: { sessionId: string; wake: () => void }) {
-    useSandboxAutoWake(sessionId, true, wake);
+  function WakeListener({ sessionId }: { sessionId: string }) {
+    useSandboxAutoWake(sessionId, true, () => void wakeSandboxSession(sessionId));
     return null;
-  }
-
-  function renderComposerWithWake() {
-    const wake = vi.fn();
-    render(
-      <>
-        <WakeListener sessionId="conv_prewarm" wake={wake} />
-        <Composer {...composerProps()} />
-      </>,
-    );
-    return wake;
   }
 
   beforeEach(() => {
@@ -963,31 +953,35 @@ describe("Composer sandbox prewarm", () => {
     cleanup();
     clearSessionDrafts();
     localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    vi.restoreAllMocks();
   });
 
-  it("wakes the sandbox once the typed prompt passes five characters", () => {
-    const wake = renderComposerWithWake();
-    fireEvent.change(textarea(), { target: { value: "Hello" } });
-    expect(wake).not.toHaveBeenCalled();
-
-    fireEvent.change(textarea(), { target: { value: "Hello!" } });
-    fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
-    expect(wake).toHaveBeenCalledTimes(1);
-  });
-
-  it("leaves the sandbox asleep while an old prompt or saved draft is only viewed", async () => {
+  it("wakes the sandbox only once a new prompt is typed past five characters", async () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
     setSessionDraft("conv_prewarm", { text: "A saved draft from yesterday", files: [] });
     localStorage.setItem(
       "omnigent:prompt-history:conv_prewarm",
       JSON.stringify(["An older prompt in this session"]),
     );
-    const wake = renderComposerWithWake();
+    render(
+      <>
+        <WakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    // Viewing a restored draft or a recalled prompt leaves the sandbox asleep.
     await waitFor(() => expect(textarea()).toHaveValue("A saved draft from yesterday"));
-
     fireEvent.change(textarea(), { target: { value: "" } });
     fireEvent.keyDown(textarea(), { key: "ArrowUp" });
     expect(textarea()).toHaveValue("An older prompt in this session");
-    expect(wake).not.toHaveBeenCalled();
+    fireEvent.change(textarea(), { target: { value: "Hello" } });
+    expect(retry).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea(), { target: { value: "Hello!" } });
+    fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry).toHaveBeenCalledWith("conv_prewarm");
+    expect(textarea()).toHaveValue("Hello! Pick up the");
   });
 });
 

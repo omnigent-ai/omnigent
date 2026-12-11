@@ -2001,10 +2001,9 @@ feature overrides cannot enable unavailable ticket routes.
   `retry_session`, spins the chip and menu dots with no toast, and turns them
   green once `/health` reports the host online. Sibling tests cover a failed
   wake's error toast and Reconnect host retry, a session opened mid-wake, and a
-  wake whose stage outlasts its limit. Typing a prompt past five characters
-  wakes it, and recalling an old prompt with ↑ does not, in
-  `test_typing_a_prompt_prewarms_asleep_sandbox` and
-  `test_viewing_an_old_prompt_leaves_sandbox_asleep` of the same file; the
+  wake whose stage outlasts its limit. Recalling an old prompt with ↑ leaves
+  it asleep and typing a prompt past five characters wakes it, in
+  `test_typing_a_prompt_prewarms_asleep_sandbox` of the same file; the
   threshold, once-per-draft and slash-command rules are in
   `web/src/hooks/useSandboxAutoWake.test.ts` and
   `web/src/pages/ChatPage.composer.test.tsx`. No passive open wake, Files/Changes/Pull
