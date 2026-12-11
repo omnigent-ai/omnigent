@@ -1,0 +1,150 @@
+"""E2E: a burst of session creates with large agent specs doesn't stall the server.
+
+``POST /v1/sessions`` validates the uploaded agent bundle by parsing every
+``config.yaml`` in it, the root agent's and each sub-agent's. The parse runs in
+a worker thread, but PyYAML's pure-Python parser holds the GIL for the whole
+parse, tens of milliseconds for a large prompt. With several creates at once,
+the event loop waits behind those workers for the GIL, and every other request
+and socket message on the server waits with it.
+
+The server is real and nothing is slowed. The bundle is an agent with three
+sub-agents, each with a prompt of about 200 KB. Eight clients create a session
+from it at once while a probe GETs ``/health`` every 10 ms. Every create must
+succeed, and every probe call that overlaps the burst must answer within the
+limit.
+
+Run:
+    uv run --no-sync pytest \\
+        tests/e2e/test_large_agent_spec_creates_keep_server_responsive_e2e.py -v -s
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import httpx
+import pytest
+import yaml
+
+from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from tests._helpers.loop_responsiveness import (
+    ResponsivenessProbe,
+    assert_responsive,
+    rest_probe,
+)
+from tests._helpers.server_runner import server_runner
+from tests._helpers.session import bundle_files, post_session_bundle
+
+_REPO = Path(__file__).resolve().parents[2]
+_CREATES = 8
+_SUB_AGENTS = 3
+_PROMPT_BYTES = 200 * 1024
+# A healthy call answers in a few milliseconds during the burst. Parsing these
+# specs with the pure-Python parser held calls for several hundred.
+_MAX_PROBE_LATENCY_S = 0.1
+_MIN_PROBE_CALLS = 5
+# Probe calls 10 ms apart, so a stall shows at about its full length.
+_PROBE_INTERVAL_S = 0.01
+_INTERNAL = {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
+
+
+def _agent_config(name: str) -> bytes:
+    """A ``config.yaml`` whose prompt is about ``_PROMPT_BYTES`` of review guidance."""
+    line = (
+        "- Review each change for correctness, naming, tests and docs; cite the file and line.\n"
+    )
+    prompt = (line * (_PROMPT_BYTES // len(line) + 1))[:_PROMPT_BYTES]
+    config = {
+        "spec_version": 1,
+        "name": name,
+        "prompt": prompt,
+        "executor": {
+            "type": "omnigent",
+            "model": name,
+            "config": {"harness": "openai-agents"},
+            "auth": {"type": "api_key", "api_key": "unused", "base_url": "http://127.0.0.1:9/v1"},
+        },
+    }
+    return yaml.safe_dump(config, width=1000).encode()
+
+
+def _large_bundle() -> bytes:
+    """An agent with ``_SUB_AGENTS`` sub-agents, every spec with a large prompt."""
+    files = {"config.yaml": _agent_config("large-reviewer")}
+    for i in range(_SUB_AGENTS):
+        files[f"agents/reviewer-{i}/config.yaml"] = _agent_config(f"reviewer-{i}")
+    return bundle_files(files)
+
+
+@pytest.mark.min_server_version("0.26.0")
+def test_a_burst_of_large_spec_session_creates_keeps_other_requests_fast(
+    tmp_path: Path,
+) -> None:
+    bundle = _large_bundle()
+    with (
+        server_runner(tmp_path / "stack", server_cwd=_REPO) as stack,
+        httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client,
+    ):
+        # One create first, so the burst measures parsing rather than first-use imports.
+        warm = post_session_bundle(client.post, "/v1/sessions", bundle, headers=_INTERNAL)
+        assert warm.status_code == 201, warm.text[:500]
+        start_together = threading.Barrier(_CREATES)
+
+        def create(_: int) -> httpx.Response:
+            with httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as own:
+                start_together.wait()
+                return post_session_bundle(own.post, "/v1/sessions", bundle, headers=_INTERNAL)
+
+        with (
+            rest_probe(stack.base_url, "/health") as health_call,
+            ResponsivenessProbe(
+                health_call, interval_s=_PROBE_INTERVAL_S, name="health"
+            ) as health,
+        ):
+            health.wait_for_samples(5)
+            started, started_wall = ResponsivenessProbe.mark(), time.time()
+            with ThreadPoolExecutor(_CREATES) as pool:
+                responses = list(pool.map(create, range(_CREATES)))
+            ended, ended_wall = ResponsivenessProbe.mark(), time.time()
+            window = health.window(
+                started, ended, label="GET /health while creating sessions from large specs"
+            )
+        created = [
+            str(response.json()["session_id"])
+            for response in responses
+            if response.status_code == 201
+        ]
+        # Positive evidence: each new session serves its agent, parsed from the bundle.
+        agents = [client.get(f"/v1/sessions/{session_id}/agent") for session_id in created]
+
+    print(
+        json.dumps(
+            {
+                "creates": _CREATES,
+                "bundle_bytes": len(bundle),
+                "took_s": round(ended_wall - started_wall, 3),
+            }
+            | window.as_dict()
+        )
+    )
+    problems = [
+        f"create {i}: HTTP {response.status_code} {response.text[:300]}"
+        for i, response in enumerate(responses, start=1)
+        if response.status_code != 201
+    ]
+    if len(set(created)) != len(created):
+        problems.append(f"creates returned duplicate session ids: {created}")
+    problems += [
+        f"session {session_id}: agent HTTP {agent.status_code} {agent.text[:300]}"
+        for session_id, agent in zip(created, agents, strict=True)
+        if agent.status_code != 200 or agent.json().get("name") != "large-reviewer"
+    ]
+    try:
+        assert_responsive(window, max_latency_s=_MAX_PROBE_LATENCY_S, min_samples=_MIN_PROBE_CALLS)
+    except AssertionError as stalled:
+        problems.append(str(stalled))
+    assert not problems, "\n\n".join(problems)
