@@ -475,7 +475,10 @@ def test_standby_that_fails_to_load_leaves_the_host_to_start_cold(
 def test_standby_takes_the_login_shell_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / ".bash_profile").write_text("export OMNIGENT_TEST_LOGIN_ONLY='from profile'\n")
+    # The banner stands for anything a profile script prints to stdout.
+    (tmp_path / ".bash_profile").write_text(
+        "echo Welcome\nexport OMNIGENT_TEST_LOGIN_ONLY='from profile'\n"
+    )
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_TEST_INHERITED", "kept")
     # monkeypatch restores the variables that the call below replaces.
@@ -485,6 +488,7 @@ def test_standby_takes_the_login_shell_environment(
 
     assert os.environ["OMNIGENT_TEST_LOGIN_ONLY"] == "from profile"
     assert os.environ["OMNIGENT_TEST_INHERITED"] == "kept"
+    assert not any("Welcome" in name for name in os.environ)
 
 
 def test_standby_preload_names_importable_modules() -> None:
