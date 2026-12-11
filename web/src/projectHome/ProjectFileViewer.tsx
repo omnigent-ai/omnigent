@@ -6,7 +6,7 @@ import { ProjectFileScopeContext, projectFileScopeId } from "./projectFileViewer
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
-import { withBasePath } from "@/lib/basePath";
+import { stripBasePath, withBasePath } from "@/lib/basePath";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
   useLayoutEffect,
@@ -999,8 +999,9 @@ export function ProjectFileViewerHost({
         return false;
       }
       const prefix = `/v1/projects/${encodeURIComponent(projectId)}/files/`;
-      if (url.origin !== window.location.origin || !url.pathname.startsWith(prefix)) return false;
-      const match = /^([^/]+)\/content$/.exec(url.pathname.slice(prefix.length));
+      const pathname = stripBasePath(url.pathname);
+      if (url.origin !== window.location.origin || !pathname.startsWith(prefix)) return false;
+      const match = /^([^/]+)\/content$/.exec(pathname.slice(prefix.length));
       if (!match) return false;
       let fileId: string;
       try {

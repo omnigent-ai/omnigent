@@ -882,14 +882,17 @@ describe("Factory files", () => {
     await screen.findByText("1 / 1");
   });
 
+  // Authored links may already contain the deployment prefix, including absolute same-origin URLs.
   it.each([
-    ["", "", false],
-    ["/mount", "", false],
-    ["", "/proxy/6767", false],
-    ["", "", true],
+    ["", "", false, "canonical"],
+    ["/mount", "", false, "canonical"],
+    ["", "/proxy/6767", false, "canonical"],
+    ["", "/proxy/6767", false, "prefixed"],
+    ["", "/proxy/6767", false, "absolute"],
+    ["", "", true, "canonical"],
   ] as const)(
-    "routes same-project links in Markdown Preview before the session-file fallback: %s / base %s / bounded %s",
-    async (prefix, deploymentBase, bounded) => {
+    "routes same-project links in Markdown Preview before the session-file fallback: %s / base %s / bounded %s / target %s",
+    async (prefix, deploymentBase, bounded, target) => {
       const state = await serve();
       vi.stubGlobal("__OMNIGENT_BASE_PATH__", deploymentBase);
       userEvent.setup();
@@ -898,8 +901,15 @@ describe("Factory files", () => {
         opened.push(String(url));
         return null;
       });
-      state.content =
-        "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)\n\n[Same-file review](/v1/projects/project/files/file/content?comment=target)";
+      const authoredBase =
+        target === "absolute"
+          ? `${window.location.origin}${deploymentBase}`
+          : target === "prefixed"
+            ? deploymentBase
+            : "";
+      const contentLink = (id: string, query = "") =>
+        `${authoredBase}/v1/projects/project/files/${id}/content${query}`;
+      state.content = `[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](${contentLink("other")})\n\n[Download](${contentLink("other", "?download=1")})\n\n[Same-file review](${contentLink("file", "?comment=target")})`;
       state.comments = [
         comment,
         { ...comment, id: "target", body: "Target review", status: "addressed" },
@@ -974,7 +984,12 @@ describe("Factory files", () => {
       await mode("Preview");
       const contentPath = `${deploymentBase}/v1/projects/project/files/other/content`;
       const related = await screen.findByRole("link", { name: "Related notes" });
-      expect.soft(related).toHaveAttribute("href", contentPath);
+      expect
+        .soft(related)
+        .toHaveAttribute(
+          "href",
+          target === "absolute" ? `${window.location.origin}${contentPath}` : contentPath,
+        );
       expect
         .soft(screen.getByRole("link", { name: "External guide" }))
         .toHaveAttribute("href", "https://example.com/guide");
