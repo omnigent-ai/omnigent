@@ -4,7 +4,8 @@
 straight to the client instead of through a per-chunk relay. These tests drive
 the real ``create_app`` stack with a few fault routes and pin what it records:
 the status booked for normal, missing, failing and streamed responses, the
-``X-Request-Id`` header, that a client disconnecting mid-stream is booked once
+``X-Request-Id`` header, the access-log line written at response start (with
+its duration and request id), that a client disconnecting mid-stream is booked once
 and not as a failure, and that an exception after the response started keeps
 its committed status.
 
@@ -20,6 +21,8 @@ Two behaviours are intentionally different from the former
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -186,7 +189,7 @@ async def test_status_codes_and_request_id_are_booked_as_before(
     assert boom_end["phase"] == "error"
 
 
-async def test_a_streamed_response_reaches_the_client_chunk_for_chunk(
+async def test_a_streamed_response_is_booked_as_before(
     runtime_init: None, db_uri: str, tmp_path: Path, recorded: dict[str, list[dict[str, Any]]]
 ) -> None:
     transport = httpx.ASGITransport(app=_make_app(db_uri, tmp_path))
@@ -203,6 +206,52 @@ async def test_a_streamed_response_reaches_the_client_chunk_for_chunk(
     assert duration["status_code"] == 200 and duration["failed"] is False
     [end] = _for(recorded["ends"], _STREAM)
     assert end["phase"] == "ok" and end["request_id"] == request_id
+
+
+async def test_the_access_log_line_at_response_start_has_its_duration_and_request_id(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """The server writes the access line on ``http.response.start``; it must be complete then."""
+    app = _make_app(db_uri, tmp_path)
+    formatter = performance_metrics.RequestDurationAccessFormatter(
+        fmt="%(client_addr)s %(request_line)s %(status_code)s", use_colors=False
+    )
+    lines: list[str] = []
+    request_ids: list[str] = []
+    request_delivered = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal request_delivered
+        if not request_delivered:
+            request_delivered = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            # What the server does on the response start: log the access record.
+            record = logging.LogRecord(
+                "uvicorn.access",
+                logging.INFO,
+                __file__,
+                0,
+                '%s - "%s %s HTTP/%s" %d',
+                ("127.0.0.1:1", "GET", _STREAM, "1.1", message["status"]),
+                None,
+            )
+            lines.append(formatter.format(record))
+            request_ids.extend(v.decode() for k, v in message["headers"] if k == b"x-request-id")
+
+    await asyncio.wait_for(app(_get_scope(_STREAM), receive, send), timeout=10)
+
+    [line] = lines
+    [request_id] = request_ids
+    logged = re.search(r" (\d+\.\d)ms rid=(\w+)", line)
+    assert logged is not None, line
+    assert logged.group(2) == request_id
+    # The line carries the time to response start, well before the stream's body ends.
+    assert float(logged.group(1)) / 1000 < _CHUNK_GAP_S
 
 
 async def test_a_client_disconnecting_mid_stream_is_booked_once_and_not_as_failed(

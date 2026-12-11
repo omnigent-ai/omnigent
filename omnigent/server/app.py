@@ -1065,20 +1065,13 @@ class _HttpMetricsMiddleware:
     """
     ASGI middleware that counts each HTTP request and enriches access logs.
 
-    Successor of the former ``_record_server_metrics``, registered with
-    ``@app.middleware("http")`` and so run by Starlette's
-    ``BaseHTTPMiddleware``. That runs the app in a child task and relays
-    every response message, including each chunk of a streamed body,
-    through an in-process memory stream to the parent task, so every SSE
-    event to every viewer paid an extra cross-task hop on the event loop.
-    Here the app runs inline on the ASGI scope and its messages go
-    straight to ``send``. The metrics, labels, logs and status booking are
-    the same, with the two differences inherent to pure ASGI: the handler
-    runs in the same task context (a ContextVar it sets is visible to the
-    ``finally`` block, where the old child context hid it — the audit bag
-    was and stays the intended channel), and the ``finally`` completes when
-    the response body finishes streaming instead of when the response
-    starts, so durations cover the full body.
+    Runs the app inline, so streamed body chunks go straight to ``send``,
+    and records completion when the app returns. The access-log line, which
+    the server writes at response start, gets the time to response start.
+    Completion covers the whole body: request durations, and the in-flight
+    count, include the time a stream stays open. The handler runs in this
+    middleware's context, so a ContextVar it sets is visible when the end
+    event is emitted.
 
     :param app: Downstream ASGI app.
     :param metrics: Process-local server metrics tracker.
@@ -1204,6 +1197,7 @@ class _HttpMetricsMiddleware:
 
         failed = False
         status_code: int | None = None
+        response_started = False
         started_at = self._metrics.request_started()
 
         async def send_with_request_id(message: Message) -> None:
@@ -1213,9 +1207,15 @@ class _HttpMetricsMiddleware:
             :param message: ASGI message emitted by the downstream app,
                 e.g. ``{"type": "http.response.start", "status": 200, ...}``.
             """
-            nonlocal status_code
+            nonlocal status_code, response_started
             if message["type"] == "http.response.start":
                 status_code = message["status"]
+                response_started = True
+                # The server formats the access-log line when it receives the
+                # response start, so its duration (time to response start, as
+                # before) must be set first. ``started_at`` is on the tracker's
+                # default ``time.monotonic`` clock.
+                set_request_duration_for_access_log(time.monotonic() - started_at)
                 # Same stamp the old middleware set on the returned Response's
                 # headers, applied to the start message itself. Any downstream
                 # value is replaced (the unhandled-exception handler echoes the
@@ -1288,7 +1288,10 @@ class _HttpMetricsMiddleware:
                 started_at=started_at,
                 failed=request_failed,
             )
-            set_request_duration_for_access_log(duration_seconds)
+            if not response_started:
+                # No response went out yet, e.g. an error the outer error
+                # middleware answers after this unwinds.
+                set_request_duration_for_access_log(duration_seconds)
             route = request_route_template_for_metrics(request)
             # Handler-attached attributes ride the end event. A handler that
             # learns the session id mid-request (create_session, launch_runner —
