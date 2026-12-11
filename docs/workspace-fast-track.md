@@ -115,7 +115,7 @@ source with Rust.
      no recorded destination ask again, with no restart. Recorded destinations
      are unchanged. Main records the alias only after a token-checked
      `ListDirectory` call over it succeeds (`web/electron/src/sshTargets.js`).
-     A server has one question open at a time. Its other suggestions read
+     One question is open at a time. Other suggestions read
      through the server meanwhile, without the page backing off, and are asked
      on a later read. After "Not now", that server's aliases aren't asked about
      again until the app restarts. An allowed alias that fails isn't tried

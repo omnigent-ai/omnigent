@@ -542,7 +542,7 @@ async function approveSshTarget(win, serverUrl, alias) {
       `${new URL(serverUrl).host} says this session's host runs on the SSH destination "${alias}". ` +
       "Omnigent would connect with your SSH config and keys, check that the host is there, and read files from it directly instead of through the server.\n\n" +
       "Allow applies to all SSH file reads on this computer, for every server and host, from now on. Omnigent won't ask again.\n\n" +
-      `Allow only if you recognize "${alias}".`,
+      "Allow only if you trust every Omnigent server you use in this app.",
   });
   return response === 1;
 }

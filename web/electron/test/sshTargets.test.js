@@ -66,7 +66,7 @@ describe("createSshTargetChecks", () => {
     assert.equal(other.asked, 1, "only the other server is asked");
   });
 
-  it("leaves a server's other suggestions to a later read while its question is open", async () => {
+  it("leaves every other suggestion to a later read while a question is open", async () => {
     const checks = checksWith();
     let allow;
     const first = counted(
@@ -80,12 +80,13 @@ describe("createSshTargetChecks", () => {
 
     const firstVerdict = checks.verify(SERVER, "host-1", "a1", first);
     assert.equal(await checks.verify(SERVER, "host-2", "a2", sameServer), "busy");
-    assert.equal(await checks.verify(OTHER_SERVER, "host-1", "a1", otherServer), true);
+    assert.equal(await checks.verify(OTHER_SERVER, "host-1", "a1", otherServer), "busy");
     allow();
 
     assert.equal(await firstVerdict, true);
     assert.equal(await checks.verify(SERVER, "host-2", "a2", sameServer), true);
-    assert.equal(sameServer.asked, 0, "the one Allow covers the server's other alias");
+    assert.equal(await checks.verify(OTHER_SERVER, "host-1", "a1", otherServer), true);
+    assert.equal(sameServer.asked + otherServer.asked, 0, "the one Allow covers both");
   });
 
   it("leaves one refused token to the page, then backs off when the next is refused too", async () => {

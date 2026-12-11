@@ -30,8 +30,8 @@ function suggestedAlias(alias) {
  */
 function createSshTargetChecks(deps) {
   const now = deps.now ?? Date.now;
-  // Set only when Allow couldn't be saved. Otherwise the saved setting alone decides,
-  // so turning it off applies at once.
+  // Set only when Allow couldn't be saved. Otherwise settings.json alone decides,
+  // so removing the setting there applies at once.
   let allowedForRun = false;
   // Read on each check, so the saved setting takes effect without a restart.
   const isAllowed = () => allowedForRun || deps.isAllowedEverywhere();
@@ -43,8 +43,8 @@ function createSshTargetChecks(deps) {
   // When the host last refused a suggestion's probe; a second refusal soon after is a failure.
   const refusedAt = new Map();
   const pending = new Map();
-  // Servers with a question open; their other suggestions wait for a later read.
-  const asking = new Set();
+  // One question at a time, since its answer covers every server.
+  let asking = false;
 
   // One Allow covers every server, host and alias, so it is saved rather than kept per alias.
   function allowEverywhere() {
@@ -58,12 +58,12 @@ function createSshTargetChecks(deps) {
 
   async function check(key, serverUrl, hostId, alias, { approve, proves }) {
     if (!isAllowed()) {
-      asking.add(serverUrl);
+      asking = true;
       // null: the question couldn't be shown, so nothing is remembered.
       const answer = await Promise.resolve()
         .then(approve)
         .catch(() => null);
-      asking.delete(serverUrl);
+      asking = false;
       if (answer !== true) {
         if (answer === false) declined.add(serverUrl);
         return false;
@@ -96,7 +96,7 @@ function createSshTargetChecks(deps) {
     /**
      * Resolve true once the user allows `alias` and it proves to reach `hostId`
      * (and is recorded), "refused" the first time the host there refuses the
-     * call's token, "busy" while another question for the server is open, else
+     * call's token, "busy" while another question is open, else
      * false. Concurrent checks of one suggestion share one attempt.
      *
      * @param {string} serverUrl
@@ -114,7 +114,7 @@ function createSshTargetChecks(deps) {
       if (declined.has(serverUrl)) return Promise.resolve(false);
       if ((failedUntil.get(key) ?? 0) > now()) return Promise.resolve(false);
       failedUntil.delete(key);
-      if (asking.has(serverUrl) && !isAllowed()) return Promise.resolve("busy");
+      if (asking && !isAllowed()) return Promise.resolve("busy");
       const attempt = check(key, serverUrl, hostId, alias, steps).finally(() =>
         pending.delete(key),
       );
