@@ -1,6 +1,7 @@
 """Pending startup messages reuse item status, ordering, encryption and deletion."""
 
 import base64
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -405,3 +406,50 @@ def test_pending_input_pages_continue_in_submission_order(db_uri):
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
         item.id for item in saved
     ]
+
+
+def _item_write_predicate(statements: list[str]) -> str:
+    """Return the WHERE clause of the one statement that wrote conversation_items."""
+    [statement] = [
+        statement
+        for statement in statements
+        if re.match(r"\s*(UPDATE|DELETE FROM) conversation_items\s", statement)
+    ]
+    return re.split(r"\sWHERE\s", statement, maxsplit=1)[1]
+
+
+@pytest.mark.parametrize("known_created_at", [False, True], ids=["id_only", "full_key"])
+def test_transition_with_known_created_at_matches_and_writes_by_full_key(db_uri, known_created_at):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    item = store.append(session.id, [_input()])[0]
+    created_at = {"created_at": item.created_at} if known_created_at else {}
+
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        claimed = store.transition_pending_input(
+            session.id, item.id, expected="in_progress", status="incomplete", **created_at
+        )
+    stale = store.transition_pending_input(
+        session.id, item.id, expected="in_progress", status="failed", **created_at
+    )
+    unclaimed = store.transition_pending_input(
+        session.id, item.id, expected="incomplete", status="in_progress", **created_at
+    )
+    assert (claimed, stale, unclaimed) == (True, False, True)
+    assert [pending.status for pending in store.list_pending_inputs(session.id)] == ["in_progress"]
+
+    predicate = _item_write_predicate(statements)
+    key_columns = ("workspace_id", "conversation_id", "id")
+    assert all(f"conversation_items.{column} = " in predicate for column in key_columns)
+    # With created_at the write names the whole primary key, so a partition is pruned.
+    assert ("conversation_items.created_at = " in predicate) is known_created_at
+
+    # A created_at that is not the row's addresses no row and changes nothing.
+    assert not store.transition_pending_input(
+        session.id,
+        item.id,
+        expected="in_progress",
+        status=None,
+        created_at=item.created_at + 1,
+    )
+    assert [pending.id for pending in store.list_pending_inputs(session.id)] == [item.id]
