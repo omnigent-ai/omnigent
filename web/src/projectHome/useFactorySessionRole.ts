@@ -2,8 +2,19 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useSyncExternalStore } from "react";
 import { factoryKeys, listIdentities } from "@/lib/factoryApi";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { apiRoleId } from "./factoryTicketLabels";
 import { readFactorySettings, useFactoryFeature } from "./useFactoryProject";
+
+/** Hide project reassignment on known role rows while Factory is available. */
+export function useFactorySessionProjectFixed() {
+  const featureOn = useFactoryFeature();
+  return useCallback(
+    (session: Parameters<typeof isFactoryRoleSession>[0]) =>
+      featureOn && isFactoryRoleSession(session),
+    [featureOn],
+  );
+}
 
 export function useFactorySessionRole({
   sessionId,

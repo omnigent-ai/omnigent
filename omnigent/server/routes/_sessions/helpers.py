@@ -1862,10 +1862,28 @@ async def _apply_liveness_to_items(
         # runner reconnects (see ``_on_runner_connect``'s pending resync).
         if not result.runner_online:
             item.pending_elicitations_count = 0
-            # Background shells end with their runner, which may die without
-            # reporting it; the runner re-reports on reconnect.
-            item.background_work_running = False
-            item.blocked_on = None
+        item.background_work_running, item.blocked_on = _attention_for_runner(
+            not result.runner_online, item.background_work_running, item.blocked_on
+        )
+
+
+def _attention_for_runner(
+    runner_offline: bool, background_work_running: bool, blocked_on: str | None
+) -> tuple[bool, str | None]:
+    """
+    Return a session's background-work flag and terminal block, given its runner.
+
+    Background shells and terminal prompts end with their runner, which may die
+    without reporting it; the runner re-reports both on reconnect.
+
+    :param runner_offline: Whether the session's runner is known to be offline.
+    :param background_work_running: The stored background-work flag.
+    :param blocked_on: The stored terminal-block reason, e.g. ``"permission prompt"``.
+    :returns: ``(False, None)`` for an offline runner, otherwise the stored values.
+    """
+    if runner_offline:
+        return False, None
+    return background_work_running, blocked_on
 
 
 def _targeted_elicitation_event(
@@ -2938,25 +2956,35 @@ async def _persist_external_session_title(
     session_stream.publish(session_id, event.model_dump())
 
 
+def _is_acp_executor_harness(harness: str | None) -> bool:
+    """Whether *harness* runs on the ACP executor: ``acp:<slug>`` agents and builtin ACP rows."""
+    from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+    from omnigent.harness_aliases import canonicalize_harness
+
+    canonical = canonicalize_harness(harness) or harness
+    return canonical == "acp" or canonical in ACP_CLI_HARNESSES
+
+
 def _persist_external_model_options(
     session_id: str,
     conv: Conversation,
     body: SessionEventInput,
 ) -> None:
     """
-    Record the model catalog a native harness's extension reported.
+    Record the model catalog a harness reported.
 
     Sourced from the harness's live model registry (pi-native:
-    ``ctx.modelRegistry.getAvailable()``), so it reflects the models the
-    harness actually loaded no matter how it authenticated — an
-    Omnigent-configured provider OR the harness's own ``/login``. This is why
-    the pi picker populates even in the ``/login`` path, where no
-    ``models.json`` is written into the bridge dir for a file-read to find.
+    ``ctx.modelRegistry.getAvailable()``; an ACP agent: the models it
+    advertised in ``session/new``), so it reflects the models the harness
+    actually loaded no matter how it authenticated — an Omnigent-configured
+    provider OR the harness's own login. This is why the pi picker populates
+    even in the ``/login`` path, where no ``models.json`` is written into the
+    bridge dir for a file-read to find.
 
-    Gated to the pi-native wrapper: only :func:`_fetch_model_options` *serves*
-    this cache for pi-native, so accepting a push from any other session would
-    just leave a stray cache entry alive until teardown. Reject at ingest to
-    keep the contract explicit.
+    Gated to pi-native and ACP sessions: only :func:`_fetch_model_options`
+    *serves* this cache for those, so accepting a push from any other session
+    would just leave a stray cache entry alive until teardown. An unchanged list
+    returns before the harness lookup.
 
     Stores into :data:`_pushed_model_options_cache` (which a browser reload
     does NOT clear — the extension only pushes on session start) and publishes
@@ -2968,14 +2996,9 @@ def _persist_external_model_options(
     :param conv: Conversation row whose labels identify the wrapper.
     :param body: External model-options event body. ``data.models`` must be a
         list of ``{"id": str, ...}`` objects.
-    :raises OmnigentError: If the session is not pi-native, or ``data.models``
-        is missing or malformed.
+    :raises OmnigentError: If the session is neither pi-native nor ACP, or
+        ``data.models`` is missing or malformed.
     """
-    if conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) != _PI_NATIVE_WRAPPER_LABEL_VALUE:
-        raise OmnigentError(
-            "external_model_options is only accepted for pi-native sessions",
-            code=ErrorCode.INVALID_INPUT,
-        )
     raw_models = body.data.get("models")
     if not isinstance(raw_models, list):
         raise OmnigentError(
@@ -2996,6 +3019,16 @@ def _persist_external_model_options(
                 "displayName": display if isinstance(display, str) and display else model_id,
                 "isDefault": bool(raw.get("isDefault", False)) if isinstance(raw, dict) else False,
             }
+        )
+    if _pushed_model_options_cache.get(session_id) == options:
+        return
+    wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+    if wrapper != _PI_NATIVE_WRAPPER_LABEL_VALUE and (
+        wrapper is not None or not _is_acp_executor_harness(_resolve_harness(conv))
+    ):
+        raise OmnigentError(
+            "external_model_options is only accepted for pi-native and ACP sessions",
+            code=ErrorCode.INVALID_INPUT,
         )
     _pushed_model_options_cache[session_id] = options
     _publish_model_options(session_id)
@@ -4186,7 +4219,11 @@ async def _persist_external_acp_subagent_start(
         # won the insert, or an earlier one died before ``set_labels``. Adopt the
         # row and re-stamp, mirroring the native helpers' recovery.
         adopted = await asyncio.to_thread(
-            _find_subagent_child_by_title, conversation_store, parent_id, title
+            _find_subagent_child_by_title,
+            conversation_store,
+            parent_id,
+            title,
+            include_archived=True,
         )
         if adopted is None:
             raise
@@ -4207,6 +4244,8 @@ def _find_subagent_child_by_title(
     conversation_store: ConversationStore,
     parent_id: str,
     title: str,
+    *,
+    include_archived: bool = False,
 ) -> Conversation | None:
     """
     Look up an existing sub-agent child by its exact title.
@@ -4223,6 +4262,8 @@ def _find_subagent_child_by_title(
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
     :param title: Exact child title, e.g. ``"Explore:a5c7effac5a9a35ab"``.
+    :param include_archived: Also match archived children. Collision recovery
+        passes ``True``: an archived child still holds its title in the unique check.
     :returns: Matching child :class:`Conversation`, or ``None`` when no
         row under *parent_id* carries that title.
     """
@@ -4233,6 +4274,7 @@ def _find_subagent_child_by_title(
             parent_conversation_id=parent_id,
             limit=100,
             after=after,
+            include_archived=include_archived,
         )
         for child in page.data:
             if child.title == title:
@@ -4430,7 +4472,7 @@ async def _persist_external_subagent_start(
             runner_id=parent_conv.runner_id,
             sub_agent_name=agent_type,
         )
-    except NameAlreadyExistsError:
+    except NameAlreadyExistsError as exc:
         # The (parent, title) unique index fired: the row already exists
         # but the label-based idempotency lookup above missed it — either
         # a concurrent POST won the insert race, or an earlier POST died
@@ -4445,9 +4487,14 @@ async def _persist_external_subagent_start(
             conversation_store,
             parent_id,
             title,
+            include_archived=True,
         )
         if adopted is None:
-            raise
+            # The colliding row went away before the lookup; a retry creates or finds it.
+            raise OmnigentError(
+                f"sub-agent {subagent_id!r} is being registered concurrently; retry",
+                code=ErrorCode.CONFLICT,
+            ) from exc
         await asyncio.to_thread(conversation_store.set_labels, adopted.id, labels)
         # The POST that created this orphan died before reaching the
         # ``session.created`` publish below, so live clients (the web
@@ -4557,7 +4604,11 @@ async def _create_and_publish_antigravity_child(
         # redelivery that arrived before ``set_labels`` ran. Adopt the row and
         # upsert labels rather than 500ing the sub-agent out of the rail.
         existing = await asyncio.to_thread(
-            _find_subagent_child_by_title, conversation_store, parent_id, title
+            _find_subagent_child_by_title,
+            conversation_store,
+            parent_id,
+            title,
+            include_archived=True,
         )
         if existing is None:
             raise
@@ -4864,6 +4915,7 @@ async def _create_and_publish_codex_child(
                 conversation_store,
                 parent_id,
                 title,
+                include_archived=True,
             )
         if existing is not None:
             await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
@@ -4980,7 +5032,11 @@ async def _create_and_publish_devin_child(
         )
         if existing is None:
             existing = await asyncio.to_thread(
-                _find_subagent_child_by_title, conversation_store, parent_id, title
+                _find_subagent_child_by_title,
+                conversation_store,
+                parent_id,
+                title,
+                include_archived=True,
             )
         if existing is not None:
             await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
@@ -7320,6 +7376,10 @@ async def _launch_runner_on_host_locked(
             )
             return _HostLaunchAttempt(runner_id=new_runner_id)
         request_id = secrets.token_hex(8)
+        # Canonical harness for the host's create-time configuration check, read from
+        # the agent store in a worker. None (agent not resolvable) skips the host-side
+        # check — fail open.
+        harness = await asyncio.to_thread(_resolve_harness, conv)
         launch_frame = encode_host_frame(
             HostLaunchRunnerFrame(
                 request_id=request_id,
@@ -7327,10 +7387,7 @@ async def _launch_runner_on_host_locked(
                 scheduled_run=current_scheduled_run(),
                 workspace=conv.workspace,
                 session_id=conv.id,
-                # Canonical harness (see _resolve_harness) so the host runs the
-                # same configuration check it does at create-time launch. None
-                # (agent not resolvable) skips the host-side check — fail open.
-                harness=_resolve_harness(conv),
+                harness=harness,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     conv.inference_snapshot["runtime_config"] if conv.inference_snapshot else None
@@ -8603,7 +8660,12 @@ async def _forward_session_change_to_runner_impl(
 
     event_type = event.get("type")
     try:
-        if event_type in ("interrupt", "cost_approval_popup", "policy_blocked_notice"):
+        if event_type in (
+            "interrupt",
+            "run_in_background",
+            "cost_approval_popup",
+            "policy_blocked_notice",
+        ):
             runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
         else:
             runner_client = await _get_runner_client(session_id, runner_router)
@@ -9199,7 +9261,9 @@ async def _dispatch_skill_slash_command_to_runner(
         runner_client,
         legacy_name=(legacy_skill_names or {}).get(skill_name),
     )
-    if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
+    if startup_input is not None and not await startup_input.claim(
+        conversation_store, session_id, conversation=conv
+    ):
         return startup_input.input_id
     startup_input_id = startup_input.input_id if startup_input is not None else None
 
@@ -9248,7 +9312,10 @@ async def _dispatch_skill_slash_command_to_runner(
         conversation_store,
     )
 
-    from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+    from omnigent.tools.browser_agent_tools import (
+        browser_agent_tools_turn_flag,
+        host_chrome_turn_flag,
+    )
 
     runner_body: dict[str, Any] = {
         "type": "message",
@@ -9262,6 +9329,7 @@ async def _dispatch_skill_slash_command_to_runner(
         # the turn when no renderer is subscribed to the session stream.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
+        **host_chrome_turn_flag(),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
         # Hand the runner that id so a cold-cache reload drops the
@@ -13856,6 +13924,7 @@ __all__ = [
     "_apply_liveness_to_items",
     "_apply_pending_policy_ask_writes",
     "_attachment_disposition",
+    "_attention_for_runner",
     "_authorize_bundled_parent_and_inherit_runner",
     "_await_settled_managed_launch",
     "_background_task_delivery_status",
@@ -13917,6 +13986,7 @@ __all__ = [
     "_if_none_match_matches",
     "_inherited_parent_permission_launch_args",
     "_invalidate_runner_backed_snapshot_state",
+    "_is_acp_executor_harness",
     "_is_claude_native_subagent",
     "_is_codex_native_subagent",
     "_is_devin_native_subagent",

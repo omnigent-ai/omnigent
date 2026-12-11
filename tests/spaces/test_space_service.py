@@ -4509,6 +4509,12 @@ def test_concurrent_writes_to_a_ruled_collection_all_land(spaces: Fixture) -> No
     app = publish_ruled_board(service, [{**WIP_LIMIT, "max": 100}])
 
     def create(number: int) -> dict:
+        for _attempt in range(2):
+            try:
+                return card(spaces.service(), app, f"c{number}", "doing")
+            except Conflict as error:
+                if error.reason != "busy":
+                    raise
         return card(spaces.service(), app, f"c{number}", "doing")
 
     with ThreadPoolExecutor(max_workers=12) as pool:

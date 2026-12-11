@@ -52,6 +52,8 @@ from tests.e2e_ui.github._pull_request_page_gh import (
     fake_state,
     pull_request_config,
     push,
+    rate_limit_pull_request_reads,
+    review_thread,
     slow_changes,
     slow_label_list,
     take_pull_request_off_branch,
@@ -124,6 +126,7 @@ def _pull_request_stack(
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
     size: dict[str, Any] | None = None,
+    threads: list[dict[str, Any]] | None = None,
     host_env: dict[str, str] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
@@ -142,6 +145,7 @@ def _pull_request_stack(
     :param head_ref: The head branch's name as GitHub reports it.
     :param body: The PR's description, in place of the stand-in's own.
     :param comments: The PR's conversation comments.
+    :param threads: The PR's review conversations.
     :param size: The diff size and update time the PR's overview reports.
     :param host_env: More environment for the host, such as a proxy for its HTTPS reads.
     """
@@ -182,6 +186,7 @@ def _pull_request_stack(
         body=body,
         comments=comments,
         size=size,
+        threads=threads,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -636,7 +641,53 @@ def test_activity_add_a_comment_opens_the_pinned_comment_box(
         page.keyboard.type("Ship it once CI passes")
         expect(box).to_have_value("Ship it once CI passes")
         page.screenshot(path=str(tmp_path / f"activity-add-comment-open-{color_scheme}.png"))
+        # `:` and an emoji's name list GitHub's emoji; after Escape, Control+Space lists again.
+        page.keyboard.type(" :thinkin")
+        emoji = page.get_by_role("listbox", name="Emoji")
+        expect(emoji.get_by_role("option").first).to_have_text("🤔:thinking:")
+        page.keyboard.press("Escape")
+        expect(emoji).to_have_count(0)
+        page.keyboard.press("Control+Space")
+        expect(emoji.get_by_role("option").first).to_have_text("🤔:thinking:")
+        page.screenshot(path=str(tmp_path / f"emoji-completion-{color_scheme}.png"))
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("Ship it once CI passes :thinking: ")
         _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_read_gh_fails_after_the_page_loads_keeps_the_pull_request_and_the_draft(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """Once the page shows the PR, a read that gh fails (rate limited) keeps the PR, the comment
+    being written and its box, and says the refresh failed, not a full-page sign-in state."""
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        activity = overview.get_by_role("region", name="Activity")
+        expect(activity).to_be_visible(timeout=60_000)
+        activity.get_by_role("button", name="Add a comment").click()
+        box = overview.get_by_role("textbox", name="New PR comment")
+        expect(box).to_be_focused()
+        page.keyboard.type("Ship it once CI passes")
+
+        rate_limit_pull_request_reads(session.gh_binary)
+        sidebar.get_by_role("button", name="Refresh pull request").filter(visible=True).click()
+
+        # A manual refresh settles on its own note, with Try again, not the poll's update banner.
+        refresh_failed = sidebar.get_by_role("alert").filter(
+            has_text="Couldn’t refresh this pull request:"
+        )
+        expect(refresh_failed).to_be_visible(timeout=60_000)
+        expect(refresh_failed.get_by_role("button", name="Try again")).to_be_visible()
+        expect(sidebar.get_by_text("Couldn’t open this repository")).to_have_count(0)
+        expect(sidebar.get_by_text(_TITLE).first).to_be_visible()
+        expect(box).to_have_value("Ship it once CI passes")
+        page.screenshot(path=str(tmp_path / "read-failed-keeps-pr.png"))
+        assert any(
+            call["args"][:2] == ["pr", "view"] and call["rc"] == 1
+            for call in gh_calls(session.gh_binary)
+        )
 
 
 def _visible_rings(box_shadow: str) -> list[tuple[float, int]]:
@@ -811,6 +862,38 @@ def test_a_label_added_once_shows_first_while_the_label_list_loads(
         page.screenshot(path=str(tmp_path / f"recent-labels-{color_scheme}.png"))
 
 
+def test_a_files_conversation_count_comes_before_its_line_counts(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A file's conversation count sits before its line counts, so the counts line up."""
+    files = {"parser/split.py": "return text.split()", "parser/strip.py": "return text.strip()"}
+    threads = [
+        review_thread("T1", "parser/split.py", 2, "Why split here?"),
+        review_thread("T2", "parser/split.py", 2, "And on empty input?"),
+    ]
+    revisions = {HEAD: _revision(files)}
+    with _pull_request_stack(tmp_path, revisions=revisions, threads=threads) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        sidebar.get_by_role("button", name="Full screen").click()
+        sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
+        review = sidebar.get_by_test_id("diff-review")
+        count = review.get_by_title("2 conversations")
+        expect(count).to_be_visible(timeout=60_000)
+        # The files' own line counts, in the diffs' headers, in file order.
+        additions = review.locator("[data-additions-count]")
+        expect(additions).to_have_count(2)
+        page.screenshot(path=str(tmp_path / "conversation-count.png"))
+        count_box = count.bounding_box()
+        split_box, strip_box = additions.nth(0).bounding_box(), additions.nth(1).bounding_box()
+        assert count_box and split_box and strip_box
+        assert count_box["x"] + count_box["width"] <= split_box["x"]
+        # With the count before them, both files' line counts end at the same place.
+        split_end = split_box["x"] + split_box["width"]
+        assert abs(split_end - (strip_box["x"] + strip_box["width"])) < 1
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def _open_listed_pull_request(
     sidebar: Locator, number: int, list_root: Locator | None = None
 ) -> None:
@@ -852,6 +935,35 @@ def test_a_pull_request_opened_from_the_list_shows_full_width_until_its_tab_show
         # The first tab, named by its pull request's title, still shows its list.
         sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(others[9])}")).click()
         expect(beside).to_be_visible()
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_long_pull_request_titles_tab_menu_keeps_a_menus_width(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A tab's menu cuts a long PR title short in its Close row, and names it in full on hover."""
+    long_title = (
+        "fix(web): drop the Find button from a pull request's Changes toolbar,"
+        " as on the Diffs page"
+    )
+    with _pull_request_stack(tmp_path, others={12: long_title}) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, 12)
+        tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(long_title[:20])}"))
+        tab.click(button="right")
+        menu = page.get_by_role("menu")
+        close = menu.get_by_role("menuitem", name=re.compile(r"^Close fix\(web\)"))
+        expect(close).to_be_visible(timeout=10_000)
+        page.screenshot(path=str(tmp_path / "tab-menu-light.png"))
+        page.emulate_media(color_scheme="dark")
+        page.screenshot(path=str(tmp_path / "tab-menu-dark.png"))
+        # The menu's width stays a menu's, and the title is cut with an ellipsis.
+        menu_box = menu.bounding_box()
+        assert menu_box and menu_box["width"] <= 320, menu_box
+        label = close.get_by_title(re.compile(r"^Close fix\(web\)"))
+        expect(label).to_have_attribute("title", re.compile(re.escape(long_title)))
+        assert label.evaluate("element => element.scrollWidth > element.clientWidth")
+        assert label.evaluate("element => getComputedStyle(element).textOverflow") == "ellipsis"
         _assert_no_gh_call_failed(session.gh_binary)
 
 
@@ -1343,8 +1455,8 @@ def test_an_added_markdown_files_rich_diff_shows_the_whole_file(
 def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_options(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:
-    """In a narrow rail, Changes' toolbar keeps the counts, find and the tree, and its
-    filters and view toggles move into Diff options."""
+    """In a narrow rail, Changes' toolbar keeps the counts and the tree, and its filters and
+    view toggles move into Diff options. Find has no button there; ⌘F opens it."""
     session = pull_request_session
     sidebar = _open_pull_request_list(page, session)
     row = _row_in_group(sidebar, "Open")
@@ -1367,7 +1479,14 @@ def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_option
     toolbar.screenshot(path=str(tmp_path / "pull-request-toolbar-360.png"), animations="disabled")
     for gathered in ("Filter changed files", "Hide whitespace changes", "More view options"):
         expect(toolbar.get_by_role("button", name=gathered)).to_have_count(0)
-    expect(toolbar.get_by_role("button", name="Find in changes")).to_be_visible()
+    expect(toolbar.get_by_role("button", name="Find in changes")).to_have_count(0)
+    # With the toolbar's button gone, ⌘F opens find while the reader works in the diff.
+    sidebar.get_by_test_id("diff-review").get_by_text("return text.split()").first.click()
+    page.keyboard.press("ControlOrMeta+f")
+    find = page.get_by_test_id("diff-review-find-input")
+    expect(find).to_be_focused()
+    find.press("Escape")
+    expect(find).to_be_hidden()
 
     options = toolbar.get_by_role("button", name="Diff options")
     options.click()

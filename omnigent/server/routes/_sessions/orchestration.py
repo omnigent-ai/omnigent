@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.cli_invocation import cli_invocation
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
     generate_agent_id,
     generate_task_id,
@@ -168,7 +169,6 @@ from omnigent.server.bundles import (
     validate_agent_bundle,
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
-from omnigent.server.factory_turn_cap import enabled as _forwarded_caps_enabled
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
@@ -285,6 +285,7 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
+    _attention_for_runner,
     _await_settled_managed_launch,
     _blocked_on_for,
     _build_new_item,
@@ -320,6 +321,7 @@ from omnigent.server.routes._sessions.helpers import (
     _HostRunnerStopAttempt,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
+    _is_acp_executor_harness,
     _is_codex_native_subagent,
     _is_kiro_native_session,
     _is_native_interrupt_record,
@@ -514,9 +516,11 @@ from omnigent.util.session_lifecycle import (
     title_without_closed_marker,
 )
 from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
+from omnigent.util.trailing_batch_throttle import TrailingBatchThrottle
 
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
+    from omnigent.factory.runtime import FactoryRuntime
     from omnigent.server.host_session_recovery import HostSessionRecoverer
 
 
@@ -1610,26 +1614,37 @@ def _publish_ancestor_subtree_costs(
     :returns: None.
     """
     for ancestor_id in ancestor_ids_from_tree(tree, session_id):
-        ancestor_usage = _sum_subtree_usage(tree, ancestor_id)
-        subtree_cost = _priced_cost_for_display(ancestor_usage)
-        usage_by_model = _usage_by_model_for_display(ancestor_usage)
-        if subtree_cost is None and usage_by_model is None:
-            # Ancestor's subtree has no priced cost or token usage yet —
-            # leave its badge showing "—"/its snapshot value rather than
-            # emit $0.00.
-            continue
-        payload: dict[str, Any] = {
-            "type": "session.usage",
-            "conversation_id": ancestor_id,
-        }
-        if subtree_cost is not None:
-            payload["total_cost_usd"] = subtree_cost
-        if cost_display_hidden():
-            payload["cost_hidden"] = True
-        if usage_by_model is not None:
-            payload["usage_by_model"] = usage_by_model
-        event = SessionUsageEvent(**payload)
-        session_stream.publish(ancestor_id, event.model_dump(exclude_none=True))
+        _publish_subtree_cost(tree, ancestor_id)
+
+
+def _publish_subtree_cost(
+    tree: Sequence[Conversation | SpawnTreeUsage], conversation_id: str
+) -> None:
+    """
+    Publish one conversation's subtree cost from an already-loaded spawn tree.
+
+    :param tree: The spawn tree *conversation_id* belongs to.
+    :param conversation_id: The conversation whose badge to update.
+    :returns: None. Publishes nothing while the subtree has no priced cost or
+        token usage, leaving its badge at "—"/its snapshot rather than $0.00.
+    """
+    subtree_usage = _sum_subtree_usage(tree, conversation_id)
+    subtree_cost = _priced_cost_for_display(subtree_usage)
+    usage_by_model = _usage_by_model_for_display(subtree_usage)
+    if subtree_cost is None and usage_by_model is None:
+        return
+    payload: dict[str, Any] = {
+        "type": "session.usage",
+        "conversation_id": conversation_id,
+    }
+    if subtree_cost is not None:
+        payload["total_cost_usd"] = subtree_cost
+    if cost_display_hidden():
+        payload["cost_hidden"] = True
+    if usage_by_model is not None:
+        payload["usage_by_model"] = usage_by_model
+    event = SessionUsageEvent(**payload)
+    session_stream.publish(conversation_id, event.model_dump(exclude_none=True))
 
 
 def _agent_costs(tree: Sequence[SpawnTreeUsage], session_id: str) -> list[AgentCost]:
@@ -1857,6 +1872,12 @@ def _build_session_response(
         or native_coding_agent_for_harness(harness) is not None
     ):
         labels = {**labels, _CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
+    # As in the session list, a known-offline runner has no live shell or prompt.
+    background_work_running, blocked_on = _attention_for_runner(
+        runner_online is False,
+        conv.background_work_running is True,
+        _blocked_on_for(conv.id, conv.blocked_on),
+    )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1926,6 +1947,8 @@ def _build_session_response(
         archived=conv.archived,
         # Replay the last native Plan after a Server restart.
         todos=conv.session_todos,
+        background_work_running=background_work_running,
+        blocked_on=blocked_on,
         model_options=[
             NativeModelOption.model_validate(option) for option in (model_options or [])
         ],
@@ -2687,50 +2710,188 @@ async def _persist_external_session_usage(
         session_id,
         label_updates,
     )
-    # The displayed cost is this session's SUBTREE total (itself + its
-    # sub-agents), matching the GET snapshot. A sub-agent persists its spend on
-    # its own child conversation, so broadcasting only this session's own cost
-    # would drop a parent's badge back to own-cost on every parent flush and
-    # hide in-flight sub-agent spend until the next child flush (the badge would
-    # oscillate own ⇄ subtree). For a childless session the subtree is just
-    # itself, so this equals own cost — one indexed tree query per flush. The
-    # caller's row supplies the root so the tree scan needs no extra row read.
-    subtree_usage, tree = await asyncio.to_thread(
-        load_session_usage_and_tree_usage,
+    if not has_cumulative:
+        # A context-only report persists no usage, so no subtree total moved:
+        # publish its context fields and let every badge keep its cost.
+        _publish_session_context(session_id, raw_tokens, raw_window)
+        return raw_tokens
+    root_conversation_id = conv.root_conversation_id if conv is not None else None
+    # Context fields a newer report from this session publishes during the tree
+    # read below; those stay as the newer report set them.
+    superseded: set[str] = set()
+
+    async def publish_now() -> None:
+        # The displayed cost is this session's SUBTREE total (itself + its
+        # sub-agents), matching the GET snapshot. A sub-agent persists its spend on
+        # its own child conversation, so broadcasting only this session's own cost
+        # would drop a parent's badge back to own-cost on every parent flush and
+        # hide in-flight sub-agent spend until the next child flush (the badge would
+        # oscillate own ⇄ subtree). For a childless session the subtree is just
+        # itself, so this equals own cost — one indexed tree query per flush. The
+        # caller's row supplies the root so the tree scan needs no extra row read.
+        subtree_usage, tree = await asyncio.to_thread(
+            load_session_usage_and_tree_usage,
+            session_id,
+            conversation_store,
+            root_conversation_id=root_conversation_id,
+        )
+        subtree_cost = _priced_cost_for_display(subtree_usage)
+        usage_by_model = _usage_by_model_for_display(subtree_usage)
+        # Only include fields that were sent; the client treats absent
+        # fields as "no change" so a window-only update doesn't zero tokens.
+        # ``total_cost_usd`` is included only when the subtree is priced
+        # (``exclude_none`` strips it otherwise) — an unpriced session keeps
+        # showing "—" from the snapshot rather than a misleading $0.00.
+        event_payload: dict[str, Any] = {
+            "type": "session.usage",
+            "conversation_id": session_id,
+        }
+        if raw_tokens is not None and "context_tokens" not in superseded:
+            event_payload["context_tokens"] = raw_tokens
+        if raw_window is not None and "context_window" not in superseded:
+            event_payload["context_window"] = raw_window
+        if subtree_cost is not None:
+            event_payload["total_cost_usd"] = subtree_cost
+        if cost_display_hidden():
+            event_payload["cost_hidden"] = True
+        if usage_by_model is not None:
+            event_payload["usage_by_model"] = usage_by_model
+        event = SessionUsageEvent(**event_payload)
+        session_stream.publish(session_id, event.model_dump(exclude_none=True))
+        # This session's usage also moves its ANCESTORS' subtree cost (its spend
+        # rolls up into every ancestor), so re-publish each ancestor's subtree cost
+        # too — otherwise a grandparent's badge wouldn't reflect a deep descendant.
+        # Reuses the tree summed above, so a flush loads it once. No-op for a
+        # top-level session (no ancestors). Threaded: it sums the tree per ancestor.
+        await asyncio.to_thread(_publish_ancestor_subtree_costs, tree, session_id)
+
+    async def publish_now_watched() -> None:
+        with _watching_superseded_context(session_id, superseded):
+            await publish_now()
+
+    async def publish_batch(session_ids: list[str]) -> None:
+        await asyncio.to_thread(
+            _publish_subtree_costs_for_sessions,
+            session_ids,
+            conversation_store,
+            root_conversation_id,
+        )
+
+    # A busy tree's flushes share one bounded-rate roll-up, keyed by workspace too
+    # since tree ids repeat across workspaces. A request-scoped store can supply
+    # ``create_background_task`` to keep that scope for the deferred roll-up.
+    ran_now = await _SUBTREE_USAGE_ROLLUPS.run_or_defer(
+        f"{current_workspace_id()}:{root_conversation_id or session_id}",
         session_id,
-        conversation_store,
-        root_conversation_id=conv.root_conversation_id if conv is not None else None,
+        publish_now_watched,
+        publish_batch,
+        getattr(conversation_store, "create_background_task", None),
     )
-    subtree_cost = _priced_cost_for_display(subtree_usage)
-    usage_by_model = _usage_by_model_for_display(subtree_usage)
-    # Only include fields that were sent; the client treats absent
-    # fields as "no change" so a window-only update doesn't zero tokens.
-    # ``total_cost_usd`` is included only when the subtree is priced
-    # (``exclude_none`` strips it otherwise) — an unpriced session keeps
-    # showing "—" from the snapshot rather than a misleading $0.00.
-    event_payload: dict[str, Any] = {
-        "type": "session.usage",
-        "conversation_id": session_id,
-    }
-    if raw_tokens is not None:
-        event_payload["context_tokens"] = raw_tokens
-    if raw_window is not None:
-        event_payload["context_window"] = raw_window
-    if subtree_cost is not None:
-        event_payload["total_cost_usd"] = subtree_cost
-    if cost_display_hidden():
-        event_payload["cost_hidden"] = True
-    if usage_by_model is not None:
-        event_payload["usage_by_model"] = usage_by_model
-    event = SessionUsageEvent(**event_payload)
-    session_stream.publish(session_id, event.model_dump(exclude_none=True))
-    # This session's usage also moves its ANCESTORS' subtree cost (its spend
-    # rolls up into every ancestor), so re-publish each ancestor's subtree cost
-    # too — otherwise a grandparent's badge wouldn't reflect a deep descendant.
-    # Reuses the tree summed above, so a flush loads it once. No-op for a
-    # top-level session (no ancestors). Threaded: it sums the tree per ancestor.
-    await asyncio.to_thread(_publish_ancestor_subtree_costs, tree, session_id)
+    if not ran_now and (raw_tokens is not None or raw_window is not None):
+        _publish_session_context(session_id, raw_tokens, raw_window)
     return raw_tokens
+
+
+def _publish_session_context(
+    session_id: str,
+    context_tokens: int | None,
+    context_window: int | None,
+) -> None:
+    """
+    Publish a ``session.usage`` event carrying only a report's context fields.
+
+    The client keeps its cached cost for absent fields, so this moves the
+    context ring without a spawn-tree read.
+
+    :param session_id: The reporting session, e.g. ``"conv_abc123"``.
+    :param context_tokens: Reported window fill, or ``None`` when not sent.
+    :param context_window: Reported window size, or ``None`` when not sent.
+    :returns: None.
+    """
+    payload: dict[str, Any] = {"type": "session.usage", "conversation_id": session_id}
+    if context_tokens is not None:
+        payload["context_tokens"] = context_tokens
+    if context_window is not None:
+        payload["context_window"] = context_window
+    if cost_display_hidden():
+        payload["cost_hidden"] = True
+    event = SessionUsageEvent(**payload)
+    session_stream.publish(session_id, event.model_dump(exclude_none=True))
+    published = {name for name in ("context_tokens", "context_window") if name in payload}
+    for watching in _superseded_context.get(session_id, ()):
+        watching.update(published)
+
+
+@contextlib.contextmanager
+def _watching_superseded_context(session_id: str, superseded: set[str]) -> Iterator[None]:
+    """
+    Collect into *superseded* the context fields published for *session_id* meanwhile.
+
+    An inline roll-up holds this across its tree read, so a newer report's
+    context, published at once, isn't overwritten by the roll-up's older fields.
+
+    :param session_id: The session whose roll-up is running.
+    :param superseded: Receives ``"context_tokens"`` / ``"context_window"``.
+    :returns: A context manager; the watch ends when it exits.
+    """
+    watches = _superseded_context.setdefault(session_id, [])
+    watches.append(superseded)
+    try:
+        yield
+    finally:
+        watches.remove(superseded)
+        if not watches:
+            _superseded_context.pop(session_id, None)
+
+
+# One usage roll-up per spawn tree at a time, and at most one per second; a
+# tree whose roll-up takes longer waits ten times as long before the next.
+_SUBTREE_USAGE_ROLLUPS = TrailingBatchThrottle(
+    min_interval_s=1.0, duration_multiple=10.0, max_interval_s=30.0
+)
+
+# Per session, the context fields each running inline roll-up must not
+# overwrite. Entries live only while a roll-up runs.
+_superseded_context: WorkspaceScopedCache[str, list[set[str]]] = WorkspaceScopedCache()
+
+
+def _publish_subtree_costs_for_sessions(
+    session_ids: list[str],
+    conversation_store: ConversationStore,
+    root_conversation_id: str | None,
+) -> None:
+    """
+    Publish the subtree cost of several sessions of one spawn tree from one read.
+
+    The batched form of a usage flush's roll-up, for flushes that arrived while
+    their tree's roll-up was running or had just run. Each session, then each
+    of its ancestors not yet covered, gets one ``session.usage`` event with its
+    current subtree total. A session no longer in the root's tree (deleted and
+    recreated elsewhere) is summed from its own tree, loaded once per tree.
+
+    Sync (store reads + SSE fan-out); call via :func:`asyncio.to_thread`.
+
+    :param session_ids: Sessions whose usage changed, in report order.
+    :param conversation_store: Store used to load the tree.
+    :param root_conversation_id: The tree root the reports named, verified as
+        in :func:`load_session_usage_and_tree_usage`; ``None`` resolves it from
+        the first session.
+    :returns: None.
+    """
+    _, first = load_session_usage_and_tree_usage(
+        session_ids[0], conversation_store, root_conversation_id=root_conversation_id
+    )
+    loaded = [({row.id for row in first}, first)]
+    published: set[str] = set()
+    for session_id in session_ids:
+        rows = next((tree for ids, tree in loaded if session_id in ids), None)
+        if rows is None:
+            _, rows = load_session_usage_and_tree_usage(session_id, conversation_store)
+            loaded.append(({row.id for row in rows}, rows))
+        for target_id in (session_id, *ancestor_ids_from_tree(rows, session_id)):
+            if target_id not in published:
+                published.add(target_id)
+                _publish_subtree_cost(rows, target_id)
 
 
 def _context_labels_from_turn_usage(
@@ -8043,6 +8204,10 @@ def _build_native_terminal_message_event(
     }
     if agent_revision is not None:
         event["agent_revision"] = agent_revision
+    from omnigent.tools.browser_agent_tools import host_chrome_turn_flag
+
+    # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
+    event.update(host_chrome_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -8707,6 +8872,16 @@ def _runner_reject_detail(response: httpx.Response) -> str:
     return f"{code}: {detail}" if code else detail
 
 
+async def _record_turn_actor(
+    conversation_store: ConversationStore, session_id: str, created_by: str | None
+) -> None:
+    """Record the trusted author before forwarding; system inputs leave it alone."""
+    if created_by is not None:
+        await asyncio.to_thread(
+            conversation_store.set_labels, session_id, {_TURN_ACTOR_LABEL: created_by}
+        )
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -8838,7 +9013,10 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
-    from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+    from omnigent.tools.browser_agent_tools import (
+        browser_agent_tools_turn_flag,
+        host_chrome_turn_flag,
+    )
 
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
@@ -8868,6 +9046,8 @@ async def _forward_event_to_runner(
         # — no worse than the pre-hint behavior.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
+        # So a runner hears host Chrome turned on without asking the server.
+        **host_chrome_turn_flag(),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
@@ -8888,12 +9068,7 @@ async def _forward_event_to_runner(
     # (before the runner queues the message), not at runner-turn-start time.
     # For the common case (sequential users or single-user sessions) this is
     # correct; strictly concurrent shared-session use is an accepted gap.
-    if created_by is not None:
-        await asyncio.to_thread(
-            conversation_store.set_labels,
-            session_id,
-            {_TURN_ACTOR_LABEL: created_by},
-        )
+    await _record_turn_actor(conversation_store, session_id, created_by)
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
     # merges these into the harness tool list (_merge_request_client_tools).
@@ -9675,6 +9850,7 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
+    factory: FactoryRuntime | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -9887,7 +10063,7 @@ async def _dispatch_session_event_to_runner_impl(
                 )
                 return _SessionEventDispatchResult(item_id=None, pending_id=repeated_pending_id)
         if startup_input is not None and not await startup_input.claim(
-            conversation_store, session_id
+            conversation_store, session_id, conversation=conv
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
         pending_id: str | None = (
@@ -10036,6 +10212,16 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
+            # Native delivery bypasses the ordinary forwarder's actor recording.
+            # Recheck Factory live before adding its per-input label write.
+            if (
+                created_by is not None
+                and factory is not None
+                and conv.project_id is not None
+                and factory.may_be_enabled()
+                and await asyncio.to_thread(factory.session_events_open, conv.project_id)
+            ):
+                await _record_turn_actor(conversation_store, session_id, created_by)
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             accepted_attempt = await _forward_native_terminal_message(
@@ -10055,8 +10241,9 @@ async def _dispatch_session_event_to_runner_impl(
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
-                    and startup_input.factory_level_cap is not None
-                    and _forwarded_caps_enabled(startup_input.app, startup_input.user_id)
+                    and await startup_input.factory_cap_enabled(
+                        conversation_store, session_id, conversation=conv
+                    )
                 ),
             )
             forwarded = True
@@ -10129,7 +10316,9 @@ async def _dispatch_session_event_to_runner_impl(
                     decision_id=_native_decision_id,
                 )
         return _SessionEventDispatchResult(item_id=None, pending_id=pending_id)
-    if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
+    if startup_input is not None and not await startup_input.claim(
+        conversation_store, session_id, conversation=conv
+    ):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
     item_id = await _forward_event_to_runner(
         session_id,
@@ -14885,6 +15074,7 @@ async def _create_session_from_existing_agent(
                         agent_revision=mcp_selection_revision(
                             agent.bundle_location, target.labels
                         ),
+                        factory=factory,
                     )
                 )
                 if pending_background_title is not None:
@@ -15709,20 +15899,22 @@ async def _fetch_model_options(
         return []
     endpoint = _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER.get(wrapper or "")
     if endpoint is None:
-        # Generic ACP sessions carry no native wrapper label; their picker
-        # serves the deployment's curated provider ``models:`` shortlist
-        # resolved from the spec instead of a runner-owned catalog.
-        from omnigent.harness_aliases import canonicalize_harness
-
+        # ACP sessions carry no native wrapper label. Their picker serves the
+        # deployment's curated provider ``models:`` shortlist resolved from the
+        # spec when there is one, else the models the agent itself advertised.
         is_acp = (
             _resolve_harness_impl_is_acp(conv, agent_store, agent=agent)
             if isinstance(harness, _UnresolvedHarness)
-            else canonicalize_harness(harness) == "acp"
+            else _is_acp_executor_harness(harness)
         )
         if is_acp:
-            return await _load_acp_model_options(
+            curated = await _load_acp_model_options(
                 session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
             )
+            if curated:
+                # A curated list is authoritative; a single model shows no picker.
+                return curated if len(curated) > 1 else []
+            return _pushed_model_options_cache.get(session_id) or []
         return []
     cached = _model_options_cache.get(session_id)
     if runner_client is None:
@@ -15774,21 +15966,19 @@ async def _fetch_model_options(
 def _resolve_harness_impl_is_acp(
     conv: Conversation, agent_store: AgentStore | None, agent: Agent | None = None
 ) -> bool:
-    """Return whether *conv* runs a generic ``acp`` harness.
+    """Return whether *conv* runs on the ACP executor.
 
     ``canonicalize_harness`` folds ``acp:<slug>`` ids to ``"acp"``, so any
-    configured or embedded generic ACP agent matches.
+    configured or embedded generic ACP agent matches, as do builtin ACP rows.
 
     :param conv: Conversation row the session snapshot was built from.
     :param agent_store: Optional store for the harness lookup; ``None`` lets
         :func:`_resolve_harness` fall back to the runtime global.
     :param agent: The bound agent row when the caller already read it.
-    :returns: ``True`` when the session's resolved harness is ``"acp"``.
+    :returns: ``True`` when the session's resolved harness runs on the ACP executor.
     """
-    from omnigent.harness_aliases import canonicalize_harness
-
     harness = _resolve_harness(conv, agent_store=agent_store, agent=agent)
-    return canonicalize_harness(harness) == "acp"
+    return _is_acp_executor_harness(harness)
 
 
 def _validate_session_model_selection(
@@ -15862,7 +16052,8 @@ async def _load_acp_model_options(
     session sleeps without needing a runner round trip. Spec and provider
     configuration reads run off the event loop.
 
-    Fewer than two curated models returns ``[]`` so the picker does not render.
+    A single curated model is returned too, so the caller can tell an
+    authoritative one-model list from no curation; it shows no picker.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param conv: Conversation row the options are resolved for.
@@ -15903,7 +16094,7 @@ async def _load_acp_model_options(
         if conv.sub_agent_name:
             resolved_spec = _find_spec_by_name(spec, conv.sub_agent_name) or spec
         curated = acp_curated_models(resolved_spec)
-        if len(curated) < 2:
+        if not curated:
             return []
         default_model = _acp_launch_model(resolved_spec)
         return [

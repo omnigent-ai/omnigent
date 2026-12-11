@@ -57,7 +57,11 @@ vi.mock("@/hooks/useSessionJournal", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionJournalHooks>()),
   useSessionJournal: vi.fn(),
 }));
-vi.mock("@/hooks/useSession", () => ({ useSession: vi.fn() }));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
+  useSession: vi.fn(),
+}));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn() }));
 vi.mock("@/hooks/useSidebarData", async (importOriginal) => {
   const loadedPages = vi.fn();

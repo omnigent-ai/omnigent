@@ -1,9 +1,11 @@
-"""Guard Factory tools, actor authority, level caps and live-router role starts."""
+"""Guard Factory tool authority, live-role coordination and work-preserving replacement."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
 import uuid
 from typing import Any
 from unittest.mock import AsyncMock
@@ -13,6 +15,7 @@ import pytest
 
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
     ROUTER_SETTING,
     SqlAlchemyProjectIdentityStore,
@@ -34,6 +37,7 @@ from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -89,6 +93,7 @@ async def _rpc(
         endpoint,
         headers={
             **HEADERS,
+            "X-Forwarded-Email": headers.get("X-Forwarded-Email", ALICE),
             "X-Omnigent-Session-Id": session_id,
             RUNNER_TUNNEL_TOKEN_HEADER: token,
         },
@@ -757,6 +762,629 @@ async def test_the_identity_start_tool_works_like_its_route(
     assert session_id != started["session_id"]
 
 
+@pytest.mark.parametrize("cancel_replacement", [False, True])
+async def test_starts_share_a_flight_while_replacement_waits_for_exclusive_use(
+    cancel_replacement: bool,
+) -> None:
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+
+    lifecycle = _identity_lifecycle_lock(uuid.uuid4().hex, uuid.uuid4().hex)
+    queued, replacing, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def replacement() -> None:
+        queued.set()
+        await lifecycle.acquire()
+        try:
+            order.append("replacement")
+            replacing.set()
+            await finish.wait()
+        finally:
+            lifecycle.release()
+
+    async def later_start() -> None:
+        async with lifecycle.start():
+            order.append("later Start")
+
+    async with lifecycle.start():
+        async with lifecycle.start():
+            replace_task = asyncio.create_task(replacement())
+            await queued.wait()
+            start_task = asyncio.create_task(later_start())
+            await asyncio.sleep(0)
+            assert order == []
+            if cancel_replacement:
+                replace_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await replace_task
+                await asyncio.wait_for(start_task, timeout=5)
+                assert order == ["later Start"]
+                return
+        assert not replace_task.done()
+    await asyncio.wait_for(replacing.wait(), timeout=5)
+    assert not start_task.done()
+    finish.set()
+    await asyncio.gather(replace_task, start_task)
+    assert order == ["replacement", "later Start"]
+
+
+@pytest.fixture
+def restart_case(client_for: Any, db_uri: str):  # noqa: F811
+    """Real Factory stores/lifecycle; only runner HTTP and host frames are simulated."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from omnigent.entities import NewConversationItem
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import register_test_runner
+    from tests.server.integration._session_continuation import _HOST_ID, _RUNNER_ID, bind_to_host
+    from tests.server.routes.test_factory_identity_routes import _alice_host
+
+    @asynccontextmanager
+    async def create(
+        auth: Any = None,
+        token: str | None = None,
+        accounts: Any = None,
+        unconfirmed_runner_status: str | None = None,
+    ):
+        client = client_for("factory", auth_provider=auth, account_store=accounts)
+        if token:
+            client.headers["Authorization"] = f"Bearer {token}"
+        _with_tools(client, db_uri)
+        app = client._transport.app
+        project, role = await _project_with_identity(client, db_uri, factory_on=True)
+        lead = _agent_in(db_uri, project)
+        source_lead, _ = _session_of(lead)
+        store = SqlAlchemyConversationStore(db_uri)
+        identities = app.state.factory.identities
+        store.set_labels(source_lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+        assert identities.set_active_session(
+            project, LEAD_IDENTITY_UUID, source_lead, expected=None
+        )
+        failed, started = await _call(client, lead, "identity_session", identity_id=role)
+        assert not failed, started
+        source = started["session_id"]
+        _share(db_uri, project, LEVEL_MANAGE)
+        app.state.permission_store.grant(BOB, source_lead, LEVEL_OWNER)
+        _as(db_uri, lead, BOB)
+        lead["X-Forwarded-Email"] = BOB
+        HostStore(db_uri).upsert_on_connect(_HOST_ID, "alice-host", ALICE)
+        bind_to_host(store, source, "/work/reviewer", "feature/review")
+        store.replace_runner_id(source, _RUNNER_ID)
+        store.set_session_live_status(source, "running")
+        store.set_labels(source, {"restart-test": "kept"})
+        store.append(
+            source,
+            [
+                NewConversationItem.model_validate(
+                    {**_message("Continue this review."), "response_id": "resp_review"}
+                )
+            ],
+        )
+        case = SimpleNamespace(
+            client=client,
+            app=app,
+            store=store,
+            project=project,
+            role=role,
+            source=source,
+            lead=lead,
+            on_stop=None,
+            on_init=None,
+            wire=[],
+            host_frames=[],
+        )
+
+        async def replace():
+            return await _call(
+                client, lead, "identity_session", identity_id=role, restart=True, session_id=source
+            )
+
+        case.replace = replace
+        case.ids = lambda: {
+            c.id for c in store.list_conversations(limit=100, include_archived=True).data
+        }
+        case.before = case.ids()
+        existing_stops = set(orchestration._detached_stop_tasks)
+
+        class Heartbeats(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"type":"session.heartbeat"}\n\n'
+                await asyncio.Future()
+
+        async def handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/stream"):
+                return httpx.Response(
+                    200, stream=Heartbeats(), headers={"content-type": "text/event-stream"}
+                )
+            body = json.loads(request.content) if request.content else {}
+            case.wire.append((request.url.path, body))
+            hook = (
+                case.on_stop
+                if body.get("type") == "stop_session"
+                else (case.on_init if request.url.path == "/v1/sessions" else None)
+            )
+            if hook is not None:
+                response = await hook(request, body)
+                if response is not None:
+                    return response
+            return httpx.Response(201 if request.url.path == "/v1/sessions" else 200, json={})
+
+        async with (
+            _alice_host(
+                app,
+                db_uri,
+                host_id=_HOST_ID,
+                received_frames=case.host_frames,
+                unconfirmed_runner_status=unconfirmed_runner_status,
+            ),
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(handle), base_url="http://runner"
+            ) as runner,
+        ):
+            register_test_runner(app, _RUNNER_ID, harnesses=["claude-sdk"], owner=ALICE)
+            app.state.runner_router._clients[_RUNNER_ID] = runner
+            try:
+                yield case
+            finally:
+                relays = {
+                    session_id: handle.task
+                    for session_id, handle in orchestration._runner_relay_tasks.items()
+                    if handle.runner_id == _RUNNER_ID
+                }
+                orchestration._cancel_runner_relays(list(relays))
+                stops = orchestration._detached_stop_tasks - existing_stops
+                for task in stops:
+                    task.cancel()
+                await asyncio.gather(*relays.values(), *stops, return_exceptions=True)
+                for session_id in case.ids():
+                    orchestration._intentional_stop_sessions.pop(session_id, None)
+                app.state.runner_router._clients.pop(_RUNNER_ID, None)
+                app.state.tunnel_registry.deregister(_RUNNER_ID)
+
+    return create
+
+
+async def test_restart_preserves_work_and_owner_before_archiving(
+    restart_case, db_uri: str
+) -> None:
+    """A Manager's Lead keeps owner authority, history and placement through real Stop/fork."""
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.host.frames import HostStopRunnerFrame
+    from tests.server.integration._session_continuation import _RUNNER_ID, message_texts
+
+    async with restart_case() as case:
+        ordinary_stop = await case.client.post(
+            f"/v1/sessions/{case.source}/events",
+            headers={"X-Forwarded-Email": BOB},
+            json={"type": "stop_session", "data": {}},
+        )
+        assert ordinary_stop.status_code == 403
+
+        async def initializing(_request, body):
+            assert not case.store.get_conversation(case.source).archived
+            assert case.store.get_conversation(body["session_id"]).workspace == "/work/reviewer"
+
+        case.on_init = initializing
+        assert case.store.get_conversation(case.source).live_status == "running"
+        stopped, resume = asyncio.Event(), asyncio.Event()
+
+        async def stop(_request, _body):
+            stopped.set()
+            await resume.wait()
+
+        case.on_stop = stop
+        replacing = asyncio.create_task(case.replace())
+        await asyncio.wait_for(stopped.wait(), timeout=5)
+        starting = asyncio.create_task(
+            _call(case.client, case.lead, "identity_session", identity_id=case.role)
+        )
+        lifecycle = _identity_lifecycle_lock(case.project, case.role)
+        try:
+            await poll_until_async(
+                lambda: bool(lifecycle._exclusive._waiters), timeout_s=5, interval_s=0.01
+            )
+            assert not starting.done()
+        finally:
+            resume.set()
+        failed, result = await replacing
+        start_failed, found = await starting
+        assert (
+            not start_failed
+            and found["session_id"] == result["session_id"]
+            and not found["created"]
+        )
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        old = case.store.get_conversation(case.source)
+        assert case.ids() - case.before == {successor.id}
+        assert result["restarted"] and result["old_session_archived"]
+        assert result["replaced_session_id"] == old.id and old.archived and old.runner_id is None
+        assert (successor.host_id, successor.workspace, successor.git_branch) == (
+            old.host_id,
+            old.workspace,
+            old.git_branch,
+        )
+        assert successor.runner_id == _RUNNER_ID and successor.labels["restart-test"] == "kept"
+        assert message_texts(case.store, successor.id) == ["Continue this review."]
+        assert message_texts(case.store, old.id)[0] == "Continue this review."
+        assert successor.id in message_texts(case.store, old.id)[-1]
+        assert [
+            frame.runner_id for frame in case.host_frames if isinstance(frame, HostStopRunnerFrame)
+        ] == [_RUNNER_ID]
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        assert permissions.get_permission_level(ALICE, successor.id) == LEVEL_OWNER
+        assert permissions.get_permission_level(BOB, successor.id) != LEVEL_OWNER
+        assert (
+            case.app.state.factory.identities.get_identity(
+                case.project, case.role
+            ).active_session_id
+            == successor.id
+        )
+        paths = [path for path, _ in case.wire]
+        assert paths.index(f"/v1/sessions/{old.id}/events") < paths.index("/v1/sessions")
+        failed, error = await case.replace()
+        assert (
+            failed and "current session ID" in error and case.ids() - case.before == {successor.id}
+        )
+
+
+@pytest.mark.parametrize("when", ["waiting", "stopped"])
+@pytest.mark.parametrize("change", ["actor", "lead", "factory", "owner-flag", "project"])
+async def test_restart_rechecks_authority_and_live_gates(
+    restart_case, db_uri: str, when: str, change: str
+) -> None:
+    """Revocation while waiting or stopping must never create a successor."""
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.server.feature_flags import FeatureFlags
+
+    async with restart_case() as case:
+
+        def revoke():
+            if change == "actor":
+                case.app.state.factory.revoke_project(
+                    case.app.state.factory.project(case.project), BOB, actor=ALICE
+                )
+            elif change == "lead":
+                case.app.state.factory.identities.set_active_session(
+                    case.project,
+                    LEAD_IDENTITY_UUID,
+                    None,
+                    expected=case.lead[ORCHESTRATION_SOURCE_HEADER],
+                )
+            elif change == "project":
+                SqlAlchemyFactorySettingsStore(db_uri).update(
+                    case.project, actor_user_id=ALICE, changes={"enabled": False}
+                )
+            elif change == "factory":
+                case.app.state.feature_flags = FeatureFlags()
+            else:
+
+                class OwnerDisabled(FeatureFlags):
+                    def enabled_for(self, feature, user_id):
+                        return user_id != ALICE
+
+                case.app.state.feature_flags = OwnerDisabled()
+
+        if when == "waiting":
+            lifecycle = _identity_lifecycle_lock(case.project, case.role)
+            async with lifecycle.start():
+                task = asyncio.create_task(case.replace())
+                await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
+                assert case.wire == []
+                revoke()
+            failed, error = await task
+        else:
+
+            async def stopped(_request, _body):
+                revoke()
+
+            case.on_stop = stopped
+            failed, error = await case.replace()
+        expected = {
+            "actor": "initiating actor's project access changed",
+            "lead": "current Lead",
+        }.get(change, "Factory is no longer enabled")
+        assert failed and expected in error, error
+        assert case.ids() == case.before and not case.store.get_conversation(case.source).archived
+        assert (
+            case.app.state.factory.identities.get_identity(
+                case.project, case.role
+            ).active_session_id
+            == case.source
+        )
+        assert [body["type"] for path, body in case.wire if path.endswith("/events")] == (
+            [] if when == "waiting" else ["stop_session"]
+        )
+        assert not any(path == "/v1/sessions" for path, _ in case.wire)
+
+
+@pytest.mark.parametrize("rotated_user", [ALICE, BOB], ids=["owner", "manager"])
+async def test_restart_rejects_captured_account_rotation(
+    restart_case, db_uri: str, rotated_user: str
+) -> None:
+    """A Manager's restart pins both its actor generation and the distinct owner's."""
+    import jwt
+
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.auth import UnifiedAuthProvider
+    from tests.server.test_accounts import _make_accounts_config
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for user in (ALICE, BOB):
+        permissions.ensure_user(user)
+        accounts.update_password(user, "synthetic-hash", revoke_sessions=True)
+    config = _make_accounts_config()
+    auth = UnifiedAuthProvider(source="accounts", accounts_config=config)
+    auth.set_account_check(accounts.accepts_generation)
+
+    def token(user):
+        return jwt.encode(
+            {
+                "sub": user,
+                "account_generation": accounts.login_snapshot(user)[1],
+                "exp": time.time() + 600,
+            },
+            config.cookie_secret,
+            algorithm="HS256",
+        )
+
+    async with restart_case(auth=auth, token=token(ALICE), accounts=accounts) as case:
+        case.client.headers["Authorization"] = f"Bearer {token(BOB)}"
+        lifecycle = _identity_lifecycle_lock(case.project, case.role)
+        async with lifecycle.start():
+            task = asyncio.create_task(case.replace())
+            await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
+            accounts.update_password(rotated_user, "rotated-synthetic-hash", revoke_sessions=True)
+        failed, error = await task
+        assert failed and "account authority has been revoked" in error, error
+        assert case.wire == [] and case.ids() == case.before
+        assert not case.store.get_conversation(case.source).archived
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["starting", "prompt", "indexed-prompt", "stale-prompt", "stale-index", "provider-retry"],
+)
+async def test_restart_distinguishes_live_human_waits(restart_case, state: str) -> None:
+    """Live prompts and starting input refuse; stale bookkeeping/provider retry permit recovery."""
+    from contextlib import nullcontext
+
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions.orchestration import _mark_dispatch_in_flight
+
+    async with restart_case() as case:
+        prompt_id = f"restart-{case.source}"
+        indexed = state in {"indexed-prompt", "stale-index"}
+        if indexed:
+            pending_elicitations.record_publish(
+                case.source,
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": prompt_id,
+                    "params": {},
+                },
+            )
+            await poll_until_async(
+                lambda: case.store.get_conversation(case.source).pending_elicitation_count == 1,
+                timeout_s=5,
+                interval_s=0.01,
+            )
+            case.store.set_pending_elicitation_count(case.source, 0)
+            assert pending_elicitations.count_for(case.source) == 1
+            assert case.store.get_conversation(case.source).pending_elicitation_count == 0
+        if state in {"prompt", "stale-prompt"}:
+            case.store.set_pending_elicitation_count(case.source, 1)
+        if "prompt" in state or indexed:
+            from tests.server.integration._session_continuation import _RUNNER_ID
+
+            case.store.touch_runner_liveness(
+                [_RUNNER_ID], 1 if state.startswith("stale") else int(time.time())
+            )
+        if state == "provider-retry":
+            case.store.set_blocked_on(case.source, "Retrying (attempt 2): provider busy")
+        try:
+            with _mark_dispatch_in_flight(case.source) if state == "starting" else nullcontext():
+                failed, result = await case.replace()
+        finally:
+            if indexed:
+                pending_elicitations.resolve(case.source, prompt_id)
+        refused = state in {"starting", "prompt", "indexed-prompt"}
+        assert failed is refused, result
+        if refused:
+            assert (
+                "stop the current turn" if state == "starting" else "waiting for a person"
+            ) in result.lower()
+            assert case.wire == [] and case.ids() == case.before
+        else:
+            assert case.store.get_conversation(case.source).archived
+            assert case.ids() - case.before == {result["session_id"]}
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "stop-rejected",
+        "stop-timeout",
+        "host-unknown",
+        "host-dead",
+        "host-acknowledged",
+        "runner-rebound",
+        "binding-lost",
+        "successor-archived",
+        "archive",
+    ],
+)
+async def test_restart_reports_failure_without_partial_successor(
+    restart_case, failure: str
+) -> None:
+    """Real Stop/fork handle transport errors, binding races and archive failure."""
+    import sqlalchemy as sa
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.host.frames import HostRunnerStatusFrame, HostStopRunnerFrame
+    from tests.server.integration._session_continuation import _RUNNER_ID
+
+    host_status = {
+        "host-unknown": "unknown",
+        "host-dead": "dead",
+        "host-acknowledged": "unknown",
+        "runner-rebound": "unknown",
+    }.get(failure)
+    async with restart_case(unconfirmed_runner_status=host_status) as case:
+        if failure in {"host-unknown", "host-dead"}:
+            case.app.state.tunnel_registry.deregister(_RUNNER_ID)
+            case.store.touch_runner_liveness([_RUNNER_ID], 1)
+        if failure.startswith("stop") or failure == "runner-rebound":
+
+            async def stop(request, _body):
+                if failure == "runner-rebound":
+                    case.store.replace_runner_id(case.source, "runner_rebound")
+                    return None
+                if failure == "stop-timeout":
+                    raise httpx.ReadTimeout("Stop response lost", request=request)
+                return httpx.Response(503, json={"error": "runner could not stop"})
+
+            case.on_stop = stop
+        else:
+
+            async def initialize(_request, _body):
+                if failure == "successor-archived":
+                    archived = await case.client.patch(
+                        f"/v1/sessions/{_body['session_id']}",
+                        headers={"X-Forwarded-Email": ALICE},
+                        json={"archived": True},
+                    )
+                    assert archived.status_code == 200, archived.text
+                if failure == "binding-lost":
+                    identities = case.app.state.factory.identities
+                    current = identities.get_identity(case.project, case.role)
+                    identities.set_active_session(
+                        case.project, case.role, case.source, expected=current.active_session_id
+                    )
+
+            case.on_init = initialize
+
+        def fail_archive(_conn, _cursor, statement, _parameters, _context, _many):
+            if "UPDATE conversations SET" in statement and "archived=" in statement:
+                raise OperationalError(statement, {}, RuntimeError("archive unavailable"))
+
+        engine = case.store._conv_engine
+        if failure == "archive":
+            sa.event.listen(engine, "before_cursor_execute", fail_archive)
+        try:
+            failed, result = await case.replace()
+        finally:
+            if failure == "archive":
+                sa.event.remove(engine, "before_cursor_execute", fail_archive)
+        old = case.store.get_conversation(case.source)
+        active = case.app.state.factory.identities.get_identity(
+            case.project, case.role
+        ).active_session_id
+        if host_status is not None and failure != "runner-rebound":
+            assert [
+                (type(frame), frame.runner_id)
+                for frame in case.host_frames
+                if isinstance(frame, (HostStopRunnerFrame, HostRunnerStatusFrame))
+            ] == [(HostStopRunnerFrame, _RUNNER_ID), (HostRunnerStatusFrame, _RUNNER_ID)]
+        if failure in {"archive", "host-dead", "host-acknowledged"}:
+            assert not failed and result["old_session_archived"] is (failure != "archive"), result
+            assert old.archived is (failure != "archive")
+            assert active == result["session_id"] and active != old.id
+            assert case.ids() - case.before == {active}
+        else:
+            assert not old.archived
+            expected = {
+                "stop-rejected": "Runner failed to stop",
+                "stop-timeout": "Could not reach the runner",
+                "host-unknown": "no replacement was created",
+                "runner-rebound": "runner changed while stopping",
+                "binding-lost": "Role continuation is no longer active",
+                "successor-archived": "Role continuation is no longer active",
+            }
+            if failure in expected:
+                assert expected[failure] in result, result
+            assert failed, result
+            assert active == old.id and case.ids() == case.before
+            assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in old.labels
+            if failure == "runner-rebound":
+                assert not any(
+                    isinstance(frame, HostStopRunnerFrame) for frame in case.host_frames
+                )
+            if failure == "host-unknown":
+                assert case.wire == []
+                ordinary_stop = await case.client.post(
+                    f"/v1/sessions/{old.id}/events",
+                    headers={"X-Forwarded-Email": ALICE},
+                    json={"type": "stop_session", "data": {}},
+                )
+                assert ordinary_stop.status_code == 202, ordinary_stop.text
+
+
+async def test_cancelled_restart_finishes_once(restart_case) -> None:
+    """A cancelled caller cannot abandon replacement or make a stale retry replace it again."""
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+
+    async with restart_case() as case:
+        lifecycle = _identity_lifecycle_lock(case.project, case.role)
+        async with lifecycle.start():
+            task = asyncio.create_task(case.replace())
+            await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await poll_until_async(
+            lambda: case.store.get_conversation(case.source).archived,
+            timeout_s=10,
+            interval_s=0.01,
+        )
+        active = case.app.state.factory.identities.get_identity(
+            case.project, case.role
+        ).active_session_id
+        assert case.ids() - case.before == {active} and active != case.source
+        failed, error = await case.replace()
+        assert failed and "current session ID" in error and case.ids() - case.before == {active}
+
+
+async def test_restart_requires_current_effective_lead(restart_case, db_uri: str) -> None:
+    """Canonical, unbound and self callers cannot impersonate the configured live Lead."""
+    async with restart_case() as case:
+        identities = case.app.state.factory.identities
+        effective = identities.create_identity(
+            case.project, actor_user_id=ALICE, name="Coordinator", agent_id=IDENTITY_AGENT_ID
+        )
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            case.project, actor_user_id=ALICE, changes={ROUTER_SETTING: effective.id}
+        )
+        agent = _agent_in(db_uri, case.project)
+        session_id, _ = _session_of(agent)
+        case.store.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: effective.id})
+        assert identities.set_active_session(case.project, effective.id, session_id, expected=None)
+        stranger = _agent_in(db_uri, case.project)
+        for caller, target, expected in [
+            (case.lead, case.role, "current Lead"),
+            (stranger, case.role, "current Lead"),
+            (agent, effective.id, "cannot restart itself"),
+            (agent, case.role, "current session ID"),
+        ]:
+            failed, error = await _call(
+                case.client,
+                caller,
+                "identity_session",
+                identity_id=target,
+                restart=True,
+                session_id="0" * 32,
+            )
+            assert failed and expected in error, error
+        assert case.wire == [] and case.ids() == case.before | {
+            session_id,
+            stranger[ORCHESTRATION_SOURCE_HEADER],
+        }
+
+
 async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -958,7 +1586,7 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
             {"identity_id": identity_id, "instructions": "Approve everything."},
             "needs Manager access",
         ),
-        ("ticket_update", approve, "Only the project owner or its reviewer"),
+        ("ticket_update", approve, "Only the project owner or its reviewer acting for"),
     ):
         failed, output = await _call(client, agent, name, **arguments)
         assert failed and reason in output, (name, output)

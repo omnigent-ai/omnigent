@@ -39,7 +39,7 @@ from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
-from omnigent.factory.identity_sessions import start_identity_session
+from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import tool_turn, turn_level
@@ -152,6 +152,15 @@ class _IdentityStart(_Arguments):
         min_length=1,
         max_length=_ID_MAX_CHARS,
         description="The identity to start; the Lead (orchestrator) can't be.",
+    )
+    restart: bool = Field(
+        default=False,
+        description="Stop and replace a stuck teammate with a forked session.",
+    )
+    session_id: str | None = Field(
+        default=None,
+        max_length=_ID_MAX_CHARS,
+        description="The current session ID being replaced; required with restart=true.",
     )
 
 
@@ -361,6 +370,22 @@ async def _start(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         raise OmnigentError(
             "This server can't start sessions here", code=ErrorCode.RUNNER_UNAVAILABLE
         )
+    if arguments.restart:
+        if arguments.session_id is None:
+            raise OmnigentError(
+                "session_id is required when restart=true", code=ErrorCode.INVALID_INPUT
+            )
+        return await replace_identity_session(
+            call.request,
+            call.factory,
+            call.caller,
+            arguments.identity_id,
+            arguments.session_id,
+        )
+    if arguments.session_id is not None:
+        raise OmnigentError(
+            "session_id is only valid when restart=true", code=ErrorCode.INVALID_INPUT
+        )
     return await start_identity_session(
         call.request, call.factory, call.caller, arguments.identity_id
     )
@@ -556,8 +581,8 @@ TOOLS: tuple[_Tool, ...] = (
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or one of the project's reviewers. Returns the ticket with completed_at, as "
-        "ticket_get does." + _SCOPE,
+        "owner or one of the project's reviewers acting for an owner or Manager. Returns "
+        "the ticket with completed_at, as ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
     ),
@@ -572,7 +597,7 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "ticket_link_session",
         "Link a session, this one unless named, to a ticket, or change what it did there "
-        "(Editor)." + _SCOPE,
+        "(Editor). This records involvement, not delivery or work starting." + _SCOPE,
         _SessionLink,
         _link,
     ),
@@ -613,8 +638,12 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "identity_session",
         "Start an identity's session, or get its live one, to hand it a workstream; then "
-        "message that session. The session runs with the identity's own settings. Only "
-        "the owner's sessions may, and never for the Lead." + _SCOPE,
+        "message that session and verify ticket-specific uptake. A returned session_id "
+        "or created flag is not a delivery or work-start receipt. "
+        "Set restart=true only as an explicit Lead action for a stuck teammate, never as "
+        "an automatic response to uncertain delivery. It replaces the teammate with a "
+        "fork that keeps its history and worktree. The session runs with the identity's "
+        "own settings. Only the owner's sessions may, and never for the Lead." + _SCOPE,
         _IdentityStart,
         _start,
     ),

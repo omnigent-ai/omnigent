@@ -55,17 +55,36 @@ export interface ChromeBrowserProfile {
   message?: string;
   /** The session that started a running setup. */
   startedBySession?: string;
+  /** The running setup finishes when its window closes, so the card says to close it. */
+  closeWhenDone?: boolean;
+}
+
+/** A `select_tab`, `new_tab` or `close_tab` the runner couldn't carry out. */
+export interface FailedTabAction {
+  action: "select_tab" | "new_tab" | "close_tab";
+  tabId?: string;
+}
+
+const TAB_ACTIONS: readonly FailedTabAction["action"][] = ["select_tab", "new_tab", "close_tab"];
+
+function failedTabAction(message: Record<string, unknown>): FailedTabAction | undefined {
+  const action = TAB_ACTIONS.find((known) => known === message.failed_tab_action);
+  if (!action) return undefined;
+  return typeof message.tab_id === "string" ? { action, tabId: message.tab_id } : { action };
 }
 
 export type ChromeBrowserServerMessage =
-  | { type: "ready"; readOnly: boolean }
+  /** `tabControls`: the runner opens and closes tabs; an older one only selects them. */
+  | { type: "ready"; readOnly: boolean; tabControls: boolean }
   | { type: "state"; state: ChromeBrowserState }
-  | { type: "notice"; message: string }
+  /** `failed`: the tab action the notice says the runner couldn't carry out. */
+  | { type: "notice"; message: string; failed?: FailedTabAction }
   | { type: "profile"; profile: ChromeBrowserProfile };
 
 export type ChromeBrowserClientMessage =
   | { type: "frame_ack"; seq: number }
-  | { type: "resize"; width: number; height: number }
+  /** Size in CSS pixels; runners that predate `device_scale_factor` ignore it. */
+  | { type: "resize"; width: number; height: number; device_scale_factor: number }
   | {
       type: "mouse";
       event: "move" | "down" | "up" | "wheel";
@@ -90,7 +109,10 @@ export type ChromeBrowserClientMessage =
   | { type: "text"; text: string }
   | { type: "navigate"; url: string }
   | { type: "back" | "forward" | "reload" }
-  | { type: "select_tab"; id: string };
+  | { type: "select_tab"; id: string }
+  /** Open a tab, blank without `url`, and show it. */
+  | { type: "new_tab"; url?: string }
+  | { type: "close_tab"; id: string };
 
 export type MouseButtonName = "none" | "left" | "middle" | "right";
 
@@ -147,9 +169,18 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
   }
   if (typeof payload !== "object" || payload === null) return null;
   const message = payload as Record<string, unknown>;
-  if (message.type === "ready") return { type: "ready", readOnly: message.read_only === true };
+  if (message.type === "ready") {
+    return {
+      type: "ready",
+      readOnly: message.read_only === true,
+      tabControls: message.tab_controls === true,
+    };
+  }
   if (message.type === "notice" && typeof message.message === "string") {
-    return { type: "notice", message: message.message };
+    const failed = failedTabAction(message);
+    return failed
+      ? { type: "notice", message: message.message, failed }
+      : { type: "notice", message: message.message };
   }
   if (message.type === "profile") {
     const status = PROFILE_STATUSES.find((known) => known === message.status);
@@ -159,6 +190,7 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
     if (typeof message.started_by_session === "string" && message.started_by_session) {
       profile.startedBySession = message.started_by_session;
     }
+    if (message.close_when_done === true) profile.closeWhenDone = true;
     return { type: "profile", profile };
   }
   if (message.type === "state") {
@@ -302,4 +334,58 @@ export function keyMessage(
     else if (event.key === "Enter") message.text = "\r";
   }
   return message;
+}
+
+/** The longest start page the host accepts, as for the address bar. */
+const MAX_START_URL_CHARS = 8192;
+
+/**
+ * The start page to send, normalized, or null when it isn't an http(s) address with a host.
+ * Normalizing turns loose forms such as `https:example.com` into `https://example.com/`,
+ * which the runner's `navigable_url` also accepts.
+ */
+export function navigableStartUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!parsed.host) return null;
+  return parsed.href.length > MAX_START_URL_CHARS ? null : parsed.href;
+}
+
+// A bare domain: letters, digits and hyphens in dot-separated labels, at least two of them.
+const SITE_PATTERN =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/**
+ * The site a typed or pasted entry names for copying cookies: a bare lowercase domain. A pasted
+ * address is trimmed to its host; null when the entry isn't a site, such as a wildcard or a
+ * top-level domain alone. The host checks each site again and has the last word.
+ */
+export function signInSite(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_START_URL_CHARS || trimmed.includes("*")) {
+    return null;
+  }
+  let host: string;
+  try {
+    const parsed = new URL(
+      /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`,
+    );
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  } catch {
+    return null;
+  }
+  return host === "localhost" || SITE_PATTERN.test(host) ? host : null;
+}
+
+/** The site of the page at *url*, to suggest copying its sign-ins; null for non-web pages. */
+export function pageSite(url: string): string | null {
+  return /^https?:\/\//i.test(url.trim()) ? signInSite(url) : null;
 }

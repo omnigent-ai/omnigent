@@ -305,6 +305,7 @@ class FactoryNotifications:
             runtime,
             owner_scope,
             batch_writes_enabled,
+            self._router,
             clock=clock,
             monotonic=monotonic,
             enabled=lambda: self._enabled(),
@@ -863,9 +864,16 @@ class FactoryNotifications:
                         batch.session_id,
                         input_id,
                     )
-                except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
+                except (SQLAlchemyError, EnvelopeCipherUnavailableError):
+                    # Unknown whether it was saved, so it isn't settled or counted yet.
                     _logger.warning(
                         "Expired digest receipt unavailable (%d events)", len(batch.members)
+                    )
+                    return True
+                except ValueError:
+                    # Retrying can't repair a damaged receipt, so settle it without counting.
+                    _logger.warning(
+                        "Expired digest receipt unreadable (%d events)", len(batch.members)
                     )
                 _logger.warning(
                     "Digest retry window expired (%d events, %d saved inputs)",

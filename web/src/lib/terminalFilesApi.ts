@@ -97,6 +97,8 @@ export async function sendTerminalFile(
         },
         signal: guard.signal,
         onUploadProgress: guard.onUploadProgress,
+        // A busy 429 is retried below, on its own clock.
+        retryRateLimited: false,
       });
     } catch (error) {
       if (guard.signal?.aborted) throw error;

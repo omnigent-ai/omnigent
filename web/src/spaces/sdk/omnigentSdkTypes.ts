@@ -169,9 +169,9 @@ export interface OmnigentSessionListPage {
 }
 
 /**
- * One of the bound Factory project's tickets, with the overview's fields only. `ownerKey` equals
- * another ticket's only when both have the same owner; it lasts until the space reloads, so do not
- * store it in records.
+ * One of a Factory project's tickets, with the overview's fields only. `ownerKey` equals another
+ * ticket's of the same project only when both have the same owner; keys from two projects say
+ * nothing about each other. It lasts until the space reloads, so do not store it in records.
  */
 export type OmnigentTicketItem = Readonly<SpaceTicket>;
 
@@ -203,9 +203,7 @@ export interface OmnigentPendingInputChipOptions {
   onClose?: (result: { answered: boolean }) => void;
 }
 
-export interface OmnigentTickets {
-  /** False unless the space is the Home of a Factory project and the viewer's revision has `tickets.read`. */
-  readonly canRead: boolean;
+export interface OmnigentProjectTickets {
   /** The project's stages with how many tickets each holds. A count the server capped has `more` set. */
   summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
   /** Newest first. `limit` is 1–50 (default 20); pass `nextCursor` as `cursor` for the next page. */
@@ -213,6 +211,22 @@ export interface OmnigentTickets {
     params?: { stageId?: string; limit?: number; cursor?: string },
     options?: OmnigentCallOptions,
   ) => Promise<OmnigentTicketListPage>;
+}
+
+export interface OmnigentTickets {
+  /** False unless the space is the Home of a Factory project and the viewer's revision has `tickets.read`. */
+  readonly canRead: boolean;
+  /** False unless the viewer's revision has `tickets.read` and the host can read a project the space names. */
+  readonly canReadProjects: boolean;
+  /** The project's stages with how many tickets each holds. A count the server capped has `more` set. */
+  summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
+  /** Newest first. `limit` is 1–50 (default 20); pass `nextCursor` as `cursor` for the next page. */
+  list: (
+    params?: { stageId?: string; limit?: number; cursor?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTicketListPage>;
+  /** Reads the tickets of the project with this ID. Throws synchronously for an invalid ID. */
+  forProject: (projectId: string) => OmnigentProjectTickets;
 }
 
 export interface OmnigentSessions {
@@ -336,6 +350,8 @@ export interface OmnigentActionReceipt {
  * - `finished_unreported`: its sessions stopped without the agent reporting how it went.
  * - `interrupted`: a session failed, went offline or never started it; `reason` says which.
  * - `not_found`. Handle unknown statuses as finished.
+ * A sent or merged receipt makes an older `pending` read appear `queued` for a bounded time
+ * after the receipt.
  */
 export interface OmnigentActionProgress {
   id: string;
@@ -358,7 +374,7 @@ export interface OmnigentActionProgress {
  * action's status from `items` (or `action`).
  */
 export interface OmnigentActionWatchSnapshot {
-  /** `loading` before the first read, then `live`; `reconnecting` or `stale` after failed reads. */
+  /** `loading` before the first read or a post-creation refresh, then `live`; `reconnecting` or `stale` after failed reads. */
   status: OmnigentWatchStatus;
   /** One entry per watched action (or the viewer's recent actions when none were given). */
   items: OmnigentActionProgress[];
@@ -419,7 +435,8 @@ export interface OmnigentAgent {
    * that session has the requests made before it. Meanwhile requests are refused with
    * `UNAVAILABLE`, and the SDK holds clicks on controls marked `data-omnigent-requires="action"`
    * and marks the page root `data-omnigent-session-starting`. Show those controls as waiting,
-   * for example "Starting session…".
+   * for example "Starting session…". Once creation ends, active action watches refresh before
+   * this becomes false; a failed refresh also releases it.
    */
   starting: () => boolean;
   /** Calls `listener` with `starting()` each time it changes. Returns an unsubscribe. */

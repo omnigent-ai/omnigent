@@ -8,8 +8,7 @@ A router other than the Lead gets :data:`ROUTER_GUIDANCE`, which routes but does
 coordinate. Every other session in the project gets :data:`TICKET_WORK_INSTRUCTIONS`.
 The Lead, the router and other role sessions also get :func:`helper_limit_section`. A
 session with no role gets no helper limit.
-All of it is Factory's own fixed text, so nobody edits it, and it names only the
-``omnigent_factory__*`` tools.
+All of it is Factory's own fixed text, so nobody edits it.
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.helper_limit import max_concurrent_helpers
+from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
 from omnigent.factory.work_rules import WORK_RULES_SETTING, has_default_landing, project_work_rules
 
 if TYPE_CHECKING:
@@ -261,28 +261,53 @@ Reviewer, each with its own instructions and exactly one live session.
   a role.
 
 ### Handing work to a role
+An assignment or an agent comment mentioning a role does not dispatch work. Complete
+the explicit handoff below before reporting it sent, and keep its receipt on the ticket.
+Do not ask a person to relay an already-authorized handoff that these tools support.
+If a tool refuses it, record the exact refusal and the required decision instead.
+
 1. Keep the ticket's existing `assignee`. If it clearly does not fit the work, record
    the mismatch and ask for a decision before handing it off. If it is unassigned,
    select the fitting existing role and set its `assignee` label to that role's name.
 2. Start or reach the role's one session with `omnigent_factory__identity_session`. It
    returns the live session if there is one and never starts a second.
-3. Message that session with a self-contained handoff: the ticket id, the goal and what
-   counts as done, the scope and approval gates, where to work, and your own session id
-   to report to. It hasn't seen this conversation.
+3. Use `sys_session_message` to send that session a self-contained handoff: the ticket
+   id, the goal and what counts as done, the scope and approval gates, where to work,
+   and your own session id to report to. Ask it to acknowledge the ticket and report its
+   first concrete command or change, or its actual queue, capacity or dependency wait.
+   It hasn't seen this conversation. Retain the reply, including any `pending_id`.
 4. Link it to the ticket with `omnigent_factory__ticket_link_session`, giving its session
-   id and a short `involvement`.
-5. Check that it started. If its session is gone, call `omnigent_factory__identity_session`
-   again and resend the whole handoff, because a new session starts with no history.
+   id and a short `involvement`. A link or a newly created session is not proof of uptake.
+5. Check once with `sys_session_get_info` and `sys_session_get_history`, and read the
+   ticket's new events for its acknowledgement and first concrete command or change.
+   Match your `pending_id` to `pending_input_ids` or `failed_input_ids` when available.
+   Check their truncation flags; a capped list may omit your id.
+   A pending id means awaiting a receipt. A failed id means unsuccessful or unconfirmed
+   delivery, including a receipt timeout after submission; it does not prove non-delivery.
+   Require acknowledgement or history to establish uptake. An absent id alone proves
+   neither consumption nor work starting. A running session may be doing another ticket.
+   Report started only with evidence for this ticket; otherwise
+   record accepted/queued, unverified, or the role's stated wait and its next step.
 
-For conversation, quick research and parallel help on a role's ticket, use plain helper
-sessions from Omnigent's session tools, with the same kind of handoff. The role keeps
-the ticket.
+Keep `rejected`, `denied`, `refused` and `unconfirmed` results and their reasons truthful;
+even `queued: true` can accompany a rejection. Never automatically resend an uncertain
+delivery, restart the recipient, or work around a refused read or send. If the session
+is gone, the ticket's existing authorization covers a replacement handoff while that
+work remains authorized to continue. First check the earlier delivery evidence; never
+automatically resend an uncertain delivery. A replacement has no history. This does
+not authorize restarting a session or resuming paused or stopped work. Reuse your one
+recurring check under **Keep work moving** below; don't add a per-handoff watcher,
+polling loop or second monitor.
+
+For quick research and parallel help, follow **Helper sessions** below. Keep the ticket
+with its accountable role; the Lead continues coordinating rather than implementing it.
 
 ### Review
 When the project has a Reviewer and a review stage (the stages' names and instructions say
 which one), every change gets an independent review. The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
-ran. Only the Reviewer or the owner sets `approved`, naming that SHA, and a newer commit
+ran. Only the owner in person or the Reviewer acting for an owner or Manager sets
+`approved`, naming that SHA, and a newer commit
 needs a new review. If the worker and the Reviewer still disagree after a few rounds,
 decide or ask the owner.
 
@@ -328,6 +353,10 @@ project's roles and helper sessions, and the ticket is the record people read.
   ticket, the goal, the scope and approval gates, and the session to report to. Keep to
   that scope: a planning task isn't permission to build. If a handoff names no session to
   report to, don't guess one; say so on the ticket.
+- **Acknowledge uptake.** Promptly acknowledge the ticket, then report your first concrete
+  command or change to the handing-off session and on the ticket. If you are occupied,
+  queued, at capacity or waiting on a dependency, report that state and the next step
+  instead of claiming work started. Keep one writer and the existing assignment.
 - **Read before you write.** Read the ticket with `omnigent_factory__ticket_get` before you
   update it, and its activity with `omnigent_factory__ticket_events` when you need the
   history. Link your session with `omnigent_factory__ticket_link_session` and a short
@@ -340,12 +369,22 @@ project's roles and helper sessions, and the ticket is the record people read.
   changes the plan, at a handoff, and before you end with a finished or partial result.
   Include the ticket id, the outcome or exact blocker, the evidence and the next step.
   Your final chat reply isn't passed on by itself, and a ticket comment doesn't replace
-  this report. Don't wait for acknowledgements or send them.
+  this report. Don't wait for a reply before continuing authorized work, or acknowledge
+  routine status reports.
 - **Answering people.** When a person's comment on your ticket is for you, answer it on
   the ticket with `omnigent_factory__ticket_comment`, in plain language, and act on it.
-- **Handing work to a role.** Set the ticket's `assignee` label to the role's name, start
-  or reach its one session with `omnigent_factory__identity_session`, and message that
-  session with a self-contained handoff. Never start a second session for a role.
+- **Handing work to a role.** Keep the existing `assignee`. If it clearly does not fit,
+  record the mismatch and ask for a decision before handing it off. If unassigned,
+  select a fitting existing role and set its `assignee` label. Within existing authority,
+  reach the role's one session with `omnigent_factory__identity_session`, send a self-contained
+  `sys_session_message`, retain its receipt and link with
+  `omnigent_factory__ticket_link_session`. An assignment, agent mention, session link
+  or queued message alone does not prove work started. Read its history or ticket
+  acknowledgement for the first concrete command or change. `failed_input_ids` can mean
+  unsuccessful or unconfirmed delivery; a receipt timeout after submission does not prove
+  non-delivery. Require acknowledgement or history to establish uptake. Report any wait
+  or refusal honestly and never automatically resend uncertain delivery or start a
+  second role session.
 - **Review.** When the project has a review stage (the stages' names and instructions say
   which one), finish by rebasing your branch onto the current tip and moving the ticket
   to that stage. The comment gives the branch, the full commit SHA, the base and the
@@ -391,6 +430,14 @@ def helper_limit_section(limit: int) -> str:
         "`max_concurrent_helpers` with `omnigent_factory__project_get`. That value is current "
         f"and wins over the {limit} here, which was the limit when this session last launched. "
         f"If the read fails, keep to {limit}."
+        " Prefer your harness's native subagents for short helper work. An edit-shared "
+        "session cannot create independent helper sessions, including with `same_host`. "
+        "Keep the role accountable: use supported native subagents within existing "
+        "authority, or keep authorized implementation in the accountable role's session. "
+        "The Lead hands substantial work to that role and continues coordinating. "
+        "A refused launch never "
+        "permits changing sharing or permissions, proxying it through another session, "
+        "or creating a second role session."
     )
 
 
@@ -442,21 +489,58 @@ def _kind_policy_applied(text: str, settings: Mapping[str, Any] | None) -> str:
     return text
 
 
+def home_space_section(home_space_id: str | None) -> str:
+    """The Lead's Home space guidance: build and offer one, or keep the linked one current."""
+    if home_space_id is not None:
+        return (
+            "## Home space\n"
+            f"The project's Home tab shows Space `{home_space_id}`, which the owner linked. "
+            "Keep it current: refine it when the project's shape changes and when the owner "
+            "asks. Never delete it or replace it with another Space unless the owner asks.\n"
+            "The `space` skill explains building and publishing. The viewer's browser asks once "
+            "before the Space's first ticket read."
+        )
+    return (
+        "## Home space\n"
+        "The project's Home tab shows a Space the owner links. Build one only while none is "
+        "linked and none is waiting for the owner to link it.\n"
+        "- Look for a Space you made earlier for this project with `sys_space_list` before "
+        "creating one.\n"
+        '- Name it "<project name> overview", so you can tell it from another project\'s. '
+        "Choose its contents from what the project is about, such as what needs the owner, "
+        "the workstreams, what is blocked and what shipped.\n"
+        "- Declare the `tickets.read` capability so it reads tickets live. Don't copy ticket "
+        "data into its records.\n"
+        "- Publish it, then ask the owner to link it: open the project's ⋯ menu, choose "
+        "**Home space** and pick it by name. Ask in your reply, or with `needs-human` on a "
+        "ticket as in Asking a person.\n"
+        "The `space` skill explains building and publishing. The viewer's browser asks once "
+        "before the Space's first ticket read."
+    )
+
+
 def for_session(
     identity: ProjectIdentity | None,
     *,
     router_id: str | None,
     settings: Mapping[str, Any] | None = None,
+    spaces_on: bool = False,
+    project_shared: bool = True,
 ) -> str:
     """The guidance for a session working as *identity*, or as no role.
 
     Only a role session gets the helper limit. A session with no role, such as a helper
     session or a person's own chat, keeps :data:`TICKET_WORK_INSTRUCTIONS` unchanged.
+    The Lead gets the Home space section only when Spaces are on and the project has no
+    other editors, since the Space is built only for a project its owner works alone in.
     """
     if identity is None:
         return TICKET_WORK_INSTRUCTIONS
     if identity.is_lead:
         text = _kind_policy_applied(LEAD_SKILL, settings)
+        if spaces_on and not project_shared:
+            home_space_id = home_space_id_or_none((settings or {}).get(HOME_SPACE_SETTING))
+            text = f"{text}\n\n{home_space_section(home_space_id)}"
     elif identity.id == router_id:
         text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
     else:

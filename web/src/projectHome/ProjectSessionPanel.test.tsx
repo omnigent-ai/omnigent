@@ -4,7 +4,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({ session: { title: "Stored session title" } }),
 }));
 vi.mock("@/components/chat/FullSessionChat", () => ({

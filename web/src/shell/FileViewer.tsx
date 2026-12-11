@@ -120,8 +120,7 @@ import {
 import { CommentSenderProvider, useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useChatStore } from "@/store/chatStore";
-import { useFileMentionHarnesses } from "@/lib/agentLabels";
-import { harnessSupportsFileMentions } from "@/lib/composerMentions";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
@@ -533,7 +532,8 @@ function FileViewerBody({
   // Same gate as the composer's "@"-mention menu, so "Attach to agent" only
   // shows when the session's agent will open the attached path.
   const sessionHarness = useChatStore((s) => s.sessionHarness);
-  const attachToAgent = harnessSupportsFileMentions(sessionHarness, useFileMentionHarnesses());
+  const sessionHostId = useSessionHostId(conversationId);
+  const attachToAgent = useSessionFileMentions(conversationId, sessionHarness, sessionHostId);
   const [searchParams, setSearchParams] = useSearchParams();
   const rebasePath = useRebasePath();
   const isMobile = useIsMobileViewport();
@@ -584,7 +584,6 @@ function FileViewerBody({
   // The host's SSH alias lets the desktop read a host on another machine directly.
   const directReads =
     workspaceSocketBridge() !== null && isFeatureEnabled(serverInfo, "workspace_direct_access");
-  const sessionHostId = useSessionHostId(conversationId);
   const sshTarget = useHostSshTarget(directReads ? sessionHostId : null, conversationId);
   // Video playback reads the complete binary on demand, never the capped JSON preview.
   const fileQuery = useFileContent(

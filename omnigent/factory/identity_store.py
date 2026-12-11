@@ -9,9 +9,9 @@ The project's Lead is the identity with the reserved id :data:`LEAD_IDENTITY_UUI
 shown in the API as :data:`LEAD_IDENTITY_ID`, so the primary key allows one per
 project. The store keeps the data rules: name and size limits, the override
 allowlist, and the owner-only rules, checked against the locked project row.
-Callers check the levels below the owner before calling it. The first reviewer stays
-in a scalar setting; extra reviewers are bound to it in a separate setting and must
-be roles created by people, so older servers also protect them from agent edits.
+Callers check Manager and Editor levels before calling it. The first reviewer stays in
+a scalar setting; extra reviewers are bound to it in a separate setting and must be
+roles created by people, so older servers also protect them from agent edits.
 """
 
 from __future__ import annotations
@@ -70,7 +70,8 @@ LEAD_NAME = "Lead"
 #: (``{identity_id: {"retired_at": ..., "reason": ...}}``).
 ROUTER_SETTING = "router_identity"
 #: The identities whose sessions sign off changes for the owner (``approved``), chosen
-#: by the owner in person; their names and instructions are the owner's to change.
+#: by the owner or a Manager in person. Their names and instructions follow the usual
+#: identity editing rules.
 #: The first reviewer stays a scalar id so older servers keep recognizing it.
 REVIEWER_SETTING = "reviewer_identity"
 #: Other reviewers, bound to the first: {"first": identity_id, "ids": [identity_id, ...]}.
@@ -741,10 +742,21 @@ class SqlAlchemyProjectIdentityStore:
                 is not None
             )
 
-    def get_identity(self, project_id: str, identity_id: str) -> ProjectIdentity | None:
+    def get_identity(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        session: Session | None = None,
+        lock: bool = False,
+    ) -> ProjectIdentity | None:
+        """Read one identity, optionally on and locked by the caller's transaction."""
         key = self._key(project_id, identity_id)
         if key is None:
             return None
+        if session is not None:
+            row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=lock)
+            return _identity(row, self._session_ids) if row is not None else None
         with self._session("select_project_identity") as session:
             row = get_envelope_row(session, SqlProjectIdentity, key)
             return _identity(row, self._session_ids) if row is not None else None
