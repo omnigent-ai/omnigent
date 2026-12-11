@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Render a space page locally, before publishing it, and check how it behaves.
+
+The page is built into the same frame the app uses: the same Content Security Policy, the same
+sandbox (`allow-scripts` only), the design kit's stylesheet and the SDK's bootstrap. The SDK is
+the real `window.omnigent` runtime. Its host side is `fake_host.js`, which answers the calls
+from in-memory records seeded from a JSON file. Headless Chromium runs the page through
+Python Playwright.
+
+Usage (from any directory):
+
+    python3 preview.py PAGE.html [--seed SEED.json] [--steps STEPS.json] [--out DIR]
+        [--scheme light,dark] [--width 1440,390] [--height 900] [--latency-ms N]
+        [--fail METHOD:CODE[:COUNT]] [--read-only] [--browser PATH]
+        [--allow-console-errors] [--skip-sandbox-check]
+
+It writes DIR/report.json and one PNG per scheme and width. The exit status is 0 only when every
+step expectation, the sandbox check and the error checks pass.
+
+Requirements: Python 3.9+, Python Playwright (`python3 -m pip install playwright`), and a
+Chromium build (`python3 -m playwright install chromium`), or an installed Chrome passed with
+`--browser`. Nothing is installed automatically.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import secrets
+import sys
+from pathlib import Path
+from typing import Any
+
+PREVIEW_DIR = Path(__file__).resolve().parent
+SKILL_DIR = PREVIEW_DIR.parent
+FRAME_ID = "space"
+EXAMPLE_PAGE = SKILL_DIR / "references" / "example-page.html"
+EXPECTED_SANDBOX_REFUSALS = ("Refused to connect", "Failed to fetch", "Access is denied")
+CHECK_FRAME_SCRIPT = """async () => {
+  const result = { origin: location.origin };
+  try {
+    await fetch('https://preview.invalid/ping');
+    result.fetch = 'ok';
+  } catch (error) {
+    result.fetch = 'rejected:' + error.name;
+  }
+  try {
+    window.localStorage.setItem('preview', '1');
+    result.localStorage = 'ok';
+  } catch (error) {
+    result.localStorage = 'threw:' + error.name;
+  }
+  return result;
+}"""
+MEASURE_FRAME_SCRIPT = """() => {
+  const root = document.documentElement;
+  const body = document.body;
+  return {
+    height: Math.max(root.scrollHeight, body ? body.scrollHeight : 0),
+    overflowX: root.scrollWidth - root.clientWidth,
+  };
+}"""
+
+
+class PreviewError(Exception):
+    """A setup problem the caller should see as a message, not a traceback."""
+
+
+def load_contract() -> dict[str, Any]:
+    return json.loads((PREVIEW_DIR / "frame_contract.json").read_text())
+
+
+def build_context(
+    seed: dict[str, Any], scheme: str, palette: dict[str, Any], read_only: bool
+) -> dict:
+    permissions = dict(seed.get("permissions", {"writeData": True, "writeOwnData": True}))
+    permissions.setdefault("publish", False)
+    if read_only:
+        permissions["writeData"] = False
+        permissions["writeOwnData"] = False
+    return {
+        "protocol": 1,
+        "app": seed.get("app", {"id": "preview-app", "name": "Preview"}),
+        "revisionId": "preview-revision",
+        "viewer": seed.get("viewer", {"id": "viewer-preview", "displayName": "Preview Viewer"}),
+        "capabilities": seed.get("capabilities", ["data.read", "data.write"]),
+        "permissions": permissions,
+        "colorScheme": scheme,
+        "preview": False,
+        "theme": {"colorScheme": scheme, "tokens": palette[scheme]},
+    }
+
+
+def frame_document(html: str, contract: dict[str, Any], nonce: str) -> str:
+    """The frame's document, built as the app's buildSpaceFrameDocument does."""
+    doctype_match = re.match(r"\s*<!doctype[^>]*>", html, re.IGNORECASE)
+    doctype = doctype_match.group(0).strip() if doctype_match else "<!DOCTYPE html>"
+    body = html[doctype_match.end() :] if doctype_match else html
+    policy = contract["contentSecurityPolicy"].replace('"', "&quot;")
+    config = dict(contract["bootstrapConfig"], frameId=FRAME_ID, nonce=nonce)
+    runtime = (PREVIEW_DIR / "sdk_runtime.js").read_text()
+    # Same inline-JSON escaping as the app: `<` cannot close the script element.
+    config_json = json.dumps(config).replace("<", "\\u003c")
+    kit = (PREVIEW_DIR / "design_kit.css").read_text()
+    return (
+        f'{doctype}<meta http-equiv="Content-Security-Policy" content="{policy}">'
+        '<meta http-equiv="x-dns-prefetch-control" content="off">'
+        f'<style id="omni-kit">{kit}</style><style id="omni-theme"></style>'
+        f"<script>{runtime}({config_json});</script>\n{body}"
+    )
+
+
+def host_page() -> str:
+    fake_host = (PREVIEW_DIR / "fake_host.js").read_text()
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Local space preview</title>'
+        "<style>html,body{margin:0;padding:0}</style></head>"
+        f"<body><script>{fake_host}</script></body></html>"
+    )
+
+
+def parse_failures(values: list[str]) -> list[dict[str, Any]]:
+    failures = []
+    for value in values:
+        parts = value.split(":")
+        if len(parts) not in (2, 3):
+            raise PreviewError(f"--fail expects METHOD:CODE[:COUNT], got {value!r}")
+        rule = {
+            "method": parts[0],
+            "code": parts[1],
+            "count": int(parts[2]) if len(parts) == 3 else 1,
+        }
+        failures.append(rule)
+    return failures
+
+
+class Check:
+    """One named expectation, with its result for the report."""
+
+    def __init__(self, name: str, ok: bool, detail: str = "") -> None:
+        self.name = name
+        self.ok = ok
+        self.detail = detail
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "ok": self.ok, "detail": self.detail}
+
+
+def wait_for_text(read: Any, wait: Any, timeout_ms: int, interval_ms: int = 1000) -> str:
+    """Reads the text, waiting ``interval_ms`` between reads, until it contains what the caller
+    expects or ``timeout_ms`` has passed. Reads are spaced out: back-to-back evaluations in the
+    frame stalled its own timers, so a watch never saw the action finish."""
+    waited = 0
+    while True:
+        text = read()
+        if waited >= timeout_ms:
+            return text
+        wait(interval_ms)
+        waited += interval_ms
+
+
+def read_text(frame: Any, selector: str) -> str:
+    """The first matching element's text, read inside the frame (no locator waits)."""
+    return frame.evaluate(
+        "selector => { const el = document.querySelector(selector);"
+        " return el ? el.textContent : ''; }",
+        selector,
+    )
+
+
+def run_step(step: dict[str, Any], index: int, page: Any, frame: Any, ctx: dict) -> list[Check]:
+    """Runs one step from the steps file; returns the checks it made (none for actions)."""
+    kind = next(iter(step))
+    value = step[kind]
+    checks: list[Check] = []
+    if kind == "click":
+        frame.locator(value).click()
+    elif kind == "fill":
+        frame.locator(value["selector"]).fill(value["text"])
+    elif kind == "press":
+        frame.locator(value["selector"]).press(value["key"])
+    elif kind == "wait_ms":
+        page.wait_for_timeout(int(value))
+    elif kind == "expect_text":
+        text = wait_for_text(
+            lambda: read_text(frame, value["selector"]),
+            page.wait_for_timeout,
+            value.get("timeout_ms", 6000),
+            value.get("interval_ms", 1000),
+        )
+        ok = value["contains"] in text
+        checks.append(Check(f"step {index}: text in {value['selector']}", ok, text[:200]))
+    elif kind == "expect_count":
+        count = frame.evaluate(
+            "selector => document.querySelectorAll(selector).length", value["selector"]
+        )
+        ok = count >= value.get("min", 0) and count <= value.get("max", 10**9)
+        checks.append(Check(f"step {index}: count of {value['selector']}", ok, str(count)))
+    elif kind == "expect_enabled":
+        enabled = not frame.evaluate(
+            "selector => { const el = document.querySelector(selector);"
+            " return !el || el.disabled; }",
+            value["selector"],
+        )
+        ok = enabled == value["enabled"]
+        checks.append(Check(f"step {index}: enabled {value['selector']}", ok, str(enabled)))
+    elif kind == "host":
+        ctx["host_eval"](value)
+    elif kind == "theme":
+        scheme = value
+        ctx["host_eval"]({"theme": {"colorScheme": scheme, "tokens": ctx["palette"][scheme]}})
+    elif kind == "screenshot":
+        path = ctx["out"] / f"{ctx['label']}-{value}.png"
+        ctx["sync_height"]()
+        page.screenshot(path=str(path), full_page=True)
+        ctx["shots"].append(str(path))
+    elif kind == "evaluate":
+        ctx["evaluated"].append({"step": index, "value": frame.evaluate(value)})
+    else:
+        checks.append(Check(f"step {index}: unknown step {kind!r}", False))
+    return checks
+
+
+def run_combination(
+    playwright: Any,
+    args: argparse.Namespace,
+    html: str,
+    seed: dict[str, Any],
+    steps: list[dict[str, Any]],
+    palette: dict[str, Any],
+    scheme: str,
+    width: int,
+    out: Path,
+) -> dict[str, Any]:
+    contract = load_contract()
+    label = f"{scheme}-{width}"
+    nonce = secrets.token_hex(16)
+    context = build_context(seed, scheme, palette, args.read_only)
+    srcdoc = frame_document(html, contract, nonce)
+    browser = playwright.chromium.launch(headless=True, executable_path=args.browser or None)
+    result: dict[str, Any] = {"label": label, "scheme": scheme, "width": width, "checks": []}
+    try:
+        page = browser.new_page(
+            viewport={"width": width, "height": args.height}, color_scheme=scheme
+        )
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        page.on(
+            "console",
+            lambda message: (
+                console_errors.append(message.text) if message.type == "error" else None
+            ),
+        )
+        page.on("pageerror", lambda error: page_errors.append(str(error)))
+        page.set_content(host_page())
+        page.evaluate(
+            "options => window.OmnigentPreviewHost.mount(options)",
+            {
+                "contract": contract,
+                "frameId": FRAME_ID,
+                "nonce": nonce,
+                "srcdoc": srcdoc,
+                "context": context,
+                "seed": seed,
+            },
+        )
+        connected = False
+        try:
+            page.wait_for_function("() => window.OmnigentPreviewHost.connected()", timeout=15000)
+            connected = True
+        except Exception:  # noqa: BLE001 - reported below as a failed check
+            pass
+        result["checks"].append(Check("the frame's SDK connected", connected).as_dict())
+        if not connected:
+            result["reports"] = page.evaluate("() => window.OmnigentPreviewHost.reports()")
+            result["console_errors"] = console_errors
+            result["page_errors"] = page_errors
+            return result
+
+        page.evaluate(
+            "settings => window.OmnigentPreviewHost.configure(settings)",
+            {"latencyMs": args.latency_ms, "failures": parse_failures(args.fail)},
+        )
+        frame_page = next(item for item in page.frames if item is not page.main_frame)
+
+        def sync_height() -> None:
+            measured = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
+            page.evaluate(
+                "height => window.OmnigentPreviewHost.configure({height})",
+                max(measured["height"], args.height),
+            )
+
+        sync_height()
+        overflow = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
+        result["horizontal_overflow_px"] = overflow["overflowX"]
+
+        def host_eval(settings: dict[str, Any]) -> None:
+            settings = dict(settings)
+            release = settings.pop("release", False)
+            if settings:
+                page.evaluate("s => window.OmnigentPreviewHost.configure(s)", settings)
+            if release:
+                page.evaluate("() => window.OmnigentPreviewHost.release()")
+
+        shots: list[str] = []
+        evaluated: list[dict[str, Any]] = []
+        ctx = {
+            "out": out,
+            "label": label,
+            "shots": shots,
+            "evaluated": evaluated,
+            "host_eval": host_eval,
+            "palette": palette,
+            "sync_height": sync_height,
+        }
+        checks: list[Check] = []
+        for index, step in enumerate(steps):
+            try:
+                checks.extend(run_step(step, index, page, frame_page, ctx))
+            except Exception as error:  # noqa: BLE001 - one failed step is one failed check
+                checks.append(Check(f"step {index}: {next(iter(step))}", False, str(error)[:300]))
+            sync_height()
+        sync_height()
+        page.screenshot(path=str(out / f"{label}.png"), full_page=True)
+        shots.insert(0, str(out / f"{label}.png"))
+
+        reports_before_probe = page.evaluate("() => window.OmnigentPreviewHost.reports()")
+        errors_before_probe = list(console_errors)
+        if not args.skip_sandbox_check:
+            probe = frame_page.evaluate(CHECK_FRAME_SCRIPT)
+            result["sandbox_probe"] = probe
+            checks.append(
+                Check("frame origin is opaque", probe["origin"] == "null", probe["origin"])
+            )
+            checks.append(
+                Check(
+                    "fetch is blocked by the frame's CSP",
+                    probe["fetch"].startswith("rejected"),
+                    probe["fetch"],
+                )
+            )
+            checks.append(
+                Check(
+                    "localStorage throws in the sandbox",
+                    probe["localStorage"].startswith("threw"),
+                    probe["localStorage"],
+                )
+            )
+
+        result["reports"] = reports_before_probe
+        result["navigations"] = page.evaluate("() => window.OmnigentPreviewHost.navigations()")
+        result["calls"] = page.evaluate("() => window.OmnigentPreviewHost.log()")
+        result["received"] = page.evaluate("() => window.OmnigentPreviewHost.received()")
+        result["records_at_end"] = page.evaluate("() => window.OmnigentPreviewHost.state()")
+        result["evaluated"] = evaluated
+        result["screenshots"] = shots
+        result["page_errors"] = page_errors
+        result["console_errors"] = errors_before_probe
+        unexpected_console = [
+            text
+            for text in console_errors[len(errors_before_probe) :]
+            if not text.startswith(EXPECTED_SANDBOX_REFUSALS)
+        ]
+        result["console_errors_after_probe"] = unexpected_console
+        report_errors = [
+            report
+            for report in reports_before_probe
+            if report.get("category") in ("script_error", "policy_blocked")
+        ]
+        checks.append(
+            Check(
+                "no frame script errors or CSP violations reported",
+                not report_errors,
+                json.dumps(report_errors)[:300],
+            )
+        )
+        checks.append(
+            Check("no uncaught page errors", not page_errors, "; ".join(page_errors)[:300])
+        )
+        if not args.allow_console_errors:
+            checks.append(
+                Check(
+                    "no console errors",
+                    not errors_before_probe,
+                    "; ".join(errors_before_probe)[:300],
+                )
+            )
+        result["checks"].extend(check.as_dict() for check in checks)
+        return result
+    finally:
+        browser.close()
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("page", type=Path, help="the page's HTML (a revision's html)")
+    parser.add_argument(
+        "--seed", type=Path, help="JSON seed: viewer, collections, actions, permissions"
+    )
+    parser.add_argument("--steps", type=Path, help="JSON list of steps to run in each rendering")
+    parser.add_argument("--out", type=Path, default=Path("space-preview"), help="output directory")
+    parser.add_argument("--scheme", default="light,dark", help="comma-separated: light, dark")
+    parser.add_argument("--width", default="1440", help="comma-separated viewport widths in px")
+    parser.add_argument("--height", type=int, default=900, help="viewport height in px")
+    parser.add_argument("--latency-ms", type=int, default=0, help="delay every host answer")
+    parser.add_argument(
+        "--fail", action="append", default=[], help="METHOD:CODE[:COUNT] answer failures"
+    )
+    parser.add_argument(
+        "--read-only", action="store_true", help="the viewer may not change records"
+    )
+    parser.add_argument("--browser", help="path to an installed Chrome or Chromium executable")
+    parser.add_argument("--allow-console-errors", action="store_true")
+    parser.add_argument("--skip-sandbox-check", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print(
+            "This preview needs Python Playwright and a Chromium build. Install them yourself:\n"
+            "  python3 -m pip install playwright\n"
+            "  python3 -m playwright install chromium\n"
+            "or pass --browser PATH to an installed Chrome. The preview did not run.",
+            file=sys.stderr,
+        )
+        return 2
+
+    html = args.page.read_text()
+    seed = json.loads(args.seed.read_text()) if args.seed else {}
+    steps = json.loads(args.steps.read_text()) if args.steps else []
+    palette = json.loads((PREVIEW_DIR / "palette.json").read_text())
+    palette.pop("_note", None)
+    schemes = [item.strip() for item in args.scheme.split(",") if item.strip()]
+    widths = [int(item) for item in args.width.split(",") if item.strip()]
+    for scheme in schemes:
+        if scheme not in ("light", "dark"):
+            raise PreviewError(f"--scheme takes light or dark, got {scheme!r}")
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    results = []
+    try:
+        with sync_playwright() as playwright:
+            for scheme in schemes:
+                for width in widths:
+                    results.append(
+                        run_combination(
+                            playwright, args, html, seed, steps, palette, scheme, width, args.out
+                        )
+                    )
+    except Exception as error:  # noqa: BLE001 - browser launch failures get the install hint
+        message = str(error).splitlines()[0] if str(error) else type(error).__name__
+        print(
+            f"The browser could not start: {message}\n"
+            "Install Chromium with `python3 -m playwright install chromium`,"
+            " or pass --browser PATH.",
+            file=sys.stderr,
+        )
+        return 2
+
+    failed = [
+        f"{result['label']}: {check['name']} ({check['detail']})"
+        for result in results
+        for check in result["checks"]
+        if not check["ok"]
+    ]
+    report = {"page": str(args.page), "results": results, "failed_checks": failed}
+    (args.out / "report.json").write_text(json.dumps(report, indent=2))
+    for result in results:
+        print(
+            f"{result['label']}: {len(result['checks'])} checks,"
+            f" overflow {result.get('horizontal_overflow_px')}px"
+        )
+        for shot in result.get("screenshots", []):
+            print("  screenshot", shot)
+    for line in failed:
+        print("FAILED", line)
+    print("report", args.out / "report.json")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except PreviewError as error:
+        print(f"error: {error}", file=sys.stderr)
+        sys.exit(2)

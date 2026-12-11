@@ -1,0 +1,154 @@
+# Preview a space locally before publishing
+
+`preview/preview.py` (beside this skill's `SKILL.md`) renders a revision's HTML the way the app
+renders it, in headless Chromium, and checks it. Use it before `sys_space_publish`, and whenever a
+space's page changes. It needs no server and sends nothing anywhere; records live in memory.
+
+## What it proves, and what it does not
+
+It proves that the page:
+
+- runs in the frame's sandbox (`allow-scripts` only, an opaque origin) under the frame's Content
+  Security Policy, with the design kit's stylesheet and the real `window.omnigen` SDK runtime
+  (`preview/sdk_runtime.js`, copied from the app source by a test, so it does not drift);
+- makes SDK calls that succeed or fail as the page expects, against seeded records, actions and
+  watches (cached first read, pending, failed, retried, empty);
+- renders in light and dark at the widths you pick, without horizontal overflow or console errors;
+- cannot `fetch`, use `localStorage`, or report script or CSP errors (the driver checks these).
+
+It does not prove:
+
+- the real server's behaviour: record schemas and constraints, permission rules beyond the seed's
+  flags, session and ticket data, or what a real agent session does with an action;
+- the app's real colours and fonts. `preview/palette.json` holds synthetic values in both schemes,
+  so contrast and tone are approximate. The host sends the real tokens when the space runs;
+- real latency. `--latency-ms` and `host` steps simulate it.
+
+## Requirements
+
+- Python 3.9 or newer.
+- Python Playwright and a Chromium build. Install them yourself, and nothing is installed for you:
+  `python3 -m pip install playwright` then `python3 -m playwright install chromium`.
+  To use an installed Chrome instead, pass `--browser /path/to/chrome`.
+
+Without these, the driver exits with status 2 and prints this same install hint.
+
+## Run it
+
+Paths are relative to this skill's directory. Write the revision's HTML to a file first (outside
+the skill directory), then:
+
+```sh
+python3 preview/preview.py PAGE.html --seed SEED.json --steps STEPS.json --out OUT_DIR
+```
+
+Options:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--seed` | empty | JSON seed (below) |
+| `--steps` | none | JSON list of steps (below), run in each rendering |
+| `--out` | `space-preview` | PNGs and `report.json` go here |
+| `--scheme` | `light,dark` | renderings to make |
+| `--width` | `1440` | comma-separated viewport widths; `390` is a phone |
+| `--height` | `900` | viewport height |
+| `--latency-ms` | `0` | delay every host answer |
+| `--fail METHOD:CODE[:COUNT]` | none | fail the next COUNT calls of METHOD (repeatable) |
+| `--read-only` | off | the viewer may not change records |
+| `--browser PATH` | bundled | use this Chrome or Chromium executable |
+| `--allow-console-errors` | off | do not fail on console errors |
+| `--skip-sandbox-check` | off | skip the fetch, storage and origin probe |
+
+Exit status is 0 only when every check passes. `report.json` lists each check, the calls the page
+made, the navigations it requested, the records at the end, the frame's error reports and the
+horizontal overflow in pixels. Show the person the PNGs, for example the light and dark
+`<scheme>-<width>.png` files, and say what the report flagged.
+
+The example, which runs on synthetic data and checks the add, summarize and watch flows:
+
+```sh
+python3 preview/preview.py references/example-page.html \
+  --seed preview/example-seed.json --steps preview/example-steps.json --out OUT_DIR
+```
+
+## Seed
+
+A JSON object. Every field is optional; defaults in brackets.
+
+- `viewer`: `{"id", "displayName"}` [`viewer-preview`]. Authors of new records get this ID.
+- `app`: `{"id", "name"}` [`preview-app`].
+- `capabilities`: the capabilities the revision holds, from `data.read`, `data.write`,
+  `sessions.read`, `tickets.read` [`data.read`, `data.write`].
+- `permissions`: `{"writeData", "writeOwnData", "publish"}` [`writeData` true, `publish` false].
+  `writeData` lets the page change records. `publish` is the editor's access; the SDK enables action
+  controls only when it is true (`Running actions needs Can edit access`).
+- `collections`: `{"name": [{"id", "value"}, ...]}`. Each record gets a version and `seed` as author.
+  Values are not checked against the revision's schema, so validate them yourself.
+- `actions`: `{"name": {"outcome", "summary", "delayMs"}}`. The revision's declared actions. An
+  action not listed here is refused, as the real host does. `outcome` is `done` (default), `failed`,
+  or `hang` (never finishes, for checking a spinner that stays on). `delayMs` defaults to 1200.
+- `cachedCollections`: names whose records the page's first watch read finds already cached (the
+  `cached: true` snapshot). Use it to check that the page shows that snapshot at once and then
+  replaces it.
+- `sessions`, `pendingInput`: arrays the session calls return. Shapes as in `sdk.md`.
+
+Use made-up values only: never the person's real records, and never anything copied from a
+published space. The preview is for checking the page, not for data.
+
+## Steps
+
+A JSON list, run in order in each rendering. Each step is one key:
+
+- `{"click": "#selector"}`, `{"fill": {"selector", "text"}}`, `{"press": {"selector", "key"}}`
+- `{"wait_ms": 500}`
+- `{"expect_text": {"selector", "contains", "timeout_ms"?}}`: the element's text contains the value,
+  rechecked every second until `timeout_ms` (default 6000).
+- `{"expect_count": {"selector", "min"?, "max"?}}`
+- `{"expect_enabled": {"selector", "enabled": true|false}}`
+- `{"screenshot": "name"}`: saves `<scheme>-<width>-<name>.png`.
+- `{"evaluate": "() => ..."}`: its value goes to the report.
+- `{"theme": "dark"}`: switches the rendering's colour scheme in the frame.
+- `{"host": {...}}`: changes the stand-in host for later calls. Keys:
+  - `latencyMs`: delay each answer (pending states);
+  - `hold: true`, then later `release: true`: hold answers, then deliver them (in-flight states);
+  - `failures`: `[{"method", "code", "count", "message"?, "appliedButLost"?}]`. Codes are the SDK's
+    (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CONFLICT`, `CONSTRAINT_VIOLATION`, ...). `appliedButLost`
+    applies the write and then fails the answer with `mayHaveApplied`, which checks retries and
+    idempotency keys;
+  - `outcomes`: as in the seed's `actions`, for later requests;
+  - `height`: the frame's height in pixels (the driver sets it to the content otherwise).
+
+Checks the driver runs by itself, in every rendering: the SDK connected; no frame script errors or
+CSP violations were reported; no uncaught page errors; no console errors (unless allowed); the
+frame's origin is `null`; `fetch` is rejected with `TypeError`; `localStorage` throws
+`SecurityError`.
+
+## States to exercise
+
+- Cached first load: `cachedCollections` for a collection with records; expect the list at once,
+  then the same records after the live read.
+- Empty data: a seed with the collection empty or absent. Check the empty state's text and that the
+  page creates nothing to fill it. Never create records because a snapshot lacks them.
+- Pending: `{"host": {"latencyMs": 1500}}` before a click; expect the control disabled with
+  `aria-busy`, and the pending row (`omni-working`).
+- Failed and retried: `{"host": {"failures": [{"method": "data.v1.create", "code": "UNAVAILABLE",
+  "count": 1}]}}`, then the action; expect the error line (`omni-error`) with a retry, and the retry
+  to succeed. Use `appliedButLost` to check that a retry with the same key does not duplicate.
+- Action in progress and finished: a click on an action control, then `expect_text` on its status;
+  `outcome: "hang"` keeps the spinner on, so check that a page with no way out still shows it.
+- Read-only viewer: `--read-only`. Write controls must be disabled with the reason shown.
+
+## Narrow widths and light and dark
+
+Run `--width 1440,390` (desktop and phone) and `--scheme light,dark`. The report's
+`horizontal_overflow_px` should be 0 at both widths. Also look at the PNGs: the kit's tokens follow
+the scheme, so colours that do not change between schemes usually mean a hard-coded colour in the
+page.
+
+## Limits of the stand-in
+
+`preview/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
+the revision's schemas or constraints, or the server's access rules beyond the seed's flags. A
+failure that the real server would produce must be injected with `failures`. A test in the
+repository keeps the stand-in's method list equal to the SDK's, and the copied runtime and kit
+equal their sources.
