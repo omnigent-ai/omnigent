@@ -925,6 +925,13 @@ class SqlConversationMetadata(OmnigentBase):
             "id",
         ),
         Index("ix_conversation_metadata_family_id", "workspace_id", "family_id", "id"),
+        # Session import dedupes against a prior import or native run of one session.
+        Index(
+            "ix_conversation_metadata_external_session_id",
+            "workspace_id",
+            "external_session_id",
+            "id",
+        ),
     )
 
 

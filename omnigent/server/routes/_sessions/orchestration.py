@@ -285,6 +285,7 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
+    _attention_for_runner,
     _await_settled_managed_launch,
     _blocked_on_for,
     _build_new_item,
@@ -320,6 +321,7 @@ from omnigent.server.routes._sessions.helpers import (
     _HostRunnerStopAttempt,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
+    _is_acp_executor_harness,
     _is_codex_native_subagent,
     _is_kiro_native_session,
     _is_native_interrupt_record,
@@ -1870,6 +1872,12 @@ def _build_session_response(
         or native_coding_agent_for_harness(harness) is not None
     ):
         labels = {**labels, _CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
+    # As in the session list, a known-offline runner has no live shell or prompt.
+    background_work_running, blocked_on = _attention_for_runner(
+        runner_online is False,
+        conv.background_work_running is True,
+        _blocked_on_for(conv.id, conv.blocked_on),
+    )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1939,6 +1947,8 @@ def _build_session_response(
         archived=conv.archived,
         # Replay the last native Plan after a Server restart.
         todos=conv.session_todos,
+        background_work_running=background_work_running,
+        blocked_on=blocked_on,
         model_options=[
             NativeModelOption.model_validate(option) for option in (model_options or [])
         ],
@@ -15880,20 +15890,22 @@ async def _fetch_model_options(
         return []
     endpoint = _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER.get(wrapper or "")
     if endpoint is None:
-        # Generic ACP sessions carry no native wrapper label; their picker
-        # serves the deployment's curated provider ``models:`` shortlist
-        # resolved from the spec instead of a runner-owned catalog.
-        from omnigent.harness_aliases import canonicalize_harness
-
+        # ACP sessions carry no native wrapper label. Their picker serves the
+        # deployment's curated provider ``models:`` shortlist resolved from the
+        # spec when there is one, else the models the agent itself advertised.
         is_acp = (
             _resolve_harness_impl_is_acp(conv, agent_store, agent=agent)
             if isinstance(harness, _UnresolvedHarness)
-            else canonicalize_harness(harness) == "acp"
+            else _is_acp_executor_harness(harness)
         )
         if is_acp:
-            return await _load_acp_model_options(
+            curated = await _load_acp_model_options(
                 session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
             )
+            if curated:
+                # A curated list is authoritative; a single model shows no picker.
+                return curated if len(curated) > 1 else []
+            return _pushed_model_options_cache.get(session_id) or []
         return []
     cached = _model_options_cache.get(session_id)
     if runner_client is None:
@@ -15945,21 +15957,19 @@ async def _fetch_model_options(
 def _resolve_harness_impl_is_acp(
     conv: Conversation, agent_store: AgentStore | None, agent: Agent | None = None
 ) -> bool:
-    """Return whether *conv* runs a generic ``acp`` harness.
+    """Return whether *conv* runs on the ACP executor.
 
     ``canonicalize_harness`` folds ``acp:<slug>`` ids to ``"acp"``, so any
-    configured or embedded generic ACP agent matches.
+    configured or embedded generic ACP agent matches, as do builtin ACP rows.
 
     :param conv: Conversation row the session snapshot was built from.
     :param agent_store: Optional store for the harness lookup; ``None`` lets
         :func:`_resolve_harness` fall back to the runtime global.
     :param agent: The bound agent row when the caller already read it.
-    :returns: ``True`` when the session's resolved harness is ``"acp"``.
+    :returns: ``True`` when the session's resolved harness runs on the ACP executor.
     """
-    from omnigent.harness_aliases import canonicalize_harness
-
     harness = _resolve_harness(conv, agent_store=agent_store, agent=agent)
-    return canonicalize_harness(harness) == "acp"
+    return _is_acp_executor_harness(harness)
 
 
 def _validate_session_model_selection(
@@ -16033,7 +16043,8 @@ async def _load_acp_model_options(
     session sleeps without needing a runner round trip. Spec and provider
     configuration reads run off the event loop.
 
-    Fewer than two curated models returns ``[]`` so the picker does not render.
+    A single curated model is returned too, so the caller can tell an
+    authoritative one-model list from no curation; it shows no picker.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param conv: Conversation row the options are resolved for.
@@ -16074,7 +16085,7 @@ async def _load_acp_model_options(
         if conv.sub_agent_name:
             resolved_spec = _find_spec_by_name(spec, conv.sub_agent_name) or spec
         curated = acp_curated_models(resolved_spec)
-        if len(curated) < 2:
+        if not curated:
             return []
         default_model = _acp_launch_model(resolved_spec)
         return [

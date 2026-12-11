@@ -1862,10 +1862,28 @@ async def _apply_liveness_to_items(
         # runner reconnects (see ``_on_runner_connect``'s pending resync).
         if not result.runner_online:
             item.pending_elicitations_count = 0
-            # Background shells end with their runner, which may die without
-            # reporting it; the runner re-reports on reconnect.
-            item.background_work_running = False
-            item.blocked_on = None
+        item.background_work_running, item.blocked_on = _attention_for_runner(
+            not result.runner_online, item.background_work_running, item.blocked_on
+        )
+
+
+def _attention_for_runner(
+    runner_offline: bool, background_work_running: bool, blocked_on: str | None
+) -> tuple[bool, str | None]:
+    """
+    Return a session's background-work flag and terminal block, given its runner.
+
+    Background shells and terminal prompts end with their runner, which may die
+    without reporting it; the runner re-reports both on reconnect.
+
+    :param runner_offline: Whether the session's runner is known to be offline.
+    :param background_work_running: The stored background-work flag.
+    :param blocked_on: The stored terminal-block reason, e.g. ``"permission prompt"``.
+    :returns: ``(False, None)`` for an offline runner, otherwise the stored values.
+    """
+    if runner_offline:
+        return False, None
+    return background_work_running, blocked_on
 
 
 def _targeted_elicitation_event(
@@ -2938,25 +2956,35 @@ async def _persist_external_session_title(
     session_stream.publish(session_id, event.model_dump())
 
 
+def _is_acp_executor_harness(harness: str | None) -> bool:
+    """Whether *harness* runs on the ACP executor: ``acp:<slug>`` agents and builtin ACP rows."""
+    from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+    from omnigent.harness_aliases import canonicalize_harness
+
+    canonical = canonicalize_harness(harness) or harness
+    return canonical == "acp" or canonical in ACP_CLI_HARNESSES
+
+
 def _persist_external_model_options(
     session_id: str,
     conv: Conversation,
     body: SessionEventInput,
 ) -> None:
     """
-    Record the model catalog a native harness's extension reported.
+    Record the model catalog a harness reported.
 
     Sourced from the harness's live model registry (pi-native:
-    ``ctx.modelRegistry.getAvailable()``), so it reflects the models the
-    harness actually loaded no matter how it authenticated — an
-    Omnigent-configured provider OR the harness's own ``/login``. This is why
-    the pi picker populates even in the ``/login`` path, where no
-    ``models.json`` is written into the bridge dir for a file-read to find.
+    ``ctx.modelRegistry.getAvailable()``; an ACP agent: the models it
+    advertised in ``session/new``), so it reflects the models the harness
+    actually loaded no matter how it authenticated — an Omnigent-configured
+    provider OR the harness's own login. This is why the pi picker populates
+    even in the ``/login`` path, where no ``models.json`` is written into the
+    bridge dir for a file-read to find.
 
-    Gated to the pi-native wrapper: only :func:`_fetch_model_options` *serves*
-    this cache for pi-native, so accepting a push from any other session would
-    just leave a stray cache entry alive until teardown. Reject at ingest to
-    keep the contract explicit.
+    Gated to pi-native and ACP sessions: only :func:`_fetch_model_options`
+    *serves* this cache for those, so accepting a push from any other session
+    would just leave a stray cache entry alive until teardown. An unchanged list
+    returns before the harness lookup.
 
     Stores into :data:`_pushed_model_options_cache` (which a browser reload
     does NOT clear — the extension only pushes on session start) and publishes
@@ -2968,14 +2996,9 @@ def _persist_external_model_options(
     :param conv: Conversation row whose labels identify the wrapper.
     :param body: External model-options event body. ``data.models`` must be a
         list of ``{"id": str, ...}`` objects.
-    :raises OmnigentError: If the session is not pi-native, or ``data.models``
-        is missing or malformed.
+    :raises OmnigentError: If the session is neither pi-native nor ACP, or
+        ``data.models`` is missing or malformed.
     """
-    if conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) != _PI_NATIVE_WRAPPER_LABEL_VALUE:
-        raise OmnigentError(
-            "external_model_options is only accepted for pi-native sessions",
-            code=ErrorCode.INVALID_INPUT,
-        )
     raw_models = body.data.get("models")
     if not isinstance(raw_models, list):
         raise OmnigentError(
@@ -2996,6 +3019,16 @@ def _persist_external_model_options(
                 "displayName": display if isinstance(display, str) and display else model_id,
                 "isDefault": bool(raw.get("isDefault", False)) if isinstance(raw, dict) else False,
             }
+        )
+    if _pushed_model_options_cache.get(session_id) == options:
+        return
+    wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+    if wrapper != _PI_NATIVE_WRAPPER_LABEL_VALUE and (
+        wrapper is not None or not _is_acp_executor_harness(_resolve_harness(conv))
+    ):
+        raise OmnigentError(
+            "external_model_options is only accepted for pi-native and ACP sessions",
+            code=ErrorCode.INVALID_INPUT,
         )
     _pushed_model_options_cache[session_id] = options
     _publish_model_options(session_id)
@@ -8627,7 +8660,12 @@ async def _forward_session_change_to_runner_impl(
 
     event_type = event.get("type")
     try:
-        if event_type in ("interrupt", "cost_approval_popup", "policy_blocked_notice"):
+        if event_type in (
+            "interrupt",
+            "run_in_background",
+            "cost_approval_popup",
+            "policy_blocked_notice",
+        ):
             runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
         else:
             runner_client = await _get_runner_client(session_id, runner_router)
@@ -13882,6 +13920,7 @@ __all__ = [
     "_apply_liveness_to_items",
     "_apply_pending_policy_ask_writes",
     "_attachment_disposition",
+    "_attention_for_runner",
     "_authorize_bundled_parent_and_inherit_runner",
     "_await_settled_managed_launch",
     "_background_task_delivery_status",
@@ -13943,6 +13982,7 @@ __all__ = [
     "_if_none_match_matches",
     "_inherited_parent_permission_launch_args",
     "_invalidate_runner_backed_snapshot_state",
+    "_is_acp_executor_harness",
     "_is_claude_native_subagent",
     "_is_codex_native_subagent",
     "_is_devin_native_subagent",

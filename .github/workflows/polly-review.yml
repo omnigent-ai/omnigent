@@ -648,6 +648,10 @@ jobs:
           Put test-specific action items only in the notes described below.
 
           ### Tests
+          Above the table, count how many new or materially changed test cases meet
+          the test rule out of all assessed, naming the rest. This is a rule judgment,
+          not an execution result. Count parameterized cases separately; include
+          obviously useful exceptions only with a one-line reason.
           Include a compact table with columns: Test / case, Behavior protected,
           Layer, Needed?, and Action / rationale. Use exact file paths and test/case
           names in the table. When only one test/support file changed, you may
@@ -658,6 +662,8 @@ jobs:
           cases may share a row only when their purpose and recommendation match.
           Use one of keep, consolidate, move layer, remove, or uncertain in Needed?,
           and explain each one. All five fields are required for each assessment row.
+          Behavior protected names the production code and bug guarded; Action /
+          rationale gives the more-than-10% miss judgment or the exception's reason.
           Assess changed fixtures/helpers or documentation-only
           test edits explicitly without inventing test cases. Every changed test/support
           file listed above must appear here. Also describe missing coverage and whether
@@ -842,21 +848,36 @@ jobs:
           verified coverage from unavailable context, and do not claim tests passed
           unless execution evidence is provided. Pass these checks to every reviewer.
 
-          - **Necessity and consolidation:** Identify the distinct behavior or failure
-            each test protects. A test earns its place if a careful reviewer reading
-            only the diff could plausibly miss its bug, or if it is obviously useful;
-            ask for a one-line reason. Judge this from the diff and flag tests whose
-            bug is obvious. Flag redundant scenarios, assertions that merely
+          - **Necessity and consolidation:** For each new or materially changed test,
+            name the production code and bug it guards. Judge from the diff whether
+            an AI reviewer reading only that diff would miss the bug more than 10%
+            of the time. If not, propose removing or consolidating the test unless
+            it is obviously useful; ask for a one-line reason for that exception.
+            This is your judgment, not a measured rate; do not plant bugs or run
+            blind reviewers. A test guarding only a missing or inverted check in a
+            few plain diff lines usually fails. Ordering, concurrency, retries,
+            state across calls, database dialects and code outside the diff often
+            hide bugs. Flag redundant scenarios, assertions that merely
             mirror implementation details, and excessive fixtures or setup. Suggest
             extending an existing test or parameterizing cases when it preserves
             distinct assertions and useful failure diagnostics. Name the tests to
             combine or remove and the coverage that remains; do not demand fewer
             tests merely because the diff is large or the suite already has many.
-          - **Real outcomes:** Read the setup each test uses, including inherited suite
-            setup. Flag mocks of the project's own functions, classes, hooks, components
-            or stores, and assertions that only check a call or call count instead of
-            an outcome. Fakes are fine at real outside boundaries: LLM or model
-            providers, Slack, GitHub, other third-party services, and the network.
+            The more-than-10% miss judgment, not size, is the reason to cut tests.
+          - **Real outcomes:** A patch or replacement fails the rule when it replaces
+            project logic the test exists to check, or logic on the path from its input
+            to the outcome asserted, even for error-only fault injection. Inspect inherited
+            setup; count every parameterized case running under such a patch as failing.
+            A fault requiring such a patch suggests the wrong test layer. Use move layer
+            when real code or an outside-boundary fake can produce the outcome, and say
+            how; use remove when nothing distinct remains. Fakes are fine at real outside
+            boundaries: runner transport, network, clock, randomness, generated IDs, LLM
+            or model providers, Slack, GitHub and other third-party services, including
+            through project seams or thin wrappers (e.g. patched now_epoch or fake runner
+            client). An inherited stand-in for a separate subsystem the assertions do not
+            depend on is a note at most, not a failure. Assertions that a project function
+            was called or how often fail the rule; call checks on outside fakes need an
+            outcome check too.
           - **Header:** Flag new test files without a one-line module docstring or top
             comment saying what they guard.
           - **Coverage:** Map changed behavior to meaningful assertions. Check the
@@ -869,6 +890,10 @@ jobs:
           - **Test layer:** Prefer route-level journeys through real stores, a few UI
             smoke journeys per area, and grids for security, flags-off behavior,
             retries, limits, database dialects, migrations, and query and time budgets.
+            When several tests fail the rule, name the tests to replace with a journey
+            or grid and what stays covered. A long shared parameterized body branching
+            between refusals and successes is a sign to split: propose one main-path
+            journey and focused refusal/failure grids, naming what each keeps.
             Do not require both unit and E2E tests for the same assertion by default.
             Explain what an E2E test uniquely verifies before recommending one.
             Existing coverage may suffice; do not request a waiver label for missing E2E edits.

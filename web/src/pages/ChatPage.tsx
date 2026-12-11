@@ -89,7 +89,7 @@ import {
 } from "@/hooks/useNativeServerSwitcher";
 import { isIOSShell, onNativeSidebarDrag, setNativeServerSwitcherHidden } from "@/lib/nativeBridge";
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
-import { useFileMentionHarnesses } from "@/lib/agentLabels";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { useSessionShared } from "@/hooks/useSessionShared";
 import type { NativeModelOption, Session, SessionStatus, SkillSummary } from "@/lib/types";
@@ -171,7 +171,6 @@ import {
   type SessionMention,
   type TaggedMentions,
   detectMentionAt,
-  harnessSupportsFileMentions,
   type MentionItem,
   mentionMarkerFor,
   type MentionState,
@@ -389,6 +388,13 @@ import {
 import { nextTranscriptBottomPin, type TranscriptBottomPin } from "./transcriptBottomPin";
 import { Transcript } from "@/components/chat/Transcript";
 import { canStopResponse, useStopResponsePaletteCommand } from "@/components/chat/stopResponse";
+import {
+  canRunInBackground,
+  isRunInBackgroundKey,
+  requestRunInBackground,
+  RUN_IN_BACKGROUND_KEY_OWNER,
+  useRunInBackgroundPaletteCommand,
+} from "@/components/chat/runInBackground";
 
 /**
  * Whether the deployment has smart routing at all. `"loading"` (the `/v1/info`
@@ -1120,8 +1126,9 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
-  // Opening an asleep sandbox's session presses Reconnect host for the user. The
-  // snapshot's launch stage counts too: the chat store may not have loaded it yet.
+  // Explicit host-requiring view actions (Files, Changes, Pull Requests) wake
+  // an asleep sandbox through Reconnect host; merely opening a session does not.
+  // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
   const sandboxAutoWakeAllowed: boolean | null =
     !sessionConvId || !activeSession || liveness.kind === "unknown"
@@ -2654,6 +2661,8 @@ function ComposerImpl(
   // A settled /btw side-chat overlay is open, so Escape dismisses it here
   // (before the "Esc cancels turn" branch) rather than interrupting a turn.
   const btwSidechat = useChatStore((s) => s.btwSidechat);
+  // An Interrupt already on its way: pressing it again would send nothing new.
+  const stopRequested = useChatStore((s) => s.stopRequested);
   const dismissBtwSidechat = useChatStore((s) => s.dismissBtwSidechat);
   // While the /btw "Claude Quick Answer" overlay is open, lock the composer:
   // the side chat is modal (like the terminal overlay), so the next input is
@@ -3082,8 +3091,11 @@ function ComposerImpl(
   // menu, so the workspace listing is never fetched for them. Codex's marker
   // says "Attached file:" while the others say "Attached:" - see
   // ``mentionMarkerFor``. FileViewer's "Attach to agent" gate uses the same helper.
-  const fileMentionHarnesses = useFileMentionHarnesses();
-  const mentionEnabled = harnessSupportsFileMentions(sessionHarness, fileMentionHarnesses);
+  const mentionEnabled = useSessionFileMentions(
+    composerSessionId,
+    sessionHarness,
+    hostMcpRoutingId,
+  );
   const valueRef = useRef(fullText);
   valueRef.current = fullText;
   const replyDraftRef = useRef(storedReplyDraft);
@@ -3302,6 +3314,18 @@ function ComposerImpl(
   );
   const showClear = composerOffersClear(sessionHarness, composerServerInfo);
   const showRewind = composerOffersRewind(sessionHarness, composerServerInfo);
+  const runInBackgroundAvailable =
+    composerSessionId !== null &&
+    canRunInBackground({
+      harness: sessionHarness,
+      working: isWorking,
+      readOnly: isReadOnly,
+      info: composerServerInfo,
+    });
+  useRunInBackgroundPaletteCommand({
+    conversationId: composerSessionId,
+    available: runInBackgroundAvailable,
+  });
   const showLoop =
     composerSessionId !== null &&
     composerOffersLoop(sessionHarness, composerServerInfo, composerSession);
@@ -4769,6 +4793,13 @@ function ComposerImpl(
       shouldSteerAllFromKeyboard,
     }: ComposerKeyIntent,
   ) => {
+    // Ctrl+B backgrounds Claude Code's running task, as it does in the terminal view.
+    if (runInBackgroundAvailable && composerSessionId !== null && isRunInBackgroundKey(e)) {
+      e.preventDefault();
+      // Holding the chord sends it once.
+      if (!e.repeat) void requestRunInBackground(composerSessionId);
+      return;
+    }
     // Mod+Enter inverts Always steer mid-turn: with it on, the draft waits in the
     // queue; otherwise the draft joins the queue tail (or sends when idle) and the
     // whole queue is steered into the running turn.
@@ -5019,6 +5050,7 @@ function ComposerImpl(
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
+      {...(runInBackgroundAvailable ? { [RUN_IN_BACKGROUND_KEY_OWNER]: "" } : {})}
       // Over a full screen space, Escape from any of the composer's own controls closes its
       // popover; the editor and the composer's menus take Escape first.
       onCompositionStart={() => {
@@ -5512,7 +5544,7 @@ function ComposerImpl(
                       interrupt={showInterruptButton}
                       disabled={
                         showInterruptButton
-                          ? isReadOnly
+                          ? isReadOnly || stopRequested
                           : !hasDraft ||
                             disabled ||
                             isReadOnly ||

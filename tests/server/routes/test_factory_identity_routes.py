@@ -42,6 +42,7 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostLaunchRunnerFrame,
     HostRemoveWorktreeFrame,
+    HostRunnerStatusFrame,
     HostStatFrame,
     HostStopRunnerFrame,
     decode_host_frame,
@@ -1263,6 +1264,7 @@ async def _alice_host(
     removed_worktrees: list[Any] | None = None,
     cleanup_sessions: tuple[set[str], list[set[str]]] | None = None,
     received_frames: list[Any] | None = None,
+    unconfirmed_runner_status: str | None = None,
 ) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
@@ -1309,7 +1311,19 @@ async def _alice_host(
                     removed_worktrees.append(frame)
                 pending, reply = conn.pending_remove_worktrees, {"status": "ok", "error": None}
             elif isinstance(frame, HostStopRunnerFrame):
-                pending, reply = conn.pending_stops, {"status": "stopped", "error": None}
+                pending, reply = (
+                    conn.pending_stops,
+                    {
+                        "status": "stopped" if unconfirmed_runner_status is None else "failed",
+                        "error": None
+                        if unconfirmed_runner_status is None
+                        else "Runner not tracked",
+                    },
+                )
+            elif (
+                isinstance(frame, HostRunnerStatusFrame) and unconfirmed_runner_status is not None
+            ):
+                pending, reply = conn.pending_runner_status, {"status": unconfirmed_runner_status}
             elif isinstance(frame, HostLaunchRunnerFrame):
                 pending, reply = conn.pending_launches, {"status": "launched", "error": None}
             else:

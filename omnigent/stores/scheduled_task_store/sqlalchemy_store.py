@@ -79,7 +79,11 @@ from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_MAX_AGE_SECONDS,
 )
 from omnigent.server.scheduled.schedule import (
+    DEFERRED_START_DEADLINE_S,
+    RATE_LIMITED_STARTUP_ERROR_CODE,
     continued_sandbox_host_id,
+    deferred_start_delay_s,
+    earlier_trigger_keys,
     fits_reminder,
     is_queued_trigger_key,
     is_trigger_automation,
@@ -194,6 +198,74 @@ def _waiting_retry(
     return session.scalars(stmt).first()
 
 
+def _occurrence_due_at(session: Session, run: SqlScheduledTaskRun) -> int | None:
+    """When the occurrence *run* tries was due: its own date, or its first run's for a retry.
+
+    ``None`` when a retry's first run is gone.
+    """
+    assert run.trigger_key is not None  # guarded by the caller
+    if retry_attempt(run.trigger_key) == 0:
+        return run.scheduled_at
+    return session.scalar(
+        select(SqlScheduledTaskRun.scheduled_at).where(
+            SqlScheduledTaskRun.workspace_id == run.workspace_id,
+            SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
+            SqlScheduledTaskRun.trigger_key == original_trigger_key(run.trigger_key),
+        )
+    )
+
+
+def _rate_limited_tries_before(
+    session: Session, run: SqlScheduledTaskRun, *, current: bool = False
+) -> tuple[int, bool]:
+    """How many earlier tries of *run*'s occurrence were rate-limited startups, and whether
+    the one just before *run* was, which makes *run* a deferred start.
+
+    *current* makes it a locking read, as for :func:`_waiting_retry`.
+    """
+    assert run.trigger_key is not None  # guarded by the caller
+    earlier = earlier_trigger_keys(run.trigger_key)
+    if not earlier:
+        return 0, False
+    stmt = select(SqlScheduledTaskRun.trigger_key).where(
+        SqlScheduledTaskRun.workspace_id == run.workspace_id,
+        SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
+        SqlScheduledTaskRun.trigger_key.in_(earlier),
+        SqlScheduledTaskRun.error_code == RATE_LIMITED_STARTUP_ERROR_CODE,
+    )
+    if current:
+        stmt = stmt.with_for_update()
+    limited = set(session.scalars(stmt))
+    return len(limited), earlier[-1] in limited
+
+
+def _has_retry_left(session: Session, task: SqlScheduledTask, run: SqlScheduledTaskRun) -> bool:
+    """Whether ``max_retries`` allows another ordinary retry of *run*'s occurrence.
+
+    Deferred starts don't count toward it.
+    """
+    attempt = retry_attempt(run.trigger_key)
+    if attempt < task.max_retries:
+        return True
+    deferred, _ = _rate_limited_tries_before(session, run)
+    return attempt - deferred < task.max_retries
+
+
+def _past_retry_limit(
+    session: Session, task: SqlScheduledTask, run: SqlScheduledTaskRun, *, current: bool = False
+) -> bool:
+    """Whether *run*, a waiting try, is an ordinary retry beyond the task's ``max_retries``.
+
+    A deferred start never is, and earlier deferred starts don't count toward the limit.
+    *current* reads the earlier tries as :func:`_waiting_retry` reads the waiting one.
+    """
+    attempt = retry_attempt(run.trigger_key)
+    if attempt <= task.max_retries:
+        return False
+    deferred, deferred_start = _rate_limited_tries_before(session, run, current=current)
+    return not deferred_start and attempt - deferred > task.max_retries
+
+
 def _has_later_occurrence(session: Session, run: SqlScheduledTaskRun) -> bool:
     """Whether a scheduled occurrence due after the one *run* tries was recorded and not skipped.
 
@@ -201,18 +273,9 @@ def _has_later_occurrence(session: Session, run: SqlScheduledTaskRun) -> bool:
     its own date, so its occurrence's time comes from the run it retries; with that run
     gone, the answer is yes.
     """
-    assert run.trigger_key is not None  # guarded by the caller
-    first_due: int | None = run.scheduled_at
-    if retry_attempt(run.trigger_key) > 0:
-        first_due = session.scalar(
-            select(SqlScheduledTaskRun.scheduled_at).where(
-                SqlScheduledTaskRun.workspace_id == run.workspace_id,
-                SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
-                SqlScheduledTaskRun.trigger_key == original_trigger_key(run.trigger_key),
-            )
-        )
-        if first_due is None:
-            return True
+    first_due = _occurrence_due_at(session, run)
+    if first_due is None:
+        return True
     later = session.scalar(
         select(SqlScheduledTaskRun.id)
         .where(
@@ -232,19 +295,32 @@ def _schedule_retry(
 ) -> None:
     """Record the next try of *run*'s occurrence if the task has a retry left.
 
-    The retry is due at once. It is left out when the task's next occurrence is due
+    The retry is due at once. A rate-limited startup, which never began, is instead
+    deferred whatever ``max_retries`` allows: due after a jittered, growing delay,
+    until ``DEFERRED_START_DEADLINE_S`` after the occurrence. Deferred starts don't use
+    up the task's retries. Either is left out when the task's next occurrence is due
     or already started, since that occurrence runs the prompt anyway, and when
     another retry is still waiting. The caller holds the task lock.
     """
+    deferred = run.error_code == RATE_LIMITED_STARTUP_ERROR_CODE
     if (
         run.trigger_key is None
         or task.kind == _TIMER_KIND
         or task.state not in _RETRYABLE_TASK_STATES
-        or retry_attempt(run.trigger_key) >= task.max_retries
+        or (not deferred and not _has_retry_left(session, task, run))
     ):
         return
+    retry_at = now
+    if deferred:
+        retry_at = now + int(deferred_start_delay_s(retry_attempt(run.trigger_key) + 1))
+        due_at = _occurrence_due_at(session, run)
+        if due_at is None or retry_at >= due_at + DEFERRED_START_DEADLINE_S:
+            return
+        # Saved a second after it's due, like an ordinary retry, so the claim check's
+        # one-second allowance starts it on time rather than early.
+        retry_at += 1
     # Dated after the run it retries, so the two never sort the other way round.
-    retry_at = max(now, run.scheduled_at + 1)
+    retry_at = max(retry_at, run.scheduled_at + 1)
     if task.next_run_at is not None and retry_at >= task.next_run_at:
         return
     if _has_later_occurrence(session, run) or _waiting_retry(session, task) is not None:
@@ -383,7 +459,7 @@ def _drop_ruled_out_retry(session: Session, task: SqlScheduledTask, now: int) ->
         return
     if task.state not in _RETRYABLE_TASK_STATES:
         _skip_run(retry, now, "task_paused")
-    elif retry_attempt(retry.trigger_key) > task.max_retries:
+    elif _past_retry_limit(session, task, retry, current=True):
         _skip_run(retry, now, "retry_cancelled")
 
 
@@ -699,6 +775,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
     # so tests can shrink it to exercise multi-page pagination cheaply.
     _active_boot_batch_size = 10_000
     _cleanup_batch_size = 100
+    # Each purge page holds the deleted task's row lock, which in-flight runs of that
+    # task need to finish; a small page keeps those waits short.
+    _deleted_task_purge_batch_size = 20
 
     def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
@@ -1392,7 +1471,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     SqlScheduledTaskRun.scheduled_task_id == task_id,
                 )
                 .order_by(*columns)
-                .limit(self._cleanup_batch_size)
+                .limit(self._deleted_task_purge_batch_size)
                 .with_for_update()
             )
             if after is not None:
@@ -2507,7 +2586,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if (attempt > 0 or queued) and task.state not in _RETRYABLE_TASK_STATES:
                 _skip_run(row, now, "task_paused")
                 return None
-            if attempt > task.max_retries:
+            if _past_retry_limit(session, task, row):
                 _skip_run(row, now, "retry_cancelled")
                 return None
             if attempt > 0 and task.next_run_at is not None and task.next_run_at <= now:

@@ -341,6 +341,7 @@ import {
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
+  useHostFileMentions,
   useHostModelOptions,
   useHosts,
   withoutSandboxHosts,
@@ -423,6 +424,7 @@ import {
 import {
   composerInlineMentions,
   expandMentionTokens,
+  hostAllowsAcpFileMentions,
   presentMentions,
   type TaggedMentions,
   withSessionMentionHint,
@@ -5698,8 +5700,21 @@ function NewChatLandingContent({
   // workspace API; each tagged path is delivered as an "[Attached: …]" marker
   // prepended to the first message, which the runner reads from that workspace.
   const [mention, setMention] = useState<MentionState | null>(null);
+  // The harness this chat launches with; only a custom ACP agent (acp:<slug>) can opt in.
+  const mentionHarness =
+    selectedAgentHasAdvancedSettings && pickedHarness !== null
+      ? pickedHarness
+      : (selectedAgent?.harness ?? null);
+  const advertisedMentions = useHostFileMentions(
+    mentionHarness?.startsWith("acp:") && !sandboxSelected && workspaceValid
+      ? selectedHostId
+      : null,
+  );
   const mentionEnabled =
-    isNativeTerminalAgent && !sandboxSelected && !!selectedHostId && workspaceValid;
+    (isNativeTerminalAgent || hostAllowsAcpFileMentions(mentionHarness, advertisedMentions)) &&
+    !sandboxSelected &&
+    !!selectedHostId &&
+    workspaceValid;
   const { dir: mentionDir, filter: mentionFilter } = parseMentionToken(mention?.query ?? "");
   const workspaceRoot = workspaceTrimmed.replace(/\/+$/, "");
   // Absolute dir to list = workspace root + the drilled sub-path.

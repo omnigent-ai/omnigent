@@ -144,6 +144,7 @@ if TYPE_CHECKING:
     from omnigent.install_ledger import InstallLedger
     from omnigent.onboarding.acp_auth import AcpAgentEntry
     from omnigent.server.smart_routing import LLMRoutingClient
+    from omnigent.server_rejection import ServerRejection
     from omnigent.smart_routing_cli import ArmedSession
     from omnigent.spec.types import LLMConfig
     from omnigent.update_check import _InstalledWheelInfo
@@ -2743,11 +2744,14 @@ class _HostHttpResult:
         answered at a loopback address (connection refused against the local
         server), as opposed to a slow or erroring server or a transient
         failure against a remote one.
+    :param rejection: The server's rate limit or administrator ban, if it
+        answered with one.
     """
 
     status_code: int
     body: _HostJsonObject | str
     unreachable: bool = False
+    rejection: ServerRejection | None = None
 
 
 @dataclass(frozen=True)
@@ -9528,20 +9532,23 @@ def _require_live_conversation(
 
     ``attach`` is an attach-only client; if the session is not live there
     is nothing to join, so we surface a clear error rather than letting the
-    REPL connect to a phantom conversation. Issues a single
-    ``GET /v1/sessions/{id}`` and raises on a transport failure or any
-    non-200 status.
+    REPL connect to a phantom conversation. Issues a
+    ``GET /v1/sessions/{id}``, waiting out a 429, and raises on a transport
+    failure or any other non-200 status.
 
     :param base_url: Omnigent server base URL, e.g. ``"http://127.0.0.1:6767"``.
     :param conversation_id: Conversation id to attach to, e.g.
         ``"conv_abc123"``.
     :raises click.ClickException: When the server is unreachable or the
         conversation does not exist.
+    :raises ServerRejectionError: If the server still rate limits the lookup once
+        the retry budget is spent, or the user is banned.
     """
     result = _host_http_json(
         base_url=base_url,
         method="GET",
         path=f"/v1/sessions/{conversation_id}",
+        wait_out_rate_limits=True,
     )
     # ``_host_http_json`` reports transport failures as status 0 (never
     # raises), so the server-down and missing-session cases both land here.
@@ -9554,6 +9561,10 @@ def _require_live_conversation(
             "`attach` never starts a server — check the URL, or start one with "
             f"`{cli_invocation()} run`."
         )
+    if result.rejection is not None:
+        from omnigent.server_rejection import ServerRejectionError
+
+        raise ServerRejectionError(result.rejection)
     if result.status_code != 200:
         raise click.ClickException(
             f"No live session '{conversation_id}' on {display_server_url(base_url)} "
@@ -10875,6 +10886,7 @@ def _host_http_json(
     json_body: _HostJsonObject | None = None,
     timeout_s: float = 10.0,
     host_id: str | None = None,
+    wait_out_rate_limits: bool = False,
 ) -> _HostHttpResult:
     """
     Send one management request to an Omnigent server.
@@ -10893,11 +10905,14 @@ def _host_http_json(
         host-backed session event like stop_session), so it reaches the replica
         holding that host's tunnel. ``None`` for non-host-scoped calls; the
         builder emits the routing header only on the workspace-hosted server.
+    :param wait_out_rate_limits: Wait out a 429 and send again, as the CLI's other
+        clients do, until the retry budget is spent.
     :returns: Decoded HTTP result.
     """
     import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient, server_rejection
 
     try:
         # Cache the resolved headers per (base_url, host_id): the auth resolution
@@ -10911,7 +10926,8 @@ def _host_http_json(
                         server_url=base_url, host_id=host_id
                     )
         headers = _host_http_headers_cache[cache_key]
-        with httpx.Client(
+        client_type = RateLimitRetryingClient if wait_out_rate_limits else httpx.Client
+        with client_type(
             base_url=base_url,
             headers=headers,
             timeout=timeout_s,
@@ -10942,7 +10958,9 @@ def _host_http_json(
         body = resp.text
     else:
         body = cast(_HostJsonObject, decoded) if isinstance(decoded, dict) else str(decoded)
-    return _HostHttpResult(status_code=resp.status_code, body=body)
+    return _HostHttpResult(
+        status_code=resp.status_code, body=body, rejection=server_rejection(resp)
+    )
 
 
 def _host_error_text(body: _HostJsonObject | str) -> str:

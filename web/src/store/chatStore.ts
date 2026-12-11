@@ -941,6 +941,8 @@ export interface ConversationState {
   blockedOn: string | null;
   /** Whether this session's own stream last reported a running turn (a snapshot never sets it). */
   streamShowsRunning: boolean;
+  /** Set while an Interrupt waits for the server to take it: the turn shows as stopping. */
+  stopRequested: boolean;
   /**
    * Whether the active session is a native-terminal wrapper
    * (claude-native / codex-native), derived from the `omnigent.wrapper`
@@ -1687,6 +1689,8 @@ const streamTurnEdgeRevisions = new Map<string, number>();
 conversationRegistry.subscribeDisposed((id) => {
   streamEventRevisions.delete(id);
   streamTurnEdgeRevisions.delete(id);
+  // A stop for a conversation no longer on hand could only reach a turn it can't see.
+  cancelPendingInterrupt(id);
 });
 
 // Reconnects share a binding; only one usage request may hydrate it at a time.
@@ -1719,6 +1723,86 @@ let queueSeq = 0;
 class QueueHeldError extends Error {}
 /** Thrown inside `send` when an automatic resend's rate-limit time budget ran out first. */
 class RateLimitBudgetSpentError extends Error {}
+
+/**
+ * Each session's Interrupt still waiting for the server to take it, with the turn it stops.
+ * `adoptsTurn`: pressed on a turn whose id hadn't arrived yet, so it takes the next one reported.
+ * `parked`: the turn was on `waiting` since, so a `running` that doesn't name it may be a later one.
+ * `stream`: the stream it was pressed on, the only one that can confirm its turn.
+ */
+const pendingInterrupts = new Map<
+  string,
+  {
+    request: AbortController;
+    responseId: string | null;
+    adoptsTurn: boolean;
+    parked: boolean;
+    stream: AbortController | null;
+  }
+>();
+
+const UNCONFIRMED_STOP_NOTICE =
+  "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.";
+
+/** Whether a status ends the turn; a turn parked on `waiting` can still resume. */
+function endsTurn(status: SessionStatus): boolean {
+  return status === "idle" || status === "failed";
+}
+
+/** Drop a session's waiting Interrupt, including a rate-limit resend not yet sent. */
+function cancelPendingInterrupt(conversationId: string): void {
+  const pending = pendingInterrupts.get(conversationId);
+  if (pending === undefined) return;
+  pendingInterrupts.delete(conversationId);
+  pending.request.abort();
+}
+
+/** Drop every waiting Interrupt between tests. */
+export function resetPendingInterruptsForTests(): void {
+  for (const id of [...pendingInterrupts.keys()]) cancelPendingInterrupt(id);
+}
+
+/** A stop sent before its turn's id was known takes the first id its live stream reports. */
+function adoptPendingStopTurn(conversationId: string, responseId: string | null | undefined): void {
+  const pending = pendingInterrupts.get(conversationId);
+  if (pending !== undefined && pending.responseId === null && pending.adoptsTurn && responseId) {
+    pending.responseId = responseId;
+  }
+}
+
+/**
+ * Whether a snapshot can't tie a waiting stop to the turn it shows running: the stop's turn
+ * is unknown, or the snapshot names none.
+ */
+function pendingStopTurnUnknown(
+  conversationId: string,
+  runningResponseId: string | null | undefined,
+): boolean {
+  const pending = pendingInterrupts.get(conversationId);
+  return pending !== undefined && (pending.responseId === null || !runningResponseId);
+}
+
+/**
+ * Drop a waiting stop whose turn can't be confirmed any more: it may never have landed.
+ * Given `stream`, only a stop pressed on that stream.
+ */
+function dropUnconfirmedStop(conversationId: string, set: Setter, stream?: AbortController): void {
+  const pending = pendingInterrupts.get(conversationId);
+  if (pending === undefined || (stream !== undefined && pending.stream !== stream)) return;
+  cancelPendingInterrupt(conversationId);
+  set({ stopRequested: false });
+  toast.info(UNCONFIRMED_STOP_NOTICE);
+}
+
+/**
+ * Whether a turn now running is a later one than the turn a waiting stop was for. A stop
+ * pressed after its turn ended (only background work left) is for no turn, so any is later.
+ */
+function supersedesPendingStop(conversationId: string, responseId: string | null | undefined) {
+  const pending = pendingInterrupts.get(conversationId);
+  if (pending === undefined || !responseId) return false;
+  return pending.responseId === null ? !pending.adoptsTurn : responseId !== pending.responseId;
+}
 
 /**
  * Whether an automatic resend of a refused message is past its time budget: a wait
@@ -2667,6 +2751,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   backgroundAgents: [],
   blockedOn: null,
   streamShowsRunning: false,
+  stopRequested: false,
   isNativeTerminalSession: false,
   nativeVendorOwnsModel: false,
   boundAgentId: null,
@@ -3026,6 +3111,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
       // Remove BEFORE the work starts so a re-entrant trigger can't double-send.
       backgroundFlushInFlight.add(conversationId);
+      // The sidebar saw the turn end and this starts the next: a stop waiting on that turn ends.
+      cancelPendingInterrupt(conversationId);
+      setterFor(conversationId)({ stopRequested: false });
       setActive((st) => ({
         queuedMessages: st.queuedMessages.filter((m) => m.queueId !== head.queueId),
       }));
@@ -3295,6 +3383,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ? get().status === "streaming"
           : setterForState(pinnedId)?.status === "streaming";
     if (!alreadyStreaming && !opensSideChat) {
+      // A new turn from an idle or waiting session supersedes a stop waiting on the last one.
+      const startsTurn = targetState?.sessionStatus !== "running";
+      const stopTarget = pinnedId ?? get().conversationId;
+      if (startsTurn && stopTarget !== null) cancelPendingInterrupt(stopTarget);
       // Latch on the SAME entry as `status`, in one patch, so they can't
       // diverge — a new chat buffers both on root and `adoptPreSessionState`
       // moves them onto the entry together.
@@ -3303,6 +3395,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         activeResponse: null,
         sendLatchedAt: Date.now(),
         sendLatchSeenRunning: null,
+        ...(startsTurn ? { stopRequested: false } : {}),
       });
     }
 
@@ -4203,52 +4296,100 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       )
         return;
     }
-    if (isTempConvId(sessionId)) return;
-    // Fire-and-forget interrupt; the server emits session.interrupted
-    // + response.incomplete on the open stream, which the pump
-    // translates into the cancelled bubble decoration. We deliberately
-    // do NOT abort the local SSE stream — it remains open across
-    // turns; switchTo or tab unload is the only thing that tears it
-    // down.
-    void interruptSession(sessionId).catch(() => {
-      // Interrupt is best-effort. A network failure here means the
-      // user's cancel won't reach the server, but the local UI already
-      // reflects the user's stop request below.
+    if (isTempConvId(sessionId) || state.stopRequested) return;
+    // The agent works on until the server takes the interrupt, so the turn shows as stopping;
+    // once taken, the server ends it on the stream, which stays open. The answer lands on
+    // this session whether or not it's still on screen.
+    const settle: Setter = (patch) =>
+      get().conversationId === sessionId ? setActive(patch) : setterFor(sessionId)(patch);
+    // The interrupt isn't tied to a turn: a resend after this one ends could stop the next.
+    const request = new AbortController();
+    // Only a live response names the turn; a finished one left on screen is the last turn's.
+    const responseId =
+      state.activeResponse?.state === "streaming" ? state.activeResponse.responseId : null;
+    pendingInterrupts.set(sessionId, {
+      request,
+      responseId,
+      adoptsTurn:
+        responseId === null && (state.status === "streaming" || state.sessionStatus === "running"),
+      parked: state.sessionStatus === "waiting",
+      stream: state.abortController ?? null,
     });
-    setActive((s) => {
-      if (s.conversationId !== sessionId) return {};
-      const patch: Partial<ChatState> = {
-        pendingUserMessages: [],
-        status: "idle",
-        sessionStatus: "idle",
-        backgroundTaskCount: 0,
-        backgroundTasks: [],
-        backgroundAgents: [],
-        blockedOn: null,
-      };
-      if (s.activeResponse?.state === "streaming") {
-        patch.activeResponse = {
-          ...s.activeResponse,
-          state: "cancelled",
-          error: null,
+    const owns = () => pendingInterrupts.get(sessionId)?.request === request;
+    settle({ stopRequested: true });
+    const taken = () => {
+      if (!owns()) return;
+      pendingInterrupts.delete(sessionId);
+      let stopped = false;
+      settle((s) => {
+        // The turn ended on its own while the interrupt waited.
+        if (!s.stopRequested) return {};
+        stopped = true;
+        const patch: Partial<ChatState> = {
+          pendingUserMessages: [],
+          status: "idle",
+          sessionStatus: "idle",
+          backgroundTaskCount: 0,
+          backgroundTasks: [],
+          backgroundAgents: [],
+          blockedOn: null,
+          stopRequested: false,
         };
-      }
-      return patch;
-    });
-    // Optimistic, unbacked write: unlike the session.status SSE caller, no
-    // server event backs this, so a poll that interleaves while the turn is
-    // genuinely still running may briefly revert the sidebar dot — the helper's
-    // "never fights the poller" contract doesn't hold here. Self-corrects on the
-    // real idle event.
-    patchConversationStatusInCache(sessionId, "idle");
-    // Mirror the session.status handler: a sub-agent's row lives in its parent's
-    // child-sessions list, not the sidebar, so refresh the rail in lockstep.
-    const snapshot = queryClient?.getQueryData<Session>(["session", sessionId]);
-    if (snapshot?.parentSessionId) {
-      queryClient?.invalidateQueries({
-        queryKey: childSessionsQueryKey(snapshot.parentSessionId),
+        if (s.activeResponse?.state === "streaming") {
+          patch.activeResponse = { ...s.activeResponse, state: "cancelled", error: null };
+        }
+        return patch;
       });
-    }
+      if (!stopped) return;
+      // Optimistic: a poll that interleaves before the server's idle edge may
+      // briefly revert the sidebar dot. Self-corrects on the real idle event.
+      patchConversationStatusInCache(sessionId, "idle");
+      // Mirror the session.status handler: a sub-agent's row lives in its parent's
+      // child-sessions list, not the sidebar, so refresh the rail in lockstep.
+      const snapshot = queryClient?.getQueryData<Session>(["session", sessionId]);
+      if (snapshot?.parentSessionId) {
+        queryClient?.invalidateQueries({
+          queryKey: childSessionsQueryKey(snapshot.parentSessionId),
+        });
+      }
+    };
+    const refused = (err: unknown, prior?: RateLimitedRetries) => {
+      // Cancelled when its turn ended, or a later stop owns the turn now.
+      if (!owns()) return;
+      // A rate-limited stop goes again while its turn lasts; the turn ending cancels it.
+      const next =
+        err instanceof ApiError && err.status === 429 ? rateLimitedRetryAt(err, prior) : null;
+      if (next !== null) {
+        const resend = setTimeout(
+          () => {
+            if (!owns()) return;
+            // A timer that fired late (a sleeping laptop) doesn't stretch the budget.
+            if (rateLimitBudgetSpent(next)) refused(spentRateLimit(), next);
+            else attempt(next);
+          },
+          Math.max(0, next.at - Date.now()),
+        );
+        request.signal.addEventListener("abort", () => clearTimeout(resend), { once: true });
+        return;
+      }
+      pendingInterrupts.delete(sessionId);
+      // The agent is still working: give the turn back, with Interrupt.
+      settle({ stopRequested: false });
+      if (err instanceof ApiError && err.status === 429) {
+        toast.warning(
+          "Rate limited: the stop didn't reach the agent, so it's still working. Try again shortly.",
+        );
+      } else {
+        toast.error("The stop didn't reach the agent, so it's still working. Try again.");
+      }
+    };
+    const attempt = (prior?: RateLimitedRetries) => {
+      interruptSession(sessionId, undefined, { signal: request.signal }).then(
+        taken,
+        (err: unknown) => refused(err, prior),
+      );
+    };
+    attempt();
   },
 
   switchTo: async (conversationId) => {
@@ -6949,6 +7090,19 @@ function reconnectStatusPatch(
   }
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
+  // A turn settled while the stream was away, or replaced by a later one, ends the stop.
+  // A stop this snapshot can't tie to its turn ends too, but it may never have landed.
+  const superseded =
+    session.status === "running" && supersedesPendingStop(session.id, session.activeResponseId);
+  const stopTurnUnknown =
+    session.status === "running" &&
+    !superseded &&
+    pendingStopTurnUnknown(session.id, session.activeResponseId);
+  if (endsTurn(session.status) || stopTurnUnknown || superseded) {
+    patch.stopRequested = false;
+    cancelPendingInterrupt(session.id);
+    if (stopTurnUnknown) toast.info(UNCONFIRMED_STOP_NOTICE);
+  }
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
   // outlives it), so it settles the local send lifecycle like `idle` — it must
   // NOT reopen a streaming response. The server keeps `active_response_id`
@@ -8001,6 +8155,8 @@ export async function startStreamPump(
   /* eslint-disable no-await-in-loop */
   try {
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
+      // Once the stream drops, a stop still waiting can't tell if its turn ended meanwhile.
+      if (hasConnected) dropUnconfirmedStop(id, set, controller);
       // Back off only between consecutive failed opens. A drop after a
       // healthy connection (the benign ~5-min ingress recycle) leaves
       // failedOpens at 0, so it reconnects instantly with no delay, unless
@@ -8235,6 +8391,8 @@ export async function startStreamPump(
     unsubscribeHost?.();
     stopStatusReconcile();
     clearCatchupTimers();
+    // This stream is gone for good, so it can't confirm a stop pressed on it.
+    dropUnconfirmedStop(id, set, controller);
     if (get().abortController === controller) {
       set({ abortController: null });
     }
@@ -9134,6 +9292,12 @@ export async function pumpStreamEvents(
         // agent_run start. This is the live turn edge — a revive reopens the
         // turn via `set()` and emits no `response_start`, so it never double-opens.
         onResponseStart(id, block.responseId);
+        if (supersedesPendingStop(id, block.responseId)) {
+          cancelPendingInterrupt(id);
+          set({ stopRequested: false });
+        } else {
+          adoptPendingStopTurn(id, block.responseId);
+        }
         flush(block, {
           activeResponse: { responseId: block.responseId, state: "streaming", error: null },
           status: "streaming",
@@ -10498,6 +10662,29 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Captured BEFORE the patch below adopts event.responseId, so a
       // running/waiting status carrying an unseen id marks a new turn.
       const prevResponseId = useChatStore.getState().activeResponse?.responseId;
+      // A stop waiting on this session's turn ends with it, or once a later turn runs.
+      const pendingStop = pendingInterrupts.get(event.conversationId);
+      if (pendingStop !== undefined && event.status === "waiting") pendingStop.parked = true;
+      // Back from `waiting` without naming the stop's turn, it may be a later one.
+      const resumesUnconfirmed =
+        event.status === "running" &&
+        pendingStop?.parked === true &&
+        !(event.responseId && event.responseId === pendingStop.responseId);
+      if (resumesUnconfirmed && event.conversationId === sourceConversationId) {
+        toast.info(UNCONFIRMED_STOP_NOTICE);
+      }
+      const stopEnds =
+        endsTurn(event.status) ||
+        resumesUnconfirmed ||
+        (event.status === "running" &&
+          supersedesPendingStop(event.conversationId, event.responseId));
+      if (
+        event.status === "running" &&
+        !stopEnds &&
+        event.conversationId === sourceConversationId
+      ) {
+        adoptPendingStopTurn(event.conversationId, event.responseId);
+      }
       // The status patch is conversation-scoped; the cache/query side effects
       // further down are deliberately NOT (they are keyed by explicit id, so a
       // sub-agent's status still refreshes its parent's rail).
@@ -10518,6 +10705,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           streamShowsRunning: event.status === "running",
         };
         if (event.status === "running") patch.sendLatchSeenRunning = s.sendLatchedAt;
+        // A turn that ended on its own leaves no stop to wait for.
+        if (stopEnds) patch.stopRequested = false;
         // The background-shell tally is STICKY. Only the Stop-hook-derived
         // status carries an authoritative count (the forwarder relabels its
         // `idle` to `waiting` and attaches `background_task_count`); the
@@ -10715,6 +10904,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         }
         return patch;
       });
+      // The turn ended: a stop still waiting for it would only reach the next one.
+      if (stopEnds && event.conversationId === sourceConversationId) {
+        cancelPendingInterrupt(event.conversationId);
+      }
       // Refetch the snapshot at turn START too: the runner persists
       // turn-scoped labels (e.g. the cost advisor's `cost_control.plan`
       // verdict) before the harness runs, so the verdict can render
@@ -11161,7 +11354,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         isFirstPlan(event.entry) &&
         event.conversationId === useChatStore.getState().conversationId
       ) {
-        showTasksTabBesideChat(event.conversationId, "first-plan");
+        showTasksTabBesideChat(event.conversationId);
       }
       return;
     case "session_changed_files_invalidated":

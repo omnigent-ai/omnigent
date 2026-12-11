@@ -3,6 +3,7 @@
 // async work started in one session can't land in a tool opened since.
 import { create } from "zustand";
 import type { DesignModeElement } from "@/lib/designModePrompt";
+import type { ReactDetails } from "./reactDetails";
 
 export type Tool = "annotate" | "draw";
 
@@ -24,6 +25,8 @@ export interface Hit {
   at?: { x: number; y: number };
   /** The page's key for the element itself, to tell alike ones apart. */
   key?: string;
+  /** What the page's React says about it, once it has answered (React dev builds). */
+  react?: ReactDetails;
 }
 
 export type ShapeKind = "pen" | "rect" | "arrow" | "text";
