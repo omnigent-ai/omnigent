@@ -96,17 +96,22 @@ Three loops look for pending input. Each reads the store on its own schedule:
 - **Host worker** (`host_changed`, gated by `host_saved_input_scan`): one task
   per managed host connected to this replica. Each pass pages the host's
   session ids 32 at a time (`list_host_conversation_ids`) and calls
-  `_recover_session` for each one. That runs `get_conversation`, then
-  `_housekeeping` (another conversation read plus `get_automatic_expiry` when
-  `saved_message_delivery` is on), then `list_pending_inputs`. An idle
-  session therefore costs about four reads per pass, and one of them decodes
-  payloads. The pass delay backs off from 0.25 s to 30 s when idle.
+  `_recover_session` for each one. That runs `get_conversation` (up to three
+  SELECTs: conversation, metadata, labels), then `_housekeeping`, then
+  `list_pending_inputs`. With `saved_message_delivery` on, `_housekeeping`
+  enters `_catch_up`, which reads the conversation again and probes
+  `get_automatic_expiry`. An idle session therefore costs four store calls
+  and about eight SELECTs per pass with that flag on, or two store calls and
+  about four SELECTs with it off. The pending read decodes payloads. The
+  pass delay backs off from 0.25 s to 30 s when idle.
 - **Runner worker** (`runner_changed`, gated by `saved_message_delivery`): one
   task per runner tunnel. Each page loads 32 conversations
   (`list_conversations_by_runner_id`). For each one this replica drains, it
   calls `restore_pending_inputs` (one `list_pending_inputs`),
-  `has_undelivered` (a second `list_pending_inputs`), and an expiry probe. An
-  idle conversation costs three reads per pass, two of them pending reads.
+  `has_undelivered` (a second `list_pending_inputs`), and an expiry probe
+  (`get_automatic_expiry`, which stops there when the count is zero). An idle
+  conversation costs three SELECTs per pass, two of them pending reads, plus
+  its share of the page query.
 - **Factory idle drain** (`drain_factory_idle_once`): every 15 s, at most 200
   idle sessions per query through `sessions_with_pending_inputs`, which
   selects only `conversation_id`.
@@ -146,7 +151,9 @@ doesn't change. The append then wakes the host worker so the next input can
 go.
 
 `_watch_receipt` arms a 600 s in-memory deadline (`_RECEIPT_TIMEOUT_S`). If no
-receipt arrives, `_expire_unconfirmed` moves `incomplete` to `failed`. After a
+receipt arrives, `_expire_unconfirmed` moves `incomplete` to `failed`, or
+deletes the row (`status=None`) when the startup label is `cancelled`, so a
+Stop leaves no undelivered bubble behind. After a
 restart, `restore_pending_inputs` rebuilds the in-memory receipt matching from
 `incomplete` rows without submitting them again.
 
@@ -221,16 +228,29 @@ overrides `append` or the transition methods must call the base
 implementation. The implementation adds a store-level test that checks every
 write path against that rule (see Testing).
 
-Every write runs with the conversation row locked (`_lock_conversation`), then
-writes the item row, then the index row. All writers take the locks in that
-order.
+The item row stays authoritative for an input's status, in every rollout
+step and after it. Every compare-and-set checks the item. The index row
+mirrors the result in the same transaction and is used only to find work,
+never to decide a claim. A stale or missing index row can therefore make a
+worker visit a session for nothing, or later than it should. It can't make an
+input deliver twice.
+
+Lock order is the same for every writer: the conversation row
+(`_lock_conversation`), then the item row, then the index row. Two paths
+differ, and both stay consistent with it:
+
+- `delete_conversation` takes no conversation lock today. It deletes the
+  subtree's items, then their index rows, in one transaction. Item before
+  index still matches the order above.
+- The reconcile job (below) takes the conversation lock before it touches
+  either table.
 
 | Operation | Today, in one transaction | Added to the same transaction |
 | --- | --- | --- |
 | `append` with new pending items | Insert items | Insert index rows in the same `executemany` batch. The cap check counts index rows. |
 | `append` with `replaces_pending_id` | Delete the pending item, insert its replacement | Delete the index row |
-| `transition_pending_input` | `get_item` outside the lock, then lock and update the item | Lock, conditional `UPDATE pending_inputs SET status = :new WHERE pk AND status = :expected`; on `rowcount = 1`, update the item by full primary key. No read outside the lock and no payload decode. `status=None` deletes both rows. |
-| `settle_pending_inputs` | Lock, read items, delete unsent items when cancelling, write the label | Read index rows instead of items, so no payloads are loaded. Delete the index rows of deleted items. |
+| `transition_pending_input` | `get_item` outside the lock, then lock and update the item | Lock. Take `item_created_at` from the index row, or from a narrow item select when the row is missing. Conditional `UPDATE conversation_items SET status = :new WHERE <full pk> AND status = :expected`. On `rowcount = 1`, upsert the index row with the new status. No read outside the lock and no payload decode. `status=None` deletes both rows. |
+| `settle_pending_inputs` | Lock, read items, delete unsent items when cancelling, write the label | Unchanged item read, which decides the result. Delete the index rows of deleted items and of any orphans. |
 | `delete_conversation` | Delete the subtree's items | Delete the subtree's index rows |
 
 The startup label isn't moved into this table. The label's states belong to
@@ -239,16 +259,33 @@ writes it in the same transaction as the rows it reads.
 
 ### Reads after cutover
 
+The index answers only "which sessions might have work". Those reads run
+only in places where a wrong "no" would be covered:
+
 | Caller | Today | With the index |
 | --- | --- | --- |
-| `sessions_with_pending_inputs(ids)` | Response-id index on items, `status IN (2, 3)` | `ix_pending_inputs_status_conversation`, index-only |
-| `has_undelivered`, `accepts` | `list_pending_inputs` with payload decode | New `pending_input_states(conversation_id)` returning `(item_id, status)`. No decode. |
-| `list_pending_inputs_page` | Response-id index, then decode | Ordered index page, then fetch the items by full primary key and decode only those |
-| Cap check in `append` | Count via the response-id index | Count index rows |
+| Host and runner worker page filter | Per-session `list_pending_inputs` | One `ix_pending_inputs_status_conversation` probe per page, joined with the sessions whose startup label is set |
+| `sessions_with_pending_inputs(ids)` | Response-id index on items, `status IN (2, 3)` | Same probe on the index, joined with the startup-label sessions in `ids` |
 
-`list_pending_inputs_page` keeps its signature and order. `ConversationStore`
-gains `pending_input_states` with a default implementation built on
-`list_pending_inputs`, so other stores keep working.
+Every older server writes the startup label after it saves an input, and
+keeps it until settlement finds no rows left. Taking the union with
+label-bearing sessions therefore keeps each worker's coverage at least what it
+is today, even while older servers write items without index rows. The index
+adds the crash window between item and label, a single-partition probe, and
+the status filter.
+
+These stay item reads, because a missing row there would drop an input:
+
+- `list_pending_inputs_page` (delivery, snapshot, retry, cancel), which needs
+  the payloads anyway.
+- `has_undelivered` and `accepts`. These move to a new `pending_input_states`
+  read of `id`, `status` and `created_at` from items, without payloads.
+- The cap check in `append`.
+
+`ConversationStore` gains `pending_input_states` with a default built on
+`list_pending_inputs`, so other stores keep working. Once older servers can
+no longer run, a later release can serve these from the index too. That is
+out of scope here.
 
 ### Simpler recovery workers
 
@@ -261,8 +298,8 @@ structure:
   catch-up labels, get `_recover_session`. That label filter is the separate
   host-worker work mentioned in Motivation. The index makes it
   crash-safe: the index row commits with the item, while today the label
-  commits after it. An idle page costs two queries instead of about four per
-  session.
+  commits after it. An idle page costs two queries instead of four to eight
+  SELECTs per session.
 - **Runner worker.** The same page probe replaces both `restore_pending_inputs`
   and `has_undelivered` for conversations without pending input. For the rest,
   one `list_pending_inputs` feeds both.
@@ -302,7 +339,7 @@ needs a schema change:
 Both mitigations are in-process and add no load when nothing reconnects.
 They can ship before the table, independently of it.
 
-## Migration, backfill and dual-write
+## Migration, reconcile and dual-write
 
 Schema and code ship separately, in this order:
 
@@ -311,29 +348,33 @@ Schema and code ship separately, in this order:
    as the other conversation tables do. No code reads or writes the table
    yet. This step needs schema approval and lands first.
 2. **Dual-write** behind the `pending_input_index_writes` flag (default off).
-   The store writes index rows in every transaction listed above. Reads still
-   come from `conversation_items`, and the item row stays authoritative: a
-   transition checks `expected` against the item, then upserts the index row
-   from the result. That covers inputs saved before writes were on. While the
-   flag is off, the store adds no statements.
-3. **Backfill**, after every server runs the dual-write release with the flag
-   on. A resumable job pages conversation ids. For each page it selects the
-   pending items with `conversation_id IN (...) AND response_id =
-   "pending_input"` and inserts index rows that are missing, skipping
-   conflicts like the existing label upsert helpers do. It takes no
-   conversation lock, so concurrent writers can't make it wrong:
-   - A writer that wins the race has already written the newer row, so the
-     backfill skips it.
-   - A row the backfill inserts for an item deleted meanwhile is an orphan.
-     Orphans are harmless (see Failure modes) and are removed on the next read.
-4. **Read cutover** behind `pending_input_index_reads` (default off). Reads
-   are enabled only while `pending_input_index_writes` is also on. The index
-   becomes authoritative for status and the item status is still written in
-   the same transaction. For two releases, each worker also runs a slow
-   item-based sweep (one per host or runner every 10 minutes). It delivers
-   anything the index missed and logs a mismatch counter.
+   The store writes index rows in every transaction listed above. All reads
+   still come from `conversation_items`. A transition checks `expected`
+   against the item, then upserts the index row from the result, which also
+   covers inputs saved before writes were on. While the flag is off, the
+   store adds no statements.
+3. **Reconcile.** A resumable job pages conversations that have pending
+   items. It finds them by `conversation_id IN (...) AND response_id =
+   "pending_input"` through the response-id index. For each conversation it
+   takes the conversation lock, reads `id`, `status` and `created_at` of its
+   pending items, and makes the index match:
+   - insert missing rows
+   - overwrite rows whose status differs
+   - delete orphans whose item is gone
+
+   Because it runs under the same lock as every writer, it can't race a
+   claim or a receipt. It is idempotent and safe to rerun at any time. Run it
+   once writes are on, and again after any period with writes off or a
+   rollback below step 2, before reads come back.
+4. **Discovery reads** behind `pending_input_index_reads` (default off). It
+   is honoured only while `pending_input_index_writes` is also on. The worker
+   page filter and `sessions_with_pending_inputs` use the index joined with
+   startup-label sessions, as described in "Reads after cutover". For two
+   releases, each worker also runs a slow item-based sweep, one per host or
+   runner every 10 minutes. It delivers anything the union missed and logs a
+   mismatch counter.
 5. **Cleanup.** After releases with no mismatches, remove the sweep and both
-   flags. Pending item rows keep their status column.
+   flags. Claims keep checking the item status.
 
 Feature-flag checks:
 
@@ -342,12 +383,19 @@ Feature-flag checks:
 - Turning reads off goes back to item reads, which are always complete
   because items are always written.
 - Turning writes off also turns reads off. Turning writes back on requires
-  another backfill before reads.
-- Mixed fleet: a server older than step 2 inserts items without index rows.
-  Reads must not be enabled while such servers can write. A flag can't
-  observe this, so it is a stated rollout precondition, and the step 4 sweep
-  bounds the damage if it is missed. Rolling code back below step 2 leaves
-  the index stale. Rolling forward again needs a new backfill before reads.
+  another reconcile before reads.
+- Mixed fleet: a server older than step 2 inserts items and changes their
+  status without touching the index. That is safe at every step:
+  - Claims always check the item, so a stale index can't cause a second
+    delivery.
+  - Discovery is the index joined with the startup label, which older
+    servers write, so they lose no coverage compared with today.
+  - The step 4 sweep catches the crash window between an older server's item
+    and its label.
+
+  No step assumes the whole fleet is upgraded. Rolling code back below step 2
+  leaves the index stale, and rolling forward again runs the reconcile before
+  reads.
 - Off-path load: none. With writes off the store skips the inserts. With
   reads off the queries are those of today.
 
@@ -355,23 +403,29 @@ Feature-flag checks:
 
 | Failure | Effect | Handling |
 | --- | --- | --- |
-| Missing index row: a pre-dual-write server, a subclass bypassing the base store, or a manual import | The input waits until a sweep finds it | Rollout precondition, step 4 sweep, write-path test |
-| Orphan index row (item gone) | A worker visits a session with nothing to do | Reads that find no item delete the orphan |
-| Index status differs from the item (during dual-write only) | None: during dual-write, transitions check the item | Dual-write upserts from the item. After cutover both change in one transaction. |
+| Missing index row: an older server, a subclass bypassing the base store, or a manual import | None while the session carries the startup label. Otherwise the input waits for the sweep. | Label union in discovery, step 4 sweep, reconcile, write-path test |
+| Orphan index row (item gone) | A worker visits a session with nothing to do | Settlement and the reconcile delete it |
+| Index status differs from the item (an older server's transition, or writes turned off) | At most a needless or delayed visit. Claims check the item, so no duplicate delivery. | Transitions upsert from the item. Reconcile before reads return. |
 | Transaction fails or retries (for example a CockroachDB `40001`) | Item and index row commit or roll back together | Values precomputed before the transaction, as `append` does for items |
-| Deadlock between writers | None expected | One lock order: conversation, item, index. The backfill takes only index row locks. |
+| Deadlock between writers | None expected | One lock order: conversation, item, index. `delete_conversation` deletes items before index rows. The reconcile takes the conversation lock first. |
 | Index placed on the metadata database by mistake | Item and index can't share a transaction | The table belongs to `ConversationBase`. A schema test asserts it. |
 | Write volume | About three index writes per input over its lifetime | Small table and indexes. The status index changes once per transition. |
 | `failed` rows accumulate | Index grows with undelivered bubbles, as items do today | The status filter keeps them out of worker probes. Retention is unchanged. |
-| Backfill on a large `conversation_items` | Long scan | Pages by conversation through the response-id index. Throttled and resumable. |
+| Reconcile on a large `conversation_items` | Long scan | Pages by conversation through the response-id index. Throttled and resumable. |
 
 ## Testing (for the implementation)
 
-- Store tests on a real SQLite store. Each covers one write path (append, replacement, every
-  transition, settle with and without cancel, delete, fork) and asserts that
-  index rows match pending item rows after the call.
-- Backfill tests: an idempotent re-run, and races with a transition and a
-  receipt.
+- Store tests on a real SQLite store. Each covers one write path (append,
+  replacement, every transition, settle with and without cancel, delete,
+  fork) and asserts that index rows match pending item rows after the call.
+  The concurrency cases also run on PostgreSQL and MySQL where CI provides
+  them.
+- Reconcile tests: an idempotent rerun, a stale status repaired (writes off,
+  then retry, then reconcile), orphans removed, and runs concurrent with a
+  claim, a receipt and `delete_conversation`.
+- Mixed-version tests: an input written and claimed with index writes off
+  is still discovered through its label and is never claimed twice once
+  reads are on.
 - Query-count tests for one idle host-worker page and one idle runner-worker
   page, extending the existing worker tests.
 - Flag tests: writes off adds no statements, reads off reads items, and
@@ -392,7 +446,7 @@ pending reads. The index would add these benefits on top:
    between the item and the startup label.
 3. Status checks and claims stop decoding payloads.
 
-Its cost is a new table, two flags, a backfill, a five-step rollout, and
+Its cost is a new table, two flags, a reconcile job, a five-step rollout, and
 changes inside `append`, the store's busiest write transaction.
 
 Three cheaper changes get most of benefits 2 and 3 without a schema change.
