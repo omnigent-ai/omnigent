@@ -5359,6 +5359,18 @@ def register_core_routes(
                     conversation_store,
                     conversation=conv,
                 )
+                if _runner_client is not None and request.app.state.feature_flags.enabled(
+                    Feature.SAVED_MESSAGE_DELIVERY
+                ):
+                    from omnigent.server.startup_inputs import session_inputs
+
+                    try:
+                        if (inputs := session_inputs(request.app)) is not None:
+                            await inputs.deliver_pending(request.app, session_id)
+                    except Exception:
+                        _logger.exception(
+                            "Unable to wake saved inputs for bound session %s", session_id
+                        )
                 if parent_initialized:
                     assert conv is not None and _runner_client is not None
                     await _publish_runner_recovered_status(session_id, conversation_store)

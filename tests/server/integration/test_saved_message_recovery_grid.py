@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import os
 import time
@@ -304,6 +305,72 @@ async def recovery(
         receipt_timeout_s=0.5,
     ) as env:
         yield env
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["saved_message_delivery", ""], ids=["on", "off"])
+async def test_patch_bind_wakes_saved_input(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    features: str,
+) -> None:
+    # Real PATCH, tunnel and harness delivery guard the gap after connect recovery ends.
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        conv = env.store.create_conversation(title="Late bind", agent_id=env.agent_id)
+        env.session_ids.append(conv.id)
+        env.store.set_session_live_status(conv.id, "idle")
+        text = f"late-bind-target-{uuid4().hex}"
+        saved_id = await env.save(conv, text)
+        await env.connect()
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_recovery"
+                and row.attributes.get("outcome") == "completed"
+                and row.attributes.get("runner_id") == env.runner_id
+                for row in caplog.records
+            ),
+            timeout_s=10,
+        )
+        await poll_until_async(
+            lambda: not env.app.state.session_inputs._runner_workers, timeout_s=10
+        )
+        await asyncio.wrap_future(session_live_state.submit("late bind barrier", lambda: None))
+        assert await env.requests() == []
+        with recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql:
+            response = await env.client.patch(
+                f"/v1/sessions/{conv.id}", json={"runner_id": env.runner_id}
+            )
+            assert response.status_code == 200, response.text
+        if not features:
+            result = {"case": "patch_bind_off", "statements": _counts(sql), "sql": sql}
+            if output := os.environ.get("SAVED_RECOVERY_MEASUREMENTS"):
+                with Path(output).open("a") as stream:
+                    stream.write(json.dumps(result) + "\n")
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                assert await env.requests() == []
+                await asyncio.sleep(0.05)
+            assert not env.app.state.session_inputs._drains
+            assert [item.id for item in env.store.list_pending_inputs(conv.id)] == [saved_id]
+            return
+        async with asyncio.timeout(10):
+            while not any(text in json.dumps(row) for row in await env.requests()):
+                await asyncio.sleep(0.05)
+            await poll_until_async(
+                lambda: (
+                    not env.store.list_pending_inputs(conv.id)
+                    and not env.app.state.session_inputs._drains
+                ),
+                timeout_s=10,
+            )
+        assert sum(text in json.dumps(row) for row in await env.requests()) == 1
 
 
 @pytest.mark.asyncio

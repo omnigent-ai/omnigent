@@ -3603,11 +3603,11 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             inputs.runner_changed(app, "race-runner")
             assert await asyncio.to_thread(scanned.wait, 5)
             if late_bind:
-                # Binding an already-connected runner does not wake the saved-input queue.
+                # Direct store binds bypass the PATCH route's saved-input delivery wake.
                 await poll_until_async(lambda: not inputs._runner_workers, timeout_s=5)
                 conversations.set_runner_id(winner, "race-runner")
                 with pytest.raises(TimeoutError):
-                    async with asyncio.timeout(6):
+                    async with asyncio.timeout(1):
                         await poll_until_async(lambda: bool(sent), timeout_s=10)
                 assert sent == []
                 assert [item.id for item in conversations.list_pending_inputs(winner)] == [
