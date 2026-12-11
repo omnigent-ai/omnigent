@@ -3299,10 +3299,12 @@ def register_core_routes(
         )
         conv = access.conversation
         if conv is None:
-            conv = await asyncio.to_thread(
-                functools.partial(conversation_store.get_conversation, label_keys=keys),
-                session_id,
+            read = (
+                conversation_store.get_conversation
+                if keys is None
+                else functools.partial(conversation_store.get_conversation, label_keys=keys)
             )
+            conv = await asyncio.to_thread(read, session_id)
         if conv is None:
             raise _session_not_found()
         # Collapse per-user pin keys for this caller (never leak another
