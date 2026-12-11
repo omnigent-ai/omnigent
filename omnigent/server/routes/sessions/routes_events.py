@@ -353,6 +353,7 @@ from omnigent.session_event_batch import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
@@ -2763,6 +2764,14 @@ def register_events_routes(
                             request.app.state, "host_session_recoverer", None
                         ),
                     )
+            if stop_conv is not None and (stop_conv.labels or {}).get(
+                RUN_INTERRUPTED_AT_LABEL_KEY
+            ):
+                # The user ended the run (failed stops raised above), so the Inbox
+                # stops offering to resume it.
+                await asyncio.to_thread(
+                    conversation_store.set_labels, session_id, {RUN_INTERRUPTED_AT_LABEL_KEY: ""}
+                )
             # Stop is non-sticky: no persistent marker is written. The
             # runner tunnel dropping above flips ``runner_online`` to false
             # honestly, and the next message auto-relaunches the session on
