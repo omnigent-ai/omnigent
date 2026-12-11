@@ -12,6 +12,7 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -75,7 +76,6 @@ from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native._native_post_delivery import (
     append_dead_letter,
     post_external_session_status,
-    post_may_have_been_delivered,
 )
 from omnigent.native._native_supersession import (
     clear_replacement_create_body,
@@ -642,12 +642,17 @@ class _PendingCompaction:
         record carried none or the token was minted by a standalone completion
         hook. The hook-driven snapshot only binds to a ``compact_boundary``
         written after it; an undated token has no lower bound.
+    :param boundary_id: Random id naming the boundary item, e.g. ``"3f2a9c..."``,
+        or ``None`` for a token written before ids existed. It is minted and
+        saved before the boundary's first send, so a fresh bridge folder that
+        restarts ``seq`` at 1 still writes a distinct boundary, and retries reuse it.
     """
 
     seq: int
     claude_session_id: str | None = None
     transcript_path: str | None = None
     seen_at: float | None = None
+    boundary_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -4994,6 +4999,7 @@ async def _forward_available_status_events(
                                 client,
                                 session_id=session_id,
                                 bridge_dir=bridge_dir,
+                                boundary_source_id=await _boundary_source_id(bridge_dir, seq),
                                 summary_not_before=summary_not_before,
                                 allow_snapshot_fallback=compaction_retry_tracker.snapshot_fallback_due(
                                     snapshot_retry_key
@@ -5016,55 +5022,40 @@ async def _forward_available_status_events(
                             )
                             return durable
                         except httpx.HTTPError as exc:
-                            items_read_error = isinstance(exc, _CompactionItemsReadError)
-                            http_exc = exc.cause if items_read_error else exc
-                            if not items_read_error and post_may_have_been_delivered(http_exc):
-                                # Ambiguous delivery: the boundary may already
-                                # be committed. Mark persisted and advance
-                                # rather than risk a duplicate on retry.
-                                _logger.warning(
-                                    "Ambiguous compaction boundary POST (hook path) for %s "
-                                    "(may be committed); marking persisted to avoid a "
-                                    "duplicate boundary; seq=%s",
+                            http_exc = (
+                                exc.cause if isinstance(exc, _CompactionItemsReadError) else exc
+                            )
+                            decision = retry_tracker.record_failure(
+                                retry_key, http_exc, session_id=session_id
+                            )
+                            if decision.exhausted:
+                                _logger.error(
+                                    "Dropping compaction boundary (hook path) after "
+                                    "permanent HTTP failures; session=%s seq=%s "
+                                    "attempts=%s http_status=%s; leaving pending "
+                                    "token for a possible transcript-path retry",
                                     session_id,
                                     seq,
-                                    exc_info=True,
+                                    decision.attempts,
+                                    _http_status_for_log(http_exc),
+                                    extra={"session_id": session_id},
                                 )
-                                retry_tracker.clear(retry_key, delivered=False)
-                                compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
-                                await _mark_compaction_persisted(bridge_dir, seq)
+                                # Fall through to advance the cursor.
                             else:
-                                decision = retry_tracker.record_failure(
-                                    retry_key, http_exc, session_id=session_id
+                                _logger.warning(
+                                    "Failed to persist compaction boundary (hook path); "
+                                    "session=%s seq=%s attempt=%s "
+                                    "permanent=%s next_retry_s=%.3f http_status=%s",
+                                    session_id,
+                                    seq,
+                                    decision.attempts,
+                                    decision.permanent,
+                                    decision.delay_s,
+                                    _http_status_for_log(http_exc),
+                                    exc_info=True,
+                                    extra={"session_id": session_id},
                                 )
-                                if decision.exhausted:
-                                    _logger.error(
-                                        "Dropping compaction boundary (hook path) after "
-                                        "permanent HTTP failures; session=%s seq=%s "
-                                        "attempts=%s http_status=%s; leaving pending "
-                                        "token for a possible transcript-path retry",
-                                        session_id,
-                                        seq,
-                                        decision.attempts,
-                                        _http_status_for_log(http_exc),
-                                        extra={"session_id": session_id},
-                                    )
-                                    # Fall through to advance the cursor.
-                                else:
-                                    _logger.warning(
-                                        "Failed to persist compaction boundary (hook path); "
-                                        "session=%s seq=%s attempt=%s "
-                                        "permanent=%s next_retry_s=%.3f http_status=%s",
-                                        session_id,
-                                        seq,
-                                        decision.attempts,
-                                        decision.permanent,
-                                        decision.delay_s,
-                                        _http_status_for_log(http_exc),
-                                        exc_info=True,
-                                        extra={"session_id": session_id},
-                                    )
-                                    return durable
+                                return durable
                         except Exception:
                             # Non-HTTP failure (e.g. reading Claude session
                             # messages). Hold the cursor and retry next poll.
@@ -5598,6 +5589,7 @@ async def _handle_compact_summary_item(
         await _persist_native_compaction_item(
             client,
             session_id=session_id,
+            boundary_source_id=await _boundary_source_id(bridge_dir, seq),
             bridge_dir=bridge_dir,
             summary_override=_compact_summary_text(item),
             summary_source_id=item.source_id,
@@ -5638,21 +5630,6 @@ async def _handle_compact_summary_item(
         )
         return False
     except httpx.HTTPError as exc:
-        if post_may_have_been_delivered(exc):
-            # Ambiguous delivery: the boundary may already be committed.
-            # Mark persisted and advance rather than risk a duplicate
-            # boundary — mirrors the item-forwarding ambiguous-failure rule.
-            _logger.warning(
-                "Ambiguous compaction boundary POST for %s (may be committed); "
-                "marking persisted to avoid a duplicate boundary; seq=%s",
-                session_id,
-                seq,
-                exc_info=True,
-            )
-            retry_tracker.clear(retry_key, delivered=False)
-            compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
-            await _mark_compaction_persisted(bridge_dir, seq, expect_completion_ack=True)
-            return True
         decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
         _logger.warning(
             "Failed to persist compaction boundary (transcript path); "
@@ -7594,6 +7571,7 @@ async def _persist_native_compaction_item(
     summary_source_id: str | None = None,
     summary_not_before: float | None = None,
     allow_snapshot_fallback: bool = False,
+    boundary_source_id: str | None = None,
 ) -> None:
     """
     Persist a compaction boundary item to the conversation store.
@@ -7769,6 +7747,9 @@ async def _persist_native_compaction_item(
     }
     if compacted_messages is not None:
         event_data["compacted_messages"] = compacted_messages
+    if boundary_source_id is not None:
+        # The server keeps one boundary per source id, so a retried POST appends once.
+        event_data["source_id"] = boundary_source_id
 
     resp = await client.post(
         f"/v1/sessions/{session_id}/events",
@@ -8176,11 +8157,13 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
             sid = pending_raw.get("claude_session_id")
             tpath = pending_raw.get("transcript_path")
             seen_at = pending_raw.get("seen_at")
+            boundary_id = pending_raw.get("boundary_id")
             pending = _PendingCompaction(
                 seq=seq,
                 claude_session_id=sid if isinstance(sid, str) else None,
                 transcript_path=tpath if isinstance(tpath, str) else None,
                 seen_at=seen_at if isinstance(seen_at, (int, float)) else None,
+                boundary_id=boundary_id if isinstance(boundary_id, str) and boundary_id else None,
             )
     return CompactionForwardState(
         pending=pending,
@@ -8217,6 +8200,8 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
             pending_payload["transcript_path"] = state.pending.transcript_path
         if state.pending.seen_at is not None:
             pending_payload["seen_at"] = state.pending.seen_at
+        if state.pending.boundary_id is not None:
+            pending_payload["boundary_id"] = state.pending.boundary_id
         payload["pending"] = pending_payload
     _write_json_atomic(bridge_dir / _COMPACTION_STATE_FILE, payload)
 
@@ -8274,6 +8259,7 @@ async def _note_precompact(
                     claude_session_id=claude_session_id,
                     transcript_path=transcript_path,
                     seen_at=recorded_at,
+                    boundary_id=uuid.uuid4().hex,
                 ),
                 last_seq=next_seq,
                 persisted_seqs=state.persisted_seqs,
@@ -8323,6 +8309,26 @@ def _compaction_identifiers_match(
     ):
         return False
     return True
+
+
+async def _boundary_source_id(bridge_dir: Path, seq: int) -> str:
+    """
+    Return the source id of the boundary for pending token *seq*.
+
+    A token minted by this version carries a random boundary id, so a fresh
+    bridge folder that restarts ``seq`` still writes a distinct boundary. A token
+    from before boundary ids keeps the ``seq`` id its boundary was already
+    stored under, so a re-send dedupes against it instead of duplicating it.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :param seq: The pending compaction sequence number being persisted.
+    :returns: The boundary's source id, e.g. ``"claude-compaction:3f2a9c..."``.
+    """
+    state = await asyncio.to_thread(_read_compaction_state, bridge_dir)
+    pending = state.pending
+    if pending is not None and pending.seq == seq and pending.boundary_id is not None:
+        return f"claude-compaction:{pending.boundary_id}"
+    return f"claude-compaction:{seq}"
 
 
 async def _consume_pending_compaction(
@@ -8657,6 +8663,7 @@ async def _claim_standalone_completion(bridge_dir: Path) -> int | None:
                     seq=next_seq,
                     claude_session_id=None,
                     transcript_path=None,
+                    boundary_id=uuid.uuid4().hex,
                 ),
                 last_seq=next_seq,
                 persisted_seqs=state.persisted_seqs,

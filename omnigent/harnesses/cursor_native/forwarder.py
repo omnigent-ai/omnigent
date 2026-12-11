@@ -52,7 +52,6 @@ import httpx
 from omnigent.harnesses.cursor_native import status as cursor_native_status
 from omnigent.harnesses.cursor_native.bridge import FORK_HISTORY_CLOSE_TAG, FORK_HISTORY_OPEN_TAG
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
-from omnigent.native._native_post_delivery import post_may_have_been_delivered
 
 _logger = logging.getLogger(__name__)
 
@@ -173,6 +172,9 @@ class _ForwardState:
     last_rowid: int = 0
     launch_epoch_ms: int = 0
     heartbeat_ms: int = 0
+    # Whether item ids are scoped by the chat. None writes through the file's
+    # value; a state file from before scoping (no key) keeps the old ids.
+    chat_scoped: bool | None = None
 
 
 @dataclass
@@ -203,12 +205,21 @@ def _read_state(bridge_dir: Path) -> _ForwardState:
     last_rowid = data.get("last_rowid")
     launch_epoch_ms = data.get("launch_epoch_ms")
     heartbeat_ms = data.get("heartbeat_ms")
+    chat_scoped = data.get("chat_scoped")
     return _ForwardState(
         store_path=store_path if isinstance(store_path, str) else None,
         last_rowid=last_rowid if isinstance(last_rowid, int) else 0,
         launch_epoch_ms=launch_epoch_ms if isinstance(launch_epoch_ms, int) else 0,
         heartbeat_ms=heartbeat_ms if isinstance(heartbeat_ms, int) else 0,
+        # A state file without the key predates chat scoping: its items keep the old ids.
+        chat_scoped=chat_scoped if isinstance(chat_scoped, bool) else False,
     )
+
+
+def _file_chat_scoped(bridge_dir: Path) -> bool:
+    """Return the scoping recorded in the state file, or ``True`` for a new file."""
+    state = _read_state(bridge_dir)
+    return state.chat_scoped if state.chat_scoped is not None else True
 
 
 def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
@@ -222,12 +233,16 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
     try:
         bridge_dir.mkdir(parents=True, exist_ok=True)
         tmp = bridge_dir / (_STATE_FILE + ".tmp")
+        chat_scoped = (
+            state.chat_scoped if state.chat_scoped is not None else _file_chat_scoped(bridge_dir)
+        )
         tmp.write_text(
             json.dumps(
                 {
                     "store_path": state.store_path,
                     "last_rowid": state.last_rowid,
                     "launch_epoch_ms": state.launch_epoch_ms,
+                    "chat_scoped": chat_scoped,
                     # Stamp the heartbeat at persist time so every poll refreshes
                     # the chat claim; a peer treats a claim older than
                     # ``_CLAIM_FRESH_MS`` as a dead session it may take over.
@@ -505,6 +520,8 @@ class _MirrorItem:
     item_type: str
     item_data: dict[str, object]
     response_id: str
+    # The store's blob id: stable across retries and forwarder restarts.
+    source_id: str = ""
 
 
 def _read_blob_rows(store_path: Path, last_rowid: int) -> list[tuple[int, str, object]]:
@@ -653,7 +670,9 @@ async def _post_model_change_if_new(
         )
 
 
-def _read_new_items(store_path: Path, last_rowid: int, agent_name: str) -> list[_MirrorItem]:
+def _read_new_items(
+    store_path: Path, last_rowid: int, agent_name: str, chat_scoped: bool = False
+) -> list[_MirrorItem]:
     """Read role-bearing blobs with ``rowid > last_rowid`` as conversation items.
 
     Reads the latest WAL-committed state each call so new messages surface while
@@ -670,6 +689,10 @@ def _read_new_items(store_path: Path, last_rowid: int, agent_name: str) -> list[
     for rowid, blob_id, data in rows:
         item = _blob_to_item(rowid, blob_id, data, agent_name)
         if item is not None:
+            if item.item_type == "message" and chat_scoped:
+                # Blob ids are content hashes, so equal text in two chats collides;
+                # the chat id (the store's directory) scopes them to one chat.
+                item.source_id = f"cursor:{store_path.parent.name}:{blob_id}"
             items.append(item)
         else:
             # A skipped row (system prompt, context dump, non-JSON Merkle node)
@@ -717,6 +740,7 @@ def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _M
             item_type="message",
             item_data={"role": "user", "content": [{"type": "input_text", "text": prompt}]},
             response_id=response_id,
+            source_id=f"cursor:{blob_id}",
         )
     if role == "assistant":
         text = _content_text(obj.get("content")).strip()
@@ -731,6 +755,7 @@ def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _M
                 "content": [{"type": "output_text", "text": text}],
             },
             response_id=response_id,
+            source_id=f"cursor:{blob_id}",
         )
     return None  # system or other scaffolding
 
@@ -801,6 +826,7 @@ async def _post_conversation_item(
                 "item_type": item.item_type,
                 "item_data": item.item_data,
                 "response_id": item.response_id,
+                "source_id": item.source_id,
             },
         },
     )
@@ -923,14 +949,13 @@ async def forward_cursor_store_to_session(
     re-posting; if discovery resolves a *different* store than the persisted one
     (a cold resume relaunched a fresh chat), the cursor resets to that store.
 
-    A failed item POST never silently re-posts forever: a server *rejection* (a
-    4xx, or a 5xx such as a failed DB insert) is retried for up to
-    ``_MAX_ITEM_POST_ATTEMPTS`` polls and then skipped so one poison item can't
-    wedge the mirror — or flood the app — indefinitely; an *ambiguous* failure
-    (request sent, response lost) is skipped at once since external items aren't
-    deduped and a retry could duplicate the bubble; a *connection* failure
-    (server unreachable) is retried indefinitely so an outage never drops the
-    conversation.
+    A failed item POST never silently re-posts forever: a server *rejection* or
+    5xx is retried for up to ``_MAX_ITEM_POST_ATTEMPTS`` polls and then skipped
+    so one poison item can't wedge the mirror — or flood the app — indefinitely.
+    Every item carries its blob id as ``source_id``, so the server absorbs a
+    re-post of an item it already saved; an ambiguous failure (request sent,
+    response lost) and a *connection* failure (server unreachable) are both
+    retried indefinitely so an outage never drops the conversation.
 
     :param base_url: Omnigent server base URL.
     :param headers: Static HTTP headers (auth normally via ``auth``).
@@ -944,6 +969,7 @@ async def forward_cursor_store_to_session(
     :returns: Never normally returns; cancel the task to stop it.
     """
     persisted = _read_state(bridge_dir)
+    chat_scoped = persisted.chat_scoped if persisted.chat_scoped is not None else True
     store_path: Path | None = None
     last_rowid = 0
     # Bounded-retry-then-skip guard (see the post loop below): the rowid whose
@@ -1017,6 +1043,7 @@ async def forward_cursor_store_to_session(
                                 last_rowid = persisted.last_rowid
                             else:
                                 last_rowid = 0
+                                chat_scoped = True
                                 # A fresh store (cold resume) is a new chat:
                                 # reset the model dedupe so the new chat's
                                 # current model is re-posted (server no-ops if
@@ -1028,6 +1055,7 @@ async def forward_cursor_store_to_session(
                                     store_path=str(resolved),
                                     last_rowid=last_rowid,
                                     launch_epoch_ms=launch_epoch_ms,
+                                    chat_scoped=chat_scoped,
                                 ),
                             )
                             persisted = _ForwardState()  # consumed
@@ -1058,7 +1086,11 @@ async def forward_cursor_store_to_session(
                         store_path = None
                     else:
                         items = await asyncio.to_thread(
-                            _read_new_items, store_path, last_rowid, agent_name
+                            _read_new_items,
+                            store_path,
+                            last_rowid,
+                            agent_name,
+                            chat_scoped,
                         )
                         for item in items:
                             if item.item_type == "compaction_completed":
@@ -1119,21 +1151,7 @@ async def forward_cursor_store_to_session(
                                         client, session_id=session_id, item=item
                                     )
                                 except httpx.HTTPError as exc:
-                                    if post_may_have_been_delivered(exc):
-                                        # Ambiguous: the request was sent but its
-                                        # response was lost, so the server may have
-                                        # already committed this item. External
-                                        # items aren't deduped, so re-posting would
-                                        # duplicate the web bubble — skip past it.
-                                        _logger.warning(
-                                            "cursor forwarder skipping item after an "
-                                            "ambiguous POST failure (may already be "
-                                            "committed); session=%s rowid=%s",
-                                            session_id,
-                                            item.rowid,
-                                            exc_info=True,
-                                        )
-                                    elif isinstance(exc, httpx.HTTPStatusError):
+                                    if isinstance(exc, httpx.HTTPStatusError):
                                         # The server received and rejected the item
                                         # (a 4xx, or a 5xx like the response_id
                                         # truncation that wedged the mirror). Retry
@@ -1179,9 +1197,8 @@ async def forward_cursor_store_to_session(
                                         )
                                         retrying_items = True
                                         break
-                            # Reached on a successful post, an ambiguous-delivery
-                            # skip, a quarantine, or a non-posted sentinel row:
-                            # advance past this item and reset the failure counter.
+                            # Reached on a successful post, a quarantine, or a
+                            # non-posted sentinel row: advance past this item.
                             failed_rowid = failed_attempts = 0
                             last_rowid = item.rowid
                             _write_state(
