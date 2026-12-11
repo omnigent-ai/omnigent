@@ -197,6 +197,8 @@ _CLAUDE_AUTH_FAILURE_MARKERS = (
     "credential is expired or revoked",
     "invalid api key",
     "disabled api key authentication",
+    # The refresh timed out on another process's refresh lock; signing in again clears it.
+    "another claude code process is refreshing it",
 )
 
 # Claude Code ends its failure lines with "." or a " \u00b7 Run /login" clause.
