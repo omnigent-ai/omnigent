@@ -52,6 +52,8 @@ export interface SessionWorkspaceState {
   chromeBrowserTabs?: SavedChromeBrowserTab[];
   /** The Chrome tab the host showed last. */
   shownChromeBrowserTab?: string | null;
+  /** The host's name for this run of the session's Chrome tabs, which a Stop or restart changes. */
+  chromeBrowserTabsGeneration?: string;
   /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
   closingChromeBrowserTabs?: string[];
   /** Pages the rail is reopening because the host lost the session's tabs, until each reopens. */
@@ -311,6 +313,9 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (chromeBrowserTabs) state.chromeBrowserTabs = chromeBrowserTabs;
   if (record.shownChromeBrowserTab === null || typeof record.shownChromeBrowserTab === "string") {
     state.shownChromeBrowserTab = record.shownChromeBrowserTab;
+  }
+  if (typeof record.chromeBrowserTabsGeneration === "string") {
+    state.chromeBrowserTabsGeneration = record.chromeBrowserTabsGeneration;
   }
   if (Array.isArray(record.closingChromeBrowserTabs)) {
     state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);

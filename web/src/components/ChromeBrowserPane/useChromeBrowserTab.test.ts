@@ -16,11 +16,22 @@ const TABS = [
 ];
 const blank = (id: string) => ({ id, title: "about:blank", url: "about:blank" });
 const NONE: TabRequestAnswers = { opened: {}, failed: [] };
+/** The host's name for the run of the session's tabs its reports come from. */
+let generation = "g1";
+/** The host drops the session's tabs, as on a Stop, and names their next run anew. */
+const stopSession = () => {
+  generation = "g2";
+};
 
 beforeEach(() => {
   localStorage.clear();
   resetChromeBrowserTabsForTests();
-  writeSessionWorkspaceState("conv_h", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+  generation = "g1";
+  writeSessionWorkspaceState("conv_h", {
+    chromeBrowserOpen: true,
+    chromeBrowserTabs: TABS,
+    chromeBrowserTabsGeneration: "g1",
+  });
 });
 afterEach(() => {
   takeChromeBrowserNewTabs("conv_h");
@@ -41,6 +52,7 @@ const report = (
       shownTabId,
       tabControls: true,
       firstOfConnection: false,
+      tabsGeneration: generation,
       requests: NONE,
       ...options,
     }),
@@ -251,6 +263,7 @@ describe("useChromeBrowserTab picks and restores", () => {
     });
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
     // Lost on a restart: both are asked for.
+    stopSession();
     report(result.current, [blank("b0")], "b0", { firstOfConnection: true });
     const sent = sendQueued(() => result.current);
     expect(sent.map((tab) => tab.url)).toEqual([same.url, same.url]);
@@ -281,6 +294,7 @@ describe("useChromeBrowserTab picks and restores", () => {
   it("reopens each remembered page once for two windows of the session after a Stop", () => {
     // Both windows remember the tabs from before the Stop.
     const { result: first } = renderHook(() => useChromeBrowserTab("conv_h"));
+    stopSession();
     report(first.current, [blank("b0")], "b0", { firstOfConnection: true });
     const sent = sendQueued(() => first.current);
     expect(sent.map((tab) => tab.url)).toEqual(TABS.map((tab) => tab.url));
@@ -288,7 +302,11 @@ describe("useChromeBrowserTab picks and restores", () => {
     // The other window has its own memory and storage, still from before the Stop.
     resetChromeBrowserTabsForTests();
     localStorage.clear();
-    writeSessionWorkspaceState("conv_h", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+    writeSessionWorkspaceState("conv_h", {
+      chromeBrowserOpen: true,
+      chromeBrowserTabs: TABS,
+      chromeBrowserTabsGeneration: "g1",
+    });
     const { result: second } = renderHook(() => useChromeBrowserTab("conv_h"));
     const opened = { [sent[0].requestId]: "n1", [sent[1].requestId]: "n2" };
     report(
@@ -307,9 +325,30 @@ describe("useChromeBrowserTab picks and restores", () => {
     expect(second.current.tabs?.map((tab) => tab.id)).toEqual(["n1", "n2"]);
   });
 
+  it("reopens no page another window of the session closed while this one was away", () => {
+    const { result: away } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(away.current, TABS, "t1", { firstOfConnection: true });
+    // While this window's pane is hidden, another window, with its own memory, closes every
+    // tab; the host keeps a blank one in their place.
+    resetChromeBrowserTabsForTests();
+    const { result: other } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(other.current, TABS, "t1", { firstOfConnection: true });
+    act(() => other.current.close("t1", { whileShown: true }));
+    act(() => other.current.close("t2"));
+    expect(takeChromeBrowserCloses("conv_h")).toEqual(["t1", "t2"]);
+
+    // This window's pane is shown again, on the same run of the session's tabs.
+    report(away.current, [blank("b0")], "b0", { firstOfConnection: true });
+
+    expect(takeChromeBrowserNewTabs("conv_h")).toEqual([]);
+    expect(away.current.opening).toEqual([]);
+    expect(away.current.tabs?.map((tab) => tab.id)).toEqual(["b0"]);
+  });
+
   it("asks again for a refused page by the next request every window would use", () => {
     writeSessionWorkspaceState("conv_h", { chromeBrowserOpen: true, chromeBrowserTabs: [TABS[0]] });
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    stopSession();
     report(result.current, [blank("b0")], "b0", { firstOfConnection: true });
     const [first] = sendQueued(() => result.current);
     const failed = { opened: {}, failed: [first.requestId] };
@@ -329,6 +368,7 @@ describe("useChromeBrowserTab picks and restores", () => {
         chromeBrowserTabs: [TABS[0]],
       });
       const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+      stopSession();
       report(result.current, [blank("b0")], "b0", { firstOfConnection: true });
       const [first] = sendQueued(() => result.current);
       // Reopening Home fails, and the user goes somewhere in the host's blank tab.

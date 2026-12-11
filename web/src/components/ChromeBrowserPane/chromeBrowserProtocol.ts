@@ -87,8 +87,15 @@ export type ChromeBrowserServerMessage =
   /**
    * `tabControls`: the runner opens and closes tabs; an older one only selects them.
    * `tabRequests`: it also answers each new tab's `request_id`, in every `state`.
+   * `tabsGeneration`: names this run of the session's tabs; see ChromeBrowserTabsReport.
    */
-  | { type: "ready"; readOnly: boolean; tabControls: boolean; tabRequests: boolean }
+  | {
+      type: "ready";
+      readOnly: boolean;
+      tabControls: boolean;
+      tabRequests: boolean;
+      tabsGeneration?: string;
+    }
   | { type: "state"; state: ChromeBrowserState }
   /** `failed`: the tab action the notice says the runner couldn't carry out. */
   | { type: "notice"; message: string; failed?: FailedTabAction }
@@ -201,6 +208,9 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
       readOnly: message.read_only === true,
       tabControls: message.tab_controls === true,
       tabRequests: message.tab_requests === true,
+      ...(typeof message.tabs_generation === "string" && {
+        tabsGeneration: message.tabs_generation,
+      }),
     };
   }
   if (message.type === "notice" && typeof message.message === "string") {

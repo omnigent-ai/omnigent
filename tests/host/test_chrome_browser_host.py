@@ -448,7 +448,14 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
     assert set(tabs) == {"session-a", "session-b"}
     for viewer in viewers.values():
         viewer.say(type="new_tab", request_id="r1")
-    await poll_until_async(lambda: len(read_tab_requests(host.state_file).sessions) == 2)
+    await poll_until_async(
+        lambda: all(
+            read_tab_requests(host.state_file)
+            .sessions.get(name, ChromeTabRequests())
+            .answered("r1")
+            for name in viewers
+        )
+    )
 
     await host.close_runner_tabs("runner-a", {"session-a": "runner-a", "session-b": "runner-b"})
 

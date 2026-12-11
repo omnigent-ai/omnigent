@@ -129,10 +129,7 @@ vi.mock("./ContentSearchPanel", () => ({
     return <input data-testid="content-search-stub" ref={inputRef} />;
   },
 }));
-// The Chrome pane's last props, so a test can read what the rail asked of it and report tabs.
-// The pane is stubbed: these tests cover the rail's wiring and what it shows, and stand in for
-// the pane's reports. What reaches the host is tested with the real pane and rail hook in
-// ChromeBrowserPane.test.tsx.
+// Stub pane rendering here; transport behavior is covered in ChromeBrowserPane.test.tsx.
 const chromePane = vi.hoisted(() => ({ props: null as ChromeBrowserPaneProps | null }));
 vi.mock("@/components/ChromeBrowserPane/ChromeBrowserPane", () => ({
   ChromeBrowserPane: (props: ChromeBrowserPaneProps) => {

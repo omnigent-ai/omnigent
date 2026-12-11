@@ -50,6 +50,8 @@ interface RailState {
   tabs?: ChromeBrowserTab[];
   /** The tab the host shows. */
   shown: string | null;
+  /** The host's name for this run of the session's tabs, as it last said. */
+  generation?: string;
   /** The tab the user picked, until the host shows it or can't. */
   pick: string | null;
   /**
@@ -102,6 +104,7 @@ function readRailState(conversationId: string): RailState {
     open: saved.chromeBrowserOpen === true,
     tabs: saved.chromeBrowserTabs,
     shown: saved.shownChromeBrowserTab ?? null,
+    generation: saved.chromeBrowserTabsGeneration,
     pick: null,
     pickInFlight: null,
     closing: saved.closingChromeBrowserTabs ?? [],
@@ -213,6 +216,7 @@ export function useChromeBrowserTab(conversationId: string) {
         chromeBrowserOpen: next.open,
         chromeBrowserTabs: next.tabs,
         shownChromeBrowserTab: next.shown,
+        chromeBrowserTabsGeneration: next.generation,
         closingChromeBrowserTabs: next.closing,
         restoringChromeBrowserTabs: next.restoring,
         restoringShownChromeBrowserTab: next.restoringShown,
@@ -496,7 +500,12 @@ export function useChromeBrowserTab(conversationId: string) {
         const answers = report.requests;
         if (report.firstOfConnection) {
           const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
-          const lostAll = saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
+          // The host names each run of the session's tabs. Under a new name it lost them, as
+          // after a Stop or a Chrome restart; under the same one, they were closed, as from
+          // another window, and stay closed.
+          const newRun =
+            report.tabsGeneration !== undefined && report.tabsGeneration !== previous.generation;
+          const lostAll = newRun && saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
           // A new connection shows whichever tab the host attached first, which needn't be the
           // one the rail showed, as after the pane was hidden: the rail asks for that one back,
           // unless the user has asked for another since.
@@ -630,6 +639,7 @@ export function useChromeBrowserTab(conversationId: string) {
           pickInFlight,
           tabs: inRailOrder(previous.tabs, report.tabs),
           shown: report.shownTabId,
+          generation: report.tabsGeneration ?? previous.generation,
           pick,
           closing,
           opening,

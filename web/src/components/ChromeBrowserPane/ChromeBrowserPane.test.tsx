@@ -2092,7 +2092,14 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     failed_requests: [...answers.failed],
   });
   const NEW_TAB = { id: "t3", title: "about:blank", url: "about:blank" };
-  const ready = () => ({ type: "ready", read_only: false, tab_controls: true, tab_requests: true });
+  /** A host that answers new tabs by request, in its run *generation* of the session's tabs. */
+  const ready = (generation = "g1") => ({
+    type: "ready",
+    read_only: false,
+    tab_controls: true,
+    tab_requests: true,
+    tabs_generation: generation,
+  });
   /** Every new tab the pane sent, on any connection, oldest first. */
   const newTabsSent = () => FakeWebSocket.instances.flatMap((each) => each.sentOfType("new_tab"));
   /** The host opened the *index*th new tab sent as *tabId*, or none for it. */
@@ -2153,9 +2160,16 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     await receive({ ...stateOn("t1"), title: "Home again" });
 
     const requests = { opened: {}, failed: [] };
+    const reported = {
+      tabs: TABS,
+      shownTabId: "t1",
+      tabControls: true,
+      tabsGeneration: "g1",
+      requests,
+    };
     expect(onTabsChange.mock.calls.map(([report]) => report)).toEqual([
-      { tabs: TABS, shownTabId: "t1", tabControls: true, firstOfConnection: true, requests },
-      { tabs: TABS, shownTabId: "t1", tabControls: true, firstOfConnection: false, requests },
+      { ...reported, firstOfConnection: true },
+      { ...reported, firstOfConnection: false },
     ]);
     // The rail lists the tabs, so the pane's picker is gone.
     expect(screen.queryByRole("combobox", { name: "Browser tab" })).toBeNull();
@@ -2459,7 +2473,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       act(() => {
         vi.advanceTimersByTime(120_000);
       });
-      await receive(ready(), 1);
+      await receive(ready("g2"), 1);
       // The last connection's tabs are no word on this one's: nothing is decided or sent.
       expect(railTabs()).toEqual(["t1", "t2"]);
       expect(socket(1).sentOfType("select_tab")).toEqual([]);
@@ -2553,7 +2567,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       const b9 = { id: "b9", title: "about:blank", url: "about:blank" };
       await act(async () => {
         socket(1).receiveJson(stateOn("b9", [b9]));
-        socket(1).receiveJson(ready());
+        socket(1).receiveJson(ready("g2"));
       });
       expect(results).toEqual([]);
       expect(socket(1).sentOfType("new_tab")[0]).toEqual(newTabsSent()[0]);
@@ -2802,7 +2816,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       const b9 = { id: "b9", title: "about:blank", url: "about:blank" };
       await act(async () => {
         socket(1).receiveJson(stateOn("b9", [b9]));
-        socket(1).receiveJson(ready());
+        socket(1).receiveJson(ready("g2"));
       });
       const retried = ["https://example.org/", "https://example.com/", "https://example.net/"];
       expect(
@@ -2817,7 +2831,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       render(<Rail />);
       await act(async () => {
         socket(2).receiveJson(stateOn("b9", [b9]));
-        socket(2).receiveJson(ready());
+        socket(2).receiveJson(ready("g2"));
       });
       // By the same requests, so a host that opened one meanwhile opens no second tab.
       expect(socket(2).sentOfType("new_tab")).toEqual(socket(1).sentOfType("new_tab"));

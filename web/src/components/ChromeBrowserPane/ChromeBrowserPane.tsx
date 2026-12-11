@@ -257,6 +257,8 @@ interface RailConnection {
    * by its request id. An older host gets one rail tab, and the pane's dropdown.
    */
   railTabs: boolean;
+  /** The host's name for this run of the session's tabs. */
+  tabsGeneration?: string;
   /**
    * Whether this connection has sent the session's state. Until then the pane's state is the
    * last connection's, which may list tabs the host has since lost.
@@ -409,6 +411,7 @@ export function ChromeBrowserPane({
       shownTabId: state.tabId,
       tabControls: rail.railTabs,
       firstOfConnection,
+      ...(rail.tabsGeneration !== undefined && { tabsGeneration: rail.tabsGeneration }),
       requests: state.requests ?? { opened: {}, failed: [] },
       ...(failed && { failed }),
     });
@@ -668,6 +671,7 @@ export function ChromeBrowserPane({
           setTabControls(railTabs);
           railRef.current.ready = true;
           railRef.current.railTabs = railTabs;
+          railRef.current.tabsGeneration = message.tabsGeneration;
           // The profile was reset on connect; the runner may have reported it before ready.
           sendViewport();
           liveRef.current = !message.readOnly;

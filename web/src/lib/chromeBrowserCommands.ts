@@ -76,6 +76,11 @@ export interface ChromeBrowserTabsReport {
   tabControls: boolean;
   /** The first report of a connection, when the host may have lost the session's tabs. */
   firstOfConnection: boolean;
+  /**
+   * The host's name for this run of the session's tabs, the same on every connection until it
+   * loses them, as on a Stop or a Chrome restart; tabs gone under the same name were closed.
+   */
+  tabsGeneration?: string;
   /** How the session's new-tab requests ended, the only word the rail takes on them. */
   requests: TabRequestAnswers;
   /** A tab action the host couldn't carry out. */

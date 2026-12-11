@@ -198,6 +198,10 @@ class TabRequestLedger(Protocol):
         """Record that *request_id* opened *tab_id*, or failed when it is None."""
         ...
 
+    async def generation(self) -> str:
+        """The session's tabs' generation, named now if it has none; see ChromeTabRequests."""
+        ...
+
 
 class MemoryTabRequests:
     """Answered requests kept by this runner, when the host doesn't own Chrome."""
@@ -217,11 +221,16 @@ class MemoryTabRequests:
         self._requests = self._requests.with_answer(request_id, tab_id)
         return self._requests
 
+    async def generation(self) -> str:
+        self._requests = self._requests.with_generation()
+        return self._requests.generation or ""
+
 
 # Kept across a session's connections, as a viewer asks again after a lost one.
 _remembered_tab_requests: dict[str, MemoryTabRequests] = {}
-# Requests being carried out by this runner, by ledger scope, so one asked again waits for it.
-_tab_requests_in_flight: set[tuple[str, str]] = set()
+# Requests being carried out by this runner, by ledger scope, each set once it ends: one asked
+# again meanwhile, as on a reconnect, waits for it, then answers or opens it itself.
+_tab_requests_in_flight: dict[tuple[str, str], asyncio.Event] = {}
 # Answers this runner couldn't record, by ledger scope, kept and tried again so a retry of the
 # request still finds them.
 _unrecorded_tab_requests: dict[str, ChromeTabRequests] = {}
@@ -425,6 +434,24 @@ class TabOwnership:
 
         await asyncio.to_thread(update_tab_requests, self.state_file, change)
         return recorded
+
+    async def generation(self) -> str:
+        """This session's tabs' generation, as recorded beside the state file."""
+        known = (await self.read()).generation
+        if known is not None:
+            return known
+        named = ""
+
+        def change(requests: ChromeTabRequestsFile) -> None:
+            nonlocal named
+            # Another connection may have named it since the read.
+            current = requests.sessions.get(self.session_id, ChromeTabRequests()).with_generation()
+            requests.sessions[self.session_id] = current
+            requests.keep_recent_sessions()
+            named = current.generation or ""
+
+        await asyncio.to_thread(update_tab_requests, self.state_file, change)
+        return named
 
     async def launch_error(self) -> str | None:
         """Why the host couldn't start Chrome, if it said."""
@@ -850,6 +877,8 @@ class ChromeBrowserSession:
         # Held for a viewer's tab action and for leaving a tab closed elsewhere, which run on
         # different tasks: two switches at once could load a requested page into the wrong tab.
         self._tab_switch_lock = asyncio.Lock()
+        # Requests waiting for another connection's open of them to end.
+        self._waiting_requests: set[asyncio.Task[None]] = set()
 
     async def run(self) -> None:
         """Serve the viewer until either side goes away."""
@@ -862,6 +891,7 @@ class ChromeBrowserSession:
         if self._ownership is not None:
             self._owned = await self._ownership.claim(targets, recorded_before=recorded)
         self._request_answers = await self._read_answers()
+        generation = await self._tabs_generation()
         await self._attach_first_usable()
         # Only once a page is shown, so a viewer can't mistake a failing attach for a stream.
         await self._send_json(
@@ -870,6 +900,7 @@ class ChromeBrowserSession:
                 "read_only": self._read_only,
                 "tab_controls": True,
                 "tab_requests": True,
+                **({"tabs_generation": generation} if generation is not None else {}),
                 **self._request_answers_message(),
             }
         )
@@ -885,12 +916,28 @@ class ChromeBrowserSession:
             for task in done:
                 task.result()
         finally:
-            for task in (events, inputs, profile, owned, self._reconcile_retry):
+            for task in (
+                events,
+                inputs,
+                profile,
+                owned,
+                self._reconcile_retry,
+                *self._waiting_requests,
+            ):
                 if task is None:
                     continue
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+
+    async def _tabs_generation(self) -> str | None:
+        """The session's tabs' generation, which a viewer tells a Stop or restart by; None when
+        it can't be read, which a viewer takes as no such loss."""
+        try:
+            return await self._tab_requests.generation()
+        except Exception as exc:  # noqa: BLE001 - the stream still works without it
+            _logger.warning("Couldn't read the Chrome browser tabs' generation: %s", exc)
+            return None
 
     def _note_tab(self, target: Mapping[str, Any]) -> None:
         target_id = str(target.get("targetId", ""))
@@ -1501,11 +1548,17 @@ class ChromeBrowserSession:
             await self._open_new_tab(raw_url, None)
             return
         key = (self._tab_requests.scope, request_id)
-        if key in _tab_requests_in_flight:
-            # Another connection of the session is opening it; its answer is shared.
+        opening = _tab_requests_in_flight.get(key)
+        if opening is not None:
+            # Another connection of the session is opening it, and its answer is shared. Cut
+            # short before showing a tab, it leaves none, so this one asks again once it ends,
+            # without holding up its viewer's input meanwhile.
+            task = asyncio.create_task(self._ask_again_once_ended(opening, raw_url, request_id))
+            self._waiting_requests.add(task)
+            task.add_done_callback(self._waiting_requests.discard)
             return
         # Reserved before reading, so another connection can't finish it in between.
-        _tab_requests_in_flight.add(key)
+        done = _tab_requests_in_flight[key] = asyncio.Event()
         try:
             self._request_answers = await self._read_answers()
             if await self._still_answered(request_id):
@@ -1514,7 +1567,20 @@ class ChromeBrowserSession:
                 return
             await self._open_new_tab(raw_url, request_id)
         finally:
-            _tab_requests_in_flight.discard(key)
+            del _tab_requests_in_flight[key]
+            done.set()
+
+    async def _ask_again_once_ended(
+        self, opening: asyncio.Event, raw_url: object, request_id: str
+    ) -> None:
+        """Take *request_id* up again once another connection's open of it ends, either way."""
+        await opening.wait()
+        try:
+            await self._handle_viewer_message(
+                {"type": "new_tab", "url": raw_url, "request_id": request_id}
+            )
+        except Exception as exc:  # noqa: BLE001 - the viewer is gone; its next connection asks
+            _logger.debug("Chrome browser couldn't take up a new-tab request again: %s", exc)
 
     async def _answer_request(self, request_id: str | None, tab_id: str | None) -> None:
         """Record how *request_id* ended; kept and recorded later if the record fails now."""

@@ -20,6 +20,7 @@ import logging
 import os
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
@@ -93,6 +94,10 @@ class ChromeTabRequests(BaseModel):
     answers: list[TabRequestAnswer] = Field(default_factory=list)
     # When the latest answer came (seconds since the epoch), which decides which sessions stay.
     answered_at: float = 0.0
+    # Names this run of the session's tabs. Forgotten with the answers when the host drops the
+    # session's tabs, as on a Stop or a Chrome restart, so a new one tells viewers their tabs
+    # were lost rather than closed.
+    generation: str | None = None
 
     @property
     def opened(self) -> dict[str, str]:
@@ -112,7 +117,15 @@ class ChromeTabRequests(BaseModel):
         """These requests with *request_id* opened as *tab_id*, or failed when it is None."""
         kept = [a for a in self.answers if a.request_id != request_id]
         kept.append(TabRequestAnswer(request_id=request_id, tab_id=tab_id))
-        return ChromeTabRequests(answers=kept[-MAX_TAB_REQUESTS:], answered_at=time.time())
+        return ChromeTabRequests(
+            answers=kept[-MAX_TAB_REQUESTS:], answered_at=time.time(), generation=self.generation
+        )
+
+    def with_generation(self) -> ChromeTabRequests:
+        """These requests, named a generation if they have none yet."""
+        if self.generation is not None:
+            return self
+        return self.model_copy(update={"generation": uuid.uuid4().hex, "answered_at": time.time()})
 
 
 class ChromeTabRequestsFile(BaseModel):
