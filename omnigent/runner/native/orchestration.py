@@ -310,6 +310,19 @@ async def _cancel_auto_forwarder_task(session_id: str) -> None:
         )
 
 
+def _codex_turn_in_flight(bridge_dir: Path | None) -> bool:
+    """Whether the bridge still records a running Codex turn; unreadable counts as running."""
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
+    if bridge_dir is None:
+        return True
+    try:
+        state = read_bridge_state(bridge_dir)
+    except Exception:  # noqa: BLE001 - an unreadable state keeps codex's own shutdown.
+        return True
+    return state is None or state.active_turn_id is not None
+
+
 async def teardown_codex_native_app_server(
     session_id: str, *, stop_mcp_servers_first: bool = False
 ) -> None:
@@ -330,7 +343,8 @@ async def teardown_codex_native_app_server(
     :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
     :param stop_mcp_servers_first: The session is closing for good (delete or
         runner shutdown), so stop codex's stdio MCP servers before codex itself;
-        its own shutdown would otherwise wait out a 2 s grace on them.
+        its own shutdown would otherwise wait out a 2 s grace on them. Skipped
+        while Codex still runs a turn, so its tool calls end as interrupted.
     :returns: None.
     """
     app_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
@@ -338,7 +352,7 @@ async def teardown_codex_native_app_server(
     if app_server is None:
         _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
         return
-    if stop_mcp_servers_first:
+    if stop_mcp_servers_first and not await asyncio.to_thread(_codex_turn_in_flight, bridge_dir):
         app_server.stop_mcp_servers_on_close = True
     await _cancel_auto_forwarder_task(session_id)
     registered_server = _AUTO_CODEX_APP_SERVERS.get(session_id)

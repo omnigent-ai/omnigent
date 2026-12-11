@@ -477,6 +477,56 @@ async def test_teardown_codex_native_app_server_cancels_forwarder_and_closes_ser
         await _drain_forwarder_runs([run, replacement_run])
 
 
+@pytest.mark.parametrize(
+    ("closing_for_good", "bridge_turn", "stops_mcp_servers_first"),
+    [
+        (True, None, True),
+        # A running turn keeps codex's own shutdown, so its tool calls end interrupted.
+        (True, "turn_live", False),
+        (True, "no-state", False),
+        (False, None, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_teardown_stops_mcp_servers_first_only_without_a_running_turn(
+    tmp_path: Path, closing_for_good: bool, bridge_turn: str | None, stops_mcp_servers_first: bool
+) -> None:
+    from omnigent.runner.native import orchestration
+
+    session_id = "5eed5eed000000000000000000000001"
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    if bridge_turn != "no-state":
+        codex_native_bridge.write_bridge_state(
+            bridge_dir,
+            codex_native_bridge.CodexNativeBridgeState(
+                session_id=session_id,
+                socket_path="ws://127.0.0.1:1",
+                thread_id="thread_codex",
+                codex_home=str(tmp_path / "codex-home"),
+                active_turn_id=bridge_turn,
+            ),
+        )
+    seen: list[bool] = []
+
+    class _FakeAppServer:
+        stop_mcp_servers_on_close = False
+
+        async def close(self) -> None:
+            seen.append(self.stop_mcp_servers_on_close)
+
+    try:
+        runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] = _FakeAppServer()
+        orchestration._AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
+        await runner_app_mod.teardown_codex_native_app_server(
+            session_id, stop_mcp_servers_first=closing_for_good
+        )
+        assert seen == [stops_mcp_servers_first]
+    finally:
+        runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
+
+
 @pytest.mark.asyncio
 async def test_teardown_codex_native_app_server_noop_without_registered_server() -> None:
     """
