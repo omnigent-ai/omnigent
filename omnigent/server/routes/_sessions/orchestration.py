@@ -285,6 +285,7 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
+    _attention_for_runner,
     _await_settled_managed_launch,
     _blocked_on_for,
     _build_new_item,
@@ -1871,6 +1872,12 @@ def _build_session_response(
         or native_coding_agent_for_harness(harness) is not None
     ):
         labels = {**labels, _CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
+    # As in the session list, a known-offline runner has no live shell or prompt.
+    background_work_running, blocked_on = _attention_for_runner(
+        runner_online is False,
+        conv.background_work_running is True,
+        _blocked_on_for(conv.id, conv.blocked_on),
+    )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1940,6 +1947,8 @@ def _build_session_response(
         archived=conv.archived,
         # Replay the last native Plan after a Server restart.
         todos=conv.session_todos,
+        background_work_running=background_work_running,
+        blocked_on=blocked_on,
         model_options=[
             NativeModelOption.model_validate(option) for option in (model_options or [])
         ],
