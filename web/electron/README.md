@@ -677,7 +677,8 @@ the desktop first reads its files over an SSH alias. **Allow** covers every
 server and host on this computer and isn't asked again. It is saved as
 `ssh_file_access_allowed: true` in the same `settings.json` as above. To ask
 again, set that key to `false` or remove it; the next read for such a host
-asks, with no restart. Hosts whose destination is already recorded keep it.
+asks, with no restart. Hosts whose destination is already recorded keep it; to
+forget those too, quit the app and delete `ssh-hosts.json` in the same folder.
 
 ### Local network permission
 
