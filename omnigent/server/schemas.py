@@ -1820,6 +1820,9 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     sub_agent_name: str | None = None
     host_type: Literal["external", "managed"] = "external"
     host_id: str | None = None
+    # Opaque pagination cursor for continuing owned-host discovery on explicit-host
+    # selection errors (``POST /v1/sessions/orchestrated/host``).
+    host_cursor: str | None = None
     # A managed create's ``host_id``, moved here at validation so ``host_id``
     # keeps meaning the caller's existing host everywhere downstream.
     requested_host_id: SkipJsonSchema[str | None] = None
