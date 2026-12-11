@@ -936,13 +936,13 @@ describe("Composer session drafts", () => {
   });
 });
 
-describe("Composer sandbox prewarm", () => {
-  /** The open session's auto-wake listener, as ChatPage mounts it for an asleep, wakeable sandbox. */
-  function WakeListener({ sessionId }: { sessionId: string }) {
-    useSandboxAutoWake(sessionId, true, () => void wakeSandboxSession(sessionId));
-    return null;
-  }
+/** The open session's auto-wake listener, as ChatPage mounts it for an asleep, wakeable sandbox. */
+function PrewarmWakeListener({ sessionId }: { sessionId: string }) {
+  useSandboxAutoWake(sessionId, true, () => void wakeSandboxSession(sessionId));
+  return null;
+}
 
+describe("Composer sandbox prewarm", () => {
   beforeEach(() => {
     clearSessionDrafts();
     localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
@@ -965,7 +965,7 @@ describe("Composer sandbox prewarm", () => {
     );
     render(
       <>
-        <WakeListener sessionId="conv_prewarm" />
+        <PrewarmWakeListener sessionId="conv_prewarm" />
         <Composer {...composerProps()} />
       </>,
     );
@@ -978,9 +978,11 @@ describe("Composer sandbox prewarm", () => {
     expect(retry).not.toHaveBeenCalled();
 
     fireEvent.change(textarea(), { target: { value: "Hello!" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+    // Once that request settles, further typing in the same draft doesn't ask again.
+    await act(async () => {});
     fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
     expect(retry).toHaveBeenCalledTimes(1);
-    expect(retry).toHaveBeenCalledWith("conv_prewarm");
     expect(textarea()).toHaveValue("Hello! Pick up the");
   });
 });
@@ -11785,6 +11787,31 @@ describe("Composer with the CodeMirror release flag on", () => {
     const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
     expect(sentText).toBe("> Signups climbed\n\nMake it bars");
     expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
+  });
+
+  it("counts only the typed text, not a quote card, toward the sandbox prewarm", async () => {
+    setComposerState({ conversationId: "conv_prewarm" });
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    onTestFinished(() => {
+      retry.mockRestore();
+      cleanup();
+      clearSessionDrafts();
+    });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    act(() => ref.current?.appendReplyQuote("Signups climbed every week this quarter"));
+    let editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, "Why?"));
+    expect(retry).not.toHaveBeenCalled();
+
+    editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, " Make it bars"));
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
   });
 
   it("renders the main composer on CodeMirror and sends a typed message", async () => {

@@ -180,13 +180,15 @@ import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
-import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
+import { quoteTextStart, settleQuoteLines, unweaveReplyDraft } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
   appendReplyQuote,
+  authoredReplyText,
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
+  withReplyText,
   type ComposerDraft,
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
@@ -4905,7 +4907,13 @@ function ComposerImpl(
     if (replyDocument !== null) setReplyDocument(input.value);
     else editText(id, input.value);
     dirtyRef.current = true;
-    prewarmSandboxForTyping(input.value);
+    prewarmSandboxForTyping(
+      authoredReplyText(
+        replyDocument !== null
+          ? unweaveReplyDraft(input.value)
+          : withReplyText(draft, id, input.value),
+      ),
+    );
     if (commandError !== null) setCommandError(null);
     if (attachmentError !== null) clearError();
     // Sessions are taggable in every harness; files only in native ones.
