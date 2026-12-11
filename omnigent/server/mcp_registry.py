@@ -190,6 +190,8 @@ class McpService(BaseModel):
 class McpRegistryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     public_url: str | None = None
+    # Seconds between grant sweeps, when the mcp_grant_sweep feature is on.
+    grant_sweep_interval_s: int = Field(default=900, ge=60)
     services: list[McpService]
 
     @model_validator(mode="after")
@@ -507,7 +509,9 @@ class McpRegistry:
         *,
         tool: str | None = None,
         arguments: dict[str, Any] | None = None,
+        initialize_only: bool = False,
     ) -> Any:
+        """Call *tool*, list the approved tools, or with *initialize_only* just check access."""
         service = self.service(service_id, user_id)
         if tool is not None and tool not in service.tools:
             raise ConnectionError("Tool is not allowed by the MCP registry")
@@ -531,6 +535,8 @@ class McpRegistry:
                     ClientSession(read, write) as session,
                 ):
                     await session.initialize()
+                    if initialize_only:
+                        return None
                     if tool is not None:
                         return await session.call_tool(tool, arguments or {})
                     tools = []

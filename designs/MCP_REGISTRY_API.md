@@ -216,6 +216,16 @@ kind of write, and deletes a refused grant only while its claim is still there. 
 replicas re-read the grant every half second, for up to 25 seconds, and use the new
 token. A failed refresh clears its claim; a crashed replica's claim expires.
 
+With the `mcp_grant_sweep` feature on, each server replica also checks every stored
+grant of the registry's OAuth services in the background, every
+`grant_sweep_interval_s` seconds (default 900, at least 60), set at the top level of
+the registry config. Each grant gets one MCP `initialize`, which refreshes it first
+when expired and once on a 401, so a grant the provider refuses is deleted before
+anyone opens the catalog. Grants are checked one at a time in primary-key pages of
+100, across workspaces. Replicas start at a random point in the first interval and
+jitter later ones. Each replica sweeps independently, so a deployment with several
+replicas makes that many calls per grant per interval.
+
 ## Sessions the server creates
 
 Two kinds of session are created for an owner rather than from the composer,

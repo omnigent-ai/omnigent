@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Collection
 from typing import Any, cast
 
-from sqlalchemy import and_, delete, select, update
+from sqlalchemy import and_, delete, select, tuple_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -403,6 +404,33 @@ class CredentialStore:
                 .all()
             )
             return [self._to_entity(r, with_secret=False) for r in rows]
+
+    def list_keys_page(
+        self,
+        providers: Collection[str],
+        *,
+        after: tuple[int, str, str, str] | None = None,
+        limit: int = 100,
+    ) -> list[tuple[int, str, str, str]]:
+        """One page of ``(workspace_id, user_id, provider, account_id)`` across workspaces.
+
+        Keys only, in primary-key order, for *providers*; pass a page's last key as
+        *after* for the next. For background sweeps that act on each connection.
+        """
+        if not providers:
+            return []
+        key = (
+            SqlConnection.workspace_id,
+            SqlConnection.user_id,
+            SqlConnection.provider,
+            SqlConnection.account_id,
+        )
+        with self._session("list_connection_keys_for_sweep") as session:
+            stmt = select(*key).where(SqlConnection.provider.in_(sorted(providers)))
+            if after is not None:
+                stmt = stmt.where(tuple_(*key) > after)
+            rows = session.execute(stmt.order_by(*key).limit(limit)).all()
+            return [(row[0], row[1], row[2], row[3]) for row in rows]
 
     def list_all(self, *, provider: str | None = None) -> list[ProviderConnection]:
         """All connections (metadata only), optionally filtered by *provider* — tests/admin."""

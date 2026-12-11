@@ -94,6 +94,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    MCP_GRANT_SWEEP = "mcp_grant_sweep"
 
 
 class FeatureIntent(StrEnum):
@@ -124,6 +125,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Check and reactivate registered Daytona snapshots before sandbox creation",
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MCP_GRANT_SWEEP,
+        description=(
+            "Periodically check every stored MCP registry OAuth grant against its MCP "
+            "server, so a revoked sign-in shows as signed out before anyone uses it"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
     ),
