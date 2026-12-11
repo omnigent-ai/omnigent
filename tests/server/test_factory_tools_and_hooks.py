@@ -287,6 +287,39 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
 
 
 @pytest.mark.asyncio
+async def test_native_cost_report_notifies_only_once_its_write_commits(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _persist_native_cumulative_usage
+
+    app, _, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    _persist_native_cumulative_usage(session_id, {"cumulative_cost_usd": 0.25}, conversations)
+    assert session_hooks.flush_session_hooks()
+    events = _hook_events(app)
+    write = conversations.set_session_usage
+
+    def rolled_back(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("usage write rolled back")
+
+    monkeypatch.setattr(conversations, "set_session_usage", rolled_back)
+    with pytest.raises(RuntimeError, match="rolled back"):
+        _persist_native_cumulative_usage(session_id, {"cumulative_cost_usd": 0.75}, conversations)
+    assert session_hooks.flush_session_hooks()
+    assert events == []
+
+    # The forwarder sends the same cumulative report again; its growth reaches the hooks once.
+    monkeypatch.setattr(conversations, "set_session_usage", write)
+    _persist_native_cumulative_usage(session_id, {"cumulative_cost_usd": 0.75}, conversations)
+    assert session_hooks.flush_session_hooks()
+    assert [(event.conversation.id, event.delta_usd) for event in events] == [
+        (session_id, pytest.approx(0.5))
+    ]
+    saved = conversations.get_conversation(session_id)
+    assert saved is not None and saved.session_usage["total_cost_usd"] == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
 async def test_failing_slow_or_overflowing_hooks_never_reach_the_caller(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
