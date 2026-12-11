@@ -14771,6 +14771,10 @@ async def _create_session_from_existing_agent(
                 "harness_override": harness_override,
             }
         )
+        if body.sibling_source_id is not None:
+            # A full family refuses the sibling before anything is stored. Joining it
+            # below still decides under the family lock.
+            await asyncio.to_thread(conversation_store.check_sibling_room, body.sibling_source_id)
         with creation_stage("create_persistence_ms"):
             # The insert is two write transactions, so it runs off the event loop.
             insert = asyncio.ensure_future(

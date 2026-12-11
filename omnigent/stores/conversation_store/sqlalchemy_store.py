@@ -2451,6 +2451,58 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
         return ids
 
+    def check_sibling_room(self, source_id: str) -> None:
+        # Refuse only what add_new_sibling's admission would refuse now, as it decides.
+        source_id = self._conversation_storage_id(source_id)
+        source = self.get_conversation(source_id)
+        if source is None or source.family_id is None or source.archived:
+            return
+        family_id = source.family_id
+        with self._session("count_sibling_family") as session:
+            stored = session.scalar(
+                select(func.count())
+                .select_from(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.family_id == family_id,
+                )
+            )
+        # Admission counts the members, the source and the newcomer. A store may leave
+        # out stored members, never add any, so a family with room by this count has it.
+        if (stored or 0) + 2 <= MAX_SESSION_FAMILY_MEMBERS:
+            return
+
+        def full(session: Session) -> bool:
+            # Admission's own reads, under its lock; its errors (a non-owner) propagate.
+            try:
+                self._lock_session_family(session, family_id)
+                members = self._family_member_ids(session, family_id)
+                overflow = len(set(members) | {source_id}) + 1 - MAX_SESSION_FAMILY_MEMBERS
+                if overflow <= 0:
+                    return False
+                with self._profile_label_session(
+                    session, read_only=True, operation="check_sibling_room"
+                ) as labels_session:
+                    archived = labels_session.scalar(
+                        select(func.count())
+                        .select_from(SqlConversation)
+                        .where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id.in_(
+                                [m for m in members if m not in (family_id, source_id)]
+                            ),
+                            SqlConversation.archived.is_(True),
+                        )
+                    )
+                return (archived or 0) < overflow
+            finally:
+                # Admission makes any write these reads imply (the lock row, a store's
+                # cleanup of members it leaves out).
+                session.rollback()
+
+        if run_write_transaction(self._session_immediate, "check_sibling_room", full):
+            raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+
     def _conversation_storage_id(self, conversation_id: str) -> str:
         """
         Return the stored id of a session that callers or labels name.

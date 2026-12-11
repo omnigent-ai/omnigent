@@ -11219,6 +11219,130 @@ async def test_live_family_limit_cleans_up_rejected_creation(
     assert {member.id for member in store.get_session_family(source.id)} == retained
 
 
+def test_sibling_room_check_refuses_only_what_admission_refuses(conversation_store):
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+    )
+
+    store = conversation_store
+    source = store.create_conversation()
+    store.check_sibling_room(source.id)
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        store.check_sibling_room(source.id)
+        worker = store.create_conversation()
+        store.add_new_sibling(source.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    with pytest.raises(OmnigentError, match="Archive finished sessions") as full:
+        store.check_sibling_room(source.id)
+    assert full.value.code == ErrorCode.INVALID_INPUT
+    # An archived worker is room: admission detaches it for the newcomer.
+    store.update_conversation(workers[0], archived=True)
+    store.set_labels(workers[0], {ARCHIVED_AT_LABEL_KEY: "100"})
+    store.check_sibling_room(workers[1])
+    admitted = store.create_conversation()
+    store.add_new_sibling(workers[1], admitted.id, user_id="alice")
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
+        store.check_sibling_room(workers[1])
+    assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-database", "split-databases"])
+def test_sibling_room_check_follows_a_store_that_maps_ids_and_leaves_out_members(
+    db_uri, tmp_path, split
+):
+    # A store whose callers' session ids differ from the stored ones, and whose
+    # admission leaves out (and clears) members it finds orphaned, or refuses a caller
+    # who doesn't own every member.
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    class MappedFamilyStore(SqlAlchemyConversationStore):
+        orphans: set[str] = set()
+        non_owner = False
+
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return conversation_id.removeprefix("ext-")
+
+        def get_conversation(self, conversation_id, *args, **kwargs):
+            return super().get_conversation(
+                self._conversation_storage_id(conversation_id), *args, **kwargs
+            )
+
+        def add_new_sibling(self, source_id, session_id, *, user_id, move_existing=False):
+            super().add_new_sibling(
+                self._conversation_storage_id(source_id),
+                self._conversation_storage_id(session_id),
+                user_id=user_id,
+                move_existing=move_existing,
+            )
+
+        def _family_member_ids(self, session, family_id):
+            ids = super()._family_member_ids(session, family_id)
+            if self.non_owner:
+                raise OmnigentError(
+                    "Only the owner of every session can change the family",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            if self.orphans:
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(self.orphans),
+                    )
+                    .values(family_id=None)
+                )
+            return [member for member in ids if member not in self.orphans]
+
+    store = (
+        MappedFamilyStore(f"sqlite:///{tmp_path}/omnigent.db", f"sqlite:///{tmp_path}/conv.db")
+        if split
+        else MappedFamilyStore(db_uri)
+    )
+
+    def new_member() -> str:
+        return f"ext-{store.create_conversation().id}"
+
+    source = new_member()
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 2):
+        worker = new_member()
+        store.add_new_sibling(source, worker, user_id="alice")
+        workers.append(worker.removeprefix("ext-"))
+    # One free slot, named by the caller's id rather than the stored one.
+    store.check_sibling_room(source)
+    store.add_new_sibling(source, new_member(), user_id="alice")
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
+        store.check_sibling_room(source)
+
+    # A member admission leaves out makes room, and the check writes nothing itself.
+    store.orphans = {workers[0]}
+    store.check_sibling_room(source)
+    assert store.get_conversation(workers[0]).family_id is not None
+    store.add_new_sibling(source, new_member(), user_id="alice")
+    assert store.get_conversation(workers[0]).family_id is None
+
+    # A caller who doesn't own every member gets admission's refusal, not family-full.
+    store.orphans = set()
+    store.non_owner = True
+    with pytest.raises(OmnigentError) as refused:
+        store.check_sibling_room(source)
+    with pytest.raises(OmnigentError) as admission:
+        store.add_new_sibling(source, new_member(), user_id="alice")
+    assert refused.value.code == ErrorCode.FORBIDDEN
+    assert (refused.value.code, str(refused.value)) == (
+        admission.value.code,
+        str(admission.value),
+    )
+
+
 @pytest.mark.parametrize("collision", [False, True], ids=["key-member", "fresh-key"])
 def test_full_family_protects_its_key_member_and_source(conversation_store, collision):
     # A fresh family key does not identify its starter, so archive order must decide.
