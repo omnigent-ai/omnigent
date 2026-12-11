@@ -2398,13 +2398,14 @@ def register_core_routes(
                     initializer = getattr(request.app.state, "runner_session_initializer", None)
                     try:
                         send = _rc.post("/v1/sessions", json=init_body, timeout=10.0)
-                        if initializer is None or not enveloped:
-                            # An id-only fallback isn't a full setup, so it isn't recorded.
-                            await send
-                        else:
+                        # An id-only fallback isn't a full setup, so it isn't recorded.
+                        if initializer is not None and enveloped:
                             # Recorded for the runner's tunnel, so recovering the parent's tree
                             # joins this setup instead of resuming the session's first turn again.
-                            await initializer.record(conv, _rc, send)
+                            send = initializer.record(conv, _rc, send)
+                        # A tunnel-backed runner client ignores httpx timeouts, so the
+                        # deadline is enforced here. A slow init goes on in the runner.
+                        await asyncio.wait_for(send, 10.0)
                     except Exception:  # The notify is best effort: it never fails the create.
                         _logger.warning(
                             "Failed to notify runner about session %s",
