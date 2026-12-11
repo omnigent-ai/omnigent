@@ -1081,8 +1081,12 @@ describe("fetchComparisonFilePatch", () => {
     resetComparisonPatchesForTests();
   });
 
-  function listed(files: ChangedFile[], base: Partial<WorkingCopyBase> = { snapshot }): string {
-    const result = branchPointListingFrom(SESSION, listing(files, base), 0);
+  function listed(
+    files: ChangedFile[],
+    base: Partial<WorkingCopyBase> = { snapshot },
+    workspace = "",
+  ): string {
+    const result = branchPointListingFrom(SESSION, listing(files, base), 0, null, "", workspace);
     if (result?.kind !== "comparison") throw new Error("no comparison");
     return result.comparison.id;
   }
@@ -1235,6 +1239,75 @@ describe("fetchComparisonFilePatch", () => {
     await expect(fetchComparisonFilePatch(SESSION, id, "c.ts", false)).resolves.toBeNull();
     expect(pages).toHaveBeenCalledTimes(2);
     await expect(fetchComparisonFilePatch(SESSION, id, "b.ts", false)).resolves.toBe("diff b\n");
+  });
+
+  it("reads the new workspace's patch after the session's listings are forgotten", async () => {
+    // The same commits and folder in two workspaces, as a session resumed at another root.
+    const workspace = (name: string) =>
+      vi.fn(async () => ({
+        files: [{ path: "file.ts", patch: `diff in ${name}\n` }],
+        nextStartAfter: "",
+      }));
+    const left = workspace("left");
+    serving(left);
+    const before = listed([committed("file.ts")]);
+    await expect(fetchComparisonFilePatch(SESSION, before, "file.ts", false)).resolves.toBe(
+      "diff in left\n",
+    );
+
+    forgetListedComparisons(SESSION);
+    const right = workspace("right");
+    serving(right);
+    const after = listed([committed("file.ts")]);
+    expect(after).toBe(before);
+
+    await expect(fetchComparisonFilePatch(SESSION, after, "file.ts", false)).resolves.toBe(
+      "diff in right\n",
+    );
+    expect(right).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps each workspace's patch apart under the same commits and folder", async () => {
+    // An owner that never saw the move, as a commit's view made after it, lists the new root.
+    serving(async () => ({
+      files: [{ path: "file.ts", patch: "diff in left\n" }],
+      nextStartAfter: "",
+    }));
+    const left = listed([committed("file.ts")], { snapshot }, "host\n/repo/left");
+    await expect(fetchComparisonFilePatch(SESSION, left, "file.ts", false)).resolves.toBe(
+      "diff in left\n",
+    );
+    const right = vi.fn(async () => ({
+      files: [{ path: "file.ts", patch: "diff in right\n" }],
+      nextStartAfter: "",
+    }));
+    serving(right);
+
+    const moved = listed([committed("file.ts")], { snapshot }, "host\n/repo/right");
+
+    await expect(fetchComparisonFilePatch(SESSION, moved, "file.ts", false)).resolves.toBe(
+      "diff in right\n",
+    );
+    expect(right).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops a forgotten workspace's patch read, leaving its waiting files to be read whole", async () => {
+    let signal: AbortSignal | undefined;
+    serving(
+      (_session, _request, readSignal) =>
+        new Promise((_resolve, reject) => {
+          signal = readSignal;
+          readSignal?.addEventListener("abort", () => reject(readSignal.reason));
+        }),
+    );
+    const id = listed([committed("file.ts")]);
+    const waiting = fetchComparisonFilePatch(SESSION, id, "file.ts", false);
+    await vi.waitFor(() => expect(signal).toBeDefined());
+
+    forgetListedComparisons(SESSION);
+
+    expect(signal?.aborted).toBe(true);
+    await expect(waiting).resolves.toBeNull();
   });
 
   it("stops paging once comparison_patch_diffs turns off, and reads afresh once it's back on", async () => {

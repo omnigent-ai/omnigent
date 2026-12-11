@@ -235,6 +235,8 @@ interface ListedComparison {
   files: Map<string, ComparedFile>;
   /** The folder relative to the workspace the files were listed in; empty for the workspace. */
   repository: string;
+  /** The host and root the session's views showed when it was listed; empty when unknown. */
+  workspace: string;
   /** Both sides are commits, so the host can answer the patch between them. */
   patchable: boolean;
 }
@@ -259,11 +261,19 @@ function remember(sessionId: string, id: string, listed: ListedComparison): void
   }
 }
 
-/** Forget a session's listings, as when its workspace moves; its reads then list again. */
+/**
+ * Forget a session's listings and the patches read for them, as when its workspace moves;
+ * its reads then list again. Another workspace can hold the same commits and folder.
+ */
 export function forgetListedComparisons(sessionId: string): void {
   const prefix = JSON.stringify([sessionId]).slice(0, -1) + ",";
   for (const key of [...listedComparisons.keys()]) {
     if (key.startsWith(prefix)) listedComparisons.delete(key);
+  }
+  for (const [key, patch] of [...comparisonPatches]) {
+    if (!key.startsWith(prefix)) continue;
+    patch.controller.abort();
+    comparisonPatches.delete(key);
   }
 }
 
@@ -330,6 +340,7 @@ export function branchPointListingFrom(
   listedAt: number,
   spec: RevisionSpec | null = null,
   repository = "",
+  workspace = "",
 ): BranchPointListing | null {
   const base = response.base;
   if (!base) return null;
@@ -375,6 +386,7 @@ export function branchPointListingFrom(
     headOid: snapshotCommit ?? base.head,
     files,
     repository,
+    workspace,
     // A live working-copy listing's head side is the working tree, not a commit.
     patchable: !(headIsWorkingCopy && !snapshot),
   });
@@ -414,6 +426,7 @@ export async function fetchBranchPointListing(
     signal,
     spec = null,
     repository = "",
+    workspace = "",
     nestedRepositories,
   }: {
     refresh?: boolean;
@@ -421,6 +434,8 @@ export async function fetchBranchPointListing(
     spec?: RevisionSpec | null;
     /** A folder relative to the workspace, such as a worktree; empty lists the workspace. */
     repository?: string;
+    /** The session's host and root as its views report them, which names the listing's patch. */
+    workspace?: string;
     /** How a snapshot holding a nested repository answers; as one entry by default. */
     nestedRepositories?: NestedRepositoryHandling;
   } = {},
@@ -439,7 +454,14 @@ export async function fetchBranchPointListing(
     if (problem) return { kind: "unavailable", problem };
     throw error;
   }
-  const listing = branchPointListingFrom(sessionId, response, Date.now(), spec, repository);
+  const listing = branchPointListingFrom(
+    sessionId,
+    response,
+    Date.now(),
+    spec,
+    repository,
+    workspace,
+  );
   if (!listing) return { kind: "unavailable", problem: { reason: "git_failed", transient: true } };
   return listing;
 }
@@ -698,8 +720,9 @@ class ComparisonPatch {
 
 /**
  * Recent comparisons' patches, newest last, by session, the listing's two commits, its
- * folder and the whitespace setting. A comparison's id can outlive its head commit, as a
- * clean working copy's does when HEAD moves, so the commits name the patch.
+ * workspace and folder, and the whitespace setting. A comparison's id can outlive its head
+ * commit, as a clean working copy's does when HEAD moves, so the commits name the patch; two
+ * workspaces can hold the same commits and folder, so the workspace does too.
  */
 const comparisonPatches = new Map<string, ComparisonPatch>();
 const COMPARISON_PATCH_LIMIT = 4;
@@ -726,8 +749,15 @@ export async function fetchComparisonFilePatch(
   if (!listed?.patchable || !file || textlessReason(file) || !source.readComparisonPatch) {
     return null;
   }
-  const { baseOid, headOid, repository } = listed;
-  const key = JSON.stringify([sessionId, baseOid, headOid, repository, ignoreWhitespace]);
+  const { baseOid, headOid, repository, workspace } = listed;
+  const key = JSON.stringify([
+    sessionId,
+    baseOid,
+    headOid,
+    workspace,
+    repository,
+    ignoreWhitespace,
+  ]);
   let patch = comparisonPatches.get(key);
   if (!patch) {
     const read = source.readComparisonPatch;
