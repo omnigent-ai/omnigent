@@ -16,6 +16,7 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from omnigent.db.db_models import SqlProjectTicket
 from omnigent.errors import OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -683,17 +684,27 @@ def _main_search_mark(project: str, term: str, owner: str | None) -> str:
 
 
 async def test_number_search_continues_an_older_servers_cursor_without_skipping(
-    board: Any,
+    board: Any, db_uri: str
 ) -> None:
     """Guards rolling deploys: an older server's search cursor loses no ticket here."""
     call = board.request
+    # Newest first: ticket 15, then the named ticket 12, then ticket 14.
+    order = (15, 12, 14)
+    ids = {}
     for number in range(1, 16):
-        title = "Work T-12" if number in (12, 14, 15) else f"Filler {number}"
-        assert (await call("POST", title=title))["number"] == number
-    board_order = (await call("GET", "?limit=100"))["data"]
-    matches = [item["id"] for item in board_order if item["title"] == "Work T-12"]
-    first = next(item for item in board_order if item["id"] == matches[0])
-    resume = f"{first['created_at']}:{first['id']}"
+        title = "Work T-12" if number in order else f"Filler {number}"
+        ids[number] = (await call("POST", title=title))["id"]
+    # Pin the newest-first order, so the resume point and what follows are fixed.
+    stamps = {number: 1_700_000_100 - rank for rank, number in enumerate(order)}
+    with sa.create_engine(db_uri).begin() as connection:
+        for number, stamp in stamps.items():
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(SqlProjectTicket.id == ids[number])
+                .values(created_at=stamp)
+            )
+    matches = [ids[number] for number in order]
+    resume = f"{stamps[order[0]]}:{matches[0]}"
     mark = _main_search_mark(board.project, "t-12", ALICE)
     for filtered, cursor in (("", resume), (f"&owner={ALICE}", f"f1.{mark}.{resume}")):
         delivered = [matches[0]]
