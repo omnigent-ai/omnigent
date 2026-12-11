@@ -2103,7 +2103,10 @@ def test_multi_repo_discovery_reads_git_markers_without_blocking(
         (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n")
         (linked_git_dir / "commondir").symlink_to("/dev/zero")
     elif marker == "oversized_link":
-        (entry / ".git").write_text("gitdir: " + "x" * (1 << 20) + "\n")
+        # A valid link once stripped, so only the size cap keeps it from reading as a repository.
+        (linked_git_dir / "objects").mkdir()
+        (linked_git_dir / "refs").mkdir()
+        (entry / ".git").write_text(f"gitdir: {linked_git_dir}\n" + " " * (1 << 20))
     else:
         os.mkfifo(entry / ".git")
     reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
