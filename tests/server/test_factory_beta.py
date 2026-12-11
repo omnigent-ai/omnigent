@@ -56,6 +56,8 @@ def beta_app(
     people: bool = False,
     local_owner: bool = False,
     plane: str = "all",
+    auth_provider: UnifiedAuthProvider | None = None,
+    account_store: Any = None,
 ) -> FastAPI:
     """A server with Factory's stores; *people* signs callers in by header, with permissions."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -69,6 +71,12 @@ def beta_app(
         if local_owner
         else {}
     )
+    if auth_provider is not None:
+        accounts.update(
+            auth_provider=auth_provider,
+            account_store=account_store,
+            permission_store=SqlAlchemyPermissionStore(db_uri),
+        )
     return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
@@ -96,14 +104,28 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
         people: bool = False,
         local_owner: bool = False,
         plane: str = "all",
+        auth_provider: UnifiedAuthProvider | None = None,
+        account_store: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
         app = beta_app(
-            db_uri, tmp_path, features, people=people, local_owner=local_owner, plane=plane
+            db_uri,
+            tmp_path,
+            features,
+            people=people,
+            local_owner=local_owner,
+            plane=plane,
+            auth_provider=auth_provider,
+            account_store=account_store,
         )
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
-            headers={"X-Forwarded-Email": ALICE} if people else {},
+            headers=headers
+            if headers is not None
+            else {"X-Forwarded-Email": ALICE}
+            if people
+            else {},
         )
         opened.append((app, client))
         project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]

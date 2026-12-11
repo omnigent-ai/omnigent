@@ -274,6 +274,21 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
+    @abstractmethod
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+        kinds: Collection[str] | None = None,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
+        """Return live tasks, a raw-page cursor, and examined rows (including deleted).
+
+        A full raw page may have a continuation even when no more rows remain.
+        """
+        ...
+
     def list_inbox_failures(
         self,
         *,

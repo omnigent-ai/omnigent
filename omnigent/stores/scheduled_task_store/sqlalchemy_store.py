@@ -968,6 +968,40 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
 
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+        kinds: Collection[str] | None = None,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
+        """Page physical owner candidates, charging deleted rows to the scan budget."""
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        stmt = select(SqlScheduledTask).where(
+            SqlScheduledTask.workspace_id == current_workspace_id(),
+            SqlScheduledTask.user_id == owner_user_id,
+        )
+        if kinds is not None:
+            stmt = stmt.where(
+                SqlScheduledTask.kind.in_(
+                    sorted(encode_scheduled_task_kind(kind) for kind in kinds)
+                )
+            )
+        if after is not None:
+            stmt = stmt.where(
+                self._cursor_after((SqlScheduledTask.created_at, SqlScheduledTask.id), after)
+            )
+        stmt = stmt.order_by(asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id)).limit(
+            limit
+        )
+        with self._session("list_owner_tasks_page") as session:
+            rows = session.execute(stmt).scalars().all()
+        cursor = (rows[-1].created_at, rows[-1].id) if len(rows) == limit else None
+        deleted = encode_scheduled_task_state("deleted")
+        return [_to_entity(row) for row in rows if row.state != deleted], cursor, len(rows)
+
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
     ) -> tuple[builtins.list[ScheduledTask], str | None]:

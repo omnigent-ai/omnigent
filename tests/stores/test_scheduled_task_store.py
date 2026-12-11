@@ -538,6 +538,36 @@ def test_task_lists_exclude_deleted(store: SqlAlchemyScheduledTaskStore) -> None
     assert store.get(_uid("st_deleted")).state == "deleted"
 
 
+def test_owner_task_pages_are_bounded_and_keep_null_owners(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """Connection summaries can page one owner without reading another owner's tasks."""
+    for index, owner in enumerate((None, None, "other", None, None)):
+        store.create(
+            scheduled_task_id=_uid(f"owner_page_{index}"),
+            name=f"task {index}",
+            prompt="p",
+            rrule="FREQ=MINUTELY",
+            user_id=owner,
+            agent_id=_uid("ag"),
+            timezone="UTC",
+            schedule_anchor=index + 1,
+            state="deleted" if index < 2 else "active",
+        )
+    first, cursor, examined = store.list_owner_page(None, limit=2, kinds=("automation",))
+    assert first == [] and examined == 2
+    assert cursor is not None
+    second, cursor, examined = store.list_owner_page(
+        None, after=cursor, limit=2, kinds=("automation",)
+    )
+    assert [task.name for task in second] == ["task 3", "task 4"] and examined == 2
+    assert cursor is not None
+    last, cursor, examined = store.list_owner_page(
+        None, after=cursor, limit=2, kinds=("automation",)
+    )
+    assert last == [] and cursor is None and examined == 0
+
+
 def test_list_active_all_workspaces_includes_tenant_tasks(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
