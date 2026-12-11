@@ -12856,6 +12856,36 @@ def _latest_message_preview(
     return None
 
 
+def _latest_message_previews(
+    conversation_store: ConversationStore,
+    conversation_ids: list[str],
+) -> dict[str, str | None]:
+    """
+    Return each conversation's :func:`_latest_message_preview`.
+
+    The preview is the newest message that has text and isn't meta, and
+    usually that is the newest message. So read one message per
+    conversation and re-read the newest 10 only for conversations whose
+    newest message yields no preview. The result equals the preview of the
+    newest 10, while most children parse one message instead of ten.
+
+    :param conversation_store: Store to read message items from.
+    :param conversation_ids: Conversations to preview, e.g. a page of
+        child sessions.
+    :returns: Preview text (or ``None``) for every id in *conversation_ids*.
+    """
+    newest = conversation_store.list_latest_message_items_for_conversations(conversation_ids, 1)
+    previews = {cid: _latest_message_preview(items) for cid, items in newest.items()}
+    # No message at all has no older one either; only a newest message without
+    # preview text (meta, or no text blocks) can hide an older one with text.
+    hidden = [cid for cid, items in newest.items() if items and previews[cid] is None]
+    if hidden:
+        older = conversation_store.list_latest_message_items_for_conversations(hidden, 10)
+        for cid, items in older.items():
+            previews[cid] = _latest_message_preview(items)
+    return previews
+
+
 def _child_session_current_task_status_from_cached_status(status: object) -> str | None:
     """
     Map cached session lifecycle status onto child-summary task status.

@@ -331,7 +331,7 @@ from omnigent.server.routes._sessions.helpers import (
     _last_task_error_from_labels,
     _last_task_error_runner_id_from_labels,
     _latest_assistant_text_from_store,
-    _latest_message_preview,
+    _latest_message_previews,
     _launch_runner_on_host,
     _load_agent_spec_for_session,
     _load_model_options,
@@ -15358,15 +15358,7 @@ async def _child_session_summaries_from_conversations(
     if not children:
         return []
     child_ids = [child.id for child in children]
-    message_items_by_child = await asyncio.to_thread(
-        conv_store.list_latest_message_items_for_conversations,
-        child_ids,
-        10,
-    )
-    previews = {
-        child_id: _latest_message_preview(message_items)
-        for child_id, message_items in message_items_by_child.items()
-    }
+    previews = await asyncio.to_thread(_latest_message_previews, conv_store, child_ids)
     return [
         _child_session_summary_from_conversation(
             child,
