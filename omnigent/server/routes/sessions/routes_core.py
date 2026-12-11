@@ -314,6 +314,7 @@ from omnigent.server.session_orchestration import (
     require_orchestration_source,
 )
 from omnigent.server.session_provenance import with_execution_source
+from omnigent.server.session_sharing import drop_disallowed_continuation_grants
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -1050,11 +1051,23 @@ def register_core_routes(
         )
         return {grant.user_id: grant.level for grant in grants}
 
-    async def _copy_session_grants(source_id: str, target_id: str) -> None:
-        """Give *target_id*, a session created with no grants, exactly *source_id*'s."""
+    async def _copy_session_grants(
+        source_id: str, target_id: str, state: Any, workspace: str | None
+    ) -> None:
+        """Give *target_id*, a session created with no grants, *source_id*'s allowed grants.
+
+        :param state: ``app.state``, whose sharing policy each copied grant must pass.
+        :param workspace: The session's working directory, for the sharing mode's checks.
+        """
         if permission_store is None:
             return
-        for user_id, level in (await _list_session_grants(source_id)).items():
+        grants = await asyncio.to_thread(
+            drop_disallowed_continuation_grants,
+            state,
+            await _list_session_grants(source_id),
+            load_workspace=lambda: workspace,
+        )
+        for user_id, level in grants.items():
             await asyncio.to_thread(permission_store.grant, user_id, target_id, level)
 
     async def _release_unreturned_runner_session(session_id: str, routing: Conversation) -> None:
@@ -7310,9 +7323,12 @@ def register_core_routes(
                                 code=ErrorCode.CONFLICT,
                             )
                     # The same conversation continues there, and every live viewer
-                    # of the source is redirected to it, so it shares exactly as
-                    # the source does (no creation default was applied).
-                    await _copy_session_grants(source.id, fork.id)
+                    # of the source is redirected to it, so it shares as the source
+                    # does (no creation default was applied), less any grant the
+                    # sharing policy now refuses.
+                    await _copy_session_grants(
+                        source.id, fork.id, request.app.state, fork.workspace
+                    )
                     # Created with no grants of its own, the fork is the caller's
                     # only through the copy: a source deleted meanwhile had none.
                     try:
