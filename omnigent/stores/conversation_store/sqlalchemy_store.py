@@ -3681,7 +3681,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationItem.conversation_id == conversation_id,
                         SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                     )
-                    .order_by(SqlConversationItem.id)
+                    # Send order, which the pending-input index serves without a sort.
+                    .order_by(SqlConversationItem.position, SqlConversationItem.id)
                     .limit(MAX_PENDING_INPUTS + 1)
                 )
             )
