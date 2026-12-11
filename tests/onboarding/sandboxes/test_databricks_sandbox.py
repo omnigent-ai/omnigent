@@ -397,8 +397,7 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
     api = _FakeApi()
     api.exec_results = [
         _stdout(""),  # pkill any previous host
-        _stdout("/home/u\nhost-waits-for-workspace"),  # $HOME probe + host capability
-        _stdout(""),  # host config write
+        _stdout("/home/u\nhost-waits-for-workspace"),  # config write, $HOME, host capability
         _stdout("launched\n"),  # detached host launch
         _stdout(""),  # git clone
         _stdout(""),  # open the dial gate
@@ -417,10 +416,11 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
 
     assert workspace == "/home/u/workspace/repo"
     commands = [call["body"]["args"][1] for call in api.exec_calls()]
-    gate = api.exec_calls()[3]["body"]["envs"]["OMNIGENT_HOST_DIAL_GATE"]
-    assert "omnigent host --server" in commands[3]
-    assert "git clone" in commands[4]
-    assert commands[5].endswith(f"touch {gate}")
+    gate = api.exec_calls()[2]["body"]["envs"]["OMNIGENT_HOST_DIAL_GATE"]
+    assert "omnigent host --server" in commands[2]
+    assert "git clone" in commands[3]
+    assert commands[4].endswith(f"touch {gate}")
+    assert len(commands) == 5
     assert stages == ["cloning", "starting"]
 
 
