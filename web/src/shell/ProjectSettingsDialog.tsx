@@ -23,28 +23,22 @@ import {
 } from "@/components/ui/select";
 import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
-import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
+import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
-import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
-import { findNativeModelOption } from "@/lib/codexNativeModels";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import {
   factoryRuntimeConfigChanged,
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
-import {
-  isNativeCodingAgent,
-  nativeAgentHasCapability,
-  nativeCodingAgentForAvailableAgent,
-} from "@/lib/nativeCodingAgents";
+import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import {
   clearProjectLaunchDefaults,
@@ -360,34 +354,14 @@ export function ProjectSettingsDialog({
     setModel(stored?.model ?? NONE);
     setEffort(typeof stored?.effort === "string" && stored.effort ? stored.effort : NONE);
   }, [launchAgentGone, stored]);
-  // Model default is offered for harnesses whose create call carries a model
-  // override — the declared modelPicker capability, plus Codex, whose picker
-  // is host-resolved rather than capability-flagged (mirrors the composer's
-  // model_override gate in NewChatDialog).
-  const selectedNativeSpec = nativeCodingAgentForAvailableAgent(selectedAgent);
-  const harnessTakesModel =
-    nativeAgentHasCapability(selectedAgent, "modelPicker") ||
-    selectedNativeSpec?.harness === "codex-native";
   // Live host-resolved model options. The project's default host when set,
   // else the first online host (the composer's auto-pick) — without the
   // fallback a Codex project (no static catalog) could never populate the
   // picker unless a host default was also stored.
   const modelCatalogHostId = browsableHostId ?? onlineHosts[0]?.host_id ?? null;
-  const { data: hostModelOptions } = useHostModelOptions(
-    modelCatalogHostId,
-    selectedNativeSpec?.harness ?? "",
-    harnessTakesModel && modelCatalogHostId !== null,
-  );
-  const modelOptions = useMemo(() => {
-    const live = (hostModelOptions ?? []).map((o) => ({
-      id: o.id,
-      label: o.displayName ?? o.id,
-    }));
-    if (live.length > 0) return live;
-    return selectedNativeSpec?.harness === "claude-native"
-      ? CLAUDE_NATIVE_MODELS.map((m) => ({ id: m.id, label: m.label }))
-      : [];
-  }, [hostModelOptions, selectedNativeSpec]);
+  const choices = useAgentModelChoices(selectedAgent, modelCatalogHostId);
+  const { modelOptions } = choices;
+  const pinned = (value: string) => (value === NONE ? null : value);
   // Keep a stored model the current options don't list as a labeled fallback
   // item, so opening + saving the dialog doesn't silently drop the default.
   const storedModelMissing = model !== NONE && !modelOptions.some((m) => m.id === model);
@@ -398,41 +372,19 @@ export function ProjectSettingsDialog({
   const modelPickerEmpty = modelOptions.length === 0 && model === NONE;
   // Offer the control only for a model-taking harness; when it can only render
   // "No default" it stays visible but disabled with an explanatory hint.
-  const supportsModelDefault = harnessTakesModel;
-  // Mirror the composer's effort ladder (Codex varies per model).
-  const effortLadder = (pinnedModel: string) =>
-    nativeEffortOptions(
-      selectedNativeSpec?.harness,
-      hostModelOptions ?? [],
-      pinnedModel === NONE ? null : pinnedModel,
-    );
-  // Codex ladders are known only once the catalog resolves the model; until then
-  // keep the stored level.
-  const effortLadderKnown = (pinnedModel: string) => {
-    if (selectedNativeSpec?.harness !== "codex-native") return true;
-    const options = hostModelOptions ?? [];
-    const target = pinnedModel === NONE ? options.find((m) => m.isDefault)?.id : pinnedModel;
-    return findNativeModelOption(options, target) !== null;
-  };
-  const effortOptions = supportsModelDefault ? effortLadder(model) : null;
-  const supportsEffortDefault = effortOptions !== null;
-  const effortInLadder = (options: typeof effortOptions, level: string) =>
-    (options ?? []).some((e) => e.value === level);
+  const supportsModelDefault = choices.harnessTakesModel;
   // A stored level a known ladder lacks would never apply, so show and save no default.
-  const effortValue =
-    effort !== NONE && effortLadderKnown(model) && !effortInLadder(effortOptions, effort)
-      ? NONE
-      : effort;
-  const effortDropped = effort !== NONE && effortValue === NONE;
-  const storedEffortMissing = effortValue !== NONE && !effortInLadder(effortOptions, effortValue);
+  const shown = choices.shownEffort(pinned(effort), pinned(model));
+  const effortOptions = shown.options;
+  const supportsEffortDefault = effortOptions !== null;
+  const effortValue = shown.value ?? NONE;
+  const effortDropped = shown.dropped;
+  const storedEffortMissing = shown.missing;
   const effortPickerEmpty = (effortOptions ?? []).length === 0 && effortValue === NONE;
   const selectModel = (next: string) => {
     setModel(next);
     // Keep only the shown level, and only if the new model's ladder can run it.
-    const dropEffort =
-      effortValue === NONE ||
-      (effortLadderKnown(next) && !effortInLadder(effortLadder(next), effortValue));
-    if (dropEffort) setEffort(NONE);
+    if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
   };
   // The host the agent picker's readiness badges check against (its config
   // hints show whether a harness is set up there). Null when no concrete host.
