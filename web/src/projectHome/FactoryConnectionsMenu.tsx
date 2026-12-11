@@ -83,12 +83,12 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             ref={triggerRef}
             size={props.compact ? "icon-sm" : "sm"}
             variant="outline"
-            aria-label={props.compact ? "Connections" : undefined}
+            aria-label="Connections"
           >
             <PlugIcon className="size-4" />
             {!props.compact && "Connections"}
             {!props.owner && connections.data && connections.data.configured_count > 0 && (
-              <span className="rounded bg-muted px-1.5 text-xs">
+              <span aria-hidden className="rounded bg-muted px-1.5 text-xs">
                 {connections.data.configured_count}
                 {connections.data.configured_count_more ? "+" : ""}
               </span>
@@ -210,15 +210,15 @@ function ReaderConnections({
       {SOURCES.map((provider) => {
         const configured = connections.sources.find((source) => source.provider === provider);
         const state = configured?.states.map((value) => value.replaceAll("_", " ")).join(", ");
+        const stateSuffix = state ? ` · ${state}` : "";
+        const summary = configured
+          ? `${configured.automation_count} configured${stateSuffix}`
+          : "Not configured";
         return (
           <div key={provider} className="flex items-start justify-between gap-3 border-t py-2">
             <div>
               <p className="font-medium">{triggerServiceName(provider)}</p>
-              <p className="text-muted-foreground">
-                {configured
-                  ? `${configured.automation_count} configured${state ? ` · ${state}` : ""}`
-                  : "Not configured"}
-              </p>
+              <p className="text-muted-foreground">{summary}</p>
             </div>
           </div>
         );
