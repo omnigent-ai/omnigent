@@ -12704,7 +12704,10 @@ describe("claude-code default permission mode (payload anchor for Auto)", () => 
   });
 });
 describe("account automatic approval default", () => {
-  beforeEach(setupLandingMocks);
+  beforeEach(() => {
+    setupLandingMocks();
+    getCurrentUserIdMock.mockReturnValue("viewer@example.com");
+  });
   afterEach(() => {
     cleanup();
     localStorage.clear();
@@ -12761,10 +12764,46 @@ describe("account automatic approval default", () => {
     );
     mockAutomaticApprovalDefault(true);
     renderLanding(CAPABLE);
+    // Codex has no remembered mode, so its seed shows the setting has loaded.
+    selectAgent("a2");
+    await expectMode("Approve for me");
     selectAgent("a1");
-    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalled());
-
     await expectMode("Plan");
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.terminal_launch_args).toEqual(["--permission-mode", "plan"]);
+  });
+
+  it("doesn't remember a mode the account default seeded", async () => {
+    mockAutomaticApprovalDefault(true);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await expectMode("Auto");
+    await submitAndReadBody();
+    cleanup();
+
+    mockAutomaticApprovalDefault(false);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+
+    await expectMode("Manual");
+  });
+
+  it("leaves the default to the server until the setting loads", async () => {
+    authenticatedFetchMock.mockImplementation((url) =>
+      url === "/v1/settings/automatic-approval"
+        ? new Promise<Response>(() => {})
+        : Promise.resolve({ ok: true, json: async () => ({ id: "conv_new" }) } as Response),
+    );
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await expectMode("Manual");
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.terminal_launch_args).toBeUndefined();
+    expect(body).not.toHaveProperty("automatic_approval");
   });
 
   it("opts out when Manual is picked", async () => {
@@ -12802,9 +12841,8 @@ describe("account automatic approval default", () => {
 
     expect(raw).not.toContain("automatic_approval");
     expect(JSON.parse(raw).terminal_launch_args).toBeUndefined();
-    expect(authenticatedFetchMock).not.toHaveBeenCalledWith(
+    expect(authenticatedFetchMock.mock.calls.map(([url]) => url)).not.toContain(
       "/v1/settings/automatic-approval",
-      expect.anything(),
     );
   });
 

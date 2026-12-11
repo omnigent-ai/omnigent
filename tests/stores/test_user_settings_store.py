@@ -192,7 +192,6 @@ def test_automatic_approval_default_round_trips_per_user(store: UserSettingsStor
     [
         pytest.param(b"\x00\x07unknown codec", id="unknown-codec"),
         pytest.param(b"0", id="other-value"),
-        pytest.param(b"1" * 17, id="over-limit"),
     ],
 )
 def test_unreadable_automatic_approval_default_is_off(

@@ -30,7 +30,7 @@ function settingKey(viewerId: string | null) {
 
 /**
  * The caller's automatic approval default. ``enabled`` is false while loading,
- * on error, and on servers without the setting, so callers keep the harness default.
+ * on error, and on servers without the setting; ``loaded`` says whether it is known.
  */
 export function useAutomaticApprovalDefault() {
   return useAutomaticApprovalDefaultFor(useViewerId());
@@ -43,11 +43,17 @@ export function useAutomaticApprovalDefaultFor(viewerId: string | null) {
   const queryKey = settingKey(viewerId);
   const query = useQuery({
     queryKey,
-    enabled: available,
+    // The setting is per user, so wait for the viewer rather than cache it unowned.
+    enabled: available && viewerId !== null,
     staleTime: 60_000,
     queryFn: async () => readJson(await authenticatedFetch(ROUTE)),
   });
-  return { available, enabled: available && query.data?.enabled === true, query };
+  return {
+    available,
+    loaded: available && query.data !== undefined,
+    enabled: available && query.data?.enabled === true,
+    query,
+  };
 }
 
 /** Turn the caller's automatic approval default on or off. */
@@ -70,5 +76,7 @@ export function useSetAutomaticApprovalDefault() {
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, data);
     },
+    // The PUT may have committed even though its response failed.
+    onError: () => queryClient.invalidateQueries({ queryKey }),
   });
 }

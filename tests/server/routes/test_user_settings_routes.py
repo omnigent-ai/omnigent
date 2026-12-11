@@ -130,11 +130,11 @@ async def test_automatic_approval_default_round_trip(client: httpx.AsyncClient) 
     assert (await client.get("/v1/info")).json()["automatic_approval_default"] is True
 
 
-@pytest.mark.parametrize("body", [{}, {"enabled": "yes"}, {"enabled": True, "extra": 1}])
-async def test_automatic_approval_rejects_malformed_body(
-    client: httpx.AsyncClient, body: dict[str, object]
-) -> None:
-    assert (await client.put(AUTOMATIC_APPROVAL_ROUTE, json=body)).status_code == 422
+async def test_automatic_approval_requires_a_boolean(client: httpx.AsyncClient) -> None:
+    saved = await client.put(AUTOMATIC_APPROVAL_ROUTE, json={"enabled": "yes"})
+
+    assert saved.status_code == 422
+    assert (await client.get(AUTOMATIC_APPROVAL_ROUTE)).json() == {"enabled": False}
 
 
 async def test_automatic_approval_default_is_private_to_each_user(

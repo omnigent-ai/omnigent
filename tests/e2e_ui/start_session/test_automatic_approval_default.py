@@ -18,6 +18,7 @@ import pytest
 from playwright.async_api import Page, async_playwright, expect
 
 from tests._helpers.async_thread import run_in_fresh_loop
+from tests._helpers.polling import poll_until_async
 from tests.e2e_ui.start_session.helpers import select_landing_agent
 from tests.e2e_ui.start_session.test_start_session import (
     _HOST_ID,
@@ -145,8 +146,9 @@ async def _drive_composer(base_url: str, session_id: str) -> None:
             await page.get_by_test_id("new-chat-landing-input").fill("Fix the flaky login test")
             await _hold_for_recording(page, 3_000)
             await _submit(page)
-            assert bodies[-1]["terminal_launch_args"] == _CLAUDE_AUTO_ARGS
-            assert "automatic_approval" not in bodies[-1]
+            await poll_until_async(lambda: len(bodies) == 1)
+            assert bodies[0]["terminal_launch_args"] == _CLAUDE_AUTO_ARGS
+            assert "automatic_approval" not in bodies[0]
             await expect(page).to_have_url(re.compile(f"/c/{session_id}"), timeout=30_000)
             await _hold_for_recording(page, 3_000)
 
@@ -160,8 +162,9 @@ async def _drive_composer(base_url: str, session_id: str) -> None:
             await page.get_by_test_id("new-chat-landing-input").fill("Review the migration plan")
             await _hold_for_recording(page, 3_000)
             await _submit(page)
-            assert bodies[-1].get("terminal_launch_args") is None
-            assert bodies[-1]["automatic_approval"] is False
+            await poll_until_async(lambda: len(bodies) == 2)
+            assert bodies[1].get("terminal_launch_args") is None
+            assert bodies[1]["automatic_approval"] is False
             await expect(page).to_have_url(re.compile(f"/c/{session_id}"), timeout=30_000)
             await _hold_for_recording(page, 3_000)
         finally:

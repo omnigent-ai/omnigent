@@ -12,10 +12,9 @@ import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 /** The account-level switch that starts new sessions in automatic review. */
 export function AutomaticApprovalDefaultControl() {
-  const { available, enabled, query } = useAutomaticApprovalDefault();
+  const { available, loaded, enabled, query } = useAutomaticApprovalDefault();
   const setEnabled = useSetAutomaticApprovalDefault();
   if (!available) return null;
-  const loaded = query.isSuccess;
   return (
     <SettingsItem
       entry={AUTOMATIC_APPROVAL_DEFAULT_ENTRY}
@@ -38,7 +37,7 @@ export function AutomaticApprovalDefaultControl() {
           componentId="settings.general.automatic_approval_default"
         />
       </div>
-      {query.isError && (
+      {query.isError && !loaded && (
         <div className="flex items-center justify-between gap-6 text-ui">
           <span role="alert" className="text-destructive">
             Couldn't load automatic approval.

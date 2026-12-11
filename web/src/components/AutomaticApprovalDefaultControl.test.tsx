@@ -1,3 +1,4 @@
+// Guards the Settings switch for the automatic approval default: save, failure, and retry.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -54,7 +55,8 @@ it("turns the saved default on", async () => {
 
   fireEvent.click(toggle);
 
-  await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(toggle).toHaveAttribute("aria-checked", "true");
   expect(vi.mocked(authenticatedFetch)).toHaveBeenLastCalledWith(
     "/v1/settings/automatic-approval",
     expect.objectContaining({ method: "PUT", body: JSON.stringify({ enabled: true }) }),
@@ -64,7 +66,8 @@ it("turns the saved default on", async () => {
 it("reverts and reports a failed save", async () => {
   vi.mocked(authenticatedFetch)
     .mockResolvedValueOnce(json({ enabled: true }))
-    .mockResolvedValueOnce(json({ error: { message: "nope" } }, 500));
+    .mockResolvedValueOnce(json({ error: { message: "nope" } }, 500))
+    .mockResolvedValueOnce(json({ enabled: true }));
   renderControl();
   const toggle = await screen.findByTestId("automatic-approval-default-toggle");
   await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
@@ -72,6 +75,7 @@ it("reverts and reports a failed save", async () => {
   fireEvent.click(toggle);
 
   await waitFor(() => expect(toast.error).toHaveBeenCalled());
+  await waitFor(() => expect(toggle).toBeEnabled());
   expect(toggle).toHaveAttribute("aria-checked", "true");
 });
 
@@ -86,4 +90,19 @@ it("offers a retry when the setting can't load", async () => {
   const toggle = screen.getByTestId("automatic-approval-default-toggle");
   await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
   expect(toggle).toBeEnabled();
+});
+
+it("stays usable when a later reread fails", async () => {
+  vi.mocked(authenticatedFetch)
+    .mockResolvedValueOnce(json({ enabled: true }))
+    .mockResolvedValueOnce(json({}, 500));
+  renderControl();
+  const toggle = await screen.findByTestId("automatic-approval-default-toggle");
+  await waitFor(() => expect(toggle).toBeEnabled());
+
+  await client.refetchQueries();
+
+  expect(toggle).toBeEnabled();
+  expect(toggle).toHaveAttribute("aria-checked", "true");
+  expect(screen.queryByTestId("automatic-approval-default-retry")).toBeNull();
 });

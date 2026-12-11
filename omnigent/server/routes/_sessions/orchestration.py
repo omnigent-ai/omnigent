@@ -13661,7 +13661,7 @@ async def _automatic_approval_launch_args(
     if body.automatic_approval is False:
         return None
     # Codex's full bypass rides a label rather than launch args.
-    if body.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY):
+    if body.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
         return None
     native_agent = native_coding_agent_for_agent_name(agent.name)
     harness = (

@@ -2597,8 +2597,11 @@ function NewChatLandingContent({
     ? startingAgentStatus === "pending"
     : agentsAreCatalogOnly && !pinnedAgentsResolved;
   const info = useServerInfo();
-  const automaticApprovalCapable = info !== "loading" && info.automatic_approval_default === true;
-  const { enabled: automaticApprovalDefault } = useAutomaticApprovalDefaultFor(cacheUser);
+  const {
+    available: automaticApprovalCapable,
+    loaded: automaticApprovalLoaded,
+    enabled: automaticApprovalDefault,
+  } = useAutomaticApprovalDefaultFor(cacheUser);
   // refetchOnFocus: returning from a terminal `omni setup` must clear the
   // readiness badge even if the live push was missed while the tab was hidden.
   const {
@@ -4902,18 +4905,19 @@ function NewChatLandingContent({
     // harness's mode in place — e.g. codex's "full-access" carried onto
     // OpenCode — and flow into the launch args unchanged. A stale value not in
     // the current list resolves to the default for the same reason.
-    // The account's automatic approval default replaces the harness default, but
-    // not a mode picked this visit or a non-default mode the user remembered.
+
+    // The account's automatic approval default replaces only the harness default.
     const automaticMode =
       automaticApprovalDefault && editedOptions.mode == null
         ? automaticApprovalSeedMode(selectedNativeHarness, stored.mode)
         : null;
-    const resolve = (modes: readonly { value: string }[], dflt: string) =>
-      automaticMode != null && modes.some((m) => m.value === automaticMode)
-        ? automaticMode
-        : stored.mode != null && modes.some((m) => m.value === stored.mode)
-          ? stored.mode
-          : dflt;
+    const resolve = (modes: readonly { value: string }[], dflt: string) => {
+      const offered = (mode: string | null | undefined) =>
+        mode != null && modes.some((m) => m.value === mode);
+      if (offered(automaticMode)) return automaticMode as string;
+      if (offered(stored.mode)) return stored.mode as string;
+      return dflt;
+    };
     // A remembered "route every turn" outranks a remembered concrete model: the
     // two are mutually exclusive, and sending both makes the server treat the
     // session as model-pinned and never route. Read from storage (not state) so
@@ -6667,6 +6671,9 @@ function NewChatLandingContent({
       let data: { id: string };
       // The agent the create ran; a custom agent's id comes back from its create.
       let launchedAgentId = effectiveAgentId;
+      const modePickedThisVisit =
+        selectedNativeHarness != null &&
+        pickedOptionKeysRef.current.get(selectedNativeHarness)?.has("mode") === true;
 
       if (effectiveAgentId === PENDING_AGENT_ID && pendingAgent) {
         // Custom agents upload their bundle with the session. Sibling and managed
@@ -6796,21 +6803,27 @@ function NewChatLandingContent({
         const managedHostId = sandboxSelected ? await managedSandboxHostId(info) : undefined;
         // Permission / approval / cursor mode → CLI flag pair, persisted as
         // terminal_launch_args. Omitted for the default and non-native agents.
-        const terminalLaunchArgs = smartRoutingHarnessSelected
-          ? undefined
-          : agentSupportsPermissionMode && permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
-            ? ["--permission-mode", permissionMode]
-            : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
-              ? (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [])
-              : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
-                ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
-                : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
-                  ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
-                  : agentSupportsDevinPermission &&
-                      devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
-                    ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
-                        ?.args ?? [])
-                    : undefined;
+        const modeLaunchArgs = (): string[] | undefined => {
+          if (smartRoutingHarnessSelected) return undefined;
+          if (
+            agentSupportsPermissionMode &&
+            permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
+          )
+            return ["--permission-mode", permissionMode];
+          if (agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE)
+            return CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [];
+          if (agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE)
+            return CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [];
+          if (agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE)
+            return AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [];
+          if (
+            agentSupportsDevinPermission &&
+            devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
+          )
+            return DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)?.args;
+          return undefined;
+        };
+        const terminalLaunchArgs = modeLaunchArgs();
         const agentShowsModeKnob =
           agentSupportsPermissionMode ||
           agentSupportsApprovalMode ||
@@ -6885,9 +6898,10 @@ function NewChatLandingContent({
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
           terminal_launch_args: terminalLaunchArgs,
-          // Keeping the harness default is a choice the account default mustn't
-          // override. Smart Routing leaves it to the server, after routing.
+          // Keeping the harness default, once the account default is known or the
+          // mode was picked, is a choice it mustn't override. Smart Routing defers.
           ...(automaticApprovalCapable &&
+          (automaticApprovalLoaded || modePickedThisVisit) &&
           !smartRoutingHarnessSelected &&
           terminalLaunchArgs === undefined &&
           agentShowsModeKnob
@@ -7035,6 +7049,21 @@ function NewChatLandingContent({
           smartRoutingEligible: effectiveAgentId !== PENDING_AGENT_ID && smartRoutingEligible,
           costControlMode,
         });
+        // A mode seeded by the account default isn't the user's pick; remembering
+        // it would keep that mode after the account default is turned off.
+        if (
+          launchedOptions?.mode != null &&
+          !modePickedThisVisit &&
+          automaticApprovalDefault &&
+          launchedOptions.mode ===
+            automaticApprovalSeedMode(
+              selectedNativeHarness,
+              readRememberedHarnessOptions(selectedNativeHarness).mode,
+            )
+        ) {
+          const { mode: _seededMode, ...unseeded } = launchedOptions;
+          launchedOptions = unseeded;
+        }
         if (launchedOptions !== null) {
           writeHarnessOption(selectedNativeHarness, launchedOptions);
         }
