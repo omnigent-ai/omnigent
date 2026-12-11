@@ -2,8 +2,9 @@
 // indented like sessions under a project. A pinned row opens its space full screen and keeps the
 // sidebar open. While a space fills the screen, its pinned row (or Space, for one that isn't
 // pinned) is the current item. A pinned row ends with its space session's state, as that
-// session's own row does.
-import { type MouseEvent, useContext } from "react";
+// session's own row does. Many pins scroll inside a capped list, so the sessions below keep their
+// room.
+import { type MouseEvent, useContext, useLayoutEffect, useRef } from "react";
 import { PanelsTopLeftIcon } from "lucide-react";
 
 import { SessionStateBadge } from "@/components/SessionStateBadge";
@@ -30,6 +31,35 @@ import {
   useSpacesEnabled,
   useSpaceShelf,
 } from "./spaceQueries";
+
+/**
+ * The most height the pinned list takes before it scrolls. On the mobile layout, where each row
+ * is at least 44px tall, that is four and a half rows: the cut row shows the list goes on. Wider
+ * layouts take up to 40% of the window.
+ */
+const PINNED_LIST_MAX_HEIGHT = "max-h-[40dvh] max-md:max-h-[198px]";
+
+/** Scrolls the list just enough to show its current row, when it has one out of view. */
+function useCurrentRowInView(currentId: string | null) {
+  const listRef = useRef<HTMLUListElement>(null);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || currentId === null) return;
+    const row = [...list.children].find(
+      (child): child is HTMLElement =>
+        child instanceof HTMLElement && child.dataset.pinId === currentId,
+    );
+    if (!row) return;
+    // The list is positioned, so a row's offset is from the list's own top.
+    const top = row.offsetTop;
+    const bottom = top + row.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight) {
+      list.scrollTop = bottom - list.clientHeight;
+    }
+  }, [currentId]);
+  return listRef;
+}
 
 /** The space filling the screen, in a session's side panel or beside New session, or null. */
 export function useFullScreenSpaceId(): string | null {
@@ -87,7 +117,7 @@ function PinnedSpaceRow({
   const rows = useContext(SidebarDataContext)?.loadedRows;
   const conversation = sessionId === null ? undefined : rows?.find((row) => row.id === sessionId);
   return (
-    <li className="group/pin relative">
+    <li className="group/pin relative" data-pin-id={pin.id}>
       <Button
         asChild
         variant="ghost"
@@ -143,10 +173,11 @@ export function SpaceSidebarNav({
     spaceCoversConversation(state, routeSessionId ?? undefined, urlSpace),
   );
   const openSessionId = chatCovered ? null : routeSessionId;
-  if (!enabled) return null;
   const pinned = shelf.data?.pinned ?? [];
   const isCurrent = (pinId: string) =>
     rebasePath(spaceBoardPath(pinId)) === pathname || fullScreenId === pinId;
+  const listRef = useCurrentRowInView(pinned.find((pin) => isCurrent(pin.id))?.id ?? null);
+  if (!enabled) return null;
   const spaceCurrent =
     (active || fullScreenId !== null) && pinned.every((pin) => !isCurrent(pin.id));
   return (
@@ -161,7 +192,14 @@ export function SpaceSidebarNav({
         testId="spaces-nav"
       />
       {pinned.length > 0 && (
-        <ul className="m-0 flex list-none flex-col p-0" aria-label="Pinned spaces">
+        <ul
+          ref={listRef}
+          className={cn(
+            "relative m-0 flex shrink-0 list-none flex-col overflow-x-hidden overflow-y-auto overscroll-contain p-0",
+            PINNED_LIST_MAX_HEIGHT,
+          )}
+          aria-label="Pinned spaces"
+        >
           {pinned.map((pin) => (
             <PinnedSpaceRow
               key={pin.id}

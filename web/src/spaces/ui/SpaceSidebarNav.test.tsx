@@ -56,6 +56,69 @@ describe("Space in the sidebar", () => {
     expect(location).toHaveAttribute("data-state", JSON.stringify({ keepSidebar: true }));
   });
 
+  describe("many pinned spaces", () => {
+    const pins = Array.from({ length: 10 }, (_, index) => ({
+      id: `pin-${index}`,
+      name: `Space ${index}`,
+    }));
+    // jsdom lays nothing out: each row is 44px tall, and the list shows three and a half rows.
+    const ROW = 44;
+    const VISIBLE = ROW * 3.5;
+    const layout = {
+      offsetTop(this: HTMLElement) {
+        if (this.tagName !== "LI" || !this.parentElement) return 0;
+        return [...this.parentElement.children].indexOf(this) * ROW;
+      },
+      offsetHeight(this: HTMLElement) {
+        return this.tagName === "LI" ? ROW : 0;
+      },
+      clientHeight(this: HTMLElement) {
+        return this.tagName === "UL" ? VISIBLE : 0;
+      },
+    };
+    beforeEach(() => {
+      for (const [name, get] of Object.entries(layout)) {
+        vi.spyOn(HTMLElement.prototype, name as keyof typeof layout, "get").mockImplementation(
+          get as never,
+        );
+      }
+      vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: pins, hasOwned: true });
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it("scroll inside a list of capped height, so the sessions below keep their room", async () => {
+      renderWithSpaces(<SpaceSidebarNav active={false} />);
+      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      expect(within(pinned).getAllByRole("link")).toHaveLength(10);
+      expect(pinned).toHaveClass("overflow-y-auto", "max-md:max-h-[198px]", "max-h-[40dvh]");
+      // Nothing is current: the list stays at its top.
+      expect(pinned.scrollTop).toBe(0);
+    });
+
+    it("scroll the open space's row into view", async () => {
+      renderWithSpaces(<SpaceSidebarNav active />, { path: "/space/pin-8" });
+      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      expect(within(pinned).getByRole("link", { name: "Space 8" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      // The ninth row's bottom edge sits at the list's bottom edge.
+      expect(pinned.scrollTop).toBe(ROW * 9 - VISIBLE);
+    });
+
+    it("leave the list where it is when the open space's row is already in view", async () => {
+      renderWithSpaces(<SpaceSidebarNav active />, { path: "/space/pin-1" });
+      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      await waitFor(() =>
+        expect(within(pinned).getByRole("link", { name: "Space 1" })).toHaveAttribute(
+          "aria-current",
+          "page",
+        ),
+      );
+      expect(pinned.scrollTop).toBe(0);
+    });
+  });
+
   it("marks Space active on its pages", () => {
     vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: false });
     renderWithSpaces(<SpaceSidebarNav active />, { path: "/space" });
