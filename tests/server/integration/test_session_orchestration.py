@@ -74,6 +74,7 @@ pytestmark = pytest.mark.asyncio
         ("manager", "immediate", "lead-to-role", "claude-sdk", "forwarded"),
         ("manager", "queued", "lead-to-role", "claude-sdk", "forwarded"),
         ("manager", "queued", "lead-to-role", "codex-native", "forwarded"),
+        ("manager", "queued", "lead-to-role", "claude-native", "forwarded"),
         ("manager", "queued", "lead-to-role", "claude-sdk", "destination-read"),
         ("manager", "immediate", "lead-to-role", "claude-sdk", "immutable"),
         ("manager", "queued", "lead-to-role", "claude-sdk", "immutable"),
@@ -303,6 +304,136 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
                 )
             assert not any("conversation_labels" in statement for statement in statements)
             assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
+    finally:
+        await session_inputs(app).shutdown()
+
+
+@pytest.mark.parametrize(
+    "creator",
+    ["capped-lead", "forwarded-lead", "capped-lead-factory-off", "uncapped-lead", "person"],
+)
+async def test_a_session_a_capped_lead_creates_starts_with_its_cap(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    creator,
+):
+    """A helper a capped Lead creates is capped too; an uncapped Lead's or a person's is not."""
+    from omnigent.server.factory_turn_cap import reserve_input
+    from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import _call, _with_tools
+
+    # The Lead stays private: a project-shared session can't launch independent sessions.
+    client, lead_id, _role_id, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, shared=False
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    lead = store.get_conversation(lead_id)
+    if creator in ("capped-lead", "capped-lead-factory-off"):
+        store.set_labels(lead_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    if creator == "forwarded-lead":
+        # A capped input the Lead is still handling, as a forwarded Slack turn leaves it.
+        reserve_input(store, lead_id, "b" * 32, LEVEL_EDIT)
+    if creator == "capped-lead-factory-off":
+        monkeypatch.setattr(app.state.factory, "enabled_for", lambda _user: False)
+    _with_tools(client, db_uri)
+    _stub_late_runner_bind(monkeypatch)
+    app.state.startup_inputs = ManagedStartupInputs(
+        SqlAlchemyConversationStore(db_uri), app.state.host_registry
+    )
+    app.state.sandbox_config = parse_sandbox_config(
+        {"server_url": "https://managed-test.example.com", "providers": [{"provider": "modal"}]}
+    )
+
+    async def launch(**_kwargs):
+        return None
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    headers = HEADERS if creator == "person" else lead_headers
+    body = {
+        "agent_id": lead.agent_id,
+        "host_type": "managed",
+        "workspace": "https://github.example.com/acme/board",
+        "initial_input": _message("Review this change"),
+    }
+    if creator == "person":
+        body["project_id"] = lead.project_id
+    created = await client.post("/v1/sessions", headers=headers, json=body)
+    assert created.status_code == 201, created.text
+    helper_id = created.json()["id"]
+    cap = store.get_labels(helper_id, (TURN_LEVEL_CAP_LABEL,)).get(TURN_LEVEL_CAP_LABEL)
+    capped = creator in ("capped-lead", "forwarded-lead")
+    assert cap == (str(LEVEL_EDIT) if capped else None)
+    if creator == "capped-lead-factory-off":
+        # Factory is off for the owner, so its tools are unavailable to the helper.
+        return
+    helper_headers = {
+        **HEADERS,
+        **_bind_runner(db_uri, helper_id),
+        ORCHESTRATION_SOURCE_HEADER: helper_id,
+    }
+    # A Manager operation: a capped helper is held to its Editor cap; the others act as the owner.
+    failed, output = await _call(
+        client, helper_headers, "identity_create", name=f"Writer {uuid4().hex[:8]}"
+    )
+    assert failed is capped, output
+    if failed:
+        assert "needs Manager access" in output
+
+
+async def test_a_capped_message_left_waiting_is_refused_when_caps_are_switched_off(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+):
+    """A capped input queued before the forwarded-caps switch turns off fails at claim."""
+    from omnigent.server.factory_turn_cap import reserve_input
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.startup_inputs import session_inputs
+
+    client, source_id, target_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    store.set_labels(source_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    reserve_input(store, source_id, "a" * 32, LEVEL_EDIT)
+    captured = _stub_late_runner_bind(monkeypatch)
+    try:
+        queued = await client.post(
+            f"/v1/sessions/{target_id}/events",
+            headers=headers,
+            json={
+                "type": "session_message",
+                "created_by": "alice@example.com",
+                "data": {"message": "Please approve this change"},
+            },
+        )
+        assert queued.status_code == 202, queued.text
+        [pending] = store.list_pending_inputs(target_id)
+        assert pending.data.startup_options.factory_level_cap == LEVEL_EDIT
+        app.state.factory_forwarded_caps_enabled = lambda: False
+        store.set_labels(target_id, {"omnigent.startup": "ready"})
+        _bind_runner(db_uri, target_id)
+        await session_inputs(app)._deliver(app, target_id, pending)
+        assert "body" not in captured
+        [refused] = store.list_pending_inputs(target_id)
+        assert refused.status == "failed"
+        failures = [
+            item.data.message
+            for item in store.list_items(target_id, limit=100).data
+            if item.type == "error"
+        ]
+        assert any(
+            "The message is saved but could not be delivered. The source session's cap cannot be "
+            "preserved" in message
+            for message in failures
+        ), failures
     finally:
         await session_inputs(app).shutdown()
 
