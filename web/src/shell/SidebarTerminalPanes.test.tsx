@@ -63,13 +63,15 @@ vi.mock("./useFloatingPanes", async (importOriginal) => ({
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => ({}) }));
 vi.mock("@/lib/capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
-  isFeatureEnabled: () => true,
+  // Every release feature but spaces, whose tabs this suite doesn't cover.
+  isFeatureEnabled: (_info: unknown, key: string) => key !== "spaces",
 }));
 // Each pane's terminal, reporting what the sidebar asks of it.
 vi.mock("./TerminalPaneSurface", () => ({
   TerminalPaneSurface: ({
     terminal,
     active,
+    shown,
     focusOnConnect,
     focusRequest,
   }: TerminalPaneSurfaceProps) => {
@@ -84,6 +86,7 @@ vi.mock("./TerminalPaneSurface", () => ({
       <div
         data-testid={`terminal-${terminal.id}`}
         data-active={String(active)}
+        data-shown={String(shown ?? active)}
         data-focus-request={focusRequest ?? ""}
       >
         <div {...{ [TERMINAL_SURFACE_ATTRIBUTE]: "" }}>
@@ -116,6 +119,8 @@ function Sidebar({
   mainSplitsShown = true,
   readOnly = false,
   autoFocusKey = null,
+  floatingCards = false,
+  onCardsChange,
 }: {
   conversationId: string;
   shownKey: string | null;
@@ -123,6 +128,8 @@ function Sidebar({
   mainSplitsShown?: boolean;
   readOnly?: boolean;
   autoFocusKey?: string | null;
+  floatingCards?: boolean;
+  onCardsChange?: (carded: boolean) => void;
 }) {
   const mainSplitMembers = useMainSplitMembers(conversationId, mainSplitsShown);
   return (
@@ -134,6 +141,8 @@ function Sidebar({
       visible
       autoFocusKey={autoFocusKey}
       mainSplitMembers={mainSplitMembers}
+      floatingCards={floatingCards}
+      onCardsChange={onCardsChange}
     />
   );
 }
@@ -158,19 +167,16 @@ afterEach(() => {
 });
 
 describe("SidebarTerminalPanes", () => {
-  it.each([
-    { floating: false, target: true },
-    { floating: true, target: false },
-  ])(
-    "takes a tab dragged over its split only without floating panes ($floating)",
-    async ({ floating, target }) => {
+  it.each([false, true])(
+    "leaves a tab dragged over the panes to the main view's split (floating panes: %s)",
+    async (floating) => {
       floatingPanes.shown = floating;
       const id = nextSession();
       updateTerminalGroups(id, () => [PAIR]);
       const { container } = render(<Sidebar conversationId={id} shownKey="terminal:a" />);
       await screen.findByTestId("terminal-a");
-      // With floating panes the main view's split takes the tab, so the sidebar's never claims it.
-      expect(container.querySelector(`[data-split-panes="${id}"]`) !== null).toBe(target);
+      // A dropped tab opens in the main view's split, so only that split measures and previews it.
+      expect(container.querySelector(`[data-split-panes="${id}"]`)).toBeNull();
     },
   );
 
@@ -227,6 +233,8 @@ describe("SidebarTerminalPanes", () => {
     );
     expect((await screen.findByTestId("terminal-a")).dataset.active).toBe("true");
     expect(screen.getByTestId("terminal-b").dataset.active).toBe("false");
+    // Mounted but not selected: off screen, so it takes no drop.
+    expect(screen.getByTestId("terminal-b").dataset.shown).toBe("false");
 
     rerender(<Sidebar conversationId={id} shownKey="terminal:b" mountedKeys={["terminal:a"]} />);
     expect(screen.getByTestId("terminal-a").dataset.active).toBe("false");
@@ -240,6 +248,8 @@ describe("SidebarTerminalPanes", () => {
     render(<Sidebar conversationId={id} shownKey="terminal:a" />);
     expect((await screen.findByTestId("terminal-a")).dataset.active).toBe("true");
     expect(screen.getByTestId("terminal-b").dataset.active).toBe("false");
+    // The split's other pane is on screen without the keyboard, so a drop on it is for it.
+    expect(screen.getByTestId("terminal-b").dataset.shown).toBe("true");
     expect(readTerminalGroups(id)[0].split.focusedKey).toBe("terminal:a");
   });
 
@@ -519,7 +529,7 @@ describe("SidebarTerminalPanes", () => {
       expect(paneOf("b").style.width).toBe("100%");
       expect(paneOf("a").dataset.paneHidden).toBe("");
       expect(paneOf("a").style.width).toBe("50%");
-      expect(screen.getByRole("button", { name: "Restore Panes" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Restore panes" })).toBeInTheDocument();
       expect(lifecycle.unmounted).toEqual([]);
     });
 
@@ -529,14 +539,61 @@ describe("SidebarTerminalPanes", () => {
       render(<Sidebar conversationId={id} shownKey="terminal:b" />);
       await screen.findByTestId("terminal-a");
       zoomFrom("b");
-      const restore = screen.getByRole("button", { name: "Restore Panes" });
+      const restore = screen.getByRole("button", { name: "Restore panes" });
       act(() => restore.focus());
       fireEvent.click(restore);
 
-      expect(screen.queryByRole("button", { name: "Restore Panes" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Restore panes" })).toBeNull();
       expect(paneOf("a").dataset.paneHidden).toBeUndefined();
       expect(screen.getByTestId("terminal-b").dataset.focusRequest).not.toBe("");
       act(() => settleTerminalFocus(id, "rail"));
     });
+  });
+
+  it.each([
+    { name: "a split the host floats", floating: true, host: true, split: true, cards: true },
+    {
+      name: "a lone shell the host floats",
+      floating: true,
+      host: true,
+      split: false,
+      cards: false,
+    },
+    {
+      name: "a split in a host that keeps flush panes, such as a grid's",
+      floating: true,
+      host: false,
+      split: true,
+      cards: false,
+    },
+    {
+      name: "a split without floating panes shown",
+      floating: false,
+      host: false,
+      split: true,
+      cards: false,
+    },
+  ])("draws panes as floating cards only for $name", async ({ floating, host, split, cards }) => {
+    floatingPanes.shown = floating;
+    const id = nextSession();
+    if (split) updateTerminalGroups(id, () => [PAIR]);
+    const onCardsChange = vi.fn();
+    const { container, unmount } = render(
+      <Sidebar
+        conversationId={id}
+        shownKey="terminal:a"
+        floatingCards={host}
+        onCardsChange={onCardsChange}
+      />,
+    );
+
+    const terminal = await screen.findByTestId("terminal-a");
+    // A split's panes float as rounded cards on the backdrop; a lone shell stays flush.
+    expect(terminal.closest(".rounded-lg") !== null).toBe(cards);
+    expect(container.querySelector("[data-pane-cards]") !== null).toBe(cards);
+    // The host hears it, so it drops its own card around them, and hears the end on unmount.
+    expect(onCardsChange).toHaveBeenLastCalledWith(cards);
+    unmount();
+    expect(onCardsChange).toHaveBeenLastCalledWith(false);
   });
 });

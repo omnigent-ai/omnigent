@@ -157,6 +157,7 @@ def startup_failure_stage(error_code: str | None) -> str | None:
         "sandbox_registration_timeout": "sandbox_registration",
         "runner_start_failed": "runner_start",
         "launch_failed": "launch_or_dispatch",
+        "rate_limited": "runner_start",
         "startup_expired": "recovery_unknown",
     }.get(error_code or "")
 
@@ -180,6 +181,7 @@ def log_task_created(
         "github",
         "linear",
         "pagerduty",
+        "google_calendar",
         "follow-up-monitor",
         "pr-sweep",
         "news-digest",

@@ -12,6 +12,7 @@ import {
   Link2Icon,
   type LucideIcon,
   SquareCodeIcon,
+  Share2Icon,
   SquarePlusIcon,
 } from "lucide-react";
 import { CursorIcon } from "@/components/icons/CursorIcon";
@@ -27,6 +28,7 @@ export const FILE_COMMAND_ICONS: Record<FileCommandId, LucideIcon> = {
   "copy-relative-path": ClipboardCopyIcon,
   "copy-previous-path": HistoryIcon,
   "copy-link": Link2Icon,
+  share: Share2Icon,
   reveal: FolderOpenIcon,
   "open-in-vscode": SquareCodeIcon,
   "open-in-cursor": SquareCodeIcon,

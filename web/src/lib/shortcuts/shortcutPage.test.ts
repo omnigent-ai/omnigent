@@ -24,14 +24,16 @@ const CONTEXT_FLAGS = Object.keys({
   submitWithModEnter: true,
   preventsKeyboardSubmit: true,
   alwaysSteer: true,
+  quickPick: true,
   contentSearch: true,
   grids: true,
   splitTerminal: true,
+  panesView: true,
   siblingSessions: true,
   desktopCommands: true,
 } satisfies Record<keyof ShortcutPageContext, true>) as (keyof ShortcutPageContext)[];
 
-/** Every combination of the context flags: 2^11 contexts. */
+/** Every combination of the context flags: 2^13 contexts. */
 function everyContext(): ShortcutPageContext[] {
   return Array.from({ length: 1 << CONTEXT_FLAGS.length }, (_, bits) =>
     Object.fromEntries(CONTEXT_FLAGS.map((flag, index) => [flag, (bits & (1 << index)) !== 0])),
@@ -109,7 +111,7 @@ describe("shortcutPageGroups against the recorded rows", () => {
     { platform: "other platforms", mac: false },
   ])("lists exactly the recorded rows in every context on $platform", ({ mac }) => {
     const pages = everyPage(mac);
-    expect(pages).toHaveLength(2048);
+    expect(pages).toHaveLength(8192);
     // One assertion per kind of failure: per-context expects dominate the run time.
     const missingKeys = new Set<string>();
     const differing = pages.flatMap(({ context, groups }) => {
@@ -134,9 +136,11 @@ const BROWSER_TAB: ShortcutPageContext = {
   submitWithModEnter: false,
   preventsKeyboardSubmit: false,
   alwaysSteer: false,
+  quickPick: false,
   contentSearch: false,
   grids: false,
   splitTerminal: false,
+  panesView: false,
   siblingSessions: false,
   desktopCommands: false,
 };
@@ -158,6 +162,21 @@ describe("shortcutPageGroups", () => {
     expect(
       shortcutPageGroups({ ...BROWSER_TAB, grids: true }).map((group) => group.title),
     ).toContain("Panes");
+  });
+
+  it("lists Next and Previous session instead of the recent switcher with quick_pick_palette on", () => {
+    const desktop = { ...BROWSER_TAB, native: true, electron: true };
+    expect(labelsIn(desktop, "Navigation")).toContain("Switch recent sessions");
+    expect(labelsIn({ ...desktop, quickPick: true }, "Navigation")).toEqual(
+      expect.arrayContaining(["Next session", "Previous session"]),
+    );
+    expect(labelsIn({ ...desktop, quickPick: true }, "Navigation")).not.toContain(
+      "Switch recent sessions",
+    );
+    // A browser tab keeps Ctrl+Tab, so the page lists neither there.
+    expect(labelsIn({ ...BROWSER_TAB, quickPick: true }, "Navigation")).not.toContain(
+      "Next session",
+    );
   });
 
   it("adds desktop menu rows only when the shell hands commands to the page", () => {
@@ -195,7 +214,7 @@ describe("shortcutPageGroups", () => {
 describe("rows the registry binds", () => {
   it("are every row, each under its binding's group with its label here", () => {
     const titles = new Map(SHORTCUT_GROUPS.map((group) => [group.id, group.title]));
-    // One assertion at the end: per-row expects across 4,096 contexts dominate the run time.
+    // One assertion at the end: per-row expects across 8,192 contexts dominate the run time.
     const mismatches = new Set<string>();
     for (const { context, groups } of everyPage(true)) {
       for (const group of groups) {

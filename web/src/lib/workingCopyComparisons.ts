@@ -50,11 +50,18 @@ export function watchWorkspaceGitRoute(
     current?.abort();
     const controller = new AbortController();
     current = controller;
-    workspaceSidebarSource()
+    const source = workspaceSidebarSource();
+    source
       .servesGitComparisons(sessionId, controller.signal)
+      .then(async (served) => {
+        const snapshots =
+          served && (await source.servesWorkingCopySnapshots(sessionId, controller.signal));
+        return { served, snapshots };
+      })
       .then(
-        (served) => {
-          if (current === controller) onRoute({ state: served ? "served" : "unserved" });
+        ({ served, snapshots }) => {
+          if (current !== controller) return;
+          onRoute(served ? { state: "served", snapshots } : { state: "unserved" });
         },
         (error: unknown) => {
           if (current !== controller || controller.signal.aborted) return;

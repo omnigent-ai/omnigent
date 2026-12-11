@@ -37,6 +37,7 @@ from omnigent.inner.datamodel import (
 )
 from omnigent.inner.git_ssh_policy import parse_git_ssh_bindings as _parse_git_ssh
 from omnigent.inner.sandbox import containment_prefix
+from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     MEMORY_TOOL_NAMES,
@@ -308,12 +309,9 @@ def parse(root: Path, *, expand_env: bool = True) -> AgentSpec:
     # ``false`` / ``no``) consistently.
     async_enabled = bool(raw.get("async", True))
     # Top-level ``timers:`` flag gates the LLM-callable timer
-    # builtins (``sys_timer_set``, ``sys_timer_cancel``).
-    # Defaults to False to match
-    # ``omnigent/inner/datamodel.py::AgentDef.timers`` — agents
-    # opt into the timer surface explicitly. See step 10 of the
-    # harness contract migration.
-    timers = bool(raw.get("timers", False))
+    # builtins (``sys_timer_set``, ``sys_timer_cancel``). On unless
+    # the agent sets ``timers: false``, like ``AgentDef.timers``.
+    timers = bool(raw.get("timers", True))
     # Top-level ``spawn:`` flag grants spawning OUTSIDE any declared
     # sub-agent list: ``sys_session_create`` (existing agents by id,
     # or custom bundles via config_path) plus send/close to drive the
@@ -533,6 +531,9 @@ def _parse_tools_config(
 
 
 _TOOL_GROUP_NAMES: frozenset[str] = frozenset(ToolGroupsConfig.__dataclass_fields__)
+# Groups a release removed (``gadgets`` was renamed to ``spaces``); leftover keys
+# are ignored with a warning so old specs keep loading and never enable anything.
+_RETIRED_TOOL_GROUPS = frozenset({"gadgets"})
 
 
 def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
@@ -555,6 +556,9 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
     :raises OmnigentError: If *raw* is not a mapping, names an unknown
         group, maps a group to a non-boolean, or disables
         ``agent_discovery`` while a tool that needs it stays enabled.
+
+    A retired group key (see :data:`_RETIRED_TOOL_GROUPS`) is accepted and
+    ignored with a warning, without changing the group it was renamed to.
     """
     if raw is None:
         return ToolGroupsConfig()
@@ -563,7 +567,11 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
             f"tool_groups must be a YAML mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
-    unknown = sorted(str(key) for key in raw if str(key) not in _TOOL_GROUP_NAMES)
+    unknown = sorted(
+        str(key)
+        for key in raw
+        if str(key) not in _TOOL_GROUP_NAMES and str(key) not in _RETIRED_TOOL_GROUPS
+    )
     if unknown:
         raise OmnigentError(
             f"tool_groups: unknown group(s) {unknown}; "
@@ -572,6 +580,9 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
         )
     enabled: dict[str, bool] = {}
     for name, value in raw.items():
+        if str(name) in _RETIRED_TOOL_GROUPS:
+            _log.warning("tool_groups.%s has been retired; ignoring it", name)
+            continue
         if not isinstance(value, bool):
             raise OmnigentError(
                 f"tool_groups.{name} must be a boolean, got {type(value).__name__}",
@@ -1228,6 +1239,12 @@ def _parse_os_env_sandbox(
             f"os_env.sandbox must be a YAML mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.inner.datamodel import parse_docker_build
+
+    try:
+        docker_build = parse_docker_build(raw.get("docker_build", False))
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     read_paths_raw = raw.get("read_paths")
     write_paths_raw = raw.get("write_paths")
     write_files_raw = raw.get("write_files")
@@ -1317,6 +1334,7 @@ def _parse_os_env_sandbox(
         )
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=docker_build,
         read_paths=[str(p) for p in read_paths_raw] if read_paths_raw is not None else None,
         write_paths=parsed_write_paths,
         write_files=[str(p) for p in write_files_raw] if write_files_raw is not None else None,
@@ -3690,6 +3708,7 @@ def _parse_label_defs(
             f"guardrails.labels: must be a mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    reject_level_cap_labels(str(key) for key in raw)
     defs: dict[str, LabelDef] = {}
     for key, entry in raw.items():
         defs[str(key)] = _parse_single_label_def(str(key), entry)

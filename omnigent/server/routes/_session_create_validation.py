@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
 from omnigent.models.model_override import validate_model_override
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
@@ -27,15 +28,40 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
+if TYPE_CHECKING:
+    from omnigent.entities import Conversation
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.spec import AgentSpec
+
 _logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class ProjectCreateResolution:
-    """Project-aware request values after defaulting."""
+    """Project-aware request values after defaulting.
+
+    :param project_identity_active_session_id: The identity's active session when it
+        was read, for binding the new session only if no other start bound one since.
+    """
 
     body: Any
     project_id: str | None = None
+    project_identity_id: str | None = None
+    project_identity_active_session_id: str | None = None
+
+
+class IdentitySessionTaken(OmnigentError):
+    """Another start of the same identity bound its session first.
+
+    :param winner_id: The session now working as the identity.
+    """
+
+    def __init__(self, winner_id: str) -> None:
+        super().__init__(
+            f"Another start of this identity won; its session is {winner_id}",
+            code=ErrorCode.CONFLICT,
+        )
+        self.winner_id = winner_id
 
 
 def server_sandbox_providers(request: Any) -> tuple[str, ...]:
@@ -54,6 +80,9 @@ async def resolve_project_session_create(
     user_id: str | None,
     project_store: ProjectStore | None,
     launchable_sandbox_providers: Collection[str] = (),
+    factory: FactoryRuntime | None = None,
+    source_session_id: str | None = None,
+    from_agent: bool = False,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -62,10 +91,17 @@ async def resolve_project_session_create(
     hint.  Unknown and foreign projects deliberately share one 404 response.
     A saved sandbox provider is inherited only when it is in
     ``launchable_sandbox_providers``; an unconfigured one is ignored.
+
+    With *factory* given and Factory on for the project owner, a requested
+    ``project_identity_id`` layers that identity's overrides between the request
+    and the project's defaults. Elsewhere the field is ignored, as before.
+    *source_session_id* (the verified agent session a server route starts an
+    identity's session for) and *from_agent* (whether a runner sent the request)
+    decide which identities it may start.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
-    if "project_id" not in fields_set or project_id is None:
+    if project_id is None:
         if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
         return ProjectCreateResolution(body=body)
@@ -78,6 +114,12 @@ async def resolve_project_session_create(
     if project is None:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
+    if "project_id" not in fields_set:
+        # Scope-derived filing must not opt into saved launch defaults.
+        if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
+            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+        return ProjectCreateResolution(body=body, project_id=project_id)
+
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
     config = {} if getattr(body, "sibling_source_id", None) else project.config
     # A child runs on its parent's host, so the project's new-target defaults don't apply.
@@ -86,11 +128,41 @@ async def resolve_project_session_create(
         and getattr(body, "parent_session_id", None) is None
     )
     repository = _saved_managed_repository(config) if managed else None
-    updates: dict[str, Any] = {}
+    identity_id = getattr(body, "project_identity_id", None)
+    identity_updates: dict[str, Any] = {}
+    identity_active: str | None = None
+    if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
+        if getattr(body, "parent_session_id", None) is not None:
+            raise OmnigentError(
+                "An identity session cannot have a parent session", code=ErrorCode.INVALID_INPUT
+            )
+        start = await asyncio.to_thread(
+            factory.identity_session_fields,
+            project,
+            identity_id,
+            explicit=fields_set,
+            source_session_id=source_session_id,
+            from_agent=from_agent,
+            managed=managed,
+        )
+        identity_id, identity_updates = start.identity_id, start.fields
+        identity_active = start.active_session_id
+        from omnigent.factory.role_launch import require_role_launch_flags
+
+        require_role_launch_flags(project.config.get("terminal_launch_args"))
+        require_role_launch_flags(getattr(body, "terminal_launch_args", None))
+    else:
+        identity_id = None
+    updates: dict[str, Any] = dict(identity_updates)
     for field in ("agent_id", "workspace", "git"):
         if repository is not None and field in ("workspace", "git"):
             continue
-        if field not in fields_set and field in config and field in body.__class__.model_fields:
+        if (
+            field not in fields_set
+            and field not in updates
+            and field in config
+            and field in body.__class__.model_fields
+        ):
             updates[field] = config[field]
     if repository is not None and not {"workspace", "workspaces"} & fields_set:
         updates["workspaces"] = [repository]
@@ -128,7 +200,109 @@ async def resolve_project_session_create(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    return ProjectCreateResolution(body=resolved, project_id=project_id)
+    return ProjectCreateResolution(
+        body=resolved,
+        project_id=project_id,
+        project_identity_id=identity_id,
+        project_identity_active_session_id=identity_active,
+    )
+
+
+async def authorize_role_continuation(
+    request: Any,
+    body: Any,
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> Conversation | None:
+    """Resolve a copied native snapshot against its owned, stored predecessor.
+
+    The copied labels that the server writes itself, such as the identity and the
+    level cap, must match the source's, and are then dropped from *body*.
+    """
+    from omnigent.factory.role_launch import (
+        ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+        role_requires_approval,
+    )
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+        token_bound_runner_id,
+    )
+    from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+    from omnigent.server.session_orchestration import require_owned_session
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+
+    source_id = body.labels.pop(ROLE_CONTINUATION_SOURCE_LABEL_KEY, None)
+    if source_id is None:
+        return None
+    if permission_store is not None and user_id is not None:
+        source = await asyncio.to_thread(
+            require_owned_session, source_id, user_id, conversation_store, permission_store
+        )
+    else:
+        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+    from omnigent.server.session_level_cap import has_level_cap
+
+    if source is None or not (
+        role_requires_approval(source.labels) or has_level_cap(source.labels)
+    ):
+        raise OmnigentError("Role continuation source is unavailable", code=ErrorCode.NOT_FOUND)
+    token = request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+    if ORCHESTRATION_SOURCE_HEADER in request.headers or (
+        token is not None
+        and (not source.runner_id or token_bound_runner_id(token) != source.runner_id)
+    ):
+        raise OmnigentError(
+            "Role continuation requires its bound runner", code=ErrorCode.FORBIDDEN
+        )
+    # The legacy native create has only these fields; placement is transferred later.
+    if body.model_fields_set - {"agent_id", "labels", "title", "project_id", "workspace", "git"}:
+        raise OmnigentError(
+            "Role continuation cannot change launch settings", code=ErrorCode.INVALID_INPUT
+        )
+    if (
+        body.agent_id != source.agent_id
+        or body.project_id not in (None, source.project_id)
+        or body.workspace is not None
+        or body.git is not None
+        or PROJECT_IDENTITY_PENDING_LABEL_KEY in source.labels
+    ):
+        raise OmnigentError(
+            "Role continuation must retain its source", code=ErrorCode.INVALID_INPUT
+        )
+    # A client copies its source's labels. The server writes the copied level cap
+    # itself, from the source (see ``continuation_level_cap``).
+    for key in (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        CREATED_BY_SESSION_LABEL_KEY,
+        _TURN_LEVEL_CAP_LABEL,
+        *(PROFILE_LABEL_KEYS if has_level_cap(source.labels) else ()),
+    ):
+        if key in body.labels:
+            if body.labels[key] != source.labels.get(key):
+                raise OmnigentError(
+                    "Role continuation labels do not match its source",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            del body.labels[key]
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL
+
+    # The copies are never trusted: the create reads only the source's stored entries
+    # (see ``close_for_continuation``), and the continuation starts with none. They are
+    # dropped with the switch off too, since a source keeps them when it is turned off.
+    body.labels.pop(FORWARDED_INPUT_CAP_LABEL, None)
+    body.labels.pop(FORWARDED_INPUTS_CLOSED_LABEL, None)
+    return source
 
 
 def _saved_managed_repository(config: dict[str, Any]) -> str | None:
@@ -149,6 +323,30 @@ def _saved_managed_repository(config: dict[str, Any]) -> str | None:
     except ValueError:
         return None
     return parsed.url if parsed.branch is None else f"{parsed.url}#{parsed.branch}"
+
+
+def validate_acp_spec_models(
+    spec: AgentSpec, model_override: str | None = None, harness_override: str | None = None
+) -> None:
+    """Validate portable model choices; the runner validates its local ACP default."""
+    from dataclasses import replace
+
+    from omnigent.models.model_catalog import validate_acp_model
+
+    if harness_override:
+        spec = replace(
+            spec,
+            executor=replace(
+                spec.executor, config={**spec.executor.config, "harness": harness_override}
+            ),
+        )
+    default_model = spec.executor.model
+    if not default_model:
+        embedded = spec.executor.config.get("acp_agent")
+        if isinstance(embedded, dict):
+            default_model = embedded.get("model")
+    validate_acp_model(spec, default_model)
+    validate_acp_model(spec, model_override)
 
 
 def validate_session_model_metadata(
@@ -305,6 +503,59 @@ def _require_absolute_host_workspace(workspace: str | None) -> str:
         raise OmnigentError(
             "workspace must be an absolute path starting with /",
             code=ErrorCode.INVALID_INPUT,
+        )
+    return workspace
+
+
+def _project_uses_managed_runtime(config: Mapping[str, Any]) -> bool:
+    """Whether a project provisions its workspace instead of naming a connected host."""
+    return config.get("host_type") == "managed" or config.get("host_id") == SANDBOX_HOST_CHOICE
+
+
+def factory_project_runtime_target(config: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """Return the fields that choose a Factory project's runtime target."""
+    return (config.get("host_type"), config.get("host_id"), config.get("workspace"))
+
+
+async def validate_factory_project_runtime_config(
+    config: Mapping[str, Any],
+    *,
+    user_id: str | None,
+    host_store: Any | None,
+) -> str | None:
+    """Validate the saved runtime target for a Factory project.
+
+    Managed projects provision their own workspace. Connected-host projects
+    require one owned host and one absolute directory path. Runtime-unchanged settings
+    edits skip this helper at the route boundary; launch still verifies the live path.
+
+    :returns: The canonical connected-host workspace, or ``None`` for managed projects.
+    """
+    if _project_uses_managed_runtime(config):
+        return None
+
+    host_id = config.get("host_id")
+    workspace = config.get("workspace")
+    if not isinstance(host_id, str) or not host_id.strip():
+        raise OmnigentError(
+            "Factory projects need a host and a working directory on it",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise OmnigentError(
+            "Choose a working directory on the selected host",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    workspace = _require_absolute_host_workspace(workspace)
+    if host_store is not None:
+        from omnigent.server.routes._host_launch import resolve_host_owner
+
+        await asyncio.to_thread(
+            resolve_host_owner,
+            user_id=user_id,
+            host_id=host_id,
+            host_store=host_store,
         )
     return workspace
 

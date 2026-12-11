@@ -31,8 +31,10 @@ from pathlib import Path
 
 import pytest
 
+from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
@@ -42,7 +44,14 @@ from omnigent.spec.types import (
     Phase,
     PhaseSelector,
 )
-from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SPAWN_TREE_READ_CAP,
+    SpawnTreeUsage,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -117,6 +126,147 @@ name: no-guardrails
     ]
     assert engine.label_defs == {}
     assert engine.labels == {}
+
+
+_CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
+_CODEX_MODE_LABEL = "omnigent.codex_native.approval_mode"
+_CLAUDE = "claude-native"
+_CODEX = "codex-native"
+_CURSOR = "cursor-native"
+_DEVIN = "devin-native"
+_PI = "pi-native"
+
+
+@pytest.mark.parametrize(
+    ("harness", "labels", "launch_args", "reviewed"),
+    [
+        (_CLAUDE, {}, [], True),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, [], True),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
+        # A reported mode, which editors can write, can only keep the review.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, [], True),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], False),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], False),
+        # A reported mode that skips approval counts only from the launch settings.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "bypassPermissions"}, [], True),
+        # A live mode that keeps approval wins over the launch flags it replaced.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], True),
+        (_CODEX, {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, [], False),
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"], False),
+        (
+            _CODEX,
+            {_CODEX_MODE_LABEL: "ask-for-approval"},
+            PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
+            True,
+        ),
+        # An automatic mode: the harness's own reviewer decides, not a person.
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
+        (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False),
+        (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
+        # Pi has no tool approval of its own.
+        (_PI, {}, [], False),
+        # A session another session or an automation started: the starting agent
+        # picked its mode, so it keeps the review.
+        (
+            _CLAUDE,
+            {
+                _CLAUDE_MODE_LABEL: "auto",
+                CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+            },
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+            True,
+        ),
+        (
+            _CLAUDE,
+            {_CLAUDE_MODE_LABEL: "auto", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1"},
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+            True,
+        ),
+        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True),
+        (
+            _CODEX,
+            {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},
+            PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
+            True,
+        ),
+    ],
+)
+def test_scheduled_task_review_follows_the_session_mode(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    harness: str,
+    labels: dict[str, str],
+    launch_args: list[str],
+    reviewed: bool,
+) -> None:
+    """The scheduled-task review gives way to its check when the session's harness doesn't ask.
+
+    That is a mode that skips approval, an automatic mode, or Pi, which has no tool
+    approval of its own, in a session a person started; any other mode keeps the
+    review. Adding a policy always asks.
+    """
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    conv = conversation_store.create_conversation(
+        harness_override=harness,
+        labels=labels or None,
+        terminal_launch_args=launch_args or None,
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+
+
+@pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
+def test_a_wrapper_only_claude_session_follows_its_live_mode(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    wrapped: bool,
+    reviewed: bool,
+) -> None:
+    """A Claude wrapper session with a non-native agent declaration counts as Claude Code."""
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    labels = {_CLAUDE_MODE_LABEL: "auto"}
+    if wrapped:
+        labels[WRAPPER_LABEL_KEY] = CLAUDE_NATIVE_WRAPPER_VALUE
+    conv = conversation_store.create_conversation(
+        labels=labels, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"]
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+
+
+def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A sub-agent's mode was picked by its parent agent, so its scheduling still asks."""
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        parent_conversation_id=parent.id,
+        harness_override=_CLAUDE,
+        labels={_CLAUDE_MODE_LABEL: "auto"},
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=child.id,
+        conversation_store=conversation_store,
+    )
+    assert [p.spec.name for p in engine.policies] == [
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
 
 
 def test_build_with_empty_guardrails_block(
@@ -2050,6 +2200,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A paged tree does not share one read instant, so it cannot vouch for
@@ -2068,9 +2219,15 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     from omnigent.runtime.policies import builder as builder_mod
 
     root = conversation_store.create_conversation(title="paged-root")
-    child = conversation_store.create_conversation(
-        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
-    )
+    # The child must be the first page so deleting it invalidates the next cursor.
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+            lambda: root.created_at + 1,
+        )
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+        )
     row = conversation_store.get_conversation(child.id)
 
     class _MutateDuringPaging:
@@ -2152,3 +2309,248 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
     ]
 
     assert ancestor_ids_from_tree(tree, "a") == [], shape
+
+
+@pytest.mark.parametrize("initial", [None, "1"])
+def test_direct_specs_cannot_seed_the_session_cap(
+    conversation_store: SqlAlchemyConversationStore, initial: str | None
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+    key = TURN_LEVEL_CAP_LABEL
+
+    session = conversation_store.create_conversation()
+    spec = AgentSpec(
+        spec_version=1,
+        guardrails=GuardrailsSpec(labels={key: LabelDef(initial=initial)}),
+    )
+    with pytest.raises(OmnigentError, match="server-internal"):
+        build_policy_engine(
+            spec=spec, conversation_id=session.id, conversation_store=conversation_store
+        )
+    assert key not in conversation_store.get_conversation(session.id).labels
+
+
+class _UsagePageStore(SqlAlchemyConversationStore):
+    """
+    Serves the usage roll-up from ``list_spawn_tree_usage``, a page at a time.
+
+    Records each page's cursor and counts full-row tree listings, so a test
+    can tell which read the roll-up used.
+    """
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.cursors: list[str | None] = []
+        self.full_tree_listings = 0
+        # Serve this many pages, then decline every later call.
+        self.decline_after_pages: int | None = None
+        # Fail the next non-first page once, as when its cursor row is deleted.
+        self.stale_cursor_once = False
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        from omnigent.errors import StaleCursorError
+
+        if self.decline_after_pages is not None and len(self.cursors) >= self.decline_after_pages:
+            return None
+        self.cursors.append(after)
+        if after is not None and self.stale_cursor_once:
+            self.stale_cursor_once = False
+            raise StaleCursorError(after)
+        rows = self.list_spawn_tree_usage(root_conversation_id, limit=1000).data
+        return paginate_in_memory(rows, lambda row: row.id, limit=limit, after=after, order="asc")
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
+class _StoreWithoutUsageRead:
+    """A store double written before ``list_spawn_tree_usage_page`` existed."""
+
+    def __init__(self, store: SqlAlchemyConversationStore) -> None:
+        self._store = store
+        self.full_tree_listings = 0
+
+    def get_conversation(self, conversation_id: str) -> Conversation | None:
+        return self._store.get_conversation(conversation_id)
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return self._store.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
+def _seed_usage_page_tree(
+    store: SqlAlchemyConversationStore,
+) -> tuple[Conversation, Conversation, Conversation, Conversation]:
+    """Seed root -> {child -> grandchild, sibling}; every subtree has a distinct total."""
+    root = store.create_conversation()
+    child = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    grandchild = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id, title=_sub_agent_title()
+    )
+    sibling = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    for conv, cost in ((root, 1.0), (child, 2.0), (grandchild, 4.0), (sibling, 8.0)):
+        store.set_session_usage(
+            conv.id,
+            {
+                "total_cost_usd": cost,
+                "policy_cost_usd": cost * 2,
+                "input_tokens": int(cost * 100),
+                "by_model": {"model-a": {"input_tokens": int(cost * 100), "total_cost_usd": cost}},
+            },
+        )
+    return root, child, grandchild, sibling
+
+
+def test_session_usage_pages_the_stores_usage_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A store's usage read replaces the full-row tree listing with the same sums.
+
+    Each page resumes after the previous page's last member. The default
+    store, whose read returns ``None``, and a store without the read keep
+    listing full rows.
+    """
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    members = _seed_usage_page_tree(store)
+    root = members[0]
+    full_rows = SqlAlchemyConversationStore(db_uri)
+    assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None
+
+    for conv in members:
+        store.cursors.clear()
+        assert load_session_usage(
+            conv.id, store, root_conversation_id=root.id
+        ) == load_session_usage(conv.id, full_rows)
+        # Four members at three a page.
+        assert len(store.cursors) == 2
+        assert store.cursors[0] is None
+        assert store.cursors[1] is not None
+    assert store.full_tree_listings == 0
+
+    legacy = _StoreWithoutUsageRead(full_rows)
+    assert load_session_usage(root.id, legacy) == load_session_usage(root.id, full_rows)  # type: ignore[arg-type]
+    assert legacy.full_tree_listings > 0
+
+
+def test_session_usage_lists_full_rows_when_the_store_declines_midway(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A store that stops serving its usage read partway gets the tree listed again in full.
+
+    Adding a full-row listing to the pages already read would count those
+    members twice.
+    """
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    store.decline_after_pages = 1
+    root = _seed_usage_page_tree(store)[0]
+
+    assert load_session_usage(root.id, store) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+    assert store.cursors == [None]
+    assert store.full_tree_listings > 0
+
+
+def test_session_usage_restarts_when_a_usage_page_cursor_goes_stale(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale cursor in the store's usage read restarts the walk instead of truncating it."""
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    store.stale_cursor_once = True
+    root = _seed_usage_page_tree(store)[0]
+
+    assert load_session_usage(root.id, store, root_conversation_id=root.id) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+    # The first page, the stale second page, then the restarted walk's two pages.
+    assert len(store.cursors) == 4
+    assert store.cursors[0] is None
+    assert store.cursors[2] is None
+    assert store.full_tree_listings == 0
+
+
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
+def test_session_usage_reads_through_the_project_planes_guarded_store(
+    db_uri: str, usage_read: bool
+) -> None:
+    """The project plane's read-only conversation store still serves the usage roll-up."""
+    from omnigent.planes.guards import CONVERSATION_READS, guard_store
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    root = _seed_usage_page_tree(store)[0]
+    guarded = guard_store(store, name="conversation", plane="project", reads=CONVERSATION_READS)
+
+    assert load_session_usage(root.id, guarded) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+
+
+def test_session_usage_from_the_usage_read_resolves_a_stale_root(db_uri: str) -> None:
+    """A root hint naming another tree is re-resolved before the usage read is summed."""
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    store = _UsagePageStore(db_uri)
+    child = _seed_usage_page_tree(store)[1]
+    other_root = store.create_conversation()
+    store.set_session_usage(other_root.id, {"total_cost_usd": 100.0})
+
+    assert load_session_usage(
+        child.id, store, root_conversation_id=other_root.id
+    ) == load_session_usage(child.id, SqlAlchemyConversationStore(db_uri))
+    assert store.full_tree_listings == 0
+
+
+def test_usage_tree_rows_sum_each_ancestor_like_full_rows(db_uri: str) -> None:
+    """
+    The usage-only tree yields the same ancestor chain and ancestor sums as full rows.
+
+    Holds both when the store serves the usage read and when the full rows
+    are listed instead.
+    """
+    from omnigent.runtime.policies.builder import (
+        _sum_subtree_usage,
+        ancestor_ids_from_tree,
+        load_session_usage_and_tree,
+        load_session_usage_and_tree_usage,
+    )
+
+    full_rows = SqlAlchemyConversationStore(db_uri)
+    root, child, grandchild, _sibling = _seed_usage_page_tree(full_rows)
+    usage, full_tree = load_session_usage_and_tree(
+        grandchild.id, full_rows, root_conversation_id=root.id
+    )
+    expected = [_sum_subtree_usage(full_tree, node) for node in (child.id, root.id)]
+
+    for store in (full_rows, _UsagePageStore(db_uri)):
+        tree_usage, tree = load_session_usage_and_tree_usage(
+            grandchild.id, store, root_conversation_id=root.id
+        )
+        assert tree_usage == usage
+        assert ancestor_ids_from_tree(tree, grandchild.id) == [child.id, root.id]
+        assert [_sum_subtree_usage(tree, node) for node in (child.id, root.id)] == expected

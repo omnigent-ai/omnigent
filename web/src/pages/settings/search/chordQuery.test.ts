@@ -220,7 +220,16 @@ function isBarePrintable(chord: Chord): boolean {
 const ENVIRONMENTS: ShortcutEnvironment[] = [true, false].flatMap((mac) =>
   [true, false].flatMap((native) =>
     [true, false].flatMap((desktopMenu) =>
-      [true, false].map((submitWithModEnter) => ({ mac, native, desktopMenu, submitWithModEnter })),
+      // The Go menu exists only on a shell with the command bridge.
+      (desktopMenu ? [false, true] : [false]).flatMap((goMenu) =>
+        [true, false].map((submitWithModEnter) => ({
+          mac,
+          native,
+          desktopMenu,
+          goMenu,
+          submitWithModEnter,
+        })),
+      ),
     ),
   ),
 );
@@ -228,6 +237,7 @@ const MAC_DESKTOP: ShortcutEnvironment = {
   mac: true,
   native: true,
   desktopMenu: true,
+  goMenu: true,
   submitWithModEnter: false,
 };
 
@@ -319,9 +329,11 @@ const PAGE_CONTEXT: ShortcutPageContext = {
   submitWithModEnter: false,
   preventsKeyboardSubmit: false,
   alwaysSteer: false,
+  quickPick: false,
   contentSearch: true,
   grids: true,
   splitTerminal: true,
+  panesView: false,
   siblingSessions: true,
   desktopCommands: true,
 };
@@ -331,6 +343,7 @@ const SHOWN: SettingsAvailability = {
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
   inAppBrowser: true,
+  chromeBrowser: false,
   desktopAppHandoff: true,
   adminView: true,
   accountsEnabled: true,
@@ -341,6 +354,7 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  pullRequestsV2: true,
 };
 
 describe("chord results in Settings search", () => {

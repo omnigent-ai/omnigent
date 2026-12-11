@@ -40,6 +40,7 @@ from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.util.tmux_compat import tmux_unavailable_reason
 
 if TYPE_CHECKING:
+    from omnigent.terminals.file_staging import StagingArea
     from omnigent.terminals.program_status import ProgramStatusReader
     from omnigent.terminals.shell_inspection import ShellInspection
 
@@ -501,6 +502,9 @@ _IDLE_WATCHER_JOIN_TIMEOUT_S = 1.0
 # (1024 chars ≤ 4KB packed). tmux writes each invocation's bytes to the
 # pane in submission order, so the program sees one contiguous stream.
 _SEND_KEYS_LITERAL_CHARS_PER_CALL = 1024
+# The same cap covers the whole launch invocation, setup options included, so a
+# shell-quoted pane command above this size runs from a private script instead.
+_TMUX_INLINE_COMMAND_BYTES = 8192
 
 # Idle poll backoff: after _IDLE_POLL_BACKOFF_AFTER_SECONDS of quiet the watcher
 # grows its poll interval toward a ceiling (any pane change, wake, or kill switch
@@ -1258,6 +1262,9 @@ class TerminalInstance:
     _tcp_egress_broker: TcpEgressBroker | None = field(default=None, repr=False)
     _tcp_egress_tmpdir: Path | None = field(default=None, repr=False)
     _exec_launcher_path: Path | None = field(default=None, init=False, repr=False)
+    _launch_command_tmpdir: Path | None = field(default=None, init=False, repr=False)
+    # Wall time of the last launch's tmux subprocess, for launch stage timings.
+    tmux_exec_ms: int | None = field(default=None, init=False, repr=False)
     _launch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
@@ -1832,10 +1839,13 @@ class TerminalInstance:
         return launcher_path
 
     def _release_exec_launcher(self) -> None:
+        """Remove this launch's startup files: the exec launcher and any launch script."""
         launcher_path = self._exec_launcher_path
         if launcher_path is not None:
             launcher_path.unlink(missing_ok=True)
             self._exec_launcher_path = None
+        cleanup_private_tmpdir(self._launch_command_tmpdir)
+        self._launch_command_tmpdir = None
 
     def _bootstrap_optional_brokers(
         self, sandbox: SandboxPolicy, env: dict[str, str]
@@ -1938,6 +1948,18 @@ class TerminalInstance:
                 *inner_cmd,
             ]
         inner_str = shlex.join(inner_cmd)
+        # Encoded as subprocess arguments are, so undecodable filename bytes
+        # (surrogate escapes) survive both the size check and the script.
+        if len(os.fsencode(inner_str)) > _TMUX_INLINE_COMMAND_BYTES:
+            # Not under private_dir, which sandboxed pane processes can write, so
+            # nothing in the sandbox can alter the script before tmux runs it.
+            self._launch_command_tmpdir = create_private_tmpdir()
+            descriptor, script_path = tempfile.mkstemp(
+                prefix="launch-", suffix=".sh", dir=self._launch_command_tmpdir
+            )
+            with os.fdopen(descriptor, "wb") as script:
+                script.write(os.fsencode(f"exec {inner_str}\n"))
+            inner_str = shlex.join(["/bin/sh", script_path])
         if self.tmux_start_on_attach:
             inner_str = f"tmux wait-for {_TMUX_START_ON_ATTACH_CHANNEL}; exec {inner_str}"
 
@@ -2002,6 +2024,7 @@ class TerminalInstance:
         try:
             if self._clipboard_bridge is not None:
                 self._clipboard_bridge.start()
+            tmux_started_at = time.monotonic()
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -2009,6 +2032,7 @@ class TerminalInstance:
                 env=env,
             )
             stdout, stderr = await proc.communicate()
+            self.tmux_exec_ms = round((time.monotonic() - tmux_started_at) * 1000)
             if proc.returncode != 0:
                 # tmux can report launch failures on either stream.
                 reason = "; ".join(
@@ -2306,6 +2330,48 @@ class TerminalInstance:
                 )
             await asyncio.shield(self._resource_cleanup_task)
 
+    def staging_area(self) -> StagingArea:
+        """Where files sent to this terminal are staged; see :func:`staging_area_for`.
+
+        :raises StagingRefused: When this terminal can't take staged files.
+        """
+        from omnigent.process_logging import data_dir
+        from omnigent.terminals.file_staging import staging_area_for
+
+        policy = self.sandbox_policy
+        sandboxed = policy is not None and policy.active
+        return staging_area_for(
+            key=self.private_dir.name,
+            sandboxed=sandboxed,
+            write_roots=list(policy.write_roots) if policy is not None and sandboxed else [],
+            copy_on_write_roots=policy.copy_on_write_roots if policy is not None else None,
+            workspace=Path(self.launch_cwd) if self.launch_cwd else None,
+            private_dir=self.private_dir,
+            data_dir=data_dir(),
+        )
+
+    def _remove_staged_files(self) -> None:
+        """Remove files staged for this terminal, wherever they were staged; never raises."""
+        try:
+            from omnigent.process_logging import data_dir
+            from omnigent.terminals.file_staging import (
+                StagingArea,
+                staging_supported,
+                terminal_file_staging,
+            )
+
+            if not staging_supported():
+                return
+            staging = terminal_file_staging()
+            areas = {StagingArea(anchor=data_dir(), key=self.private_dir.name)}
+            with contextlib.suppress(Exception):
+                areas.add(self.staging_area())
+            for area in areas:
+                staging.remove(area)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not fail the close
+            # The error's type only: its text may name a staged file.
+            logger.warning("Could not remove a terminal's staged files: %s", type(exc).__name__)
+
     def _close_resources(self) -> None:
         """Finish revocation and file cleanup even if the async owner times out."""
         try:
@@ -2318,6 +2384,7 @@ class TerminalInstance:
                     if self.os_env is not None:
                         self.os_env.close()
             finally:
+                self._remove_staged_files()
                 if self.private_dir.exists():
                     shutil.rmtree(self.private_dir, ignore_errors=True)
 
@@ -3141,7 +3208,7 @@ class TerminalInstance:
             )
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
-        _, stderr = await proc.communicate()
+        _, stderr = await _communicate_or_kill(proc)
         if proc.returncode != 0:
             raise _tmux_command_failed_error(cmd, proc.returncode, stderr)
 

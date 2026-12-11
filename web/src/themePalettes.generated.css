@@ -451,7 +451,7 @@
   --ring: #268bd2;
   --brand-accent: #6c71c4;
   --sidebar: #eee8d5;
-  --sidebar-foreground: #657b83;
+  --sidebar-foreground: #073642;
   --sidebar-primary: #268bd2;
   --sidebar-primary-foreground: #fdf6e3;
   --sidebar-accent: #eee8d5;
@@ -493,7 +493,7 @@
   --ring: #268bd2;
   --brand-accent: #6c71c4;
   --sidebar: #073642;
-  --sidebar-foreground: #839496;
+  --sidebar-foreground: #eee8d5;
   --sidebar-primary: #268bd2;
   --sidebar-primary-foreground: #fdf6e3;
   --sidebar-accent: #073642;
@@ -566,7 +566,7 @@
   --secondary: #3b4252;
   --secondary-foreground: #eceff4;
   --muted: #434c5e;
-  --muted-foreground: #d8dee9;
+  --muted-foreground: #b8c0ce;
   --code-bg: #3b4252;
   --accent: #434c5e;
   --accent-foreground: #88c0d0;

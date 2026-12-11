@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
@@ -6,7 +7,8 @@ import type { MessageContentBlock } from "@/lib/blocks";
 import type { Bubble } from "@/lib/renderItems";
 import { AUTOMATION_CONTEXT_NOTE } from "@/lib/systemMessage";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { SessionSharedContext } from "@/components/chat/chatBubbleParts";
+import { buildRateLimitedBubbles, SessionSharedContext } from "@/components/chat/chatBubbleParts";
+import type { QueuedMessage } from "@/store/chatStore";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { EditSentMessageContext, type SentMessage } from "@/components/chat/editSentMessage";
 import type * as IdentityModule from "@/lib/identity";
@@ -64,11 +66,14 @@ function assistantBubble(
 }
 
 function renderBubble(bubble: Bubble) {
-  // File mention pills check the workspace through a query.
+  // File mention pills check the workspace through a query; a /loop run's label
+  // explains itself in a tooltip.
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-        <BubbleView bubble={bubble} />
+        <TooltipProvider>
+          <BubbleView bubble={bubble} />
+        </TooltipProvider>
       </FileViewerContext.Provider>
     </QueryClientProvider>,
   );
@@ -208,6 +213,19 @@ describe("/btw answer pull request references", () => {
       "href",
       "https://github.com/acme/app/pull/4242",
     );
+  });
+});
+
+describe("UserBubble loop runs", () => {
+  it("labels a message a /loop sent, beside the bubble", () => {
+    renderBubble(userBubble("check CI", { origin: "loop" }));
+    expect(screen.getByTestId("message-origin")).toHaveTextContent("Loop");
+    expect(screen.getByText("check CI")).toBeInTheDocument();
+  });
+
+  it("leaves a typed message unlabelled", () => {
+    renderBubble(userBubble("check CI"));
+    expect(screen.queryByTestId("message-origin")).toBeNull();
   });
 });
 
@@ -452,9 +470,14 @@ describe("UserBubble entrance motion", () => {
 
 describe("UserBubble awaiting-agent marker", () => {
   const content: MessageContentBlock[] = [{ type: "input_text", text: "steer" }];
+  const hoverReveal = [
+    "md:opacity-0",
+    "md:group-hover:opacity-100",
+    "md:group-focus-within:opacity-100",
+  ];
 
   it.each([false, true])(
-    "stays visible beside the hover-revealed timestamp and actions (mobile=%s)",
+    "dims unread content and reveals an aligned footer on desktop hover or touch (mobile=%s)",
     (mobile) => {
       vi.stubGlobal("matchMedia", () => ({
         matches: mobile,
@@ -474,55 +497,92 @@ describe("UserBubble awaiting-agent marker", () => {
       expect(explanation.nextElementSibling).toBe(actions);
       expect(actions).not.toContainElement(explanation);
       expect(actions).toContainElement(screen.getByRole("button", { name: "Copy" }));
-      expect(row).toHaveClass("pt-1");
-      expect(row?.className).not.toMatch(/opacity|invisible/);
-      if (mobile) {
-        expect(actions).toHaveClass("opacity-100");
-        expect(actions).not.toHaveClass("invisible");
-      } else {
-        expect(actions).toHaveClass(
-          "md:opacity-0",
-          "md:group-hover:opacity-100",
-          "md:group-focus-within:opacity-100",
-        );
+      expect(row).toHaveClass("items-center", "justify-end", "gap-3", "pt-1");
+      expect(row).not.toHaveClass("flex-col");
+      for (const element of [explanation, actions]) {
+        expect(element).toHaveClass(...(mobile ? ["opacity-100"] : hoverReveal));
+        expect(element).not.toHaveClass("opacity-70");
       }
-      expect(explanation).toHaveClass("truncate");
+      expect(explanation).toHaveClass("max-w-full", "text-balance", "text-right");
+      expect(explanation).not.toHaveClass("truncate");
+      expect(explanation).not.toHaveAttribute("tabindex");
       expect(explanation.querySelector("svg")).toBeNull();
+      expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+      expect(screen.getByTestId("message-bubble")).not.toHaveClass("opacity-70");
+      if (mobile) {
+        fireEvent.click(screen.getByTestId("user-message-content"));
+        expect(actions).toHaveClass("invisible", "opacity-0");
+        expect(explanation).toHaveClass("opacity-100");
+        expect(explanation).not.toHaveClass("invisible");
+      }
     },
   );
 
-  it("keeps an attachment-only explanation visible without a focusable footer control", () => {
-    const [pending] = buildPendingBubbles(
-      [
-        {
-          tempId: "pend_attachment",
-          content: [{ type: "input_file", file_id: "file_1", filename: "notes.txt" }],
-          sentMidTurn: true,
-        },
-      ],
-      null,
-    );
-    if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
-    renderBubble({ ...pending, createdAtS: 1_762_000_000 });
-    const explanation = screen.getByTestId("message-awaiting-agent");
-    const actions = screen.getByTestId("message-timestamp").parentElement;
-    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
-    expect(screen.getByTestId("copy-message-link")).toBeDisabled();
-    expect(explanation.parentElement?.className).not.toMatch(/opacity|invisible/);
-    expect(actions).toHaveClass("opacity-100");
-    expect(actions).not.toHaveClass("md:opacity-0");
-  });
+  it.each<MessageContentBlock>([
+    { type: "input_file", file_id: "file_1", filename: "notes.txt" },
+    { type: "input_image", file_id: "image_1", filename: "photo.png" },
+  ])(
+    "also dims an attachment-only $type message with a keyboard-accessible explanation",
+    async (attachment) => {
+      const user = userEvent.setup();
+      const [pending] = buildPendingBubbles(
+        [
+          {
+            tempId: "pend_attachment",
+            content: [attachment],
+            sentMidTurn: true,
+          },
+        ],
+        null,
+      );
+      if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
+      renderBubble({ ...pending, createdAtS: 1_762_000_000 });
+      const explanation = screen.getByTestId("message-awaiting-agent");
+      const actions = screen.getByTestId("message-timestamp").parentElement;
+      expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+      expect(screen.getByTestId("copy-message-link")).toBeDisabled();
+      expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+      expect(explanation).toHaveClass(...hoverReveal);
+      expect(actions).toHaveClass(...hoverReveal);
+      await user.tab({ shift: true });
+      expect(explanation).toHaveFocus();
+    },
+  );
 
   it("stays hidden for a send that started a turn and for committed history", () => {
     const [pending] = buildPendingBubbles([{ tempId: "pend_2", content }], null);
-    const { rerender } = renderBubble(pending!);
+    if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
+    const { rerender } = renderBubble({ ...pending, createdAtS: 1_762_000_000 });
     expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
+    expect(screen.getByTestId("message-timestamp").parentElement).toHaveClass(...hoverReveal);
     // A promoted bubble drops the marker even if a stale flag were carried over.
     rerender(
       <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-        <BubbleView bubble={userBubble("steer", { awaitingAgent: true })} />
+        <BubbleView
+          bubble={userBubble("steer", { awaitingAgent: true, createdAtS: 1_762_000_000 })}
+        />
       </FileViewerContext.Provider>,
     );
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
+    expect(screen.getByTestId("message-timestamp").parentElement).toHaveClass(...hoverReveal);
+  });
+
+  it("restores full opacity and removes the explanation when the agent reads the message", () => {
+    const [pending] = buildPendingBubbles(
+      [{ tempId: "pend_read", content, sentMidTurn: true }],
+      null,
+    );
+    const { rerender } = renderBubble(pending);
+    expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+
+    rerender(
+      <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+        <BubbleView bubble={userBubble("steer")} />
+      </FileViewerContext.Provider>,
+    );
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
     expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
   });
 });
@@ -892,6 +952,110 @@ describe("UserBubble still-sending note", () => {
       </FileViewerContext.Provider>,
     );
     expect(screen.queryByTestId("message-still-sending")).toBeNull();
+  });
+});
+
+describe("UserBubble rate-limited note", () => {
+  const queued = (overrides: Partial<QueuedMessage> = {}): QueuedMessage => ({
+    queueId: "q_1",
+    text: "ship it",
+    conversationId: "conv_x",
+    ...overrides,
+  });
+  const actions = () => ({ retry: vi.fn(), remove: vi.fn() });
+
+  it("keeps a refused send in the transcript, counting down to its resend", () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const [bubble] = buildRateLimitedBubbles(
+        [queued({ rateLimit: { retries: 1, since: 1_000_000, resendAt: 1_002_500, order: 1 } })],
+        null,
+        actions(),
+      );
+      renderBubble(bubble!);
+      expect(screen.getByText("ship it")).toBeInTheDocument();
+      const note = screen.getByTestId("message-rate-limited");
+      expect(note).toHaveTextContent("Rate limited, retrying in 3s");
+      // While it waits it can be dropped, but there's nothing to retry yet.
+      expect(screen.getByRole("button", { name: "Remove this unsent message" })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "Retry sending this message" })).toBeNull();
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(note).toHaveTextContent("Rate limited, retrying in 2s");
+      act(() => vi.advanceTimersByTime(2_000));
+      expect(note).toHaveTextContent("Rate limited, sending…");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers Retry and Remove, calmly, once a send ran out of tries", () => {
+    const handlers = actions();
+    const [bubble] = buildRateLimitedBubbles(
+      [
+        queued({
+          requiresRetry: true,
+          rateLimit: { retries: 4, since: 1, resendAt: null, order: 1 },
+        }),
+      ],
+      null,
+      handlers,
+    );
+    renderBubble(bubble!);
+    const note = screen.getByTestId("message-rate-limited");
+    expect(note).toHaveTextContent("Rate limited: not sent.");
+    expect(note).not.toHaveClass("text-destructive");
+    fireEvent.click(screen.getByRole("button", { name: "Retry sending this message" }));
+    expect(handlers.retry).toHaveBeenCalledWith("q_1");
+    fireEvent.click(screen.getByRole("button", { name: "Remove this unsent message" }));
+    expect(handlers.remove).toHaveBeenCalledWith("q_1");
+  });
+
+  it("reads as a failure when a resend failed for another reason", () => {
+    const [bubble] = buildRateLimitedBubbles(
+      [
+        queued({
+          requiresRetry: true,
+          rateLimit: { retries: 1, since: 1, resendAt: null, order: 1, failed: true },
+        }),
+      ],
+      null,
+      actions(),
+    );
+    renderBubble(bubble!);
+    const note = screen.getByTestId("message-rate-limited");
+    expect(note).toHaveTextContent("Not sent.");
+    expect(note).toHaveClass("text-destructive");
+  });
+
+  it("shows a send held behind a refused one as sending", () => {
+    const bubbles = buildRateLimitedBubbles(
+      [
+        queued({
+          queueId: "q_a",
+          rateLimit: { retries: 1, since: 1, resendAt: Date.now() + 5_000, order: 1 },
+        }),
+        queued({
+          queueId: "q_b",
+          text: "after it",
+          rateLimit: { retries: 0, resendAt: null, order: 2 },
+        }),
+      ],
+      null,
+      actions(),
+    );
+    expect(bubbles).toHaveLength(2);
+    renderBubble(bubbles[1]!);
+    expect(screen.getByTestId("message-rate-limited")).toHaveTextContent("Sending…");
+    expect(screen.getByTestId("message-rate-limited")).not.toHaveTextContent("Rate limited");
+  });
+
+  it("leaves a send that was held behind a refused one to the queue once that one went", () => {
+    const held = queued({ rateLimit: { retries: 0, resendAt: null, order: 2 } });
+    expect(buildRateLimitedBubbles([held], null, actions())).toEqual([]);
+  });
+
+  it("leaves a message queued behind a running turn to the composer's queue", () => {
+    expect(buildRateLimitedBubbles([queued()], null, actions())).toEqual([]);
   });
 });
 

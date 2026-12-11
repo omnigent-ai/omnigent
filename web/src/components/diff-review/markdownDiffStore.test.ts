@@ -33,6 +33,21 @@ function patchDiff(): FileDiffMetadata {
   return parsePatchFiles(patch)[0]!.files[0]!;
 }
 
+/** A patch that adds or deletes the whole file, as a pull request's diff lists it. */
+function wholeFilePatch(change: "new" | "deleted", lines: readonly string[]): FileDiffMetadata {
+  const added = change === "new";
+  const patch = [
+    `diff --git a/${PATH} b/${PATH}`,
+    `${added ? "new" : "deleted"} file mode 100644`,
+    added ? "--- /dev/null" : `--- a/${PATH}`,
+    added ? `+++ b/${PATH}` : "+++ /dev/null",
+    added ? `@@ -0,0 +1,${lines.length} @@` : `@@ -1,${lines.length} +0,0 @@`,
+    ...lines.map((line) => `${added ? "+" : "-"}${line}`),
+    "",
+  ].join("\n");
+  return parsePatchFiles(patch)[0]!.files[0]!;
+}
+
 /** A computer whose diffs finish when the test says so. */
 function manualComputer() {
   const calls: {
@@ -179,6 +194,51 @@ describe("MarkdownDiffStore", () => {
     store.retry(PATH);
     await settled();
     expect(calls[0]!.request).toEqual({ before: "Old.\n\nKept.", after: "New.\n\nKept." });
+  });
+
+  it.each([
+    ["an added file", "new", true, { before: null, after: "# Title\n\nBody.\n" }],
+    ["a deleted file", "deleted", true, { before: "# Title\n\nBody.\n", after: null }],
+    [
+      "an added file in a review that can't load full text",
+      "new",
+      false,
+      { before: null, after: "# Title\n\nBody.\n" },
+    ],
+  ] as const)(
+    "previews %s from its patch, which holds the whole file, without loading it",
+    async (_name, change, withLoader, text) => {
+      const { computer, calls } = manualComputer();
+      const loadFullText = vi.fn().mockRejectedValue(new Error("no such file at the base"));
+      const store = new MarkdownDiffStore({
+        computer,
+        ...(withLoader ? { loadFullText } : {}),
+      });
+      const fileDiff = wholeFilePatch(change, ["# Title", "", "Body."]);
+      expect(fileDiff.isPartial).toBe(true);
+      store.request(PATH, fileDiff);
+      await settled();
+      expect(loadFullText).not.toHaveBeenCalled();
+      expect(calls.map((call) => call.request)).toEqual([text]);
+      calls[0]!.finish();
+      await settled();
+      expect(store.states.get(PATH)).toMatchObject({ status: "ready" });
+    },
+  );
+
+  it("still loads an added file whose patch leaves lines out", async () => {
+    const { computer } = manualComputer();
+    const loadFullText = vi.fn().mockRejectedValue(new Error("offline"));
+    const store = new MarkdownDiffStore({ computer, loadFullText });
+    const fileDiff = wholeFilePatch("new", ["# Title", "", "Body."]);
+    fileDiff.hunks[0]!.additionCount += 1; // the patch says the file has a line it doesn't show
+    store.request(PATH, fileDiff);
+    await settled();
+    expect(loadFullText).toHaveBeenCalledOnce();
+    expect(store.states.get(PATH)).toMatchObject({
+      status: "failed",
+      message: FULL_TEXT_FAILED_MESSAGE,
+    });
   });
 
   it("can't preview a patch when the review has no way to load full text", async () => {

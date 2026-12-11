@@ -1,7 +1,7 @@
 import type * as UseUnseenConversationsModule from "./useUnseenConversations";
 
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 // `authenticatedFetch` is mocked so we can assert the read-state PUT
 // round-trips without a server (the read path is the conversation list, fed
@@ -253,6 +253,24 @@ describe("markConversationUnread", () => {
     expect(mod.isConversationUnseen("conv-1", 5_000, "running")).toBe(false);
   });
 
+  it("says so when the server refuses it; an automatic mark-seen stays quiet", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([]);
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    authFetch.mockResolvedValue({ ok: false, status: 429, json: async () => ({}) });
+
+    mod.markConversationSeen("conv-2", 6_000);
+    mod.markConversationUnread("conv-1", 5_000);
+    await vi.waitFor(() => expect(authFetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(toasts).not.toEqual([]));
+
+    expect(toasts).toEqual(["Couldn't sync the unread mark: rate limited. Try again shortly."]);
+  });
+
   it("survives an automatic mark-seen (the active-thread clobber guard)", async () => {
     const mod = await loadFresh();
     mod.seedReadState([]);
@@ -392,6 +410,28 @@ describe("useConversationReadState", () => {
     act(() => mod.markConversationUnread("conv-1", 2_000));
 
     expect(result.current).toEqual({ unseen: false, explicitlyUnread: true });
+  });
+
+  it("re-renders a stable row's unread dot when the background-work hold changes", async () => {
+    const mod = await loadFresh();
+    const { showsUnreadFor } = await import("@/lib/sessionMute");
+    const { writeHoldNotificationsForBackgroundWork } =
+      await import("@/lib/backgroundWorkNotifications");
+    mod.seedReadState([{ id: "conv-1", viewer_last_seen: 1_000 }]);
+    const row = { id: "conv-1", labels: {}, status: "idle", background_work_running: true };
+    const { result } = renderHook(() =>
+      showsUnreadFor(row, mod.useConversationReadState(row.id, 2_000, row.status).unseen),
+    );
+    expect(result.current).toBe(true);
+
+    act(() => {
+      writeHoldNotificationsForBackgroundWork(true);
+    });
+    expect(result.current).toBe(false);
+    act(() => {
+      writeHoldNotificationsForBackgroundWork(false);
+    });
+    expect(result.current).toBe(true);
   });
 });
 

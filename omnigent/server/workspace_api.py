@@ -13,7 +13,8 @@ import asyncio
 import re
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,17 +30,27 @@ from omnigent.api.workspace.v1alpha1.workspace_connect import (
     WorkspaceService as WorkspaceServiceMethods,
 )
 from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
+    CapturePhase,
+    CaptureProblem,
+    CaptureWorkingCopyResponse,
     GetCapabilitiesRequest,
     GetCapabilitiesResponse,
     PullRequestFailure,
 )
 from omnigent.host.frames import (
     HostWorkspaceCallFrame,
+    HostWorkspaceCancelFrame,
     HostWorkspaceReplyFrame,
     PullRequestVouch,
     encode_host_frame,
 )
-from omnigent.host.workspace_methods import WORKSPACE_METHODS, WorkspaceMethod
+from omnigent.host.workspace_git.snapshot_subscriptions import SessionStreams
+from omnigent.host.workspace_methods import (
+    CANCELLABLE_STREAMS,
+    PULL_REQUEST_FINDERS,
+    WORKSPACE_METHODS,
+    WorkspaceMethod,
+)
 from omnigent.host.workspace_payloads import payload_dict, payload_struct
 from omnigent.host.workspace_pull_request_input import (
     PullRequestRefused,
@@ -48,8 +59,14 @@ from omnigent.host.workspace_pull_request_input import (
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.pull_request_viewers import (
     PullRequestViewer,
+    info_for_viewer,
     review_comments_for_viewer,
     review_threads_for_viewer,
+)
+from omnigent.server.read_only_code_hosts import (
+    READ_ONLY_CODE_HOST_MESSAGE,
+    READ_ONLY_CODE_HOST_REASON,
+    refuses_change,
 )
 from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
 
@@ -62,6 +79,12 @@ _WRITE_REPLY_TIMEOUT_S = 20.0
 # An upload's answer may take as long as REST's attachment route waits for it.
 _UPLOAD_REPLY_TIMEOUT_S = 120.0
 _UPLOAD_METHOD = "UploadAttachment"
+# An auto-merge batch reads and changes each of its pull requests in turn.
+_AUTO_MERGE_REPLY_TIMEOUT_S = 120.0
+_AUTO_MERGE_METHOD = "EnableAutoMerge"
+# An image's first reply follows the account lookup (15 s), the token read (15 s),
+# the wait for a read slot (10 s) and the whole fetch (30 s).
+_IMAGE_REPLY_TIMEOUT_S = 75.0
 # The pull request methods that answer with its overview, which lists the session's PRs.
 _OVERVIEW_METHODS = frozenset({"GetPullRequest", "SetPullRequestAccount"})
 _COMMENT_WRITES = frozenset({"CreateComment", "CreateReviewThread", "ReplyToReviewThread"})
@@ -84,18 +107,37 @@ _REVIEW_WRITES = frozenset(
         "RemoveReaction",
     }
 )
+# Changes that stay on the session's host, such as which account it uses.
+_HOST_ONLY_CHANGES = frozenset({"SetPullRequestAccount"})
 # The refusal reasons a client may read; any other reason a host sends is dropped.
 PULL_REQUEST_FAILURE_REASONS = frozenset(
-    {"comment_changed", "pull_request_changed", "invalid_input"}
+    {
+        "comment_changed",
+        "pull_request_changed",
+        "invalid_input",
+        READ_ONLY_CODE_HOST_REASON,
+        # A sandbox host's account can't be switched, so a client can stop offering the switch.
+        "sandbox_account",
+        # Why an image can't be shown, so a client can tell "not allowed" from "try again".
+        "host_not_allowed",
+        "too_large",
+        "not_image",
+        "fetch_failed",
+    }
 )
 # The reads whose answer the server shapes for who reads it: the host account's rights.
 _VIEWER_SHAPES: dict[str, Callable[[dict[str, Any], PullRequestViewer], dict[str, Any]]] = {
+    "GetPullRequest": info_for_viewer,
+    "SetPullRequestAccount": info_for_viewer,
     "ListReviewThreads": review_threads_for_viewer,
     "ListReviewThreadComments": review_comments_for_viewer,
 }
 VIEWER_SHAPED_METHODS = frozenset(_VIEWER_SHAPES)
 # Served only while the workspace_content_search flag is on.
 _CONTENT_SEARCH_METHOD = "SearchText"
+_CAPTURE_METHOD = "CaptureWorkingCopy"
+# Capture streams each session holds open through this server, counted before the host.
+_CAPTURE_STREAMS = SessionStreams()
 
 
 @dataclass(frozen=True)
@@ -125,12 +167,15 @@ class PullRequestRoute:
         call was sent.
     :param viewer: Who reads; anyone but the owner gets the thread reads without the
         host account's rights. The least trusted by default.
+    :param read_only_code_hosts: Host patterns whose pull requests the server serves
+        read-only; a change to one is refused before the host.
     """
 
     session_id: str
     vouch: Callable[[str], Awaitable[PullRequestVouch | None]]
     overview: Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]
     viewer: PullRequestViewer = PullRequestViewer.VIEWER
+    read_only_code_hosts: tuple[str, ...] = ()
 
 
 class HostWorkspaceService(WorkspaceServiceMethods):
@@ -191,8 +236,10 @@ class HostWorkspaceService(WorkspaceServiceMethods):
             return False
         return self._callable_methods is None or name in self._callable_methods
 
-    async def _pull_request_call(self, method: WorkspaceMethod, request: Message) -> Message:
-        """Forward a pull request call with the session and the server's vouch."""
+    async def _pull_request_vouch(
+        self, method: WorkspaceMethod, request: Message
+    ) -> tuple[PullRequestRoute, PullRequestVouch | None]:
+        """Check a pull request call's fields, then the server's vouch for every PR it names."""
         route = self._pull_requests
         if route is None:
             raise ConnectError(Code.UNIMPLEMENTED, "Pull requests aren't served on this route")
@@ -200,10 +247,44 @@ class HostWorkspaceService(WorkspaceServiceMethods):
             refuse_unserved_request(method.name, request)
         except PullRequestRefused as exc:
             raise ConnectError(exc.code, exc.message, details=failure_details(exc.reason)) from exc
+        if method.name in PULL_REQUEST_FINDERS:
+            # It reads no PR of the session's, so the host is told to serve none.
+            return route, None
         # The vouch comes from the PRs the server stores, never from the request message.
-        vouch = await route.vouch(getattr(request, "pr_url", ""))
+        return route, await _vouch(route, request)
+
+    async def _pull_request_stream(
+        self, method: WorkspaceMethod, request: Message
+    ) -> AsyncGenerator[bytes, None]:
+        """Forward a streamed pull request read with the session and the server's vouch."""
+        route, vouch = await self._pull_request_vouch(method, request)
+        forwarded = self._forward(
+            method.name,
+            request,
+            session_id=route.session_id,
+            vouch=vouch,
+            timeout=_IMAGE_REPLY_TIMEOUT_S,
+        )
+        # A caller that goes away ends the call here, not when the generator is collected.
+        async with aclosing(forwarded) as messages:
+            async for message in messages:
+                yield message
+
+    async def _pull_request_call(self, method: WorkspaceMethod, request: Message) -> Message:
+        """Forward a pull request call with the session and the server's vouch."""
+        route, vouch = await self._pull_request_vouch(method, request)
         sent_at = time.time()
         changes = not method.no_side_effects
+        writes = changes and method.name not in _HOST_ONLY_CHANGES
+        targets = _change_targets(request, vouch)
+        if writes and any(
+            refuses_change(target, route.read_only_code_hosts) for target in targets
+        ):
+            raise ConnectError(
+                Code.FAILED_PRECONDITION,
+                READ_ONLY_CODE_HOST_MESSAGE,
+                details=failure_details(READ_ONLY_CODE_HOST_REASON),
+            )
         shape = _VIEWER_SHAPES.get(method.name)
         owner = route.viewer is PullRequestViewer.OWNER
         message = await self._unary(
@@ -211,19 +292,21 @@ class HostWorkspaceService(WorkspaceServiceMethods):
             request,
             session_id=route.session_id,
             vouch=vouch,
-            # The host sends its account's rights in a review read only when asked.
+            # The host sends its account's rights in a review read or overview only when asked.
             account_rights=shape is not None and owner,
             unconfirmed=_unconfirmed_change(method.name) if changes else None,
             timeout=_reply_timeout(method.name, changes=changes),
         )
         # Every pull request response is one ``payload`` Struct, the REST route's JSON.
         response: Any = method.response_type.FromString(message)
-        if shape is not None and not owner:
-            shaped = shape(payload_dict(response.payload), route.viewer)
-            return method.response_type(payload=payload_struct(shaped))
-        if method.name not in _OVERVIEW_METHODS:
+        if method.name not in _OVERVIEW_METHODS and (shape is None or owner):
             return response
-        payload = await route.overview(payload_dict(response.payload), sent_at)
+        payload = payload_dict(response.payload)
+        if method.name in _OVERVIEW_METHODS:
+            payload = await route.overview(payload, sent_at)
+        # Trimmed last, so nothing the server swaps in carries the account's rights.
+        if shape is not None and not owner:
+            payload = shape(payload, route.viewer)
         return method.response_type(payload=payload_struct(payload))
 
     def _check_served(self, method: WorkspaceMethod) -> None:
@@ -267,7 +350,8 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         account_rights: bool = False,
         unconfirmed: str | None = None,
         timeout: float = _REPLY_TIMEOUT_S,
-    ) -> AsyncIterator[bytes]:
+        cancel_when_abandoned: bool = False,
+    ) -> AsyncGenerator[bytes, None]:
         """Send one call to the host and yield its serialized responses.
 
         :param session_id: The authorized session, sent on pull request calls only.
@@ -277,6 +361,8 @@ class HostWorkspaceService(WorkspaceServiceMethods):
             answer was lost: once the frame is sent, a timeout is DEADLINE_EXCEEDED, and an
             UNAVAILABLE end, such as a dropped tunnel, or a host's INTERNAL is UNKNOWN.
         :param timeout: Seconds each reply may take.
+        :param cancel_when_abandoned: For a read in ``CANCELLABLE_STREAMS`` only: when the
+            call ends before the host's last reply, e.g. its caller left, tell the host to stop.
         """
         target = self._target
         if isinstance(target, ConnectError):
@@ -284,7 +370,9 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         request_id = secrets.token_hex(8)
         replies: asyncio.Queue[HostWorkspaceReplyFrame] = asyncio.Queue()
         target.host.pending_workspace_calls[request_id] = replies
-        # A caller disconnect doesn't stop the host's read (bounded by the 10 MiB cap).
+        # A caller disconnect doesn't stop the host's read (bounded by the 10 MiB cap), unless
+        # the call is a read that's safe to stop.
+        sent = answered = False
         try:
             call = HostWorkspaceCallFrame(
                 request_id,
@@ -305,6 +393,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                 target.registry.send_text(target.host, frame)
             except ConnectionError as exc:
                 raise ConnectError(Code.UNAVAILABLE, "The session's host disconnected") from exc
+            sent = True
             while True:
                 try:
                     reply = await asyncio.wait_for(replies.get(), timeout=timeout)
@@ -315,6 +404,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                 if reply.message is not None:
                     yield reply.message
                 if reply.done:
+                    answered = True
                     if not reply.error_code:
                         return
                     code = _code(reply.error_code)
@@ -329,6 +419,10 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                     )
         finally:
             target.host.pending_workspace_calls.pop(request_id, None)
+            if cancel_when_abandoned and sent and not answered:
+                with suppress(ConnectionError):
+                    cancel = HostWorkspaceCancelFrame(request_id)
+                    target.registry.send_text(target.host, encode_host_frame(cancel))
 
 
 def _host_forwarder(method: WorkspaceMethod) -> Callable[..., object]:
@@ -339,8 +433,27 @@ def _host_forwarder(method: WorkspaceMethod) -> Callable[..., object]:
             self: HostWorkspaceService, request: Message, _ctx: RequestContext
         ) -> AsyncIterator[Message]:
             self._check_served(method)
-            async for message in self._forward(method.name, request):
-                yield method.response_type.FromString(message)
+            route = self._pull_requests
+            counted = route.session_id if method.name == _CAPTURE_METHOD and route else None
+            with _CAPTURE_STREAMS.hold(counted) as allowed:
+                if not allowed:
+                    yield CaptureWorkingCopyResponse(
+                        phase=CapturePhase.CAPTURE_PHASE_FAILED,
+                        problem=CaptureProblem.CAPTURE_PROBLEM_BUSY,
+                    )
+                    return
+                messages = (
+                    self._pull_request_stream(method, request)
+                    if method.pull_request
+                    else self._forward(
+                        method.name,
+                        request,
+                        cancel_when_abandoned=method.name in CANCELLABLE_STREAMS,
+                    )
+                )
+                async with aclosing(messages) as replies:
+                    async for message in replies:
+                        yield method.response_type.FromString(message)
 
         forward_stream.__name__ = method.python_name
         return forward_stream
@@ -362,10 +475,40 @@ for _method in WORKSPACE_METHODS.values():
         setattr(HostWorkspaceService, _method.python_name, _host_forwarder(_method))
 
 
+async def _vouch(route: PullRequestRoute, request: Message) -> PullRequestVouch | None:
+    """The server's vouch for every pull request a call names.
+
+    A batch names several in ``pull_requests``; each must be one the session links. A
+    vouch makes the host serve any pull request, so it is given only when every one was
+    checked; otherwise the host's own record decides for all of them.
+    """
+    items = getattr(request, "pull_requests", None)
+    if items is None:
+        return await route.vouch(getattr(request, "pr_url", ""))
+    vouches = [await route.vouch(item.pr_url) for item in items]
+    if not vouches or any(vouch is None or not vouch.server_tracked for vouch in vouches):
+        return None
+    return PullRequestVouch(server_tracked=True)
+
+
+def _change_targets(request: Message, vouch: PullRequestVouch | None) -> list[str | None]:
+    """The pull requests a change acts on.
+
+    Each one a batch names; otherwise the one the call names, or else the server's first,
+    which the host would change.
+    """
+    items = getattr(request, "pull_requests", None)
+    if items is not None:
+        return [item.pr_url or None for item in items] or [None]
+    return [getattr(request, "pr_url", "") or (vouch.default_pr_url if vouch else None)]
+
+
 def _reply_timeout(method: str, *, changes: bool) -> float:
     """How long each reply of a pull request call may take."""
     if method == _UPLOAD_METHOD:
         return _UPLOAD_REPLY_TIMEOUT_S
+    if method == _AUTO_MERGE_METHOD:
+        return _AUTO_MERGE_REPLY_TIMEOUT_S
     return _WRITE_REPLY_TIMEOUT_S if changes else _REPLY_TIMEOUT_S
 
 
@@ -374,6 +517,11 @@ def _unconfirmed_change(method: str) -> str:
     if method == _UPLOAD_METHOD:
         # GitHub keeps an unlinked file and nothing else, so attaching again is safe.
         return "Could not confirm the upload. Try attaching the file again."
+    if method == _AUTO_MERGE_METHOD:
+        return (
+            "Could not confirm which pull requests will merge automatically. "
+            "Check GitHub before retrying."
+        )
     if method in _COMMENT_WRITES:
         return "Could not confirm comment posting. Check GitHub before retrying."
     if method in _REVIEW_WRITES:

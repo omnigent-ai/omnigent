@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Node types via explicit reference: the app tsconfig is browser-only, and
 // importing index.css?raw instead yields "" under vitest's CSS stubbing.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 // lightningcss is the minifier @tailwindcss/vite runs during `vite build`
 // (resolved from its dependency tree, so we test the version the build uses).
 import { transform } from "lightningcss";
@@ -10,6 +10,7 @@ import { type ComponentProps, createElement } from "react";
 import { createPortal } from "react-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "./components/ui/tooltip";
@@ -743,9 +744,14 @@ describe("index.css native safe-area layout on the rendered WorkspacePanel", () 
       ),
       {
         container: shell,
-        // The panel reads session snapshots for its tab labels.
+        // The panel reads session snapshots for its tab labels, and the URL for
+        // a space filling the screen.
         wrapper: ({ children }) =>
-          createElement(QueryClientProvider, { client: queryClient }, children),
+          createElement(
+            MemoryRouter,
+            null,
+            createElement(QueryClientProvider, { client: queryClient }, children),
+          ),
       },
     );
     const rail = shell.querySelector<HTMLElement>('aside[aria-label="Workspace"]');
@@ -829,6 +835,19 @@ describe("index.css table link wrapping rule", () => {
     expect(link.matches(selector)).toBe(false);
     link.parentElement?.remove();
   });
+
+  it.each([
+    ["inside a table cell", "table-cell", true],
+    ["outside a table", null, false],
+  ])("treats a PR link drawn with its status %s the same way", (_where, cellAttr, matches) => {
+    // A PR link with its status leaves Streamdown's link attribute off, as its color rule
+    // would hide the state's, and carries its state instead.
+    const link = makeLink(cellAttr);
+    link.removeAttribute("data-streamdown");
+    link.setAttribute("data-pull-request-state", "open");
+    expect(link.matches(selector)).toBe(matches);
+    link.parentElement?.remove();
+  });
 });
 
 /* Pins the table-cell `overflow-wrap: break-word` override so it applies to the cells and never leaks into prose outside a table. */
@@ -872,7 +891,7 @@ describe("index.css table cell wrapping rule", () => {
 
   it("is declared after the link-in-cell rule, consistent with it rather than fighting it", () => {
     const linkRuleIndex = cssSource.indexOf(
-      '[data-streamdown="table-cell"], [data-streamdown="table-header-cell"])\n  [data-streamdown="link"]',
+      '[data-streamdown="table-cell"], [data-streamdown="table-header-cell"])\n  :is([data-streamdown="link"], [data-pull-request-state])',
     );
     const cellRuleIndex = cssSource.indexOf(rule ?? " ");
     expect(linkRuleIndex).toBeGreaterThan(-1);
@@ -1026,6 +1045,13 @@ describe("index.css floating panes", () => {
     expect(token("--floating-backdrop-image")).toBe(
       "linear-gradient(transparent 35%, rgb(255 255 255 / 6%)), linear-gradient( 135deg, rgb(255 255 255 / 4%), transparent calc(0.6 * (var(--app-sidebar-width, 0px) + 100dvh) * 0.7071) )",
     );
+  });
+
+  it("paints a split's chat pane on the lone chat card's dark surface", () => {
+    const chatSurface = ruleFor(
+      '.dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface], .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface] > [data-chat-pane-body-host]',
+    );
+    expect(chatSurface).toContain("background: var(--floating-card-canvas)");
   });
 
   it("sets the cards' canvas on the shell, where the sidebar width it is placed by is known", () => {
@@ -1912,5 +1938,66 @@ describe("index.css pane strip window-corner inset", () => {
     expect(
       ruleFor("html[data-electron-mac] [data-pane-strip][data-pane-strip-title-bar-row]"),
     ).toContain("height: var(--pane-window-top-row)");
+  });
+});
+
+describe("space Create session dimming", () => {
+  const rule = topLevelRules(indexCssSource).find((candidate) =>
+    candidate.selector.includes("[data-space-session-scrim]"),
+  );
+
+  it("drops the sidebar under the dimming only while the root is marked", () => {
+    // The sidebar carries z-50 on desktop, above the menu's z-49 scrim; without this it stays
+    // bright while everything else dims. A :has() over the page would restyle it on every
+    // DOM change, so the menu marks the root instead.
+    expect(rule?.selector).not.toContain(":has(");
+    const sidebar = document.createElement("aside");
+    sidebar.className = "conversations-sidebar";
+    sidebar.style.position = "relative";
+    document.body.appendChild(sidebar);
+    const root = document.documentElement;
+    withStyle(
+      `.conversations-sidebar { z-index: 50; }\n${rule?.selector} { ${rule?.body} }`,
+      () => {
+        expect(getComputedStyle(sidebar).zIndex).toBe("50");
+        root.setAttribute("data-space-session-scrim", "");
+        expect(getComputedStyle(sidebar).zIndex).toBe("auto");
+        root.removeAttribute("data-space-session-scrim");
+        expect(getComputedStyle(sidebar).zIndex).toBe("50");
+      },
+    );
+    sidebar.remove();
+  });
+});
+
+/** The body of the first top-level `selector {` rule in index.css, up to its closing brace. */
+function topLevelRuleBody(selector: string): string {
+  const start = indexCssSource.indexOf(`\n${selector} {\n`);
+  if (start === -1) return "";
+  const end = indexCssSource.indexOf("\n}\n", start);
+  return indexCssSource.slice(start, end);
+}
+
+describe("named status hues", () => {
+  // Every `status-<hue>` the app's sources name, such as merged pull requests' purple.
+  const usedHues = new Set(
+    (readdirSync("src", { recursive: true }) as string[])
+      .filter((file) => /\.(tsx?|css)$/.test(file) && !/\.test\.|(^|\/)index\.css$/.test(file))
+      .flatMap((file) => [
+        ...readFileSync(`src/${file}`, "utf8").matchAll(
+          /\b(?:text|bg|border|fill|stroke|ring|outline|decoration|from|to|via)-status-([a-z]+)\b|var\(--status-([a-z]+)\)/g,
+        ),
+      ])
+      .map((match) => match[1] ?? match[2]!),
+  );
+
+  it("finds the hues the pull request states use", () => {
+    expect([...usedHues]).toEqual(expect.arrayContaining(["green", "red", "purple"]));
+  });
+
+  it.each([...usedHues])("defines %s for light and dark, with its utility color", (hue) => {
+    expect(indexCssSource).toContain(`--color-status-${hue}: var(--status-${hue});`);
+    expect(topLevelRuleBody(":root")).toMatch(new RegExp(`--status-${hue}: [^;]+;`));
+    expect(topLevelRuleBody(".dark")).toMatch(new RegExp(`--status-${hue}: [^;]+;`));
   });
 });

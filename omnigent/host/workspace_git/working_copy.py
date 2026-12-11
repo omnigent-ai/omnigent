@@ -7,6 +7,7 @@ fetches. Comparisons of revisions a person typed build on these helpers in ``com
 from __future__ import annotations
 
 import asyncio
+import re
 import stat
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -64,6 +65,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     ResolveWorkingCopyBaseRequest,
     ResolveWorkingCopyBaseResponse,
     WorkingCopyBase,
+    WorkingCopySnapshot,
     WorkingFileMetadata,
 )
 from omnigent.entities.environment_filesystem import InvalidPath
@@ -80,7 +82,7 @@ from omnigent.host.workspace_git.runner import (
     is_object_name,
 )
 from omnigent.inner.async_utils import run_sync_on_thread
-from omnigent.runner.environment_filesystem import _lstat_beneath, _validate_path
+from omnigent.runner.environment_filesystem import _validate_path, lstat_beneath
 from omnigent.workspace_fs import guess_content_type
 
 LISTING_DEADLINE_S = 20.0
@@ -187,6 +189,7 @@ class ComparisonBase:
     :param base_display: For revisions, the base revision as asked for or defaulted.
     :param head_display: For revisions, the head revision as asked for; empty for the working copy.
     :param head_is_working_copy: For revisions, whether the head is the working copy.
+    :param snapshot: For a working-copy comparison listed from a snapshot, which one.
     """
 
     kind: ComparisonKind
@@ -197,6 +200,7 @@ class ComparisonBase:
     base_display: str = ""
     head_display: str = ""
     head_is_working_copy: bool = False
+    snapshot: WorkingCopySnapshot | None = None
 
     def to_message(self) -> WorkingCopyBase:
         message = WorkingCopyBase(
@@ -211,6 +215,8 @@ class ComparisonBase:
             message.base_display = self.base_display
             message.head_display = self.head_display
             message.head_is_working_copy = self.head_is_working_copy
+        if self.snapshot is not None:
+            message.snapshot.CopyFrom(self.snapshot)
         return message
 
 
@@ -266,13 +272,15 @@ async def default_branch(repository: GitRepository, deadline: Deadline) -> tuple
     """The default branch as a full ref and its short name, or None when there is none.
 
     The remote is the current branch's upstream remote, else its push remote, else ``origin``.
-    That remote's default branch wins, then an upstream naming a different branch, then
-    ``origin/HEAD``.
+    That remote's default branch wins, then an upstream naming a different branch, then the
+    remote branch the current branch was created from, then ``origin/HEAD``.
     """
     branch_output = await run_allowing_absent(repository, ["symbolic-ref", "-q", "HEAD"], deadline)
     branch_ref = first_line(branch_output) if branch_output else ""
     remote: str | None = None
     upstream_candidate: str | None = None
+    own_copies: set[str] = set()
+    tracked_remotes: set[str] = set()
     if branch_ref:
         tracking = await repository.run(
             [
@@ -286,7 +294,10 @@ async def default_branch(repository: GitRepository, deadline: Deadline) -> tuple
         )
         fields = tracking.decode("utf-8", "replace").rstrip("\n").split("\0")
         if len(fields) == 5:
-            _ref, upstream, upstream_remote, _push, push_remote = fields
+            _ref, upstream, upstream_remote, push, push_remote = fields
+            tracked_remotes = {
+                name for name in (upstream_remote, push_remote) if name not in ("", ".")
+            }
             remote = next(
                 (name for name in (upstream_remote, push_remote) if name not in ("", ".")), None
             )
@@ -297,7 +308,16 @@ async def default_branch(repository: GitRepository, deadline: Deadline) -> tuple
             branch_name = branch_ref.removeprefix("refs/heads/")
             if upstream_branch and upstream_branch != branch_name:
                 upstream_candidate = upstream
+            # The branch's own copies on its remotes, as after ``git push -u``.
+            own_copies = {upstream, push} | {
+                f"refs/remotes/{name}/{branch_name}"
+                for name in (upstream_remote, push_remote)
+                if name not in ("", ".")
+            }
     remote_name = remote or "origin"
+    if branch_ref:
+        # Its copy on the remote it falls back to, for a branch that tracks nothing.
+        own_copies.add(f"refs/remotes/{remote_name}/{branch_ref.removeprefix('refs/heads/')}")
     found = await _remote_default_ref(repository, remote_name, deadline)
     if found is not None:
         return found
@@ -305,9 +325,122 @@ async def default_branch(repository: GitRepository, deadline: Deadline) -> tuple
         repository, upstream_candidate, deadline
     ):
         return upstream_candidate, upstream_candidate.removeprefix("refs/remotes/")
+    if branch_ref:
+        start = await _remote_start_point(
+            repository, branch_ref, tracked_remotes | {remote_name}, own_copies, deadline
+        )
+        if start is not None:
+            return start, start.removeprefix("refs/remotes/")
     if remote_name == "origin":
         return None
     return await _remote_default_ref(repository, "origin", deadline)
+
+
+_CREATED_FROM = "branch: Created from "
+# Characters Git refuses in a ref name, which revision expressions such as ``next~1`` use.
+_NOT_IN_A_REF_NAME = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+
+
+def _is_plain_ref_name(name: str) -> bool:
+    """Whether Git would accept ``name`` as a ref's name, not an expression like ``HEAD@{2}``."""
+    if (
+        not name
+        or name == "@"
+        or name.startswith("-")
+        or name.endswith(".")
+        or "@{" in name
+        or ".." in name
+        or _NOT_IN_A_REF_NAME.search(name)
+    ):
+        return False
+    components = name.split("/")
+    return all(
+        component and not component.startswith(".") and not component.endswith(".lock")
+        for component in components
+    )
+
+
+async def _remote_start_point(
+    repository: GitRepository,
+    branch_ref: str,
+    remotes: set[str],
+    own_copies: set[str],
+    deadline: Deadline,
+) -> str | None:
+    """The remote branch ``branch_ref`` was created from, by its oldest reflog entry, or None.
+
+    The recorded start counts only as exactly ``<remote>/<name>``: ``<remote>`` one of
+    ``remotes``, ``<name>`` neither ``HEAD`` nor the branch's own name, and Git listing that
+    exact remote-tracking ref, spelled the same, with no ref, tag or local branch of that name.
+    Anything else, such as a commit, a tag, a local branch, a qualified, deleted or shadowed name
+    or an expression, or a reflog that's off or expired, is None.
+    """
+    # Only the oldest entry is read, so a long-lived branch's reflog stays within the output cap.
+    counted = await repository.run_unchecked(
+        ["rev-list", "--walk-reflogs", "--count", branch_ref, "--"], deadline=deadline
+    )
+    count = first_line(counted.stdout) if counted.success else ""
+    if not count.isdecimal() or int(count) == 0:
+        return None
+    # Through ``log``, which the runner keeps from running a signature helper. An entry past the
+    # output cap is some long subject, never a usable start.
+    entry = await repository.run_unchecked(
+        [
+            "log",
+            "--walk-reflogs",
+            "-1",
+            "--format=%gs",
+            f"{branch_ref}@{{{int(count) - 1}}}",
+            "--",
+        ],
+        deadline=deadline,
+        allow_partial=True,
+    )
+    # Git ends the entry with LF alone; a ref name may hold other Unicode spaces and separators.
+    oldest = (
+        entry.stdout.decode("utf-8", "replace").split("\n", 1)[0]
+        if entry.success and not entry.overflowed
+        else ""
+    )
+    if not oldest.startswith(_CREATED_FROM):
+        return None
+    start = oldest.removeprefix(_CREATED_FROM)
+    if not _is_plain_ref_name(start) or start.startswith("refs/"):
+        return None
+    # Exactly one of the branch's remotes names it, so ``a/b/c`` can't be read two ways.
+    names = [start[len(remote) + 1 :] for remote in remotes if start.startswith(f"{remote}/")]
+    if len(names) != 1:
+        return None
+    name = names[0]
+    candidate = f"refs/remotes/{start}"
+    if (
+        name in ("", "HEAD")
+        or name == branch_ref.removeprefix("refs/heads/")
+        or candidate in own_copies
+    ):
+        return None
+    # The refs of exactly these names, as Git lists them. A lookup by path would also find
+    # ``fork/Next`` for ``fork/next`` on a case-insensitive filesystem; a listing doesn't.
+    shadows = {f"refs/{start}", f"refs/tags/{start}", f"refs/heads/{start}"}
+    # The patterns match refs below these names too. A listing past the cap could leave out a
+    # shadowing ref, so it's no start at all, like a failed one.
+    listed = await repository.run_unchecked(
+        ["for-each-ref", "--format=%(refname)", "--", candidate, *sorted(shadows)],
+        deadline=deadline,
+        allow_partial=True,
+    )
+    if not listed.success or listed.overflowed:
+        return None
+    names = set(listed.stdout.decode("utf-8", "replace").split("\n"))
+    # That exact remote-tracking ref still there, and nothing else Git could have read the name
+    # as when the branch was created: a ref, tag or local branch of that name.
+    if (
+        candidate not in names
+        or shadows & names
+        or await verify_commit(repository, candidate, deadline) is None
+    ):
+        return None
+    return candidate
 
 
 async def _remote_default_ref(
@@ -437,15 +570,28 @@ def _is_object_present(name: str) -> bool:
     return is_object_name(name) and any(character != "0" for character in name)
 
 
-def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[ChangedFile], int]:
-    """Changed files from ``diff --raw -z``, and how many names weren't UTF-8.
+@dataclass(frozen=True)
+class UnlistedFile:
+    """A changed file the listing leaves out: its name isn't UTF-8, or leaves the folder."""
+
+    name: bytes
+    # Its blobs on each side that has one.
+    objects: tuple[str, ...]
+    # A crafted tree's name with a `..`, `.` or empty component, which Git won't check out.
+    leaves_folder: bool = False
+
+
+def parse_raw_diff(
+    output: bytes, *, committed_head: bool
+) -> tuple[list[ChangedFile], list[UnlistedFile]]:
+    """Changed files from ``diff --raw -z``, and the ones whose names weren't UTF-8.
 
     With ``committed_head``, each record's new object is the head's blob.
     :raises ComparisonUnavailableError: TOO_MANY_FILES past the listing's limit.
     """
     records = iter(output.split(b"\0"))
     entries: list[ChangedFile] = []
-    unrepresentable = 0
+    unlisted: list[UnlistedFile] = []
     for header in records:
         if not header:
             continue
@@ -456,12 +602,15 @@ def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[Changed
         if len(parts) != 5:
             continue
         old_mode, new_mode, old_object, new_object, status_text = parts
+        present = (old_object, *([new_object] if committed_head else []))
+        objects = tuple(name for name in present if _is_object_present(name))
         try:
             path_text = path.decode("utf-8")
         except UnicodeDecodeError:
-            unrepresentable += 1
+            unlisted.append(UnlistedFile(name=path, objects=objects))
             continue
         if not is_inside(path_text):
+            unlisted.append(UnlistedFile(name=path, objects=objects, leaves_folder=True))
             continue
         entry = ChangedFile(
             path=path_text,
@@ -481,7 +630,12 @@ def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[Changed
     for entry in entries:
         if not unique or unique[-1].path != entry.path:
             unique.append(entry)
-    return unique, unrepresentable
+    return unique, unlisted
+
+
+def unrepresentable_names(unlisted: Sequence[UnlistedFile]) -> int:
+    """How many of the files left out of a listing are so because their names aren't UTF-8."""
+    return sum(not file.leaves_folder for file in unlisted)
 
 
 async def object_sizes(
@@ -573,14 +727,14 @@ async def mark_filtered(
             entry.problem = CHANGED_FILE_PROBLEM_FILTERED
 
 
-def _argument_batches(paths: Sequence[str]) -> list[list[str]]:
-    """Split paths into lists of at most ``_ARGUMENT_BATCH_BYTES`` each."""
+def argument_batches(paths: Sequence[str], budget: int = _ARGUMENT_BATCH_BYTES) -> list[list[str]]:
+    """Split paths into lists of at most ``budget`` bytes of arguments each."""
     batches: list[list[str]] = []
     batch: list[str] = []
     size = 0
     for path in paths:
         length = len(path.encode()) + 1
-        if batch and size + length > _ARGUMENT_BATCH_BYTES:
+        if batch and size + length > budget:
             batches.append(batch)
             batch, size = [], 0
         batch.append(path)
@@ -610,7 +764,7 @@ async def count_lines(
     ]
     counts: dict[str, tuple[int, int] | None] = {}
     collected = 0
-    for batch in _argument_batches(countable):
+    for batch in argument_batches(countable):
         output = await repository.run(
             numstat_arguments(batch),
             deadline=deadline,
@@ -641,7 +795,7 @@ def working_metadata(working_directory: Path, path: str) -> WorkingFileMetadata 
     No directory on the way may be a symlink, so nothing outside the
     working directory is ever described.
     """
-    metadata = _lstat_beneath(working_directory, path)
+    metadata = lstat_beneath(working_directory, path)
     if metadata is None:
         return None
     return WorkingFileMetadata(
@@ -662,7 +816,7 @@ def _record_working_metadata(working_directory: Path, entries: Sequence[ChangedF
 
 
 def _untracked_entry(working_directory: Path, path: str) -> ChangedFile:
-    metadata = _lstat_beneath(working_directory, path)
+    metadata = lstat_beneath(working_directory, path)
     is_link = metadata is not None and stat.S_ISLNK(metadata.st_mode)
     return ChangedFile(
         path=path,
@@ -709,7 +863,8 @@ async def list_changes(
             stdout_bytes=LISTING_OUTPUT_BYTES,
         ),
     )
-    entries, unrepresentable = parse_raw_diff(diff_output, committed_head=False)
+    entries, unlisted = parse_raw_diff(diff_output, committed_head=False)
+    unrepresentable = unrepresentable_names(unlisted)
     listed_by_diff = list(entries)
     conflicted = _conflicted_paths(unmerged_output)
     for entry in entries:
@@ -838,18 +993,43 @@ async def resolve_working_copy_base(
 
 
 async def list_working_copy_changes(
-    root: Path, request: ListWorkingCopyChangesRequest, checked: CheckedRepository = None
+    root: Path,
+    request: ListWorkingCopyChangesRequest,
+    checked: CheckedRepository = None,
+    *,
+    workspace: Path | None = None,
 ) -> ListWorkingCopyChangesResponse:
     """The changes against the requested base, beneath ``root``.
 
-    A comparison that can't be made answers with its reason in ``base.unavailable``.
+    A comparison that can't be made answers with its reason in ``base.unavailable``. With
+    working-copy snapshots on, a working-copy comparison that asks ``from_snapshot`` is listed
+    from the latest snapshot.
 
     :param checked: The repository a folder check already found at ``root``, reused as is.
+    :param workspace: The workspace the request reads; defaults to ``root``.
     """
     deadline = Deadline(LISTING_DEADLINE_S)
     try:
         repository, base = await resolve_comparison(root, request.comparison, deadline, checked)
-        if base.kind == COMPARISON_KIND_REVISIONS:
+        # Imported here: the snapshot comparison builds on this module.
+        from omnigent.host.workspace_git.snapshot_comparison import snapshot_changes
+
+        working_copy_head = base.kind != COMPARISON_KIND_REVISIONS or base.head_is_working_copy
+        # Only a client that asks, since it must read the head side from the snapshot too.
+        from_snapshot = (
+            await snapshot_changes(
+                repository,
+                base,
+                workspace or root,
+                deadline,
+                nested_repositories=request.nested_repositories,
+            )
+            if working_copy_head and request.from_snapshot
+            else None
+        )
+        if from_snapshot is not None:
+            changes = from_snapshot
+        elif base.kind == COMPARISON_KIND_REVISIONS:
             # Imported here: the revision comparison builds on this module.
             from omnigent.host.workspace_git.comparison import list_revision_changes
 
@@ -888,6 +1068,10 @@ async def read_base_file(
         repository = await checked_or_discovered(root, deadline, checked)
         if repository is None:
             raise ConnectError(Code.FAILED_PRECONDITION, "The workspace isn't in a Git repository")
+        from omnigent.host.workspace_git.snapshot_comparison import snapshot_reader
+
+        # A snapshot commit lives in the host's store; read its blobs from there.
+        repository = await snapshot_reader(repository, request.commit, deadline) or repository
         size = await _blob_size_at(repository, request, relative, deadline)
         # Larger requests are lowered to the server's limit, as for ReadFile.
         limit = min(

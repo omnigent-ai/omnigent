@@ -16,10 +16,19 @@ import { requestFileFinder, requestTextSearch, useFileFinderStore } from "@/stor
 const workspace = vi.hoisted(() => ({
   paths: [] as string[],
   serveable: true as boolean | undefined,
+  // The options of the latest file search.
+  searchOptions: undefined as { indexedOnly?: boolean } | undefined,
 }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
   useWorkspaceServeable: () => workspace.serveable,
-  useWorkspaceFileSearch: (_sessionId: string, query: string) => {
+  useWorkspaceFileSearch: (
+    _sessionId: string,
+    query: string,
+    _include?: string,
+    _exclude?: string,
+    options?: { indexedOnly?: boolean },
+  ) => {
+    workspace.searchOptions = options;
     const typed = query.trim().toLowerCase();
     const data: WorkspaceFileSearchResult | undefined = typed
       ? {
@@ -115,21 +124,24 @@ function renderHost(sessionId: string | null = SESSION, { textSearch = true } = 
   const openFile = vi.fn();
   const showTextSearch = vi.fn();
   const queryClient = new QueryClient();
-  render(
+  const host = (hosted: string | null) => (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter>
         <TooltipProvider>
           <GoToFileHost
-            sessionId={sessionId}
+            sessionId={hosted}
             openFile={openFile}
             showTextSearch={showTextSearch}
             textSearch={textSearch}
           />
         </TooltipProvider>
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { openFile, showTextSearch, queryClient };
+  const { rerender } = render(host(sessionId));
+  /** Hosts another session, or none, in place, as the shell does when file access changes. */
+  const rehost = (hosted: string | null) => rerender(host(hosted));
+  return { openFile, showTextSearch, queryClient, rehost };
 }
 
 const input = () => screen.queryByTestId("go-to-file-input");
@@ -168,9 +180,22 @@ describe("GoToFileHost", () => {
       command.id.startsWith("go-to-file:"),
     );
     expect(rows.map((row) => [row.label, row.shortcut])).toEqual([
-      ["Go to File in Workspace…", "palette.files"],
-      ["Search Text in Workspace…", "palette.text"],
+      ["Go to file in workspace…", "palette.files"],
+      ["Search text in workspace…", "palette.text"],
     ]);
+  });
+
+  it("finds only files and text, with no session search in its tabs or ⌘K", async () => {
+    renderHost();
+    act(() => void requestFileFinder(SESSION));
+    await screen.findByTestId("go-to-file-input");
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      expect.stringMatching(/^Files/),
+      expect.stringMatching(/^Text/),
+    ]);
+    expect(registeredPaletteCommands().map((command) => command.label)).not.toContain(
+      "Search in Sessions…",
+    );
   });
 
   it("opens from its chord and closes from it again", async () => {
@@ -184,13 +209,15 @@ describe("GoToFileHost", () => {
   it("opens from its ⌘K row, finds a file by name and opens it", async () => {
     const { openFile } = renderHost();
     const row = registeredPaletteCommands().find((command) =>
-      command.label.startsWith("Go to File"),
+      command.label.startsWith("Go to file"),
     )!;
     act(() => row.run());
     const field = await screen.findByTestId("go-to-file-input");
     await userEvent.type(field, "widg");
     const option = await screen.findByRole("option", { name: /widget\.ts/ });
     expect(screen.queryByRole("option", { name: /window\.ts/ })).toBeNull();
+    // Each keystroke searches Git's index alone, never waiting on a walk of the disk.
+    expect(workspace.searchOptions).toEqual({ indexedOnly: true });
     // The active match shows beside the list.
     expect(screen.getByTestId("go-to-file-preview")).toHaveTextContent("contents of src/widget.ts");
     await userEvent.click(option);
@@ -209,7 +236,7 @@ describe("GoToFileHost", () => {
     renderHost();
     act(() => void requestFileFinder(SESSION, { query: "guide" }));
     expect(await screen.findByTestId("go-to-file-input")).toHaveValue("guide");
-    // Search Text in Workspace… from a selection, with Go to File already open.
+    // Search text in workspace… from a selection, with Go to File already open.
     act(() => void requestTextSearch(SESSION, { query: "needle" }));
     await waitFor(() => expect(input()).toHaveValue("needle"));
     expect(screen.getByRole("tab", { name: /Text/ })).toHaveAttribute("aria-selected", "true");
@@ -381,7 +408,7 @@ describe("GoToFileHost", () => {
   it("offers no Search Text where the session's files can't be searched for text", () => {
     const { showTextSearch } = renderHost(SESSION, { textSearch: false });
     expect(registeredPaletteCommands().map((command) => command.label)).not.toContain(
-      "Search Text in Workspace…",
+      "Search text in workspace…",
     );
     expect(requestTextSearch(SESSION)).toBe(false);
     act(() => pressSearchText());
@@ -390,6 +417,19 @@ describe("GoToFileHost", () => {
     // Go to File still opens, without a Text tab.
     act(() => void requestFileFinder(SESSION));
     expect(screen.queryByRole("tab", { name: /Text/ })).toBeNull();
+  });
+
+  it("stays closed when the session's files come back after going away while it was open", async () => {
+    const { rehost } = renderHost();
+    act(() => void requestFileFinder(SESSION));
+    expect(await screen.findByTestId("go-to-file-input")).toBeInTheDocument();
+    rehost(null);
+    expect(input()).toBeNull();
+    rehost(SESSION);
+    expect(input()).toBeNull();
+    // A new request still opens it.
+    act(() => void requestFileFinder(SESSION));
+    expect(await screen.findByTestId("go-to-file-input")).toBeInTheDocument();
   });
 
   it("hosts nothing without a session, so every entry point says it's unavailable", () => {
