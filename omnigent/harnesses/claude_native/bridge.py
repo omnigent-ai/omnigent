@@ -3753,8 +3753,30 @@ def _merge_disallowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str
 _TRANSCRIPT_ROOT_RECORD_DIR_NAME = "transcript-roots"
 # A root that matches no path, used when a sandboxed session's record is unreadable.
 _REFUSED_TRANSCRIPT_ROOT = Path(os.sep, "\x00refused-transcript-root")
-_SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
-_TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], Path]] = {}
+
+
+class PinnedTranscriptRoot(Path):
+    """
+    A sandboxed session's trusted root, with its real path and identity pinned.
+
+    Paths derived from it, such as ``root / "name"``, carry no pin and confine nothing.
+    """
+
+    def __init__(
+        self,
+        *pathsegments: str | os.PathLike[str],
+        resolved: str | None = None,
+        device: int | None = None,
+        inode: int | None = None,
+    ) -> None:
+        super().__init__(*pathsegments)
+        self.resolved = resolved
+        self.device = device
+        self.inode = inode
+
+
+_SANDBOXED_TRANSCRIPT_ROOTS: dict[str, PinnedTranscriptRoot | None] = {}
+_TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], PinnedTranscriptRoot]] = {}
 _SANDBOXED_TRANSCRIPT_ROOTS_LOCK = threading.Lock()
 
 
@@ -3766,6 +3788,26 @@ def _transcript_root_record(bridge_dir: Path) -> Path:
     return bridge_dir.parent / _TRANSCRIPT_ROOT_RECORD_DIR_NAME / bridge_dir.name
 
 
+def _pin_transcript_root(root: Path) -> tuple[str, str, int, int]:
+    """
+    Create *root* if needed and pin it; it must be a real directory, not a symlink.
+
+    :param root: The session's own transcript folder, absolute.
+    :returns: Its trusted path, real path, ``st_dev`` and ``st_ino``.
+    :raises RuntimeError: When *root* is a symlink or not a directory.
+    """
+    trusted = os.path.normpath(os.path.abspath(root))
+    os.makedirs(trusted, mode=0o700, exist_ok=True)
+    named = os.lstat(trusted)
+    if not stat.S_ISDIR(named.st_mode):
+        raise RuntimeError("the sandboxed transcript root must be a real directory")
+    resolved = os.path.realpath(trusted)
+    status = os.stat(resolved)
+    if (status.st_dev, status.st_ino) != (named.st_dev, named.st_ino):
+        raise RuntimeError("the sandboxed transcript root changed while it was pinned")
+    return trusted, resolved, status.st_dev, status.st_ino
+
+
 def set_sandboxed_transcript_root(bridge_dir: Path, root: Path | None) -> None:
     """
     Record, or clear, the transcript root a sandboxed session's reads must stay under.
@@ -3774,18 +3816,23 @@ def set_sandboxed_transcript_root(bridge_dir: Path, root: Path | None) -> None:
     :param root: The session's own transcript folder, or ``None`` for an
         unsandboxed session.
     :raises ValueError: When *root* is not an absolute path.
+    :raises RuntimeError: When *root* is a symlink or not a directory.
     """
     if root is not None and not root.is_absolute():
         raise ValueError("a sandboxed transcript root must be absolute")
-    resolved = Path(os.path.realpath(root)) if root is not None else None
     record = _transcript_root_record(bridge_dir)
-    if resolved is None:
+    trusted: PinnedTranscriptRoot | None = None
+    if root is None:
         record.unlink(missing_ok=True)
     else:
+        path, resolved, device, inode = _pin_transcript_root(root)
+        trusted = PinnedTranscriptRoot(path, resolved=resolved, device=device, inode=inode)
         _ensure_secure_dir(record.parent)
-        _write_json_file(record, {"root": str(resolved)})
+        _write_json_file(
+            record, {"root": path, "resolved": resolved, "device": device, "inode": inode}
+        )
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        _SANDBOXED_TRANSCRIPT_ROOTS[_transcript_root_key(bridge_dir)] = resolved
+        _SANDBOXED_TRANSCRIPT_ROOTS[_transcript_root_key(bridge_dir)] = trusted
 
 
 def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
@@ -3817,12 +3864,23 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
         data = _read_json_file(record)
     except (OSError, ValueError):
         return _REFUSED_TRANSCRIPT_ROOT
-    raw = data.get("root") if isinstance(data, dict) else None
-    if not isinstance(raw, str) or not os.path.isabs(raw):
+    if not isinstance(data, dict):
         return _REFUSED_TRANSCRIPT_ROOT
+    raw, resolved = data.get("root"), data.get("resolved")
+    device, inode = data.get("device"), data.get("inode")
+    if (
+        not isinstance(raw, str)
+        or not os.path.isabs(raw)
+        or not isinstance(resolved, str)
+        or not os.path.isabs(resolved)
+        or type(device) is not int
+        or type(inode) is not int
+    ):
+        return _REFUSED_TRANSCRIPT_ROOT
+    pinned = PinnedTranscriptRoot(raw, resolved=resolved, device=device, inode=inode)
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        _TRANSCRIPT_ROOT_RECORDS[key] = (identity, Path(raw))
-    return Path(raw)
+        _TRANSCRIPT_ROOT_RECORDS[key] = (identity, pinned)
+    return pinned
 
 
 def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
@@ -3841,6 +3899,22 @@ def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
     return _read_transcript_root_record(bridge_dir)
 
 
+def _pinned_root(root: Path) -> tuple[str, str, int, int] | None:
+    """The trusted path, real path and pinned identity of *root*, if it was pinned."""
+    if (
+        not isinstance(root, PinnedTranscriptRoot)
+        or root.resolved is None
+        or root.device is None
+        or root.inode is None
+    ):
+        return None
+    return os.path.normpath(str(root)), root.resolved, root.device, root.inode
+
+
+def _under(path: str, base: str) -> bool:
+    return path.startswith(base.rstrip(os.sep) + os.sep)
+
+
 def contained_transcript_path(path: str | Path, root: Path | None) -> Path | None:
     """
     Return *path* when it lies under *root*, checked by name and by real path.
@@ -3848,20 +3922,21 @@ def contained_transcript_path(path: str | Path, root: Path | None) -> Path | Non
     :param path: A transcript path, e.g. one a hook payload reported.
     :param root: The session's recorded root, or ``None`` when unsandboxed.
     :returns: The path itself when *root* is ``None``; otherwise its normalized
-        absolute form when both it and its real path are strictly under *root*,
-        else ``None``.
+        absolute form when it is under the trusted root (or its real path) by
+        name and its real path is under the root's real path, else ``None``.
     """
     if root is None:
         return Path(path)
-    if root == _REFUSED_TRANSCRIPT_ROOT:
+    pin = _pinned_root(root)
+    if pin is None:
         return None
-    base = os.path.normpath(str(root)).rstrip(os.sep) + os.sep
+    trusted, resolved, _device, _inode = pin
     try:
         named = os.path.normpath(os.path.abspath(path))
         real = os.path.realpath(named)
     except (OSError, ValueError):
         return None
-    if not named.startswith(base) or not real.startswith(base):
+    if not (_under(named, trusted) or _under(named, resolved)) or not _under(real, resolved):
         return None
     return Path(named)
 
@@ -3870,29 +3945,36 @@ def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
     """
     Open a transcript for binary reading, confined to *root* when one is set.
 
-    A confined open walks from *root* one directory at a time with ``O_NOFOLLOW``,
-    so no symlink in the path is followed, and the result must be a regular file.
+    A confined open anchors on the root's real path without following a symlink,
+    checks the opened directory is the one pinned when the root was recorded, then
+    walks down one directory at a time with ``O_NOFOLLOW``. The result must be a
+    regular file.
 
     :param path: Transcript path to open.
     :param root: The session's recorded root, or ``None`` when unsandboxed.
     :returns: A binary file object.
     :raises PermissionError: When a confined path is outside *root*, crosses a
-        symlink, or isn't a regular file.
+        symlink, isn't a regular file, or the root isn't the pinned directory.
     """
     if root is None:
         return open(path, "rb")
+    pin = _pinned_root(root)
     contained = contained_transcript_path(path, root)
-    if contained is None:
+    if contained is None or pin is None:
         raise PermissionError("transcript path is outside the session's transcript root")
-    parts = contained.relative_to(os.path.normpath(str(root))).parts
+    trusted, resolved, device, inode = pin
+    named = str(contained)
+    base = trusted if _under(named, trusted) else resolved
+    parts = Path(named).relative_to(base).parts
     if not parts or any(part in ("", ".", "..") for part in parts):
         raise PermissionError("transcript path is outside the session's transcript root")
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     descriptor: int | None = None
     try:
-        descriptor = os.open(
-            os.path.normpath(str(root)), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-        )
+        descriptor = os.open(resolved, directory_flags)
+        anchor = os.fstat(descriptor)
+        if (anchor.st_dev, anchor.st_ino) != (device, inode):
+            raise PermissionError("transcript root is not the pinned directory")
         for part in parts[:-1]:
             child = os.open(part, directory_flags, dir_fd=descriptor)
             os.close(descriptor)
@@ -3907,9 +3989,9 @@ def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
     except OSError as exc:
         if descriptor is not None:
             os.close(descriptor)
-        if isinstance(exc, FileNotFoundError):
+        if isinstance(exc, (FileNotFoundError, PermissionError)):
             raise
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise PermissionError("transcript path crosses a symlink or non-directory") from exc
         raise
     try:

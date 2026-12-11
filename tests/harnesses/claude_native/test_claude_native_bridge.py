@@ -19432,6 +19432,11 @@ def _sandboxed_bridge(tmp_path: Path, *, sandboxed: bool = True) -> tuple[Path, 
         workspace=tmp_path / "workspace",
         sandboxed_transcript_root=root if sandboxed else None,
     )
+    if sandboxed:
+        # The pinned root the host uses, equal to the folder created above.
+        pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+        assert pinned == root
+        root = pinned
     return bridge_dir, root, outside
 
 
@@ -19450,6 +19455,15 @@ def _read_items(path: Path, root: Path) -> list[Any]:
     return read_transcript_items_from_offset(
         path, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
     ).items
+
+
+def _forget_transcript_roots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start from empty memory, as another host process such as the executor does."""
+    for name in (
+        "_SANDBOXED_TRANSCRIPT_ROOTS",
+        "_TRANSCRIPT_ROOT_RECORDS",
+    ):
+        monkeypatch.setattr(claude_native_bridge, name, {})
 
 
 def test_sandboxed_bridge_refuses_a_reported_transcript_outside_its_root(tmp_path: Path) -> None:
@@ -19564,11 +19578,15 @@ def test_sandboxed_cursor_fingerprint_does_not_read_through_a_symlink(tmp_path: 
     assert _jsonl_cursor_fingerprint(link, 10, transcript_root=root) is None
 
 
-def test_unsandboxed_bridge_reads_reported_transcripts_as_before(tmp_path: Path) -> None:
+def test_unsandboxed_bridge_reads_reported_transcripts_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
-
     _start_session(bridge_dir, outside)
+    # Another host process starts with empty memory and finds no record either.
+    _forget_transcript_roots(monkeypatch)
 
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
     assert read_transcript_path(bridge_dir) == outside
     result = read_transcript_items_from_offset(
         outside, 0, start_line=0, agent_name="claude-native-ui"
@@ -19580,41 +19598,40 @@ def test_sandboxed_root_holds_in_a_process_without_runner_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    # Another host process, such as the native executor, starts with empty memory.
-    monkeypatch.setattr(claude_native_bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
-    monkeypatch.setattr(claude_native_bridge, "_TRANSCRIPT_ROOT_RECORDS", {})
+    inside = root / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    _forget_transcript_roots(monkeypatch)
 
     found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
 
-    assert found == Path(os.path.realpath(root))
+    assert found == root
     assert _read_items(outside, found) == []
+    assert [item.item_type for item in _read_items(inside, found)] == ["message"]
 
 
+@pytest.mark.parametrize("damage", ["malformed", "denied"])
 def test_unreadable_sandboxed_root_record_refuses_every_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
 ) -> None:
     bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
     inside = root / "session-1.jsonl"
     inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
-    monkeypatch.setattr(claude_native_bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
-    monkeypatch.setattr(claude_native_bridge, "_TRANSCRIPT_ROOT_RECORDS", {})
-    record = bridge_dir.parent / "transcript-roots" / bridge_dir.name
-    record.write_text("not json", encoding="utf-8")
+    _forget_transcript_roots(monkeypatch)
+    records = bridge_dir.parent / "transcript-roots"
+    if damage == "malformed":
+        (records / bridge_dir.name).write_text("not json", encoding="utf-8")
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root ignores folder permissions")
+        records.chmod(0)
 
-    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    try:
+        found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    finally:
+        records.chmod(0o700)
 
     assert found is not None
     assert _read_items(inside, found) == []
-
-
-def test_unsandboxed_session_has_no_root_in_any_process(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path, sandboxed=False)
-    monkeypatch.setattr(claude_native_bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
-
-    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
-    assert not (bridge_dir.parent / "transcript-roots" / bridge_dir.name).exists()
 
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs the bwrap binary")
@@ -19657,3 +19674,93 @@ def test_sandboxed_bridge_refuses_a_bridge_folder_inside_its_workspace(tmp_path:
         claude_native_bridge.prepare_bridge_dir(
             "conv_inside", workspace=tmp_path, sandboxed_transcript_root=root
         )
+
+
+def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(tmp_path: Path) -> None:
+    real_config = tmp_path / "real-config"
+    (real_config / "projects" / "-workspace").mkdir(parents=True)
+    config = tmp_path / ".claude"
+    config.symlink_to(real_config, target_is_directory=True)
+    root = config / "projects" / "-workspace"
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_linked_config", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+    )
+    transcript = root / "session-1.jsonl"
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    assert pinned is not None
+
+    _start_session(bridge_dir, transcript)
+
+    assert read_transcript_path(bridge_dir) == transcript
+    assert [item.item_type for item in _read_items(transcript, pinned)] == ["message"]
+
+
+def test_sandboxed_bridge_refuses_a_root_symlink_planted_before_preparation(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside" / "secret.jsonl"
+    outside.parent.mkdir()
+    outside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    root = tmp_path / "projects" / "-workspace"
+    root.parent.mkdir()
+    root.symlink_to(outside.parent, target_is_directory=True)
+
+    with pytest.raises(RuntimeError, match="must be a real directory"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_planted", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+        )
+
+    assert _read_items(root / outside.name, root) == []
+
+
+def test_sandboxed_read_refuses_a_root_swapped_while_it_is_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    transcript = root / outside.name
+    transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    real_open = os.open
+    swapped: list[str] = []
+
+    def swap_root_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        # After the containment check, the root becomes the outside folder.
+        if not swapped and os.fspath(path) == os.path.realpath(root):
+            root.rename(tmp_path / "original-root")
+            outside.parent.rename(root)
+            swapped.append(os.fspath(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(claude_native_bridge.os, "open", swap_root_then_open)
+
+    assert _read_items(transcript, root) == []
+    assert swapped
+
+
+def test_each_sandboxed_session_keeps_its_own_root_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_bridge, root, outside = _sandboxed_bridge(tmp_path)
+    # The first session's root is replaced by a folder holding outside data,
+    # then a second session for the same workspace pins the replacement.
+    root.rename(tmp_path / "original-root")
+    outside.parent.rename(root)
+    second_bridge = claude_native_bridge.prepare_bridge_dir(
+        "conv_second", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+    )
+    transcript = root / outside.name
+    first = claude_native_bridge.sandboxed_transcript_root(first_bridge)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    assert first is not None and second is not None
+
+    assert _read_items(transcript, first) == []
+    assert [item.item_type for item in _read_items(transcript, second)] == ["message"]
+
+    # Another process that loads the second record, then the first, keeps both pins.
+    _forget_transcript_roots(monkeypatch)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    first = claude_native_bridge.sandboxed_transcript_root(first_bridge)
+    second = claude_native_bridge.sandboxed_transcript_root(second_bridge)
+    assert first is not None and second is not None
+    assert _read_items(transcript, first) == []
+    assert [item.item_type for item in _read_items(transcript, second)] == ["message"]
