@@ -112,7 +112,8 @@ source with Rust.
      in a native dialog. One Allow covers every server, host and alias on this
      computer: it is saved as `ssh_file_access_allowed` in `settings.json`, and
      setting that to `false` or removing it makes the next read for a host with
-     no recorded destination ask again, with no restart. Recorded destinations
+     no recorded destination ask again, with no restart. An Allow that couldn't
+     be saved lasts until the app quits. Recorded destinations
      are unchanged. Main records the alias only after a token-checked
      `ListDirectory` call over it succeeds (`web/electron/src/sshTargets.js`).
      One question is open at a time. Other suggestions read

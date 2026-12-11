@@ -184,6 +184,11 @@ describe("createSshTargetChecks", () => {
       [SERVER, "host-1", "my-box"],
       [SERVER, "host-2", "devbox_alpha.ssh"],
     ]);
+
+    const nextRun = counted(() => false);
+    assert.equal(await checksWith(setting).verify(SERVER, "host-4", "my-box", nextRun), true);
+    assert.equal(nextRun.asked, 0, "a restart doesn't ask again");
+    assert.equal(nextRun.probes, 1);
   });
 
   it("asks again on the next read once the saved setting is turned off", async () => {
@@ -209,15 +214,6 @@ describe("createSshTargetChecks", () => {
     assert.equal(await checksWith(setting).verify(SERVER, "host-1", "my-box", nextRun), true);
     assert.equal(nextRun.asked, 1);
     assert.equal(setting.saves, 1);
-  });
-
-  it("doesn't ask at all when the setting is already saved, but still probes the host", async () => {
-    const checks = checksWith({ allowed: true, saves: 0 });
-    const steps = counted(() => false);
-
-    assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), true);
-    assert.equal(steps.asked, 0);
-    assert.equal(steps.probes, 1);
   });
 
   it("still allows the rest of this run when the setting can't be saved", async (t) => {
