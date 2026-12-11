@@ -88,9 +88,17 @@ vi.mock("@/lib/workspaceApi", async (importOriginal) => ({
   listDirectoryViaWorkspaceApi: vi.fn(async () => null),
 }));
 
+/** A refusal the server relays from the runner: its status and the reason it gives. */
+interface Refusal {
+  status: number;
+  detail: string;
+}
+
 type Listings = Record<
   string,
-  { name: string; path: string; type: "file" | "directory"; leaf_directory_path?: string }[] | Error
+  | { name: string; path: string; type: "file" | "directory"; leaf_directory_path?: string }[]
+  | Error
+  | Refusal
 >;
 
 /** Answers folder listings by the folder named in the request URL. */
@@ -103,6 +111,9 @@ function serveListings(listings: Listings) {
     const listing = listings[folder];
     if (listing === undefined || listing instanceof Error) {
       return new Response("unavailable", { status: 503, statusText: "Service Unavailable" });
+    }
+    if (!Array.isArray(listing)) {
+      return Response.json({ detail: listing.detail }, { status: listing.status });
     }
     // Pages as the server does: `limit` entries after the `after` cursor, in the given order.
     const params = new URL(url, "http://localhost").searchParams;
@@ -335,6 +346,26 @@ describe("WorkspaceFolderTree", () => {
       expect(tree.model.batch).toHaveBeenCalledWith([{ type: "add", path: "lib/util.ts" }]),
     );
     expect(screen.queryByText("Couldn’t load lib.")).toBeNull();
+  });
+
+  it("says why an expanded folder was refused", async () => {
+    const reason = "This folder is outside what this session can open.";
+    serveListings({ ...SRC_LISTINGS, "src/lib": { status: 403, detail: reason } });
+    renderTree("src", "shell/viewer.ts");
+    await screen.findByTestId("file-tree");
+
+    tree.rows = [{ kind: "directory", path: "lib/", isExpanded: true }];
+    act(() => tree.listeners.forEach((listener) => listener()));
+
+    expect(await screen.findByText(`Couldn’t load lib: ${reason}`)).toBeInTheDocument();
+  });
+
+  it("says why the folder it opens on was refused", async () => {
+    const reason = "This path leads outside the session's workspace.";
+    serveListings({ "src/shell": SRC_LISTINGS["src/shell"], src: { status: 400, detail: reason } });
+    renderTree("src", "shell/viewer.ts");
+
+    expect(await screen.findByText(`Couldn’t load this folder: ${reason}`)).toBeInTheDocument();
   });
 
   it("explains a folder that couldn't load and retries it", async () => {

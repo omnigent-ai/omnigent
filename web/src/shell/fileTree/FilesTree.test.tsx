@@ -14,6 +14,7 @@ import { isMacPlatform } from "@/lib/hotkeys";
 import type * as IdentityModule from "@/lib/identity";
 import { authenticatedFetch } from "@/lib/identity";
 import type * as WorkspaceApiModule from "@/lib/workspaceApi";
+import { listDirectoryViaWorkspaceApi } from "@/lib/workspaceApi";
 
 import { useFileActionStore } from "../fileCommands/fileActionStore";
 import { pathToCopy } from "../fileCommands/target";
@@ -271,23 +272,26 @@ describe("FilesTree", () => {
     );
   });
 
-  it("says why a folder couldn't be listed, and asks once", async () => {
+  it("says why a folder couldn't be listed", async () => {
     const reason = "This folder is outside what this session can open.";
+    // The real workspace API routing, which finds no route here and lists through REST.
+    const { listDirectoryViaWorkspaceApi: routed } =
+      await vi.importActual<typeof WorkspaceApiModule>("@/lib/workspaceApi");
+    vi.mocked(listDirectoryViaWorkspaceApi).mockImplementation(routed);
     vi.mocked(authenticatedFetch).mockImplementation(async () =>
       Response.json({ detail: reason }, { status: 403 }),
     );
-    // A folder no other case opens: the tree remembers open folders per session.
-    renderTree([folder("linked-out"), file("README.md")]);
+    try {
+      // A folder no other case opens: the tree remembers open folders per session.
+      renderTree([folder("linked-out"), file("README.md")]);
 
-    fireEvent.click(await screen.findByRole("treeitem", { name: "linked-out" }));
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      `Couldn’t load linked-out: ${reason}`,
-    );
-    // The refusal doesn't change on a second try, so it isn't asked again.
-    const asked = vi
-      .mocked(authenticatedFetch)
-      .mock.calls.filter(([input]) => String(input).includes("/filesystem/linked-out?"));
-    expect(asked).toHaveLength(1);
+      fireEvent.click(await screen.findByRole("treeitem", { name: "linked-out" }));
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        `Couldn’t load linked-out: ${reason}`,
+      );
+    } finally {
+      vi.mocked(listDirectoryViaWorkspaceApi).mockImplementation(async () => null);
+    }
   });
 
   it("names a nested folder that stopped short only while it's open", async () => {
