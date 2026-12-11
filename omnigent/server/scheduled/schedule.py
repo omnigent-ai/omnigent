@@ -346,6 +346,13 @@ _TRIGGER_HEADER = re.compile(r"<!-- omnigent-trigger v\d+ [^\n]* -->\n")
 # An event-triggered task keeps its trigger as the stored prompt's first line, so no
 # column holds it. The store splits it off: tasks carry it as ``trigger_config``.
 _EVENT_TRIGGER_HEADER = re.compile(r"<!-- omnigent-event-trigger v1 ([^\n]*) -->\n")
+# Any line opening this way is reserved for the store, so prompt text can't pose as one.
+EVENT_TRIGGER_HEADER_PREFIX = "<!-- omnigent-event-trigger"
+
+
+def reserves_event_trigger_header(prompt: str) -> bool:
+    """Whether *prompt* starts the way only a stored event trigger may."""
+    return prompt.lstrip().startswith(EVENT_TRIGGER_HEADER_PREFIX)
 
 
 def split_event_trigger(stored_prompt: str) -> tuple[dict[str, Any] | None, str]:
@@ -366,7 +373,13 @@ def split_event_trigger(stored_prompt: str) -> tuple[dict[str, Any] | None, str]
 
 
 def join_event_trigger(trigger_config: dict[str, Any] | None, prompt: str) -> str:
-    """The stored prompt for *prompt* with *trigger_config* as its first line."""
+    """The stored prompt for *prompt* with *trigger_config* as its first line.
+
+    :raises ValueError: If *prompt* itself starts like a stored trigger, which would
+        let prompt text pose as one.
+    """
+    if reserves_event_trigger_header(prompt):
+        raise ValueError("A prompt can't start with an omnigent event-trigger line.")
     if trigger_config is None:
         return prompt
     # Escaping < and > keeps a value such as "-->" from ending the comment early.
