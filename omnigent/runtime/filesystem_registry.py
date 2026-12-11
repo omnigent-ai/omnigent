@@ -406,7 +406,8 @@ def detect_git_root(path: Path) -> Path | None:
     """
     try:
         return _find_git_root(path)
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
+        # ValueError: a NUL in a path; RuntimeError: a symlink loop, on Python before 3.13.
         return None
 
 
@@ -1923,12 +1924,16 @@ def create_filesystem_registry(watch_path: Path) -> FilesystemRegistry:
     """
     try:
         git_root = _find_git_root(watch_path.resolve())
-    except OSError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
+        # ValueError: a NUL in a path; RuntimeError: a symlink loop, on Python before 3.13.
         _logger.warning(
             "Git metadata is unavailable; using ordinary file-change tracking",
             extra={
                 "event_name": "filesystem_git_discovery_failed",
-                "attributes": {"exception_type": type(exc).__name__, "errno": exc.errno},
+                "attributes": {
+                    "exception_type": type(exc).__name__,
+                    "errno": getattr(exc, "errno", None),
+                },
             },
         )
         git_root = None

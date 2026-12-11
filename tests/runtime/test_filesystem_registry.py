@@ -2117,7 +2117,9 @@ def test_multi_repo_discovery_reads_git_markers_without_blocking(
     assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
 
 
-@pytest.mark.parametrize("commondir", [b"a\x00b\n", b"", b"  \n"], ids=["nul", "empty", "blank"])
+@pytest.mark.parametrize(
+    "commondir", [b"a\x00b\n", b"  \n", b"../loop\n"], ids=["nul", "blank", "symlink_loop"]
+)
 def test_workspace_registry_survives_a_commondir_git_cannot_use(
     tmp_path: Path, commondir: bytes
 ) -> None:
@@ -2125,6 +2127,7 @@ def test_workspace_registry_survives_a_commondir_git_cannot_use(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     _init_git_with_commit(workspace, "file.txt", "original")
+    (workspace / "loop").symlink_to("loop")  # resolving through it never ends
     (workspace / ".git" / "commondir").write_bytes(commondir)
 
     assert detect_git_root(workspace) is None
