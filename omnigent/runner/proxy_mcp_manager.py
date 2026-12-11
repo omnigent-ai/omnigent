@@ -212,8 +212,11 @@ class ProxyMcpManager:
         routes.extend(sorted(self._registry_services))
         if any(c.transport != "registry" for c in spec.mcp_servers):
             routes.insert(0, None)
+        # The whole pass waits out a rate limit for one budget, so a sustained limit can't
+        # hold up turn start once per service. Past it, a refused list fails open at once.
+        deadline = monotonic() + _PROXY_RATE_LIMIT_BUDGET_S
         for service in routes:
-            result = await self._schemas_at(service)
+            result = await self._schemas_at(service, budget_s=deadline - monotonic())
             for schema in result.schemas:
                 name = schema.get("name")
                 if not isinstance(name, str):
@@ -225,10 +228,12 @@ class ProxyMcpManager:
             failures.update(result.failures)
         return McpSchemasResult(schemas=schemas, tool_names=names, failures=failures)
 
-    async def _schemas_at(self, service: str | None) -> McpSchemasResult:
+    async def _schemas_at(self, service: str | None, *, budget_s: float) -> McpSchemasResult:
         """Discover one service, adding its namespace for the harness.
 
         ``None`` selects the existing session proxy for runner-local tools.
+
+        :param budget_s: Seconds left to wait out a rate limit; at 0 or less, sent once.
         """
         payload: _JsonObject = {
             "jsonrpc": "2.0",
@@ -236,16 +241,19 @@ class ProxyMcpManager:
             "method": "tools/list",
             "params": {} if service else {"_omnigent_skip_registry": True},
         }
+
+        async def send() -> httpx.Response:
+            return await self._omnigent_client.post(
+                mcp_service_path(service) if service else self._mcp_url,
+                json=payload,
+                headers={"X-Omnigent-Session-Id": self._session_id} if service else {},
+                timeout=30.0,
+            )
+
         try:
             # A rate limiter refuses before the server reads the request, so wait it out.
-            resp = await wait_out_rate_limits(
-                lambda: self._omnigent_client.post(
-                    mcp_service_path(service) if service else self._mcp_url,
-                    json=payload,
-                    headers={"X-Omnigent-Session-Id": self._session_id} if service else {},
-                    timeout=30.0,
-                ),
-                budget_s=_PROXY_RATE_LIMIT_BUDGET_S,
+            resp = await (
+                wait_out_rate_limits(send, budget_s=budget_s) if budget_s > 0 else send()
             )
             resp.raise_for_status()
             data = _response_json_object(resp)

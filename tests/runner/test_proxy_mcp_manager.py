@@ -24,7 +24,7 @@ import httpx
 import pytest
 
 from omnigent.runner import mcp_execution_registry as mcp_execution_registry_mod
-from omnigent.runner import pending_approvals
+from omnigent.runner import pending_approvals, proxy_mcp_manager
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -139,6 +139,7 @@ def _virtual_clock(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, float], l
 
     monkeypatch.setattr(http_retry, "_clock", lambda: clock["now"])
     monkeypatch.setattr(http_retry, "_sleep", pause)
+    monkeypatch.setattr(proxy_mcp_manager, "monotonic", lambda: clock["now"])
     return clock, pauses
 
 
@@ -247,6 +248,42 @@ async def test_schemas_for_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatc
     assert result.failures == {}
     assert "github__search" in result.tool_names
     assert pauses and pauses[0] >= 2
+
+
+@pytest.mark.asyncio
+async def test_schemas_for_waits_out_a_sustained_limit_once_per_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under a sustained limit, discovery waits one budget in total, then fails open."""
+    clock, _ = _virtual_clock(monkeypatch)
+    sends: list[str] = []
+
+    class _AlwaysLimited(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            return _rate_limited()
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="http://mcp/github"),
+            MCPServerConfig(name="jira", transport="registry"),
+            MCPServerConfig(name="tracker", transport="registry"),
+        ],
+    )
+    async with httpx.AsyncClient(
+        transport=_AlwaysLimited(), base_url="http://ap-server"
+    ) as client:
+        result = await ProxyMcpManager(session_id="conv_test", ap_client=client).schemas_for(spec)
+
+    # The session route and both registry services each fail open with their 429.
+    assert set(result.failures) == {"proxy", "jira", "tracker"}
+    assert result.tool_names == set()
+    # One 60 s budget for the pass, not one per service.
+    assert clock["now"] <= 60
+    # Once it's spent, each remaining service is sent once.
+    assert sends[-2:] == ["/v1/mcp/jira", "/v1/mcp/tracker"]
 
 
 # ── schemas_for ────────────────────────────────────────────────────────────
