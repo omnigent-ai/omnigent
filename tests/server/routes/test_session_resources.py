@@ -12658,6 +12658,62 @@ async def test_environment_id_is_one_runner_url_segment(
         assert forwarded.fragment == ""
 
 
+def _changes_listing_payload(count: int) -> dict[str, object]:
+    """A runner's changes listing, with non-ASCII paths and null line counts."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "object": "session.environment.filesystem.entry",
+                "path": f"build/générés/module_{i // 100:03d}/artifact_{i:05d}.json",
+                "name": f"artifact_{i:05d}.json",
+                "status": "untracked",
+                "bytes": 18,
+                "modified_at": 1765432100.25 + i,
+                "lines_added": None,
+                "lines_removed": None,
+                "untracked_lines": 1,
+            }
+            for i in range(count)
+        ],
+        "has_more": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_changes_listing_is_forwarded_unparsed_as_the_same_response(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The changes listing reaches the client in the runner's bytes, as parsing would send it.
+
+    Parsing a 10,000-entry listing and rendering it again held the event loop for
+    over 100 ms.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Refuses the parse, then turns forwarding off for the comparison.
+    :returns: None.
+    """
+    payload = _changes_listing_payload(2000)
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    def refuse_to_parse(self: httpx.Response, **kwargs: object) -> object:
+        raise AssertionError("the runner's listing was parsed")
+
+    with monkeypatch.context() as parsing_refused:
+        parsing_refused.setattr(httpx.Response, "json", refuse_to_parse)
+        forwarded = await client.get(f"{_FS_BASE}/changes")
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_resources._forwardable_runner_json",
+        lambda resp: None,
+    )
+    parsed = await client.get(f"{_FS_BASE}/changes")
+
+    assert forwarded.status_code == parsed.status_code == 200
+    assert list(forwarded.headers.multi_items()) == list(parsed.headers.multi_items())
+    assert forwarded.content == parsed.content
+    assert parsed.json() == payload
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "resource", ["comments", "review-threads", "review-threads/thread-1/replies"]
