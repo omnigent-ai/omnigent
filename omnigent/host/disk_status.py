@@ -59,7 +59,12 @@ def host_disk_paths() -> list[Path]:
     """The host's home, data and temp directories: where worktrees, logs and builds land."""
     from omnigent.process_logging import data_dir
 
-    return [Path.home(), data_dir(), Path(tempfile.gettempdir())]
+    paths = [Path.home(), data_dir()]
+    try:
+        paths.append(Path(tempfile.gettempdir()))
+    except OSError:  # Finding the temp directory writes a probe file, which a full disk refuses.
+        _logger.debug("No temp directory for disk status", exc_info=True)
+    return paths
 
 
 def _mount_point(path: Path) -> Path:

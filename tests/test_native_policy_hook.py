@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import io
 import json
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -555,18 +557,38 @@ def test_fail_ask_unknown_event_fails_open() -> None:
 
 # A nearly full large disk (20 MB free of ~1.6 TB) is critical; 500 GB free is not.
 @pytest.mark.parametrize(
-    "build,hook_event,base_reason",
+    "build,hook_event,base_reason,free_bytes,disk_full",
     [
         (
             fail_closed_hook_output,
             "UserPromptSubmit",
             native_policy_hook._EVAL_UNAVAILABLE_REQUEST_REASON,
+            20 * 1024**2,
+            True,
         ),
-        (fail_closed_hook_output, "PreToolUse", native_policy_hook._EVAL_UNAVAILABLE_REASON),
-        (fail_ask_hook_output, "PreToolUse", native_policy_hook._EVAL_UNAVAILABLE_ASK_REASON),
+        (
+            fail_closed_hook_output,
+            "PreToolUse",
+            native_policy_hook._EVAL_UNAVAILABLE_REASON,
+            20 * 1024**2,
+            True,
+        ),
+        (
+            fail_ask_hook_output,
+            "PreToolUse",
+            native_policy_hook._EVAL_UNAVAILABLE_ASK_REASON,
+            20 * 1024**2,
+            True,
+        ),
+        (
+            fail_closed_hook_output,
+            "UserPromptSubmit",
+            native_policy_hook._EVAL_UNAVAILABLE_REQUEST_REASON,
+            500 * 1024**3,
+            False,
+        ),
     ],
 )
-@pytest.mark.parametrize("free_bytes,disk_full", [(20 * 1024**2, True), (500 * 1024**3, False)])
 def test_unavailable_reason_names_an_almost_full_host_disk(
     monkeypatch: pytest.MonkeyPatch,
     build: Callable[[str, str], dict[str, object] | None],
@@ -592,6 +614,33 @@ def test_unavailable_reason_names_an_almost_full_host_disk(
         assert reason.endswith(f"Free up disk space on the host, then try again.{detail}")
     else:
         assert reason == f"{base_reason}{detail}"
+
+
+def test_unavailable_reason_names_a_full_disk_that_leaves_no_temp_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The note still appears when the full disk refuses the temp directory's probe file."""
+
+    def no_usable_temp_directory() -> str:
+        raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found in ['/tmp']")
+
+    monkeypatch.delenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", raising=False)
+    monkeypatch.setattr(tempfile, "gettempdir", no_usable_temp_directory)
+    total_bytes = 1650 * 1024**3
+    usage = shutil._ntuple_diskusage(total_bytes, total_bytes, 0)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: usage)
+    output = fail_closed_hook_output("UserPromptSubmit", "policy credential sources unavailable")
+    assert output is not None
+    assert output["decision"] == "block"
+    reason = output["reason"]
+    assert reason.startswith(
+        f"{native_policy_hook._EVAL_UNAVAILABLE_REQUEST_REASON} The host's disk is almost full "
+        "(0 MB free on "
+    )
+    assert reason.endswith(
+        "Free up disk space on the host, then try again. "
+        "Detail: policy credential sources unavailable"
+    )
 
 
 def _resp(status: int, location: str | None = None) -> httpx.Response:
