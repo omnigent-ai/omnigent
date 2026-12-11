@@ -23,9 +23,9 @@ export const SANDBOX_WAKE_ONLINE_GRACE_POLLS = 3;
 export const SANDBOX_WAKE_STAGE_LIMIT_MS = 5 * 60_000;
 
 // One sandbox wake request per session, shared by everything that wakes it
-// (Reconnect host, opening the session, the Files and Changes tabs, the
-// terminal's Resume, a shell tab's Resume session): a caller during the request
-// joins it and gets its answer.
+// (Reconnect host, the Files/Changes/Pull Requests tabs, the terminal's Resume,
+// a shell tab's Resume session): a caller during the request joins it and gets
+// its answer.
 const sandboxWakeRequests = new Map<string, Promise<PostEventResponse>>();
 
 /** Send `retry_session` to wake *sessionId*'s sandbox, or join the one in flight. */

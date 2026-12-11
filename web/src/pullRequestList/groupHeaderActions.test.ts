@@ -1,5 +1,5 @@
 // @vitest-environment node
-// A group header's actions: Select All in Group where the list selects rows, the page's own
+// A group header's actions: Select all in group where the list selects rows, the page's own
 // after it, and those on the group's rows held while it's collapsed.
 
 import { EyeOffIcon, GitPullRequestDraftIcon } from "lucide-react";
@@ -37,7 +37,7 @@ describe("a group header's actions", () => {
   it("selects the group's rows first, then offers the page's", () => {
     const { actions, select } = actionsOf({ selection: new Set(["a", "elsewhere"]) });
     expect(actions.map((action) => [action.label, action.paletteLabel])).toEqual([
-      ["Select All in Group", "Select All Pull Requests in Draft (2)"],
+      ["Select all in group", "Select all pull requests in Draft (2)"],
       ["Mark All Ready for Review", undefined],
       ["Hide Repository", undefined],
     ]);
@@ -48,8 +48,8 @@ describe("a group header's actions", () => {
   it("deselects them once every one shown is checked", () => {
     const { actions, select } = actionsOf({ selection: new Set(["a", "b"]) });
     expect(actions[0]).toMatchObject({
-      label: "Deselect All in Group",
-      paletteLabel: "Deselect All Pull Requests in Draft (2)",
+      label: "Deselect all in group",
+      paletteLabel: "Deselect all pull requests in Draft (2)",
     });
     actions[0]!.run();
     expect(select).toHaveBeenCalledWith(false);

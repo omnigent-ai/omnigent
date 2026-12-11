@@ -27,12 +27,12 @@ it.each([true, false])("portals outside the transcript (embedded: %s)", (embedde
   window.getSelection()!.addRange(range);
   fireEvent(document, new Event("selectionchange"));
 
-  const reply = screen.getByRole("button", { name: "Reply ↵" });
+  const reply = screen.getByRole("button", { name: "Reply" });
   expect(reply.parentElement?.parentElement).toBe(embedded ? container : document.body);
   expect(reply.parentElement).toHaveStyle({ position: "fixed", left: "50px", top: "30px" });
   fireEvent.click(reply);
   expect(onReply).toHaveBeenCalledExactlyOnceWith("Selected message");
-  expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
 });
 
 it("shows the actions above a given point for a selection tracked elsewhere", () => {
@@ -48,7 +48,7 @@ it("shows the actions above a given point for a selection tracked elsewhere", ()
     />,
   );
 
-  const reply = screen.getByRole("button", { name: "Reply ↵" });
+  const reply = screen.getByRole("button", { name: "Reply" });
   expect(reply.parentElement).toHaveStyle({ position: "fixed", left: "120px", top: "80px" });
   fireEvent.click(reply);
   fireEvent.click(screen.getByRole("button", { name: "Ask in side chat" }));

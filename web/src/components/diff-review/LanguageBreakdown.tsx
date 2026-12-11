@@ -13,7 +13,6 @@ import {
   onlySelectedLanguage,
   type DiffFilterAction,
   type DiffReviewFilters,
-  type FileLineTotals,
   type LanguageLineCounts,
   type LineBreakdown,
 } from "./diffReviewModel";
@@ -33,19 +32,6 @@ function LineCounts({ additions, deletions }: { additions: number; deletions: nu
       <span className="text-success">+{formatCount(additions)}</span>
       <span className="text-destructive">−{formatCount(deletions)}</span>
     </span>
-  );
-}
-
-/** One of the popover's totals once some files are viewed: what it counts, its files and lines. */
-function TotalsRow({ label, totals }: { label: string; totals: FileLineTotals }) {
-  return (
-    <div className="flex items-center gap-2">
-      <dt className="text-foreground">{label}</dt>
-      <dd className="flex flex-1 items-center justify-end gap-2">
-        <span className="whitespace-nowrap">{filesLabel(totals.files)}</span>
-        <LineCounts additions={totals.additions} deletions={totals.deletions} />
-      </dd>
-    </div>
   );
 }
 
@@ -120,17 +106,10 @@ export function LanguageBreakdown({
           if (!restoreFocus) event.preventDefault();
         }}
       >
-        {someViewed ? (
-          <dl className="flex flex-col gap-0.5 px-2 pt-0.5 text-xs text-muted-foreground">
-            <TotalsRow label="Not viewed" totals={notViewed} />
-            <TotalsRow label="All files" totals={totals} />
-          </dl>
-        ) : (
-          <div className="flex items-center justify-between gap-2 px-2 pt-0.5 text-xs text-muted-foreground">
-            <span>{filesLabel(totals.files)}</span>
-            <LineCounts additions={totals.additions} deletions={totals.deletions} />
-          </div>
-        )}
+        <div className="flex items-center justify-between gap-2 px-2 pt-0.5 text-xs text-muted-foreground">
+          <span>{filesLabel(totals.files)}</span>
+          <LineCounts additions={totals.additions} deletions={totals.deletions} />
+        </div>
         <div
           role="group"
           aria-label="Languages"

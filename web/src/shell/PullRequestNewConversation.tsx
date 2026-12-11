@@ -94,7 +94,7 @@ export function NewConversationComposer({
     // As on GitHub, a new line comment starts a review unless asked to post on its own.
     leads: "review",
   });
-  // Esc, Cancel and ⌘K's Cancel Comment all close the box: text goes only once confirmed.
+  // Esc, Cancel and ⌘K's Cancel comment all close the box: text goes only once confirmed.
   const [discardAsked, setDiscardAsked] = useState(false);
   const cancel = () => {
     if (composer.draft.body.trim()) setDiscardAsked(true);
@@ -140,7 +140,7 @@ export function NewConversationComposer({
           </DialogHeader>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setDiscardAsked(false)}>
-              Keep Editing
+              Keep editing
             </Button>
             <Button
               variant="destructive"

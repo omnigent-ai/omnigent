@@ -1,4 +1,4 @@
-// Swapping a split's pane with the pane beside it, as ⌘K's and the pane toolbar's Swap with Pane
+// Swapping a split's pane with the pane beside it, as ⌘K's and the pane toolbar's Swap with pane
 // commands do: the two trade places and sizes, the dividers stay, and the moved pane keeps focus.
 
 import {

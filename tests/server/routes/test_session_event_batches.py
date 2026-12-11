@@ -30,6 +30,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
 )
 from omnigent.server.routes.sessions import create_sessions_router
+from omnigent.stores.conversation_store import DeliveryClaim
 
 _SESSION_ID = "conv_test"
 
@@ -98,7 +99,9 @@ class _RecordingStore:
         self.get_calls: list[str] = []
         self.append_calls: list[list[NewConversationItem]] = []
 
-    def get_conversation(self, session_id: str) -> Conversation | None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         with self._lock:
             self.get_calls.append(session_id)
         return self._conv
@@ -112,6 +115,8 @@ class _RecordingStore:
         self,
         session_id: str,
         items: list[NewConversationItem],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[ConversationItem]:
         with self._lock:
             call_number = len(self.append_calls) + 1

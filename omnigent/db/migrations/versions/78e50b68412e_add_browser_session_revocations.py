@@ -1,7 +1,7 @@
 """add browser_session_revocations table
 
 Revision ID: 78e50b68412e
-Revises: 130b0e8d0e13
+Revises: oe1a2b3c4d5f
 Create Date: 2026-09-27 00:00:00.000000
 
 Adds ``browser_session_revocations``: one row per browser session (``sid``)
@@ -36,7 +36,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "78e50b68412e"
-down_revision: str | None = "130b0e8d0e13"
+down_revision: str | None = "oe1a2b3c4d5f"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

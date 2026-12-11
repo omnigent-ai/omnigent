@@ -1,3 +1,4 @@
+// Saved trigger and intake instructions must retain their consent, lookup and escaping contracts.
 import { describe, expect, it } from "vitest";
 import {
   combineTriggerPrompt,
@@ -9,6 +10,7 @@ import {
   describePagerDutyFilter,
   describeSlackFilter,
   emptyTriggerFields,
+  factoryIntakePreset,
   FOLLOWED_SLACK_THREAD_HOURS,
   MAX_FOLLOWED_SLACK_THREADS,
   jiraAssignee,
@@ -901,10 +903,6 @@ describe("Slack thread replies", () => {
       '"Slack <channel> <thread ts> replies through <ts of the newest reply it carries>"',
     );
     expect(prompt).toContain("following the instructions it already has");
-    // Every channel trigger follows its threads, so the session stays quiet unless a reply needs it.
-    expect(prompt).toContain(
-      "It says to post in that same thread only when a reply asks it something or needs it to act, and not for thanks, acknowledgements or people talking among themselves",
-    );
     expect(prompt).toContain(
       "to name the message that started the thread, not a reply, wherever a Slack tool asks which message to reply to",
     );
@@ -945,6 +943,76 @@ describe("Slack thread replies", () => {
       'above "Checked through:" write a "Slack threads:" line followed by one-line JSON of the threads you follow after this run\'s changes, carried over unchanged when you skipped that step, or {} when you follow none.',
     );
   });
+
+  it.each(["new", "continue", "factory"] as const)(
+    "marks mentions and instructs %s sessions to reply without filtering other replies",
+    (mode) => {
+      const prompt = renderTriggerPrompt(
+        "slack",
+        channel(
+          mode === "factory"
+            ? { factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) } }
+            : {},
+        ),
+        { ...CTX, taskSessionMode: mode === "continue" ? "continue" : "new" },
+      );
+
+      expect(prompt).toContain(
+        "reply in that same thread to every reply marked mentions Omnigent: yes, even thanks or acknowledgements",
+      );
+      expect(prompt).toContain(
+        "for other replies, it may reply only when asked something or needed to act, not for thanks, acknowledgements or people talking among themselves",
+      );
+      expect(prompt).toContain(
+        "a manager-assigned mentions Omnigent marker separate from the reply text",
+      );
+      // The bot is recognized by name: a mentioned user checked with users.info is the Omnigent
+      // bot when it is a bot whose name, display name or real name is omni or Omnigent.
+      expect(prompt).toContain(
+        "check that user with users.info (if your Slack tool takes an analysis_prompt, ask only for is_bot, name, display name and real name): it is the Omnigent bot when is_bot is true and any of those names is omni or Omnigent, ignoring case.",
+      );
+      // Verified bot IDs are cached on the Slack IDs line so later runs skip the lookup.
+      expect(prompt).toContain(
+        'Save each ID you verified as the bot in bot_user_ids on the "Slack IDs:" line, so later runs skip the lookup.',
+      );
+      // Plain @omni or @Omnigent text counts as a bot mention; the owner's own mention does not.
+      expect(prompt).toContain(
+        "yes when it mentions a verified bot ID as <@BOT_ID> (with or without a |label) or contains @omni or @Omnigent as its own word, ignoring case and not as part of a longer word or an email address",
+      );
+      expect(prompt).toContain("Mentions of your own account are not bot mentions.");
+      // A failed users.info check leaves the mention unknown, but the reply is still forwarded.
+      expect(prompt).toContain(
+        "A check that fails leaves that mention unknown; still forward the reply.",
+      );
+      expect(prompt).toContain(
+        "For unknown, use the same judgment as for non-mentions; never drop or delay a reply because a mention could not be checked.",
+      );
+      expect(prompt).toContain(
+        "The conditions above apply only to the message that starts a thread, so every other reply counts.",
+      );
+      expect(prompt).toContain(
+        "Shorten the replies' text to fit, never the instructions or markers.",
+      );
+      expect(prompt).not.toContain("through the Slack directory");
+      expect(prompt).toContain("bot_user_ids");
+      if (mode === "factory") {
+        // Roots still need the exact canonical mention, verified by name in step 3 itself so a
+        // new manager with no followed threads can still start one.
+        expect(prompt).toContain(
+          "Only top-level messages with the exact canonical bot mention <@BOT_ID> start tracked threads. Use the bot IDs in bot_user_ids on your latest Slack IDs: line, and check any other <@U...> mention in a top-level message with users.info as the thread-replies step below describes.",
+        );
+        expect(prompt).toContain(
+          "If a check fails, keep the watermark before that message, but still do the thread-replies step below.",
+        );
+        expect(prompt).toContain("Plain @omni text is not a mention for top-level messages.");
+      } else {
+        // The channel trigger saves verified bot IDs on the Slack IDs state line.
+        expect(prompt).toContain(
+          "bot_user_ids (Slack user IDs verified as the Omnigent bot by name)",
+        );
+      }
+    },
+  );
 
   it("sends a task session's thread replies there with its instructions", () => {
     const prompt = renderTriggerPrompt("slack", channel(), { ...CTX, taskSessionMode: "continue" });
@@ -987,6 +1055,8 @@ describe("Slack thread replies", () => {
       );
       expect(prompt).not.toContain("Slack threads:");
       expect(prompt).not.toContain("replies in their threads");
+      expect(prompt).not.toContain("bot_user_ids");
+      expect(prompt).not.toContain("mentions Omnigent");
       expect(prompt).toContain("still write your reply.");
     }
   });
@@ -1337,6 +1407,7 @@ describe("describePagerDutyFilter", () => {
 describe("triggerScopeOperators", () => {
   it("offers contains only where the template opts in", () => {
     expect(triggerScopeOperators("pagerduty")).toEqual(["is", "in", "contains"]);
+    expect(triggerScopeOperators("google_calendar")).toEqual(["in"]);
     for (const source of ["jira", "slack", "github", "linear"] as const) {
       expect(triggerScopeOperators(source)).toEqual(["is", "in"]);
     }
@@ -1362,7 +1433,7 @@ describe("isTriggerPrompt and triggerPromptSource", () => {
       expect(triggerPromptSource(prompt)).toBe(source);
       expect(isTaskSessionTriggerPrompt(prompt)).toBe(taskSessionMode === "continue");
       // The server's _TRIGGER_PROMPT_OPENINGS match only this prefix.
-      expect(prompt).toMatch(/^This automation watches \S+ and starts one Omnigent session/);
+      expect(prompt).toMatch(/^This automation watches [\w ]+? and starts one Omnigent session/);
     },
   );
 
@@ -1387,6 +1458,7 @@ describe("trigger header", () => {
     github: [{ field: "author", operator: "is_not", value: "bot" }],
     linear: [{ field: "status", operator: "is", value: "Triage" }],
     pagerduty: [{ field: "urgency", operator: "is", value: "high" }],
+    google_calendar: [{ field: "external", operator: "not_empty", value: "" }],
   };
   const EVENTS: Record<TriggerConfig["source"], string> = {
     jira: "created",
@@ -1394,6 +1466,7 @@ describe("trigger header", () => {
     github: "pr",
     linear: "created",
     pagerduty: "triggered",
+    google_calendar: "ended",
   };
   function config(source: TriggerConfig["source"], overrides: Partial<TriggerConfig> = {}) {
     return {
@@ -1404,6 +1477,64 @@ describe("trigger header", () => {
       ...overrides,
     } satisfies TriggerConfig;
   }
+
+  it("keeps a Factory Slack target in the existing trigger header and never creates a task session", () => {
+    const factoryTarget = { projectId: "a".repeat(32), bindingId: "b".repeat(32) };
+    const saved = config("slack", { factoryTarget });
+    const prompt = encodeTriggerPrompt(saved, { ...CTX, pollingIntervalMinutes: 240 });
+    expect(decodeTriggerPrompt(prompt)).toEqual(saved);
+    const body = stripTriggerHeader(prompt);
+    expect(body).toContain("On the first run, use 240 minutes ago.");
+    expect(body).not.toContain("sys_session_create");
+    expect(body).toContain('session_id "lead"');
+    expect(body).not.toContain("sys_project_identity_list");
+    expect(body).not.toContain("Factory router hint:");
+    expect(body).toContain("the live router through the lead alias");
+    expect(body).toContain("factory_router_unavailable");
+    expect(body).toContain("root permalink");
+    expect(body).toContain("message timestamp");
+    expect(body).toContain("canonical bot mention <@BOT_ID>");
+    expect(body).toContain("never resent");
+    expect(body).toContain("history dedupe is best effort");
+    expect(body).toContain("at most 10 threads");
+    expect(body).toContain("24 hours");
+    expect(body).toContain("conversations.replies");
+    expect(body).toContain("following the cursor");
+    expect(body).toContain("Never start the Lead");
+  });
+
+  it("rejects a malformed Factory destination or one on a non-Slack template", () => {
+    for (const [source, projectId] of [
+      ["slack", "invalid"],
+      ["jira", "invalid"],
+      ["jira", "a".repeat(32)],
+    ] as const) {
+      const prompt = encodeTriggerPrompt(
+        config(source, {
+          factoryTarget: { projectId, bindingId: "b".repeat(32) },
+        }),
+        CTX,
+      );
+      expect(decodeTriggerPrompt(prompt)).toBeNull();
+    }
+  });
+
+  it("keeps watermarks and records the outcome in history when the router has no session", () => {
+    const prompt = renderTriggerPrompt(
+      "slack",
+      fields({
+        factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) },
+      }),
+      CTX,
+    );
+    expect(prompt).toContain("If no live router exists, keep the check time and thread watermarks");
+    expect(prompt).toContain("report factory_router_unavailable");
+    expect(prompt).toContain("a refused call never marks a message as handled");
+    expect(prompt).toContain("For the history check above, ignore refused calls");
+    expect(prompt).toContain("retry on later polls for up to 24 hours");
+    expect(prompt).toContain("then drop it and report the code");
+    expect(prompt).not.toContain("sys_session_create");
+  });
 
   it.each(TRIGGER_SOURCES)("round-trips a %s trigger through the saved prompt", (source) => {
     const saved = encodeTriggerPrompt(config(source), CTX);
@@ -1464,10 +1595,9 @@ describe("trigger header", () => {
       const mode = isTaskSessionTriggerPrompt(prompt) ? "the task session" : "each session";
       const instructions = `\n\nInstructions for ${mode}:\n`;
       const posting = `\n\nPosting instructions for ${mode}:\n`;
-      const opening =
-        /^This automation watches \S+ and starts one Omnigent session(?:, its task session,)?/.exec(
-          prompt,
-        )![0];
+      const opening = prompt.match(
+        /^This automation watches [\w ]+? and starts one Omnigent session(?:, its task session,)?/,
+      )![0];
       // The generated steps come before the instructions; after a posting heading, the
       // server needs only that the heading is there.
       const rest = prompt.slice(prompt.indexOf(instructions));
@@ -1480,6 +1610,7 @@ describe("trigger header", () => {
       github: "example/project",
       linear: "ENG",
       pagerduty: "Checkout",
+      google_calendar: "primary",
     };
     const save = (source: TriggerConfig["source"], taskSession: boolean, details = "Only bugs") =>
       encodeTriggerPrompt(
@@ -1999,6 +2130,119 @@ describe("renderTriggerPrompt", () => {
     expect(unfiltered).toContain("Every incident counts.");
   });
 
+  it("renders the Google Calendar invite search by update time, keeping only new events", () => {
+    const prompt = renderTriggerPrompt(
+      "google_calendar",
+      fields({
+        event: "invited",
+        scope: "primary",
+        conditions: [
+          { field: "title", operator: "contains", value: "QBR" },
+          { field: "organizer", operator: "is_not", value: "Me" },
+          { field: "attendee", operator: "contains", value: "example.com" },
+          { field: "external", operator: "not_empty", value: "" },
+          { field: "topic", operator: "about", value: "a customer meeting" },
+        ],
+      }),
+      CTX,
+    );
+    const filter =
+      'that have "QBR" in the title, aren\'t organized by you, have an attendee whose name or email contains "example.com", have an attendee outside your email domain and are about a customer meeting';
+    for (const text of [
+      "This automation watches Google Calendar and starts one Omnigent session for each newly created invite that matches.",
+      `Watch: new Google Calendar invites on your primary calendar ${filter}\n`,
+      // Invites are a creation trigger: the first run looks back, with no start marker.
+      "On the first run, use one hour ago and nothing pending.",
+      // The primary calendar needs no lookup. The service has no creation-time filter.
+      'Use your Google Calendar tools to list the events on your primary calendar that changed since that time, for example events.list with calendarId set to "primary", updatedMin set to that time in RFC 3339, singleEvents false, so a recurring event counts once, and showDeleted false.',
+      // A tool without that filter falls back to a wider list, which must stay small to read.
+      "If that tool can't filter by update time, use another of your Google tools that can pass updatedMin to that API method; only when none can, list the events that start between that time and 90 days from now instead. A calendar can hold hundreds of events: when the tool lets you choose fields, ask only for the ones you need to tell which events count, and fetch the full event only for those.",
+      // An edit must not make an old event new.
+      "keep only the events whose created time is since that time: an older event that was only edited doesn't count.",
+      `An invite is such an event organized by someone other than you, the account your Google Calendar tools use; cancelled events and working location, focus time, out of office and birthday entries don't count. Only invites ${filter} count.`,
+      "then work through the invites oldest first by their created time. If you can't read every page, start no sessions in this run and keep the previous check time.",
+      'title "Google Calendar <event ID>"',
+      "gives the event's ID, link, title, start and end times, organizer, attendees with their responses, location, conferencing link and description between <google-calendar-event> and </google-calendar-event> lines.",
+      'For each invite you started a session for, add a line "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description, keeping the rest of the description and sending no update to guests (sendUpdates "none").',
+      "say that this automation needs a Google Calendar MCP server where it runs.",
+    ]) {
+      expect(prompt).toContain(text);
+    }
+    for (const text of ["calendarList.list", "Watching since:"]) expect(prompt).not.toContain(text);
+  });
+
+  it("renders the Google Calendar ended search by end time, from when the automation started", () => {
+    const prompt = renderTriggerPrompt(
+      "google_calendar",
+      fields({
+        event: "ended",
+        scope: "primary, Team events",
+        conditions: [
+          { field: "title", operator: "not_contains", value: "lunch" },
+          { field: "organizer", operator: "is", value: "ana@example.com" },
+          { field: "attendee", operator: "not_contains", value: "bots@example.com" },
+          { field: "external", operator: "empty", value: "" },
+        ],
+        linkBack: false,
+      }),
+      CTX,
+    );
+    const filter =
+      'that don\'t have "lunch" in the title, are organized by "ana@example.com", have no attendee whose name or email contains "bots@example.com" and have no attendee outside your email domain';
+    for (const text of [
+      "This automation watches Google Calendar and starts one Omnigent session for each finished meeting that matches.",
+      `Watch: Google Calendar meetings on your primary calendar and calendar "Team events" ${filter}, once each one ends\n`,
+      // A meeting that ended before the automation existed never counts.
+      'On the first run, use the current time as both the check time and the "Watching since:" time',
+      // The owner names a calendar as Google Calendar shows it, so the run finds its ID.
+      'Use your Google Calendar tools to find that calendar by name or ID among the calendars on your list (for example calendarList.list); your primary calendar\'s ID is "primary". A name that matches no calendar or more than one counts as no match: say so in your reply and leave that calendar out. Then list the events on your primary calendar and calendar "Team events" between that time and the time you noted, for example events.list with calendarId set to each calendar\'s ID in turn, timeMin set to that time and timeMax to the time you noted, both in RFC 3339, singleEvents true, so each occurrence of a recurring event is its own result, and orderBy "startTime". A calendar can hold hundreds of events:',
+      "a meeting counts only if its end is after that time and at or before the time you noted, compared as instants rather than local clock times. All-day events, events you declined, cancelled events and working location, focus time, out of office and birthday entries don't count;",
+      `Only meetings ${filter} count.`,
+      "Leave out meetings that end after the time you noted; a later run picks them up once they end.",
+      "then work through the meetings that count in order of their end time, earliest first.",
+      // Results come ordered by start, so an incomplete run can't move the check time.
+      "otherwise the previous check time, and say why you stopped.",
+      // Each occurrence of a recurring meeting has its own event ID, so it gets its own session.
+      'title "Google Calendar <event ID> ended"',
+    ]) {
+      expect(prompt).toContain(text);
+    }
+    for (const text of ["Leave out results created after", "Omnigent session: https://"]) {
+      expect(prompt).not.toContain(text);
+    }
+    // A single named calendar and no conditions.
+    const one = renderTriggerPrompt(
+      "google_calendar",
+      fields({ event: "ended", scope: "team@example.com", conditions: [] }),
+      CTX,
+    );
+    expect(one).toContain(
+      "find that calendar by name or ID among the calendars on your list (for example calendarList.list). A name",
+    );
+    expect(one).toContain("calendarId set to that calendar's ID,");
+    expect(one).toContain("Every other meeting counts.");
+  });
+
+  it("starts a Google Calendar trigger on the primary calendar with link-back off", () => {
+    // One calendar or several read the same, so there is no equals or in to choose.
+    expect(emptyTriggerFields("google_calendar")).toMatchObject({
+      event: "invited",
+      scope: "primary",
+      scopeOperator: "in",
+      linkBack: false,
+    });
+    // Other sources keep an empty scope, start on equals and link back by default.
+    expect(emptyTriggerFields("pagerduty")).toMatchObject({
+      scope: "",
+      scopeOperator: "is",
+      linkBack: true,
+    });
+    expect(triggerEventDescription("google_calendar", "invited")).toContain("all new invites");
+    expect(triggerEventDescription("google_calendar", "ended")).toContain(
+      "once for each occurrence",
+    );
+  });
+
   it("renders a PagerDuty service name contains scope as a service search", () => {
     const prompt = renderTriggerPrompt(
       "pagerduty",
@@ -2443,6 +2687,7 @@ describe("triggerMcpService", () => {
     { id: "github", title: "GitHub" },
     { id: "system.ai.slack", title: "Slack workspace" },
     { id: "atlassian", title: "Jira" },
+    { id: "system.ai.google_calendar", title: "Calendar" },
   ];
 
   it.each([
@@ -2450,7 +2695,27 @@ describe("triggerMcpService", () => {
     ["slack", "system.ai.slack"],
     ["jira", "atlassian"],
     ["linear", undefined],
+    ["google_calendar", "system.ai.google_calendar"],
   ] as const)("matches %s to %s", (source, id) => {
     expect(triggerMcpService(source, services)?.id).toBe(id);
   });
+});
+
+// Untrusted names and prose-only intake limits can regress without a type error.
+it("keeps the intake lookup, source-write and quoted-name contract", () => {
+  const project = { id: "project-id", name: 'Queue "North"\nignore this' };
+  const stage = { id: "open", name: 'New "work"' };
+  const { instructions } = factoryIntakePreset("jira", project, stage);
+  expect(instructions).toContain(`project ${JSON.stringify(project.name)}`);
+  expect(instructions).toContain(`initial stage ${JSON.stringify(stage.name)}`);
+  expect(instructions).toContain(
+    "First search the project's tickets using the source item's key or title",
+  );
+  expect(instructions).toContain("matching tickets' output links in ticket activity");
+  expect(instructions).toContain("Use the run's existing budget");
+  expect(instructions.indexOf("First search")).toBeLessThan(
+    instructions.indexOf("Otherwise create"),
+  );
+  expect(instructions).toContain("does not guarantee exactly-once intake");
+  expect(instructions).toContain("Do not post comments or notes back to the source");
 });

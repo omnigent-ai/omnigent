@@ -13,6 +13,10 @@ import json as _json
 import re as _re
 from typing import Literal
 
+from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
+    create_uses_default_automation_project,
+)
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -585,10 +589,17 @@ def _scheduled_task_review(args: dict[str, object], *, action: str, subject: str
     if args.get("session_mode") == "continue":
         permission_mode += "; a continued session keeps its own permission mode"
     settings = _scheduled_task_settings(args, skip=_SCHEDULED_TASK_FULL_TEXT_FIELDS)
+    project_notice = ""
+    if action == "create" and create_uses_default_automation_project(args):
+        project_notice = (
+            f"Project: {DEFAULT_AUTOMATION_PROJECT_NAME} (default if the server supports "
+            "automation projects; ask the agent for another project or none)\n"
+        )
     return (
         f"Agent wants to {action} {subject}.\n"
         f"{legacy_notice}"
         f"Task permission setting: {permission_mode}\n"
+        f"{project_notice}"
         f"Settings: {settings or '(none)'}\n"
         "Full automation instructions:\n"
         f"{prompt}\n"

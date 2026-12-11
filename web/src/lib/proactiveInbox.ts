@@ -83,6 +83,8 @@ export const PROACTIVE_AGENT_SCOPE_COPY = {
   workspace: `Let ${PROACTIVE_AGENT_DISPLAY_NAME} post follow-ups, related information, and reminders to each user's Inbox. Users can turn it off for themselves.`,
 } as const;
 export const SUGGESTION_PAGE_SIZE = 50;
+/** React Query root shared by every suggestion-list variant for one viewer. */
+export const PROACTIVE_INBOX_QUERY_ROOT = "proactive-inbox";
 
 /** Reasons the Dismiss menu offers, in menu order. */
 export const DISMISS_REASONS: readonly {

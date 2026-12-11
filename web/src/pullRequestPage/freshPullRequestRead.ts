@@ -1,4 +1,4 @@
-// Check Again after a change GitHub may or may not have made: a read of the PR through the
+// Check again after a change GitHub may or may not have made: a read of the PR through the
 // session's host that this check started, and that answered for this PR, is the only thing that
 // settles it.
 
@@ -34,7 +34,7 @@ export async function confirmFreshPullRequestRead(
   return (await readFreshPullRequest(...args)).result;
 }
 
-/** Check Again for a change the session's host made, read through that same host. */
+/** Check again for a change the session's host made, read through that same host. */
 export async function readFreshPullRequest(
   queryClient: QueryClient,
   conversationId: string,
@@ -64,7 +64,7 @@ function factsOf(info: ReadPullRequestInfo | undefined): FreshPullRequestFacts {
 }
 
 /**
- * Check Again for a change the session's host made: a read through the host that this check
+ * Check again for a change the session's host made: a read through the host that this check
  * sent, answering for this PR with a known state; the page's own reads follow it.
  */
 async function readFreshPullRequestOnHost(

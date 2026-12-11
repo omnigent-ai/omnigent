@@ -34,6 +34,7 @@ def task() -> ScheduledTask:
         ("ui", "github", "ui", "github"),
         ("ui", "linear", "ui", "linear"),
         ("ui", "pagerduty", "ui", "pagerduty"),
+        ("ui", "google_calendar", "ui", "google_calendar"),
         ("ui", "follow-up-monitor", "ui", "follow-up-monitor"),
         ("ui", "pr-sweep", "ui", "pr-sweep"),
         ("ui", "news-digest", "ui", "news-digest"),

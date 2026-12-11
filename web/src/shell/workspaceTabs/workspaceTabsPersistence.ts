@@ -172,6 +172,8 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         : { kind: "search" };
     case "web":
       return nonEmptyString(value.url) ? { kind: "web", url: value.url } : { kind: "web" };
+    case "space":
+      return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
       return "unknown";
   }
@@ -193,6 +195,8 @@ function parseBinding(value: unknown): TabBinding | null | "unknown" {
       return nonEmptyString(value.id)
         ? { kind: "chat", id: value.id, draftKey: value.draftKey }
         : { kind: "chat", draftKey: value.draftKey };
+    case "space":
+      return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
       return "unknown";
   }
@@ -207,6 +211,12 @@ export function parseTab(value: unknown): WorkspaceTabRecord | null {
   const binding = value.binding === undefined ? undefined : parseBinding(value.binding);
   if (place === "unknown" || binding === "unknown") return { id: value.id, unknown: value };
   if (place === null || binding === null) return null;
+  // A space tab is bound to its space for life; one that isn't was saved wrong.
+  if (
+    (place.kind === "space" || binding?.kind === "space") &&
+    !(place.kind === "space" && binding?.kind === "space" && binding.id === place.id)
+  )
+    return null;
   const tab: WorkspaceTab = {
     id: value.id,
     place,

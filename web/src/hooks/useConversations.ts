@@ -29,7 +29,9 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
 import {
@@ -56,6 +58,7 @@ import {
   type SessionListWireItem,
 } from "@/lib/sessionListCache";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import {
   beginMuteSave,
   clearSessionMuteState,
@@ -73,13 +76,15 @@ import {
   readPinnedConversationIds,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
-import { apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
+  deleteProjectTickets,
+  clearProjectTickets,
   getProject as apiGetProject,
   listProjects as apiListProjects,
   ProjectMembersNotMovedError,
@@ -111,6 +116,69 @@ export const PROJECTS_REFETCH_INTERVAL_MS = 60_000;
  * untouched.
  */
 export const SEARCH_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Client-side deadline for an ordinary session-list page fetch — plain
+ * `?after=` pagination, the pinned scopes, per page. These requests are
+ * indexed server-side and normally answer in well under a second, but a slow
+ * or stalled backend could otherwise hold the sidebar's spinner open for
+ * minutes (the fetch has no timeout of its own). Matches the search deadline:
+ * 10 s is generous headroom over the happy path while still ending a hung
+ * request, and combined with `retryListFetch`'s ≤3 retries the whole failure
+ * window stays bounded — at most four requests times the deadline plus the
+ * retry backoff, then the query settles into its normal error/retry UI.
+ * Unlike a search timeout, which is terminal (see
+ * {@link SEARCH_FETCH_TIMEOUT_MS}), a list timeout surfaces as a retryable
+ * gateway-timeout `ApiError` so a transient stall recovers through the
+ * existing retry policy.
+ */
+export const LIST_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Deadline signal for one list page fetch, layered on the query's cancellation
+ * signal: the deadline ends a hung request while the query signal still
+ * aborts a superseded or unmounted page walk. (Search pages replace the query
+ * signal with their own timeout instead, see `fetchConversationsPage`.)
+ */
+function listDeadlineSignal(requestSignal?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(LIST_FETCH_TIMEOUT_MS);
+  if (!requestSignal) return deadline;
+  // AbortSignal.any is missing on older Safari and iOS, so forward both aborts
+  // by hand (same workaround as the sign-in probe in chatStore).
+  const combined = new AbortController();
+  const forwardRequestAbort = () => combined.abort(requestSignal.reason);
+  const forwardDeadline = () => combined.abort(deadline.reason);
+  if (requestSignal.aborted) forwardRequestAbort();
+  else requestSignal.addEventListener("abort", forwardRequestAbort, { once: true });
+  deadline.addEventListener("abort", forwardDeadline, { once: true });
+  return combined.signal;
+}
+
+/**
+ * Re-raise a list page's deadline abort as a gateway-timeout `ApiError`.
+ * `retryListFetch` treats the search timeout's `TimeoutError` as terminal, but
+ * a list page that blows its deadline is an ordinary transient failure and
+ * must go through the same retry policy as a 5xx.
+ */
+function listTimeoutError(): ApiError {
+  return new ApiError(
+    `Session list request timed out after ${LIST_FETCH_TIMEOUT_MS / 1000}s`,
+    504,
+    null,
+  );
+}
+
+/**
+ * Convert a list page's deadline aborts into the retryable `ApiError`. Applied
+ * to both halves of a page read — the fetch (headers) and the `res.json()`
+ * body stream: the deadline signal governs both, so a deadline that fires
+ * while a slow body is still streaming must surface the same way as one that
+ * fires on the headers. The search path never converts — its TimeoutError is
+ * terminal.
+ */
+function rethrowListTimeout(error: unknown, convert: boolean): void {
+  if (convert && isAbortTimeout(error)) throw listTimeoutError();
+}
 
 /**
  * True for the DOMException a fetch raises when its `AbortSignal.timeout`
@@ -191,7 +259,8 @@ export class BulkConversationMutationError extends Error {
 export interface Conversation {
   family?: SessionFamily | null;
   id: string;
-  object: "conversation";
+  /** Set on rows the client builds; `GET /v1/sessions` rows don't carry it. */
+  object?: "conversation";
   title: string | null;
   created_at: number;
   updated_at: number;
@@ -216,6 +285,11 @@ export interface Conversation {
   harness?: string | null;
   /** Outstanding approval prompts — powers the sidebar "needs attention" badge. */
   pending_elicitations_count?: number;
+  /**
+   * Changes on every park and resolve of the session's prompts, even when the
+   * count reads the same. Absent from servers that predate it.
+   */
+  pending_elicitations_revision?: number;
   /**
    * Work outlives the session's ended turn, such as a background shell or a
    * Codex goal. The sidebar shows the session as working; `status` stays as
@@ -662,17 +736,49 @@ export async function fetchConversationsPage({
   // query key (which drops `project`) and the cache-membership check. This
   // list never requests the server's "unfiled" (`project=`) slice.
   if (project) params.set("project", project);
-  // Bound search fetches with a client-side deadline (see
-  // SEARCH_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
-  // hang, and the palette shows "Searching…" for the whole in-flight window.
-  // Plain list pagination is indexed/fast, so it keeps no timeout.
-  const signal = searchQuery ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) : requestSignal;
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own, shorter-than-server timeout
+  // (terminal on expiry, so the abort re-raises untouched); plain list
+  // pagination layers the list deadline on the query's cancellation signal and
+  // retries a timeout like any other transient failure.
+  const url = `/v1/sessions?${params.toString()}`;
   const readMarker = muteReadMarker();
-  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
+  // Taken before the request, so a stream report that arrives while it is in flight can
+  // be told apart from the state this response describes.
+  const sinceOrder = currentPendingOrder();
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own timeout (terminal on expiry);
+  // plain list pagination layers the list deadline on the query's cancellation
+  // signal and converts an expiry into a retryable gateway-timeout error.
+  let res: Response;
+  try {
+    res = await authenticatedFetch(url, {
+      signal: searchQuery
+        ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS)
+        : listDeadlineSignal(requestSignal),
+    });
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
-  const page = (await res.json()) as ConversationsPage;
+  // The deadline signal also governs the body stream; a mid-body expiry is
+  // converted the same way as the headers.
+  let wirePage: ConversationsPage;
+  try {
+    wirePage = (await res.json()) as ConversationsPage;
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
+  // Main list reads preserve newer streamed pending fields; pinned and project-folder reads are not guarded.
+  const page = keepNewerPendingState(wirePage, sinceOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
   // modal-host pick (`resolveModalHost`, latched on this query's first settle)
@@ -726,6 +832,38 @@ export async function fetchConversationsPage({
 // none of which are the user "open the list" action. A module-scoped flag times
 // exactly one fetch regardless of observer count, then stays latched.
 let initialListLoadTimed = false;
+
+/**
+ * Keep the newer pending state of rows a list read returned.
+ *
+ * A list read can finish after a stream frame that changed a row it also read, and
+ * then restore the older count. A stream report keeps its place over the read only
+ * when it arrived after the read started and carries a newer revision. A report from
+ * before the read started loses, so a server that reset its revisions still wins.
+ *
+ * @param page - The page a list read just returned.
+ * @param sinceOrder - The stream order taken when the read started.
+ * @returns The page, with rows' pending fields replaced where a newer stream report exists.
+ */
+export function keepNewerPendingState(
+  page: ConversationsPage,
+  sinceOrder: number,
+): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const fetchedRevision = row.pending_elicitations_revision;
+    if (fetchedRevision === undefined) return row;
+    const streamed = streamPendingStateSince(row.id, sinceOrder);
+    if (streamed === undefined || streamed.revision <= fetchedRevision) return row;
+    changed = true;
+    return {
+      ...row,
+      pending_elicitations_count: streamed.count,
+      pending_elicitations_revision: streamed.revision,
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
 
 export async function timeInitialConversationLoad(
   pageParam: unknown,
@@ -891,6 +1029,9 @@ export function useSessionSearch(
 export async function renameConversation(id: string, title: string): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer rename supersedes this one's rate-limited retry, which would undo it.
+    retryRateLimited: true,
+    replaces: `session:${id}:title`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
   });
@@ -916,6 +1057,10 @@ export async function archiveConversation(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
+    // which would otherwise archive the session again after it.
+    retryRateLimited: true,
+    replaces: `session:${id}:archived`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(
       archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
@@ -936,6 +1081,7 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
   const query = deleteBranch ? "?delete_branch=true" : "";
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   // Prefer the server's `error.message` (e.g. runner-offline worktree
   // cleanup) over the bare status line so the delete-failed toast is
@@ -968,6 +1114,40 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
  * polls. Callers (the sidebar row) trigger this on blur / Enter in
  * the inline-edit input.
  */
+/** The title a session's caches held, by source, for a rename to roll back to. */
+interface TitleSnapshot {
+  list: string | null | undefined;
+  session: string | null | undefined;
+  backfill: string | null | undefined;
+}
+
+/**
+ * Per session, the title before its oldest rename still pending, and how many are pending. A
+ * rename that replaced one refused with 429 rolls back past it to this title, since the one it
+ * replaced never reached the server. A rename that lands moves it to the server's title, unless
+ * a newer rename already landed (`confirmedSeq`, from the order renames were made).
+ */
+const renameBaselines = new Map<
+  string,
+  {
+    previous: TitleSnapshot;
+    pending: number;
+    confirmedSeq: number;
+    landedAt: number;
+    landedSeq: number;
+  }
+>();
+let renameSeq = 0;
+
+/** Record that rename *seq* landed with *title*; false when a newer one already had. */
+function confirmRename(id: string, seq: number, title: string | null): boolean {
+  const chain = renameBaselines.get(id);
+  if (chain === undefined || seq <= chain.confirmedSeq) return false;
+  chain.previous = { list: title, session: title, backfill: title };
+  chain.confirmedSeq = seq;
+  return true;
+}
+
 export function useRenameConversation() {
   const queryClient = useQueryClient();
 
@@ -1006,19 +1186,43 @@ export function useRenameConversation() {
         }
         if (listTitle !== undefined) break;
       }
-      const previous = {
+      const previous: TitleSnapshot = {
         list: listTitle,
         session: queryClient.getQueryData<Session>(["session", id])?.title,
         backfill: queryClient.getQueryData<Conversation | null>(["conversation-backfill", id])
           ?.title,
       };
+      const chain = renameBaselines.get(id);
+      renameBaselines.set(id, {
+        previous: chain?.previous ?? previous,
+        pending: (chain?.pending ?? 0) + 1,
+        confirmedSeq: chain?.confirmedSeq ?? 0,
+        landedAt: chain?.landedAt ?? 0,
+        landedSeq: chain?.landedSeq ?? 0,
+      });
       overlayTitle(id, title);
-      return previous;
+      renameSeq += 1;
+      return { snapshot: previous, seq: renameSeq };
     },
-    onError: (err, { id, title }, previous) => {
-      // Restore the first title we managed to snapshot. A snapshotted null
-      // (previously-untitled row) is a real value to restore; only skip
-      // when we never captured a title at all (all sources undefined).
+    onError: (err, { id, title }, context) => {
+      // Superseded by a newer rename, which has painted its title and reports for itself. If
+      // this one landed anyway, the server holds its title, so that's what to roll back to,
+      // and what to show if the newer ones have all failed already.
+      if (isSupersededWrite(err)) {
+        if (
+          context &&
+          supersededWriteLanded(err) &&
+          confirmRename(id, context.seq, title) &&
+          renameBaselines.get(id)?.pending === 1
+        ) {
+          overlayTitle(id, title);
+        }
+        return;
+      }
+      // Restore the first title we managed to snapshot, from before any rename this one
+      // replaced. A snapshotted null (previously-untitled row) is a real value to restore;
+      // only skip when we never captured a title at all (all sources undefined).
+      const previous = renameBaselines.get(id)?.previous ?? context?.snapshot;
       const restored =
         previous?.list !== undefined
           ? previous.list
@@ -1032,14 +1236,34 @@ export function useRenameConversation() {
       // and carry the server's reason so the user knows what to change.
       showToast(renameFailedToast(title, err), { duration: 0 });
     },
-    onSuccess: (updated) => {
+    onSuccess: (updated, _variables, context) => {
       // The PATCH bumps server `updated_at`, which the unseen tracker
       // would otherwise read as new messages even though the user
       // initiated this themselves. Anchor the seen-baseline to the
       // server's new updated_at so the next refetch reports not unseen.
       markConversationSeen(updated.id, updated.updated_at);
+      // An answer the server wrote before one already shown arrived late: its title is stale.
+      // `updated_at` is in seconds, so within one second the order renames were made decides.
+      const chain = renameBaselines.get(updated.id);
+      const seq = context?.seq ?? Number.MAX_SAFE_INTEGER;
+      if (
+        chain !== undefined &&
+        (updated.updated_at < chain.landedAt ||
+          (updated.updated_at === chain.landedAt && seq < chain.landedSeq))
+      ) {
+        return;
+      }
+      if (chain !== undefined) {
+        chain.landedAt = updated.updated_at;
+        chain.landedSeq = seq;
+      }
       // Reconcile with the server-confirmed title + authoritative updated_at.
       overlayTitle(updated.id, updated.title, updated.updated_at);
+      if (context) confirmRename(updated.id, context.seq, updated.title);
+    },
+    onSettled: (_data, _error, { id }) => {
+      const chain = renameBaselines.get(id);
+      if (chain !== undefined && --chain.pending === 0) renameBaselines.delete(id);
     },
   });
 }
@@ -1162,13 +1386,15 @@ export function useArchiveConversation() {
       deleteWorktree?: boolean;
     }) => archiveConversation(id, archived, deleteWorktree),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
-    onError: (_err, { id, archived }, context) => {
+    onError: (err, { id, archived }, context) => {
       if (archived && context?.marked !== undefined) {
         const marked = context.marked.get(id);
         const live = archivingSessions.get(id);
         if (live !== undefined && live !== marked) return;
         unmarkSessionsArchiving([id], context.marked);
       }
+      // Superseded by a newer archive or unarchive (Undo), which has painted its own state.
+      if (isSupersededWrite(err)) return;
       // Roll back to exactly the pre-archive caches, synchronously — so the
       // row (and any dropped pin) returns at once, rather than waiting on a
       // search-indexed refetch that lags the write.
@@ -1520,8 +1746,11 @@ export function useBulkArchiveConversations() {
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
-        else
+        const result = results[i];
+        // A row an Undo superseded didn't fail: the newer write owns it.
+        if (result.status === "rejected") {
+          if (!isSupersededWrite(result.reason)) failed.push(ids[i]);
+        } else
           markConversationSeen(
             ids[i],
             (results[i] as PromiseFulfilledResult<Conversation>).value.updated_at,
@@ -1554,11 +1783,13 @@ export function useBulkArchiveConversations() {
       }
       reapplyLiveSessionTombstones(queryClient);
     },
-    onSuccess: (_data, { ids, archived }, context) => {
+    onSuccess: (data, { ids, archived }, context) => {
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, ids);
       }
-      for (const id of ids) settleOpenSessionRow(queryClient, id, { archived });
+      // A row an Undo superseded is the Undo's to settle; settling it here would undo the Undo.
+      const done = new Set(data.map((row) => row.id));
+      for (const id of ids) if (done.has(id)) settleOpenSessionRow(queryClient, id, { archived });
     },
     onSettled: (_data, _error, _variables, context) => {
       if (context?.snapshot.family) invalidateFamilyLists(queryClient);
@@ -1635,7 +1866,8 @@ export async function undoArchiveConversations(
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
       if (result.status === "fulfilled") markConversationSeen(ids[i], result.value.updated_at);
-      else failed.push(ids[i]);
+      // A newer archive replaced this Undo while it waited out a 429; that archive owns the row.
+      else if (!isSupersededWrite(result.reason)) failed.push(ids[i]);
     }
     if (failed.length > 0) {
       // The ids that stayed archived: drop them from the keep-alive so they stop
@@ -1778,7 +2010,9 @@ export function useBulkMoveToProject() {
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
+        const result = results[i];
+        // A row a newer move superseded didn't fail: the newer write owns it.
+        if (result.status === "rejected" && !isSupersededWrite(result.reason)) failed.push(ids[i]);
       }
       if (failed.length > 0) {
         throw new BulkConversationMutationError("move", { failed, total: ids.length });
@@ -1829,6 +2063,17 @@ export interface PinnedConversationsResult {
    */
   filterHonored: boolean;
   filterHonoredByScope?: { mine: boolean; shared?: boolean };
+  /**
+   * True when at least one requested scope failed (its fetch errored or blew
+   * its deadline). The rows from the scope that succeeded are still returned —
+   * a failed scope is never reported as an empty pin list. Consumers that
+   * act on the whole set destructively (the one-time localStorage pin
+   * migration, pin reorder) must stay inert while this is set, and the query
+   * keeps refetching until a complete result lands. Absent on a fully
+   * successful result; when every requested scope fails, the promise rejects
+   * instead so the query's retry policy and error UI apply.
+   */
+  partial?: boolean;
 }
 
 /**
@@ -1862,18 +2107,26 @@ async function fetchPinnedScope(
   let after: string | undefined;
   for (;;) {
     if (after) params.set("after", after);
-    // Each page advances the raw session cursor, including members of large families.
+    // Each page advances the raw session cursor, including members of large
+    // families. Bounded by the list deadline like the sidebar's pages (see
+    // LIST_FETCH_TIMEOUT_MS) — an unbounded pin page would stall the whole
+    // pinned query.
     const readMarker = muteReadMarker();
-    // eslint-disable-next-line no-await-in-loop
-    const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`);
-    // eslint-disable-next-line no-await-in-loop
-    if (!res.ok) throw await apiErrorFromResponse(res);
-    const page = applySessionTombstones(
+    let wirePage: ConversationsPage;
+    try {
       // eslint-disable-next-line no-await-in-loop
-      (await res.json()) as ConversationsPage,
-      readMarker,
-      true,
-    );
+      const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+        signal: listDeadlineSignal(),
+      });
+      // eslint-disable-next-line no-await-in-loop
+      if (!res.ok) throw await apiErrorFromResponse(res);
+      // eslint-disable-next-line no-await-in-loop
+      wirePage = (await res.json()) as ConversationsPage;
+    } catch (error) {
+      rethrowListTimeout(error, true);
+      throw error;
+    }
+    const page = applySessionTombstones(wirePage, readMarker, true);
     for (const row of page.data) byId.set(row.id, row);
     if (
       !page.has_more ||
@@ -1913,12 +2166,28 @@ export async function fetchPinnedConversations(
   sharedEnabled = true,
   limit = sidebarConfig.pinCap,
 ): Promise<PinnedConversationsResult> {
-  const [mine, shared] = await Promise.all([
+  // The scopes settle independently: one slow or failed scope must not hide or
+  // delay the other scope's pins. A rejected scope's rows are unknown — never
+  // an empty pin list — so the surviving scope's rows are returned with
+  // `partial: true`. Only when every requested scope fails does this reject,
+  // leaving the query's retry policy and error state in charge.
+  const [mineSettled, sharedSettled] = await Promise.allSettled([
     fetchPinnedScope("mine", limit),
     sharedEnabled ? fetchPinnedScope("shared", limit) : Promise.resolve(undefined),
   ]);
+  // Nothing succeeded — reject with the mine scope's failure (the shared scope's,
+  // if any, is equally terminal).
+  if (
+    mineSettled.status === "rejected" &&
+    (sharedSettled.status === "rejected" || !sharedEnabled)
+  ) {
+    throw mineSettled.reason;
+  }
+  const mine = mineSettled.status === "fulfilled" ? mineSettled.value : undefined;
+  const shared = sharedSettled.status === "fulfilled" ? sharedSettled.value : undefined;
+  const partial = mine === undefined || (sharedEnabled && shared === undefined);
   const byId = new Map(
-    [...mine.conversations, ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
+    [...(mine?.conversations ?? []), ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
   );
   return {
     conversations: [...byId.values()].sort(
@@ -1927,11 +2196,19 @@ export async function fetchPinnedConversations(
           Number(a.family?.pinned_at ?? a.labels[PINNED_LABEL_KEY] ?? 0) ||
         b.id.localeCompare(a.id),
     ),
-    filterHonored: mine.filterHonored && (shared?.filterHonored ?? true),
+    // `filterHonored` means "the server applies the pinned filter" — a
+    // capability question, not a completeness one — so it is computed from the
+    // scopes that answered and assumed for a scope that failed (the caller
+    // gates the destructive localStorage migration and pin reorder on
+    // `partial` instead; a genuinely old server shows up in the scopes that
+    // DID answer).
+    filterHonored:
+      (mine?.filterHonored ?? true) && (sharedEnabled ? (shared?.filterHonored ?? true) : true),
     filterHonoredByScope: {
-      mine: mine.filterHonored,
-      ...(shared ? { shared: shared.filterHonored } : {}),
+      mine: mine?.filterHonored ?? true,
+      ...(sharedEnabled ? { shared: shared?.filterHonored ?? true } : {}),
     },
+    ...(partial ? { partial: true } : {}),
   };
 }
 
@@ -1950,6 +2227,10 @@ export function usePinnedConversations(sharedEnabled = true, limit = sidebarConf
             conversations: filterSessionScope(data.conversations, "mine", viewerId),
           },
     staleTime: 30_000,
+    // A partial result is a success with a scope missing, so the retry policy
+    // never ran for the failed scope — keep refetching (briefly paused) until
+    // the full set lands, instead of silently hiding that scope's pins.
+    refetchInterval: (q) => (q.state.data?.partial ? 5_000 : false),
   });
   const { refetch } = query;
   const previousSharedEnabled = useRef(sharedEnabled);
@@ -1974,6 +2255,8 @@ export async function setConversationPinned(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    retryRateLimited: true,
+    replaces: `session:${id}:label:${PINNED_LABEL_KEY}`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       labels: { [PINNED_LABEL_KEY]: pinned ? String(pinnedAt) : "" },
@@ -2379,6 +2662,8 @@ export function useSetConversationMuted() {
     mutationFn: async ({ id, muted }: { id: string; muted: boolean }) => {
       const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
         method: "PATCH",
+        retryRateLimited: true,
+        replaces: `session:${id}:label:${MUTED_LABEL_KEY}`,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ labels: { [MUTED_LABEL_KEY]: muted ? "1" : "" } }),
       });
@@ -2452,7 +2737,10 @@ export interface ProjectSummary {
  * dual-reads first-class projects (with id, incl. empty ones) and legacy
  * label-projects (id=null), unioned by name and sorted.
  */
-export function useProjects({ enabled = true }: { enabled?: boolean } = {}) {
+export function useProjects({
+  enabled = true,
+  subscribed = true,
+}: { enabled?: boolean; subscribed?: boolean } = {}) {
   return useQuery<ProjectSummary[]>({
     queryKey: ["projects"],
     queryFn: async ({ signal }) => {
@@ -2465,6 +2753,7 @@ export function useProjects({ enabled = true }: { enabled?: boolean } = {}) {
     // that handled the write, so this poll picks up projects made elsewhere.
     refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
     enabled,
+    subscribed,
   });
 }
 
@@ -2622,12 +2911,16 @@ export async function moveConversationToProject(
   const projectId = project === "" ? "" : await resolveOrCreateProjectId(project);
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer move supersedes this one's rate-limited retry, which would undo it.
+    retryRateLimited: true,
+    replaces: `session:${id}:project`,
     headers: { "Content-Type": "application/json" },
     // "" clears membership (unfile); a non-empty id files into that project.
     // Clear the legacy label either way so the two representations don't diverge.
     body: JSON.stringify({ project_id: projectId, labels: { [PROJECT_LABEL_KEY]: "" } }),
   });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  // Typed, so a failure message can tell a rate limit from other refusals.
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Conversation;
 }
 
@@ -2898,7 +3191,17 @@ export function useMoveToProject() {
       markSessionMoving(id, move);
       return { ...previous, move };
     },
-    onError: (_err, { id }, previous) => {
+    onError: (err, { id, project }, previous) => {
+      // Superseded by a newer move, which has painted its own placement.
+      if (isSupersededWrite(err)) {
+        if (previous !== undefined) unmarkSessionMoving(id, previous.move);
+        return;
+      }
+      // No caller shows its own failure, and the session snaps back to where it was.
+      showActionFailed(
+        project === "" ? "remove the session from its project" : `move the session to ${project}`,
+        err,
+      );
       if (previous === undefined) return;
       unmarkSessionMoving(id, previous.move);
       for (const [key, data] of [...previous.conversations, ...previous.projectSessions]) {
@@ -3092,7 +3395,8 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
-  | { status: "needs_running_confirmation"; runningCount: number };
+  | { status: "needs_running_confirmation"; runningCount: number }
+  | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /**
  * Delete a project: archive AND unfile every member session, then delete the
@@ -3116,13 +3420,21 @@ export function useDeleteProject() {
       id,
       name,
       stopRunning = false,
+      deleteTickets = false,
+      onTicketProgress,
     }: Pick<ProjectSummary, "id" | "name"> & {
       stopRunning?: boolean;
+      deleteTickets?: boolean;
+      onTicketProgress?: (remaining: number) => void;
     }): Promise<DeleteProjectResult> => {
       const members = await fetchAllProjectSessions(name);
       if (!stopRunning) {
         const runningCount = members.filter(isSessionWorking).length;
         if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
+      }
+      const preview = id !== null ? await deleteProjectTickets(id, true) : null;
+      if (!deleteTickets && preview && (preview.remaining === "unknown" || preview.remaining > 0)) {
+        return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
       const representatives = new Map(
@@ -3167,12 +3479,24 @@ export function useDeleteProject() {
       // All members detached — remove the first-class container if present.
       // (A label-only folder has no row; clearing the labels above already
       // makes it vanish from the project list.)
-      if (id !== null) await apiDeleteProject(id);
+      if (id !== null) {
+        if (deleteTickets && preview?.remaining !== "unknown") {
+          await clearProjectTickets(id, onTicketProgress);
+        }
+        await apiDeleteProject(id);
+      }
       return { status: "deleted", succeeded, failed };
     },
-    onSettled: (result) => {
+    onSettled: (result, _error, variables) => {
       // Nothing was written while the caller is still confirming.
-      if (result?.status === "needs_running_confirmation") return;
+      if (
+        result?.status === "needs_running_confirmation" ||
+        result?.status === "needs_ticket_confirmation"
+      )
+        return;
+      if (variables.deleteTickets && variables.id !== null) {
+        void queryClient.invalidateQueries({ queryKey: ["factory", variables.id] });
+      }
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -3193,8 +3517,15 @@ export function useDeleteProject() {
 export function useCreateProject() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ name, config }: { name: string; config?: ProjectConfig }) =>
-      apiCreateProject(name, config),
+    mutationFn: ({
+      name,
+      config,
+      factoryEnabled = false,
+    }: {
+      name: string;
+      config?: ProjectConfig;
+      factoryEnabled?: boolean;
+    }) => apiCreateProject(name, config, factoryEnabled, { retryRateLimited: true }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },

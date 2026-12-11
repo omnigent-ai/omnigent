@@ -91,23 +91,23 @@ export function selectionLinkActions(
     ),
   );
   const provider = providers.size === 1 ? [...providers][0]! : null;
-  const where = provider ? `on ${provider}` : "in Browser";
+  const where = provider ? `on ${provider}` : "in browser";
   const asks = links.length > OPEN_WITHOUT_ASKING;
   const openLabel = `Open ${where}${asks ? "…" : ""}`;
-  const pullRequests = (count: number) => plural(count || total, "Pull Request");
+  const pullRequests = (count: number) => plural(count || total, "pull request");
   const actions: ListSelectionAction[] = [];
   const { openInWorkspace } = effects;
   if (openInWorkspace) {
     const urls = entries.map((entry) => entry.association.url);
     actions.push({
       id: "open-in-workspace",
-      label: "Open in Workspace Sidebar",
-      paletteLabel: `Open ${pullRequests(total)} in Workspace Sidebar`,
+      label: "Open in workspace sidebar",
+      paletteLabel: `Open ${pullRequests(total)} in workspace sidebar`,
       icon: PanelRightIcon,
       keywords: ["open", "workspace", "sidebar", "tabs", "bulk", "pull requests"],
       inMoreMenu: true,
       menuSection: "open",
-      nestedLabel: "In Workspace Sidebar",
+      nestedLabel: "In workspace sidebar",
       movesFocus: true,
       unavailableReason: total > OPEN_IN_SIDEBAR_AT_MOST ? TOO_MANY_FOR_SIDEBAR_REASON : undefined,
       run: () => openInWorkspace(urls),
@@ -123,7 +123,7 @@ export function selectionLinkActions(
       inMoreMenu: true,
       menuSection: "open",
       nestedLabel: ofSelection(
-        `${provider ? "On" : "In"} ${provider ?? "Browser"}${asks ? "…" : ""}`,
+        `${provider ? "On" : "In"} ${provider ?? "browser"}${asks ? "…" : ""}`,
         links.length,
         total,
       ),
@@ -136,8 +136,8 @@ export function selectionLinkActions(
     },
     {
       id: "copy-links",
-      label: ofSelection("Copy Links", linkCopies.length, total),
-      paletteLabel: `Copy Links to ${pullRequests(linkCopies.length)}`,
+      label: ofSelection("Copy links", linkCopies.length, total),
+      paletteLabel: `Copy links to ${pullRequests(linkCopies.length)}`,
       icon: LinkIcon,
       keywords: ["copy", "url", "clipboard", "bulk", "pull requests"],
       inMoreMenu: true,
@@ -155,13 +155,13 @@ export function selectionLinkActions(
   if (siteName && reviewCopies.length > 0) {
     actions.push({
       id: "copy-review-site-links",
-      label: ofSelection(`Copy ${siteName} Links`, reviewCopies.length, total),
-      paletteLabel: `Copy ${siteName} Links to ${pullRequests(reviewCopies.length)}`,
+      label: ofSelection(`Copy ${siteName} links`, reviewCopies.length, total),
+      paletteLabel: `Copy ${siteName} links to ${pullRequests(reviewCopies.length)}`,
       icon: CopyIcon,
       keywords: ["copy", ...siteName.toLowerCase().split(/\s+/), "url", "clipboard", "bulk"],
       inMoreMenu: true,
       menuSection: "copy",
-      nestedLabel: ofSelection(`${siteName} Links`, reviewCopies.length, total),
+      nestedLabel: ofSelection(`${siteName} links`, reviewCopies.length, total),
       run: () =>
         effects.copy({
           text: reviewCopies.join("\n"),
@@ -172,13 +172,13 @@ export function selectionLinkActions(
   }
   actions.push({
     id: "copy-branch-names",
-    label: ofSelection("Copy Branch Names", branchCopies.length, total),
-    paletteLabel: `Copy Branch Names of ${pullRequests(branchCopies.length)}`,
+    label: ofSelection("Copy branch names", branchCopies.length, total),
+    paletteLabel: `Copy branch names of ${pullRequests(branchCopies.length)}`,
     icon: GitBranchIcon,
     keywords: ["copy", "branch", "head", "ref", "checkout", "clipboard", "bulk"],
     inMoreMenu: true,
     menuSection: "copy",
-    nestedLabel: ofSelection("Branch Names", branchCopies.length, total),
+    nestedLabel: ofSelection("Branch names", branchCopies.length, total),
     unavailableReason: branchCopies.length ? undefined : NO_BRANCHES_REASON,
     run: () =>
       effects.copy({

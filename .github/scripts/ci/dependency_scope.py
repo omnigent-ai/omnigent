@@ -68,9 +68,16 @@ DATABASE_PREFIXES = (
     ".github/actions/setup-uv/",
 )
 DATABASE_FILES = {
+    # The PostgreSQL lane also runs this cross-process database smoke test.
+    "tests/server/test_plane_processes.py",
+    # The PostgreSQL lane also runs these ticket journeys and their query budgets.
+    "tests/factory/test_ticket_journeys.py",
     "omnigent/server/accounts_store.py",
     "omnigent/server/device_grant_store.py",
     # tests/stores calls these writers directly.
+    "omnigent/factory/file_folders.py",
+    "omnigent/factory/file_lifecycle.py",
+    "tests/_helpers/factory_files.py",
     "omnigent/server/host_session_recovery.py",
     "omnigent/server/journal_markers.py",
     "omnigent/server/routes/_sessions/helpers.py",
@@ -87,6 +94,14 @@ DATABASE_FILES = {
     ".github/scripts/ci/dependency_scope.py",
     ".github/scripts/ci/require_results.py",
     ".github/actions/dependency-ci-scope/action.yml",
+}
+
+# The beta store's tests run only in the PostgreSQL and MySQL jobs.
+BETA_DATABASE_PREFIXES = ("omnigent/factory/beta/", "tests/factory/test_beta_")
+BETA_DATABASE_FILES = {
+    "tests/factory/conftest.py",
+    "tests/factory/_beta_helpers.py",
+    "tests/factory/test_mysql_index_hints.py",
 }
 
 
@@ -177,6 +192,12 @@ def touches_database(paths: set[str]) -> bool:
     return any(path.startswith(DATABASE_PREFIXES) or path in DATABASE_FILES for path in paths)
 
 
+def touches_beta_database(paths: set[str]) -> bool:
+    return any(
+        path.startswith(BETA_DATABASE_PREFIXES) or path in BETA_DATABASE_FILES for path in paths
+    )
+
+
 def touches_tooling(paths: set[str]) -> bool:
     return any(
         path.startswith(TOOLING_PREFIXES)
@@ -218,6 +239,7 @@ def select_scope(files: list[dict], *, read=None, reason: str = "") -> dict[str,
         # Unscoped runs always run the dialect lanes. A PR runs them only when a
         # changed path can affect tests/stores or tests/db on another backend.
         "database": str(bool(reason) or not files or touches_database(paths)).lower(),
+        "beta_database": str(bool(reason) or not files or touches_beta_database(paths)).lower(),
         "integration": str(backend).lower(),
         "e2e": str(backend or "javascript" in scopes).lower(),
         "windows": str(backend).lower(),

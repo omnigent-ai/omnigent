@@ -19,10 +19,14 @@
 import { withActivityAge } from "./activity";
 import { withBasePath } from "./basePath";
 import { withRoutingKey } from "./host";
+import { observeServerResponse } from "./serverRestart";
 
 /** Standalone `/auth/*` fetch carrying both routing and browser activity context. */
 function accountsFetch(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(withBasePath(path), withActivityAge(withRoutingKey(init, { hostless: true })));
+  return observeServerResponse(
+    () => fetch(withBasePath(path), withActivityAge(withRoutingKey(init, { hostless: true }))),
+    init?.signal,
+  );
 }
 
 /** Body of POST /auth/login. */

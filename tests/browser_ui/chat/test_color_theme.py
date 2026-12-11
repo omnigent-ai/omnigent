@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests.browser_ui.chat.session_contract import ChatSessionContract, message_item
@@ -302,6 +303,32 @@ def test_color_palette_composes_with_dark_mode(
     # Both axes are live on <html> simultaneously.
     assert _data_theme(page) == "catppuccin", "palette override lost when switching to Dark"
     assert _html_has_dark(page), "dark class missing — the palette should compose with dark mode"
+
+
+@pytest.mark.parametrize(
+    ("saved_mode", "body_background"),
+    [("light", "rgb(255, 255, 255)"), ("dark", "rgb(14, 11, 25)")],
+)
+def test_saved_mode_replaces_the_dark_boot_canvas(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    saved_mode: str,
+    body_background: str,
+) -> None:
+    """A dark OS paints the boot canvas dark only until the saved mode applies."""
+    page.emulate_media(color_scheme="dark")
+    page.add_init_script(f"localStorage.setItem('web-theme', '{saved_mode}')")
+    _open_appearance(page, chat_session_contract.base_url)
+
+    canvas = page.evaluate(
+        """(mode) => ({
+          applied: document.documentElement.classList.contains(mode),
+          html: getComputedStyle(document.documentElement).backgroundColor,
+          body: getComputedStyle(document.body).backgroundColor,
+        })""",
+        saved_mode,
+    )
+    assert canvas == {"applied": True, "html": "rgba(0, 0, 0, 0)", "body": body_background}
 
 
 def test_solarized_dark_uses_canonical_canvas(
