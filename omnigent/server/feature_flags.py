@@ -268,8 +268,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.AUTOMATION_OVERLAP_MODE,
         description=(
             "Save an overlap_mode other than allow on automations, so a scheduled run is "
-            "skipped while the previous one is still going; a new automation saved without "
-            "one gets skip. Enable it only once every database scheduler sharing the "
+            "skipped while the previous one is still going; the dialog and agent tool give "
+            "a new automation skip. Enable it only once every database scheduler sharing the "
             "database runs a release with overlap modes; an older one starts every "
             "occurrence. Turning it off stops new settings, not saved ones"
         ),

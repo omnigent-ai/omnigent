@@ -452,9 +452,9 @@ def _has_queued_run(session: Session, workspace_id: int, task_id: str) -> bool:
 def _failure_streak_reached(session: Session, task: SqlScheduledTask) -> bool:
     """Whether the task's newest runs have :data:`MAX_CONSECUTIVE_FAILED_RUNS` failures in a row.
 
-    A success or an earlier pause for failures ends the streak. Retries, unfinished and
-    skipped runs, and failures for want of a host neither count nor end it. The read is
-    bounded, so runs past it are not counted.
+    A success, a retry's included, or an earlier pause for failures ends the streak. Failed
+    retries, unfinished and skipped runs, and failures for want of a host neither count nor
+    end it. The read is bounded, so runs past it are not counted.
     """
     runs = session.execute(
         select(
@@ -471,7 +471,12 @@ def _failure_streak_reached(session: Session, task: SqlScheduledTask) -> bool:
     ).all()
     failed = 0
     for run in runs:
-        if run.status == _SUCCEEDED or run.error_code == CONSECUTIVE_FAILURES_ERROR_CODE:
+        # Only the pause's occurrence; Run now requests it skipped share just its code.
+        paused = (
+            run.trigger_kind == _SCHEDULE_KIND
+            and run.error_code == CONSECUTIVE_FAILURES_ERROR_CODE
+        )
+        if run.status == _SUCCEEDED or paused:
             return False
         if (
             run.status == _FAILED
@@ -552,7 +557,13 @@ def _waiting_requests(
     )
 
 
-def _skip_waiting_requests(session: Session, task: SqlScheduledTask, now: int, limit: int) -> bool:
+def _skip_waiting_requests(
+    session: Session,
+    task: SqlScheduledTask,
+    now: int,
+    limit: int,
+    error_code: str = "task_paused",
+) -> bool:
     """Skip up to *limit* of a task's waiting Run now requests per kind; True if none is left.
 
     The caller holds the task lock, which a new request also takes.
@@ -570,7 +581,7 @@ def _skip_waiting_requests(session: Session, task: SqlScheduledTask, now: int, l
         )
         drained = drained and len(waiting) <= limit
         for run in waiting[:limit]:
-            _skip_run(run, now, "task_paused")
+            _skip_run(run, now, error_code)
     return drained
 
 
@@ -1333,6 +1344,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         operation: str,
         *,
         check_owner: bool,
+        skip_code: str = "task_paused",
     ) -> _T:
         """Run the pausing *write*, first skipping waiting Run now requests if it must.
 
@@ -1359,7 +1371,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
             if row is None or not still_pausing(row):
                 return True
-            return _skip_waiting_requests(session, row, now_epoch(), self._cleanup_batch_size)
+            return _skip_waiting_requests(
+                session, row, now_epoch(), self._cleanup_batch_size, skip_code
+            )
 
         page_writes = 0
         for attempt in range(_PAUSE_ATTEMPTS):
@@ -2482,7 +2496,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.updated_at = now
             _drop_ruled_out_retry(session, row, now)
             _drop_queued_run(session, row, now, "task_paused")
-            if not _skip_waiting_requests(session, row, now, self._cleanup_batch_size):
+            # Skipped requests carry the pause's code, so the newest run still explains it.
+            if not _skip_waiting_requests(
+                session, row, now, self._cleanup_batch_size, CONSECUTIVE_FAILURES_ERROR_CODE
+            ):
                 raise _RequestsStillWaiting
             run = SqlScheduledTaskRun(
                 workspace_id=task.workspace_id,
@@ -2498,7 +2515,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return _run_to_entity(run)
 
         return self._pause(
-            task.id, still_pausing, write, "pause_failing_automation", check_owner=False
+            task.id,
+            still_pausing,
+            write,
+            "pause_failing_automation",
+            check_owner=False,
+            skip_code=CONSECUTIVE_FAILURES_ERROR_CODE,
         )
 
     def skip_scheduled_occurrence(

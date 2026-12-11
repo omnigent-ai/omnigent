@@ -239,9 +239,10 @@ so no pending retry is left for the older scheduler.
 
 A task's `overlap_mode` decides what a due occurrence does while the previous
 run is still going. The routes save a mode other than `allow` only with the
-`automation_overlap_mode` release feature, and then give a new automation
-`skip` unless the create names a mode or the task is a trigger or a reminder;
-the scheduler follows whatever is saved.
+`automation_overlap_mode` release feature; a create that names no mode keeps
+`allow`. The dialog and the agent tool ask for `skip` for a new automation that
+isn't a trigger, once `/v1/info` lists it. The scheduler follows whatever is
+saved.
 
 - **The check.** Before claiming a due occurrence of an automation whose mode
   is `skip` or `queue`, the scheduler asks the store's `has_unfinished_run`. The
@@ -344,12 +345,14 @@ newest runs, under the task lock, before it records an occurrence as
 `MAX_CONSECUTIVE_FAILED_RUNS` of them failed with no success or earlier pause in
 between, it pauses the task as its owner's pause would, records the occurrence
 as `skipped` with `consecutive_failures`, and returns that run, which the
-scheduler doesn't start. The skipped run ends the streak, so a resumed task
-starts its next occurrence. Retries, unfinished and skipped runs, and
+scheduler doesn't start. Waiting Run now requests are skipped with the same
+code, so the newest run still explains the pause, but only the occurrence ends
+the streak, so a resumed task starts its next occurrence. A success, a retry's
+included, ends it too. Failed retries, unfinished and skipped runs, and
 `HOST_UNAVAILABLE_ERROR_CODES` failures are passed over. The last occurrence,
-Run now, retries, queued runs and timers are not checked. The scheduler passes
-it on each claim while the `automation_failure_pause` feature is on, except for
-the proactive agent's hidden task. A scheduler from before this release, or one
+Run now, retries, queued runs and timers are not checked. The scheduler reads
+the `automation_failure_pause` feature once per poll and, while it is on, passes
+it on each claim except for the proactive agent's hidden task. A scheduler from before this release, or one
 with the feature off, doesn't read the streak.
 
 ## Startup leases

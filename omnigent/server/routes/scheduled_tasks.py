@@ -283,9 +283,8 @@ class CreateScheduledTaskRequest(BaseModel):
     # needs retry support; left out, ``_new_task_max_retries`` picks the default.
     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
     # What a due occurrence does while the previous run is still going; a mode must
-    # be in ``scheduled_task_overlap_modes`` in ``/v1/info``. Left out,
-    # ``_new_task_overlap_mode`` picks the default.
-    overlap_mode: ScheduledTaskOverlapMode | None = None
+    # be in ``scheduled_task_overlap_modes`` in ``/v1/info``.
+    overlap_mode: ScheduledTaskOverlapMode = "allow"
     # "continue" sends every run's prompt into one session: ``session_id`` when
     # given, else the session the first run creates. A prompt that runs a saved
     # workflow needs "new" (see ``workflow_session_reuse_error``).
@@ -425,39 +424,15 @@ def _require_retry_support(request: Request, max_retries: int) -> None:
         )
 
 
-def _polls_as_trigger(body: CreateScheduledTaskRequest) -> bool:
-    return body.session_mode == "continue" and is_trigger_prompt(body.prompt or "")
-
-
 def _new_task_max_retries(request: Request, body: CreateScheduledTaskRequest) -> int:
     """The retries a new task gets: the request's, or the default for one that leaves them out."""
     if body.max_retries is None:
         # A trigger polls again within minutes, and a reminder is completed without a retry.
-        retried = (
-            body.kind == "automation"
-            and not _polls_as_trigger(body)
-            and retries_supported(request)
-        )
+        polls = body.session_mode == "continue" and is_trigger_prompt(body.prompt or "")
+        retried = body.kind == "automation" and not polls and retries_supported(request)
         return DEFAULT_SCHEDULED_TASK_RETRIES if retried else 0
     _require_retry_support(request, body.max_retries)
     return body.max_retries
-
-
-def _new_task_overlap_mode(request: Request, body: CreateScheduledTaskRequest) -> str:
-    """The overlap mode a new task gets: the request's, or the default for one that leaves it out.
-
-    An automation skips an occurrence while its previous run is going, once the server
-    saves overlap modes. A trigger has its own busy check.
-    """
-    if body.overlap_mode is None:
-        skips = (
-            body.kind == "automation"
-            and not _polls_as_trigger(body)
-            and overlap_modes_supported(request)
-        )
-        return "skip" if skips else "allow"
-    _require_overlap_mode_support(request, body.overlap_mode)
-    return body.overlap_mode
 
 
 def overlap_modes_supported(request: Request) -> bool:
@@ -1755,7 +1730,7 @@ def create_scheduled_tasks_router(
                 code=ErrorCode.INVALID_INPUT,
             )
         max_retries = _new_task_max_retries(request, body)
-        overlap_mode = _new_task_overlap_mode(request, body)
+        _require_overlap_mode_support(request, body.overlap_mode)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         timezone = await asyncio.to_thread(_resolve_create_timezone, body, store, owner_id)
         permission_mode = validate_scheduled_permission_mode(body.permission_mode)
@@ -1882,7 +1857,7 @@ def create_scheduled_tasks_router(
                         max_cost_usd=body.max_cost_usd,
                         notifications=body.notifications,
                         max_retries=max_retries,
-                        overlap_mode=overlap_mode,
+                        overlap_mode=body.overlap_mode,
                         session_mode=body.session_mode,
                         session_id=body.session_id,
                         source_session_id=source_copy.id if source_copy is not None else None,

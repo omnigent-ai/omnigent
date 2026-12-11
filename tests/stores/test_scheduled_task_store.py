@@ -3167,10 +3167,24 @@ def test_an_automation_whose_runs_keep_failing_pauses_until_resumed(
     "error_codes",
     [
         # No host could take the run, which says nothing about the automation.
-        ["host_offline", "no_online_host", "host_registry_unavailable", "rate_limited"],
+        *(
+            ["runner_start_failed", "runner_start_failed", host_code]
+            for host_code in (
+                "host_offline",
+                "no_online_host",
+                "host_registry_unavailable",
+                "rate_limited",
+            )
+        ),
         ["runner_start_failed", "runner_start_failed", None, "runner_start_failed"],
     ],
-    ids=["host_unavailable", "success_between"],
+    ids=[
+        "host_offline",
+        "no_online_host",
+        "host_registry_unavailable",
+        "rate_limited",
+        "success_between",
+    ],
 )
 def test_failures_that_are_not_in_a_row_keep_an_automation_running(
     store: SqlAlchemyScheduledTaskStore, error_codes: list[str | None]
@@ -3193,6 +3207,54 @@ def test_failed_retries_do_not_count_toward_pausing_an_automation(
     task = _claim_and_finish(store, store.get(task.id), "runner_start_failed")
 
     assert _claim_due(store, task).status == "starting"
+
+
+def test_a_retry_that_succeeds_ends_the_failure_streak(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = store.update(_due_task(store).id, max_retries=1)
+    task = _claim_and_finish(store, task, "launch_failed")
+    [retry] = _pending_retries(store, task.id)
+    claimed = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=120)
+    assert claimed is not None
+    _, started = claimed
+    store.transition_starting_run(started, now=lambda: retry.scheduled_at + 30, status="running")
+    store.update_run(retry.id, status="succeeded", finished_at=retry.scheduled_at + 60)
+    task = store.get(task.id)
+    for _ in range(2):
+        task = _claim_and_finish(store, task, "runner_start_failed")
+
+    assert _claim_due(store, task).status == "starting"
+
+
+@pytest.mark.parametrize(("batch_size", "requests"), [(None, 1), (1, 3)], ids=["one", "pages"])
+def test_run_now_requests_skipped_by_a_failure_pause_still_show_why_it_paused(
+    store: SqlAlchemyScheduledTaskStore,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int | None,
+    requests: int,
+) -> None:
+    from omnigent.server.scheduled.schedule import MAX_CONSECUTIVE_FAILED_RUNS
+
+    if batch_size is not None:
+        monkeypatch.setattr(store, "_cleanup_batch_size", batch_size)
+    task = _due_task(store)
+    for _ in range(MAX_CONSECUTIVE_FAILED_RUNS):
+        task = _claim_and_finish(store, task, "runner_start_failed")
+    waiting = [
+        store.request_manual_run(
+            task, now=task.next_run_at + n, trigger_key=f"manual:{n}", host_id=task.host_id
+        )
+        for n in range(1, requests + 1)
+    ]
+
+    assert _claim_due(store, store.get(task.id)).error_code == "consecutive_failures"
+    for request in waiting:
+        assert request is not None
+        skipped = store.get_run(request.id)
+        assert (skipped.status, skipped.error_code) == ("skipped", "consecutive_failures")
+    [failure] = store.list_inbox_failures(owner_user_id=task.user_id)[0]
+    assert (failure.run_id, failure.error_code) == (waiting[-1].id, "consecutive_failures")
 
 
 def test_the_last_occurrence_of_a_failing_automation_still_runs(

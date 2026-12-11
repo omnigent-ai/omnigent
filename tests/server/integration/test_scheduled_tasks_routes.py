@@ -9240,8 +9240,7 @@ async def test_an_overlap_mode_needs_the_database_scheduler_and_its_release_feat
     defaults = (
         await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
     ).json()
-    # A create that leaves the mode out skips only where the server saves overlap modes.
-    assert defaults["overlap_mode"] == ("skip" if "skip" in offered else "allow")
+    assert defaults["overlap_mode"] == "allow"
     created = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(overlap_mode=mode), headers=_headers()
     )
@@ -9272,16 +9271,6 @@ async def test_an_overlap_mode_needs_the_database_scheduler_and_its_release_feat
     assert created.json()["overlap_mode"] == mode
     assert patched.status_code == 200, patched.text
     assert patched.json()["overlap_mode"] == mode
-
-
-@pytest.mark.parametrize("auth_app", ["overlap"], indirect=True)
-async def test_a_trigger_or_a_create_that_asks_for_allow_starts_beside_a_run_still_going(
-    auth_client: httpx.AsyncClient,
-) -> None:
-    for body in (_create_body(**_SLACK_TRIGGER), _create_body(overlap_mode="allow")):
-        created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
-        assert created.status_code == 200, created.text
-        assert created.json()["overlap_mode"] == "allow"
 
 
 @pytest.mark.parametrize("auth_app", ["overlap"], indirect=True)

@@ -608,6 +608,44 @@ async def test_an_overlap_mode_reaches_only_a_server_that_accepts_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("advertised", "fields", "sent"),
+    [
+        (["allow", "skip"], {}, "skip"),
+        (["allow", "skip"], {"overlap_mode": "allow"}, "allow"),
+        (["allow"], {}, None),
+        (None, {}, None),
+        (
+            ["allow", "skip"],
+            {
+                "prompt": "This automation watches Slack and starts one Omnigent session.",
+                "session_mode": "continue",
+            },
+            None,
+        ),
+    ],
+    ids=["offered", "asked-for-allow", "feature-off", "older-server", "trigger"],
+)
+async def test_a_new_automation_skips_beside_a_running_run_where_the_server_offers_it(
+    advertised: list[str] | None, fields: dict[str, str], sent: str | None
+) -> None:
+    info: dict[str, object] = {"scheduled_task_session_modes": True}
+    if advertised is not None:
+        info["scheduled_task_overlap_modes"] = advertised
+    client = _RecordingClient(_Resp(body={"id": "t1"}), info=_Resp(body=info))
+    await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create",
+        json.dumps(
+            {**_REVIEW_FIELDS, "name": "n", "rrule": "FREQ=DAILY", "agent_id": "ag_1", **fields}
+        ),
+        server_client=client,
+    )
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("POST", "/v1/scheduled-tasks")
+    assert body is not None and body.get("overlap_mode") == sent
+
+
+@pytest.mark.asyncio
 async def test_list_gets() -> None:
     client = _RecordingClient(_Resp(body={"scheduled_tasks": []}))
     out = await _execute_scheduled_task_tool("sys_scheduled_task_list", "", server_client=client)
