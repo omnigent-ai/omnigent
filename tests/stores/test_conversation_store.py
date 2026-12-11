@@ -1118,8 +1118,12 @@ def test_latest_message_reads_each_conversations_newest_index_range(
                 steps += 1
                 return 0
 
-            raw.driver_connection.set_progress_handler(count, 1)  # type: ignore[union-attr]
-            raw.cursor().execute(statement, parameters).fetchall()
+            driver = raw.driver_connection
+            driver.set_progress_handler(count, 1)  # type: ignore[union-attr]
+            try:
+                raw.cursor().execute(statement, parameters).fetchall()
+            finally:
+                driver.set_progress_handler(None, 1)  # type: ignore[union-attr]
             return steps
         finally:
             raw.close()
@@ -4181,8 +4185,8 @@ def test_child_conversation_ids_by_parent_reads_newest_children_per_parent(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each parent reads only its newest children from its own index range, and
-    the full read pages a parent that fills the per-parent limit."""
+    """With a per-parent limit, each parent reads only its newest children from
+    its own index range; without one, every child is returned as before."""
     busy = conversation_store.create_conversation()
     quiet = conversation_store.create_conversation()
     children = [
@@ -4225,11 +4229,11 @@ def test_child_conversation_ids_by_parent_reads_newest_children_per_parent(
             assert "idx_conversations_parent" in plan, plan
             assert "TEMP B-TREE" not in plan, plan
 
-    monkeypatch.setattr(conversation_store_module, "CHILD_IDS_PER_PARENT_LIMIT", 2)
-    monkeypatch.setattr(conversation_store_module, "_CHILD_IDS_WALK_PAGE_SIZE", 2)
-    assert conversation_store.list_all_child_conversation_ids_by_parent(
+    unlimited = conversation_store.list_child_conversation_ids_by_parent(
         [busy.id, quiet.id, busy.id]
-    ) == {busy.id: newest_first, quiet.id: [only_child.id]}
+    )
+    assert sorted(unlimited[busy.id]) == sorted(newest_first)
+    assert unlimited[quiet.id] == [only_child.id]
     with pytest.raises(ValueError, match="limit_per_parent"):
         conversation_store.list_child_conversation_ids_by_parent([busy.id], limit_per_parent=0)
 

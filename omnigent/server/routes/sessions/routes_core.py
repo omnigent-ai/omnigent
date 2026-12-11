@@ -319,9 +319,7 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
-    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
-)
-from omnigent.stores.conversation_store import (
+    CHILD_IDS_PER_PARENT_LIMIT,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -335,6 +333,9 @@ from omnigent.stores.conversation_store import (
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
+)
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
@@ -3645,8 +3646,11 @@ def register_core_routes(
                                 else {}
                             ),
                             agents_by_id=_session_agents(list_batch),
+                            # The status roll-up reads each parent's newest children only.
                             child_ids_by_parent=(
-                                conversation_store.list_child_conversation_ids_by_parent(conv_ids)
+                                conversation_store.list_child_conversation_ids_by_parent(
+                                    conv_ids, limit_per_parent=CHILD_IDS_PER_PARENT_LIMIT
+                                )
                             ),
                             comments_fingerprints=_comments_fingerprints_sync(conv_ids),
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
@@ -3945,6 +3949,7 @@ def register_core_routes(
             asyncio.to_thread(
                 conversation_store.list_child_conversation_ids_by_parent,
                 conv_ids,
+                limit_per_parent=CHILD_IDS_PER_PARENT_LIMIT,
             ),
             _comments_fingerprints_for(conv_ids),
             _pull_requests_for(conv_ids),

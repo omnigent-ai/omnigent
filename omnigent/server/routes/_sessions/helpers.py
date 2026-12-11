@@ -1588,8 +1588,8 @@ async def _collect_descendant_conversation_ids(
     Return every sub-agent descendant of ``root_id``, at any depth.
 
     Walks the tree one level at a time (child, grandchild, and so on),
-    batching each level into one ``list_all_child_conversation_ids_by_parent``
-    call, whose reads are bounded per parent.
+    batching each level into a single ``list_child_conversation_ids_by_parent``
+    call so an N-level tree costs N queries rather than one per node.
 
     :param conversation_store: Store for child-id lookup.
     :param root_id: Root session/conversation identifier.
@@ -1601,7 +1601,7 @@ async def _collect_descendant_conversation_ids(
     frontier = [root_id]
     while frontier:
         child_ids_map = await asyncio.to_thread(
-            conversation_store.list_all_child_conversation_ids_by_parent,
+            conversation_store.list_child_conversation_ids_by_parent,
             frontier,
         )
         next_frontier: list[str] = []

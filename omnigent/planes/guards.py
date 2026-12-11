@@ -27,7 +27,6 @@ CONVERSATION_READS = frozenset(
         "get_session_activity",
         "get_conversations",
         "list_child_conversation_ids_by_parent",
-        "list_all_child_conversation_ids_by_parent",
         "list_child_conversation_ids_page",
         "list_project_conversation_ids_page",
         "list_side_chat_ids",

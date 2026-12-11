@@ -119,7 +119,6 @@ from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
-    CHILD_IDS_PER_PARENT_LIMIT,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -2313,30 +2312,32 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         parent_conversation_ids: list[str],
         *,
-        limit_per_parent: int = CHILD_IDS_PER_PARENT_LIMIT,
+        limit_per_parent: int | None = None,
     ) -> dict[str, list[str]]:
         """
-        Return each parent's newest direct sub-agent child ids.
+        Return direct sub-agent child ids grouped by parent conversation.
 
         A conversation has a parent iff it is a sub-agent (``kind`` is fully
         determined by parent nullness), so filtering on
         ``parent_conversation_id`` alone already yields exactly the
-        sub-agent children — no metadata ``kind`` lookup needed. Each parent
-        reads its own ``ORDER BY created_at DESC, id DESC LIMIT n`` range of
-        ``idx_conversations_parent``, so rows examined stay O(n) per parent
-        however many children it has.
+        sub-agent children — no metadata ``kind`` lookup needed. With
+        *limit_per_parent*, each parent reads its own ``ORDER BY created_at
+        DESC, id DESC LIMIT n`` range of ``idx_conversations_parent``, so rows
+        examined stay O(n) per parent however many children it has. Without
+        it, one statement reads every child of every parent.
 
         :param parent_conversation_ids: Parent conversation ids to
             inspect, e.g. ``["conv_parent1", "conv_parent2"]``.
             Duplicates are tolerated.
-        :param limit_per_parent: Maximum child ids per parent, e.g. ``100``.
-        :returns: Mapping from every unique input parent id to its newest
-            direct child ids, newest first. Parents with no direct sub-agent
+        :param limit_per_parent: Maximum child ids per parent, newest first,
+            e.g. ``100``. ``None`` returns every direct child.
+        :returns: Mapping from every unique input parent id to the
+            matching direct child ids. Parents with no direct sub-agent
             children, or ids that do not exist, map to an empty list.
         """
         if not parent_conversation_ids:
             return {}
-        if limit_per_parent <= 0:
+        if limit_per_parent is not None and limit_per_parent <= 0:
             raise ValueError("limit_per_parent must be positive")
         with self._conv_session("list_child_conversation_ids_by_parent") as ap_sess:
             return self._child_conversation_ids_by_parent(
