@@ -466,9 +466,8 @@ import {
   projectNameFromHomePath,
 } from "@/projectHome/projectHomeNavigation";
 import {
-  FACTORY_SHARED_PROJECT_KEY,
-  findSharedProject,
   resolvedSharedProjectId,
+  sharedProjectLookupOptions,
 } from "@/projectHome/useFactoryProject";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
@@ -3503,11 +3502,10 @@ function ConversationList({
   const projectHomeRowActive = (project: { name: string; id?: string | null }) =>
     projectHomeName === project.name && (projectHomeId === null || projectHomeId === project.id);
   // By name alone the board opens the viewer's own namesake first, else the one shared
-  // project it finds. This observer never fetches; it shares the board's query function
-  // so a refetch it happens to drive still runs the real lookup.
-  const sharedProjectLookup = useQuery<string | null>({
-    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectHomeName ?? ""],
-    queryFn: () => findSharedProject(projectHomeName ?? ""),
+  // project it finds. This observer never fetches; it shares the board's options so a
+  // refetch it happens to drive runs the real lookup, without retries.
+  const sharedProjectLookup = useQuery({
+    ...sharedProjectLookupOptions(projectHomeName ?? ""),
     enabled: false,
   });
   // An id in the URL names the shared project even under a stale name.
