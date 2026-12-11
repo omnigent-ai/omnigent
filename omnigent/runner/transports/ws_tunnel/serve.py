@@ -270,6 +270,9 @@ async def dispatch_via_asgi(
         WebSocket back to the server (typically ``ws.send_text``).
     """
     body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+    from omnigent.runner.session_instructions_refresh import refresh_only
+
+    app = refresh_only(app)
 
     scope: Scope = {
         "type": "http",
@@ -1729,6 +1732,7 @@ async def _send_hello(
         CAP_FILESYSTEM_ATTACHMENTS,
     )
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
+    from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 
     await send_text(
         encode_frame(
@@ -1743,6 +1747,7 @@ async def _send_hello(
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
+                    CAP_PROJECT_INSTRUCTION_REFRESH,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
                 telemetry_opt_out=_tel_opt_out,
