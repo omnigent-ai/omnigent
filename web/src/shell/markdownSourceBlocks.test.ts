@@ -146,6 +146,19 @@ describe("saving after an edit", () => {
     expect(saved(ed)).toBe(MIXED.replace("Edit me here.", "Edit me right here."));
   });
 
+  it("keeps MDX imports and JSX beside an edited paragraph", () => {
+    const markdown = [
+      'import { Callout } from "./Callout";',
+      "Edit me here.",
+      '<Callout type="info">Inline **JSX**.</Callout>',
+      '<Callout type="warning">\n  Block {props.value}\n</Callout>',
+      "{/* an MDX comment */}",
+    ].join("\n\n");
+    const ed = makeEditor(markdown);
+    ed.commands.insertContentAt(textPosition(ed, "here"), "right ");
+    expect(saved(ed)).toBe(markdown.replace("Edit me here.", "Edit me right here."));
+  });
+
   it("rewrites the syntax of the edited block only", () => {
     const ed = makeEditor(MIXED);
     ed.commands.insertContentAt(textPosition(ed, "two"), "item ");

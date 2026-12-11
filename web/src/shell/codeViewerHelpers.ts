@@ -456,6 +456,8 @@ export const LANGUAGE_BY_EXTENSION: Readonly<Record<string, BundledLanguage>> = 
   cfg: "ini",
   md: "markdown",
   markdown: "markdown",
+  // MDX opens in the Markdown views, which show its JSX as inert text.
+  mdx: "markdown",
   tex: "latex",
   sh: "bash",
   bash: "bash",
