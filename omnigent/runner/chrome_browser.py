@@ -956,7 +956,7 @@ class ChromeBrowserSession:
                 return created_id
             try:
                 added = await self._ownership.add(created_id)
-            except Exception:
+            except BaseException:
                 # Unrecorded, no session would ever close it; the next attach would claim it.
                 await self._close_quietly(created_id)
                 raise
@@ -1588,8 +1588,9 @@ class ChromeBrowserSession:
         try:
             if await self._attach(created_id):
                 return True
-        except Exception:
-            # Once the stream moved to it, only reporting its state failed; it stays open.
+        except BaseException:
+            # Once the stream moved to it, only reporting its state failed; it stays open. Before
+            # that, even cut short, nothing shows it, so it goes.
             if self._target_id != created_id:
                 await self._close_quietly(created_id)
             raise

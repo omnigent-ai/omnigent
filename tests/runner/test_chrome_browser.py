@@ -1653,6 +1653,26 @@ async def test_a_new_tab_cut_short_once_shown_still_gets_its_page_and_answer(sta
     assert (await requests.read()).opened == {"r1": "new-1"}
 
 
+async def test_a_new_tab_cut_short_before_it_is_shown_is_closed_and_left_unanswered() -> None:
+    requests = MemoryTabRequests("session-a")
+    chrome = _FakeChrome(created_id="new-1")
+    viewer, task = await _start(chrome, tab_requests=requests)
+    asked = len(chrome.sent("Page.getFrameTree"))
+    chrome.held = {"Page.getFrameTree"}
+    viewer.say(type="new_tab", url="https://example.org/docs", request_id="r1")
+    # Still being set up, so the stream hasn't moved to it, when the connection goes.
+    await poll_until_async(lambda: len(chrome.sent("Page.getFrameTree")) > asked, timeout_s=5)
+
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    # No stray blank tab, and no answer, so asking again opens it.
+    assert chrome.sent("Target.closeTarget") == [{"targetId": "new-1"}]
+    assert chrome.sent("Page.navigate") == []
+    assert (await requests.read()).answers == []
+
+
 async def test_a_requested_tab_that_fails_says_so_in_a_state_soon(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
