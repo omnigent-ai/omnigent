@@ -95,12 +95,13 @@ function DefaultsForm({
   // viewer can reach it, never another host standing in for the owner's.
   const onlineHosts = (useHosts({ enabled }).data ?? []).filter((h) => h.status === "online");
   const catalogHostId = onlineHosts.find((h) => h.host_id === defaults.host_id)?.host_id ?? null;
-  const choices = useAgentModelChoices(agent, enabled ? catalogHostId : null);
+  // One catalog read when the panel opens; the panel doesn't keep polling the host.
+  const choices = useAgentModelChoices(agent, enabled ? catalogHostId : null, { poll: false });
   // A saved model or level the lists don't offer still shows, so nothing is lost silently.
   const modelMissing = model !== null && !choices.modelOptions.some((m) => m.id === model);
-  // Where no ladder applies or it isn't known yet, every level stays available, as before.
-  const ladder = choices.effortLadder(model);
-  const effortOptions = ladder && ladder.length > 0 ? ladder : ALL_EFFORTS;
+  // Unknown levels offer every level; a known ladder offers only its levels, none for a
+  // model without effort, matching what a model change clears.
+  const effortOptions = choices.knownEffortLevels(model) ?? ALL_EFFORTS;
   const effortMissing = effort !== null && !effortOptions.some((e) => e.value === effort);
   const [message, setMessage] = useState("");
   const [conflict, setConflict] = useState(false);

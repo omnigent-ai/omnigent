@@ -23,6 +23,7 @@ export interface EffortOption {
 export function useAgentModelChoices(
   agent: Pick<AvailableAgent, "name" | "harness"> | null,
   catalogHostId: string | null,
+  { poll = true }: { poll?: boolean } = {},
 ) {
   const harness = nativeCodingAgentForAvailableAgent(agent)?.harness;
   // A model default applies to harnesses whose create call carries a model override:
@@ -33,6 +34,7 @@ export function useAgentModelChoices(
     catalogHostId,
     harness ?? "",
     harnessTakesModel && catalogHostId !== null,
+    { poll },
   );
   const modelOptions = useMemo(() => {
     const live = (hostModelOptions ?? []).map((o) => ({ id: o.id, label: o.displayName ?? o.id }));
@@ -63,14 +65,25 @@ export function useAgentModelChoices(
       missing: value !== null && !inLadder(value),
     };
   };
-  /** Whether switching to `model` must clear the shown effort level. */
-  const effortClearsOnModel = (shown: string | null, model: string | null) => {
+  /**
+   * The levels `model` supports, possibly none, or null when they aren't known:
+   * no ladder applies to this harness, or the catalog hasn't resolved the model.
+   */
+  const knownEffortLevels = (model: string | null): EffortOption[] | null => {
     const ladder = effortLadder(model);
-    // No ladder means the level is unknown here, so a model change leaves it alone.
-    return (
-      shown === null ||
-      (ladder !== null && effortLadderKnown(model) && !ladder.some((e) => e.value === shown))
-    );
+    return ladder !== null && effortLadderKnown(model) ? ladder : null;
   };
-  return { harnessTakesModel, modelOptions, effortLadder, shownEffort, effortClearsOnModel };
+  /** Whether switching to `model` must clear the shown level; an unknown ladder never does. */
+  const effortClearsOnModel = (shown: string | null, model: string | null) => {
+    const known = knownEffortLevels(model);
+    return shown === null || (known !== null && !known.some((e) => e.value === shown));
+  };
+  return {
+    harnessTakesModel,
+    modelOptions,
+    effortLadder,
+    knownEffortLevels,
+    shownEffort,
+    effortClearsOnModel,
+  };
 }

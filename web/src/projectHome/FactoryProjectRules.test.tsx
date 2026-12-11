@@ -382,16 +382,89 @@ it.each([null, "claude-sdk"])(
   },
 );
 
-it("shows session defaults with no editable field to a session that may not change them", async () => {
-  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+/** Serves a Codex project on the viewer's own host, whose catalog has a model without effort. */
+function serveCodexCatalog() {
+  const writes: unknown[] = [];
+  const levels = (...efforts: string[]) => efforts.map((reasoningEffort) => ({ reasoningEffort }));
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    const catalog = serveAgentCatalog(url);
-    if (catalog) return catalog;
     if (url.endsWith("/factory/session-defaults")) {
-      return new Response(JSON.stringify({ ...sessionDefaults, can_edit: [] }), { status: 200 });
+      if (init?.method === "PATCH") {
+        writes.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ model: null, effort: null }), { status: 200 });
+      }
+      const body = {
+        ...sessionDefaults,
+        model: "gpt-full",
+        effort: "high",
+        harness: "codex-native",
+      };
+      return new Response(JSON.stringify(body), { status: 200 });
     }
-    return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
+    if (url.includes("/model-options")) {
+      const models = [
+        {
+          id: "gpt-full",
+          displayName: "GPT full",
+          supportedReasoningEfforts: levels("low", "high"),
+        },
+        { id: "gpt-plain", displayName: "GPT plain", supportedReasoningEfforts: [] },
+      ];
+      return new Response(JSON.stringify({ models }), { status: 200 });
+    }
+    if (url.endsWith("/v1/hosts")) {
+      const hosts = [
+        { host_id: "owner-host", name: "Owner's computer", owner: "o", status: "online" },
+      ];
+      return new Response(JSON.stringify({ hosts }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [], next_cursor: null, has_more: false }), {
+      status: 200,
+    });
   });
+  return writes;
+}
+
+// A model whose catalog row lists no effort must save the same result in either order.
+it.each(["effort first", "model first"])(
+  "offers and saves no effort for a model without levels (%s)",
+  async (order) => {
+    const writes = serveCodexCatalog();
+    renderRules("rules_section=mandate", LEVEL_MANAGE);
+    fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+    const effort = await screen.findByRole("combobox", { name: "Default effort" });
+    await waitFor(() => expect(effort.textContent).toContain("High"));
+    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Default model" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    await screen.findByRole("option", { name: "GPT plain" });
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    if (order === "effort first") await pick("Default effort", "Low");
+    await pick("Default model", "GPT plain");
+    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Default effort" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    await screen.findByRole("listbox");
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Agent default",
+    ]);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toEqual({
+      model: "gpt-plain",
+      effort: null,
+      expected: { model: "gpt-full", effort: "high" },
+    });
+  },
+);
+
+it("shows session defaults with no editable field to a session that may not change them", async () => {
+  serveDefaultsWithoutCatalog({ can_edit: [] });
   renderRules("rules_section=mandate", LEVEL_MANAGE);
   fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
   const model = await screen.findByRole("combobox", { name: "Default model" });
