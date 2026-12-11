@@ -2563,7 +2563,7 @@ async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
     forwarded: list[tuple[str, float]] = []
     echoes: list[asyncio.Task[None]] = []
     startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
-    # Automatic kinds arrive between people's messages; they must go out after all of them.
+    # Automatic kinds go out in the order they were saved, between people's messages.
     queued = [
         ("Automatic ticket update", "ticket_update"),
         ("Second message", None),
@@ -2582,9 +2582,9 @@ async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
     await startup.deliver_pending(env.app, session_id)
     expected = [
         _TEXT,
+        "Automatic ticket update",
         "Second message",
         "Third message",
-        "Automatic ticket update",
         "Automatic digest",
     ]
     try:
@@ -2652,6 +2652,139 @@ async def test_restart_keeps_a_withheld_echo_holding_later_inputs(
         assert forwarded[1][1] - forwarded[0][1] >= hold_s
     finally:
         await restarted.shutdown()
+
+
+def _withholding_dispatch(env: _Env, submitted: list[str]) -> Any:
+    """Take each saved input as a native session does, and never echo it."""
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        text = event.data["content"][-1]["text"]
+        assert await context.claim(env.conv_store, session_id)
+        submitted.append(text)
+        pending_id = pending_inputs.record(
+            session_id, [{"type": "input_text", "text": text}], stable_id=context.input_id
+        )
+        return {"queued": True, "pending_id": pending_id}
+
+    return dispatch
+
+
+async def test_restart_rebuilds_receipts_in_the_order_inputs_were_sent(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inputs go out in saved order, so a restart's receipt cache matches each echo as sent."""
+    env = startup_env
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 0.5)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    automatic_text, typed_text = "Automatic ticket update", "Typed follow-up"
+    await startup.enqueue(
+        session_id,
+        _message_event(automatic_text),
+        user_id=None,
+        headers=Headers(),
+        first=False,
+        automatic="ticket_update",
+    )
+    await startup.enqueue(
+        session_id, _message_event(typed_text), user_id=None, headers=Headers(), first=False
+    )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: len(submitted) == 2, timeout_s=10)
+    assert submitted == [automatic_text, typed_text]
+    assert [item.status for item in env.conv_store.list_pending_inputs(session_id)] == [
+        "incomplete",
+        "incomplete",
+    ]
+    await startup.shutdown()
+
+    pending_inputs.reset_for_tests()
+    restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    restarted.dispatch = _withholding_dispatch(env, submitted)
+    try:
+        await restore_pending_inputs(env.conv_store, session_id)
+        await restarted.deliver_pending(env.app, session_id)
+        for index, text in enumerate(submitted):
+            response = await env.client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "message",
+                        "item_data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": text}],
+                        },
+                        "response_id": "native-transcript",
+                        "source_id": f"native-transcript:{index}",
+                    },
+                },
+            )
+            assert response.status_code == 202, response.text
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        assert submitted == [automatic_text, typed_text]
+        assert not [
+            notice
+            for notice in env.conv_store.list_items(session_id).data
+            if isinstance(notice.data, ErrorData)
+        ]
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        transcript = [
+            block["text"]
+            for item in items
+            if item.get("type") == "message"
+            for block in item.get("content", [])
+            if block.get("type") == "input_text"
+        ]
+        assert [transcript.count(text) for text in submitted] == [1, 1]
+    finally:
+        await restarted.shutdown()
+
+
+async def test_release_past_an_unconfirmed_input_keeps_the_drain_backoff(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Releases past one unconfirmed input share the drain's backoff, not a fresh one each."""
+    env = startup_env
+    # A hold long enough for the backoff to climb; each release used to restart it.
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 2.0)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    head_text = "Unconfirmed head"
+    released = ["Released one", "Released two", "Released three"]
+    await startup.enqueue(
+        session_id, _message_event(head_text), user_id=None, headers=Headers(), first=False
+    )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: submitted == [head_text], timeout_s=10)
+
+    store_reads: list[str] = []
+    for method in ("get_conversation", "list_pending_inputs"):
+        original = getattr(startup.conversations, method)
+
+        def counted(*args: Any, _original=original, _method=method, **kwargs: Any) -> Any:
+            store_reads.append(_method)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(startup.conversations, method, counted)
+    for text in released:
+        await startup.enqueue(
+            session_id, _message_event(text), user_id=None, headers=Headers(), first=False
+        )
+    try:
+        await poll_until_async(lambda: len(submitted) == 1 + len(released), timeout_s=10)
+        assert submitted == [head_text, *released]
+        # Each drain pass reads the pending inputs once; the reset-per-release drain made 9.
+        passes = store_reads.count("list_pending_inputs")
+        assert passes <= 8, f"{passes} drain passes, {len(store_reads)} store reads"
+    finally:
+        await startup.shutdown()
 
 
 async def test_native_submission_without_saved_delivery_writes_no_send_time(
@@ -2727,10 +2860,16 @@ async def test_malformed_persisted_send_time_releases_the_next_input(
     try:
         # The stored value is what a restart reads; no in-memory send time survives it.
         env.conv_store.set_labels(session_id, {SENT_AT_LABEL: f"{head.id}:{raw_time}"})
-        with recorded_statements(engines=[env.conv_store._engine, env.conv_store._conv_engine]) as statements:
+        with recorded_statements(
+            engines=[env.conv_store._engine, env.conv_store._conv_engine]
+        ) as statements:
             await restarted.deliver_pending(env.app, session_id)
             await asyncio.sleep(3.0)
-        reads = [statement for statement in statements if statement.lstrip().upper().startswith("SELECT")]
+        reads = [
+            statement
+            for statement in statements
+            if statement.lstrip().upper().startswith("SELECT")
+        ]
         assert [text for text, _ in forwarded] == [_TEXT, "Second message"]
         assert len(reads) <= _MALFORMED_TIME_READ_BOUND, len(reads)
     finally:
@@ -2738,14 +2877,14 @@ async def test_malformed_persisted_send_time_releases_the_next_input(
         await asyncio.gather(*echoes, return_exceptions=True)
 
 
-async def test_failed_send_time_write_keeps_the_delivery(
-    startup_env: _Env, db_uri: str
-) -> None:
+async def test_failed_send_time_write_keeps_the_delivery(startup_env: _Env, db_uri: str) -> None:
     """A send-time label the store refuses to write does not fail a submission already sent."""
     from omnigent.entities.conversation import ErrorData
 
     class _SendTimeWriteRefused(SqlAlchemyConversationStore):
-        def set_labels(self, conversation_id: str, updates: dict[str, str], *args: Any, **kwargs: Any) -> None:
+        def set_labels(
+            self, conversation_id: str, updates: dict[str, str], *args: Any, **kwargs: Any
+        ) -> None:
             if SENT_AT_LABEL in updates:
                 raise RuntimeError("label store refused the write")
             return super().set_labels(conversation_id, updates, *args, **kwargs)
