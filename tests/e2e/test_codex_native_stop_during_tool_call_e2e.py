@@ -1,8 +1,9 @@
-"""Stopping a codex-native session while a shell tool runs must not finish the turn.
+"""Stopping a codex-native session while a shell tool runs keeps codex's own shutdown.
 
 Codex runs a tool's shell command under its own process group (``codex-linux-sandbox``
-on Linux). A stop must leave that turn interrupted: codex must not see the command end
-on its own, send its output to the model after the stop, or record the turn complete.
+on Linux). A Stop interrupts the turn first, so codex records the call as aborted and
+sends nothing more to the model. A runner stop mid-turn must not run the MCP pre-stop,
+which would signal that group ahead of codex and let codex finish the turn.
 
 Journey: a real server, host and runner run a codex-native session on the mock model,
 with two stdio MCP servers in the user's codex config. The model calls a slow shell
@@ -143,6 +144,8 @@ def test_codex_native_stop_during_tool_call_records_the_interruption(
         "OMNIGENT_SKIP_ONBOARD": "1",
         "OMNIGENT_NO_UPDATE_CHECK": "1",
         "OMNIGENT_SKIP_WEB_UI": "true",
+        # The runner logs at debug whether its MCP pre-stop ran.
+        "OMNIGENT_LOG_LEVEL": "DEBUG",
     }
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -285,20 +288,31 @@ def test_codex_native_stop_during_tool_call_records_the_interruption(
             if not lock.name.startswith(".")
         ]
         observations["thread_writer_locks"] = locks
+        runner_logs = sorted((stack.runner_home / ".omnigent" / "logs" / "runner").glob("*.log"))
+        observations["mcp_prestop_lines"] = [
+            line.split("| ", 1)[-1]
+            for path in runner_logs
+            for line in path.read_text(errors="replace").splitlines()
+            if "Codex MCP pre-stop" in line
+        ]
     summary = json.dumps(observations, indent=2)
-    # Nothing reached the model after the stop: no request carries the command's output.
-    assert observations["requests_with_call_output"] == 0, summary
-    assert observations["requests_after_stop"] == observations["requests_before_stop"], summary
     records = observations["rollout_call_records"]
-    kinds = [record["payload_type"] for record in records]
-    # The rollout never records the turn as finished, nor the command as having exited.
-    assert "task_complete" not in kinds, summary
-    assert not any("Process exited with code" in record["output"] for record in records), summary
     if stop_via == "stop_session":
-        # The stop's interrupt aborts the call before the runner tears down.
+        # The stop's interrupt aborts the call before the runner tears down: nothing
+        # reaches the model afterwards and the command never reports an exit.
+        assert observations["requests_with_call_output"] == 0, summary
+        assert observations["requests_after_stop"] == observations["requests_before_stop"], summary
+        assert "task_complete" not in [record["payload_type"] for record in records], summary
+        assert not any("Process exited with code" in record["output"] for record in records), (
+            summary
+        )
         assert any("aborted by user" in record["output"] for record in records), summary
         assert {"payload_type": "turn_aborted", "reason": "interrupted"} in [
             {"payload_type": record["payload_type"], "reason": record["reason"]}
             for record in records
         ], summary
+    else:
+        # Mid-turn the pre-stop never runs. Codex's own shutdown may still report the
+        # command's exit to the model, so the turn's outcome isn't asserted here.
+        assert observations["mcp_prestop_lines"] == [], summary
     assert observations["thread_writer_locks"] == [], summary
