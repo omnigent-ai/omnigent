@@ -11,12 +11,12 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
       <svg ref={ref} viewBox="0 0 1024 1024" fill="none" aria-hidden="true" {...props}>
         <defs>
           <clipPath id={headClipId}>
-            <rect x="-400" y="-400" width="666" height="1800" transform="translate(0 55)" />
-            <rect x="638" y="-400" width="662" height="1800" transform="translate(0 55)" />
-            <rect x="266" y="178" width="372" height="1400" transform="translate(0 55)" />
+            <rect x="-400" y="-400" width="666" height="1800" transform="translate(0 45)" />
+            <rect x="638" y="-400" width="662" height="1800" transform="translate(0 45)" />
+            <rect x="266" y="178" width="372" height="1400" transform="translate(0 45)" />
             <path
               d="M282 210 C275 82 323 -79 438 -106 C532 -128 627 -76 656 37 C664 67 677 94 676 116 C653 106 629 111 622 131 C618 153 620 188 622 210 Z"
-              transform="translate(0 55)"
+              transform="translate(0 45)"
             />
           </clipPath>
           <clipPath id={hatClipId}>
@@ -151,14 +151,7 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
                   d="M615.709 432.55C615.709 466.243 588.395 493.557 554.702 493.557C521.008 493.557 493.695 466.243 493.695 432.55C493.695 398.857 521.008 371.543 554.702 371.543C588.395 371.543 615.709 398.857 615.709 432.55Z"
                   fill="#030710"
                 />
-                <path
-                  d="M545.642 402.905C545.642 415.54 535.4 425.783 522.765 425.783C510.13 425.783 499.887 415.54 499.887 402.905C499.887 390.27 510.13 380.027 522.765 380.027C535.4 380.027 545.642 390.27 545.642 402.905Z"
-                  fill="white"
-                />
-                <path
-                  d="M568.961 436.356C568.961 442.089 564.313 446.737 558.58 446.737C552.846 446.737 548.198 442.089 548.198 436.356C548.198 430.622 552.846 425.975 558.58 425.975C564.313 425.975 568.961 430.622 568.961 436.356Z"
-                  fill="white"
-                />
+                <circle cx="531.2" cy="409.1" r="17.8" fill="white" />
               </g>
             </g>
             <g className="otto-eye">
@@ -171,14 +164,7 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
                   d="M405.36 432.55C405.36 466.243 378.047 493.557 344.353 493.557C310.66 493.557 283.346 466.243 283.346 432.55C283.346 398.857 310.66 371.543 344.353 371.543C378.047 371.543 405.36 398.857 405.36 432.55Z"
                   fill="#030710"
                 />
-                <path
-                  d="M335.294 402.905C335.294 415.54 325.052 425.783 312.417 425.783C299.782 425.783 289.539 415.54 289.539 402.905C289.539 390.27 299.782 380.027 312.417 380.027C325.052 380.027 335.294 390.27 335.294 402.905Z"
-                  fill="white"
-                />
-                <path
-                  d="M358.613 436.356C358.613 442.089 353.965 446.737 348.232 446.737C342.498 446.737 337.851 442.089 337.851 436.356C337.851 430.622 342.498 425.975 348.232 425.975C353.965 425.975 358.613 430.622 358.613 436.356Z"
-                  fill="white"
-                />
+                <circle cx="320.9" cy="409.1" r="17.8" fill="white" />
               </g>
             </g>
             <g className="otto-eye">
@@ -210,7 +196,7 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
               />
             </g>
           </g>
-          <g transform="translate(0 55)">
+          <g transform="translate(0 45)">
             <path
               d="M282 210 C275 82 323 -79 438 -106 C532 -128 627 -76 656 37 C664 67 677 94 676 116 C653 106 629 111 622 131 C618 153 620 188 622 210 Z"
               fill="#E3242B"

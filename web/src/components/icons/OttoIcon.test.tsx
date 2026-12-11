@@ -14,8 +14,10 @@ describe("OttoIcon", () => {
     // 4 = Otto's two eyes + the buddy starfish's two; dropping the buddy's
     // groups would leave it staring unblinking next to a blinking Otto.
     expect(eyes).toHaveLength(4);
-    // Main eyes have two highlights; the buddy's eyes each have one.
-    expect(Array.from(eyes, (eye) => eye.querySelectorAll("path").length)).toEqual([4, 4, 3, 3]);
+    // Keep the white, dark pupil, and single highlight together for blinking.
+    for (const eye of eyes) {
+      expect(eye.querySelectorAll("path, circle")).toHaveLength(3);
+    }
   });
 
   it("wraps only Otto's two pupils in otto-pupil groups for cursor tracking", () => {
@@ -26,10 +28,11 @@ describe("OttoIcon", () => {
     // other signal. 2 = Otto's eyes only — the buddy stays still.
     const pupils = container.querySelectorAll("svg g.otto-eye > g.otto-pupil");
     expect(pupils).toHaveLength(2);
-    // 3 paths per group = dark disc + two glints. The sclera stays outside
+    // Dark disc + one glint. The sclera stays outside
     // the group, or it would slide along with the pupil instead of framing it.
     for (const pupil of pupils) {
-      expect(pupil.querySelectorAll("path")).toHaveLength(3);
+      expect(pupil.querySelectorAll("path, circle")).toHaveLength(2);
+      expect(pupil.querySelector("circle")).toHaveAttribute("r", "17.8");
     }
   });
 
