@@ -94,7 +94,9 @@ and background jobs. A statement is bounded only when:
 - a `LIMIT` of at most **10,001** runs over an index whose columns are the
   equality columns, then the `ORDER BY` columns, and the index serves every
   other filter. A filter the index cannot serve runs after the read, so the page
-  reads `LIMIT` divided by the fraction of rows that pass.
+  reads rows until `LIMIT` of them pass; that is unbounded unless the PR shows
+  the filter rejects a bounded number of rows. Add the column to the index, or
+  use "Bounded scan" under [Fix patterns](#fix-patterns).
 
 Not bounds: equality on a key prefix (one owner or parent can have any number
 of rows), an application cap, a current row count, a growth rate, a one-time
@@ -104,15 +106,16 @@ enforces a cap of at most 10,000, read `LIMIT cap + 1` and fail when the extra
 row returns; otherwise page.
 
 **Required:** Paginate every list operation from its first release, including
-previews and APIs whose current limits are small.
+previews and APIs whose current limits are small. The one exception is the
+code-capped set above, read with `LIMIT cap + 1`.
 
 **Required:** An `IN` list, tuple `IN`, or chain of equality `OR` branches looks
 up at most **500** keys per statement. Lists on one index multiply:
 `a IN (3 values) AND b IN (4 values)` is 12. A run-time collection
 (`col.in_(ids)`) passes only when the caller sends chunks of at most 500 (sorted
 by primary key for writes and locking reads) or the code caps the collection at
-500 before the statement; a validated cap above 500 does not pass. Use a lower
-cap for tuples on a wide composite key.
+500 before the statement; a validated cap above 500 does not pass. A tuple counts
+as one key; keep a tuple list under the driver's bind-parameter limit too.
 
 **Required:** These shapes read more rows than they return. Report them when the
 filter can remove many rows or the range can match many; do not report them on
@@ -121,7 +124,7 @@ a statement a full unique key fixes:
 - a negative filter (`NOT IN`, `!=`, `<>`, `NOT LIKE`, `~col.in_(...)`), a
   `LIKE` that starts with a wildcard, `NOT` over a range;
 - a function or type conversion on an indexed column (`func.lower(col) == x`,
-  a string column compared with a number), unless an index on that exact
+  a string column compared with a number on MySQL), unless an index on that exact
   expression serves the filter and the order on the engines the code runs on;
 - `ORDER BY` an expression, a column outside the index, columns from more than
   one joined table, or mixed `ASC` and `DESC`;
@@ -136,17 +139,21 @@ a statement a full unique key fixes:
   leads with the `WHERE`'s equality columns and then that column, so the read
   seeks to the qualifying extremum; a residual filter makes it scan);
 - a per-key reduction in SQL, such as a `GROUP BY` derived table that finds each
-  key's newest row;
-- a `LEFT JOIN` whose `WHERE` rejects `NULL` on the right table (it runs as an
-  inner join);
+  key's newest row, unless it reduces a `LIMIT`-capped derived table and detects
+  truncation ("Conditional aggregate" under [Fix patterns](#fix-patterns));
+- a `LEFT JOIN` whose `WHERE` filters the right table (it runs as an inner join,
+  and the outer read continues until `LIMIT` rows pass that filter);
 - `UNION`, `UNION ALL`, or a derived table in `FROM`, unless every branch is a
   unique-key lookup or an index seek (equality, at most one range, `ORDER BY`
   on the next index columns in one direction, no other filter, no `GROUP BY`,
   `DISTINCT`, or aggregate) and the branches' bounds sum to at most 10,001. A
-  derived table returning only primary keys under an index-backed `LIMIT`,
-  joined back by primary key, passes. `EXCEPT` and `INTERSECT` read both sides;
-  use `NOT EXISTS` on an indexed key. **Recommended:** `UNION` branches that
-  differ only by a literal become one query with an `IN` list.
+  derived table returning only the primary key and the `ORDER BY` columns of the
+  index it reads, under an index-backed `LIMIT`, joined back by primary key,
+  passes. `EXCEPT` and `INTERSECT` read both sides; for a `NOT NULL` indexed key,
+  use `[NOT] EXISTS` with `DISTINCT` where the set semantics matter.
+  **Recommended:** `UNION` branches that differ only by a literal in `WHERE`
+  become one query with an `IN` list (a literal in the select list needs a
+  `case()` column).
 
 Do not report a staged rollout whose end state the description states ("this PR
 adds the index; the next PR moves the query to it").
@@ -173,7 +180,7 @@ adds the index; the next PR moves the query to it").
   `EXISTS` with an `IN` list.
 
 **Required:** Write keyset cursors with `omnigent.db.keyset.keyset_after`, which
-emits a row-value comparison on SQLite and PostgreSQL and the expanded
+emits a row-value comparison on every engine except MySQL and the expanded
 `a > ? OR (a = ? AND b > ?)` on MySQL, where a row-value comparison may seek only
 the first index column. Do not hand-write a row-value cursor, and do not use
 `OFFSET` for later pages. A cursor on a nullable sort key must handle `NULL`
@@ -184,7 +191,10 @@ column an `IN` list also filters.
 
 **Required:** Test existence with `select(literal(1)).where(...).limit(1)` or
 `exists()`, not `COUNT(*)` compared with zero. Do not report a count the caller
-uses as a number, or a `COUNT(*) ... FOR UPDATE` that deliberately locks a range.
+uses as a number, or, on MySQL only, a `COUNT(*) ... FOR UPDATE` that
+deliberately locks a range. PostgreSQL rejects `FOR UPDATE` with an aggregate
+and SQLite has no row locks; there, lock the keyed rows with
+`select(key).where(...).with_for_update()` and count them in Python.
 
 **Recommended:** A read that returns or locks more than one row, or has a
 `LIMIT`, orders by columns that, with the `WHERE`'s equality columns, contain
@@ -225,13 +235,14 @@ each engine. Different bound values or `IN` list lengths are one variant.
 
 **Recommended:** A write that can touch many rows runs in batches: select a page
 of primary keys in the order of the index it walks (`LIMIT n`), then write those
-rows by key, repeating the predicate, until a batch is short. An
-`UPDATE`'s `WHERE` excludes rows it already changed. Commit per batch when a
-partial run is safe; otherwise say how a partial run is handled. PostgreSQL and
-default SQLite builds have no `UPDATE`/`DELETE ... LIMIT`, so use the key-page
-form. An index must serve the batch's filter and order. A multi-table `UPDATE`
-or `DELETE` cannot take `LIMIT` on MySQL; split it into a key read and a keyed
-write. Do not report a write that a full primary or unique key fixes to one row.
+rows by key, repeating the predicate, until a batch is short. An `UPDATE`'s
+`WHERE` excludes rows it already changed. Commit per batch when a partial run is
+safe; otherwise say how a partial run is handled. PostgreSQL has no
+`UPDATE`/`DELETE ... LIMIT` and SQLite has it only in some builds, so use the
+key-page form. An index must serve the batch's filter and order. A multi-table
+`UPDATE` or `DELETE` cannot take `LIMIT` on MySQL; split it into a key read and
+a keyed write. Do not report a write that a full primary or unique key fixes to
+one row.
 
 **Recommended:** Replace a loop of single-row `INSERT`s in one transaction with
 multi-row inserts of at most 200 rows, sorted by primary key; cap any multi-row
@@ -244,14 +255,14 @@ order on every path: lock them first with one
 `select(...).where(key.in_(sorted_chunk)).order_by(key).with_for_update()`, or
 issue one single-row write per key in sorted key order. A single `UPDATE` or
 `DELETE ... WHERE key IN (sorted ids)` does not fix the order: the engine
-chooses the row order, so sorting the list alone does not prevent deadlocks. On MySQL `REPEATABLE READ`,
-locking a missing key takes a gap lock, so two transactions that lock and then
-insert the same missing key deadlock; use one upsert. Do not send concurrent
-writes for one key. Plain managed sessions do not retry. Run a transaction that
-can deadlock through `run_write_transaction` (`omnigent/db/utils.py`), which
-replays the whole callback on MySQL deadlocks and CockroachDB serialization
-failures; the callback holds database work only, with side effects after it
-returns.
+chooses the row order, so sorting the list alone does not prevent deadlocks. On
+MySQL `REPEATABLE READ`, locking a missing key takes a gap lock, so two
+transactions that lock and then insert the same missing key deadlock; use one
+upsert. Do not send concurrent writes for one key. Plain managed sessions do not
+retry. Run a transaction that can deadlock through `run_write_transaction`
+(`omnigent/db/utils.py`), which replays the whole callback on MySQL deadlocks
+and CockroachDB serialization failures; the callback holds database work only,
+with side effects after it returns.
 
 **Required:** A new or changed `with_for_update()` in a transaction that writes
 nothing after it (autocommit included) names what the lock keeps consistent:
@@ -301,9 +312,10 @@ write path sets belongs in the PR that first uses it.
 
 **Recommended:** Split small, frequently read or updated columns from large,
 rarely used ones into a table with the same primary key, judged by which columns
-queries touch together, not column count. Blocking only when the PR adds a large
-column to, or widens, an often-updated row on a table its workload shows is
-large and write-heavy. A split does not waive the column-size limit.
+queries touch together, not column count. When the PR adds a large column to,
+or widens, an often-updated row on a table its workload shows is large and
+write-heavy, say so with those figures. A split does not waive the column-size
+limit.
 
 **Recommended:** A table kept ready for time partitioning (its `created_at` in
 the primary key, as conversation items do) keeps that column in every unique
@@ -322,7 +334,9 @@ owns the row: the tenant column (`workspace_id`, `account_id`, `user_id`) when
 there is one, otherwise the owning queue, lease, worker, or user id. A globally
 unique id, a small table, or no per-owner query does not waive this. The one
 exception is a table whose dominant lookup comes from a caller that cannot
-supply the owner, which the PR must show. `(owner, id)` with a generated id
+supply the owner, which the PR must show. A table with no owning entity (a
+server-wide registry) keys on its dominant lookup column and says so in the
+description. `(owner, id)` with a generated id
 needs no second `UNIQUE (id)`; on MySQL a second unique key also lets
 `ON DUPLICATE KEY UPDATE` match the wrong row. Changing an existing key's order
 is out of scope.
@@ -338,14 +352,14 @@ drops the old-key index once no query uses it. Writers that upsert or
 deduplicate on the old key show how duplicates are avoided.
 
 **Recommended:** Reflect immutable parent-child relationships in keys
-(conversations `(user_id, conversation_id)`, messages
-`(user_id, conversation_id, message_id)`), and keep keys short: integers and
-16-byte binary ids (`Uuid16`). Measure width in bytes: a `utf8mb4` character
-takes up to four, so `VARCHAR(64)` costs up to 258 bytes of MySQL's 3,072-byte
-index key limit, in every secondary index entry. Key a long free-form value
-(path, URL) on its 32-byte SHA-256 and keep the value in the row; blocking when
-the workload shows the cost is dangerous. Use an ordered id when insertion
-locality matters.
+(`conversations` `(workspace_id, id)`, its items `conversation_items`
+`(workspace_id, conversation_id, id, created_at)`), and keep keys short:
+integers and 16-byte binary ids (`Uuid16`). Measure width in bytes: a `utf8mb4`
+character takes up to four, so `VARCHAR(64)` costs up to 258 bytes of MySQL's
+3,072-byte index key limit, in every secondary index entry. Key a long free-form
+value (path, URL) on its 32-byte SHA-256 and keep the value in the row, citing
+the workload figures that make the width costly. Use an ordered id when
+insertion locality matters.
 
 ## Secondary indexes
 
@@ -364,7 +378,8 @@ predicate and collation. A `UNIQUE` prefix index enforces an invariant the
 longer index does not, so it is not redundant. Apply the same checks
 (uniqueness, predicate, ordering, collation) before removing a prefix index.
 
-**Required:** Do not add descending index parts (`col.desc()` in `Index`). Use an
+**Required:** Do not add descending index parts (`col.desc()` or
+`text("col DESC")` in `Index`). Use an
 ascending index read backward. For an `ORDER BY` that mixes directions, store a
 negated column (`neg_created_at`, written with `created_at`) and index it
 ascending, or read the whole capped set and sort it in Python (see "Small
@@ -374,9 +389,11 @@ ascending read does not give the rows a mixed-direction page would.
 **Required:** Do not reorder, remove, or insert columns of an existing index
 (drop and recreate it under the same name with different columns). Add the new
 index, move the queries, and retire the old one per
-[Deployment practices](#deployment-practices). Appending columns is allowed:
-drop and recreate the index under the same name with the old columns as a
-prefix, in one migration.
+[Deployment practices](#deployment-practices). To extend an index, create the
+extended index under a new name, move the queries and hints to it, then retire
+the old one the same way: MySQL runs each DDL statement separately, so dropping
+and recreating under one name leaves a window where a `FORCE INDEX` naming it
+fails.
 
 **Recommended:** Lead with the owning entity where the query permits; put
 fine-grained timestamps after the columns that narrow the query; lead a purge
@@ -386,9 +403,9 @@ microsecond timestamp).
 **Recommended:** Weigh write cost. State the update rate of an indexed column
 that changes more than once or twice per row (a heartbeat, a state) or index a
 coarser column. When a new index replaces one, state the plan to retire the old
-one. Scrutinize tables with more than **10 indexes**; adding one to a large,
-write-heavy table that already has many is blocking when the workload shows the
-cost is dangerous and an existing index could serve the query.
+one. Scrutinize tables with more than **10 indexes**; on a large, write-heavy
+table, name an existing index that could serve the query instead, with the
+workload figures.
 
 **Recommended:** A `UNIQUE` index enforces an invariant the application relies
 on; first check whether the primary key should express it. Flag one on a
@@ -405,7 +422,9 @@ most **16,383 bytes**, counting multibyte encoding, serialization, compression,
 and encryption overhead. The bound comes from a fixed-size type, an enforced
 type limit, or validation on every write path; a declared length on an engine
 that does not enforce it, an expected compression ratio, sample data, or
-current usage is not a bound. Fix: a byte cap, or the artifact store with a
+current usage is not a bound. SQLite enforces neither declared lengths nor
+types; bound its columns with `sqlite_value_checks` in `db_models.py`, as the
+existing tables do. Fix: a byte cap, or the artifact store with a
 small reference.
 
 | Definition | Result |
@@ -459,23 +478,24 @@ never a finding.
 | Foreign keys (`ForeignKey`, `ForeignKeyConstraint`, `op.create_foreign_key`) | Relationships maintained by bounded application operations; cascades make unbounded transactions. |
 | `Float`, `Double`, `REAL` | A scaled integer (153 minor units for 1.53, named so the scale is clear; basis points for percentages) or `Numeric` with deliberate precision. |
 | Native `Enum` | An append-only integer code mapped in `omnigent.db.enum_codecs`, with a named `CheckConstraint` listing the codes where useful. |
-| String enum columns (a state, type, or kind name) | The same integer code. Ask whether the set is fixed when a short string column might be one. |
+| String enum columns: values from a fixed, code-defined set (a state, type, or kind) | The same integer code. A column whose values a user or an external provider defines stays a string. |
 | `JSON`, `JSONB` | A child table for repeated entries, or a bounded opaque binary payload. |
 | `Text`, `MEDIUMTEXT`, `LONGTEXT` | A bounded `String(n)` for text, a bounded binary payload for serialized data. |
 | `LargeBinary` (BLOB family on MySQL) | `BoundedBinary(max_bytes)`: `VARBINARY(n)` on MySQL, and the cap checked on every write elsewhere. |
 | String UUIDs | `Uuid16` (`BINARY(16)` on MySQL). |
-| Hex digests as text | The digest's bytes: `BINARY(16)` for MD5, `BINARY(20)` for SHA-1 or a git commit SHA, `BINARY(32)` for SHA-256. Text only when compared with an existing text column the PR names. |
+| Hex digests as text | The digest's bytes: `BINARY(16)` for MD5, `BINARY(20)` for SHA-1 (including a SHA-1 git object id), `BINARY(32)` for SHA-256. Text only when compared with an existing text column the PR names. |
 
 **Recommended:** A string compared exactly (an id, key, or path) declares a
-binary collation on MySQL, whose default collation ignores case, accents, and
-trailing spaces:
-`with_variant(MySQLVarchar(n, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql")`,
-as the memory tables do. A collation override carries a comment saying why.
+binary collation on MySQL, whose default collation (`utf8mb4_0900_ai_ci`)
+ignores case and accents: `with_variant(MySQLVarchar(n, charset="utf8mb4",
+collation="utf8mb4_0900_bin"), "mysql")`, as the memory tables do. A collation
+override carries a comment saying why.
 
 ### Binary payloads
 
 **Required:** A new binary column declares its bound in its type on MySQL
-(`BoundedBinary`, or `VARBINARY(n)`/`BINARY(n)` with `n` at most 16,383); no
+(`BoundedBinary`, or `VARBINARY(n)` with `n` at most 16,383, or `BINARY(n)` with
+`n` at most 255); no
 `BLOB`, `MEDIUMBLOB`, or `LONGBLOB`, whatever the application checks. On
 `BYTEA` and SQLite `BLOB`, the write-path cap is the bound. A row's bounded
 columns must also fit MySQL's 65,535-byte row limit together. An existing BLOB
@@ -487,9 +507,11 @@ different read or update rates in one payload, and put list values in a child
 table, one row per element. Parse payloads in application code, not with
 database JSON functions.
 
-**Recommended:** Compress serialized payloads in application code
-(`CompressedText`), record the scheme per row (a versioned envelope), and keep
-the declared bound far below 16,383 bytes where the payload allows. Compression
+**Recommended:** Compress serialized payloads in application code, record the
+scheme per row (a versioned envelope), and store the result in a bounded binary
+type (`BoundedBinary`, `EnvelopedText`, `EnvelopedJSON`) with the declared bound
+far below 16,383 bytes where the payload allows. `CompressedText` alone is a
+`BLOB` on MySQL and fails the rule above. Compression
 does not replace the byte limit.
 
 ### Data that may be encrypted
@@ -521,8 +543,10 @@ Migration PRs need the reviews in
 **Required:** Before dropping a column or table (`op.drop_column`,
 `op.drop_table`, or their batch forms), a merged earlier migration renamed it to
 a deprecated name, and the PR states the observation period and that no code
-uses it. A type change that adds a column and drops the old one within one
-migration is exempt.
+uses it. A type change adds the new column, backfills it, moves readers and
+writers to it, and retires the old column through this process. Replacing a
+column inside one migration (add, copy, drop, rename) drops the original and is
+held to this rule.
 
 **Required where supported:** Make an index `INVISIBLE` before dropping it,
 observe for several days, then drop it in a later migration; on engines without
@@ -610,10 +634,11 @@ engine that rows examined stay near rows returned on a deep page.
   fail if `N + 1` rows return, then sort and filter in Python.
 - **Bounded scan, reduce in Python.** For a filter the index lacks, a per-key
   reduction (newest per key, dedupe, count), or many optional filters: read
-  keyset pages and filter each page until enough rows are found or a page is
-  short. Run a `NOT` range as its complementary ranges, and an `OR` across
-  columns as one bounded query per branch on its own index, merged by the sort
-  key with duplicates dropped.
+  keyset pages and filter each page until enough rows are found, a page is
+  short, or a fixed budget of rows examined (at most 10,001) is spent; then
+  return what was found with the cursor to continue. Run a `NOT` range as its
+  complementary ranges, and an `OR` across columns as one bounded query per
+  branch on its own index, merged by the sort key with duplicates dropped.
 - **Conditional aggregate.** Keep only index columns in the bounded derived
   table's `WHERE` and move the other filter into the aggregate,
   `func.sum(case((condition, col)))`; detect truncation when `COUNT(*)` of the
@@ -654,7 +679,8 @@ engine that rows examined stay near rows returned on a deep page.
   primary key reads its keys without a lock first, then locks them with that
   ordered read before writing.
 - **Batch jobs.** Read work keys ordered by primary key, split them into batches
-  of at most 1,000 rows, and run a fixed number of batches at a time.
+  of at most 500 keys (the `IN` cap), and run a fixed number of batches at a
+  time.
 - **Parent with unbounded children.** Mark the parent deleted by primary key and
   return. Child writes lock the live parent before inserting. A purger claims
   one marked parent with a conditional `UPDATE` of a lease column, deletes its
@@ -666,4 +692,5 @@ engine that rows examined stay near rows returned on a deep page.
   supported and observe, then drop it in a later migration. Usage data names
   candidates, not proof: an unread `UNIQUE` index may still enforce an
   invariant, and a prefix index is redundant only if no query relies on its
-  order (`WHERE a = ? ORDER BY <primary key>` served by `(a)`).
+  order (on MySQL, `WHERE a = ? ORDER BY <primary key>` is served by `(a)`,
+  since InnoDB appends the primary key).
