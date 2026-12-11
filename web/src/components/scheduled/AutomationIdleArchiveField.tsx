@@ -14,7 +14,7 @@ import {
 const OFF = "off";
 const MINUTES_PER_HOUR = 60;
 const MINUTES_PER_DAY = 24 * MINUTES_PER_HOUR;
-export const IDLE_ARCHIVE_PRESET_MINUTES = [
+const IDLE_ARCHIVE_PRESET_MINUTES = [
   15,
   30,
   MINUTES_PER_HOUR,
@@ -31,7 +31,7 @@ function plural(count: number, unit: string): string {
 }
 
 /** An idle time in its largest whole unit: `45 minutes`, `2 hours`, `3 days`. */
-export function idleTimeLabel(minutes: number): string {
+function idleTimeLabel(minutes: number): string {
   if (minutes % MINUTES_PER_DAY === 0) return plural(minutes / MINUTES_PER_DAY, "day");
   if (minutes % MINUTES_PER_HOUR === 0) return plural(minutes / MINUTES_PER_HOUR, "hour");
   return plural(minutes, "minute");

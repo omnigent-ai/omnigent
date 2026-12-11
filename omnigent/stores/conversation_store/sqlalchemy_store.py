@@ -2298,7 +2298,12 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            # A pin waits on the row lock a conditional archive holds, so it can't slip past one.
+            pinning = any(
+                value and key.startswith(PINNED_LABEL_KEY + ".")
+                for key, value in stable_updates.items()
+            )
+            if closing or pinning or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -5933,16 +5938,22 @@ class SqlAlchemyConversationStore(ConversationStore):
         """Commit archive under the runner lock, returning only Factory lifecycle labels."""
         now = now_epoch()
 
+        family_id = expected_runner.family_id if keep_if_labelled else None
+
         def write(metadata_session: Session) -> Conversation | None:
             if expected_identity is not None:
                 require_active_account(metadata_session, None)
+            if family_id is not None:
+                # Family pinning holds this lock while it labels the members.
+                self._lock_session_family(metadata_session, family_id)
             metadata = metadata_session.get(
                 SqlConversationMetadata,
                 (current_workspace_id(), conversation_id),
                 with_for_update=True,
             )
             if metadata is None or (
-                metadata.runner_id != expected_runner.runner_id
+                (keep_if_labelled and metadata.family_id != family_id)
+                or metadata.runner_id != expected_runner.runner_id
                 or metadata.host_id != expected_runner.host_id
                 or metadata.project_id != expected_runner.project_id
                 or (expected_identity is not None and metadata.project_id != expected_identity[0])

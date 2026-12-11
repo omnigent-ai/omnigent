@@ -357,8 +357,8 @@ hand archive, it keeps a pin written after the selection. A session whose runner
 attached to another replica is refused there and left for a later run, which may
 land on that replica; refused sessions keep their place among the 25 oldest, so
 while 25 or more are refused, later candidates wait. Every failure is logged and
-the run goes ahead. Older servers ignore the column, so
-no rollback step is needed.
+the run goes ahead. Running older servers ignore the column;
+an older build restarts only after the database is downgraded past `fe0823782d9b`.
 
 ## Startup leases
 

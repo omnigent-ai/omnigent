@@ -4915,6 +4915,71 @@ def test_reassign_runner_with_host_concurrent_detaches_keep_one_direct_binding(
     assert store.get_runner_host_ids(runner_id) == [host_id]
 
 
+@pytest.mark.parametrize("pin", ["session", "family"])
+def test_a_pin_written_during_an_idle_archive_waits_for_its_commit(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch, pin: str
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import TimeoutError as FutureTimeoutError
+
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        family_pinned_label_key,
+        pinned_label_key,
+    )
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    store, owner, workspace_id = conversation_store, "alice@example.com", current_workspace_id()
+    root = store.create_conversation(title="run")
+    worker = store.create_conversation(title="worker")
+    store.add_new_sibling(root.id, worker.id, user_id=owner)
+    seen = store.get_conversation(worker.id)
+    pins = (pinned_label_key(owner), family_pinned_label_key(owner))
+    found_unpinned, resume = threading.Event(), threading.Event()
+    upsert_labels = sqlalchemy_store._upsert_labels
+
+    def pause_after_the_pin_check(session: Session, conversation_id: str, labels, *rest) -> None:
+        if ARCHIVED_AT_LABEL_KEY in labels:
+            found_unpinned.set()
+            assert resume.wait(10)
+        upsert_labels(session, conversation_id, labels, *rest)
+
+    monkeypatch.setattr(sqlalchemy_store, "_upsert_labels", pause_after_the_pin_check)
+
+    def archive() -> Conversation | None:
+        with workspace_scope(workspace_id):
+            return store.archive_conversation_if_runner(
+                worker.id, expected_runner=seen, idle_before=seen.updated_at, keep_if_labelled=pins
+            )
+
+    def pin_the_worker() -> None:
+        with workspace_scope(workspace_id):
+            if pin == "family":
+                store.set_family_pin(root.id, "1", user_id=owner)
+            else:
+                store.set_labels(worker.id, {pinned_label_key(owner): "1"})
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        archiving = executor.submit(archive)
+        assert found_unpinned.wait(10)
+        pinning = executor.submit(pin_the_worker)
+        try:
+            pinning.result(timeout=1)
+            pinned_before_the_archive_committed = True
+        except FutureTimeoutError:
+            pinned_before_the_archive_committed = False
+        resume.set()
+        archived = archiving.result(timeout=30)
+        pinning.result(timeout=30)
+
+    # An archive that found no pin commits before a pin that comes after it.
+    assert not pinned_before_the_archive_committed
+    assert archived is not None
+    after = store.get_conversation(worker.id)
+    assert after.archived and any(after.labels.get(key) for key in pins)
+
+
 def test_host_id_defaults_to_none(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
