@@ -533,7 +533,7 @@ def create_chrome_browser_setup_router(
         }
         if result.get("error"):
             content["error"] = result["error"]
-        # "failed" here is the host's config write failing.
+        # "failed": a host write failed (the off marker or config.yaml), not a setup state.
         http_status = 502 if status == "failed" else _STATUS_CODES.get(status, 502)
         return JSONResponse(status_code=http_status, content=content)
 

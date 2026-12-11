@@ -37,6 +37,7 @@ from pydantic import ValidationError
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
     MAX_DEVICE_SCALE_FACTOR,
+    configured_cdp_url,
     connect_cdp,
     resolve_browser_websocket_url,
 )
@@ -401,10 +402,9 @@ def reset_chrome_browser_profile(data_dir: Path) -> bool:
 
 
 def uses_own_chrome(environ: Mapping[str, str] | None = None) -> bool:
-    """Whether the user points runners at a Chrome of their own, which turns host-owned
-    Chrome off, through ``OMNIGENT_CHROME_BROWSER_CDP_URL``."""
-    env = os.environ if environ is None else environ
-    return bool(env.get(CHROME_BROWSER_CDP_URL_ENV, "").strip())
+    """Whether ``OMNIGENT_CHROME_BROWSER_CDP_URL`` names the user's own Chrome, which turns
+    host-owned Chrome off."""
+    return configured_cdp_url(environ) is not None
 
 
 def configure_chrome_browser_host(

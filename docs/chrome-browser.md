@@ -36,8 +36,10 @@ time it starts. Turning it off reaches every session at once: the host creates
 `<data dir>/chrome-browser/turned-off`, so runners that still have Chrome's
 address say no Chrome browser is set up instead of reconnecting. If the host
 can't create that file, it leaves Chrome on and Settings says why. Hosts that share a data
-folder share the profile, its port and that file; only the host that owns the
-profile can turn its Chrome on or off.
+folder share the profile, its port and that file. One host runs Chrome on the
+profile at a time, but once it turns Chrome off or stops, another host on the
+folder can turn it on; runners of either host that were given Chrome's address
+then use that Chrome.
 
 Or set this in the host's `config.yaml` (`~/.omnigent/config.yaml`), which also
 covers background hosts and hosts the desktop app starts:

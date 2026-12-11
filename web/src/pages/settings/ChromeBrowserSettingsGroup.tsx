@@ -330,8 +330,16 @@ function switchedNotice(enabled: boolean): string {
     : "Off. The host stopped its Chrome, and its sessions' Chrome browser tabs now say none is set up.";
 }
 
-/** Reads that fail like this fail again however often they are retried. */
-const FINAL_READ_STATUSES = new Set(["not_supported", "server_not_supported", "forbidden"]);
+/**
+ * Reads that fail like this fail again however often they are retried: a host or server too
+ * old, another user's host, or a 404 such as the feature turned off or an unknown host.
+ */
+const FINAL_READ_STATUSES = new Set([
+  "not_supported",
+  "server_not_supported",
+  "forbidden",
+  "not_found",
+]);
 /** How often a failed read is retried before waiting for the host to reconnect. */
 const READ_RETRIES = 6;
 
@@ -362,7 +370,11 @@ function HostChromeSetting({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  // Bumped by each change, so a read sent before it can't overwrite what the change reported.
+  // Whether a failed read may succeed if tried again; Try again shows while it might.
+  const [retryable, setRetryable] = useState(false);
+  // Bumped by Try again, to read afresh.
+  const [readRequest, setReadRequest] = useState(0);
+  // Bumped when a change starts and ends, so no read sent before or during it overwrites it.
   const changes = useRef(0);
 
   // Read when the host is picked or comes back online, and retry a read that failed with
@@ -378,10 +390,13 @@ function HostChromeSetting({
         if (result.answered) {
           setState(result);
           setLoadError(null);
+          setRetryable(false);
           return;
         }
+        const mightSucceed = !FINAL_READ_STATUSES.has(result.status);
         setLoadError(loadErrorText(result));
-        if (!FINAL_READ_STATUSES.has(result.status) && failures < READ_RETRIES) {
+        setRetryable(mightSucceed);
+        if (mightSucceed && failures < READ_RETRIES) {
           retry = setTimeout(() => read(failures + 1), nextReconnectDelay(failures + 1));
         }
       });
@@ -391,7 +406,7 @@ function HostChromeSetting({
       current = false;
       clearTimeout(retry);
     };
-  }, [hostId, offline]);
+  }, [hostId, offline, readRequest]);
 
   const toggle = async (enabled: boolean) => {
     changes.current += 1;
@@ -399,8 +414,14 @@ function HostChromeSetting({
     setError(null);
     setNotice(null);
     const result = await saveHostChrome(hostId, enabled);
+    // Again now: a retry may have started while the change was in flight.
+    changes.current += 1;
     setBusy(false);
-    if (result.answered) setState(result);
+    if (result.answered) {
+      setState(result);
+      setLoadError(null);
+      setRetryable(false);
+    }
     if (result.status === "ok") setNotice(switchedNotice(result.enabled));
     else setError(result.error ?? "Couldn't change this host's Chrome browser.");
   };
@@ -433,6 +454,18 @@ function HostChromeSetting({
           <p role="alert" className="text-destructive text-sm">
             {loadError}
           </p>
+        )}
+        {loadError !== null && retryable && (
+          <div>
+            <Button
+              size="sm"
+              variant="outline"
+              {...settingsControlProps(CHROME_BROWSER_HOST_CHROME_ENTRY, "retry")}
+              onClick={() => setReadRequest((count) => count + 1)}
+            >
+              Try again
+            </Button>
+          </div>
         )}
         {state?.external && (
           <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">

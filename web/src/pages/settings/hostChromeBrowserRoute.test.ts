@@ -28,14 +28,14 @@ describe("callHostChromeBrowserRoute", () => {
     expect((await call()).status).toBe("server_not_supported");
 
     answer(404, { detail: "host not found" });
-    expect(await call()).toMatchObject({ status: "error", error: "host not found" });
+    expect(await call()).toMatchObject({ status: "not_found", error: "host not found" });
 
     // A server with the route that has the Chrome browser turned off says so itself.
     answer(404, {
       error: { code: "not_found", message: "The Chrome browser is turned off on this server." },
     });
     expect(await call()).toMatchObject({
-      status: "error",
+      status: "not_found",
       error: "The Chrome browser is turned off on this server.",
     });
   });

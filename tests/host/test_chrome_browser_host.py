@@ -50,6 +50,7 @@ from omnigent.runner.chrome_browser import (
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserSetup,
+    ChromeBrowserState,
     read_state,
     state_file_path,
     update_state,
@@ -756,17 +757,17 @@ async def test_a_launch_failure_the_state_file_cant_record_still_reaches_the_swi
     """The supervisor reports the first launch's failure and keeps supervising."""
     import socket
 
+    chrome_host = _new_host(tmp_path)
+    chrome_host.prepare()
+
     def unwritable(*_args: object, **_kwargs: object) -> None:
         raise OSError("No space left on device")
 
     monkeypatch.setattr("omnigent.host.chrome_browser_host.update_state", unwritable)
-    chrome_host = _new_host(tmp_path)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as squatter:
-        squatter.bind(("127.0.0.1", 0))
+        # Another program takes the port the host saved for its Chrome.
+        squatter.bind(("127.0.0.1", chrome_host.port))
         squatter.listen()
-        # The port comes from state.json; with writes failing, set it directly.
-        monkeypatch.setattr(chrome_host, "prepare", lambda: None)
-        chrome_host._port = squatter.getsockname()[1]
         try:
             await chrome_host.start()
             error = await chrome_host.first_launch_error(timeout=budget(10))
@@ -774,6 +775,29 @@ async def test_a_launch_failure_the_state_file_cant_record_still_reaches_the_swi
             assert chrome_host._supervisor is not None and not chrome_host._supervisor.done()
         finally:
             await chrome_host.stop()
+
+
+async def test_chrome_keeps_running_when_its_start_cant_be_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host import chrome_browser_host
+
+    real_update_state = chrome_browser_host.update_state
+
+    def success_record_fails(path: Path, change: Any) -> ChromeBrowserState:
+        if getattr(change, "__name__", "") == "launched":
+            raise OSError("No space left on device")
+        return real_update_state(path, change)
+
+    monkeypatch.setattr(chrome_browser_host, "update_state", success_record_fails)
+    chrome_host = _new_host(tmp_path)
+    try:
+        await chrome_host.start()
+        assert await chrome_host.first_launch_error(timeout=budget(15)) is None
+        assert chrome_host.pid is not None and await _answers(chrome_host.cdp_url)
+        assert chrome_host._supervisor is not None and not chrome_host._supervisor.done()
+    finally:
+        await chrome_host.stop()
 
 
 async def test_a_supervisor_that_stops_before_chrome_starts_is_a_failed_first_launch(

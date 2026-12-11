@@ -1932,6 +1932,97 @@ async def test_a_host_whose_chrome_fails_at_startup_keeps_running_without_it(
     assert chrome.pid is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+@pytest.mark.parametrize("cause", ["chrome-missing", "port-taken"])
+async def test_a_host_whose_chrome_cant_launch_at_startup_keeps_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """As before this switch: the supervisor keeps retrying, and the tab shows why."""
+    import socket
+
+    from omnigent.host import crash_reporting
+    from omnigent.runner.chrome_browser_state import read_state
+
+    host, chrome = _host_started_with_chrome(tmp_path, monkeypatch)
+    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if cause == "chrome-missing":
+        chrome._binary = None
+        monkeypatch.setattr("omnigent.host.chrome_browser_host.find_chrome_binary", lambda: None)
+    else:
+        squatter.bind(("127.0.0.1", chrome.port))
+        squatter.listen()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    launched_cdp_url = _launched_cdp_url(host, workspace)
+    seen: dict[str, object] = {}
+
+    async def serve_once() -> None:
+        seen["error"] = await chrome.first_launch_error(budget(15))
+        seen["pid"] = chrome.pid
+        seen["runner_cdp_url"] = await launched_cdp_url()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(host, "_connect_and_serve", serve_once)
+    try:
+        await host.run()
+    finally:
+        squatter.close()
+        _cleanup_host(host)
+        crash_reporting.set_signal_exit_callback(None)
+
+    expected = "not installed" if cause == "chrome-missing" else "in use by another program"
+    assert isinstance(seen["error"], str) and expected in seen["error"]
+    # The host still served and launched runners; no Chrome ran, and the tab has the reason.
+    assert seen["pid"] is None
+    assert seen["runner_cdp_url"] == chrome.cdp_url
+    assert expected in (read_state(chrome.state_file).launch_error or "")
+
+
+def test_serve_host_until_exit_hands_the_started_host_its_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--chrome-browser`` reaches HostProcess: Chrome prepared, flag noted, config path kept."""
+    from omnigent.host import connect as connect_mod
+
+    config_path = tmp_path / "config" / "config.yaml"
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_path.parent))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "")
+    monkeypatch.setattr("omnigent.runtime.telemetry.init", lambda *_a, **_k: None)
+    # A home of its own, so the host's best-effort sign-in setup at start finds nothing to do.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    started: dict[str, object] = {}
+
+    async def run(self: HostProcess) -> None:
+        chrome = self._chrome_browser
+        started["chrome"] = chrome
+        started["requested"] = self._chrome_browser_requested
+        started["config_path"] = self._config_path
+        started["port_saved"] = chrome is not None and chrome.port > 0
+        if chrome is not None:
+            await chrome.stop()
+
+    monkeypatch.setattr(HostProcess, "run", run)
+    connect_mod._serve_host_until_exit(
+        "http://localhost:8000",
+        config_path,
+        host_log_path=tmp_path / "host.log",
+        daemon_target=None,
+        lifecycle_lock=None,
+        interactive_shells=["bash"],
+        chrome_browser=True,
+    )
+
+    chrome = started["chrome"]
+    assert isinstance(chrome, ChromeBrowserHost)
+    assert chrome.state_file.is_relative_to(tmp_path / "data")
+    assert (started["requested"], started["config_path"], started["port_saved"]) == (
+        True,
+        config_path,
+        True,
+    )
+
+
 async def test_the_switch_never_answers_on_for_a_chrome_whose_supervisor_died(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
