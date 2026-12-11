@@ -44,6 +44,7 @@ _VALID_TASK = {
 # Well-formed arguments for each gated tool; a reminder takes a message and a time.
 _VALID_ARGUMENTS: dict[str, dict[str, Any]] = {
     "sys_reminder_set": {"message": "check the deploy", "delay_seconds": 1800},
+    "sys_scheduled_task_update": {**_VALID_TASK, "scheduled_task_id": "sched_0123456789abcdef"},
 }
 
 # (tool name, arguments): every gated tool with a well-formed and a malformed call,

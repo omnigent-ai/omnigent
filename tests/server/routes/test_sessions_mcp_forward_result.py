@@ -208,7 +208,7 @@ async def test_parses_when_a_tool_result_policy_can_see_the_result(
 async def test_parses_when_content_capture_is_on(
     monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
-    """With content capture on, the TOOL_RESULT span records the real result."""
+    """With content capture on, the TOOL_RESULT evaluation gets the parsed result."""
     monkeypatch.setattr(telemetry, "_capture_content", True)
     call = _Call(monkeypatch, db_uri, _spec())
 
@@ -405,9 +405,9 @@ def test_a_corrupted_reply_is_refused_or_relays_one_valid_text_block(seed: int) 
         payload = json.loads(
             bytes(_mcp_ok_text_json_response(3, output_json).body).decode("utf-8")
         )
-        assert set(payload) == {"jsonrpc", "id", "result"}, bytes(reply)
-        assert payload["id"] == 3 and set(payload["result"]) == {"content"}
-        assert len(payload["result"]["content"]) == 1
+        # The whole payload: an envelope around one text block holding exactly the
+        # string the runner's member decodes to, so nothing was injected anywhere.
+        assert payload == _wrapped(json.loads(bytes(output_json).decode("utf-8"))), bytes(reply)
 
 
 _BAD_REPLIES: list[tuple[str, bytes]] = [

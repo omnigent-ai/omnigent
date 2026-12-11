@@ -16,6 +16,11 @@ three times while a probe GETs ``/health`` back to back. Every probe call
 overlapping those calls must answer within the limit, and each call must return
 the tool's text intact.
 
+What this proves is that the relay no longer makes those two passes. It doesn't
+claim the loop does no JSON work: a result with quotes, escapes or non-ASCII text
+is still validated with one ``json.loads`` of the string, and the tunnel still
+decodes its frames. The bootstrap doesn't slow either.
+
 Run:
     uv run --no-sync pytest \\
         tests/e2e/test_mcp_large_tool_result_keeps_server_responsive_e2e.py -v -s
