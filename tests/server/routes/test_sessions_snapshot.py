@@ -7,6 +7,7 @@ import concurrent.futures
 import itertools
 import logging
 import threading
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -3156,30 +3157,135 @@ async def test_session_snapshot_holds_off_a_failed_model_options_fetch(
     now[0] += 15.0
     await snapshot()
     assert fake_client.model_option_calls == 2
-    # Asked again once the 30 s are up; this fetch succeeds and clears the hold.
-    now[0] += 15.0
+    # Each further failure doubles the hold, up to its 2 min cap.
+    holds = []
+    for _ in range(3):
+        now[0] += _mod._model_options_failure_hold[session_id][0]
+        await snapshot()
+        holds.append(_mod._model_options_failure_hold[session_id][0])
+    assert holds == [60.0, 120.0, 120.0]
+    assert fake_client.model_option_calls == 5
+    # Asked again once the hold is up; this fetch succeeds and clears the hold.
+    now[0] += 120.0
     fake_client.healthy = True
     await snapshot()
-    assert fake_client.model_option_calls == 3
+    assert fake_client.model_option_calls == 6
     assert await snapshot() == ["gpt-5.4"]
-    assert fake_client.model_option_calls == 3
+    assert fake_client.model_option_calls == 6
     assert session_id not in _mod._model_options_failure_hold
 
 
-def test_model_options_failure_hold_doubles_up_to_its_cap(
+@pytest.mark.asyncio
+async def test_binding_a_new_runner_clears_the_model_options_hold(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """
+    A runner that binds after the old one's relay already ended is asked at once.
+
+    The old runner's failed fetch left a hold, and the clock doesn't move.
+    """
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as _mod
     from omnigent.server.routes._sessions import helpers as _helpers
 
-    _helpers._model_options_failure_hold.clear()
-    monkeypatch.setattr(_helpers, "_model_options_hold_clock", lambda: 0.0)
-    holds = []
-    for _ in range(6):
-        _helpers._hold_model_options_after_failure("conv_cap")
-        holds.append(_helpers._model_options_failure_hold["conv_cap"][0])
-    _helpers._model_options_failure_hold.clear()
+    session_id = "d52b7c1e9f0a4b6c8d2e4f6a8b0c1d3e"
+    _mod._session_status_cache.clear()
+    _mod._model_options_cache.clear()
+    _mod._model_options_inflight.clear()
+    _mod._model_options_failure_hold.clear()
+    _mod._runner_relay_tasks.pop(session_id, None)
+    monkeypatch.setattr(_mod, "_MODEL_OPTIONS_RETRY_DELAYS_S", ())
+    monkeypatch.setattr(_helpers, "_model_options_hold_clock", lambda: 1000.0)
 
-    assert holds == [15.0, 30.0, 60.0, 120.0, 120.0, 120.0]
+    class _FakeResponse:
+        def __init__(self, payload: dict[str, object], *, status_code: int = 200) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    class _StalledStream:
+        """The relay's event stream: one heartbeat, then nothing until cancelled."""
+
+        async def __aenter__(self) -> _StalledStream:
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            yield 'data: {"type": "session.heartbeat"}\n\n'
+            await asyncio.Event().wait()
+
+    class _Runner:
+        def __init__(self, *, healthy: bool) -> None:
+            self.healthy = healthy
+            self.model_option_calls = 0
+
+        def stream(self, method: str, path: str, *, timeout: object) -> _StalledStream:
+            return _StalledStream()
+
+        async def get(self, url: str, timeout: float = 5.0) -> _FakeResponse:
+            if not url.endswith("/model-options"):
+                return _FakeResponse({"status": "idle"})
+            self.model_option_calls += 1
+            if not self.healthy:
+                return _FakeResponse({"error": "refused"}, status_code=503)
+            return _FakeResponse(
+                {
+                    "models": [
+                        {"id": "gpt-5.4", "model": "databricks-gpt-5-4", "displayName": "GPT-5.4"}
+                    ]
+                }
+            )
+
+    conv = Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+        labels={
+            _mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CODEX_NATIVE_WRAPPER_LABEL_VALUE,
+        },
+    )
+    conv_store = _ConversationStore(
+        [_message_item("item_1", "hi")],
+        conversations={session_id: conv},
+    )
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: None)
+
+    async def snapshot() -> list[str]:
+        snap = await _get_session_snapshot(conv_store, session_id)  # type: ignore[arg-type]
+        if (task := _mod._model_options_inflight.get(session_id)) is not None:
+            await task
+            await asyncio.sleep(0)  # let the fetch's done callback clear it
+        return [option.id for option in snap.model_options]
+
+    old = _Runner(healthy=False)
+    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: old)
+    await snapshot()
+    assert old.model_option_calls == 1
+    assert _helpers._model_options_held(session_id)
+
+    # No relay is left for the old runner; the replacement binds.
+    replacement = _Runner(healthy=True)
+    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: replacement)
+    handle = _mod._ensure_runner_relay(session_id, "runner-replacement", replacement)  # type: ignore[arg-type]
+    assert handle is not None
+    try:
+        await snapshot()
+        assert replacement.model_option_calls == 1
+        assert await snapshot() == ["gpt-5.4"]
+    finally:
+        handle.task.cancel()
+        await asyncio.gather(handle.task, return_exceptions=True)
+        _mod._runner_relay_tasks.pop(session_id, None)
+        session_stream.close(session_id)
 
 
 @pytest.mark.asyncio

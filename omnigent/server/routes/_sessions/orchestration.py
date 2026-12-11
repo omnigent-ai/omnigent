@@ -12099,8 +12099,6 @@ async def _relay_runner_stream_once(
         _invalidate_runner_backed_snapshot_state(
             session_id, cancel_inflight=True, drop_model_options=False
         )
-        # The next runner is asked at once, not after a dead one's failure hold.
-        _model_options_failure_hold.pop(session_id, None)
 
 
 def _ensure_runner_relay(
@@ -12171,6 +12169,9 @@ def _ensure_runner_relay(
             runner_id,
             extra={"session_id": session_id},
         )
+    # A new binding is asked for its catalog at once, not after a failure hold the
+    # previous runner left.
+    _model_options_failure_hold.pop(session_id, None)
     from omnigent.server.child_session_recovery import is_parent_owned_subagent
 
     ready = asyncio.Event()

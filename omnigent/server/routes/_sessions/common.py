@@ -806,11 +806,10 @@ _model_options_stale: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 _MODEL_OPTIONS_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 2.0)
 
 
-# After a runner-backed catalog fetch ends without a catalog, snapshots don't start
-# another one for a while, so a dead native backend (a reaped pane's Codex app-server)
-# isn't asked again on every snapshot. The hold doubles with each consecutive failure,
-# up to the cap; a fetch that succeeds, or a runner rebind, clears it. Maps session id
-# to (hold in seconds, monotonic time it ends).
+# Failure holds on runner-backed catalog fetches (see
+# ``_hold_model_options_after_failure``): session id -> (hold in seconds, monotonic
+# time it ends). Snapshot invalidation leaves them alone, because the web invalidates
+# on every snapshot read.
 _model_options_failure_hold: WorkspaceScopedCache[str, tuple[float, float]] = (
     WorkspaceScopedCache()
 )
