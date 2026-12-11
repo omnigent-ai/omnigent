@@ -34,10 +34,11 @@ from tests._helpers.native_session import create_native_session
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 
-# Snapshots hold off a failed catalog fetch from 0.26.0; the runner-compat CI pins
-# older runners.
+# Servers hold off a failed catalog fetch from 0.26.0; the compat CI pins older
+# servers and runners.
 pytestmark = [
     pytest.mark.posix_only,
+    pytest.mark.min_server_version("0.26.0"),
     pytest.mark.min_runner_version("0.26.0"),
     pytest.mark.skipif(
         shutil.which("codex") is None or shutil.which("tmux") is None,
