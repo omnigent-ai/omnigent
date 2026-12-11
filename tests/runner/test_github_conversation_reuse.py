@@ -67,6 +67,33 @@ def test_an_unchanged_pr_reuses_its_conversation_until_it_moves_or_ages(
     assert _bodies(_refresh(None)) == ["Read 5"]
 
 
+def test_the_hosts_own_edit_or_reaction_stays_after_gh_cache_window_ends(
+    conversation_reads: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _bodies(_refresh()) == ["Read 1"]
+    # The host edits a comment or reacts; neither moves updatedAt.
+    github_resource.conversation_changed(_URL)
+    assert _bodies(_refresh()) == ["Read 2"]
+    # gh's cache window ends: the next read must not bring back the copy from before the edit.
+    github_resource._CHANGED_CONVERSATIONS.clear()
+    assert _bodies(_refresh()) == ["Read 3"]
+
+    # A change made while a read runs keeps that read from standing in for the next.
+    read = github_resource._gh
+
+    def changed_while_reading(argv: list[str], **kwargs: object) -> tuple[int, str, str]:
+        github_resource.conversation_changed(_URL)
+        return read(argv, **kwargs)
+
+    monkeypatch.setattr(github_resource, "_gh", changed_while_reading)
+    github_resource._CHANGED_CONVERSATIONS.clear()
+    github_resource._kept_conversations.clear()
+    assert _bodies(_refresh()) == ["Read 4"]
+    monkeypatch.setattr(github_resource, "_gh", read)
+    github_resource._CHANGED_CONVERSATIONS.clear()
+    assert _bodies(_refresh()) == ["Read 5"]
+
+
 def test_with_the_flag_off_every_read_reads_the_conversation(
     conversation_reads: list[list[str]],
 ) -> None:

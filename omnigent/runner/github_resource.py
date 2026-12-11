@@ -1565,6 +1565,10 @@ def conversation_changed(pr_url: str) -> None:
         for url in expired:
             del _CHANGED_CONVERSATIONS[url]
         _CHANGED_CONVERSATIONS[pr_url] = now
+    # Edits and reactions don't move updatedAt, so a kept copy would bring the old one back.
+    with _kept_conversations_lock:
+        for key in [key for key in _kept_conversations if key[0] == pr_url]:
+            del _kept_conversations[key]
 
 
 def _conversation_changed_recently(pr_url: str) -> bool:
@@ -1615,7 +1619,8 @@ def _refresh_conversation(
         )
         if conversation is None:
             return
-        if reuse:
+        # A change the host made while this read ran may be missing from it.
+        if reuse and not _conversation_changed_recently(reference.url):
             _keep_conversation(kept_key, str(updated_at), conversation)
     data["timelineItems"] = conversation.get("timelineItems")
     comments = conversation.get("comments")
