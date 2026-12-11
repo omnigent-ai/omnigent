@@ -970,7 +970,7 @@ export function pullRequestInfoQueryOptions(
       const previous = client.getQueryData<PullRequestInfo>(queryKey);
       const next = normalizePullRequestInfo(answered);
       const failure = refreshFailureReason(previous && normalizePullRequestInfo(previous), next);
-      if (failure !== null) throw new PullRequestRefreshFailedError(failure);
+      if (failure !== null) throw new PullRequestRefreshFailedError(failure, answered);
       return answered;
     },
     enabled: readable && !!readSession && mayAskHost,
@@ -1159,12 +1159,20 @@ export function usePullRequestInfo(
   // useQuery hands back a new result object each render, so the merge keys on the data
   // itself: a new object every render would re-run every effect that watches it.
   const keepSelection = !!options?.prUrl;
+  // With no PR loaded, a newer failed read shows what it found, such as a rate limit after a
+  // refusal; the failure still paces the retries. A loaded PR stays, with the failure beside it.
+  const failedAnswer =
+    query.error instanceof PullRequestRefreshFailedError &&
+    query.errorUpdatedAt >= query.dataUpdatedAt &&
+    !query.data?.pr
+      ? query.error.answer
+      : undefined;
+  const latest = failedAnswer ?? query.data;
   const data = useMemo(() => {
-    const merged = query.data;
-    if (!branch || !merged) return merged;
-    return withBranchDiscovery(merged, branch, { keepSelection });
-  }, [query.data, branch, keepSelection]);
-  return branch ? ({ ...query, data } as typeof query) : query;
+    if (!branch || !latest) return latest;
+    return withBranchDiscovery(latest, branch, { keepSelection });
+  }, [latest, branch, keepSelection]);
+  return branch || failedAnswer ? ({ ...query, data } as typeof query) : query;
 }
 
 /** What a list reads of each PR's query: enough to render its row and nothing that churns. */

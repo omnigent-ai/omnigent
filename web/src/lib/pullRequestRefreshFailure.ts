@@ -7,13 +7,23 @@ import {
   pullRequestRead,
   pullRequestReadCopy,
 } from "@/lib/codeHostRecovery";
-import type { NormalizedPullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
+import type {
+  NormalizedPullRequestInfo,
+  PullRequestInfo,
+} from "@/newPullRequestPage/hooks/usePullRequests";
 
 /** A read that came back without the PR the page already shows; the page keeps that PR. */
 export class PullRequestRefreshFailedError extends Error {
-  constructor(message: string) {
+  /**
+   * The read that failed, which shows in place of an answer with no PR: the failure keeps its
+   * backoff, and the page says what the latest read found.
+   */
+  readonly answer?: PullRequestInfo;
+
+  constructor(message: string, answer?: PullRequestInfo) {
     super(message);
     this.name = "PullRequestRefreshFailedError";
+    this.answer = answer;
   }
 }
 

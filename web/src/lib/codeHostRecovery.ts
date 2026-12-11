@@ -123,12 +123,23 @@ export type CodeHostRecovery =
       accounts: RecoveryAccount[];
       canPickAccount: boolean;
     }
-  /** GitHub gave the host no answer for the PR; the page keeps retrying. */
-  | { kind: "read-no-answer"; reason: PullRequestNoAnswerReason }
+  /**
+   * GitHub gave the host no answer for the PR; the page keeps retrying. `canPickAccount`: another
+   * account can be chosen, such as the one that worked before a switch.
+   */
+  | { kind: "read-no-answer"; reason: PullRequestNoAnswerReason; canPickAccount: boolean }
   /** gh reports no working sign-in and lists no accounts, or its check failed. */
   | { kind: "not-signed-in-or-unchecked"; signInHost: string | null }
-  /** gh lists accounts, but none passed its check. */
-  | { kind: "sign-in-not-working"; accounts: RecoveryAccount[]; signInHost: string | null }
+  /**
+   * gh lists accounts, but none passed its check, or GitHub refused the chosen one's sign-in.
+   * `canPickAccount`: GitHub refused the read, and another account can be chosen instead.
+   */
+  | {
+      kind: "sign-in-not-working";
+      accounts: RecoveryAccount[];
+      signInHost: string | null;
+      canPickAccount: boolean;
+    }
   /** Every account's check timed out: GitHub didn't answer the host in time. */
   | { kind: "check-timed-out" }
   /**
@@ -221,7 +232,13 @@ export function githubRecovery(info: NormalizedPullRequestInfo): CodeHostRecover
   if (working.length === 0) {
     if (listed.every((account) => account.check === "timed-out"))
       return { kind: "check-timed-out" };
-    return { kind: "sign-in-not-working", accounts: listed, signInHost: signInHostEvidence(info) };
+    return {
+      kind: "sign-in-not-working",
+      accounts: listed,
+      signInHost: signInHostEvidence(info),
+      // No listed account works, so none is worth switching to.
+      canPickAccount: false,
+    };
   }
   // The panel's account selector offers every listed account where the provider can switch.
   const canPickAccount = info.capabilities.account_switching && accounts.length > 1;
@@ -246,8 +263,12 @@ function pullRequestReadRecovery(
   info: NormalizedPullRequestInfo,
   read: Exclude<PullRequestRead, { outcome: "answered" }>,
 ): CodeHostRecovery {
-  if (read.outcome === "no_answer") return { kind: "read-no-answer", reason: read.reason };
   const accounts = info.auth.accounts ?? [];
+  // The read was the chosen account's: another may be the one that worked, as before a switch.
+  const canPickAccount = info.capabilities.account_switching && accounts.length > 1;
+  if (read.outcome === "no_answer") {
+    return { kind: "read-no-answer", reason: read.reason, canPickAccount };
+  }
   const { reason } = read;
   if (reason === "auth_required" || reason === "bad_credentials") {
     return accounts.length
@@ -255,15 +276,11 @@ function pullRequestReadRecovery(
           kind: "sign-in-not-working",
           accounts: accounts.map(recoveryAccount),
           signInHost: signInHostEvidence(info),
+          canPickAccount,
         }
       : { kind: "not-signed-in-or-unchecked", signInHost: signInHostEvidence(info) };
   }
-  return {
-    kind: "read-failed",
-    reason,
-    accounts: accounts.map(recoveryAccount),
-    canPickAccount: info.capabilities.account_switching && accounts.length > 1,
-  };
+  return { kind: "read-failed", reason, accounts: accounts.map(recoveryAccount), canPickAccount };
 }
 
 /** What a remote no provider claims says about where its pull requests live. */
@@ -323,6 +340,11 @@ function readFailedHint(reason: PullRequestFailedReadReason, canPickAccount: boo
   return `${pullRequestReadCopy(reason)} ${next}`;
 }
 
+/** `hint`, saying the picker beside it can choose another account where it shows. */
+function orPickAnother(hint: string, canPickAccount: boolean): string {
+  return canPickAccount ? `${hint} Or pick another account.` : hint;
+}
+
 /** Missing access and a failed request look the same from the host, so the copy names both. */
 function repoCheckFailedHint(subject: string, canPickAccount: boolean): string {
   const next = canPickAccount ? "Check again, or pick another account." : "Check again.";
@@ -350,7 +372,10 @@ function desktopRecoveryCopy(
         hint: readFailedHint(recovery.reason, recovery.canPickAccount),
       };
     case "read-no-answer":
-      return { title: READ_NO_ANSWER_TITLE, hint: pullRequestReadCopy(recovery.reason) };
+      return {
+        title: READ_NO_ANSWER_TITLE,
+        hint: orPickAnother(pullRequestReadCopy(recovery.reason), recovery.canPickAccount),
+      };
     case "not-signed-in-or-unchecked":
       return {
         title: "Can’t load this session’s pull requests",
@@ -359,7 +384,7 @@ function desktopRecoveryCopy(
     case "sign-in-not-working":
       return {
         title: "GitHub sign-in on the session’s host isn’t working",
-        hint: notYet,
+        hint: orPickAnother(notYet, recovery.canPickAccount),
       };
     case "check-timed-out":
       return CHECK_TIMED_OUT;
@@ -389,7 +414,10 @@ function webRecoveryCopy(recovery: CodeHostRecovery): { title: string; hint: str
         hint: readFailedHint(recovery.reason, recovery.canPickAccount),
       };
     case "read-no-answer":
-      return { title: READ_NO_ANSWER_TITLE, hint: pullRequestReadCopy(recovery.reason) };
+      return {
+        title: READ_NO_ANSWER_TITLE,
+        hint: orPickAnother(pullRequestReadCopy(recovery.reason), recovery.canPickAccount),
+      };
     case "not-signed-in-or-unchecked":
       return {
         title: "Sign in to GitHub on the host",
@@ -398,7 +426,10 @@ function webRecoveryCopy(recovery: CodeHostRecovery): { title: string; hint: str
     case "sign-in-not-working":
       return {
         title: "GitHub sign-in on the host isn’t working",
-        hint: `Run \`${githubSignInCommand(recovery.signInHost)}\` on the host to sign in again, or \`gh auth status\` to see what failed.`,
+        hint: orPickAnother(
+          `Run \`${githubSignInCommand(recovery.signInHost)}\` on the host to sign in again, or \`gh auth status\` to see what failed.`,
+          recovery.canPickAccount,
+        ),
       };
     case "check-timed-out":
       return CHECK_TIMED_OUT;

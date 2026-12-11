@@ -66,6 +66,8 @@ describe("githubRecovery", () => {
         { login: "b", host: "github.com", check: "timed-out" },
         { login: "c", host: "github.com", check: "unchecked" },
       ],
+      // None works, so none is worth switching to.
+      canPickAccount: false,
     });
     expect(JSON.stringify(githubRecoveryCopy(recovery!))).not.toMatch(/expired/i);
   });
@@ -307,8 +309,24 @@ describe("githubRecovery with the host's PR read outcome", () => {
     const recovery = githubRecovery(
       info({ accounts: signedIn, pr_read: "no_answer", pr_read_reason: reason }),
     );
-    expect(recovery).toEqual({ kind: "read-no-answer", reason });
-    expect(githubRecoveryCopy(recovery!).hint).toBe(copy);
+    // Another account may answer, such as the one that worked before a switch.
+    expect(recovery).toEqual({ kind: "read-no-answer", reason, canPickAccount: true });
+    expect(githubRecoveryCopy(recovery!).hint).toBe(`${copy} Or pick another account.`);
+  });
+
+  it.each([
+    ["two accounts", [account("octo", "success"), account("hubot", "success")], true],
+    ["one account", [account("octo", "success")], false],
+  ])("offers another account for a sign-in GitHub refused, with %s", (_case, accounts, pick) => {
+    const recovery = githubRecovery(
+      info({ accounts, pr_read: "failed", pr_read_reason: "bad_credentials" }),
+    );
+    expect(recovery).toMatchObject({ kind: "sign-in-not-working", canPickAccount: pick });
+    for (const surface of [undefined, { kind: "desktop" as const, device: "this Mac" }]) {
+      expect(githubRecoveryCopy(recovery!, surface).hint.endsWith("Or pick another account.")).toBe(
+        pick,
+      );
+    }
   });
 
   it("reads an unknown reason as other or unavailable, and an unknown outcome as absent", () => {
@@ -318,7 +336,7 @@ describe("githubRecovery with the host's PR read outcome", () => {
     });
     expect(
       githubRecovery(info({ accounts: signedIn, pr_read: "no_answer", pr_read_reason: "new" })),
-    ).toEqual({ kind: "read-no-answer", reason: "unavailable" });
+    ).toEqual({ kind: "read-no-answer", reason: "unavailable", canPickAccount: true });
     expect(
       githubRecovery(info({ accounts: signedIn, pr_read: "later", pr_read_reason: "not_found" })),
     ).toMatchObject({ kind: "repo-check-failed" });

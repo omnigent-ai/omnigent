@@ -194,7 +194,8 @@ describe("a PR read the host classified", () => {
       expect((seen.error as Error).message).toBe(
         "GitHub is rate limiting the session’s host. Retrying.",
       );
-      expect(seen.info).toBeUndefined();
+      // With nothing loaded, the page shows what the failed read found.
+      expect(seen.info?.pr_read_reason).toBe("rate_limited");
       const reads = () => vi.mocked(fetch).mock.calls.length;
       const first = reads();
 
@@ -247,6 +248,32 @@ describe("a PR read the host classified", () => {
     await waitFor(() => expect(seen.info?.pr).toBeNull());
     expect(seen.info?.pr_read).toBe("no_answer");
     expect(seen.error).toBeNull();
+  });
+
+  it("shows a later automatic read's rate limit after a refusal, still on the failure backoff", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      poll = true;
+      answers = [classified("failed", "not_found"), classified("no_answer", "rate_limited")];
+      const client = renderProbe();
+      await waitFor(() => expect(seen.info?.pr_read_reason).toBe("not_found"));
+
+      await act(() => client.refetchQueries());
+      // The latest read's reason shows in place of the old refusal; the read still failed.
+      await waitFor(() => expect(seen.info?.pr_read_reason).toBe("rate_limited"));
+      expect(seen.error).toBeInstanceOf(PullRequestRefreshFailedError);
+      const reads = () => vi.mocked(fetch).mock.calls.length;
+      const first = reads();
+      await act(async () => vi.advanceTimersByTimeAsync(59_000));
+      expect(reads()).toBe(first);
+      await act(async () => vi.advanceTimersByTimeAsync(1_500));
+      await waitFor(() => expect(reads()).toBe(first + 1));
+      await act(async () => vi.advanceTimersByTimeAsync(118_000));
+      expect(reads()).toBe(first + 1);
+      expect(seen.info?.pr_read_reason).toBe("rate_limited");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows a refused first read as the host's answer", async () => {

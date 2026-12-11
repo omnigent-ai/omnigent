@@ -10122,6 +10122,83 @@ describe("pull requests while the session's machine comes back", () => {
   });
 });
 
+describe("going back to the account that worked after GitHub refuses the next one", () => {
+  it.each([
+    ["refuses its sign-in", { pr_read: "failed", pr_read_reason: "bad_credentials" }],
+    ["rate limits it", { pr_read: "no_answer", pr_read_reason: "rate_limited" }],
+  ])(
+    "picks the first account again where GitHub %s",
+    async (_case, refusal) => {
+      state.realPrHooks = true;
+      state.storesPrs = false;
+      const actual = await vi.importActual<typeof UsePullRequestsModule>(
+        "@/newPullRequestPage/hooks/usePullRequests",
+      );
+      vi.mocked(usePullRequestInfo).mockImplementation(actual.usePullRequestInfo);
+      const loaded = state.info!.data!;
+      const auth = (selected: string) => ({
+        authenticated: true,
+        hint: null,
+        cli: { name: "gh", available: true },
+        accounts: ["personal", "work"].map((login) => ({
+          login,
+          active: login === "personal",
+          state: "success",
+          host: "github.com",
+        })),
+        selected_account: selected,
+      });
+      const capabilities = { ...loaded.capabilities, account_switching: true };
+      // The first account reads the PR; the second gets only GitHub's refusal.
+      const answerFor = (account: string) =>
+        account === "personal"
+          ? { ...loaded, auth: auth(account), capabilities }
+          : { ...loaded, pr: null, repo: null, auth: auth(account), capabilities, ...refusal };
+      let selected = "personal";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const path = new URL(String(input), "http://localhost").pathname;
+          if (path.endsWith("/preferences")) {
+            selected = (JSON.parse(String(init?.body)) as { account: string }).account;
+            return new Response(JSON.stringify(answerFor(selected)));
+          }
+          if (path.endsWith("/resources/github")) {
+            return new Response(JSON.stringify(answerFor(selected)));
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      const { client } = renderPanel();
+      const showsThePullRequest = () =>
+        waitFor(() => expect(document.body).toHaveTextContent(loaded.pr!.title), {
+          timeout: 5_000,
+        });
+      await showsThePullRequest();
+
+      // Switched to the second account: the choice's reply is that account's read, as
+      // useSetPullRequestPreference writes it; the page's next reads are that account's too.
+      selected = "work";
+      act(() => {
+        client.setQueryData(["pr-page-github-info", "conv_1"], answerFor(selected));
+      });
+      const picker = await screen.findByRole(
+        "combobox",
+        { name: "GitHub account" },
+        { timeout: 5_000 },
+      );
+      expect(document.body).not.toHaveTextContent(loaded.pr!.title);
+      expect(document.body).toHaveTextContent("Or pick another account.");
+
+      fireEvent.click(picker);
+      fireEvent.click(await screen.findByRole("option", { name: /^personal/ }));
+      await showsThePullRequest();
+      expect(selected).toBe("personal");
+    },
+    20_000,
+  );
+});
+
 describe("switching the merge account from a PR still loading its own read", () => {
   it("keeps the switched account after the dialog reopens", async () => {
     state.realPrHooks = true;
