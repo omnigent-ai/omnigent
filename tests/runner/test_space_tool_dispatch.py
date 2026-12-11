@@ -287,9 +287,35 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
     assert got["permissions"]["manage"] is True
 
 
+async def _shown_beside(server: httpx.AsyncClient, space_id: str) -> tuple[list[str], str | None]:
+    """The sessions that show the space, and the session its actions reach."""
+    shown = []
+    for session in (SESSION, OTHER_SESSION):
+        items = (await server.get(f"/v1/spaces/sessions/{session}")).json()["items"]
+        if space_id in [item["id"] for item in items]:
+            shown.append(session)
+    return shown, (await server.get(f"/v1/spaces/{space_id}/session")).json()["session_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", ["omitted", None])
+async def test_a_new_space_is_this_sessions_space_unless_the_call_names_another(
+    server: httpx.AsyncClient, session_id: str | None
+) -> None:
+    # Models that fill every optional field send null for one they mean to leave out.
+    args = {} if session_id == "omitted" else {"session_id": session_id}
+    created = await _call(server, "sys_space_create", name="Board", **args)
+    assert created["shown_in_session"] == SESSION
+    assert await _shown_beside(server, created["id"]) == ([SESSION], SESSION)
+
+    there = await _call(server, "sys_space_create", name="Board", session_id=OTHER_SESSION)
+    assert there["shown_in_session"] == OTHER_SESSION
+    assert await _shown_beside(server, there["id"]) == ([OTHER_SESSION], OTHER_SESSION)
+
+
 @pytest.mark.asyncio
 async def test_record_calls_follow_a_publish_made_meanwhile(server: httpx.AsyncClient) -> None:
-    space_id = (await _call(server, "sys_space_create", name="Board", session_id=None))["id"]
+    space_id = (await _call(server, "sys_space_create", name="Board"))["id"]
     revisions = []
     for html in ("<main>1</main>", "<main>2</main>"):
         revisions.append(
