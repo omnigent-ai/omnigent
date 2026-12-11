@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.native.permission_modes import (
@@ -121,6 +121,64 @@ def permission_mode_launch_options(
     if harness == "codex-native" and permission_mode == "bypass":
         labels[CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
     return list(args) or None, labels
+
+
+async def role_source_launch_options(
+    source: Conversation,
+    agent: Any,
+    permission_mode: str | None,
+    agent_cache: Any,
+    *,
+    harness_override: str | None = None,
+    preserve_source_permissions: bool = False,
+) -> tuple[list[str] | None, dict[str, str]] | None:
+    """Validate role-derived scheduled copies before persistence or dispatch.
+
+    Source snapshots retain validated stored arguments; runs use the task mode.
+    """
+    from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
+    from omnigent.factory.role_launch import (
+        require_role_labels,
+        role_permission_args,
+        role_relaunch_args,
+        role_requires_approval,
+    )
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    if not role_requires_approval(source.labels):
+        return None
+    require_role_labels(source.labels)
+    if agent is None:
+        raise OmnigentError("The role's automation agent is missing", code=ErrorCode.INVALID_INPUT)
+    await asyncio.to_thread(
+        require_cached_agent_keeps_approval,
+        agent_cache,
+        agent,
+        "This role's automation",
+        harness_override=harness_override,
+    )
+    harness = (
+        canonicalize_harness(harness_override) or harness_override
+        if harness_override
+        else await scheduled_agent_harness(agent, agent_cache)
+    )
+    if harness is None:
+        raise OmnigentError(
+            "Cannot resolve the role's automation harness", code=ErrorCode.INVALID_INPUT
+        )
+    args = (
+        role_relaunch_args(harness, source.labels, source.terminal_launch_args)
+        if preserve_source_permissions
+        else role_permission_args(harness, permission_mode)
+    )
+    labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
+    label = _REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness)
+    if label is not None:
+        for mode, canonical in PERMISSION_LAUNCH_ARGS.get(harness, {}).items():
+            if canonical == args:
+                labels[label] = mode
+                break
+    return args, labels
 
 
 def launch_args_contain(args: Sequence[str], needle: Sequence[str]) -> bool:
@@ -337,6 +395,33 @@ def _is_automation_run_session(
     return bool(scheduled_task_store.has_active_run(task.id, source_session_id))
 
 
+async def automation_running_in(
+    scheduled_task_store: Any,
+    scheduled_task_id: str | None,
+    *,
+    source_session_id: str | None,
+    user_id: str | None,
+) -> ScheduledTask | None:
+    """The automation whose run is *source_session_id*, for a session that run creates.
+
+    ``None`` when the creator is not one of the automation's runs (a fork keeps the
+    origin label but not the run), or the automation is deleted or another user's.
+    """
+    if scheduled_task_store is None or not scheduled_task_id:
+        return None
+    task = await asyncio.to_thread(scheduled_task_store.get, scheduled_task_id)
+    # ``get`` still returns soft-deleted rows, and deleting a task doesn't stop its run.
+    if task is None or task.state == "deleted":
+        return None
+    if (task.user_id or RESERVED_USER_LOCAL) != (user_id or RESERVED_USER_LOCAL):
+        return None
+    if not await asyncio.to_thread(
+        _is_automation_run_session, scheduled_task_store, task, source_session_id
+    ):
+        return None
+    return task
+
+
 async def automation_session_launch_options(
     scheduled_task_store: Any,
     scheduled_task_id: str | None,
@@ -352,17 +437,15 @@ async def automation_session_launch_options(
     is deleted, has no mode or belongs to another user, or the new session's harness
     has no such mode.
     """
-    if scheduled_task_store is None or not scheduled_task_id or harness is None:
+    if harness is None:
         return None
-    task = await asyncio.to_thread(scheduled_task_store.get, scheduled_task_id)
-    # ``get`` still returns soft-deleted rows, and deleting a task doesn't stop its run.
-    if task is None or task.state == "deleted" or task.permission_mode is None:
-        return None
-    if (task.user_id or RESERVED_USER_LOCAL) != (user_id or RESERVED_USER_LOCAL):
-        return None
-    if not await asyncio.to_thread(
-        _is_automation_run_session, scheduled_task_store, task, source_session_id
-    ):
+    task = await automation_running_in(
+        scheduled_task_store,
+        scheduled_task_id,
+        source_session_id=source_session_id,
+        user_id=user_id,
+    )
+    if task is None or task.permission_mode is None:
         return None
     harness = canonicalize_harness(harness) or harness
     options = permission_mode_launch_options(harness, task.permission_mode)

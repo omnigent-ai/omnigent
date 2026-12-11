@@ -42,6 +42,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
     SysSessionCloseTool,
+    SysSessionCompactTool,
     SysSessionCreateTool,
     SysSessionGetHistoryTool,
     SysSessionGetInfoTool,
@@ -372,13 +373,18 @@ class ToolManager:
         Registers ``read_skill_file`` only when at least one skill
         has bundled resource files.
         """
+        from omnigent.spec.skill_sources import framework_skills
+
+        # The same registry the runner's execution uses, so a framework skill with
+        # references (e.g. space) gets its reader advertised and granted.
         load_tool = LoadSkillTool(
             self._spec.skills,
             agent_root=self._workdir,
             skills_filter=self._spec.skills_filter,
+            fallback_skills=framework_skills(self._spec),
         )
         self._tools[load_tool.name()] = load_tool
-        # Combine bundled + discovered skills for resource check.
+        # Combine bundled, discovered and framework skills for the resource check.
         all_skills = load_tool.skills
         if any_skill_has_resources(all_skills):
             read_tool = ReadSkillFileTool(all_skills)
@@ -576,6 +582,7 @@ class ToolManager:
         """Register framework-owned tools for the current session."""
         from omnigent.tools.builtins.ui import UiOpenFileTool
 
+        self._tools[SysSessionCompactTool.name()] = SysSessionCompactTool()
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
         self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
 

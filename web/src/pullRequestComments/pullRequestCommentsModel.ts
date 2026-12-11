@@ -22,9 +22,9 @@ export interface CommentFilter {
 export type CommentsSort = "oldest" | "newest" | "file";
 export const COMMENTS_SORT_IDS: readonly CommentsSort[] = ["oldest", "newest", "file"];
 export const COMMENTS_SORTS: readonly { id: CommentsSort; title: string }[] = [
-  { id: "newest", title: "Newest First" },
-  { id: "oldest", title: "Oldest First" },
-  { id: "file", title: "By File" },
+  { id: "newest", title: "Newest first" },
+  { id: "oldest", title: "Oldest first" },
+  { id: "file", title: "By file" },
 ];
 
 const STATE_TITLES: Record<string, string> = { current: "Current", outdated: "Outdated" };
@@ -183,7 +183,7 @@ function threadLine(thread: ReviewThread): number {
 
 /**
  * Top-level entries in `sort`'s order; a thread's replies keep reading order inside it.
- * Drafts are the newest: first in Newest First, last in Oldest First. Undated entries
+ * Drafts are the newest: first in Newest first, last in Oldest first. Undated entries
  * follow the dated ones either way; equal times keep the loaded order.
  */
 export function sortItems<Item extends SortableItem>(

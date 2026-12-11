@@ -159,7 +159,7 @@ export function autoMergeRefusedBy(
 }
 
 /**
- * A list row's Enable Auto-merge…: reads this Mac's merge options for the PR first, then asks
+ * A list row's Enable auto-merge…: reads this Mac's merge options for the PR first, then asks
  * with them, or says why it can't be turned on, sending nothing.
  */
 export function RowEnableAutoMergeDialog({
@@ -216,7 +216,7 @@ export function RowEnableAutoMergeDialog({
         <DialogFooter>
           {options.isError && (
             <Button variant="outline" onClick={() => void options.refetch()}>
-              Try Again
+              Try again
             </Button>
           )}
           <Button ref={closeRef} variant={refused ? "default" : "outline"} onClick={onCancel}>

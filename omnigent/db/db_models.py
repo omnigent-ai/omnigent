@@ -34,7 +34,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
-from omnigent.db.envelope import EnvelopedJSON, EnvelopedText
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopedJSON, EnvelopedText
 from omnigent.entities.comment import COMMENT_ANCHOR_MAX_STORED_BYTES
 from omnigent.util.uuid import InvalidUuidError as InvalidUuidError
 from omnigent.util.uuid import normalize_uuid as normalize_uuid
@@ -50,6 +50,10 @@ if TYPE_CHECKING:
 # but MySQL cannot index a BLOB without a key-prefix length, so use fixed-length
 # BINARY(32) there — an exact fit for the digest and fully indexable.
 _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
+
+# MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
+# compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
+_MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
 
 
 class Uuid16(TypeDecorator[str]):
@@ -195,6 +199,16 @@ class SqlAgent(OmnigentBase):
         for template agents, single-user mode, and rows created before this
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
+    :param project_id: The project a project-scoped agent belongs to, or
+        ``None`` for a personal or server agent. Only Factory code uses it, and
+        some databases don't have the column yet, so ordinary agent queries
+        must never name it. The column is deferred: agent reads don't select
+        it, Factory code loads it with ``undefer``, and reading it without
+        loading it raises an error instead of running another query. It has no
+        default, and ``evaluates_none()`` leaves it out of an INSERT when it
+        isn't set; otherwise SQLAlchemy writes an explicit NULL for every
+        nullable column without a default. Setting it, even to ``None``, still
+        writes it.
     """
 
     __tablename__ = "agents"
@@ -216,12 +230,18 @@ class SqlAgent(OmnigentBase):
     # AGENT_KIND: server=1, user=2). The store converts to/from the
     # string name at the row↔entity boundary.
     kind: Mapped[int] = mapped_column(SmallInteger)
-    description: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    description: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
     updated_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Owner of a user agent (the creating user). Gates agent-code mutation to
     # the owner; NULL for server agents and pre-migration rows (an unowned
     # user agent is admin-only).
     created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The project a project-scoped agent belongs to; NULL for a personal or server
+    # agent. Relates to ``projects.id`` with no database foreign key. Ordinary
+    # agent queries never name it; see the class docstring.
+    project_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         CheckConstraint("kind IN (1, 2)", name="ck_agents_kind"),
@@ -241,6 +261,17 @@ class SqlAgent(OmnigentBase):
             "workspace_id",
             "kind",
             "created_by",
+            "created_at",
+            "id",
+        ),
+        # One owner's agents split by project, each newest first: personal agents
+        # (``project_id IS NULL``) and one project's agents.
+        Index(
+            "ix_agents_owner_project_created",
+            "workspace_id",
+            "kind",
+            "created_by",
+            "project_id",
             "created_at",
             "id",
         ),
@@ -632,10 +663,6 @@ class SqlSessionPermission(OmnigentBase):
 MAX_STORED_VALUE_BYTES = 16 * 1024 - 1
 WORKFLOW_DESCRIPTION_MAX_STORED_BYTES = 2000
 
-# MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
-# compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
-_MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
-
 
 def _on_sqlite_family(
     ddl: BaseDDLElement,
@@ -898,6 +925,13 @@ class SqlConversationMetadata(OmnigentBase):
             "id",
         ),
         Index("ix_conversation_metadata_family_id", "workspace_id", "family_id", "id"),
+        # Session import dedupes against a prior import or native run of one session.
+        Index(
+            "ix_conversation_metadata_external_session_id",
+            "workspace_id",
+            "external_session_id",
+            "id",
+        ),
     )
 
 
@@ -1019,20 +1053,27 @@ class SqlProjectTicket(OmnigentBase):
     project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     title: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_TICKET_TITLE_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(PROJECT_TICKET_TITLE_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     description: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     stage_id: Mapped[str] = mapped_column(String(64), nullable=False)
     labels: Mapped[list[dict[str, str]]] = mapped_column(
-        "tags", EnvelopedJSON(PROJECT_TICKET_LABELS_MAX_STORED_BYTES), nullable=False
+        "tags",
+        EnvelopedJSON(PROJECT_TICKET_LABELS_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     related_ids: Mapped[bytes | None] = mapped_column(
         BoundedBinary(PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES), nullable=True
     )
     latest_update: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(
+            PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
     )
     # Who asked for the work: a user ID, or another requester reference.
     requested_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -1042,10 +1083,30 @@ class SqlProjectTicket(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
+    # Owner is independent of requester; the remaining filter columns are derived on writes.
+    # Owner ids compare exactly on MySQL too. Its default collation ignores case
+    # and accents, so one owner filter or lane could match several people.
+    owner_id: Mapped[str | None] = mapped_column(
+        # with_variant drops the evaluates_none flag, so set the flag last.
+        String(256)
+        .with_variant(MySQLVarchar(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql")
+        .evaluates_none(),
+        nullable=True,
+    )
+    assignee_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    kind: Mapped[str | None] = mapped_column(
+        String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+    number: Mapped[int | None] = mapped_column(
+        BigInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
+
     __table_args__ = (
         *sqlite_value_checks(
             "project_tickets",
-            text_chars={"stage_id": 64, "requested_by": 256},
+            text_chars={"stage_id": 64, "requested_by": 256, "owner_id": 256, "kind": 64},
             binary_bytes={
                 "title": PROJECT_TICKET_TITLE_MAX_STORED_BYTES,
                 "description": PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES,
@@ -1053,7 +1114,7 @@ class SqlProjectTicket(OmnigentBase):
                 "related_ids": PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES,
                 "latest_update": PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES,
             },
-            uuids=("project_id", "id"),
+            uuids=("project_id", "id", "assignee_id"),
             integers=(
                 "workspace_id",
                 "comment_count",
@@ -1073,15 +1134,61 @@ class SqlProjectTicket(OmnigentBase):
             "created_at",
             "id",
         ),
+        Index(
+            "ix_project_tickets_owner",
+            "workspace_id",
+            "project_id",
+            "owner_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_assignee",
+            "workspace_id",
+            "project_id",
+            "assignee_id",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_project_tickets_kind",
+            "workspace_id",
+            "project_id",
+            "kind",
+            "stage_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "uq_project_tickets_number",
+            "workspace_id",
+            "project_id",
+            "number",
+            unique=True,
+        ),
     )
+
+
+class SqlProjectTicketCounter(OmnigentBase):
+    """The last committed ticket number allocated within one project."""
+
+    __tablename__ = "project_ticket_counters"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    last_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
 class SqlProjectTicketEvent(OmnigentBase):
     """
     SQLAlchemy model for the ``project_ticket_events`` table.
 
-    One entry in a ticket's append-only activity. Only ``notification_state``
-    changes after insert, as the delivery worker hands the event to its readers.
+    One entry in a ticket's activity. Its content is immutable; the delivery worker
+    updates ``notification_state`` and the payload's reserved delivery metadata.
 
     :param position: The event's order within its ticket, from 0.
     :param kind: Event kind code, owned by the ticket store.
@@ -1107,7 +1214,10 @@ class SqlProjectTicketEvent(OmnigentBase):
     session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     payload: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(
+            PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -1173,16 +1283,29 @@ class SqlProjectTicketSession(OmnigentBase):
     ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     involvement: Mapped[str | None] = mapped_column(
-        EnvelopedText(PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES), nullable=True
+        EnvelopedText(
+            PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=True,
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    __table_args__ = sqlite_value_checks(
-        "project_ticket_sessions",
-        binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
-        uuids=("project_id", "ticket_id", "session_id"),
-        integers=("workspace_id", "created_at"),
+    __table_args__ = (
+        Index(
+            "ix_project_ticket_sessions_created",
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "created_at",
+            "session_id",
+        ),
+        *sqlite_value_checks(
+            "project_ticket_sessions",
+            binary_bytes={"involvement": PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES},
+            uuids=("project_id", "ticket_id", "session_id"),
+            integers=("workspace_id", "created_at"),
+        ),
     )
 
 
@@ -1199,6 +1322,7 @@ class SqlProjectIdentity(OmnigentBase):
     :param session_overrides: Sparse JSON overlay on ``projects.config`` for this
         role's sessions, using that column's key vocabulary, or NULL to inherit
         every project default. Read and written whole, never filtered in SQL.
+    :param agent_id: The agent definition the role runs, or NULL for the project default.
     :param active_session_id: The one session currently working as this role, or NULL.
     :param created_by_session_id: The agent session that created the role, or NULL
         for one the owner made, which agents may not edit.
@@ -1213,10 +1337,14 @@ class SqlProjectIdentity(OmnigentBase):
     project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     name: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_IDENTITY_NAME_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(PROJECT_IDENTITY_NAME_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     instructions: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(
+            PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
     )
     session_overrides: Mapped[str | None] = mapped_column(
         CompressedText(
@@ -1231,6 +1359,8 @@ class SqlProjectIdentity(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
+    agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+
     __table_args__ = (
         *sqlite_value_checks(
             "project_identities",
@@ -1239,7 +1369,7 @@ class SqlProjectIdentity(OmnigentBase):
                 "instructions": PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES,
                 "session_overrides": PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES,
             },
-            uuids=("project_id", "id", "active_session_id", "created_by_session_id"),
+            uuids=("project_id", "id", "active_session_id", "created_by_session_id", "agent_id"),
             integers=("workspace_id", "created_at", "updated_at"),
         ),
         # A project's roles in creation order.
@@ -1538,11 +1668,10 @@ class SqlConversationLabel(ConversationBase):
         regardless of what the YAML author wrote — the parser
         coerces scalar / list values during spec load
         (POLICIES.md §14).
-    :param updated_at: Unix epoch seconds of the last write.
-        Single timestamp for each row; on UPSERT the row's
-        timestamp is refreshed even when the value is
-        unchanged (matches omnigent parity and keeps
-        debugging timelines accurate).
+    :param updated_at: Unix epoch seconds of the last value change.
+        A label set to its current value is not rewritten, except keys
+        whose timestamp readers treat as an event time (see
+        ``_label_stamp_is_read`` in the conversation store).
     """
 
     __tablename__ = "conversation_labels"
@@ -2570,7 +2699,7 @@ class SqlWorkflowShare(OmnigentBase):
 
 
 # Largest stored (compressed) value for a new column, per the database guide.
-_INBOX_MAX_STORED_BYTES = 16_383
+INBOX_MAX_STORED_BYTES = 16_383
 
 
 class SqlInboxItem(OmnigentBase):
@@ -2604,12 +2733,12 @@ class SqlInboxItem(OmnigentBase):
     # envelope: {"kind", "title", "body_md", "links", "actions", "topic",
     # "primary_link", "media"}. Always read and written together.
     content: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(max_stored_bytes=_INBOX_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(max_stored_bytes=INBOX_MAX_STORED_BYTES), nullable=False
     )
     # How the owner answered, in its own envelope since it is written alone:
     # {"reason", "action", "text"}. NULL until the owner answers.
     resolution: Mapped[dict[str, Any] | None] = mapped_column(
-        EnvelopedJSON(max_stored_bytes=_INBOX_MAX_STORED_BYTES), nullable=True
+        EnvelopedJSON(max_stored_bytes=INBOX_MAX_STORED_BYTES), nullable=True
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

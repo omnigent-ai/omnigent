@@ -358,9 +358,12 @@ button.chip:hover { background: var(--line); }
 .track-dot[data-s='blocked'] { background: var(--blocked); }
 .track-dot[data-s='na'] { background: none; border: 1.5px dashed var(--line); width: 8px; height: 8px; }
 .track-stage[data-empty='true'] .track-dots::before { content: ''; display: block; width: 100%; height: 0; border-top: 1.5px dashed var(--line); }
+.track-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 6px; padding: 0; list-style: none; font-size: 11px; color: var(--muted); }
+.track-legend li { display: flex; align-items: center; gap: 5px; }
 @keyframes now { 50% { box-shadow: 0 0 0 4px var(--state-soft, var(--active-soft)); } }
 .task-sessions { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
 .task-sessions .session-link { font-weight: 500; font-size: 13px; }
+.task-session { display: inline-flex; align-items: center; gap: 8px; }
 .others { margin-top: 16px; }
 .others summary { cursor: pointer; color: var(--muted); font-size: 13px; }
 .others-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
@@ -496,7 +499,7 @@ ${SPACE_KIT_HELPERS}
     finished_unreported: 'Stopped before it reported',
     interrupted: 'Stopped before it finished',
   };
-  var LIVE_TEXT = { running: 'Running', needs_input: 'Needs your input', waiting: 'Waiting', failed: 'Failed', idle: 'Idle', done: 'Finished', unchecked: 'Not checked yet' };
+  var LIVE_TEXT = { running: 'Running', needs_input: 'Awaiting response', waiting: 'Waiting', failed: 'Failed', idle: 'Idle', done: 'Finished', unchecked: 'Not checked yet' };
   // Next up shows a step only when the session's estimate that the viewer clicks it reaches its
   // pattern's bar. A shown step nobody clicked or hid within IGNORED_MS counts as ignored.
   var DEFAULT_BAR = 0.7;
@@ -528,6 +531,7 @@ ${SPACE_KIT_HELPERS}
   var runDocs = dict();
   var dismissedDocs = dict();
   var actionItems = [];
+  var actionsKnown = true;
   var seen = {};
   // Next steps that finished while this page watched, by step ID: they show as done for a moment
   // in Next up, then stay under Done recently.
@@ -542,7 +546,18 @@ ${SPACE_KIT_HELPERS}
   // stopped, so a long list is covered over several polls. seen holds the walk in
   // progress, last the previous complete walk; a session in neither is not checked yet.
   var LIVE_PAGES_PER_POLL = 3;
-  var live = { on: false, timer: null, seen: dict(), last: dict(), cursor: null, polling: false, error: '' };
+  // How often live status reads the sessions: sooner while a card shows Awaiting response, so an
+  // answer shows quickly. At 3 s and up to LIVE_PAGES_PER_POLL pages a read, that stays well
+  // under the 240 calls a minute the SDK allows a space.
+  var LIVE_POLL_MS = 20000;
+  var LIVE_POLL_WAITING_MS = 3000;
+  // Coalesces the reads an answer asks for, so a burst of report changes reads once.
+  var LIVE_SOON_MS = 100;
+  // pending: the sessions Omnigent can show an answer UI for, kept current while live status is
+  // on (null until it first reports); stopPending ends that. It only decides where Answer shows:
+  // a session's status always comes from the polls.
+  // soon: a read asked for after an answer (again, when it waits for the read in flight).
+  var live = { on: false, timer: null, soon: null, again: false, seen: dict(), last: dict(), cursor: null, polling: false, error: '', pending: null, stopPending: null };
   var renderQueued = false;
   var viewDirty = true;
   var previewSeeded = false;
@@ -820,9 +835,11 @@ ${SPACE_KIT_HELPERS}
 
   function onActions(snapshot) {
     if (snapshot.status === 'loading') return;
+    var wasUnknown = !actionsKnown;
+    actionsKnown = true;
     var items = snapshot.items || [];
     var key = items.map(function (item) { return [item.id, item.status, item.summary || ''].join(':'); }).join('|');
-    if (key === seen.actions) return;
+    if (key === seen.actions && !wasUnknown) return;
     seen.actions = key;
     actionItems = items;
     actionItems.forEach(function (item) {
@@ -881,15 +898,23 @@ ${SPACE_KIT_HELPERS}
     });
   }
 
+  function recordedStep(record) {
+    return { run: record.state, text: (record.state === 'done' ? 'Done' : 'Did not work') + (record.outcome ? ': ' + record.outcome : ''), session: record.session_id, again: true };
+  }
+
   // One state for a next step: sending, running, done, failed or idle, with its text.
   function stepState(step) {
     var pending = pendingSteps[step.id];
     var action = latestAction('do_next_step', step.id);
+    var record = runDocs[step.id] ? runDocs[step.id].value : null;
+    if (!actionsKnown) {
+      if (!pending && record && (record.state === 'done' || record.state === 'failed')) return recordedStep(record);
+      return { run: 'sending', text: 'Checking…', spin: true };
+    }
     // The ledger can report the action before request() resolves, so match either way round.
     if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id))) { delete pendingSteps[step.id]; pending = null; }
     if (pending && !pending.error && pending.starting && sessionStarting()) return { run: 'sending', text: STARTING_TEXT, spin: true };
     if (pending) return pending.error ? { run: 'failed', text: pending.error, retry: true } : { run: 'sending', text: pending.text, spin: !pending.starting, retry: pending.starting };
-    var record = runDocs[step.id] ? runDocs[step.id].value : null;
     if (isOpen(action)) {
       if (action.status === 'pending') return sessionStarting() ? { run: 'sending', text: STARTING_TEXT, spin: true } : { run: 'sending', text: STEP_TEXT.pending, retry: true };
       return { run: 'running', text: STEP_TEXT[action.status], spin: action.status !== 'needs_input', session: action.sessionId };
@@ -911,7 +936,7 @@ ${SPACE_KIT_HELPERS}
       return { run: 'running', text: 'Working on it…', spin: true, session: record.session_id };
     }
     if (record && (record.state === 'done' || record.state === 'failed')) {
-      return { run: record.state, text: (record.state === 'done' ? 'Done' : 'Did not work') + (record.outcome ? ': ' + record.outcome : ''), session: record.session_id, again: true };
+      return recordedStep(record);
     }
     if (action) {
       var ok = action.status === 'done';
@@ -989,14 +1014,18 @@ ${SPACE_KIT_HELPERS}
 
   function setLive(on) {
     live.on = on;
-    if (live.timer) { clearInterval(live.timer); live.timer = null; }
+    if (live.timer) { clearTimeout(live.timer); live.timer = null; }
+    if (live.soon) { clearTimeout(live.soon); live.soon = null; }
+    live.again = false;
     live.seen = dict();
     live.last = dict();
     live.cursor = null;
     live.walk = (live.walk || 0) + 1;
+    if (live.stopPending) { live.stopPending(); live.stopPending = null; }
+    live.pending = null;
     if (on) {
       pollLive();
-      live.timer = setInterval(pollLive, 20000);
+      watchPendingInput();
     }
     schedule();
   }
@@ -1008,9 +1037,11 @@ ${SPACE_KIT_HELPERS}
     (function read(cursor) {
       var params = { limit: 100 };
       if (cursor) params.after = cursor;
+      var at = Date.now();
       client.sessions.list(params).then(function (page) {
-        if (walk !== live.walk) { live.polling = false; return; }
-        var at = Date.now();
+        // Live status was turned off (and maybe on again) meanwhile: start this activation's own
+        // reads, which waited for this one.
+        if (walk !== live.walk) { live.polling = false; pollLive(); return; }
         ((page && page.items) || []).forEach(function (session) {
           if (session && typeof session.id === 'string') live.seen[session.id] = { session: session, at: at };
         });
@@ -1028,9 +1059,11 @@ ${SPACE_KIT_HELPERS}
         if (next && pages < LIVE_PAGES_PER_POLL) { read(next); return; }
         live.polling = false;
         schedule();
+        if (live.again) { live.again = false; pollFromStart(); return; }
+        nextLivePoll();
       }, function (error) {
         live.polling = false;
-        if (walk !== live.walk) return;
+        if (walk !== live.walk) { pollLive(); return; }
         live.error = error && error.code === 'PERMISSION_DENIED'
           ? 'Live status is off: this space was not allowed to see your sessions.'
           : 'Could not read live status: ' + message(error);
@@ -1038,6 +1071,46 @@ ${SPACE_KIT_HELPERS}
         notice(live.error, 'error');
       });
     })(live.cursor);
+  }
+  // The next read: sooner while any card shows Awaiting response.
+  function nextLivePoll() {
+    if (!live.on) return;
+    if (live.timer) clearTimeout(live.timer);
+    var waiting = Object.keys(sessionsById()).some(function (sessionId) { return liveState(sessionId) === 'needs_input'; });
+    live.timer = setTimeout(function () { live.timer = null; pollLive(); }, waiting ? LIVE_POLL_WAITING_MS : LIVE_POLL_MS);
+  }
+  // A read from the first page, not where the last walk stopped, so it reaches the session just
+  // answered.
+  function pollFromStart() {
+    live.cursor = null;
+    live.seen = dict();
+    pollLive();
+  }
+  // After an answer: one read soon, however many changes ask for it; after the read in flight.
+  function pollSoon() {
+    if (!live.on || live.soon) return;
+    live.soon = setTimeout(function () {
+      live.soon = null;
+      if (live.polling) { live.again = true; return; }
+      if (live.timer) { clearTimeout(live.timer); live.timer = null; }
+      pollFromStart();
+    }, LIVE_SOON_MS);
+  }
+  // Which sessions Omnigent can show an answer UI for, as it reports them the moment that changes.
+  function watchPendingInput() {
+    if (!client.sessions.onPendingInputChange) return;
+    live.stopPending = client.sessions.onPendingInputChange(function (items) {
+      var pending = dict();
+      (items || []).forEach(function (item) { if (item && typeof item.sessionId === 'string') pending[item.sessionId] = item; });
+      // A session that left the report may have been answered: read the sessions soon.
+      var left = Object.keys(live.pending || {}).some(function (sessionId) { return !owns(pending, sessionId); });
+      live.pending = pending;
+      schedule();
+      if (left) pollSoon();
+    }, function () {
+      // Without it there is no Answer; the polls still give each session's status. The handle
+      // stays, so turning live status off still removes the listener.
+    });
   }
   // What the live poll last saw of a session, with when, or null when it hasn't seen it.
   function liveSeen(sessionId) {
@@ -1177,7 +1250,7 @@ ${SPACE_KIT_HELPERS}
     var busy = isBusy(state);
     var failed = state.run === 'failed';
     return el('button', {
-      type: 'button', class: 'next-chip', 'data-omnigent-requires': 'action', 'data-run': state.run, disabled: !canAct || busy,
+      type: 'button', class: 'next-chip', 'data-omnigent-requires': 'action', 'data-run': state.run, disabled: !canAct || !actionsKnown || busy,
       title: state.run === 'idle' ? (step.kind === 'monitor' ? 'Ask your space session to check on this' : 'Ask your space session to do this') : state.text,
       'data-omnigent-ref': ref('steps/' + step.id), 'data-omnigent-label': step.label,
       on: { click: function () { requestStep(task, step); } },
@@ -1193,7 +1266,7 @@ ${SPACE_KIT_HELPERS}
     var state = stepState(step);
     var busy = isBusy(state);
     var main = el('button', {
-      type: 'button', class: 'step-main', 'data-omnigent-requires': 'action', disabled: !canAct || busy || state.run === 'failed',
+      type: 'button', class: 'step-main', 'data-omnigent-requires': 'action', disabled: !canAct || !actionsKnown || busy || state.run === 'failed',
       title: step.kind === 'monitor' ? 'Ask your space session to check on this' : 'Ask your space session to do this',
       on: { click: function () { requestStep(task, step); } },
     }, [kindIcon(step.kind), el('span', { class: 'step-label', text: step.label })]);
@@ -1210,7 +1283,7 @@ ${SPACE_KIT_HELPERS}
     if (state.run !== 'idle') {
       var line = [state.spin ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : null, el('span', { text: state.text })];
       if (state.session) line.push(el('button', { type: 'button', class: 'link-button', text: 'Open session', on: { click: function () { openSession(state.session); } } }));
-      if ((state.again || state.retry) && canAct) line.push(el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'action', text: state.retry ? 'Send again' : state.run === 'failed' ? 'Try again' : 'Do it again', on: { click: function () { requestStep(task, step); } } }));
+      if ((state.again || state.retry) && canAct) line.push(el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'action', disabled: !actionsKnown, text: state.retry ? 'Send again' : state.run === 'failed' ? 'Try again' : 'Do it again', on: { click: function () { requestStep(task, step); } } }));
       children.push(el('div', { class: 'step-run', 'aria-live': 'polite' }, line));
     }
     if (canWrite) {
@@ -1249,6 +1322,21 @@ ${SPACE_KIT_HELPERS}
     return el('div', { class: 'next-item', id: 'next-' + step.id, 'data-nudge': step.nudge || null, 'data-omnigent-ref': ref('steps/' + step.id), 'data-omnigent-label': step.label }, children);
   }
 
+  // Answer, for a session waiting for the viewer: Omnigent shows the session's own question or
+  // approval beside the button and takes the answer there. Empty when there's nothing to answer.
+  function answerButton(sessionId) {
+    // Only for a session Omnigent reports waiting: it shows the answer UI of those alone.
+    if (preview || !live.pending || !owns(live.pending, sessionId) || !client.sessions.showPendingInput) return document.createDocumentFragment();
+    return el('button', { type: 'button', class: 'link-button answer', 'data-answer-session': sessionId, text: 'Answer', on: { click: function (event) {
+      client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function (result) {
+        if (result && result.answered) pollSoon();
+        schedule();
+      }, function (error) {
+        notice('Could not show what it asks: ' + message(error), 'error');
+      });
+    } } });
+  }
+
   // A session worth watching: a link with its live status, its reason and its journal outcome.
   function sessionCard(session) {
     var state = liveState(session.id, session.status);
@@ -1266,6 +1354,7 @@ ${SPACE_KIT_HELPERS}
         el('span', { text: session.title || 'Untitled session' }),
       ]),
       meta.length ? el('div', { class: 'session-meta', text: meta.join(' · ') }) : null,
+      answerButton(session.id),
       session.outcome ? el('div', { class: 'session-meta', text: session.outcome }) : null,
       steps.length ? el('div', { class: 'steps-bar', 'aria-hidden': 'true' }, steps.map(function (step) { return el('i', { 'data-s': step.status, title: step.step + ': ' + step.status }); })) : null,
     ]);
@@ -1294,7 +1383,10 @@ ${SPACE_KIT_HELPERS}
     var watched = sessions.filter(function (session) { return session.why; });
     var quiet = sessions.filter(function (session) { return !session.why; });
     var box = document.createDocumentFragment();
-    if (quiet.length) box.appendChild(el('div', { class: 'task-sessions' }, quiet.map(sessionLink)));
+    // Every session that is not watched still gets Answer when Omnigent reports it waiting.
+    if (quiet.length) box.appendChild(el('div', { class: 'task-sessions' }, quiet.map(function (session) {
+      return el('span', { class: 'task-session' }, [sessionLink(session), answerButton(session.id)]);
+    })));
     if (watched.length) {
       box.appendChild(el('div', { class: 'block-label', text: 'Keep an eye on' }));
       box.appendChild(el('div', { class: 'watch' }, watched.map(sessionCard)));
@@ -1311,15 +1403,35 @@ ${SPACE_KIT_HELPERS}
     ]);
   }
 
+  // Overflow next steps (past Next up's five) and the note to restore hidden ones, empty when none.
+  function taskSteps(task) {
+    var steps = laterSteps(task);
+    var hidden = hiddenSteps(task);
+    var box = document.createDocumentFragment();
+    if (steps.length) {
+      box.appendChild(el('div', { class: 'block-label', text: 'Next steps' }));
+      box.appendChild(el('div', { class: 'steps' }, steps.map(function (step) { return stepCard(task, step); })));
+    }
+    if (hidden.length) {
+      box.appendChild(el('div', { class: 'dismissed-note' }, [
+        hidden.length === 1 ? 'You hid a next step here. ' : 'You hid some next steps here. ',
+        canWrite ? el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'write', text: 'Show again', on: { click: function () {
+          hidden.forEach(dismiss);
+        } } }) : null,
+      ]));
+    }
+    return box;
+  }
+
   var kit = {
     el: el, svg: svg, keyed: keyed, ago: ago, hash: hash, wrap: wrap, plain: plain, cite: cite,
     stateColor: stateColor, stateSoft: stateSoft, stateLabel: stateLabel, stateOrder: STATE_ORDER,
     stages: STAGES.slice(), stageLabel: stageLabel, trackOf: trackOf, currentStep: currentStep, track: trackEl,
-    taskChips: taskChips, taskSessions: taskSessions, sessionsOf: sessionsOf, sessionLink: sessionLink, dependents: dependents,
+    taskChips: taskChips, taskSessions: taskSessions, taskSteps: taskSteps, sessionsOf: sessionsOf, sessionLink: sessionLink, dependents: dependents,
     openSteps: openSteps, laterSteps: laterSteps, sure: sure, patternOf: patternOf, hitRatio: hitRatio,
     ordered: ordered, stepState: stepState, requestStep: requestStep,
     stepButton: stepButton, stepCard: stepCard, sessionCard: sessionCard, sessionTitle: sessionTitle,
-    openSession: openSession, liveState: liveState, ref: ref, rerender: function () { schedule(); },
+    openSession: openSession, liveState: liveState, answerButton: answerButton, ref: ref, rerender: function () { schedule(); },
     calm: calm, canAct: false, canWrite: false, preview: false,
   };
   function syncKit() { kit.canAct = canAct; kit.canWrite = canWrite; kit.preview = preview; }
@@ -1329,8 +1441,6 @@ ${SPACE_KIT_HELPERS}
   // One task: what it is, where it stands on its track, what it waits on, its sessions, and its
   // next steps that Next up does not already show.
   function taskRow(task) {
-    var steps = laterSteps(task);
-    var hidden = hiddenSteps(task);
     var now = currentStep(task);
     var held = heldSteps(task);
     var where = task.state === 'done' || task.stage === 'done' ? 'Shipped' : now ? stageLabel(now.stage) + ': ' : stageLabel(task.stage);
@@ -1346,14 +1456,7 @@ ${SPACE_KIT_HELPERS}
       taskChips(task),
       taskSessions(task),
       held.length ? el('div', { class: 'held' }, held.map(heldNote)) : null,
-      steps.length ? el('div', { class: 'block-label', text: 'Next steps' }) : null,
-      steps.length ? el('div', { class: 'steps' }, steps.map(function (step) { return stepCard(task, step); })) : null,
-      hidden.length ? el('div', { class: 'dismissed-note' }, [
-        hidden.length === 1 ? 'You hid a next step here. ' : 'You hid some next steps here. ',
-        canWrite ? el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'write', text: 'Show again', on: { click: function () {
-          hidden.forEach(dismiss);
-        } } }) : null,
-      ]) : null,
+      taskSteps(task),
     ]);
   }
 
@@ -1394,6 +1497,10 @@ ${SPACE_KIT_HELPERS}
     $('guide').open = $('guide').open || empty;
     if (!viewDirty) return;
     viewDirty = false;
+    var focused = document.activeElement;
+    var focusSession = document.hasFocus() && focused && focused.getAttribute('data-answer-session');
+    var focusScope = focusSession && focused.closest('[id]');
+    var focusScopeId = focusScope && focusScope.id;
     renderLook(value);
     if (!value) { drawView(); return; }
     $('nothing').hidden = openTasks().length > 0;
@@ -1403,6 +1510,13 @@ ${SPACE_KIT_HELPERS}
     renderShipped();
     renderOthers();
     renderLearned();
+    if (focusScopeId && !focused.isConnected && document.activeElement === document.body) {
+      var scope = $(focusScopeId);
+      var replacement = scope && Array.prototype.find.call(scope.querySelectorAll('[data-answer-session]'), function (button) {
+        return button.getAttribute('data-answer-session') === focusSession;
+      });
+      if (replacement) replacement.focus({ preventScroll: true });
+    }
   }
 
   // Shipped work, kept by the kit so a design can't drop it: the viewer sees that a change they
@@ -1428,7 +1542,7 @@ ${SPACE_KIT_HELPERS}
     $('others').hidden = list.length === 0;
     $('others-count').textContent = list.length === 1 ? '1 other session' : list.length + ' other sessions';
     $('others-list').replaceChildren.apply($('others-list'), list.map(function (session) {
-      return el('li', {}, [sessionLink(session), session.other ? el('span', { class: 'session-meta', text: plain(session.other) }) : null]);
+      return el('li', {}, [sessionLink(session), answerButton(session.id), session.other ? el('span', { class: 'session-meta', text: plain(session.other) }) : null]);
     }));
   }
 
@@ -1470,9 +1584,9 @@ ${SPACE_KIT_HELPERS}
     var written = working && value && !value.example && !isNaN(requested) && Date.parse(value.scanned_at) >= requested;
     [$('scan'), $('scan-empty')].forEach(function (button) {
       var scanStarting = undelivered && sessionStarting();
-      button.disabled = !canAct || (open && !undelivered) || scanStarting;
-      button.toggleAttribute('aria-busy', scanStarting);
-      button.textContent = open ? 'Scanning…' : scanStarting ? STARTING_TEXT : undelivered ? 'Create my space session' : button.id === 'scan' ? 'Rescan' : 'Scan my recent work';
+      button.disabled = !canAct || !actionsKnown || (open && !undelivered) || scanStarting;
+      button.toggleAttribute('aria-busy', !actionsKnown || scanStarting);
+      button.textContent = !actionsKnown ? 'Checking…' : open ? 'Scanning…' : scanStarting ? STARTING_TEXT : undelivered ? 'Create my space session' : button.id === 'scan' ? 'Rescan' : 'Scan my recent work';
     });
     // The first scan also designs the page: once its records are written and until a layout
     // exists, a running scan is designing.
@@ -1699,6 +1813,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load your work: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!radarLoaded && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var current = (snapshot.items || []).filter(function (doc) { return doc.id === 'current'; })[0] || null;
     var key = stamp(current ? [current] : []);
     if (radarLoaded && key === seen.radar) return;
@@ -1707,7 +1823,8 @@ ${SPACE_KIT_HELPERS}
     radarLoaded = true;
     if (preview && !radarDoc && !previewSeeded && snapshot.status === 'live') seedPreview();
     var value = radar();
-    if (value && !$('window').dataset.touched) $('window').value = String([1, 3, 7, 14].indexOf(value.window_days) !== -1 ? value.window_days : 3);
+    // Show the radar's own range when the select offers it; otherwise fall back to the default.
+    if (value && !$('window').dataset.touched) { var days = String(value.window_days); $('window').value = Array.prototype.some.call($('window').options, function (option) { return option.value === days; }) ? days : '3'; }
     schedule();
   }
   function onLayout(snapshot) {
@@ -1801,7 +1918,10 @@ ${SPACE_KIT_HELPERS}
       watchEveryPage(stepRuns, onRuns, { intervalMs: 4000, limit: 100, walkEveryMs: RADAR_WALK_EVERY_MS });
       watchEveryPage(dismissed, onDismissed, { intervalMs: 8000, limit: 100, walkEveryMs: RADAR_WALK_EVERY_MS, walkDelayMs: RADAR_WALK_EVERY_MS / 2 });
       patternsCollection.watch(onPatterns, { intervalMs: 8000, limit: 5 });
-      if (canAct && typeof client.agent.watch === 'function') client.agent.watch(onActions, { intervalMs: 3000 });
+      if (canAct && typeof client.agent.watch === 'function') {
+        actionsKnown = false;
+        client.agent.watch(onActions, { intervalMs: 3000 });
+      }
       schedule();
     }, function (error) {
       $('loading').hidden = true;
@@ -1852,6 +1972,7 @@ const KIT_BODY = `
           <option value="3" selected>3 days</option>
           <option value="7">7 days</option>
           <option value="14">14 days</option>
+          <option value="30">30 days</option>
         </select>
       </label>
       <button type="button" id="scan" class="primary" data-omnigent-requires="action" hidden>Rescan</button>
@@ -1888,6 +2009,13 @@ const KIT_BODY = `
       <div id="why-hidden" class="why-hidden" hidden></div>
       <p id="next-empty" class="next-empty" hidden>Nothing needs you right now. Next up shows a step only when your past work says it is due and you will want it.</p>
     </section>
+    <ul id="track-legend" class="track-legend" aria-label="What the dots on each track mean">
+      <li><i class="track-dot" data-s="done" aria-hidden="true"></i>Done</li>
+      <li><i class="track-dot" data-s="current" aria-hidden="true"></i>Now</li>
+      <li><i class="track-dot" data-s="blocked" aria-hidden="true"></i>Blocked</li>
+      <li><i class="track-dot" data-s="todo" aria-hidden="true"></i>To do</li>
+      <li><i class="track-dot" data-s="na" aria-hidden="true"></i>Not needed</li>
+    </ul>
     <div id="view" class="view"></div>
     <section id="shipped" class="shipped" hidden>
       <h2>Shipped recently</h2>
@@ -1967,10 +2095,14 @@ status done, current, blocked, todo or na), currentStep(task) the step it is at,
 stageLabel(stage) a stage's name; taskChips(task) is one element with its links and what it
 waits on or blocks; taskSessions(task) is one element with its sessions, sessionsOf(task) the
 same sessions as data, and sessionLink(session) a short link with live status;
+taskSteps(task) is one element with overflow next steps (past Next up) and the Show again control
+for hidden steps;
 dependents(task) are the tasks waiting on it; stepButton(task, step) is a next step that runs
 and shows its progress; stepCard(task, step) adds its reason, evidence and a way to hide it;
-sessionCard(session) is a session with its live status and journal outcome; liveState(id,
-saved) is a session's state, unchecked until live status has read it; openSession(id);
+sessionCard(session) is a session with its live status and journal outcome, with Answer while
+it waits for the viewer; liveState(id, saved) is a session's state, unchecked until live status
+has read it; answerButton(id) is Answer for a session waiting for the viewer (Omnigent shows
+the session's own question or approval beside it), empty otherwise; openSession(id);
 openSteps(task) are the steps sure enough to show (confidence at or above their pattern's bar)
 that the viewer has not hidden; laterSteps(task) are those Next up does not show already: draw
 only these as buttons; sure(step); patternOf(step) is its pattern or null; ordered(tasks) puts
@@ -1991,9 +2123,109 @@ Next up, shipped work, the other sessions, Done recently, the scan status, Resca
 and the guide are the kit's: do not draw them again.
 -->`;
 
-const PLAIN_VIEW = `${WHERE_WAS_I_VIEW_START}
-<style id="radar-view-style"></style>
-<script id="radar-view">Radar.view(Radar.plainView);</script>
+// The default look: every open change on one shared timeline, each at its current step. A change
+// whose step the timeline has no row for goes on the first step of its stage, so none drops off.
+// The kit falls back to its plain view if this throws.
+const DEFAULT_VIEW = `${WHERE_WAS_I_VIEW_START}
+<style id="radar-view-style">
+.tl{position:relative;padding:4px 0 4px 0;overflow-wrap:anywhere}
+.tl-stage{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:12px 0 4px;padding-left:22px}
+.tl-row{display:grid;grid-template-columns:22px minmax(0,1fr);min-height:26px}
+.tl-rail{position:relative}
+.tl-rail:before{content:"";position:absolute;left:9px;top:0;bottom:0;width:2px;background:var(--line)}
+.tl-rail i{position:absolute;left:5px;top:8px;width:10px;height:10px;border-radius:50%;background:var(--surface);border:2px solid var(--line)}
+.tl-row.has .tl-rail i{border-color:var(--accent);background:var(--accent)}
+.tl-body{min-width:0}
+.tl-label{font-size:12px;color:var(--muted);padding:5px 0 3px}
+.tl-row.has .tl-label{color:var(--text);font-weight:600}
+.tl-chips{display:flex;flex-direction:column;gap:6px;padding:2px 0 6px;min-width:0}
+.tl-item{min-width:0}
+.tl-item[data-focused='true'] .tl-chip{box-shadow:0 0 0 2px var(--accent)}
+.tl-item .chips{margin-top:4px;padding-left:10px}
+.tl-chip{display:block;width:100%;min-width:0;text-align:left;border:1px solid var(--line);border-left-width:4px;border-radius:6px;padding:5px 8px;background:var(--surface);color:var(--text);cursor:pointer}
+.tl-chip:hover:not([aria-disabled="true"]){border-color:var(--accent)}
+.tl-chip[aria-disabled="true"]{cursor:default}
+.tl-chip b{display:block;font-size:12.5px;color:var(--text)}
+.tl-chip span{display:block;font-size:11.5px;color:var(--muted);margin-top:1px}
+.tl-chip em{font-style:normal;font-size:10.5px;font-weight:600}
+.tl-sessions{display:flex;flex-wrap:wrap;gap:2px 12px;padding:3px 0 0 10px;font-size:12.5px;min-width:0}
+.tl-session{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:0 6px;max-width:100%;min-width:0}
+.tl-steps{padding:4px 0 0 10px;min-width:0}
+.tl-empty{color:var(--muted);font-size:12px;padding:8px 0}
+</style>
+<script id="radar-view">
+Radar.view({
+  name: 'One timeline',
+  render: function (root, model, kit) {
+    var el = kit.el;
+    var STEPS = [
+      ['pre_pr','commit','Commit and push'],['pre_pr','open_pr','Open PR'],
+      ['post_pr','request_review','Request review'],['post_pr','address_review','Address review'],
+      ['post_pr','approval','Approval'],['post_pr','ci','Pass CI'],['post_pr','conflicts','Resolve conflicts'],
+      ['post_pr','merge_deps','Merge dependencies'],['post_pr','merge','Merge'],
+      ['post_merge','binary_rollout','Roll out binary'],['post_merge','flag_rollout','Ramp flag'],['post_merge','rollout_deps','Roll out dependencies'],
+      ['post_rollout','metrics','Check metrics'],['post_rollout','impact','Impact report']
+    ];
+    // Null-prototype tables: a step ID from a session's own track can be any text, "constructor" included.
+    var known = Object.create(null);
+    var firstOfStage = Object.create(null);
+    STEPS.forEach(function (s) {
+      known[s[1]] = true;
+      if (!firstOfStage[s[0]]) firstOfStage[s[0]] = s[1];
+    });
+    // The row a change sits on: its current step when the timeline has one, else the first step of its stage.
+    function rowOf(task) {
+      var step = kit.currentStep(task);
+      if (step && known[step.id]) return step.id;
+      var stage = step && firstOfStage[step.stage] ? step.stage : task.stage;
+      return firstOfStage[stage] || 'commit';
+    }
+    if (!model.open.length) { root.replaceChildren(el('div', { class: 'tl-empty', text: 'No changes in flight.' })); return; }
+    var at = Object.create(null);
+    kit.ordered(model.open).forEach(function (task) {
+      var id = rowOf(task);
+      (at[id] = at[id] || []).push(task);
+    });
+    var rows = [];
+    var lastStage = null;
+    STEPS.forEach(function (s) {
+      if (s[0] !== lastStage) { rows.push({ key: 'stage-' + s[0], stage: s[0] }); lastStage = s[0]; }
+      rows.push({ key: 'step-' + s[1], step: s, tasks: at[s[1]] || [] });
+    });
+    var box = root.firstChild && root.firstChild.classList && root.firstChild.classList.contains('tl') ? root.firstChild : el('div', { class: 'tl' });
+    if (box.parentNode !== root) root.replaceChildren(box);
+    kit.keyed(box, rows, function (r) { return r.key; }, function (r) {
+      if (r.stage) return el('div', { class: 'tl-stage', text: kit.stageLabel(r.stage) });
+      var chips = r.tasks.map(function (task) {
+        var sessions = kit.sessionsOf(task);
+        var steps = kit.taskSteps(task);
+        var first = sessions[0];
+        var color = kit.stateColor(task.state);
+        var summary = task.waiting_on ? 'Waiting on ' + task.waiting_on : (task.summary || '');
+        return el('div', { class: 'tl-item', id: 'card-' + task.id }, [
+          el('button', { type: 'button', class: 'tl-chip', 'aria-disabled': first ? null : 'true', style: 'border-left-color:' + color, 'data-omnigent-ref': kit.ref('tasks/' + task.id), 'data-omnigent-label': task.title, on: { click: function () { if (first) kit.openSession(first.id); } } }, [
+            el('b', { text: task.title }),
+            el('em', { text: kit.stateLabel(task.state), style: 'color:' + color }),
+            summary ? el('span', { text: kit.plain(summary) }) : null
+          ]),
+          kit.taskChips(task),
+          sessions.length ? el('div', { class: 'tl-sessions' }, sessions.map(function (session) {
+            return el('span', { class: 'tl-session' }, [kit.sessionLink(session), kit.answerButton(session.id)]);
+          })) : null,
+          steps.childNodes.length ? el('div', { class: 'tl-steps' }, [steps]) : null
+        ]);
+      });
+      return el('div', { class: 'tl-row' + (chips.length ? ' has' : '') }, [
+        el('div', { class: 'tl-rail' }, [el('i')]),
+        el('div', { class: 'tl-body' }, [
+          el('div', { class: 'tl-label', text: r.step[2] }),
+          chips.length ? el('div', { class: 'tl-chips' }, chips) : null
+        ])
+      ]);
+    });
+  }
+});
+</script>
 ${WHERE_WAS_I_VIEW_END}`;
 
 export const WHERE_WAS_I_HTML = `<!DOCTYPE html>
@@ -2008,7 +2240,7 @@ export const WHERE_WAS_I_HTML = `<!DOCTYPE html>
 ${KIT_BODY}
 <script id="radar-kit">${KIT_SCRIPT}</script>
 ${VIEW_API}
-${PLAIN_VIEW}
+${DEFAULT_VIEW}
 <script id="radar-start">Radar.start();</script>
 </body>
 </html>
@@ -2078,7 +2310,7 @@ export const WHERE_WAS_I_GUIDE = [
   "1. Read the `layout` record, and the `render_reports` record for the published revision from `sys_space_get`. If it says `failed`, restore the previous look first (Restoring).",
   "2. List sessions with `sys_session_list` (visibility `mine`). Rows are ordered by creation, not activity: read at most 4 pages with `cursor` and keep the sessions whose `last_activity_at` (Unix seconds) is within `window_days`, at most 30, most recent first. When pages remain, set `sessions_unchecked`. Skip this space session and sessions you started for its next steps.",
   "3. For each kept session read a little: title and status, then its journal with `sys_journal_read` when available, else `sys_session_get_history` limited to its last few items. Never read whole transcripts. On a rescan, read again only sessions active since `scanned_at`.",
-  "4. Coverage first: every kept session goes in `sessions`, under a task or with `other`. Another space's session (its first message says it is a space session, or it carries a space's actions) is `other` (\"a space session\"), not evidence of a change: ignore its hides, and use its step failures only when it worked on the same change's code. A change the viewer is actively working on must never be missing; when unsure whether a session is a change, make it a task.",
+  "4. Coverage first: every session the scan kept (at most 30 in a scan, the most recent active first) goes in `sessions`, under a task or with `other`. Another space's session (its first message says it is a space session, or it carries a space's actions) is `other` (\"a space session\"), not evidence of a change: ignore its hides, and use its step failures only when it worked on the same change's code. A change the viewer is actively working on must never be missing; when unsure whether a session is a change, make it a task.",
   "5. Place each task on its track from evidence: commits and pushes, a PR opened, review comments, CI runs, merges, deploys, flag ramps, metric checks, an impact write-up. Several sessions about one change are one task; link tasks that wait on each other with `depends_on`.",
   "6. Update the patterns record and choose next steps (Patterns, Next up). Leave out steps in `dismissed`; drop steps whose `step_runs` say done.",
   "7. Keep the IDs of tasks and next steps that are still the same thing, so the page moves them instead of redrawing, and keep a finished task as `done` for one more scan.",

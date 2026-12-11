@@ -10,6 +10,7 @@ import pytest
 from omnigent.spaces.access import (
     FULL_ACCESS,
     NO_ACCESS,
+    TEMPLATE_ONLY,
     SharedPage,
     SharedSpace,
     SpaceAccess,
@@ -58,8 +59,12 @@ class GrantedAccess(SpaceAccess):
     def forget(self, space_id: str) -> None:
         self.grants = {key: value for key, value in self.grants.items() if key[1] != space_id}
 
-    def has_grants(self, space_id: str) -> bool:
-        return any(app == space_id for _, app in self.grants)
+    def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
+        # A template takes only "Can use as template" grants.
+        return mode == "template" and any(
+            app == space_id and permissions != TEMPLATE_ONLY
+            for (_, app), permissions in self.grants.items()
+        )
 
     def can_use_template(self, viewer_id, template_id, owner_id, owner_registration=None):  # type: ignore[no-untyped-def]
         # This store's template IDs are its space IDs.

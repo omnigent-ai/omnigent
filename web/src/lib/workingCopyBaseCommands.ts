@@ -37,10 +37,8 @@ export const LAST_COMMIT_REVISIONS: RevisionSpec = { base: "HEAD~1", head: "HEAD
 
 export interface WorkingCopyBaseCommand {
   id: WorkingCopyBaseCommandId;
-  /** The menu's label, and the value's name on ⌘K's "Compare Changes with" page. */
+  /** The menu's label, the value's name on ⌘K's "Compare changes with" page, and the quick choice's. */
   label: string;
-  /** The same name in sentence case, for prose and the Changes review's quick choices. */
-  name: string;
   /** For a base choice, whether it's the saved one; absent for Refresh. */
   checked?: boolean;
   /** Why it can't run here; null when it can. */
@@ -52,21 +50,10 @@ const BASE_CHOICES: readonly {
   id: WorkingCopyBaseCommandId;
   intent: WorkingCopyBaseIntent;
   label: string;
-  name: string;
 }[] = [
-  { id: "compare-automatic", intent: "automatic", label: "Automatic", name: "Automatic" },
-  {
-    id: "compare-head",
-    intent: "head",
-    label: "Uncommitted Changes",
-    name: "Uncommitted changes",
-  },
-  {
-    id: "compare-branch-point",
-    intent: "branch-point",
-    label: "All Branch Changes",
-    name: "All branch changes",
-  },
+  { id: "compare-automatic", intent: "automatic", label: "Automatic" },
+  { id: "compare-head", intent: "head", label: "Uncommitted changes" },
+  { id: "compare-branch-point", intent: "branch-point", label: "All branch changes" },
 ];
 
 /** Why a typed base and head can't be compared here; null when they can. */
@@ -109,38 +96,33 @@ export function workingCopyBaseCommands({
   /** Saves a chosen base: the device's preference, or a repository folder's own. */
   writeIntent?: (intent: WorkingCopyBaseIntent) => void;
 }): WorkingCopyBaseCommand[] {
-  const choices = BASE_CHOICES.map(
-    ({ id, intent: choice, label, name }): WorkingCopyBaseCommand => ({
-      id,
-      label,
-      name,
-      checked: custom === null && intent === choice,
-      unavailableReason:
-        choice === "branch-point" && support.kind === "unsupported"
-          ? support.message
-          : choice === "head" && !headIsKnown
-            ? UNKNOWN_BASELINE_TITLE
-            : null,
-      run: () => {
-        writeIntent(choice);
-        owner.chose(sessionId);
-      },
-    }),
-  );
+  const choices = BASE_CHOICES.map(({ id, intent: choice, label }): WorkingCopyBaseCommand => ({
+    id,
+    label,
+    checked: custom === null && intent === choice,
+    unavailableReason:
+      choice === "branch-point" && support.kind === "unsupported"
+        ? support.message
+        : choice === "head" && !headIsKnown
+          ? UNKNOWN_BASELINE_TITLE
+          : null,
+    run: () => {
+      writeIntent(choice);
+      owner.chose(sessionId);
+    },
+  }));
   return [
     ...choices,
     {
       id: "compare-last-commit",
-      label: "Last Commit",
-      name: "Last commit",
+      label: "Last commit",
       checked: sameRevisions(custom, LAST_COMMIT_REVISIONS),
       unavailableReason: revisionsUnavailableReason(revisionSupport),
       run: () => owner.compareRevisions(sessionId, LAST_COMMIT_REVISIONS),
     },
     {
       id: "refresh-changes",
-      label: "Refresh Changes",
-      name: "Refresh changes",
+      label: "Refresh changes",
       unavailableReason: null,
       run: () => {
         owner.refresh(sessionId);

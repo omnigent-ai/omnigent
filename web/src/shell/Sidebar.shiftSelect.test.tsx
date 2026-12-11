@@ -10,6 +10,7 @@ import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import type { Conversation } from "@/hooks/useConversations";
 import type * as IdentityModule from "@/lib/identity";
 import { ARIA_MOD_KEY } from "@/components/KeyboardShortcut";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { useSessionNumberHotkeys } from "@/hooks/useSessionNumberHotkeys";
 import type * as SessionNumberHotkeysModule from "@/hooks/useSessionNumberHotkeys";
 
@@ -455,6 +456,25 @@ describe("Sidebar shift-click selection", () => {
     expect([...bulkArchiveMock.mutate.mock.calls[0][0].ids].sort()).toEqual(["a0", "a4"]);
   });
 
+  it.each([false, true])(
+    "gates mixed-role bulk filing on Factory availability=%s",
+    (factoryAvailable) => {
+      mockConversations([
+        conv("role", { labels: { "omnigent.project_identity_id": "reviewer-role" } }),
+        conv("ordinary"),
+      ]);
+      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: factoryAvailable } });
+      fireEvent.click(screen.getByTestId("toggle-selection-mode"));
+      fireEvent.click(screen.getByRole("link", { name: "role" }));
+      fireEvent.click(screen.getByRole("link", { name: "ordinary" }));
+      const moveButton = screen.getByTestId("bulk-move-to-project");
+      if (factoryAvailable) expect(moveButton).toBeDisabled();
+      else expect(moveButton).not.toBeDisabled();
+      fireEvent.click(screen.getByRole("link", { name: "role" }));
+      expect(screen.getByTestId("bulk-move-to-project")).not.toBeDisabled();
+    },
+  );
+
   it("keeps a folder's listed rows when older sessions are bulk-moved into it", async () => {
     projectsMock.push("Alpha");
     const alpha = Array.from({ length: 6 }, (_, i) =>
@@ -513,16 +533,9 @@ describe("Sidebar shift-click selection", () => {
     const mine = conv("mine", { owner: "viewer" });
     const theirs = conv("theirs", { owner: "someone_else" });
     mockConversations([mine, theirs]);
+    // This journey tests ownership-aware selection in a saved both-owner view.
+    localStorage.setItem("omnigent:sidebar-owner", "all");
     renderSidebar();
-
-    // Mixed ownership only shows on "All sessions"; the default "My sessions"
-    // filter hides the shared row, so switch to All before selecting.
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByTestId("session-filter-all"));
 
     fireEvent.click(screen.getByRole("button", { name: /select/i }));
 

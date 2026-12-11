@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import io
+import json
+import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -462,19 +468,57 @@ def test_fail_closed_unknown_event_fails_open() -> None:
     assert fail_closed_hook_output("SomeNewEvent") is None
 
 
-def test_fail_ask_pre_tool_use_returns_ask() -> None:
+def test_fail_ask_pre_tool_use_returns_ask(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     ``fail_ask_hook_output`` returns ``permissionDecision: "ask"`` for ``PreToolUse``.
 
     Using ``"ask"`` explicitly prompts the user regardless of permission mode
     (unlike ``None``, which fails open in ``bypassPermissions``/``acceptEdits``).
     """
+    monkeypatch.delenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", raising=False)
     output = fail_ask_hook_output("PreToolUse")
     assert output is not None
     hook = output["hookSpecificOutput"]
     assert hook["hookEventName"] == "PreToolUse"
     assert hook["permissionDecision"] == "ask"
     assert hook["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("raw", ["", "ask", "ASK", " ask "])
+def test_fail_ask_pre_tool_use_respects_explicit_ask_override(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """Empty or explicit ``ask`` override preserves interactive approval."""
+    monkeypatch.setenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", raw)
+    output = fail_ask_hook_output("PreToolUse")
+    assert output is not None
+    assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+@pytest.mark.parametrize("raw", ["deny", "DENY", " deny ", "allow", "unknown"])
+def test_fail_ask_pre_tool_use_fails_closed_when_deny_or_invalid(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """``deny`` (and any unrecognized non-empty value) denies ``PreToolUse`` instead of asking."""
+    monkeypatch.setenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", raw)
+    output = fail_ask_hook_output("PreToolUse", "server connection refused")
+    assert output is not None
+    hook = output["hookSpecificOutput"]
+    assert hook["hookEventName"] == "PreToolUse"
+    assert hook["permissionDecision"] == "deny"
+    assert "server connection refused" in hook["permissionDecisionReason"]
+
+
+def test_fail_ask_deny_override_preserves_other_hook_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``deny`` configured, ``UserPromptSubmit`` still blocks and result hooks fail open."""
+    monkeypatch.setenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", "deny")
+    prompt_out = fail_ask_hook_output("UserPromptSubmit")
+    assert prompt_out is not None
+    assert prompt_out["decision"] == "block"
+    assert fail_ask_hook_output("PostToolUse") is None
+    assert fail_ask_hook_output("PostToolUseFailure") is None
 
 
 def test_fail_ask_pre_tool_use_with_detail_includes_detail() -> None:
@@ -681,8 +725,9 @@ def test_post_evaluate_with_retry_fails_closed_after_repeated_429(
     assert error is not None
     assert "retry budget exhausted" in error
     assert "server returned 429" in error
-    assert sleeps == [1.0, 2.0, 4.0, 8.0, 10.0]
-    assert len(request_bodies) == 6
+    assert sleeps[:5] == [1.0, 2.0, 4.0, 8.0, 10.0]
+    assert 170.0 <= now <= 180.0
+    assert len(request_bodies) == len(sleeps) + 1
     assert len({body["_omnigent_elicitation_id"] for body in request_bodies}) == 1
 
 
@@ -1017,8 +1062,7 @@ def test_post_evaluate_with_retry_reparks_a_held_ask_poll_the_gateway_severed(
     assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1, (
         "every re-POST must re-park the same elicitation"
     )
-    initial = native_policy_hook._EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
-    assert sleeps == [initial, initial], "a severed held poll re-POSTs inside the re-park grace"
+    assert sleeps == [], "a severed held poll re-POSTs immediately"
 
 
 def test_post_evaluate_with_retry_slow_429_spends_the_budget(
@@ -1117,7 +1161,7 @@ def test_post_evaluate_with_retry_fast_5xx_still_exhausts_the_budget(
 
     assert resp is None
     assert error is not None and "retry budget exhausted" in error
-    assert 2 <= len(posts) <= 8, "retried within the budget, then gave up"
+    assert 170.0 <= clock["t"] <= 180.0, "retried within the budget, then gave up"
 
 
 def test_post_evaluate_with_retry_reauths_on_403_invalid_token(
@@ -1378,3 +1422,405 @@ def test_documented_tool_response_takes_precedence() -> None:
     )
     assert result is not None
     assert result["event"]["data"]["result"] == "actual result"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_kind", "scenario", "failure"),
+    [
+        (kind, scenario, fault)
+        for kind, scenario in [
+            ("policy", "short"),
+            ("policy", "exhausted"),
+            ("permission", "long"),
+            ("policy", "held"),
+            ("permission", "held"),
+            ("relay", "short"),
+            ("relay", "exhausted"),
+            ("relay", "held"),
+        ]
+        for fault in ["drop", "503"]
+        # Only a torn connection proves the relay had a healthy held poll.
+        if (kind, scenario, fault) != ("relay", "held", "503")
+    ]
+    + [("policy", "exhausted", "proxy"), ("relay", "slow", "502")],
+)
+async def test_hook_outage_grid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, hook_kind: str, scenario: str
+) -> None:
+    # Real HTTP faults guard retry timing and stable decisions that isolated client stubs miss.
+    from omnigent.harnesses.claude_native import bridge as relay_bridge
+    from omnigent.harnesses.claude_native import hook as permission_hook
+
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
+    now = 0.0
+    attempts: list[tuple[float, dict[str, object]]] = []
+    sleeps: list[float] = []
+    held_ended_at: float | None = None
+    recovery_at = {
+        "short": 60.0,
+        "exhausted": 200.0,
+        "long": 1800.0,
+        "held": 120.0,
+        "slow": 2000.0,
+    }[scenario]
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        sleeps.append(seconds)
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep, time=time.time)
+    monkeypatch.setattr(native_policy_hook, "time", clock)
+    monkeypatch.setattr(permission_hook, "time", clock)
+    monkeypatch.setattr(relay_bridge, "time", clock)
+    verdict = (
+        {"result": "POLICY_ACTION_DENY"}
+        if hook_kind in {"policy", "relay"}
+        else {
+            "hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {"behavior": "deny"},
+            }
+        }
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_CONNECT(self) -> None:
+            attempts.append((now, {}))
+            self.send_error(503)
+
+        def do_POST(self) -> None:
+            nonlocal now, held_ended_at, recovery_at
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            attempts.append((now, body))
+            if scenario == "held" and held_ended_at is None:
+                # A healthy hold outlives the policy outage budget before the proxy cuts it.
+                now += 300.0
+                held_ended_at = now
+                recovery_at += now
+                failed = True
+            else:
+                failed = now < recovery_at
+            if scenario == "slow":
+                # A gateway can spend twenty seconds failing to connect upstream.
+                now += 20.0
+            if failed and failure == "drop":
+                self.connection.shutdown(socket.SHUT_RDWR)
+                self.connection.close()
+                return
+            encoded = json.dumps(verdict).encode() if not failed else b"unavailable"
+            self.send_response((502 if failure == "502" else 503) if failed else 200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/hook"
+        if failure == "proxy":
+            _point_proxy_env_at(monkeypatch, url)
+            url = "https://policy.example.test/hook"
+        if hook_kind == "relay":
+            from omnigent.harnesses.pi_native import bridge as pi_bridge
+
+            monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", tmp_path / "pi-native")
+            bridge_dir = pi_bridge.prepare_bridge_dir("conv_outage")
+
+            async def unused_executor(
+                name: str, arguments: dict[str, object]
+            ) -> dict[str, object]:
+                raise AssertionError("the policy relay must not execute tools")
+
+            async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
+                relay = relay_bridge.start_tool_relay(
+                    bridge_dir=bridge_dir,
+                    tools=[],
+                    tool_executor=unused_executor,
+                    loop=asyncio.get_running_loop(),
+                    policy_client=client,
+                    session_id="conv_outage",
+                )
+                try:
+                    info = json.loads((bridge_dir / "tool_relay.json").read_text())
+                    response = await asyncio.to_thread(
+                        httpx.post,
+                        info["url"] + "/hook/claude/evaluate-policy",
+                        headers={"Authorization": "Bearer " + info["token"]},
+                        json={
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Read",
+                            "tool_input": {},
+                        },
+                    )
+                    error = None
+                finally:
+                    relay.close()
+            if scenario != "exhausted":
+                verdict = evaluation_response_to_hook_output("PreToolUse", verdict)
+        elif hook_kind == "policy":
+            response, error = post_evaluate_with_retry(url, {}, {"event": {}}, 86400.0, "policy")
+        else:
+            response = permission_hook._post_hook_with_reattach(
+                url, {}, {"hook_event_name": "PermissionRequest"}, "permission"
+            )
+            error = None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    if scenario == "slow":
+        assert response is not None
+        assert response.json()["hookSpecificOutput"]["permissionDecision"] == "ask"
+        assert 140.0 <= now <= 200.0, "slow 502s must consume the continuous-outage budget"
+        assert len(sleeps) >= 3 and sleeps[2] > sleeps[0], "failed connects must back off"
+    elif scenario == "exhausted" and hook_kind == "relay":
+        assert response is not None
+        assert response.json()["hookSpecificOutput"]["permissionDecision"] == "ask"
+        assert 170.0 <= now <= 180.0
+    elif scenario == "exhausted":
+        assert response is None
+        assert error and "retry budget exhausted" in error
+        assert 170.0 <= now <= 180.0
+        output = fail_ask_hook_output("PreToolUse", error)
+        assert output is not None
+        assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
+    else:
+        assert response is not None, "the hook lost the server's decision during the outage"
+        assert response.json() == verdict
+        assert error is None
+        assert now >= recovery_at
+    if failure == "proxy":
+        assert len(attempts) > 1, "a refused CONNECT must retry within the outage budget"
+    else:
+        assert len({body["_omnigent_elicitation_id"] for _, body in attempts}) == 1
+    if scenario == "held":
+        assert attempts[1][0] == held_ended_at, "a healthy hold must reattach without a backoff"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fault", "kind"),
+    [
+        (fault, kind)
+        for fault in ["held_504", "single_hold"]
+        for kind in ["relay", "claude", "kimi"]
+    ]
+    + [(fault, kind) for fault in ["trickle", "refresh_lock"] for kind in ["claude", "kimi"]],
+)
+async def test_policy_hook_absolute_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    fault: str,
+) -> None:
+    # A healthy-hold reset must never let the harness kill an unanswered policy gate.
+    from omnigent.harnesses.claude_native import bridge, hook
+    from omnigent.harnesses.kimi_native import bridge as kimi_bridge
+    from omnigent.harnesses.kimi_native import hook as kimi_hook
+    from omnigent.harnesses.pi_native import bridge as pi_bridge
+
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
+    now = 0.0
+    bodies: list[dict[str, object]] = []
+    disconnected = threading.Event()
+    release_lock = threading.Event()
+    lock_thread: threading.Thread | None = None
+    if fault == "held_504":
+
+        def sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: now, time=lambda: 10000.0 + now, sleep=sleep)
+        for module in (native_policy_hook, bridge, hook, kimi_hook):
+            monkeypatch.setattr(module, "time", clock)
+    else:
+        # Scale the hook's answer window to 0.3 seconds; keep the real transport clock.
+        monkeypatch.setattr(bridge, "_CLAUDE_POLICY_HOOK_TIMEOUT_S", 60.3, raising=False)
+        monkeypatch.setattr(hook, "_CLAUDE_POLICY_HOOK_TIMEOUT_S", 60.3, raising=False)
+        monkeypatch.setattr(kimi_hook, "_KIMI_HOOK_TIMEOUT_S", 60.3)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            nonlocal now
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if fault == "refresh_lock":
+                if self.path == "/oauth/token":
+                    encoded = b'{"access_token":"fresh","expires_in":3600}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                    return
+                bodies.append(json.loads(raw))
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            bodies.append(json.loads(raw))
+            if fault == "trickle":
+                # Bytes arriving inside each read timeout must not extend the total deadline.
+                encoded = b'{"result":"POLICY_ACTION_ALLOW","reason":"slow response"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                try:
+                    for byte in encoded:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(0.025)
+                except (BrokenPipeError, ConnectionResetError):
+                    disconnected.set()
+                return
+            if fault == "single_hold":
+                self.connection.settimeout(2.0)
+                try:
+                    if self.connection.recv(1) == b"":
+                        disconnected.set()
+                        return
+                except TimeoutError:
+                    pass
+            elif len(bodies) <= 80:
+                now += min(11.0, 540.0 - now) if now < 540.0 else 11.0
+                self.send_response(504)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            encoded = b'{"result":"POLICY_ACTION_DENY","reason":"server decision"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    started = time.monotonic()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        if fault == "refresh_lock":
+            # A real credential lock must not let reauthentication outlast the hook.
+            fcntl = pytest.importorskip("fcntl")
+            from omnigent import cli_auth
+
+            monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "auth"))
+            monkeypatch.delenv("OMNIGENT_RUNNER_INITIAL_AUTH_TOKEN", raising=False)
+            monkeypatch.delenv("OMNIGENT_RUNNER_DELEGATED_AUTH", raising=False)
+            cli_auth.store_token(
+                url,
+                token="expired",
+                user_id="user",
+                expires_at=time.time() + 30,
+                refresh_token="refresh",
+            )
+            lock_path = cli_auth._token_file_path().with_suffix(".lock")
+            acquired = threading.Event()
+
+            def hold_lock() -> None:
+                with lock_path.open("w") as locked:
+                    fcntl.flock(locked, fcntl.LOCK_EX)
+                    acquired.set()
+                    release_lock.wait(1.5)
+                    fcntl.flock(locked, fcntl.LOCK_UN)
+
+            lock_thread = threading.Thread(target=hold_lock, daemon=True)
+            lock_thread.start()
+            assert await asyncio.to_thread(acquired.wait, 1.0)
+        if kind == "relay":
+            monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", tmp_path / "pi")
+            root = pi_bridge.prepare_bridge_dir("conv_deadline")
+
+            async def no_tools(name: str, arguments: dict[str, object]) -> dict[str, object]:
+                raise AssertionError("policy checking cannot execute a tool")
+
+            async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
+                relay = bridge.start_tool_relay(
+                    bridge_dir=root,
+                    tools=[],
+                    tool_executor=no_tools,
+                    loop=asyncio.get_running_loop(),
+                    policy_client=client,
+                    session_id="conv_deadline",
+                )
+                try:
+                    info = json.loads((root / "tool_relay.json").read_text())
+                    response = await asyncio.to_thread(
+                        httpx.post,
+                        info["url"] + "/hook/claude/evaluate-policy",
+                        headers={"Authorization": "Bearer " + info["token"]},
+                        json={
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Read",
+                            "tool_input": {},
+                        },
+                        timeout=4.0,
+                    )
+                    output = response.json()
+                finally:
+                    relay.close()
+        else:
+            if kind == "claude":
+                monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path)
+                monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "claude")
+                root = bridge.prepare_bridge_dir(
+                    "conv_deadline",
+                    bridge_id="bridge_deadline",
+                    workspace=tmp_path,
+                )
+                bridge.write_active_session_id(root, "conv_deadline")
+                bridge.build_hook_settings(root, ap_server_url=url)
+                entry = hook.main
+            else:
+                root = tmp_path / "kimi"
+                root.mkdir()
+                kimi_bridge.write_hook_config(
+                    root, server_url=url, session_id="conv_deadline", headers={}
+                )
+                entry = kimi_hook.main
+            monkeypatch.setattr(
+                sys,
+                "stdin",
+                io.StringIO(
+                    json.dumps(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Read",
+                            "tool_input": {},
+                        }
+                    )
+                ),
+            )
+            assert (
+                await asyncio.to_thread(entry, ["evaluate-policy", "--bridge-dir", str(root)]) == 0
+            )
+            if fault == "refresh_lock":
+                assert time.monotonic() - started < 0.8, (
+                    "credential refresh missed the hook deadline"
+                )
+            output = json.loads(capsys.readouterr().out)
+        decision = output["hookSpecificOutput"]
+        assert decision["permissionDecision"] == ("deny" if kind == "kimi" else "ask")
+        assert "server decision" not in decision["permissionDecisionReason"]
+        if fault == "held_504":
+            assert now <= 540.0
+        elif fault != "refresh_lock":
+            assert time.monotonic() - started < (0.8 if fault == "trickle" else 1.5)
+            assert await asyncio.to_thread(disconnected.wait, 1.0), "the held HTTP call leaked"
+        assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1
+    finally:
+        release_lock.set()
+        if lock_thread is not None:
+            lock_thread.join(timeout=2.0)
+        server.shutdown()
+        server.server_close()

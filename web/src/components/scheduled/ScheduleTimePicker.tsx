@@ -33,9 +33,11 @@ export function ScheduleTimePicker({
   const selectedMinuteRef = useRef<HTMLButtonElement | null>(null);
   const [timeText, setTimeText] = useState(() => formatTimeInput(model.hour, model.minute));
   const [open, setOpen] = useState(false);
+  // Text being typed stays until blur; any other model change shows at once, even while focused.
+  const typingRef = useRef(false);
 
   useEffect(() => {
-    if (document.activeElement === inputRef.current) return;
+    if (typingRef.current && document.activeElement === inputRef.current) return;
     setTimeText(formatTimeInput(model.hour, model.minute));
   }, [model.hour, model.minute]);
 
@@ -50,6 +52,7 @@ export function ScheduleTimePicker({
   });
 
   function handleTimeTextChange(value: string) {
+    typingRef.current = true;
     setTimeText(value);
     const parsed = parseTimeOfDayInput(value);
     onChange({
@@ -60,6 +63,7 @@ export function ScheduleTimePicker({
   }
 
   function canonicalizeTimeText() {
+    typingRef.current = false;
     const parsed = parseTimeOfDayInput(timeText);
     if (parsed !== null) setTimeText(formatTimeInput(parsed.hour, parsed.minute));
   }

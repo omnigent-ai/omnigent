@@ -18,6 +18,8 @@ import type { ComparisonWorkspace, RevisionSpec } from "@/lib/customComparison";
 
 /** How long a listing is reused before the picker asks again. */
 const COMMITS_STALE_MS = 30_000;
+// How often the list asks again while the host captures the working copy.
+const CAPTURING_POLL_MS = 2_000;
 
 /**
  * The Commits section's view, and how to list again. Lists the `custom` comparison's commits, or
@@ -55,6 +57,11 @@ export function useBranchCommits(
     enabled: enabled && workspace !== null,
     staleTime: COMMITS_STALE_MS,
     retry: false,
+    // While the host captures the working copy, ask again until its entry is there.
+    refetchInterval: (current) =>
+      current.state.data?.kind === "listed" && current.state.data.capturingWorkingCopy
+        ? CAPTURING_POLL_MS
+        : false,
   });
   // Only as the section appears: a listing that goes stale while shown waits for a refresh.
   const showing = enabled && shown && workspace !== null;
