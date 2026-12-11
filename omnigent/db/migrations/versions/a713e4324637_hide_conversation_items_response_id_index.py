@@ -8,7 +8,9 @@ query that ix_conversation_items_response_id served, so this revision makes the
 older index invisible to the optimizer on MySQL and CockroachDB. The index is
 still maintained, so making it visible again is instant if a query regresses. A
 later revision drops it after an observation period. PostgreSQL and SQLite have
-no invisible indexes; there this revision changes nothing.
+no invisible indexes; there this revision changes nothing. Fresh CockroachDB
+databases are built from the models and stamped, and a separately configured
+conversation database uses create_all; both keep the index visible until the drop.
 
 Deploy after the application orders pending-input settlement by (position, id);
 an older settlement read still works but sorts its at most 101 rows. Downgrade

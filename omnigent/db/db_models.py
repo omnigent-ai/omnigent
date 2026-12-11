@@ -1610,8 +1610,8 @@ class SqlConversationItem(ConversationBase):
             "conversation_id",
             "position",
         ),
-        # Superseded by ix_conversation_items_response_position; invisible on
-        # MySQL and CockroachDB until a later migration drops it.
+        # Superseded by ix_conversation_items_response_position. Migration
+        # a713e4324637 hides it on MySQL and CockroachDB databases it upgrades.
         Index(
             "ix_conversation_items_response_id",
             "workspace_id",

@@ -94,10 +94,12 @@ def test_retry_after_version_stamp_failure(
         )
         with pytest.raises(OperationalError):
             _migrate(db_uri, engine, step, target)
+    hidden = upgrading and engine.dialect.name in ("mysql", "cockroachdb")
+    # The visibility change committed even though the revision stamp did not.
     assert _get_current_db_revision(engine) == start
+    assert _old_index_visible(engine) is not hidden
     _migrate(db_uri, engine, step, target)
     assert _get_current_db_revision(engine) == target
-    hidden = upgrading and engine.dialect.name in ("mysql", "cockroachdb")
     assert _old_index_visible(engine) is not hidden
 
 
