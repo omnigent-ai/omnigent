@@ -17,6 +17,7 @@ from omnigent.harnesses.claude_native.bridge import (
     prepare_bridge_dir,
 )
 from omnigent.util.http_retry import RateLimitGate
+from tests.harnesses.claude_native.forwarder._support import _ForwarderClock
 
 
 @dataclass
@@ -462,3 +463,46 @@ async def test_a_failed_preview_does_not_restart_the_rate_limit_backoff(
 
     # 429 waits 1 s; the 503 sets no wait and keeps the strike; the next 429 waits 2 s.
     assert waits == [1.0, 0.0, 2.0]
+
+
+@pytest.mark.parametrize(("status_code", "counts"), [(202, True), (503, False)])
+async def test_streamed_deltas_the_server_takes_count_as_posts_getting_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_code: int, counts: bool
+) -> None:
+    """A transcript item that keeps failing while only streamed deltas reach the server is
+    given up after its retry budget. Deltas the server didn't take don't count."""
+    clock = _ForwarderClock()
+    monkeypatch.setattr(forwarder, "time", clock)
+    forwarder._reset_forward_health()
+    bridge_dir = prepare_bridge_dir("conv_x", bridge_id="b-progress", workspace=tmp_path)
+    tracker = forwarder._PostRetryTracker(
+        base_delay_s=0.0, max_delay_s=0.0, transient_budget_s=0.5
+    )
+    stuck = httpx.HTTPStatusError(
+        "Internal Server Error",
+        request=httpx.Request("POST", "http://ap/v1/sessions/conv_x/events"),
+        response=httpx.Response(500, json={"detail": "Internal Server Error"}),
+    )
+    assert tracker.record_failure("item:stuck", stuck, session_id="conv_x").exhausted is False
+    captured: list[_CapturedDeltaPost] = []
+    state = forwarder.DeltaForwardState()
+    seen: dict[tuple[str, int], None] = {}
+    async with _delta_capture_client(captured, status_code=status_code) as client:
+        for index in range(2):  # Claude streams for a second while the item is stuck
+            _write_deltas_file(
+                bridge_dir,
+                [{"message_id": "m1", "index": index, "final": index == 1, "delta": "chunk "}],
+            )
+            state = await forwarder._forward_available_deltas(
+                client=client,
+                session_id="conv_x",
+                bridge_dir=bridge_dir,
+                state=state,
+                seen_keys=seen,
+            )
+            clock.now += 1.0
+    decision = tracker.record_failure("item:stuck", stuck, session_id="conv_x")
+    forwarder._reset_forward_health()
+
+    assert len(captured) == 2, "the deltas weren't both posted, so the test didn't run"
+    assert decision.exhausted is counts
