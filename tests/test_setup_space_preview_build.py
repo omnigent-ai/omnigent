@@ -1,53 +1,103 @@
-"""Tests for the space preview's build step in ``setup.py``, through the real build entry point."""
+"""Build coverage for the space preview's generated assets: the sdist, a wheel built from that
+sdist, and the bundler step in ``setup.py``. The sdist-to-wheel check is the artifact guarantee;
+the bundler tests state what the build step does with web/ present and absent."""
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
 
 from tests.test_setup_web_ui_build import _load_setup_module
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = "omnigent/resources/skills/space/scripts"
 GENERATED = ("sdk_runtime.js", "design_kit.css", "frame_contract.json")
+UV = shutil.which("uv")
 
 
-def _run_build(module, build_lib: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Runs ``_GenerateBuildInfo.run`` as setuptools does, with only the file-system and
-    subprocess-heavy steps stubbed; the space preview step is the real one."""
-    base = module._GenerateBuildInfo.__mro__[1]
-    monkeypatch.setattr(base, "run", lambda self: None, raising=False)
-    for step in ("_build_web_ui", "_write_build_info", "_bundle_examples", "_bundle_scripts"):
-        monkeypatch.setattr(module._GenerateBuildInfo, step, lambda self: None)
+def _skill_files_in_checkout() -> set[str]:
+    skill = REPO_ROOT / "omnigent" / "resources" / "skills" / "space"
+    return {
+        path.relative_to(REPO_ROOT / "omnigent" / "resources" / "skills").as_posix()
+        for path in skill.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+@pytest.mark.skipif(UV is None, reason="uv builds the sdist and the wheel")
+def test_a_wheel_built_from_the_sdist_carries_every_preview_file(tmp_path: Path) -> None:
+    if not (REPO_ROOT / "web" / "src" / "spaces").is_dir():
+        pytest.skip("web/src/spaces is not in this checkout")
+    env = {**os.environ, "OMNIGENT_SKIP_WEB_UI": "true"}
+    subprocess.run(
+        [UV, "build", "--sdist", "--out-dir", str(tmp_path / "sdist")],
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        timeout=600,
+    )
+    (sdist,) = (tmp_path / "sdist").glob("omnigent-*.tar.gz")
+    with tarfile.open(sdist) as archive:
+        sdist_names = archive.getnames()
+    for name in GENERATED:
+        assert any(item.endswith(f"{SCRIPTS}/{name}") for item in sdist_names), name
+    subprocess.run(
+        [UV, "build", "--wheel", "--out-dir", str(tmp_path / "wheel"), str(sdist)],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        capture_output=True,
+        timeout=600,
+    )
+    (wheel,) = (tmp_path / "wheel").glob("omnigent-*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        wheel_names = set(archive.namelist())
+    expected = {f"omnigent/resources/skills/{path}" for path in _skill_files_in_checkout()}
+    missing = sorted(expected - wheel_names)
+    assert missing == [], missing
+    for name in GENERATED:
+        assert f"omnigent/resources/skills/space/scripts/{name}" in wheel_names, name
+    # Compiled files from a local run must not ship with the skill.
+    assert not [name for name in wheel_names if "__pycache__" in name]
+
+
+def _bundler(module, build_lib: Path):
+    """The bundler step on a build instance, as setuptools calls it from ``run``."""
     build = module._GenerateBuildInfo.__new__(module._GenerateBuildInfo)
     build.build_lib = str(build_lib)
-    module._GenerateBuildInfo.run(build)
+    return build
 
 
-def _scripts(build_lib: Path) -> Path:
-    return build_lib / "omnigent" / "resources" / "skills" / "space" / "scripts"
-
-
-def test_the_skipped_ui_build_still_writes_the_generated_files(
+def test_the_bundler_writes_the_three_assets_into_build_lib_even_with_the_ui_skipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _load_setup_module()
     if not (Path(module._REPO_ROOT) / "web" / "src" / "spaces").is_dir():
         pytest.skip("web/src/spaces is not in this checkout")
     monkeypatch.setenv("OMNIGENT_SKIP_WEB_UI", "true")
-    _run_build(module, tmp_path, monkeypatch)
+    _bundler(module, tmp_path)._bundle_space_preview()
+    scripts = tmp_path / "omnigent" / "resources" / "skills" / "space" / "scripts"
     for name in GENERATED:
-        assert (_scripts(tmp_path) / name).is_file(), name
-    assert "(function (config)" in (_scripts(tmp_path) / "sdk_runtime.js").read_text()
+        assert (scripts / name).is_file(), name
+    assert "(function (config)" in (scripts / "sdk_runtime.js").read_text()
+    assert not (REPO_ROOT / SCRIPTS / "sdk_runtime.js").exists()
 
 
-def test_a_build_without_web_sources_skips_the_preview_quietly(
+def test_the_bundler_writes_nothing_without_web_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # An sdist without web/ has nothing to generate from: nothing is written and nothing fails.
+    # An sdist build has no web/; the sdist already carries the copies, so the step does nothing.
     module = _load_setup_module()
-    sdist_root = tmp_path / "sdist"
-    sdist_root.mkdir()
-    monkeypatch.setattr(module, "_REPO_ROOT", sdist_root)
+    checkout_without_web = tmp_path / "sdist"
+    checkout_without_web.mkdir()
+    monkeypatch.setattr(module, "_REPO_ROOT", checkout_without_web)
     build_lib = tmp_path / "build_lib"
-    _run_build(module, build_lib, monkeypatch)
-    assert not _scripts(build_lib).exists()
+    _bundler(module, build_lib)._bundle_space_preview()
+    assert not build_lib.exists()

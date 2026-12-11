@@ -166,6 +166,9 @@ a hard-coded colour in the page.
 
 ## Limits of the stand-in
 
+Viewer-owned collections are not modelled: `writeOwnData` is accepted in the seed but does not
+allow writes the way the app does for a viewer's own records. Only `writeData` gates record writes.
+
 `scripts/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
 the revision's schemas or constraints, or the server's access rules beyond the seed's flags. A
 failure that the real server would produce must be injected with `failures`. Tests run the

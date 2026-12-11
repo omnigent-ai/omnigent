@@ -15,6 +15,12 @@
   'use strict';
 
   var MAX_ACTION_PROGRESS_ITEMS = 10;
+  // Keys come from callers (collection names, idempotency keys, action names), so the maps have no
+  // prototype: a key such as "constructor" is an ordinary entry, not an inherited property.
+  var PAGE_LIMIT = 100;
+  function table() {
+    return Object.create(null);
+  }
   var state = {
     recordCounter: 0,
     contract: null,
@@ -23,19 +29,19 @@
     connected: false,
     context: null,
     seed: null,
-    collections: {},
-    operations: {},
+    collections: table(),
+    operations: table(),
     changes: [],
     changeSeq: 0,
     actions: [],
-    actionIds: {},
+    actionIds: table(),
     actionCounter: 0,
     latencyMs: 0,
     failures: [],
-    outcomes: {},
+    outcomes: table(),
     hold: false,
     held: [],
-    cancelled: {},
+    cancelled: table(),
     log: [],
     received: [],
     reports: [],
@@ -122,17 +128,23 @@
     });
   }
 
+  // The first page of a collection, as a live list read returns it; cached snapshots use it too.
+  function pageOf(name, start, limit) {
+    var docs = collectionOf(name);
+    var items = docs.slice(start, start + limit).map(function (doc) { return documentOf(name, doc); });
+    return { items: items, nextCursor: start + limit < docs.length ? String(start + limit) : null };
+  }
+
   function cachedReadsFor(seed) {
     var names = seed.cachedCollections || [];
     // The first page of a watch, as an earlier load of this page read it; the frame shows it at once.
     return names
       .filter(function (name) { return collectionOf(name).length > 0; })
       .map(function (name) {
-        var items = collectionOf(name).map(function (doc) { return documentOf(name, doc); });
         return {
           method: 'data.v1.list',
-          params: { collection: name, limit: 100 },
-          result: { items: items, nextCursor: null },
+          params: { collection: name, limit: PAGE_LIMIT },
+          result: pageOf(name, 0, PAGE_LIMIT),
           readAt: now(),
           expiresAt: new Date(Date.now() + 3600 * 1000).toISOString(),
         };
@@ -311,12 +323,8 @@
         return { result: found ? documentOf(params.collection, found) : null };
       }
       case 'data.v1.list': {
-        var docs = collectionOf(params.collection);
         var start = params.cursor ? Number(params.cursor) : 0;
-        var limit = params.limit || 100;
-        var page = docs.slice(start, start + limit).map(function (doc) { return documentOf(params.collection, doc); });
-        var next = start + limit < docs.length ? String(start + limit) : null;
-        return { result: { items: page, nextCursor: next } };
+        return { result: pageOf(params.collection, start, params.limit || PAGE_LIMIT) };
       }
       case 'data.v1.changes': {
         if (params.since === undefined) {

@@ -84,7 +84,7 @@ def test_every_reference_the_skill_names_exists() -> None:
     }
     for name in named:
         assert (SKILL_DIR / name).is_file(), name
-    # The preview is run from its scripts/ directory; the old preview/ path must not return.
+    # The reference names the driver under scripts/, the only place the skill ships it.
     reference = (SKILL_DIR / "references" / "local-preview.md").read_text()
     assert "scripts/preview.py" in reference
     assert "preview/" not in reference

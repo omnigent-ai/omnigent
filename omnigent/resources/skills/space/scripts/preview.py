@@ -54,7 +54,15 @@ render_assets = _assets_module.render_assets
 FRAME_ID = "space"
 EXAMPLE_PAGE = SKILL_DIR / "references" / "example-page.html"
 FAILING_REPORT_CATEGORIES = ("script_error", "policy_blocked", "leaving")
-EXPECTED_SANDBOX_REFUSALS = ("Refused to connect", "Failed to fetch", "Access is denied")
+# Chrome's wording for the probe's refused fetch and storage access; matched anywhere in a message.
+EXPECTED_SANDBOX_REFUSALS = (
+    "Refused to connect",
+    "Fetch API cannot load",
+    "violates the following Content Security Policy directive: \"connect-src 'none'\"",
+    "Failed to fetch",
+    "Access is denied",
+)
+BROWSER_UNAVAILABLE = "Chromium is not available to Playwright"
 CHECK_FRAME_SCRIPT = """async () => {
   const result = { origin: location.origin };
   try {
@@ -83,6 +91,25 @@ MEASURE_FRAME_SCRIPT = """() => {
 
 class PreviewError(Exception):
     """A setup problem the caller should see as a message, not a traceback."""
+
+
+class BrowserUnavailable(Exception):
+    """Chromium could not be launched; the only failure that exits with the install hint."""
+
+
+def unexpected_console_errors(messages: list[str], probe_start: int) -> list[str]:
+    """The console errors that are not the sandbox probe's expected refusals.
+
+    ``probe_start`` is the index where the sandbox probe began. Only messages from that point on
+    can be expected refusals; the same text earlier in the run is an application error.
+    """
+    return [
+        text
+        for index, text in enumerate(messages)
+        if not (
+            index >= probe_start and any(phrase in text for phrase in EXPECTED_SANDBOX_REFUSALS)
+        )
+    ]
 
 
 def resolve_assets() -> dict[str, str]:
@@ -304,7 +331,11 @@ def run_combination(
     effective = effective_seed(seed, args.read_only)
     context = build_context(effective, scheme, palette)
     srcdoc = frame_document(html, assets, nonce)
-    browser = playwright.chromium.launch(headless=True, executable_path=args.browser or None)
+    try:
+        browser = playwright.chromium.launch(headless=True, executable_path=args.browser or None)
+    except Exception as error:  # any launch failure means no usable Chromium
+        message = str(error).splitlines()[0] if str(error) else type(error).__name__
+        raise BrowserUnavailable(message) from error
     result: dict[str, Any] = {"label": label, "scheme": scheme, "width": width, "checks": []}
     try:
         browser_context = browser.new_context(
@@ -313,13 +344,17 @@ def run_combination(
         # Defense in depth: the parent policy stops the space's navigation, and this aborts any
         # request that would still leave the machine. Each attempt is recorded and fails the run.
         egress_attempts: list[str] = []
+        probe_attempts: list[str] = []
+        probing = {"active": False}
 
         def guard(route: Any, request: Any) -> None:
             if request.url.startswith(LOCAL_URL_PREFIXES):
                 route.continue_()
-            else:
-                egress_attempts.append(f"{request.resource_type}: {request.url[:200]}")
-                route.abort()
+                return
+            attempt = f"{request.resource_type}: {request.url[:200]}"
+            # The sandbox probe's own fetch is the refusal under test; it is checked separately.
+            (probe_attempts if probing["active"] else egress_attempts).append(attempt)
+            route.abort()
 
         browser_context.route("**/*", guard)
         page = browser_context.new_page()
@@ -403,29 +438,46 @@ def run_combination(
         checks: list[Check] = []
         sync_height()
         for index, step in enumerate(steps):
+            if frame_page.is_detached():
+                # A space that navigated its frame away has no frame left to read or drive.
+                checks.append(
+                    Check(
+                        f"step {index}: the space frame is still attached",
+                        False,
+                        "the space navigated its frame away",
+                    )
+                )
+                break
             try:
                 checks.extend(run_step(step, index, page, frame_page, ctx))
             except Exception as error:  # noqa: BLE001 - one failed step is one failed check
                 checks.append(Check(f"step {index}: {next(iter(step))}", False, str(error)[:300]))
+            if not frame_page.is_detached():
+                sync_height()
+        attached = not frame_page.is_detached()
+        if attached:
             sync_height()
-        sync_height()
-        # Measured on the state that is captured, after every step.
-        overflow = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
-        result["horizontal_overflow_px"] = overflow["overflowX"]
-        checks.append(
-            Check(
-                "no horizontal overflow in the captured state",
-                overflow["overflowX"] <= 0,
-                f"{overflow['overflowX']}px",
+            # Measured on the state that is captured, after every step.
+            overflow = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
+            result["horizontal_overflow_px"] = overflow["overflowX"]
+            checks.append(
+                Check(
+                    "no horizontal overflow in the captured state",
+                    overflow["overflowX"] <= 0,
+                    f"{overflow['overflowX']}px",
+                )
             )
-        )
         page.screenshot(path=str(out / f"{label}.png"), full_page=True)
         shots.insert(0, str(out / f"{label}.png"))
 
         reports_before_probe = page.evaluate("() => window.OmnigentPreviewHost.reports()")
         errors_before_probe = list(console_errors)
-        if not args.skip_sandbox_check:
-            probe = frame_page.evaluate(CHECK_FRAME_SCRIPT)
+        if not args.skip_sandbox_check and attached:
+            probing["active"] = True
+            try:
+                probe = frame_page.evaluate(CHECK_FRAME_SCRIPT)
+            finally:
+                probing["active"] = False
             result["sandbox_probe"] = probe
             checks.append(
                 Check("frame origin is opaque", probe["origin"] == "null", probe["origin"])
@@ -455,12 +507,12 @@ def run_combination(
         result["page_errors"] = page_errors
         result["console_errors"] = errors_before_probe
         result["blocked_requests"] = egress_attempts
+        result["probe_requests"] = probe_attempts
         result["navigation_attempts"] = navigation_attempts
-        unexpected_console = [
-            text
-            for text in console_errors[len(errors_before_probe) :]
-            if not text.startswith(EXPECTED_SANDBOX_REFUSALS)
-        ]
+        probe_start = (
+            len(errors_before_probe) if not args.skip_sandbox_check else len(console_errors)
+        )
+        unexpected_console = unexpected_console_errors(console_errors, probe_start)
         result["console_errors_after_probe"] = unexpected_console
         report_errors = [
             report
@@ -495,8 +547,8 @@ def run_combination(
             checks.append(
                 Check(
                     "no console errors",
-                    not errors_before_probe,
-                    "; ".join(errors_before_probe)[:300],
+                    not unexpected_console,
+                    "; ".join(unexpected_console)[:300],
                 )
             )
         result["checks"].extend(check.as_dict() for check in checks)
@@ -578,10 +630,9 @@ def main(argv: list[str]) -> int:
                             args.out,
                         )
                     )
-    except Exception as error:  # noqa: BLE001 - browser launch failures get the install hint
-        message = str(error).splitlines()[0] if str(error) else type(error).__name__
+    except BrowserUnavailable as error:
         print(
-            f"The browser could not start: {message}\n"
+            f"{BROWSER_UNAVAILABLE}: {error}\n"
             "Install Chromium with `python3 -m playwright install chromium`,"
             " or pass --browser PATH.",
             file=sys.stderr,

@@ -1,9 +1,9 @@
-"""The space skill's local preview: its generated SDK copies extract from the web sources, its
-hand-written files ship with the skill, and its stand-in host answers every SDK method."""
+"""The space skill's local preview: generated SDK copies extract from the web sources, the checkout
+keeps them out of the tree, and the stand-in host behaves like the SDK's host over a MessagePort.
+Packaging and the build are covered in tests/test_setup_space_preview_build.py."""
 
 from __future__ import annotations
 
-import fnmatch
 import importlib.util
 import json
 import os
@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
@@ -20,12 +19,12 @@ import pytest
 
 from omnigent.spec.skill_sources import framework_skills
 from omnigent.spec.types import AgentSpec, SkillSpec, ToolGroupsConfig
-from omnigent.tools.builtins.load_skill import list_skill_resources
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILL_DIR = REPO_ROOT / "omnigent" / "resources" / "skills" / "space"
 SCRIPTS_DIR = SKILL_DIR / "scripts"
 SPACES_WEB = REPO_ROOT / "web" / "src" / "spaces"
+HARNESS = Path(__file__).resolve().parent / "fake_host_harness.cjs"
 HAND_WRITTEN = {
     "preview.py",
     "preview_assets.py",
@@ -41,7 +40,6 @@ def _load_module(name: str, path: Path) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    # Keep the skill directory free of __pycache__, which would ship with the skill.
     previous = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
@@ -51,14 +49,15 @@ def _load_module(name: str, path: Path) -> ModuleType:
     return module
 
 
-def _assets_module() -> ModuleType:
-    return _load_module("space_preview_assets_under_test", SCRIPTS_DIR / "preview_assets.py")
+def _preview() -> ModuleType:
+    return _load_module("space_preview_under_test", SCRIPTS_DIR / "preview.py")
 
 
 def _render() -> dict[str, str]:
     if not SPACES_WEB.is_dir():
         pytest.skip("web/src/spaces is not in this checkout")
-    return _assets_module().render_assets(SPACES_WEB)
+    assets = _load_module("space_preview_assets_under_test", SCRIPTS_DIR / "preview_assets.py")
+    return assets.render_assets(SPACES_WEB)
 
 
 def _contract() -> dict:
@@ -71,6 +70,9 @@ def _space_skill() -> SkillSpec:
     return skill
 
 
+# -- Source and resource contracts -------------------------------------------------------------
+
+
 def test_extraction_succeeds_on_the_current_web_sources() -> None:
     # Fails only when the TypeScript stops having the structure the extractor reads.
     assets = _render()
@@ -80,6 +82,7 @@ def test_extraction_succeeds_on_the_current_web_sources() -> None:
     contract = json.loads(assets["frame_contract.json"])
     assert contract["sandbox"] == "allow-scripts"
     assert "connect-src 'none'" in contract["contentSecurityPolicy"]
+    assert contract["hostContentSecurityPolicy"] == "frame-src 'none'"
     bootstrap = contract["bootstrapConfig"]
     assert bootstrap["protocol"] == 1
     assert bootstrap["limits"]["maxMessageBytes"] > 0
@@ -87,40 +90,20 @@ def test_extraction_succeeds_on_the_current_web_sources() -> None:
     assert len(bootstrap["themeTokens"]) > 15
 
 
-def test_only_hand_written_files_are_committed_to_the_skill() -> None:
-    committed = {
-        path.name for path in SCRIPTS_DIR.iterdir() if path.is_file() and path.suffix != ".pyc"
-    }
-    assert committed == HAND_WRITTEN, committed ^ HAND_WRITTEN
-    assert not (SKILL_DIR / "preview").exists()
+def test_the_checkout_holds_no_generated_asset() -> None:
+    # The generated copies exist only in built artifacts; the checkout must stay free of them.
+    assert not [name for name in GENERATED if (SCRIPTS_DIR / name).exists()]
 
 
 def test_load_skill_lists_every_hand_written_driver_file() -> None:
     # load_skill lists only root files and references/, scripts/, assets/ (load_skill.py).
-    listed = set(list_skill_resources(_space_skill()))
+    skill = _space_skill()
+    from omnigent.tools.builtins.load_skill import list_skill_resources
+
+    listed = set(list_skill_resources(skill))
     expected = {f"scripts/{name}" for name in HAND_WRITTEN}
     assert expected <= listed, expected - listed
     assert "scripts/preview.py" in listed
-
-
-def test_package_data_includes_every_skill_file() -> None:
-    # Installed runners read the wheel's copy of the skill, so each file must match a pattern.
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
-    patterns = pyproject["tool"]["setuptools"]["package-data"]["omnigent.resources.skills"]
-    skills_root = REPO_ROOT / "omnigent" / "resources" / "skills"
-    relative_paths = [
-        path.relative_to(skills_root).as_posix()
-        for path in SKILL_DIR.rglob("*")
-        if path.is_file() and "__pycache__" not in path.parts
-    ]
-    relative_paths += [f"space/scripts/{name}" for name in GENERATED]
-    unpackaged = [
-        path
-        for path in relative_paths
-        if not any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
-    ]
-    assert unpackaged == [], unpackaged
-    assert "*/scripts/*" in patterns
 
 
 def test_the_palette_covers_exactly_the_theme_tokens_the_host_sends() -> None:
@@ -145,7 +128,7 @@ def test_the_example_seed_declares_the_action_and_collection_the_page_uses() -> 
 
 
 def test_the_frame_document_matches_the_app_frame_policy() -> None:
-    preview = _load_module("space_preview_under_test", SCRIPTS_DIR / "preview.py")
+    preview = _preview()
     assets = _render()
     contract = json.loads(assets["frame_contract.json"])
     document = preview.frame_document("<!DOCTYPE html><p>Hi</p>", assets, "nonce-1")
@@ -159,14 +142,25 @@ def test_the_frame_document_matches_the_app_frame_policy() -> None:
 
 
 def test_the_driver_module_imports_without_playwright() -> None:
-    preview = _load_module("space_preview_under_test", SCRIPTS_DIR / "preview.py")
-    assert callable(preview.main)
-    assert preview.PREVIEW_DIR == SCRIPTS_DIR
+    # Run in a process where Playwright cannot be imported, so the check does not depend on
+    # what this environment has installed.
+    code = (
+        "import importlib.util, sys\n"
+        "sys.modules['playwright'] = None\n"
+        "driver = " + repr(str(SCRIPTS_DIR / "preview.py")) + "\n"
+        "spec = importlib.util.spec_from_file_location('driver', driver)\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(module)\n"
+        "assert callable(module.main)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
-# -- The stand-in host, over a MessagePort under Node (no browser) ------------------------------
+# -- The stand-in host, over a MessagePort under Node (no browser) -------------------------------
 
-HARNESS = Path(__file__).resolve().parent / "fake_host_harness.cjs"
 SEED = {
     "collections": {"ideas": [{"id": "idea-1", "value": {"title": "A"}}]},
     "actions": {"summarize": {"outcome": "done", "summary": "S", "delayMs": 10}},
@@ -188,7 +182,9 @@ def _context(seed: dict) -> dict:
     }
 
 
-def _run_stand_in(tmp_path: Path, seed: dict, requests: list[dict], failures=None) -> dict:
+def _run_stand_in(
+    tmp_path: Path, seed: dict, requests: list[dict], failures: list[dict] | None = None
+) -> dict:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is needed to run the stand-in host harness")
@@ -212,23 +208,23 @@ def _run_stand_in(tmp_path: Path, seed: dict, requests: list[dict], failures=Non
     return json.loads(completed.stdout)
 
 
-def _create(value: dict, key: str) -> dict:
+def _create(value: dict, key: str, collection: str = "ideas") -> dict:
     return {
         "method": "data.v1.create",
-        "params": {"collection": "ideas", "value": value, "operationId": key},
+        "params": {"collection": collection, "value": value, "operationId": key},
     }
 
 
-def test_the_stand_in_connects_and_delivers_the_init_context(tmp_path: Path) -> None:
-    outcome = _run_stand_in(tmp_path, SEED, [])
-    assert outcome["connected"] is True
-    assert outcome["init"]["permissions"] == SEED["permissions"]
+def _list(collection: str = "ideas", **extra: object) -> dict:
+    return {"method": "data.v1.list", "params": {"collection": collection, "limit": 10, **extra}}
 
 
 def test_a_fault_configured_before_mount_hits_the_first_call_after_connect(tmp_path: Path) -> None:
     failures = [{"method": "data.v1.list", "code": "UNAVAILABLE", "count": 1}]
-    requests = [{"method": "data.v1.list", "params": {"collection": "ideas", "limit": 10}}] * 2
-    first, second = _run_stand_in(tmp_path, SEED, requests, failures)["responses"]
+    outcome = _run_stand_in(tmp_path, SEED, [_list(), _list()], failures)
+    assert outcome["connected"] is True
+    assert outcome["init"]["permissions"] == SEED["permissions"]
+    first, second = outcome["responses"]
     assert first["error"]["code"] == "UNAVAILABLE"
     assert second["ok"] is True
 
@@ -240,13 +236,72 @@ def test_distinct_idempotency_keys_with_a_shared_prefix_create_distinct_records(
         _create({"title": "B"}, "add-idea-1"),
         _create({"title": "C"}, "add-idea-2"),
         _create({"title": "B"}, "add-idea-1"),  # the same key again: a replay, not a new record
-        {"method": "data.v1.list", "params": {"collection": "ideas", "limit": 10}},
+        _list(limit=10),
     ]
     first, second, replay, listing = _run_stand_in(tmp_path, SEED, requests)["responses"]
     assert first["ok"] and second["ok"], (first, second)
     assert first["result"]["id"] != second["result"]["id"]
     assert replay["result"]["id"] == first["result"]["id"]
     assert len(listing["result"]["items"]) == 3
+
+
+def test_an_applied_but_lost_create_is_not_duplicated_by_a_same_key_retry(tmp_path: Path) -> None:
+    failures = [
+        {"method": "data.v1.create", "code": "UNAVAILABLE", "count": 1, "appliedButLost": True}
+    ]
+    lost, retry = _run_stand_in(
+        tmp_path, SEED, [_create({"title": "B"}, "k1"), _create({"title": "B"}, "k1")], failures
+    )["responses"]
+    assert lost["error"]["code"] == "UNAVAILABLE" and lost["error"]["mayHaveApplied"] is True
+    assert retry["ok"] is True
+    outcome = _run_stand_in(
+        tmp_path,
+        SEED,
+        [_create({"title": "B"}, "k1"), _create({"title": "B"}, "k1"), _list()],
+        failures,
+    )
+    records = outcome["state"]["ideas"]
+    assert [record["value"]["title"] for record in records] == ["A", "B"]
+
+
+def test_prototype_colliding_keys_succeed_and_are_stored(tmp_path: Path) -> None:
+    requests = [
+        _create({"title": "one"}, "__proto__", collection="constructor"),
+        _create({"title": "two"}, "constructor", collection="constructor"),
+        {
+            "method": "agent.v1.request",
+            "params": {"action": "constructor", "params": {}, "operationId": "toString"},
+        },
+    ]
+    outcome = _run_stand_in(tmp_path, SEED, requests)
+    first, second, undeclared = outcome["responses"]
+    assert first["ok"] and second["ok"], (first, second)
+    assert undeclared["error"]["code"] == "INVALID_ARGUMENT"
+    assert [record["value"]["title"] for record in outcome["state"]["constructor"]] == [
+        "one",
+        "two",
+    ]
+
+
+def test_cached_and_live_reads_page_the_same_way_at_the_boundary(tmp_path: Path) -> None:
+    records = [{"id": f"idea-{number}", "value": {"title": str(number)}} for number in range(101)]
+    seed = {**SEED, "collections": {"ideas": records}, "cachedCollections": ["ideas"]}
+    outcome = _run_stand_in(
+        tmp_path,
+        seed,
+        [_list(limit=100), _list(limit=100, cursor="100")],
+    )
+    cached = next(
+        item for item in outcome["init"]["cachedReads"] if item["params"]["collection"] == "ideas"
+    )
+    live_first, live_second = outcome["responses"]
+    assert cached["result"]["nextCursor"] == live_first["result"]["nextCursor"] == "100"
+    assert [item["id"] for item in cached["result"]["items"]] == [
+        item["id"] for item in live_first["result"]["items"]
+    ]
+    assert len(live_first["result"]["items"]) == 100
+    assert [item["id"] for item in live_second["result"]["items"]] == ["idea-100"]
+    assert live_second["result"]["nextCursor"] is None
 
 
 def test_stale_versions_and_missing_records_fail_with_the_sdk_codes(tmp_path: Path) -> None:
@@ -290,15 +345,18 @@ def test_stale_versions_and_missing_records_fail_with_the_sdk_codes(tmp_path: Pa
     assert absent["ok"] is True and absent["result"] is None
 
 
-def test_read_only_permissions_refuse_record_writes(tmp_path: Path) -> None:
-    read_only_seed = {
-        **SEED,
-        "permissions": {"writeData": False, "writeOwnData": False, "publish": True},
-    }
-    (refused,) = _run_stand_in(tmp_path, read_only_seed, [_create({"title": "B"}, "k1")])[
+def test_read_only_effective_permissions_refuse_writes_and_keep_the_records(
+    tmp_path: Path,
+) -> None:
+    # The driver's effective seed is the one the SDK context and the host both use.
+    effective = _preview().effective_seed({"permissions": {"publish": True}}, read_only=True)
+    assert effective["permissions"] == {"writeData": False, "writeOwnData": False, "publish": True}
+    seeded = {**SEED, **effective}
+    refused, listing = _run_stand_in(tmp_path, seeded, [_create({"title": "B"}, "k1"), _list()])[
         "responses"
     ]
     assert refused["error"]["code"] == "PERMISSION_DENIED"
+    assert [item["value"]["title"] for item in listing["result"]["items"]] == ["A"]
 
 
 def test_every_method_the_sdk_can_call_gets_an_answer(tmp_path: Path) -> None:
@@ -340,29 +398,48 @@ def test_a_declared_action_replays_under_the_same_key(tmp_path: Path) -> None:
 # -- Driver logic that needs no browser ----------------------------------------------------------
 
 
-def test_effective_permissions_fill_defaults_and_withdraw_writes_when_read_only() -> None:
-    preview = _load_module("space_preview_under_test", SCRIPTS_DIR / "preview.py")
-    defaults = preview.effective_seed({}, read_only=False)["permissions"]
-    assert defaults == {"writeData": True, "writeOwnData": True, "publish": False}
-    read_only = preview.effective_seed({"permissions": {"publish": True}}, read_only=True)[
-        "permissions"
-    ]
-    assert read_only == {"writeData": False, "writeOwnData": False, "publish": True}
+def test_effective_permissions_fill_defaults() -> None:
+    preview = _preview()
+    assert preview.effective_seed({}, read_only=False)["permissions"] == {
+        "writeData": True,
+        "writeOwnData": True,
+        "publish": False,
+    }
 
 
 def test_text_expectations_return_the_first_matching_state() -> None:
-    preview = _load_module("space_preview_under_test", SCRIPTS_DIR / "preview.py")
+    preview = _preview()
     reads = iter(["Pending", "Done"])
     waits: list[int] = []
-    text = preview.wait_for_text(lambda: next(reads), waits.append, 5000, 1000, "Pending")
-    assert text == "Pending" and waits == []
+    assert (
+        preview.wait_for_text(lambda: next(reads), waits.append, 5000, 1000, "Pending")
+        == "Pending"
+    )
+    assert waits == []
 
 
 def test_text_expectations_time_out_with_the_last_text() -> None:
-    preview = _load_module("space_preview_under_test", SCRIPTS_DIR / "preview.py")
+    preview = _preview()
     reads = iter(["Queued", "Running"])
-    text = preview.wait_for_text(lambda: next(reads), lambda _ms: None, 1000, 1000, "Done")
-    assert text == "Running"
+    assert (
+        preview.wait_for_text(lambda: next(reads), lambda _ms: None, 1000, 1000, "Done")
+        == "Running"
+    )
+
+
+def test_console_errors_after_the_probe_boundary_count_unless_expected() -> None:
+    preview = _preview()
+    before = ["TypeError: earlier application error"]
+    after = ["Refused to connect to https://preview.invalid/ping", "Error: late application error"]
+    # The probe starts after the first message: its refusal is expected, the later error is not.
+    assert preview.unexpected_console_errors(before + after, probe_start=len(before)) == [
+        "TypeError: earlier application error",
+        "Error: late application error",
+    ]
+    # The same refusal text before the probe is an application error.
+    assert preview.unexpected_console_errors(
+        ["Refused to connect to https://preview.invalid/ping"], probe_start=1
+    ) == ["Refused to connect to https://preview.invalid/ping"]
 
 
 class _FakeFrame:
@@ -377,7 +454,7 @@ class _FakeFrame:
 
 
 def test_enabled_expectations_fail_on_a_missing_control() -> None:
-    preview = _load_module("space_preview_under_test", SCRIPTS_DIR / "preview.py")
+    preview = _preview()
     step = {"expect_enabled": {"selector": "#absent", "enabled": False}}
     (check,) = preview.run_step(step, 0, None, _FakeFrame(exists=False), {})
     assert check.ok is False and check.detail == "absent"
@@ -386,15 +463,18 @@ def test_enabled_expectations_fail_on_a_missing_control() -> None:
 
 
 def test_the_parent_document_carries_the_app_frame_policy() -> None:
-    preview = _load_module("space_preview_under_test", SCRIPTS_DIR / "preview.py")
+    preview = _preview()
     assert _contract()["hostContentSecurityPolicy"] == "frame-src 'none'"
     page = preview.host_page("frame-src 'none'")
     assert '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'">' in page
 
 
-def test_the_driver_blocks_outbound_requests_and_frame_navigation(tmp_path: Path) -> None:
+# -- Browser lane: containment, skipped only when Chromium is not installed ----------------------
+
+
+def test_the_driver_contains_a_space_that_navigates_its_frame_out(tmp_path: Path) -> None:
     """A space that sets its frame's location to a local listener must not reach it, and the run
-    must fail. Skipped when no Chromium build is installed for Playwright."""
+    fails. Either the parent policy or the request guard may stop it first."""
     hits: list[str] = []
 
     class Listener(BaseHTTPRequestHandler):
@@ -446,10 +526,17 @@ def test_the_driver_blocks_outbound_requests_and_frame_navigation(tmp_path: Path
     finally:
         server.shutdown()
         server.server_close()
-    if completed.returncode == 2 and "browser could not start" in completed.stderr:
-        pytest.skip("no Chromium build for Playwright in this environment")
+    if completed.returncode == 2 and _preview().BROWSER_UNAVAILABLE in completed.stderr:
+        pytest.skip("Chromium is not installed for Playwright in this environment")
+    assert hits == [], "the listener was reached"
+    assert completed.returncode == 1, completed.stderr
     report = json.loads((out / "report.json").read_text())
     failed = " ".join(report["failed_checks"])
-    assert completed.returncode == 1
-    assert "no outbound requests from the preview" in failed, failed
-    assert hits == [], "the listener was reached"
+    assert any(
+        marker in failed
+        for marker in (
+            "no outbound requests from the preview",
+            "the space did not navigate its frame",
+            "no frame script errors, CSP violations or navigation reports",
+        )
+    ), failed

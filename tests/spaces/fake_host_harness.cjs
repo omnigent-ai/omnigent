@@ -1,6 +1,6 @@
 // Drives the space preview's stand-in host under Node, with no browser. It plays the frame side
 // over a MessagePort: it says hello, takes the connect message, and sends SDK-shaped requests.
-// Usage: node fake_host_harness.cjs SCENARIO.json. Prints JSON: { connected, init, responses }.
+// Usage: node fake_host_harness.cjs SCENARIO.json. Prints JSON: { connected, init, responses, state }.
 'use strict';
 
 const fs = require('node:fs');
@@ -104,7 +104,7 @@ async function main() {
     responses.push({ method: request.method, ok: response.ok, result: response.result, error: response.error });
   }
   port.close();
-  console.log(JSON.stringify({ connected: host.connected(), init, responses }));
+  console.log(JSON.stringify({ connected: host.connected(), init, responses, state: host.state() }));
 }
 
 main().catch((error) => {
