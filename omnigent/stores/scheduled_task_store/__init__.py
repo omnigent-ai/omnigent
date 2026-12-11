@@ -292,21 +292,10 @@ class ScheduledTaskStore(ABC):
         :returns: The page and the ``(created_at, id)`` to continue after, or
             ``None`` at the end. The cursor advances over examined tasks that are
             left out, so a page can be short or empty and still continue.
+        :raises NotImplementedError: In a store without a bounded page query.
         """
-        if not 1 <= limit <= 500:
-            raise ValueError("limit must be between 1 and 500")
-        examined = sorted(
-            (
-                task
-                for task in self.list(owner_user_id=owner_user_id, kinds=kinds)
-                if task.user_id == owner_user_id
-                and (after is None or (task.created_at, task.id) > after)
-            ),
-            key=lambda task: (task.created_at, task.id),
-        )[: limit + 1]
-        page = examined[:limit]
-        cursor = (page[-1].created_at, page[-1].id) if len(examined) > limit else None
-        return [task for task in page if task.agent_id not in exclude_agent_ids], cursor
+        del owner_user_id, exclude_agent_ids, kinds, after, limit
+        raise NotImplementedError
 
     def list_inbox_failures(
         self,

@@ -2029,21 +2029,40 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = _timestamp_cursor(after, "Invalid scheduled tasks cursor")
         paged = limit is not None or after is not None
+        kinds = None if kind == "all" else ("automation",)
         tasks: list[ScheduledTask] = []
-        while True:
-            page, cursor = await asyncio.to_thread(
-                store.list_page,
-                owner_user_id=owner_id,
-                exclude_agent_ids=PROACTIVE_AGENT_IDS,
-                kinds=None if kind == "all" else ("automation",),
-                after=cursor,
-                limit=(limit or _TASK_LIST_DEFAULT_PAGE_SIZE)
-                if paged
-                else _TASK_LIST_READ_BATCH_SIZE,
-            )
-            tasks.extend(t for t in page if owns_scheduled_task(t, owner_id))
-            if paged or cursor is None:
-                break
+        try:
+            while True:
+                page, cursor = await asyncio.to_thread(
+                    store.list_page,
+                    owner_user_id=owner_id,
+                    exclude_agent_ids=PROACTIVE_AGENT_IDS,
+                    kinds=kinds,
+                    after=cursor,
+                    limit=(limit or _TASK_LIST_DEFAULT_PAGE_SIZE)
+                    if paged
+                    else _TASK_LIST_READ_BATCH_SIZE,
+                )
+                tasks.extend(t for t in page if owns_scheduled_task(t, owner_id))
+                if paged or cursor is None:
+                    break
+        except NotImplementedError as exc:
+            # A store without a page query still lists everything in one read.
+            if paged:
+                raise HTTPException(
+                    status_code=501, detail="paging scheduled tasks is not supported"
+                ) from exc
+            tasks = [
+                t
+                for t in await asyncio.to_thread(
+                    store.list,
+                    owner_user_id=owner_id,
+                    exclude_agent_ids=PROACTIVE_AGENT_IDS,
+                    kinds=kinds,
+                )
+                if owns_scheduled_task(t, owner_id)
+            ]
+            cursor = None
         task_ids = [t.id for t in tasks]
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a

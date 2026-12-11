@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import SqlScheduledTask, current_workspace_id, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -49,12 +49,12 @@ def store(db_uri: str) -> SqlAlchemyScheduledTaskStore:
 
 
 @contextmanager
-def _limited_selects(store: SqlAlchemyScheduledTaskStore) -> Iterator[list[tuple[str, Any]]]:
-    """Record the paged ``SELECT`` statements, with parameters, that a block runs."""
+def _task_selects(store: SqlAlchemyScheduledTaskStore) -> Iterator[list[tuple[str, Any]]]:
+    """Record the ``scheduled_tasks`` reads, with parameters, that a block runs."""
     statements: list[tuple[str, Any]] = []
 
     def record(_conn: Any, _cursor: Any, statement: str, params: Any, *_: Any) -> None:
-        if statement.lstrip().upper().startswith("SELECT") and "LIMIT" in statement:
+        if statement.lstrip().upper().startswith("SELECT") and "FROM scheduled_tasks" in statement:
             statements.append((statement, params))
 
     sa.event.listen(store._engine, "before_cursor_execute", record)
@@ -67,7 +67,8 @@ def _limited_selects(store: SqlAlchemyScheduledTaskStore) -> Iterator[list[tuple
 def _assert_sqlite_seeks(
     store: SqlAlchemyScheduledTaskStore, statements: list[tuple[str, Any]], index: str
 ) -> None:
-    """On SQLite, each statement seeks *index* and needs no sort of its own."""
+    """Each statement is limited and, on SQLite, seeks *index* without a sort of its own."""
+    assert statements and all("LIMIT" in statement for statement, _ in statements)
     if store._engine.dialect.name != "sqlite":
         return
     with store._engine.connect() as connection:
@@ -633,13 +634,55 @@ def test_list_active_all_workspaces_pages_beyond_batch_size(
         False,
     }
 
-    with _limited_selects(store) as statements:
+    with _task_selects(store) as statements:
         returned_ids = [t.id for t in store.list_active_all_workspaces()]
 
     assert sorted(returned_ids) == sorted(created_ids)  # no gaps, no dupes
     # 7 unscheduled and 6 scheduled active tasks; each walk ends on a short batch.
     assert len(statements) == 6
     _assert_sqlite_seeks(store, statements, "ix_scheduled_tasks_due")
+
+
+def test_list_active_all_workspaces_reads_a_task_moved_mid_scan(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A task rescheduled later between batches is read again, and the scan still ends."""
+    store._active_boot_batch_size = 2
+    store.configure_dispatch(True)
+    ids = [_due_task(store, f"moved_{index}").id for index in range(3)]
+    with store._engine.begin() as connection:
+        for task_id, next_run_at in zip(ids, (100, 200, 300), strict=True):
+            connection.execute(
+                sa.update(SqlScheduledTask)
+                .where(SqlScheduledTask.id == task_id)
+                .values(next_run_at=next_run_at)
+            )
+    scheduled_pages = 0
+
+    def reschedule_after_first_page(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        nonlocal scheduled_pages
+        if "FROM scheduled_tasks" not in statement or "IS NOT NULL" not in statement:
+            return
+        scheduled_pages += 1
+        assert scheduled_pages < 10, "the boot scan stopped advancing"
+        if scheduled_pages == 1:
+            with store._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlScheduledTask)
+                    .where(SqlScheduledTask.id == ids[1])
+                    .values(next_run_at=400)
+                )
+
+    sa.event.listen(store._engine, "after_cursor_execute", reschedule_after_first_page)
+    try:
+        tasks = store.list_active_all_workspaces()
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", reschedule_after_first_page)
+
+    assert sorted(task.id for task in tasks) == sorted(ids)
+    moved = next(task for task in tasks if task.id == ids[1])
+    # Databases that read the scan from one snapshot never see the move.
+    assert moved.next_run_at in (200, 400)
 
 
 def test_list_page_examines_one_page_of_the_owners_tasks(
@@ -687,14 +730,14 @@ def test_list_page_examines_one_page_of_the_owners_tasks(
             if cursor is None:
                 return seen, pages
 
-    with _limited_selects(store) as automation_reads:
+    with _task_selects(store) as automation_reads:
         automations, pages = walk(
             exclude_agent_ids=frozenset({_uid("hidden-agent")}), kinds=("automation",)
         )
     # Seven automations, two left out, still take four pages.
     assert automations == kept and pages == 4
     _assert_sqlite_seeks(store, automation_reads, "ix_scheduled_tasks_kind_scope")
-    with _limited_selects(store) as every_kind_reads:
+    with _task_selects(store) as every_kind_reads:
         every_kind, _ = walk()
     assert sorted(every_kind) == sorted([*kept, hidden, timer])
     assert deleted not in every_kind
@@ -1685,8 +1728,8 @@ def test_list_running_runs_for_tasks_filters_status_and_tasks(
         scheduled_at=200,
     )
 
-    # Enough ids for more than one batch, so the two tasks can land in different ones.
-    task_ids = [_uid("task_a"), _uid("task_b"), *(_uid(f"absent_{i}") for i in range(500))]
+    # 499 ids that sort first put the two tasks on either side of the 500-id batch boundary.
+    task_ids = [_uid("task_a"), _uid("task_b"), *(f"{i:032x}" for i in range(499))]
     with recorded_statements(engines=[store._engine]) as statements:
         got = store.list_running_runs_for_tasks(task_ids)
         latest = store.list_latest_run_status_for_tasks(task_ids)

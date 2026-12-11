@@ -63,6 +63,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
 )
@@ -457,7 +458,11 @@ async def test_route_store_calls_leave_the_event_loop(
     assert expected_calls <= calls
 
 
-async def test_task_list_pages_on_request_and_lists_everything_by_default(auth_client):
+async def test_task_list_pages_on_request_and_lists_everything_by_default(
+    auth_client, auth_app, monkeypatch
+):
+    # Unpaged reads walk the store in batches; three tasks take two.
+    monkeypatch.setattr(scheduled_tasks_routes, "_TASK_LIST_READ_BATCH_SIZE", 2)
     created = []
     for index in range(3):
         resp = await auth_client.post(
@@ -486,6 +491,16 @@ async def test_task_list_pages_on_request_and_lists_everything_by_default(auth_c
     for params in ({"after": "not-a-cursor"}, {"limit": 0}, {"limit": 201}):
         refused = await auth_client.get("/v1/scheduled-tasks", params=params, headers=_headers())
         assert refused.status_code == 422, params
+    # A store without a page query still lists everything, but cannot page.
+    store = auth_app.state.scheduled_task_store
+    monkeypatch.setattr(store, "list_page", ScheduledTaskStore.list_page.__get__(store))
+    fallback = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert fallback.status_code == 200, fallback.text
+    assert fallback.json() == {**unpaged.json(), "next_cursor": None}
+    unsupported = await auth_client.get(
+        "/v1/scheduled-tasks", params={"limit": 2}, headers=_headers()
+    )
+    assert unsupported.status_code == 501, unsupported.text
 
 
 async def test_slow_task_list_keeps_requests_responsive(auth_client, auth_app, monkeypatch):

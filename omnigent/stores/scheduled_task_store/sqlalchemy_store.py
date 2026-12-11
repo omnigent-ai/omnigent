@@ -1082,7 +1082,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     stmt = select(SqlScheduledTask).where(active, scope)
                     if cursor is not None:
                         stmt = stmt.where(self._cursor_after(cursor_columns, cursor))
-                    rows = session.scalars(stmt.order_by(*order).limit(batch_size)).all()
+                    # Refresh rows read on an earlier page, so a moved task's cursor is current.
+                    stmt = stmt.order_by(*order).limit(batch_size)
+                    rows = session.scalars(stmt.execution_options(populate_existing=True)).all()
                     for row in rows:
                         tasks[(row.workspace_id, row.id)] = _to_entity(row)
                     if len(rows) < batch_size:
