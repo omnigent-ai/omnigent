@@ -1,0 +1,274 @@
+"""Guards the reconnect catch-up request budget, response cap and fixed statement count."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from fastapi import FastAPI
+
+import omnigent.runner.app as runner_app_module
+import omnigent.server.routes.sessions.routes_items as routes_items_module
+from omnigent.db.utils import get_or_create_engine
+from omnigent.entities import MessageData, NewConversationItem
+from omnigent.runner import create_runner_app
+from omnigent.runner._entry import _on_tunnel_reconnect
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.stores.conversation_store import ConversationStore
+from tests._helpers.statements import recorded_statements
+from tests.server.test_runner_query_budget import budget_app as budget_app
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.parametrize("features", [""])]
+
+_TOKEN = "catch-up-budget-token"
+_RUNNER = token_bound_runner_id(_TOKEN)
+_CATCH_UP_PATH = "/v1/session-items/catch-up"
+_SESSION_COUNT = 300
+_CHANGED_INDEXES = (7, 150, 299)
+_REQUEST_BUDGET = 3
+
+
+def _message(text: str) -> NewConversationItem:
+    return NewConversationItem(
+        type="message",
+        response_id="resp_catch_up_budget",
+        data=MessageData(
+            role="assistant", content=[{"type": "output_text", "text": text}], agent="worker"
+        ),
+    )
+
+
+def _seed_sessions(store: ConversationStore, count: int, texts: int) -> list[str]:
+    session_ids = []
+    for index in range(count):
+        conversation = store.create_conversation(runner_id=_RUNNER)
+        store.append(conversation.id, [_message(f"seed-{index}-{text}") for text in range(texts)])
+        session_ids.append(conversation.id)
+    return session_ids
+
+
+@contextmanager
+def _isolated_histories() -> Iterator[dict[str, list]]:
+    # Other tests leave sessions in the module-level history ref; set them aside for a run.
+    histories = runner_app_module._session_histories_ref
+    leftover = dict(histories)
+    histories.clear()
+    try:
+        yield histories
+    finally:
+        histories.clear()
+        histories.update(leftover)
+
+
+@dataclass
+class _Wire:
+    # Every request the runner sent to the server, as (method, path).
+    requests: list[tuple[str, str]] = field(default_factory=list)
+    # Items carried by each catch-up batch response, in order.
+    batch_item_counts: list[int] = field(default_factory=list)
+
+
+@asynccontextmanager
+async def _runner_on(app: FastAPI) -> AsyncIterator[tuple[FastAPI, _Wire]]:
+    wire = _Wire()
+
+    async def record_request(request: httpx.Request) -> None:
+        wire.requests.append((request.method, request.url.path))
+
+    async def record_response(response: httpx.Response) -> None:
+        if response.request.method == "POST" and response.request.url.path == _CATCH_UP_PATH:
+            await response.aread()
+            body = response.json()
+            wire.batch_item_counts.append(
+                sum(len(entry["data"]) for entry in body.get("sessions", []))
+            )
+
+    server_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN},
+        event_hooks={"request": [record_request], "response": [record_response]},
+    )
+    runner_app = create_runner_app(server_client=server_client)
+    try:
+        async with runner_app.router.lifespan_context(runner_app):
+            yield runner_app, wire
+    finally:
+        await server_client.aclose()
+
+
+async def _seed_history_and_cursors(runner_app: FastAPI, histories: dict, session_ids: list[str]):
+    # Session init needs a harness process manager, so the runner's session registry is seeded
+    # directly. One catch-up pass then loads each history and sets its cursor.
+    for session_id in session_ids:
+        histories[session_id] = []
+    await runner_app.state.catch_up_scan()
+
+
+def _texts_in_order(history: list, pattern: str) -> list[int]:
+    return [int(match) for match in re.findall(pattern, json.dumps(history))]
+
+
+async def test_reconnect_catch_up_stays_within_a_fixed_request_budget(
+    budget_app: FastAPI,
+) -> None:
+    store = budget_app.state.runner_router._conversation_store
+    session_ids = _seed_sessions(store, _SESSION_COUNT, 2)
+    with _isolated_histories() as histories:
+        async with _runner_on(budget_app) as (runner_app, wire):
+            await _seed_history_and_cursors(runner_app, histories, session_ids)
+            assert all(len(histories[session_id]) == 2 for session_id in session_ids)
+
+            changed = [session_ids[index] for index in _CHANGED_INDEXES]
+            for session_id in changed:
+                store.append(
+                    session_id,
+                    [_message(f"{session_id}-new-a"), _message(f"{session_id}-new-b")],
+                )
+            before = {session_id: len(histories[session_id]) for session_id in changed}
+            wire.requests.clear()
+
+            # The tunnel fires this callback on every reconnect.
+            await _on_tunnel_reconnect(runner_app.state.catch_up_scan)()
+
+            print(f"CATCH-UP REQUESTS: total={len(wire.requests)} for {_SESSION_COUNT} sessions")
+            assert len(wire.requests) <= _REQUEST_BUDGET
+            for session_id in changed:
+                new_history = json.dumps(histories[session_id][before[session_id] :])
+                assert new_history.index(f"{session_id}-new-a") < new_history.index(
+                    f"{session_id}-new-b"
+                )
+                assert len(histories[session_id]) == before[session_id] + 2
+
+
+async def test_catch_up_pages_sessions_past_the_response_cap_in_order(
+    budget_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two sessions cannot share one response past the cap; the deferred one must still catch up.
+    monkeypatch.setattr(routes_items_module, "CATCH_UP_MAX_ITEMS", 150)
+    store = budget_app.state.runner_router._conversation_store
+    long_id, short_id = _seed_sessions(store, 2, 2)
+    with _isolated_histories() as histories:
+        async with _runner_on(budget_app) as (runner_app, wire):
+            await _seed_history_and_cursors(runner_app, histories, [long_id, short_id])
+            store.append(long_id, [_message(f"long-{index}") for index in range(250)])
+            store.append(short_id, [_message(f"short-{index}") for index in range(100)])
+            wire.batch_item_counts.clear()
+
+            await runner_app.state.catch_up_scan()
+
+            print(f"CATCH-UP BATCH ITEMS: {wire.batch_item_counts}")
+            assert max(wire.batch_item_counts) <= 150
+            assert len(wire.batch_item_counts) > 1
+            assert _texts_in_order(histories[long_id], r"long-(\d+)") == list(range(250))
+            assert _texts_in_order(histories[short_id], r"short-(\d+)") == list(range(100))
+
+
+async def test_catch_up_route_statement_count_is_flat_in_session_count(
+    budget_app: FastAPI, db_uri: str
+) -> None:
+    # Cursor resolution and the item read are fixed statements; session count must not add more.
+    store = budget_app.state.runner_router._conversation_store
+    server_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=budget_app),
+        base_url="http://server",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN},
+    )
+
+    async def statements_for(session_ids: list[str], first_item_ids: dict[str, str]) -> int:
+        body = {
+            "sessions": [
+                {"session_id": session_id, "after": first_item_ids[session_id]}
+                for session_id in session_ids
+            ],
+            "limit": 100,
+        }
+        with recorded_statements(db_uri) as statements:
+            response = await server_client.post(_CATCH_UP_PATH, json=body)
+        assert response.status_code == 200, response.text
+        assert len(response.json()["sessions"]) == len(session_ids)
+        print(f"ROUTE RESPONSE BYTES: {len(response.content)} for {len(session_ids)} items")
+        return len(statements)
+
+    try:
+        counts = {}
+        for count in (3, 150, 500):
+            session_ids = _seed_sessions(store, count, 2)
+            first_item_ids = {
+                session_id: store.list_items(session_id, limit=1).data[0].id
+                for session_id in session_ids
+            }
+            counts[count] = await statements_for(session_ids, first_item_ids)
+        print(f"ROUTE STATEMENTS PER BATCH: {counts}")
+        assert len(set(counts.values())) == 1
+    finally:
+        await server_client.aclose()
+
+
+async def test_catch_up_request_reads_at_most_the_cap_plus_one_row_per_session(
+    budget_app: FastAPI, db_uri: str
+) -> None:
+    # 500 sessions with deep backlogs: one request reads at most the cap plus one probe row each.
+    store = budget_app.state.runner_router._conversation_store
+    session_ids = _seed_sessions(store, 500, 110)
+    server_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=budget_app),
+        base_url="http://server",
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN},
+    )
+    engine = get_or_create_engine(db_uri)
+    rows_read: list[int] = []
+
+    def count_rows(connection, cursor, statement, parameters, context, executemany) -> None:
+        # The union returns every row it names, so counting it with the same parameters is exact.
+        if "catch_up_rows" in statement:
+            counter = connection.connection.cursor()
+            counter.execute(f"SELECT COUNT(*) FROM ({statement})", parameters)
+            rows_read.append(counter.fetchone()[0])
+
+    sa.event.listen(engine, "before_cursor_execute", count_rows)
+    try:
+        body = {"sessions": [{"session_id": sid} for sid in session_ids], "limit": 200}
+        response = await server_client.post(_CATCH_UP_PATH, json=body)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", count_rows)
+        await server_client.aclose()
+    assert response.status_code == 200, response.text
+    returned = sum(len(entry["data"]) for entry in response.json()["sessions"])
+    cap = routes_items_module.CATCH_UP_MAX_ITEMS
+    print(f"ROWS READ: {rows_read} returned={returned} bound={cap + len(session_ids)}")
+    assert len(rows_read) == 1
+    assert rows_read[0] <= cap + len(session_ids)
+    assert returned <= cap
+
+
+async def test_a_trailing_user_input_restarts_its_turn_at_once_after_the_catch_up_read(
+    budget_app: FastAPI,
+) -> None:
+    # The restart starts inside the scan, before the event loop yields, so it is visible on return.
+    store = budget_app.state.runner_router._conversation_store
+    [session_id] = _seed_sessions(store, 1, 2)
+    with _isolated_histories() as histories:
+        async with _runner_on(budget_app) as (runner_app, _wire):
+            histories[session_id] = []
+            await runner_app.state.catch_up_scan()
+            store.append(
+                session_id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="resp_catch_up_user",
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "hello again"}]
+                        ),
+                    )
+                ],
+            )
+            await runner_app.state.catch_up_scan()
+            assert session_id in runner_app.state.active_turns

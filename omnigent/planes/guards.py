@@ -31,6 +31,7 @@ CONVERSATION_READS = frozenset(
         "get_item",
         "transcript_boundary_after_item",
         "list_items",
+        "list_items_after_cursors",
         "list_latest_message_items_for_conversations",
         "list_conversations",
         "search",

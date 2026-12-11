@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -31,6 +31,7 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    union_all,
     update,
 )
 from sqlalchemy.engine import CursorResult
@@ -1326,6 +1327,93 @@ def _latest_message_items_query(
         )
         .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
     )
+
+
+def _page_catch_up_rows(
+    rows: Sequence[Any],
+    session_ids: Iterable[str],
+    limit: int,
+) -> tuple[dict[str, list[Any]], set[str]]:
+    """
+    Group raw catch-up rows by session, sorted by position, and keep ``limit`` per session.
+
+    Sorting here, rather than trusting the database's row order, keeps each
+    session's page in position order and makes ``last_id`` safe to resume from.
+
+    :param rows: Raw rows, each with ``conversation_id`` and ``position``. Each
+        session may carry one extra row past ``limit`` to show it has more.
+    :param session_ids: Sessions in the order their pages should be returned.
+    :param limit: Rows kept per session.
+    :returns: ``(page rows per session, sessions with more rows past their page)``.
+    """
+    by_session: dict[str, list[Any]] = {}
+    for row in rows:
+        by_session.setdefault(row.conversation_id, []).append(row)
+    pages: dict[str, list[Any]] = {}
+    more: set[str] = set()
+    for session_id in session_ids:
+        session_rows = sorted(by_session.get(session_id, []), key=lambda row: row.position)
+        if not session_rows:
+            continue
+        pages[session_id] = session_rows[:limit]
+        if len(session_rows) > limit:
+            more.add(session_id)
+    return pages, more
+
+
+# SQLite caps a compound select at 500 members, one branch per session.
+_CURSOR_READ_MAX_SESSIONS = 500
+
+
+def _items_after_cursors_query(
+    after_by_session: Mapping[str, str | None],
+    positions: Mapping[tuple[str, str], int],
+    limit: int,
+) -> Any:
+    """
+    Build the read of new items for several sessions as one ``UNION ALL``.
+
+    Each session gets its own branch that seeks ``(workspace_id, conversation_id)``
+    on ``ix_conversation_items_conversation_id_position``, reads past its cursor
+    in position order and stops after ``limit + 1`` rows. Applies the same
+    workspace and pending-input filters as
+    :meth:`SqlAlchemyConversationStore.list_items`.
+
+    :param after_by_session: Cursor item id per session, ``None`` for the start.
+    :param positions: Resolved ``(session_id, cursor_id)`` to position.
+    :param limit: Items per session; one extra row marks ``has_more``.
+    :returns: Compound select of the columns :func:`_to_item` needs.
+    """
+    workspace_id = current_workspace_id()
+    branches = []
+    for session_id, after_id in after_by_session.items():
+        conditions = [
+            SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.conversation_id == session_id,
+            SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+        ]
+        if after_id is not None:
+            conditions.append(SqlConversationItem.position > positions[(session_id, after_id)])
+        branch = (
+            select(
+                SqlConversationItem.conversation_id,
+                SqlConversationItem.id,
+                SqlConversationItem.response_id,
+                SqlConversationItem.created_at,
+                SqlConversationItem.status,
+                SqlConversationItem.position,
+                SqlConversationItem.type,
+                SqlConversationItem.data,
+                SqlConversationItem.created_by,
+            )
+            .where(*conditions)
+            .order_by(asc(SqlConversationItem.position))
+            .limit(limit + 1)
+            .subquery()
+        )
+        branches.append(select(branch))
+    page_rows = union_all(*branches).subquery("catch_up_rows")
+    return select(page_rows).order_by(page_rows.c.conversation_id, page_rows.c.position)
 
 
 class SqlAlchemyConversationStore(ConversationStore):
@@ -4057,6 +4145,86 @@ class SqlAlchemyConversationStore(ConversationStore):
             decoded = self._decode_item_data_batch([row.data for row in rows])
             for row, data_json in zip(rows, decoded, strict=True):
                 result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
+        return result
+
+    def list_items_after_cursors(
+        self,
+        cursors: Sequence[tuple[str, str | None]],
+        limit: int = 100,
+    ) -> dict[str, PagedList[ConversationItem]]:
+        """
+        Return the items after each session's cursor, for many sessions at once.
+
+        Resolves all cursor ids in one statement, then reads the new items of
+        every session in a second statement. Statement count does not grow with
+        the number of sessions. A session with no new items is left out.
+
+        :param cursors: ``(session_id, after_item_id)`` pairs, e.g.
+            ``[("conv_abc123", "msg_xyz789"), ("conv_def456", None)]``. ``None``
+            reads from the start of the session.
+        :param limit: Maximum items returned per session, e.g. ``100``. A full
+            page reports ``has_more``.
+        :returns: Mapping ``{session_id: PagedList}`` in input order, holding
+            only sessions with new items.
+        :raises ValueError: If more than 500 sessions are given.
+        :raises StaleCursorError: If a cursor is not an item of its session.
+        """
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        after_by_session: dict[str, str | None] = {}
+        for session_id, after_id in cursors:
+            after_by_session.setdefault(session_id, after_id)
+        if not after_by_session:
+            return {}
+        if len(after_by_session) > _CURSOR_READ_MAX_SESSIONS:
+            raise ValueError(f"at most {_CURSOR_READ_MAX_SESSIONS} sessions per cursor read")
+        cursor_pairs = [
+            (session_id, after_id)
+            for session_id, after_id in after_by_session.items()
+            if after_id is not None
+        ]
+        with self._conv_session("list_session_items_after_cursors") as session:
+            positions: dict[tuple[str, str], int] = {}
+            if cursor_pairs:
+                cursor_rows = session.execute(
+                    select(
+                        SqlConversationItem.conversation_id,
+                        SqlConversationItem.id,
+                        SqlConversationItem.position,
+                    ).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        tuple_(SqlConversationItem.conversation_id, SqlConversationItem.id).in_(
+                            cursor_pairs
+                        ),
+                    )
+                ).all()
+                positions = {(row.conversation_id, row.id): row.position for row in cursor_rows}
+                for pair in cursor_pairs:
+                    if pair not in positions:
+                        raise StaleCursorError(pair[1])
+            rows = session.execute(
+                _items_after_cursors_query(after_by_session, positions, limit)
+            ).all()
+        pages, more = _page_catch_up_rows(rows, after_by_session, limit)
+        # Decode only the rows that are returned, not the probe rows past each page.
+        returned = [(session_id, row) for session_id, page in pages.items() for row in page]
+        decoded = self._decode_item_data_batch([row.data for _, row in returned])
+        items_by_session: dict[str, list[ConversationItem]] = {}
+        for (session_id, row), data_json in zip(returned, decoded, strict=True):
+            items_by_session.setdefault(session_id, []).append(
+                _to_item(row, data_json)  # type: ignore[arg-type]
+            )
+        result: dict[str, PagedList[ConversationItem]] = {}
+        for session_id in after_by_session:
+            items = items_by_session.get(session_id)
+            if not items:
+                continue
+            result[session_id] = PagedList(
+                data=items,
+                first_id=items[0].id,
+                last_id=items[-1].id,
+                has_more=session_id in more,
+            )
         return result
 
     def _encode_item_data(self, data_json: str) -> str:

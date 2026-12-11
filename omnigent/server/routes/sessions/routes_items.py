@@ -14,8 +14,9 @@ from fastapi import (
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
-from omnigent.errors import StaleCursorError
+from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
@@ -66,6 +67,7 @@ from omnigent.server.schemas import (
     AgentCostList,
     ChildSessionList,
     PaginatedList,
+    SessionItemCatchUpRequest,
     SessionItemList,
     SideChatList,
     SideChatSummary,
@@ -98,6 +100,11 @@ def _is_settle_candidate(conv: Conversation) -> bool:
         and _session_status_cache.get(conv.id) is None
         and not runner_seen_is_fresh(conv.runner_last_seen)
     )
+
+
+_CATCH_UP_NO_BINDING = "A runner binding token is required for catch-up reads."
+# Items a catch-up request may return across all of its sessions.
+CATCH_UP_MAX_ITEMS = 1000
 
 
 def register_items_routes(
@@ -262,6 +269,65 @@ def register_items_routes(
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    # ── POST /session-items/catch-up ─────────────────────────────
+
+    @router.post(
+        "/session-items/catch-up",
+        response_model=None,
+        responses={**STALE_CURSOR_RESPONSE},
+    )
+    async def catch_up_session_items(
+        request: Request, body: SessionItemCatchUpRequest
+    ) -> dict[str, list[dict[str, object]]]:
+        """
+        Return new items for many sessions bound to the calling runner.
+
+        The caller proves its runner identity with the tunnel binding token. Items
+        are returned only for sessions bound to that runner; sessions that are
+        unknown or bound elsewhere are skipped. Sessions without new items are
+        absent from ``sessions``. A page with ``has_more`` continues from its last
+        item id.
+
+        :param body: Session cursors and the per-session page limit.
+        :returns: ``{"sessions": [{"session_id", "data", "has_more"}, ...]}``.
+        :raises OmnigentError: 403 if the binding token is missing.
+        """
+        token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+        if not token:
+            raise OmnigentError(_CATCH_UP_NO_BINDING, code=ErrorCode.FORBIDDEN)
+        runner_id = token_bound_runner_id(token)
+        session_ids = [cursor.session_id for cursor in body.sessions]
+        conversations = await asyncio.to_thread(conversation_store.get_conversations, session_ids)
+        bound_ids = {
+            session_id
+            for session_id, conversation in conversations.items()
+            if conversation.runner_id == runner_id
+        }
+        # Each session gets an equal share of the response cap, so one request reads at
+        # most CATCH_UP_MAX_ITEMS + len(sessions) rows; a clamped session pages on the next round.
+        per_session_limit = max(
+            1, min(body.limit, CATCH_UP_MAX_ITEMS // max(1, len(body.sessions)))
+        )
+        pages = await asyncio.to_thread(
+            conversation_store.list_items_after_cursors,
+            [
+                (cursor.session_id, cursor.after)
+                for cursor in body.sessions
+                if cursor.session_id in bound_ids
+            ],
+            per_session_limit,
+        )
+        return {
+            "sessions": [
+                {
+                    "session_id": session_id,
+                    "data": [item.to_api_dict() for item in page.data],
+                    "has_more": page.has_more,
+                }
+                for session_id, page in pages.items()
+            ]
+        }
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
 
