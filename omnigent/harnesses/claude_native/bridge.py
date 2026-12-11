@@ -34,7 +34,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import fcntl
 import functools
 import hashlib
 import ipaddress
@@ -145,15 +144,9 @@ def _normalized_prompt(prompt: str) -> str:
     return " ".join(prompt.split())
 
 
-@contextlib.contextmanager
-def _framework_context_lock(bridge_dir: Path) -> Iterator[None]:
-    """Hold an exclusive lock across the executor and the hook processes."""
-    with (bridge_dir / f"{CLAUDE_FRAMEWORK_CONTEXT_FILE}.lock").open("a") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file, fcntl.LOCK_UN)
+def _framework_context_lock(bridge_dir: Path) -> FileLock:
+    """An exclusive lock across the executor and the hook processes; works on Windows too."""
+    return FileLock(str(bridge_dir / f"{CLAUDE_FRAMEWORK_CONTEXT_FILE}.lock"), mode=0o600)
 
 
 def _read_pending_framework_context(bridge_dir: Path) -> list[dict[str, Any]]:
@@ -204,21 +197,21 @@ def clear_pending_framework_context(bridge_dir: Path) -> None:
         _write_pending_framework_context(bridge_dir, [])
 
 
-def add_pending_framework_context(bridge_dir: Path, prompt: str, notice: str) -> str:
+def add_pending_framework_context(
+    bridge_dir: Path, prompt: str, notice: str, entry_id: str
+) -> None:
     """Queue *notice* behind earlier prompts; returns the entry id for a later removal.
 
     Each submission keeps its own entry, so the same text sent twice keeps two senders.
     Entries are never evicted: an evicted copy could still be pending, and the next
     note would then land on another message. The queue is cleared at each launch.
     """
-    entry_id = secrets.token_hex(8)
     with _framework_context_lock(bridge_dir):
         entries = _read_pending_framework_context(bridge_dir)
         entries.append(
             {"id": entry_id, "prompt": prompt, "notice": notice, "at": _pending_context_now()}
         )
         _write_pending_framework_context(bridge_dir, entries)
-    return entry_id
 
 
 def remove_pending_framework_context(bridge_dir: Path, entry_id: str) -> None:

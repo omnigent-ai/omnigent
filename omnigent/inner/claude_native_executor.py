@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import logging
 import os
+import secrets
 import shutil
 import threading
 from collections.abc import AsyncIterator, Callable
@@ -354,19 +355,21 @@ class ClaudeNativeExecutor(Executor):
     async def _inject_prompt(self, text: str, notices: list[str]) -> None:
         """Inject user text with its one-shot context, held under the injection lock."""
         self._require_active_session()
-        entry_id: str | None = None
-        if notices:
-            # Queued before typing: the hook only runs once Claude takes the prompt.
-            entry_id = await asyncio.to_thread(
-                add_pending_framework_context, self._bridge_dir, text, "\n\n".join(notices)
-            )
+        # Every injection queues an entry, even with no note, so a same-text prompt from
+        # someone else can't take this one's note. The hook only runs once Claude takes it.
+        entry_id = secrets.token_hex(8)
         try:
+            await asyncio.to_thread(
+                add_pending_framework_context,
+                self._bridge_dir,
+                text,
+                "\n\n".join(notices),
+                entry_id,
+            )
             await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException:
-            if entry_id is not None:
-                await asyncio.to_thread(
-                    remove_pending_framework_context, self._bridge_dir, entry_id
-                )
+            # Also runs when a cancel lands during the write, so the entry is not left behind.
+            await asyncio.to_thread(remove_pending_framework_context, self._bridge_dir, entry_id)
             raise
 
     def _require_active_session(self) -> None:

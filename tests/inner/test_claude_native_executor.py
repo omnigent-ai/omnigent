@@ -1192,8 +1192,12 @@ async def test_enqueue_session_message_materializes_image(
     assert len(written) == 1
     assert written[0].name == "steering_img.png"
     assert await executor.enqueue_session_message("session-key", "follow-up")
-    # The follow-up has no context of its own, and the queued prompt keeps its entry.
-    assert json.loads((tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text()) == pending
+    # The follow-up queues an entry with no note, and the queued prompt keeps its own.
+    queued = json.loads((tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text())
+    assert [(entry["prompt"], entry["notice"]) for entry in queued] == [
+        (injected, resize_notice(dimensions)),
+        ("follow-up", ""),
+    ]
 
 
 @pytest.mark.asyncio

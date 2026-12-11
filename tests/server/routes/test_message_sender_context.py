@@ -728,7 +728,7 @@ async def test_entry_past_its_time_to_live_gives_no_note(
 
     context = _prompt_hook_context(tmp_path, "yes", monkeypatch)
 
-    assert (context == sender_notice(ALICE)) is expected_is_note
+    assert context == (sender_notice(ALICE) if expected_is_note else None)
 
 
 # A new Claude process starts with an empty queue, so a stale entry is gone at launch.
@@ -753,13 +753,37 @@ def test_entries_are_never_evicted_and_no_note_moves(
 ) -> None:
     from omnigent.harnesses.claude_native import bridge
 
-    bridge.add_pending_framework_context(tmp_path, "yes", sender_notice(ALICE))
+    bridge.add_pending_framework_context(tmp_path, "yes", sender_notice(ALICE), "alice-yes")
     for index in range(40):
-        bridge.add_pending_framework_context(tmp_path, f"m{index}", sender_notice(ALICE))
-    bridge.add_pending_framework_context(tmp_path, "yes", sender_notice(BOB))
+        bridge.add_pending_framework_context(
+            tmp_path, f"m{index}", sender_notice(ALICE), f"alice-m{index}"
+        )
+    bridge.add_pending_framework_context(tmp_path, "yes", sender_notice(BOB), "bob-yes")
 
     assert _prompt_hook_context(tmp_path, "m0", monkeypatch) == sender_notice(ALICE)
     assert _prompt_hook_context(tmp_path, "yes", monkeypatch) is None
+
+
+# A sender-less message and an authored one share a text. Whichever order they were queued in,
+# neither submission may show the other's note: the sender-less one never takes the authored note.
+@pytest.mark.parametrize(
+    "queued_first,queued_second",
+    [(None, ALICE), (ALICE, None)],
+    ids=["sender-less-then-authored", "authored-then-sender-less"],
+)
+async def test_sender_less_and_authored_copies_never_share_a_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    queued_first: str | None,
+    queued_second: str | None,
+) -> None:
+    executor = _native_executor(tmp_path, monkeypatch)
+    await _queue_mid_turn(executor, queued_first, "same")
+    await _queue_mid_turn(executor, queued_second, "same")
+
+    contexts = [_prompt_hook_context(tmp_path, "same", monkeypatch) for _ in range(3)]
+
+    assert contexts == [None, None, None]
 
 
 # A copy that was dropped leaves an entry behind. Once the next same-text prompt consumes it,
