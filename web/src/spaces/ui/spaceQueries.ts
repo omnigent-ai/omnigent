@@ -310,6 +310,8 @@ export function useShowSpaceInSession() {
       const spaces = await linkSpaceToSession(spaceId, sessionId, shown, { handlesActions });
       if (!shown || queryClient.getQueryState(queryKey)?.dataUpdateCount === dataUpdateCount) {
         queryClient.setQueryData(queryKey, spaces);
+      } else {
+        await queryClient.invalidateQueries({ queryKey });
       }
       return spaces;
     },

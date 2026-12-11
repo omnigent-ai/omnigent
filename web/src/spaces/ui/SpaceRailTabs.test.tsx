@@ -667,7 +667,13 @@ describe("space tabs in a session's side panel", () => {
   });
 
   it("keeps a newer hide when an older full-screen URL or show response arrives", async () => {
-    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    let shown: Space[] = [BOARD];
+    vi.mocked(getSessionSpaces).mockImplementation(async () => shown);
+    vi.mocked(linkSpaceToSession).mockImplementation(async (spaceId, _sessionId, linked) => {
+      shown = shown.filter((space) => space.id !== spaceId);
+      if (linked) shown = [...shown, spaceId === BOARD.id ? BOARD : REPORT];
+      return shown;
+    });
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
@@ -715,7 +721,8 @@ describe("space tabs in a session's side panel", () => {
       refresh = queryClient.invalidateQueries({ queryKey: sessionSpacesKey("conv_1") });
     });
     await act(async () => {
-      completeHide([]);
+      await linkSpaceToSession("1", "conv_1", false);
+      completeHide(shown);
       await refresh;
     });
     await waitFor(() => expect(screen.queryByRole("tab", { name: "Board" })).toBeNull());
@@ -726,11 +733,12 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.queryByRole("tab", { name: "Board" })).toBeNull();
 
     let completeShow: (spaces: Space[]) => void = () => undefined;
-    vi.mocked(linkSpaceToSession).mockReturnValueOnce(
-      new Promise<Space[]>((resolve) => {
+    vi.mocked(linkSpaceToSession).mockImplementationOnce(() => {
+      shown = [REPORT];
+      return new Promise<Space[]>((resolve) => {
         completeShow = resolve;
-      }),
-    );
+      });
+    });
     await act(async () => {
       await router.navigate("/c/conv_1?space=2");
     });
@@ -739,13 +747,41 @@ describe("space tabs in a session's side panel", () => {
         handlesActions: false,
       }),
     );
-    vi.mocked(getSessionSpaces).mockResolvedValue([]);
+    await act(async () => {
+      await linkSpaceToSession("2", "conv_1", false);
+    });
+    expect(shown).toEqual([]);
     await act(() => queryClient.invalidateQueries({ queryKey: sessionSpacesKey("conv_1") }));
     await act(async () => completeShow([REPORT]));
     await waitFor(() => expect(queryClient.isMutating()).toBe(0));
     expect(queryClient.getQueryData(sessionSpacesKey("conv_1"))).toEqual([]);
     expect(screen.queryByRole("tab", { name: "Report" })).toBeNull();
     expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
+
+    let commitShow: (() => void) | undefined;
+    vi.mocked(linkSpaceToSession).mockImplementationOnce(
+      () =>
+        new Promise<Space[]>((resolve) => {
+          commitShow = () => {
+            shown = [BOARD];
+            resolve(shown);
+          };
+        }),
+    );
+    await act(async () => {
+      await router.navigate("/c/conv_1?space=1");
+    });
+    await waitFor(() => expect(commitShow).toBeDefined());
+    await act(() => queryClient.invalidateQueries({ queryKey: sessionSpacesKey("conv_1") }));
+    expect(queryClient.getQueryData(sessionSpacesKey("conv_1"))).toEqual([]);
+    await act(async () => commitShow?.());
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(shown).toEqual([BOARD]);
+    expect(queryClient.getQueryData(sessionSpacesKey("conv_1"))).toEqual([BOARD]);
+    expect(await screen.findByRole("tab", { name: "Board" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     router.dispose();
   });
 
