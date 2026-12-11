@@ -388,6 +388,7 @@ if TYPE_CHECKING:
 
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
     from omnigent.session_recovery import SessionRecovery
 
 
@@ -2616,11 +2617,7 @@ def _record_daily_cost(
     """
     if conv is None or delta_usd <= 0:
         return
-    owner = conversation_store.get_session_owner_authority(conv.id)
-    if owner is None and conv.root_conversation_id != conv.id:
-        # Sub-agent: no direct owner grant — fall back to the root session's
-        # owner so sub-agent spend is attributed rather than silently dropped.
-        owner = conversation_store.get_session_owner_authority(conv.root_conversation_id)
+    owner = _daily_cost_owner(conv, conversation_store)
     from omnigent.server.session_hooks import notify_cost_delta
 
     # Also for sessions without an owner grant, such as a single-user server's.
@@ -2632,6 +2629,67 @@ def _record_daily_cost(
 
     with target_account_scope(owner.user_id, owner.generation):
         conversation_store.add_daily_cost(owner.user_id, _utc_day(now_epoch()), delta_usd)
+
+
+def _daily_cost_owner(conv: Conversation, conversation_store: ConversationStore) -> Any:
+    """Return the account a session's spend is attributed to, or ``None``.
+
+    The session owner, falling back to the root session's owner for a
+    sub-agent without its own grant, so sub-agent spend is attributed
+    rather than silently dropped.
+    """
+    owner = conversation_store.get_session_owner_authority(conv.id)
+    if owner is None and conv.root_conversation_id != conv.id:
+        owner = conversation_store.get_session_owner_authority(conv.root_conversation_id)
+    return owner
+
+
+def _set_usage_and_record_daily_cost(
+    session_id: str,
+    conv: Conversation | None,
+    usage: dict[str, Any],
+    delta_usd: float,
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Persist a session's usage and add its cost growth to the owner's daily rollup.
+
+    Same writes as ``set_session_usage`` followed by :func:`_record_daily_cost`,
+    but in one transaction: each write transaction costs a commit, and on a
+    durable MySQL or PostgreSQL that commit is the largest part of a usage
+    report. The owner is looked up first, outside the transaction, and the
+    cost hooks are notified only once the write has committed.
+
+    :param session_id: The session whose usage is written, e.g. ``"conv_abc"``.
+    :param conv: The session's freshly read row (owner lookup), or ``None``
+        (no daily cost: no owner to attribute to).
+    :param usage: The complete usage dict to persist.
+    :param delta_usd: The report's cost growth in USD; ``<= 0`` records no
+        daily cost (the usage is still written).
+    :param conversation_store: Store for the owner lookup and the write.
+    """
+    priced = conv is not None and delta_usd > 0
+    owner = _daily_cost_owner(conv, conversation_store) if priced else None
+    if owner is None:
+        conversation_store.set_session_usage(session_id, usage)
+    else:
+        from omnigent.db.account_authority import target_account_scope
+        from omnigent.db.utils import now_epoch
+        from omnigent.stores.conversation_store import DailyCostDelta
+
+        with target_account_scope(owner.user_id, owner.generation):
+            conversation_store.set_session_usage(
+                session_id,
+                usage,
+                daily_cost=DailyCostDelta(owner.user_id, _utc_day(now_epoch()), delta_usd),
+            )
+    if priced:
+        from omnigent.server.session_hooks import notify_cost_delta
+
+        # Only after the write: a report that rolled back is sent again from the same baseline,
+        # so notifying it too would count its growth twice. Also for sessions without an owner
+        # grant, such as a single-user server's.
+        notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
 
 
 HIDE_COST_ENV_VAR = "OMNIGENT_HIDE_COST"
@@ -12689,6 +12747,7 @@ async def _notify_runner_of_bundled_child(
     conversation: Conversation | None = None,
     *,
     conversation_store: ConversationStore | None = None,
+    initializer: RunnerSessionInitializer | None = None,
 ) -> None:
     """
     Notify the inherited runner that a bundled child session exists.
@@ -12710,6 +12769,9 @@ async def _notify_runner_of_bundled_child(
         *conversation* is not given. The read is best-effort like the envelope
         build: the session is already persisted, so a failed read sends the
         id-only body instead of failing the create.
+    :param initializer: The server's session-init coordinator. When given, the
+        notify is recorded as the runner tunnel's setup of the child, so a recovery
+        of the parent's tree joins it instead of resuming the child's first turn.
     :returns: None.
     """
     runner_client = await _get_runner_client(session_id, runner_router)
@@ -12720,6 +12782,7 @@ async def _notify_runner_of_bundled_child(
         "agent_id": agent_id,
         "sub_agent_name": None,
     }
+    enveloped = False
     if conversation is not None or conversation_store is not None:
         try:
             if conversation is None and conversation_store is not None:
@@ -12741,6 +12804,7 @@ async def _notify_runner_of_bundled_child(
                     conversation,
                     conversations=conversation_store,
                 )
+                enveloped = True
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.
             _logger.warning(
@@ -12750,8 +12814,13 @@ async def _notify_runner_of_bundled_child(
                 exc_info=True,
             )
     try:
-        await runner_client.post("/v1/sessions", json=body, timeout=10.0)
-    except (httpx.HTTPError, ConnectionError):
+        send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
+        if initializer is None or conversation is None or not enveloped:
+            # An id-only fallback isn't a full setup, so it isn't recorded.
+            await send
+        else:
+            await initializer.record(conversation, runner_client, send)
+    except Exception:  # noqa: BLE001 — the notify is best effort, as on the JSON path.
         _logger.warning(
             "Failed to notify runner about bundled session %s",
             session_id,
@@ -14144,6 +14213,7 @@ __all__ = [
     "_set_background_work_running",
     "_set_blocked_on",
     "_set_read_state",
+    "_set_usage_and_record_daily_cost",
     "_signal_harness_elicitation_resolved_by_id",
     "_signal_terminal_resolved_harness_elicitation",
     "_spec_config_flag_explicitly_disabled",

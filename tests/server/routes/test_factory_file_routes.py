@@ -953,3 +953,47 @@ async def test_content_read_refreshes_metadata_when_replacement_removes_captured
         original["url"], headers={**AS_ALICE, "If-None-Match": response.headers["etag"]}
     )
     assert cached.status_code == 304
+
+
+async def _attach(
+    client: httpx.AsyncClient, url: str, name: str, content: bytes, content_type: str
+) -> httpx.Response:
+    return await _upload(client, url, name, content, content_type)
+
+
+async def test_person_text_attachments_are_accepted(board: Any) -> None:
+    """Critical property: people can attach Markdown and plain-text files to a ticket."""
+    client, _app, project_id = board
+    ticket = _ok(
+        await client.post(
+            f"/v1/projects/{project_id}/tickets", json={"title": "Long notes"}, headers=AS_ALICE
+        )
+    )
+    attach = f"/v1/projects/{project_id}/tickets/{ticket['id']}/attachments"
+    notes = _created(await _attach(client, attach, "notes.md", b"# Notes\n", "text/markdown"))
+    assert notes["filename"] == "notes.md" and notes["content_type"] == "text/markdown"
+    plain = _created(await _attach(client, attach, "log.txt", b"plain text", "text/plain"))
+    assert plain["content_type"] == "text/plain"
+    listed = _ok(await client.get(attach, headers=AS_ALICE))["data"]
+    assert [entry["file"]["filename"] for entry in listed] == ["log.txt", "notes.md"]
+
+
+async def test_html_and_svg_uploads_are_accepted_as_on_main(board: Any) -> None:
+    """HTML and SVG uploads are accepted, as on main."""
+    client, _app, project_id = board
+    ticket = _ok(
+        await client.post(
+            f"/v1/projects/{project_id}/tickets", json={"title": "Long notes"}, headers=AS_ALICE
+        )
+    )
+    attach = f"/v1/projects/{project_id}/tickets/{ticket['id']}/attachments"
+    page = _created(await _attach(client, attach, "page.html", b"<p>Hi</p>", "text/html"))
+    assert page["content_type"] == "text/html"
+    icon = _created(await _attach(client, attach, "icon.svg", b"<svg/>", "image/svg+xml"))
+    assert icon["content_type"] == "image/svg+xml"
+    project_page = _created(
+        await _upload(
+            client, f"/v1/projects/{project_id}/files", "page.html", b"<p>Hi</p>", "text/html"
+        )
+    )
+    assert project_page["content_type"] == "text/html"
