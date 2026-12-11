@@ -28,6 +28,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeTerminalExited,
     ClaudeUserPromptPending,
     TmuxSessionNotAdvertised,
+    advance_queued_prompts,
     cancellable_injection,
     claude_pane_ready,
     has_pending_user_prompt,
@@ -37,13 +38,16 @@ from omnigent.harnesses.claude_native.bridge import (
     is_auth_slash_command,
     kill_session,
     read_active_session_id,
+    read_claude_session_id,
     read_claude_status_model,
     read_launch_model,
     read_model_env,
     read_model_picker_values,
     read_transcript_path,
+    start_queued_prompts,
     terminal_dialog_pending,
 )
+from omnigent.harnesses.claude_native.submit_verification import PromptQueue
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.inner.executor import (
     EnqueuedContent,
@@ -81,8 +85,8 @@ _STALE_SESSION_MESSAGE = (
     "open the latest conversation and retry."
 )
 
-# Hold refusals raised before typing until the person answers or frees the box.
-# Report the result before the server's 600 s pending-input lifetime ends.
+# Hold a message untyped behind a queued /-led message, or until the person answers
+# or frees the box. Report the result before the server's 600 s pending-input lifetime ends.
 _MESSAGE_HOLD_S = 8 * 60.0
 _MESSAGE_HOLD_POLL_S = 1.0
 # How often a message held for the input box asks Claude Code to repaint it.
@@ -145,6 +149,10 @@ class ClaudeNativeExecutor(Executor):
         # ``/model`` when the model actually changes. Seeded lazily from the
         # spawn ``launch_model`` on the first turn (``None`` = not yet known).
         self._applied_model: str | None = None
+        # Claude Code's prompt queue, followed through its transcript log.
+        self._prompt_queue: PromptQueue | None = None
+        # Queued prompts already held for as long as allowed.
+        self._released_prompts: set[int] = set()
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` because output is emitted by the transcript forwarder."""
@@ -181,8 +189,10 @@ class ClaudeNativeExecutor(Executor):
             # run_turn's short-circuit answers it with the `omni setup`
             # guidance instead of spending a model turn on it.
             return False
+        deadline = asyncio.get_running_loop().time() + _MESSAGE_HOLD_S
         try:
             async with self._inject_lock:
+                await self._wait_for_queued_slash_prompt(deadline)
                 await self._inject_prompt(text, framework_notices(content))
         except RuntimeError:
             return False
@@ -194,9 +204,11 @@ class ClaudeNativeExecutor(Executor):
         notices: list[str],
         wanted_model: str | None,
         wanted_model_arg: str | None,
+        hold_deadline: float,
     ) -> None:
         """Apply a routed ``/model`` switch, then inject the message, in one lock hold."""
         async with self._inject_lock:
+            await self._wait_for_queued_slash_prompt(hold_deadline)
             self._require_active_session()
             context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
             context_path.unlink(missing_ok=True)
@@ -348,6 +360,71 @@ class ClaudeNativeExecutor(Executor):
             ),
         )
 
+    async def _wait_for_queued_slash_prompt(self, deadline: float) -> None:
+        """
+        Hold the next message while a message starting with ``/`` may wait in Claude's queue.
+
+        Claude folds later queued messages into the running turn ahead of it. Past
+        *deadline* the message is delivered anyway, and the prompts it waited for
+        hold nothing more.
+
+        :param deadline: Event-loop time the hold ends at.
+        :raises ClaudeMessageNotAccepted: When Claude started a new session during the hold.
+        """
+        loop = asyncio.get_running_loop()
+        queue = await self._follow_queue()
+        if not self._holds(queue):
+            return
+        held_session = queue.boundary.native_session_id if queue else None
+        _logger.info(
+            "claude-native: holding the message until Claude takes a queued /-led message",
+            extra={"session_id": self._request_session_id},
+        )
+        while self._holds(queue) and loop.time() < deadline:
+            await asyncio.sleep(_MESSAGE_HOLD_POLL_S)
+            queue = await self._follow_queue()
+        if queue is not None and self._holds(queue):
+            _logger.warning(
+                "claude-native: a queued /-led message is still waiting; delivering anyway",
+                extra={"session_id": self._request_session_id},
+            )
+            self._released_prompts.update(prompt.offset for prompt in queue.prompts)
+        # /clear starts a new native session before this session gives up the pane.
+        native_session = await asyncio.to_thread(read_claude_session_id, self._bridge_dir)
+        if native_session != held_session:
+            raise ClaudeMessageNotAccepted(_STALE_SESSION_MESSAGE)
+
+    async def _follow_queue(self) -> PromptQueue | None:
+        """Advance :attr:`_prompt_queue`, starting at the transcript's end when there is none."""
+        if self._prompt_queue is not None:
+            try:
+                self._prompt_queue = await asyncio.to_thread(
+                    advance_queued_prompts, self._bridge_dir, self._prompt_queue
+                )
+            except (OSError, ValueError, RuntimeError):
+                # Unreadable for now: keep what the log showed last.
+                return self._prompt_queue
+        if self._prompt_queue is None:
+            try:
+                self._prompt_queue = await asyncio.to_thread(
+                    start_queued_prompts, self._bridge_dir
+                )
+            except (OSError, ValueError, RuntimeError):
+                self._prompt_queue = None
+        queue = self._prompt_queue
+        if queue is None or not queue.prompts:
+            self._released_prompts.clear()
+        return queue
+
+    def _holds(self, queue: PromptQueue | None) -> bool:
+        """Whether a ``/``-led prompt that may still be queued holds the next message."""
+        return queue is not None and any(
+            prompt.offset not in self._released_prompts
+            and prompt.text is not None
+            and prompt.text.strip().startswith("/")
+            for prompt in queue.prompts
+        )
+
     async def _inject_prompt(self, text: str, notices: list[str]) -> None:
         """Inject user text with one-shot context while holding the injection lock."""
         self._require_active_session()
@@ -455,12 +532,14 @@ class ClaudeNativeExecutor(Executor):
         # ``/model`` only accepts this session's picker values, aliases, and
         # custom slot; anything else is ignored and the pane keeps its model.
         wanted_model_arg = self._model_command_arg(wanted_model)
+        hold_deadline = asyncio.get_running_loop().time() + _MESSAGE_HOLD_S
         try:
             with telemetry.span("claude_native.inject"):
-                hold_deadline: float | None = None
                 while True:
                     try:
-                        await self._inject_turn(text, notices, wanted_model, wanted_model_arg)
+                        await self._inject_turn(
+                            text, notices, wanted_model, wanted_model_arg, hold_deadline
+                        )
                         break
                     except (
                         ClaudeUserPromptPending,
@@ -470,8 +549,6 @@ class ClaudeNativeExecutor(Executor):
                         # Refused before the message was typed: hold it and retry.
                         if not _can_hold_refusal(exc):
                             raise
-                        if hold_deadline is None:
-                            hold_deadline = asyncio.get_running_loop().time() + _MESSAGE_HOLD_S
                         if not await self._hold_message(exc, hold_deadline):
                             raise
                         wanted_model_arg = self._model_command_arg(wanted_model)
