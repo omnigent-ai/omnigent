@@ -812,10 +812,7 @@ def test_model_options_frames_round_trip() -> None:
         "system.ai.claude-opus-5",
         "system.ai.claude-opus-4-8",
     ]
-
-
-def test_model_options_frames_carry_refresh_and_why_there_is_no_catalog() -> None:
-    """A forced re-check and a failed lookup's reason cross the tunnel; older peers omit both."""
+    # A forced re-check and a failed lookup's reason cross the tunnel; older peers omit both.
     forced = decode_host_frame(
         encode_host_frame(
             HostModelOptionsFrame(request_id="req_models", harness="claude-native", refresh=True)

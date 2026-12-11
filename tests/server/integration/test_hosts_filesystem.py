@@ -564,6 +564,7 @@ async def test_host_model_options_refresh_asks_the_host_to_check_again(
         )
 
     assert (plain.status_code, forced.status_code) == (200, 200)
+    assert plain.json()["models"] == forced.json()["models"] == [{"id": "sonnet"}]
     assert replies["model-refresh:claude-native"]["seen"] == [False, True]
 
 

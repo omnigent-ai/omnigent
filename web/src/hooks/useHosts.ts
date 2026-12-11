@@ -265,14 +265,21 @@ export function hostModelCheckRecheckMs(
   return Math.min(wait * spread, HOST_MODEL_CHECK_RECHECK_MAX_MS);
 }
 
+/** Wait until the page's rate-limit window ends, including extensions made meanwhile. */
+async function waitOutRateLimitWindow(): Promise<void> {
+  const throttledMs = rateLimitWaitMs();
+  if (throttledMs <= 0) return;
+  await waitUnlessAborted(throttledMs, []);
+  return waitOutRateLimitWindow();
+}
+
 async function fetchHostModelOptions(
   hostId: string,
   harness: string,
   { refresh = false }: { refresh?: boolean } = {},
 ): Promise<NativeModelOption[]> {
-  // Never ask inside the page's rate-limit window; wait it out instead.
-  const throttledMs = rateLimitWaitMs();
-  if (throttledMs > 0) await waitUnlessAborted(throttledMs, []);
+  // Never ask inside the page's rate-limit window.
+  if (rateLimitWaitMs() > 0) await waitOutRateLimitWindow();
   const res = await authenticatedFetch(
     `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/model-options${refresh ? "?refresh=true" : ""}`,
   );
@@ -311,7 +318,7 @@ function hostModelOptionsKey(hostId: string | null, harness: string, server: str
   return ["host-model-options", hostId, harness, server] as const;
 }
 
-// Lookups whose next requests ask the host to run its check again, until it settles.
+// Lookups whose next request asks the host to run its check again.
 const forcedModelChecks = new WeakMap<QueryClient, Set<string>>();
 // Each lookup's latest failure, kept while a catalog-less query refetches.
 const lastModelCatalogErrors = new WeakMap<QueryClient, Map<string, Error>>();
@@ -337,10 +344,11 @@ function forcedModelChecksFor(queryClient: QueryClient): Set<string> {
 /**
  * Ask the host to run a harness's failed model check again now.
  *
- * One retry at a time per host and harness. Its requests carry `refresh` until
- * the check settles; the host's backoff for other pickers ends only if it succeeds.
+ * One retry request at a time per host and harness carries `refresh`; later
+ * polls only observe the check it started. The host's backoff for other
+ * pickers ends only if the check succeeds.
  *
- * @returns A callback that starts the retry; a no-op while one is running.
+ * @returns A callback that starts the retry; a no-op while its request is in flight.
  */
 export function useRetryHostModelCheck(hostId: string | null, harness: string): () => void {
   const queryClient = useQueryClient();
@@ -395,18 +403,16 @@ export function useHostModelOptions(
     queryFn: async () => {
       const forced = forcedModelChecksFor(queryClient);
       const refresh = forced.has(forcedKey);
-      let settled = true;
       try {
         const models = await fetchHostModelOptions(hostId as string, harness, { refresh });
         lastModelCatalogErrorsFor(queryClient).delete(forcedKey);
         return models;
       } catch (error) {
         if (error instanceof Error) lastModelCatalogErrorsFor(queryClient).set(forcedKey, error);
-        // A retried check keeps asking with refresh until the host settles it.
-        settled = !(error instanceof HostModelCatalogUnavailable && error.status === "pending");
         throw error;
       } finally {
-        if (refresh && settled) forced.delete(forcedKey);
+        // One forced request per retry; the polls after it observe the check it started.
+        if (refresh) forced.delete(forcedKey);
       }
     },
     enabled: enabled && hostId !== null,

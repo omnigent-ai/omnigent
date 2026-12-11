@@ -67,6 +67,7 @@ async def test_requests_during_a_check_share_it_and_hear_pending() -> None:
 
     assert first == second == ModelCheckAnswer(None, PROBE_PENDING, 5.0)
     assert check.runs == 1
+    await checks.shutdown()
 
 
 async def test_a_check_that_finishes_in_time_answers_with_its_value() -> None:
@@ -99,26 +100,55 @@ async def test_a_failed_check_backs_off_doubling_up_to_the_cap() -> None:
         clock.now += 1
 
 
-async def test_refresh_runs_the_check_without_ending_the_backoff_for_other_requests() -> None:
+async def test_a_forced_check_that_fails_between_polls_is_reported_without_another_launch() -> (
+    None
+):
+    clock, check = _Clock(), _Check()
+    checks = _checks(clock)
+    first = asyncio.create_task(checks.answer("codex-native", check))
+    await _settle()
+    check.finish(None, PROBE_TIMEOUT)
+    assert await first == ModelCheckAnswer(None, PROBE_TIMEOUT, 60.0)
+
+    # Try again: the forced check outlasts the answer budget.
+    forced = await checks.answer("codex-native", check, refresh=True)
+    assert forced == ModelCheckAnswer(None, PROBE_PENDING, 5.0)
+    assert check.runs == 2
+    # A plain poll while it runs joins it instead of hearing the old failure.
+    joined = await checks.answer("codex-native", check)
+    assert joined == ModelCheckAnswer(None, PROBE_PENDING, 5.0)
+    assert check.runs == 2
+    # It fails between polls: the next plain poll gets that failure and the doubled
+    # backoff, and launches nothing.
+    check.finish(None, PROBE_TIMEOUT)
+    await _settle()
+    after = await checks.answer("codex-native", check)
+    assert after == ModelCheckAnswer(None, PROBE_TIMEOUT, 120.0)
+    assert check.runs == 2
+    # A second deliberate retry starts a new attempt.
+    assert (await checks.answer("codex-native", check, refresh=True)).reason == PROBE_PENDING
+    assert check.runs == 3
+    await checks.shutdown()
+
+
+async def test_a_forced_check_that_succeeds_ends_the_backoff_for_everyone() -> None:
     clock, check = _Clock(), _Check()
     checks = _checks(clock)
     first = asyncio.create_task(checks.answer("codex-native", check))
     await _settle()
     check.finish(None)
-    assert (await first).reason == PROBE_FAILED
+    await first
 
-    forced = await checks.answer("codex-native", check, refresh=True)
-    assert forced == ModelCheckAnswer(None, PROBE_PENDING, 5.0)
-    assert check.runs == 2
-    # Another picker keeps hearing the failure while the forced check runs.
-    assert (await checks.answer("codex-native", check)).reason == PROBE_FAILED
-    assert check.runs == 2
-    # Only a success ends the backoff for everyone.
-    check.finish("catalog")
+    forced = asyncio.create_task(checks.answer("codex-native", check, refresh=True))
     await _settle()
-    clock.now += 1
-    assert await checks.answer("codex-native", check) == ModelCheckAnswer(None, PROBE_PENDING, 5.0)
+    check.finish("catalog")
+    assert await forced == ModelCheckAnswer("catalog")
+    # No backoff remains, and a later failure starts again from 60 s.
+    later = asyncio.create_task(checks.answer("codex-native", check))
+    await _settle()
     assert check.runs == 3
+    check.finish(None)
+    assert await later == ModelCheckAnswer(None, PROBE_FAILED, 60.0)
 
 
 async def test_a_check_that_raises_is_a_failed_check() -> None:

@@ -1,15 +1,7 @@
-"""A host whose model check fails answers the launch picker with a reason, not a 5xx.
+"""A failed or hung model check returns a catalog status and reason; a silent host stays a 504.
 
-The launch picker asks the selected host which models a harness offers
-(``GET /v1/hosts/{id}/harnesses/{harness}/model-options``). In production the
-failures were on the users' own machines: a ``claude`` CLI that never answers
-the model check, a full disk, a harness with no pre-launch catalog. The server
-relayed each as a bare 502, or as a 504 when its 15 s wait ran out first, so
-the picker had no models and no reason, and every poll started the check over.
-
-These tests drive a real server and a real host daemon. The host's configured
-``claude`` launcher answers ``--version`` but hangs on the model check, as a
-stuck CLI does.
+Drives a real server and a real host daemon. The host's configured ``claude``
+answers ``--version`` but hangs on the model check, as a stuck CLI does.
 
 Run::
 

@@ -92,6 +92,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   matches inside collapsed groups. Same-named rows from different hosts show
   the host. Shorter or single-creator catalogs stay a flat list.
   States: catalog loading, delayed catalog,
+  host still checking its models, host check failed (its reason and Try again),
+  harness with no pre-launch catalog (its reason; not re-asked),
   alias vs. full model ID, refused switch (the pill keeps the applied model),
   a managed sandbox launching before its host is bound (its provider's default catalog),
   long mixed catalog (grouped), search with no matches, unidentified models

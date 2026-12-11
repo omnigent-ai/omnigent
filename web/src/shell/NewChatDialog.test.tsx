@@ -309,6 +309,8 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
   return {
     useHosts: vi.fn(),
     useHostFileMentions: vi.fn(),
+    HostModelCatalogUnavailable: actual.HostModelCatalogUnavailable,
+    useRetryHostModelCheck: () => () => {},
     useHostModelOptions: vi.fn(),
     fetchHosts: fetchHostsMock,
     // The on-demand refresh reads through the mocked fetch; filtering stays real.

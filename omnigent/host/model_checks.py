@@ -56,9 +56,10 @@ class _Failure:
 class ModelChecks(Generic[_Value]):
     """One in-flight check per key, and a doubling backoff after each failure.
 
-    During a backoff a request answers with the last failure at once, without
-    running the check; ``refresh`` runs it anyway. Only a success clears the
-    backoff, so one client's retry does not restart other clients' polling.
+    During a backoff a request answers with the last failure at once, unless a
+    check is running, which it joins. ``refresh`` starts a check during the
+    backoff (or joins the running one). Only a success clears the backoff, so a
+    failed retry leaves every client on the backoff it extends.
     """
 
     def __init__(
@@ -85,11 +86,11 @@ class ModelChecks(Generic[_Value]):
 
         :param key: The harness whose check this is, e.g. ``"claude-native"``.
         :param check: Runs the check; joined when one is already running.
-        :param refresh: Run the check even during a failure backoff.
+        :param refresh: Start the check even during a failure backoff.
         :returns: The answer for this request.
         """
         backing_off = self._backing_off(key)
-        if backing_off is not None and not refresh:
+        if backing_off is not None and not refresh and key not in self._tasks:
             return backing_off
         task = self._start(key, check)
         done, _ = await asyncio.wait({task}, timeout=self._answer_within_s)
@@ -99,7 +100,7 @@ class ModelChecks(Generic[_Value]):
 
     async def settle(self, key: str, check: ModelCheck[_Value]) -> _Value | None:
         """Run or join the check and wait for its result; ``None`` during a backoff."""
-        if self._backing_off(key) is not None:
+        if self._backing_off(key) is not None and key not in self._tasks:
             return None
         task = self._start(key, check)
         await asyncio.wait({task})

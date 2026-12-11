@@ -1376,6 +1376,9 @@ describe("host model check answers", () => {
     // Re-asks at 60, 120, … 540 s: nine more requests between both surfaces.
     await act(async () => vi.advanceTimersByTimeAsync(599_000));
     expect(fetchMock).toHaveBeenCalledTimes(10);
+    for (const surface of [result.current.hostPicker, result.current.sessionPicker]) {
+      expect(surface.error?.message).toContain("didn't answer the model check");
+    }
   });
 
   it("defers a re-ask that falls inside the page's rate-limit window", async () => {
@@ -1389,18 +1392,23 @@ describe("host model check answers", () => {
     noteRateLimited(30_000);
     await act(async () => vi.advanceTimersByTimeAsync(25_000));
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Another 429 extends the window while the re-ask waits; it waits again.
+    noteRateLimited(30_000);
     await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(25_000));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("retries a failed check once at a time and asks the host to check again until it settles", async () => {
+  it("retries a failed check once, then only observes the check it started", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
     vi.useFakeTimers({ shouldAdvanceTime: true });
     fetchMock
       .mockResolvedValueOnce(failed(60))
       .mockResolvedValueOnce(checking(5))
-      .mockResolvedValue(failed(120));
+      .mockResolvedValueOnce(failed(120))
+      .mockResolvedValue(checking(5));
     const { result } = renderHook(
       () => ({
         options: useHostModelOptions("host_1", "claude-native"),
@@ -1417,15 +1425,21 @@ describe("host model check answers", () => {
     });
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(fetchMock.mock.calls[1][0]).toBe(`${CATALOG_URL}?refresh=true`);
-    // Still checking: the follow-up keeps asking for the retried check.
+    // The forced check failed between polls: the next poll only asks for its outcome.
     await act(async () => vi.advanceTimersByTimeAsync(6_000));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
-    expect(fetchMock.mock.calls[2][0]).toBe(`${CATALOG_URL}?refresh=true`);
-    // It failed again: later re-asks follow the host's backoff without forcing a check.
+    expect(fetchMock.mock.calls[2][0]).toBe(CATALOG_URL);
+    await waitFor(() =>
+      expect((result.current.options.error as HostModelCatalogUnavailable).status).toBe(
+        "unavailable",
+      ),
+    );
+    // It settles on the failure and waits out the host's longer backoff.
     await act(async () => vi.advanceTimersByTimeAsync(100_000));
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    await act(async () => vi.advanceTimersByTimeAsync(50_000));
+    // A second deliberate retry forces a new check.
+    act(() => result.current.retry());
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
-    expect(fetchMock.mock.calls[3][0]).toBe(CATALOG_URL);
+    expect(fetchMock.mock.calls[3][0]).toBe(`${CATALOG_URL}?refresh=true`);
   });
 });
