@@ -13,6 +13,7 @@ import os
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -267,6 +268,47 @@ def test_load_server_config_rereads_a_file_changed_moments_ago(
     assert load_server_config() == {"copy_max_files": 3}
     assert load_server_config() == {"copy_max_files": 3}
     assert len(parses) == 2
+
+
+def test_load_server_config_does_not_cache_a_recent_file_that_parses_slowly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file unsettled when read stays uncached even if its parse outlasts the window.
+
+    Here a same-size edit lands in the same timestamp tick, so the file's
+    metadata doesn't change, while the first parse runs past the settle window.
+    The next call must still see the edit.
+    """
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 1_000_000_000)
+    config = tmp_path / "config.yaml"
+    config.write_text("copy_max_files: 3\n")
+    frozen = config.stat()
+    written_at_ns = max(frozen.st_mtime_ns, frozen.st_ctime_ns)
+    clock = {"now": written_at_ns + 100_000_000}
+    monkeypatch.setattr(
+        server_config_module, "time", SimpleNamespace(time_ns=lambda: clock["now"])
+    )
+    # Identical metadata for both reads: the edit can't change the file's identity.
+    real_stat = os.stat
+    monkeypatch.setattr(
+        server_config_module.os,
+        "stat",
+        lambda path, *args, **kwargs: (
+            frozen if Path(path) == config else real_stat(path, *args, **kwargs)
+        ),
+    )
+    parse = server_config_module.yaml.safe_load
+
+    def _slow_parse(stream: object) -> object:
+        clock["now"] += 2_000_000_000
+        return parse(stream)
+
+    monkeypatch.setattr(server_config_module.yaml, "safe_load", _slow_parse)
+
+    assert load_server_config() == {"copy_max_files": 3}
+    config.write_text("copy_max_files: 1\n")
+    assert load_server_config() == {"copy_max_files": 1}
 
 
 # ── config_str_list ───────────────────────────────────────────────

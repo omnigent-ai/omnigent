@@ -101,6 +101,9 @@ def load_server_config() -> dict[str, Any]:
     if path is None:
         return {}
     try:
+        # Read the clock before the stat: a slow parse must not make a snapshot
+        # that was unsettled when it was taken look settled.
+        checked_at_ns = time.time_ns()
         stat = os.stat(path)
         identity = (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         with _cached_config_lock:
@@ -116,7 +119,7 @@ def load_server_config() -> dict[str, Any]:
         logger.warning("server config %s is not a mapping — ignoring", path)
         return {}
     logger.info("loaded server config from %s", path)
-    if time.time_ns() - max(stat.st_mtime_ns, stat.st_ctime_ns) < _CONFIG_SETTLE_NS:
+    if checked_at_ns - max(stat.st_mtime_ns, stat.st_ctime_ns) < _CONFIG_SETTLE_NS:
         return data
     with _cached_config_lock:
         _cached_config = (identity, data)
