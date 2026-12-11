@@ -545,13 +545,31 @@ until they are.
 
 The `omnigent` provider ([session_triggers.py](session_triggers.py)) fires on
 the server's own session events: `session.created`, `session.renamed`,
-`session.archived`, `session.deleted`, `turn.completed`, `turn.failed`,
-`input.requested` (an approval or a question) and `comment.created`.
+`session.archived`, `session.unarchived`, `session.deleted`, `turn.completed`,
+`turn.failed`, `input.requested` (an approval or a question), `input.resolved`
+and `comment.created`; and, when Factory runs, on project ticket activity:
+`ticket.created`, `ticket.updated`, `ticket.ask` and `ticket.comment`.
 
 ```json
-{"provider": "omnigent", "events": ["turn.completed"], "agent_id": "...",
- "project_id": "...", "title_contains": "deploy", "include_own_sessions": false}
+{"provider": "omnigent", "events": ["turn.completed", "ticket.ask"],
+ "agent_ids": ["..."], "project_ids": ["..."], "session_ids": ["..."],
+ "created_by_session_id": "...", "labels": {"k": "v"}, "title_contains": "deploy",
+ "muted_session_ids": ["..."], "include_own_sessions": false}
 ```
+
+- `muted_session_ids` drops routine events from those sessions;
+  `input.requested`, `turn.failed` and `ticket.ask` (`UNMUTABLE_EVENTS`) always
+  fire. `session_triggers` is read live from the feature flags, so turning it
+  off stops recording at once.
+- Ticket events come from `FactoryRuntime.on_ticket_events`, which runs on the
+  replica that wrote the ticket. The worker reads the event at that position,
+  maps its kind, and records a run for each matching task whose owner can read
+  the project (`project_level`). A ticket event written by the task's own
+  continued session is ignored unless `include_own_sessions` is set.
+- At fire time `render_event_prompt` adds display metadata the owner can read
+  then (session title, live status, the last error or the pending question, a
+  ticket's title, stage, assignee and `needs-human` label). The stored `event`
+  stays IDs only.
 
 - The server queues each event where it happens; one background worker matches
   it and records runs, so matching and recording happen off the request path
