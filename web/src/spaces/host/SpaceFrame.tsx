@@ -895,7 +895,8 @@ export function SpaceFrame({
         !asked.has(projectId) &&
         asked.size >= MAX_NAMED_TICKET_PROJECTS
       ) {
-        decision = Promise.resolve(false);
+        // Not kept: every ID past the limit would otherwise add to the map for the page load.
+        return Promise.resolve(false);
       } else {
         if (homeName === undefined) asked.add(projectId);
         let pending: PendingTicketsAccess | undefined;
@@ -1215,11 +1216,11 @@ export function SpaceFrame({
     },
     [reportFrameError, showNextTicketsAccess],
   );
-  // A pointer press within moments of a question appearing was meant for the one before it, as
-  // the second click of a double-click is; keyboard answers (no pointer detail) always count.
+  // A pointer press within moments of a question appearing, or the later clicks of a
+  // multi-click, were meant for the question before it; keyboard answers (no detail) always count.
   const answerTicketsAccess = (event: { detail: number }, allowed: boolean) => {
     const soon = Date.now() - ticketsShownRef.current.at < SPACE_PENDING_INPUT_ARM_DELAY_MS;
-    if (event.detail !== 0 && soon) return;
+    if (event.detail > 1 || (event.detail !== 0 && soon)) return;
     settleTicketsAccess(allowed, !allowed);
   };
 

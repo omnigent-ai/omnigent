@@ -19,7 +19,11 @@ import {
   selectionPopupPosition,
   watchSpaceTheme,
 } from "./SpaceFrame";
-import { forgetSpaceConsentEverywhere, rememberSpaceConsent } from "./spaceConsentStore";
+import {
+  forgetSpaceConsentEverywhere,
+  isSpaceConsentRemembered,
+  rememberSpaceConsent,
+} from "./spaceConsentStore";
 import type { Space, SpaceContent } from "../api/spaceApi";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
@@ -2913,7 +2917,29 @@ describe("ticket read consent", () => {
     // The press landed on the new question too soon after it appeared: it stays unanswered.
     expect(screen.getByRole("dialog")).toHaveTextContent("Billing");
     expect(responseFor("t2")).toBeUndefined();
+
+    // A slow double-click's second click comes later, but is still the second click.
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 300);
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }), { detail: 2 });
+    expect(screen.getByRole("dialog")).toHaveTextContent("Billing");
+    expect(responseFor("t2")).toBeUndefined();
     expect(ticketRead).toHaveBeenCalledTimes(1);
+    // Nothing was allowed, or remembered, for the second project.
+    expect(
+      isSpaceConsentRemembered({
+        kind: "tickets",
+        viewerId: MANAGER_APP.viewer_principal_id!,
+        spaceId: MANAGER_APP.id,
+        projectId: "project-3",
+        revisionId: CONTENT.revision_id,
+        ownsSpace: false,
+      }),
+    ).toBe(false);
   });
 
   it("drops a question whose call ended before it showed, even once its name is known", async () => {
