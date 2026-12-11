@@ -926,6 +926,70 @@ async def test_agent_pauses_a_persons_skip_mode_automation_by_resending_its_mode
     assert paused.json()["permission_mode"] == "bypassPermissions"
 
 
+async def test_an_agent_resending_a_mode_a_person_cleared_conflicts_and_saves_nothing(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mode cleared after the agent read the task is not written back by its resend."""
+    from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
+    from tests.server.routes.test_factory_identity_sessions import HEADERS
+
+    auth_app.state.one_time_automations_enabled = True
+    source = _owned_session(db_uri)
+    token = "scheduled-agent-skip-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    agent_headers = {
+        **HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={**_continuing_one_time_automation(source), "permission_mode": "bypassPermissions"},
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+
+    # The person clears the mode after the agent's request has read the task, before it writes.
+    real_permission_check = scheduled_tasks_routes.validate_scheduled_permission_support
+    cleared: list[bool] = []
+
+    async def clear_after_the_agent_reads(
+        *, permission_mode: str | None, agent: object, agent_cache: object, continues_session: bool
+    ) -> None:
+        await real_permission_check(
+            permission_mode=permission_mode,
+            agent=agent,
+            agent_cache=agent_cache,
+            continues_session=continues_session,
+        )
+        if not cleared:
+            cleared.append(True)
+            store.update(task_id, permission_mode=None)
+
+    monkeypatch.setattr(
+        scheduled_tasks_routes,
+        "validate_scheduled_permission_support",
+        clear_after_the_agent_reads,
+    )
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+        response = await agent.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"permission_mode": "bypassPermissions"},
+            headers=agent_headers,
+        )
+    assert cleared == [True]
+    assert response.status_code == 409, response.text
+    assert "Reload and try again" in response.text
+    saved = store.get(task_id)
+    assert saved is not None and saved.permission_mode is None
+
+
 async def test_factory_off_agent_skip_mode_check_makes_no_project_read(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
