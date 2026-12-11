@@ -195,11 +195,14 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
         plan = db.execute(
             text(
                 "EXPLAIN QUERY PLAN SELECT id FROM conversation_items "
-                "WHERE workspace_id=0 AND conversation_id=:id AND response_id=:response LIMIT 100"
+                "WHERE workspace_id=0 AND conversation_id=:id AND response_id=:response "
+                "AND position>:after ORDER BY position, id LIMIT 101"
             ),
-            {"id": bytes.fromhex(session.id), "response": PENDING_INPUT_RESPONSE_ID},
+            {"id": bytes.fromhex(session.id), "response": PENDING_INPUT_RESPONSE_ID, "after": 0},
         ).all()
-    assert "ix_conversation_items_response_id" in str(plan)
+    # The pending page reads its rows in index order, with no separate sort.
+    assert "ix_conversation_items_response_position" in str(plan)
+    assert "TEMP B-TREE" not in str(plan)
 
 
 def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):
