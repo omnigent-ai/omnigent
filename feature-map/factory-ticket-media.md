@@ -13,10 +13,14 @@ The ticket's activity shows it as an external link; each create still files a ne
   the mounted board (`ticket=new`). Expand, restore, close and phone layouts use
   the existing ticket layout. Files and Summary URL state remains available on close.
 - `media-editors`: Creation, description edits and comments accept picked, pasted
-  or dropped images and supported videos. Uploads use the existing Factory file
-  routes and size caps. Uploaded references live in the existing text drafts;
-  pending selections can be cancelled and failed selections retried or removed
-  across panel navigation. Cancelled late responses never insert a draft link.
+  or dropped images, supported videos and Markdown or plain-text files. Uploads use
+  the existing Factory file routes and size caps. Images and videos insert inline
+  media references; text files insert a link named after the file, which opens the
+  shared file viewer and is not inlined. Draft file chips open that viewer, and so do
+  posted text-file links in descriptions and comments. Text files are capped at 10 MB
+  in the picker, as on the server. Uploaded references live in the existing
+  text drafts; pending selections can be cancelled and failed selections retried or
+  removed across panel navigation. Cancelled late responses never insert a draft link.
 - `authenticated-previews`: Ticket Markdown and draft previews resolve only this
   project's Factory files. Metadata and content reads retain project permissions;
   image decoding uses the existing safe image loader and video uses controls.

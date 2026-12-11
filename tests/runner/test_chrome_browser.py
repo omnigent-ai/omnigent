@@ -257,6 +257,8 @@ class _RetryClock:
 
     async def advance(self) -> None:
         """Let every waiting retry run, and settle."""
+        # A retry the runner just started registers its wait on a later loop turn.
+        await poll_until_async(lambda: bool(self._waiting), timeout_s=2)
         waiting, self._waiting = self._waiting, []
         for future in waiting:
             if not future.done():

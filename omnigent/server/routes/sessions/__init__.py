@@ -835,6 +835,7 @@ def create_sessions_router(
     register_session_archive: Callable[..., None] | None = None,
     register_role_session_replace: Callable[..., None] | None = None,
     register_role_session_stop: Callable[..., None] | None = None,
+    register_session_interrupt: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -1028,6 +1029,7 @@ def create_sessions_router(
         register_startup_dispatch=register_startup_dispatch,
         clear_session_into_fresh_session=clear_session_into_fresh_session,
         register_role_session_stop=register_role_session_stop,
+        register_session_interrupt=register_session_interrupt,
     )
 
     register_permissions_routes(

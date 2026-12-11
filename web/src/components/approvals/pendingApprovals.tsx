@@ -30,6 +30,21 @@ function refetchPendingSnapshot(queryClient: QueryClient, sessionId: string): vo
     .then(() => queryClient.invalidateQueries({ queryKey }));
 }
 
+const PENDING_SNAPSHOT_FIRST_REFETCH_MS = 1000;
+const PENDING_SNAPSHOT_MAX_REFETCH_MS = 15_000;
+
+/**
+ * Delay before re-reading an unsettled prompt snapshot after `completedReads` reads under one
+ * key: 1 s after the first, doubling each read, capped at 15 s.
+ */
+export function pendingSnapshotRefetchDelayMs(completedReads: number): number {
+  const doublings = Math.max(0, completedReads - 1);
+  return Math.min(
+    PENDING_SNAPSHOT_FIRST_REFETCH_MS * 2 ** doublings,
+    PENDING_SNAPSHOT_MAX_REFETCH_MS,
+  );
+}
+
 /** An optimistic verdict, mirroring the chat store's flip until the server drops the prompt. */
 export interface ApprovalVerdict {
   action: "accept" | "decline" | "cancel";
@@ -63,14 +78,16 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
       // this key, and a cached snapshot would show the answered prompt again.
       gcTime: 0,
-      // The count and snapshot can disagree briefly while a native request re-parks.
+      // The count and snapshot can disagree briefly while a native request re-parks. Re-reads
+      // back off; a row change gives a new key, so its query starts again at the first delay.
+      // Interval reads already pause while the tab is hidden.
       refetchInterval: (query: Query<Session>) =>
         query.state.data?.pendingElicitations?.length === 0 ||
         query.state.data?.pendingElicitations?.some((event) => {
           const params = event.params as Record<string, unknown> | undefined;
           return params?.native_delivery !== undefined;
         })
-          ? 1000
+          ? pendingSnapshotRefetchDelayMs(query.state.dataUpdateCount)
           : false,
     })),
   });
