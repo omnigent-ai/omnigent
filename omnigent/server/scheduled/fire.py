@@ -3200,15 +3200,22 @@ async def _throttled_start(deps: FireDeps, exc: BaseException) -> dict[str, str]
 
     A store marks such an error ``dependency_throttled = True``; a deployment can also set
     ``app_state.dependency_throttle_classifier`` for errors it can't mark. Never deferred
-    once the prompt send began, nor with ``automation_deferred_starts`` off.
+    once the prompt send began, nor with ``automation_deferred_starts`` off, when the
+    classifier isn't consulted at all.
     """
-    classify = getattr(deps.app_state, "dependency_throttle_classifier", None)
-    if not _is_dependency_throttle(exc, classify):
-        return None
     progress = _PROMPT_SEND_PROGRESS.get()
     if progress is not None and (progress.started or progress.retry_would_repeat):
         return None
     if not await asyncio.to_thread(_deferred_starts_enabled, deps):
+        return None
+    classify = getattr(deps.app_state, "dependency_throttle_classifier", None)
+    try:
+        throttled = _is_dependency_throttle(exc, classify)
+    except Exception:
+        # The failure being recorded stands; a broken classifier must not replace it.
+        _logger.exception("scheduled fire: the dependency throttle classifier failed")
+        return None
+    if not throttled:
         return None
     return {"error": _THROTTLED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
 
@@ -3648,6 +3655,8 @@ class _ClaimedRunRecorder:
         self._task = task
         self._lease = lease
         self._registration_timeout_s = registration_timeout_s
+        # Set once a step picks the run's outcome, even if recording it then fails.
+        self.outcome_chosen = False
 
     @property
     def run_id(self) -> str:
@@ -3682,6 +3691,7 @@ class _ClaimedRunRecorder:
         error_code: str | None = None,
         prompt_may_be_taken: bool = False,
     ) -> None:
+        self.outcome_chosen = True
         progress = _PROMPT_SEND_PROGRESS.get()
         await self._lease.finish(
             status,
@@ -4137,9 +4147,14 @@ class ClaimedRunExecutor:
                 )
             except Exception as exc:
                 # A throttle no step records, such as one reading the session a run continues.
-                # Deferred only while the lease shows the prompt never began to leave.
+                # Never one raised recording an outcome a step chose, nor once the lease shows
+                # the prompt began to leave; recovery settles those runs.
                 throttled = None
-                if lease.run.status == "starting" and lease.run.prompt_dispatch == "not_started":
+                if (
+                    not recorder.outcome_chosen
+                    and lease.run.status == "starting"
+                    and lease.run.prompt_dispatch == "not_started"
+                ):
                     throttled = await _throttled_start(deps, exc)
                 if throttled is None:
                     raise

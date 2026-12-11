@@ -931,27 +931,98 @@ async def test_a_throttled_write_after_a_continued_prompt_went_in_is_not_deferre
     assert (run.status, run.prompt_dispatch) == ("starting", "started")
 
 
+async def test_a_throttled_failure_record_after_a_refused_wake_is_not_deferred(store) -> None:
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ConversationStore()
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+    )
+    tracker = ManagedLaunchTracker()
+    # The session's sandbox has just failed to start, so a retry's wake is refused too.
+    tracker.begin(_CONV_ID)
+    tracker.fail(_CONV_ID, "the sandbox never connected")
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        raise RuntimeError("no runner can be reached or woken")
+
+    # The write that records the refused wake as failed.
+    _throttle_once(store, "transition_starting_run")
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            managed_launches=tracker,
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=dispatch,
+    )
+    with pytest.raises(_Throttled):
+        await executor.fire(claimed.task, claimed.lease)
+
+    # The run already chose a failure no retry gets past; recovery settles it, with no try.
+    [run] = _runs(store, claimed.task)
+    assert run.status == "starting"
+
+
+async def test_an_uncertain_first_session_record_is_not_deferred(store) -> None:
+    claimed = _claim(store, session_mode="continue")
+    conversations = _ConversationStore()
+    reread = store.get
+    recorded: list[bool] = []
+
+    def adopt_session(*args: Any, **kwargs: Any) -> Any:
+        recorded.append(True)
+        raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+
+    def get(*args: Any, **kwargs: Any) -> Any:
+        # The re-read that would show whether the record landed fails too.
+        if recorded:
+            recorded.clear()
+            raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+        return reread(*args, **kwargs)
+
+    store.adopt_session = adopt_session
+    store.get = get
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # The task may already hold the session, so it's kept and nothing runs it again.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "session_record_failed")
+    assert conversations.ids != [] and conversations.deleted == []
+
+
 class _ForeignThrottle(Exception):
     """A client's throttle error that the deployment can't mark."""
 
 
-@pytest.mark.parametrize("classified", [True, False])
-async def test_a_deployment_classifies_throttles_its_clients_raise(store, classified) -> None:
+@pytest.mark.parametrize(
+    "mode", ["classified", "not_classified", "classifier_raises", "feature_off"]
+)
+async def test_a_deployment_classifies_throttles_its_clients_raise(store, mode) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+
     claimed = _claim(store)
     conversations = _ConversationStore()
     wrapped = RuntimeError("could not create the session")
     wrapped.__cause__ = _ForeignThrottle("UNAVAILABLE: Too many requests")
     _throttle_once(conversations, "create_conversation", wrapped)
+    asked: list[BaseException] = []
 
     def classify(exc: BaseException) -> bool:
-        return classified and isinstance(exc, _ForeignThrottle)
+        asked.append(exc)
+        if mode == "classifier_raises":
+            raise RuntimeError("the classifier is broken")
+        return mode == "classified" and isinstance(exc, _ForeignThrottle)
 
+    app_state = _deferred_starts_on(dependency_throttle_classifier=classify)
+    if mode == "feature_off":
+        app_state.feature_flags = resolve_feature_flags({})
     executor = ClaimedRunExecutor(
-        _deps(
-            store,
-            conversation_store=conversations,
-            app_state=_deferred_starts_on(dependency_throttle_classifier=classify),
-        ),
+        _deps(store, conversation_store=conversations, app_state=app_state),
         launch_dispatch=AsyncMock(),
     )
     await executor.fire(claimed.task, claimed.lease)
@@ -959,9 +1030,11 @@ async def test_a_deployment_classifies_throttles_its_clients_raise(store, classi
     runs = _runs(store, claimed.task)
     assert [(run.status, run.error_code) for run in runs] == (
         [("scheduled", None), ("failed", "rate_limited")]
-        if classified
+        if mode == "classified"
         else [("failed", "session_create_failed")]
     )
+    # With the feature off the classifier is never consulted.
+    assert (asked == []) == (mode == "feature_off")
 
 
 async def test_a_continued_fire_names_its_run_on_the_session_before_sending(store) -> None:
