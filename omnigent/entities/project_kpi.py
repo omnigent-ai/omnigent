@@ -111,9 +111,10 @@ KPI_METRICS: tuple[KpiMetric, ...] = (
         label="Daily active people",
         unit="count",
         description=(
-            "People active per weekday, averaged over the window's weekdays (UTC Mon-Fri; "
-            "quiet days count as 0): anyone who filed, commented on, moved or labeled a "
-            "ticket by hand, or sent a message in a project session. Agents don't count."
+            "People active in this project per weekday, averaged over the window's weekdays "
+            "(UTC Mon-Fri; quiet days count as 0): anyone who filed, commented on, moved or "
+            "labeled a ticket by hand, or sent a message, typed in the terminal or answered "
+            "a prompt in a project session. Agents don't count."
         ),
     ),
     KpiMetric(

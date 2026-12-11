@@ -42,6 +42,7 @@ from omnigent.server.slack_responder import (
 )
 from omnigent.server.slack_watcher_prompt import REPLY_MARKER_PREFIX
 from omnigent.server.system_turns import system_turn
+from omnigent.server.usage_events import note_slack_sender
 from omnigent.stores.project_slack_relay_store import (
     ANONYMOUS_AUTHOR,
     CANCELLED,
@@ -857,6 +858,7 @@ def create_slack_relay_router(
                 )
                 if not delivered:
                     raise OmnigentError(unavailable, code=ErrorCode.RUNNER_UNAVAILABLE)
+                note_slack_sender(request.app, project.id, event.user, responder)
         await asyncio.to_thread(
             relay_store.commit,
             binding.id,

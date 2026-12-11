@@ -22,6 +22,101 @@
         "title": "AcceptProjectTransferRequest",
         "type": "object"
       },
+      "ActivePeople": {
+        "description": "People active across the whole server per UTC day, oldest first.",
+        "properties": {
+          "days": {
+            "items": {
+              "$ref": "#/components/schemas/ActivePeopleDay"
+            },
+            "title": "Days",
+            "type": "array"
+          },
+          "measured_since": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When this server first counted someone opening the app (Unix seconds); earlier days read 0 because nothing was counted then.",
+            "title": "Measured Since"
+          },
+          "object": {
+            "const": "app.active_people",
+            "title": "Object",
+            "type": "string"
+          },
+          "since_day_utc": {
+            "title": "Since Day Utc",
+            "type": "string"
+          },
+          "today_utc": {
+            "title": "Today Utc",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "today_utc",
+          "since_day_utc",
+          "measured_since",
+          "days"
+        ],
+        "title": "ActivePeople",
+        "type": "object"
+      },
+      "ActivePeopleDay": {
+        "description": "One UTC day's counts.",
+        "properties": {
+          "active": {
+            "description": "Distinct people who did something by hand: sent a message, typed in a terminal, answered a prompt, or filed, edited or commented on a ticket.",
+            "format": "int64",
+            "title": "Active",
+            "type": "integer"
+          },
+          "day_utc": {
+            "description": "The UTC day, e.g. 2026-12-11.",
+            "title": "Day Utc",
+            "type": "string"
+          },
+          "opened_app": {
+            "description": "Distinct signed-in people who used the web, desktop or mobile app.",
+            "format": "int64",
+            "title": "Opened App",
+            "type": "integer"
+          },
+          "slack_senders": {
+            "description": "Distinct Slack users whose messages reached a project session.",
+            "format": "int64",
+            "title": "Slack Senders",
+            "type": "integer"
+          },
+          "today": {
+            "description": "Today, still in progress: its counts are so far.",
+            "title": "Today",
+            "type": "boolean"
+          },
+          "weekend": {
+            "description": "Saturday or Sunday, UTC.",
+            "title": "Weekend",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "day_utc",
+          "weekend",
+          "today",
+          "opened_app",
+          "active",
+          "slack_senders"
+        ],
+        "title": "ActivePeopleDay",
+        "type": "object"
+      },
       "AddCommentRequest": {
         "description": "Request body for `POST /sessions/{id}/comments`.",
         "properties": {
@@ -22494,6 +22589,54 @@
         "summary": "Health",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/v1/admin/active-people": {
+      "get": {
+        "description": "How many people used the app each UTC day, server-wide. Server admins only.\n\nCounts only: it never says who. Days before this server started counting read 0.",
+        "operationId": "active_people_v1_admin_active_people_get",
+        "parameters": [
+          {
+            "description": "UTC days to cover, ending today (which is still in progress).",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 30,
+              "description": "UTC days to cover, ending today (which is still in progress).",
+              "maximum": 180,
+              "minimum": 1,
+              "title": "Days",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivePeople"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Active People",
+        "tags": [
+          "usage"
         ]
       }
     },

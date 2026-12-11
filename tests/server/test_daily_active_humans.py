@@ -218,3 +218,166 @@ def test_the_drill_down_lists_each_person_once_a_day_and_weekends_as_left_out() 
     ]
     assert result["total"] == 0.4  # Two people over five weekdays.
     assert {day["day_utc"]: day["items"] for day in result["days"]}["2026-03-05"] == 1
+
+
+# ── Across the whole server, for admins ──────────────────────────────────
+
+BROWSER = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+ADMIN, MEMBER, OTHER = "admin@example.com", "member@example.com", "other@example.com"
+
+
+def drain_usage_writes() -> None:
+    """Wait for the once-per-period usage writes queued on the background writer."""
+    from omnigent.server import session_live_state
+
+    session_live_state.submit("test_drain", lambda: None).result(timeout=10)
+
+
+def test_each_key_records_once_per_period_and_terminal_replies_are_not_typing() -> None:
+    from omnigent.server.usage_events import OncePerPeriod, is_typed_terminal_input
+
+    once = OncePerPeriod(86_400)
+    day = _at("2026-03-02", 0)
+    assert once.first(("ann",), day + 10) and once.first(("bob",), day + 20)
+    assert not once.first(("ann",), day + 86_399)
+    once.forget(("ann",))  # Its write failed, so the next one records it.
+    assert once.first(("ann",), day + 30)
+    assert once.first(("ann",), day + 86_400)  # A new UTC day.
+    for typed in (b"ls\r", b"\x1b[A", b"\x1bOB", b"\x1b[<0;10;5M", b"\x1b[I" + b"q"):
+        assert is_typed_terminal_input(typed), typed
+    for reply in (b"", b"\x1b[?1;2c", b"\x1b[>0;95;0c", b"\x1b[12;40R", b"\x1b[0n", b"\x1b[O"):
+        assert not is_typed_terminal_input(reply), reply
+    assert not is_typed_terminal_input(b"\x1b]11;rgb:0000/0000/0000\x07\x1b[I")
+
+
+def test_daily_people_counts_distinct_people_per_utc_day_across_projects(db_uri: str) -> None:
+    from omnigent.stores.usage_event_store import UsageEventStore
+
+    store = UsageEventStore(db_uri)
+    monday, tuesday = _at("2026-03-02", 9), _at("2026-03-03", 23)
+    store.record("person.seen", user_id="ann", created_at=monday)
+    store.record("person.seen", user_id="bob", created_at=monday + 60)
+    store.record("person.seen", user_id="ann", created_at=tuesday)
+    store.record("message.sent", project_id="a" * 32, user_id="ann", created_at=monday)
+    store.record("ticket.acted", project_id="b" * 32, user_id="ann", created_at=monday)
+    store.record("terminal.input", user_id="cat", created_at=tuesday)
+    store.record("slack.message", project_id="a" * 32, subject_id="U1", created_at=monday)
+    store.record("slack.message", project_id="b" * 32, subject_id="U1", created_at=monday)
+    store.record("person.seen", user_id="old", created_at=_at("2026-03-01"))
+
+    since = _at("2026-03-02", 0)
+    days = {"monday": _at("2026-03-02", 0), "tuesday": _at("2026-03-03", 0)}
+    assert store.daily_people(["person.seen"], since_epoch=since) == {
+        days["monday"]: 2,
+        days["tuesday"]: 1,
+    }
+    acted = ["message.sent", "ticket.acted", "terminal.input"]
+    assert store.daily_people(acted, since_epoch=since) == {
+        days["monday"]: 1,
+        days["tuesday"]: 1,
+    }
+    assert store.daily_people(["slack.message"], since_epoch=since, by_subject=True) == {
+        days["monday"]: 1
+    }
+    assert store.first_event_at("person.seen") == _at("2026-03-01")
+    assert store.first_event_at("terminal.input") == tuesday
+
+
+async def test_admins_see_people_across_projects_and_personal_sessions_counts_only(
+    multi_user_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+    multi_user_app,  # noqa: F811 - imported fixture
+    db_uri: str,
+    monkeypatch,
+) -> None:
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    client = multi_user_client
+
+    def person(user: str) -> dict[str, str]:
+        return {**_as_user(user), **BROWSER}
+
+    # Two people in the web app, each in their own project; repeat visits count once.
+    mine = (
+        await client.post("/v1/projects", json={"name": "zz-a (throwaway)"}, headers=person(ADMIN))
+    ).json()
+    theirs = (
+        await client.post(
+            "/v1/projects", json={"name": "zz-b (throwaway)"}, headers=person(MEMBER)
+        )
+    ).json()
+    for _ in range(3):
+        await client.get("/v1/projects", headers=person(MEMBER))
+    filed = await client.post(
+        f"/v1/projects/{theirs['id']}/tickets", json={"title": "By hand"}, headers=person(MEMBER)
+    )
+    assert filed.status_code == 201, filed.text
+    # Reading a board isn't doing something; nor is anything an agent, runner or CLI does.
+    await client.get(f"/v1/projects/{mine['id']}/tickets", headers=person(ADMIN))
+    agent = {**person(OTHER), ORCHESTRATION_SOURCE_HEADER: mine["main_session_id"]}
+    await client.get("/v1/projects", headers=agent)
+    await client.get(
+        "/v1/projects", headers={**_as_user(OTHER), "User-Agent": "omnigent-runner/1"}
+    )
+    await client.get("/v1/projects", headers=_as_user(OTHER))  # The CLI's bare httpx.
+    # The admin writes in a personal (unfiled) session and answers its prompt.
+    personal = SqlAlchemyConversationStore(db_uri).create_conversation()
+    SqlAlchemyPermissionStore(db_uri).grant(ADMIN, personal.id, LEVEL_OWNER)
+    message = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
+    }
+    # No runner is connected, so delivery fails after the message is counted.
+    await client.post(f"/v1/sessions/{personal.id}/events", json=message, headers=person(ADMIN))
+
+    async def resolved(*_args, **_kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(routes_events, "_resolve_elicitation", resolved)
+    answer = {"type": "approval", "data": {"elicitation_id": "e1", "action": "accept"}}
+    answered = await client.post(
+        f"/v1/sessions/{personal.id}/events", json=answer, headers=person(ADMIN)
+    )
+    assert answered.status_code == 202, answered.text
+    drain_usage_writes()
+
+    store = multi_user_app.state.usage_events
+    seen = store.daily_people(["person.seen"], since_epoch=0)
+    assert list(seen.values()) == [2]
+    [unfiled] = [
+        event
+        for event in store.events(None, since_epoch=None, names=["message.sent"])
+        if event.session_id == personal.id
+    ]
+    assert unfiled.user_id == ADMIN
+    [prompt] = store.events(None, since_epoch=None, names=["prompt.answered"])
+    assert (prompt.user_id, prompt.session_id) == (ADMIN, personal.id)
+    [acted] = store.events(theirs["id"], since_epoch=None, names=["ticket.acted"])
+    assert acted.user_id == MEMBER
+    assert store.events(mine["id"], since_epoch=None, names=["ticket.acted"]) == []
+
+    # Only an admin may read it; agents never, even an admin's.
+    route = "/v1/admin/active-people"
+    assert (await client.get(route, headers=person(MEMBER))).status_code == 403
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ADMIN)
+    permissions.set_admin(ADMIN, True)
+    admin_agent = {**person(ADMIN), ORCHESTRATION_SOURCE_HEADER: mine["main_session_id"]}
+    assert (await client.get(route, headers=admin_agent)).status_code == 403
+    assert (await client.get(f"{route}?days=0", headers=person(ADMIN))).status_code == 422
+    read = await client.get(f"{route}?days=7", headers=person(ADMIN))
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert "@" not in read.text  # Counts only, never who.
+    assert len(body["days"]) == 7 and body["measured_since"] is not None
+    today = body["days"][-1]
+    assert today["today"] and today["day_utc"] == body["today_utc"]
+    assert (today["opened_app"], today["active"], today["slack_senders"]) == (2, 2, 0)
+    assert [day["weekend"] for day in body["days"]] == [
+        datetime.fromisoformat(day["day_utc"]).weekday() >= 5 for day in body["days"]
+    ]
+    assert all(day["opened_app"] == 0 for day in body["days"][:-1])

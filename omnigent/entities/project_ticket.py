@@ -37,6 +37,8 @@ DEFAULT_STAGE_NAMES = {
     "done": "Done",
 }
 EVENT_CODES = {"created": 0, "updated": 1, "comment": 2, "execution": 3, "output": 4}
+# ``requested_by`` of a ticket another project's agent filed on this board.
+INTAKE_REQUESTER_PREFIX = "project:"
 NOTIFICATION_PENDING = 0
 NOTIFICATION_QUEUED = 1
 NOTIFICATION_SKIPPED = 2

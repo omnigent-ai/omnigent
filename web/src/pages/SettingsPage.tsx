@@ -426,6 +426,9 @@ const SharingPage = lazy(() =>
 const AdminGeneralPage = lazy(() =>
   import("@/pages/AdminGeneralPage").then((m) => ({ default: m.AdminGeneralPage })),
 );
+const AdminActivityPage = lazy(() =>
+  import("@/pages/AdminActivityPage").then((m) => ({ default: m.AdminActivityPage })),
+);
 
 /**
  * Settings content panel. The section nav lives in the sidebar card
@@ -456,12 +459,15 @@ export function SettingsPage() {
     section === "admin" ||
     section === "members" ||
     section === "policies" ||
-    section === "sharing"
+    section === "sharing" ||
+    section === "activity"
   ) {
     return (
       <Suspense fallback={null}>
         {section === "admin" ? (
           <AdminGeneralPage />
+        ) : section === "activity" ? (
+          <AdminActivityPage />
         ) : section === "members" ? (
           <MembersPage />
         ) : section === "policies" ? (

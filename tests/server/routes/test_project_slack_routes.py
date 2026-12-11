@@ -23,6 +23,7 @@ from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
 from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 from tests.server.routes.test_projects_crud import project_agents as project_agents
+from tests.server.test_daily_active_humans import drain_usage_writes
 
 LINK = {"channel_link": "https://app.slack.com/client/T0ZZTEST1/C0ZZTEST1"}
 THREAD = "1790000001.000100"
@@ -366,6 +367,14 @@ async def test_relay_carries_mentions_follow_ups_and_late_replies_once(
         f"{relay}/events", headers=watcher, json={"cursor": None, "events": [later]}
     )
     assert up.json()["delivered"] == 1 and len(inbox.turns) == 3
+    # Each sender counts once a day per project, by Slack user ID, never as a person.
+    drain_usage_writes()
+    slack_events = multi_user_app.state.usage_events.events(
+        project["id"], since_epoch=None, names=["slack.message"]
+    )
+    assert [(e.subject_id, e.user_id, e.session_id) for e in slack_events] == [
+        ("UZZANN", None, responders.started[0])
+    ]
 
     # The responder answers after the watcher's run ended; the next run posts it once.
     responder = _session_headers(db_uri, responders.started[0], ALICE)

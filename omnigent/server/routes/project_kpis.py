@@ -57,7 +57,7 @@ from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.project_status import move_member_resolver
 from omnigent.server.routes.projects import refuse_unless_owner_or_lead
-from omnigent.server.usage_events import usage_event_store
+from omnigent.server.usage_events import PROJECT_ACTIVITY_EVENTS, usage_event_store
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -294,13 +294,14 @@ def human_activity(
     user_id: str | None,
     since: int | None,
 ) -> list[tuple[str, int]]:
-    """``(user_id, at)`` for what people did by hand: ticket events and session messages."""
+    """``(user_id, at)`` for what people did by hand: ticket events, session messages,
+    typing in a session's terminal and answering its prompts."""
     rows = ticket_store.human_ticket_activity(project.id, user_id=user_id, since_epoch=since)
     usage = usage_event_store(request.app)
     if usage is not None:
         rows.extend(
             (event.user_id, event.created_at)
-            for event in usage.events(project.id, since_epoch=since, names=("message.sent",))
+            for event in usage.events(project.id, since_epoch=since, names=PROJECT_ACTIVITY_EVENTS)
             if event.user_id
         )
     return rows

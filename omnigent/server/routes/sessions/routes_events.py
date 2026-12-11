@@ -341,7 +341,7 @@ from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
 )
-from omnigent.server.usage_events import record_usage_event
+from omnigent.server.usage_events import is_person_connection, record_usage_event
 from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     MAX_SESSION_EVENT_REQUEST_BYTES,
@@ -1793,11 +1793,12 @@ def register_events_routes(
                 input_class="peer" if peer_message else "person",
                 user_id=user_id,
             )
-        if human_input and conv.project_id:
+        if human_input:
+            # Unfiled sessions count too, for the app-wide daily active people.
             await record_usage_event(
                 request.app,
                 "message.sent",
-                project_id=conv.project_id,
+                project_id=conv.project_id or None,
                 user_id=user_id or RESERVED_USER_LOCAL,
                 session_id=session_id,
             )
@@ -2721,6 +2722,14 @@ def register_events_routes(
             # The dedicated URL endpoint (``.../elicitations/{eid}/
             # resolve``) routes through the same helper.
             await _resolve_elicitation(session_id, body.data, runner_router, conversation_store)
+            if isinstance(request, Request) and is_person_connection(request):
+                await record_usage_event(
+                    request.app,
+                    "prompt.answered",
+                    project_id=conv.project_id or None,
+                    user_id=user_id or RESERVED_USER_LOCAL,
+                    session_id=session_id,
+                )
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
             await _apply_pending_policy_ask_writes(

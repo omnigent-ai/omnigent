@@ -25,6 +25,7 @@ from omnigent.db.utils import shared_read_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.project_routing import LEAD_NAME
 from omnigent.entities.project_ticket import (
+    INTAKE_REQUESTER_PREFIX,
     LABEL_KEYS_MAX,
     TICKET_EVENT_POSITION_MAX,
     TICKET_PAGE_MAX,
@@ -149,7 +150,12 @@ from omnigent.server.ticket_stall import (
     wait_clock,
 )
 from omnigent.server.ticket_summary import TicketSummarizer, build_ticket_summarizer
-from omnigent.server.usage_events import COST_EVENT, record_usage_event, usage_event_store
+from omnigent.server.usage_events import (
+    COST_EVENT,
+    note_ticket_acted,
+    record_usage_event,
+    usage_event_store,
+)
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import SessionActivity
 from omnigent.stores.project_ticket_store import ProjectTicketStore, TicketActivitySessions
@@ -459,7 +465,6 @@ def _ticket_prompts(
 
 # Intake tickets one project may file on another project's board per rolling hour.
 INTAKE_TICKETS_PER_HOUR = 10
-INTAKE_REQUESTER_PREFIX = "project:"
 
 
 def intake_description(source_name: str, sender: str | None, description: str) -> str:
@@ -715,13 +720,23 @@ def create_project_tickets_router(
             require_named_source_private(request, user_id, reads, permissions)
 
     async def actor(
-        request: Request, project_id: str, coordination: str | None = None
+        request: Request,
+        project_id: str,
+        coordination: str | None = None,
+        *,
+        acting: bool | None = None,
     ) -> TicketActor:
-        """The caller; *coordination* names a write a role's side chat may not make."""
+        """The caller; *coordination* names a write a role's side chat may not make.
+
+        A person's write (any method but GET, unless *acting* says otherwise) counts toward
+        the app's daily active people.
+        """
         user_id = require_user(request, auth_provider)
         raw_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
         if raw_source is None:
             refuse_agent_without_source(request, "Ticket tools")
+            if acting if acting is not None else request.method != "GET":
+                note_ticket_acted(request.app, request, user_id, project_id)
             return TicketActor(user_id, client=resolve_sign_off_client(request.headers))
         if coordination is not None:
             await asyncio.to_thread(
@@ -2101,7 +2116,8 @@ def create_project_tickets_router(
     async def mark_seen(
         request: Request, project_id: str, ticket_id: str, body: MarkTicketSeen
     ) -> dict[str, Any]:
-        who = await actor(request, project_id)
+        # Opening a ticket marks it read; that's viewing, not acting.
+        who = await actor(request, project_id, acting=False)
         return await asyncio.to_thread(
             store.mark_seen, project_id, ticket_id, body, user_id=who.user_id
         )

@@ -63,6 +63,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities.project_ticket import (
     EVENT_CODES,
+    INTAKE_REQUESTER_PREFIX,
     LEGACY_STATUS_CODES,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
@@ -1515,17 +1516,38 @@ class ProjectTicketStore:
     def human_ticket_activity(
         self, project_id: str, *, user_id: str | None, since_epoch: int | None
     ) -> builtins.list[tuple[str, int]]:
-        """``(user_id, created_at)`` for each ticket event a person made by hand, not an agent."""
+        """``(user_id, created_at)`` for each ticket event a person made by hand, not an agent.
+
+        Filing a ticket from another project's agent session (intake) is an agent's act, so
+        an intake ticket's created event is left out; people's later edits to it count.
+        """
+        event, ticket = SqlProjectTicketEvent, SqlProjectTicket
         with self._session("list_human_ticket_activity") as session:
             self._project(session, project_id, user_id)
-            stmt = select(SqlProjectTicketEvent.user_id, SqlProjectTicketEvent.created_at).where(
-                SqlProjectTicketEvent.workspace_id == current_workspace_id(),
-                SqlProjectTicketEvent.project_id == _identifier(project_id),
-                SqlProjectTicketEvent.session_id.is_(None),
-                SqlProjectTicketEvent.agent_id.is_(None),
+            stmt = (
+                select(event.user_id, event.created_at)
+                .join(
+                    ticket,
+                    and_(
+                        ticket.workspace_id == event.workspace_id,
+                        ticket.project_id == event.project_id,
+                        ticket.id == event.ticket_id,
+                    ),
+                )
+                .where(
+                    event.workspace_id == current_workspace_id(),
+                    event.project_id == _identifier(project_id),
+                    event.session_id.is_(None),
+                    event.agent_id.is_(None),
+                    or_(
+                        event.kind != EVENT_CODES["created"],
+                        ticket.requested_by.is_(None),
+                        ~ticket.requested_by.startswith(INTAKE_REQUESTER_PREFIX, autoescape=True),
+                    ),
+                )
             )
             if since_epoch is not None:
-                stmt = stmt.where(SqlProjectTicketEvent.created_at >= since_epoch)
+                stmt = stmt.where(event.created_at >= since_epoch)
             # Single-user mode records no user; that's the local person.
             return [(actor or "local", at) for actor, at in session.execute(stmt)]
 

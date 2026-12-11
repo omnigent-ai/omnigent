@@ -144,6 +144,7 @@ from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, Prefe
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.request_ids import new_request_id
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes.app_activity import create_app_activity_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -202,6 +203,7 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.slow_requests import SlowRequestLog
+from omnigent.server.usage_events import note_person_seen
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
     AgentStore,
@@ -3510,11 +3512,15 @@ def create_app(
         # (incl. the "local" single-user sentinel) is kept; it is a meaningful
         # queryable value in the debug table.
         try:
-            set_current_user_id(
+            request_user_id = (
                 auth_provider.get_user_id(request) if auth_provider is not None else None
             )
+            set_current_user_id(request_user_id)
         except Exception:  # noqa: BLE001 — attribution is best-effort
+            request_user_id = None
             set_current_user_id(None)
+        # The app-wide daily active count: one in-memory check, at most a write a day each.
+        note_person_seen(app, request, request_user_id)
 
         # Resolve the operation + session id from the matched route up front so
         # the audit ``start`` event is named and records emitted while handling a
@@ -4933,6 +4939,16 @@ def create_app(
         prefix="/v1",
         tags=["usage"],
     )
+    # Server-wide daily active people, for admins only.
+    app.include_router(
+        create_app_activity_router(
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            admin_list=admin_list,
+        ),
+        prefix="/v1",
+        tags=["usage"],
+    )
     # Server agent discovery for the new-session picker
     # (designs/BUILTIN_AGENTS.md), plus user agents (``omnigent agent add``).
     app.include_router(
@@ -5283,7 +5299,9 @@ def create_app(
                 from omnigent.stores.usage_event_store import UsageEventStore
 
                 app.state.usage_events = UsageEventStore(usage_location)
-                from omnigent.server.usage_events import set_turn_cost_store
+                from omnigent.server.usage_events import RecordedRecently, set_turn_cost_store
+
+                app.state.usage_events_recorded = RecordedRecently()
 
                 set_turn_cost_store(app.state.usage_events)
             kpi_location = getattr(project_store, "storage_location", None)

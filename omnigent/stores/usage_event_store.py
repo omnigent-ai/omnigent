@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, distinct, func, literal_column, select
 
 from omnigent.db.db_models import SqlUsageEvent, current_workspace_id
 from omnigent.db.utils import (
@@ -32,12 +32,23 @@ EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "board.read": frozenset({"action"}),
     # One priced turn's cost in micro-dollars, so spend can be split by when it happened.
     "cost.recorded": frozenset({"micros"}),
+    # A person used the app on the web, desktop or mobile: once per person per UTC day.
+    "person.seen": frozenset(),
+    # A person typed in a session's terminal: at most once per session per hour.
+    "terminal.input": frozenset(),
+    # A person answered a prompt or an approval in a session.
+    "prompt.answered": frozenset(),
+    # A person filed, edited or commented on a project's ticket: once per project per day.
+    "ticket.acted": frozenset(),
+    # A Slack user's message reached a project session; the Slack user ID is the subject.
+    "slack.message": frozenset(),
 }
 #: Role fields an edit may name; their values are never stored.
 ROLE_FIELDS = frozenset({"name", "instructions", "agent_id", "model", "effort", "scope"})
 #: What another project's Lead read of a board.
 BOARD_READ_ACTIONS = frozenset({"list", "get", "comments", "stages"})
 SURFACES = CLIENT_SURFACES | {"agent", "unknown"}
+_DAY_SECONDS = 86_400
 
 
 @dataclass(frozen=True)
@@ -217,14 +228,39 @@ class UsageEventStore:
                 for session_id, created_at, props in session.execute(batch)
             ]
 
-    def first_event_at(self) -> int | None:
-        """When this server's oldest kept event was recorded, or ``None`` with none yet."""
+    def first_event_at(self, name: str | None = None) -> int | None:
+        """When this server's oldest kept event (of *name*, if given) was recorded, or ``None``."""
+        stmt = select(func.min(SqlUsageEvent.created_at)).where(
+            SqlUsageEvent.workspace_id == current_workspace_id()
+        )
+        if name is not None:
+            stmt = stmt.where(SqlUsageEvent.name == name)
         with self._session("first_usage_event_time") as session:
-            return session.scalar(
-                select(func.min(SqlUsageEvent.created_at)).where(
-                    SqlUsageEvent.workspace_id == current_workspace_id()
-                )
+            return session.scalar(stmt)
+
+    def daily_people(
+        self, names: Iterable[str], *, since_epoch: int, by_subject: bool = False
+    ) -> dict[int, int]:
+        """Distinct people with a *names* event per UTC day since *since_epoch*, server-wide.
+
+        Keys are each day's first second. With *by_subject*, counts distinct subjects instead.
+        """
+        who = SqlUsageEvent.subject_id if by_subject else SqlUsageEvent.user_id
+        # Inlined, so the select and GROUP BY are the same expression on every dialect.
+        day_length = literal_column(str(_DAY_SECONDS))
+        day = SqlUsageEvent.created_at - SqlUsageEvent.created_at % day_length
+        stmt = (
+            select(day, func.count(distinct(who)))
+            .where(
+                SqlUsageEvent.workspace_id == current_workspace_id(),
+                SqlUsageEvent.created_at >= since_epoch,
+                SqlUsageEvent.name.in_(tuple(names)),
+                who.is_not(None),
             )
+            .group_by(day)
+        )
+        with self._session("count_daily_active_people") as session:
+            return {int(start): int(count) for start, count in session.execute(stmt)}
 
     def prune(self, before_epoch: int) -> int:
         """Delete events recorded before *before_epoch*; returns how many."""

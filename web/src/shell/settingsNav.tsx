@@ -8,6 +8,7 @@
 
 import { useEffect } from "react";
 import {
+  ActivityIcon,
   ArchiveIcon,
   ArrowLeftIcon,
   BlocksIcon,
@@ -54,6 +55,7 @@ export type SettingsSectionId =
   | "members"
   | "policies"
   | "sharing"
+  | "activity"
   | "archived"
   | "cli"
   | "updates";
@@ -73,6 +75,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "members",
   "policies",
   "sharing",
+  "activity",
   "archived",
   "cli",
   "updates",
@@ -179,6 +182,9 @@ export function settingsNavGroups(
     if (!isSingleUser) adminItems.push({ id: "members", label: "Members", icon: UsersIcon });
     adminItems.push({ id: "policies", label: "Policies", icon: ShieldCheckIcon });
     if (!isSingleUser) adminItems.push({ id: "sharing", label: "Sharing", icon: Share2Icon });
+    if (!isSingleUser) {
+      adminItems.push({ id: "activity", label: "Active people", icon: ActivityIcon });
+    }
   }
   if (adminItems.length > 0) groups.push({ title: "Admin", items: adminItems });
   groups.push({

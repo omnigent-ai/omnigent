@@ -91,6 +91,11 @@ from omnigent.server._runner_ws_tunnel import (
 )
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_access
+from omnigent.server.usage_events import (
+    is_person_connection,
+    is_typed_terminal_input,
+    note_terminal_input,
+)
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.terminals.control_bridge import bridge_tmux_control_to_websocket
@@ -176,6 +181,14 @@ def create_terminal_attach_router(
         # WebSockets bypass the HTTP middleware that attributes debug-log rows
         # to the request's user; this handler task is per-connection.
         set_current_user_id(user_id)
+        # A person typing here counts toward the app's daily active people.
+        on_input = (
+            None
+            if read_only or not is_person_connection(websocket)
+            else lambda: note_terminal_input(
+                websocket.app, websocket, user_id, session_id, conversation_store
+            )
+        )
         attach_started_at = time.monotonic()
         await websocket.accept()
         _logger.info(
@@ -258,6 +271,7 @@ def create_terminal_attach_router(
                             on_first_output=lambda: _log_attach_first_output(
                                 session_id, terminal_id, attach_started_at
                             ),
+                            on_input=on_input,
                         )
             except _RunnerWSClosed as closed:
                 code = (
@@ -455,6 +469,7 @@ async def _shuttle_ws_frames(
     browser_ws: WebSocket,
     runner_ws: object,
     on_first_output: Callable[[], None] | None = None,
+    on_input: Callable[[], None] | None = None,
 ) -> None:
     """
     Forward frames between *browser_ws* (FastAPI) and *runner_ws*
@@ -476,6 +491,7 @@ async def _shuttle_ws_frames(
     :param runner_ws: The runner-facing websockets client.
     :param on_first_output: Called once, after the first terminal output
         reaches the browser.
+    :param on_input: Called for each input frame a person typed, before it's forwarded.
     """
     from websockets.exceptions import ConnectionClosed
 
@@ -491,6 +507,9 @@ async def _shuttle_ws_frames(
                 if text is not None:
                     await runner_ws.send(text)  # type: ignore[attr-defined]
                 elif data is not None:
+                    # Binary frames are keystrokes; text frames are control JSON (resize).
+                    if on_input is not None and is_typed_terminal_input(data):
+                        on_input()
                     await runner_ws.send(data)  # type: ignore[attr-defined]
         except WebSocketDisconnect:
             return

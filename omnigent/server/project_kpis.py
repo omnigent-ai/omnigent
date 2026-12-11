@@ -17,10 +17,12 @@ the on-target check uses (today is still in progress, so it's left out).
   nearest-rank.
 - ``daily_active_humans`` is the mean, over the range's weekdays (UTC Monday to Friday,
   days with nobody active counting as 0), of distinct people active that day: anyone who
-  filed, commented on, moved or labeled a ticket by hand, or sent a message in a project
-  session. Agents' actions don't count. Over 7 days it's the weekday 7-day rolling average.
-  Only days from the project's creation day count, each day in full, and a range ending
-  partway through a day leaves that unfinished day out (unless it's the only day).
+  filed, commented on, moved or labeled a ticket by hand, or sent a message, typed in the
+  terminal or answered a prompt in a project session. Agents' actions don't count, nor
+  does filing a ticket from another project's agent session. Over 7 days it's the weekday
+  7-day rolling average. Only days from the project's creation day count, each day in full,
+  and a range ending partway through a day leaves that unfinished day out (unless it's the
+  only day).
 - ``spend_per_finished_ticket_usd`` is the range's spend divided by distinct tickets
   moved into a done end stage in it; no spend is counted twice (see the spend source).
   Spend is per UTC day, so a rolling 24h range takes the spend of both days it touches.

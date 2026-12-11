@@ -243,6 +243,7 @@ export function KpiTile({
               </p>
               <p className="text-sm text-muted-foreground">
                 Last 7 days
+                {kpi.metric === "daily_active_humans" ? ", in this project" : ""}
                 {TIME_METRICS.has(kpi.metric) && sample
                   ? `, from ${sample} ${sample === 1 ? "ticket" : "tickets"}`
                   : ""}

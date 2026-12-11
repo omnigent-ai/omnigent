@@ -449,6 +449,67 @@ async def test_attach_terminal_allows_owner_for_interactive_proxy(
     assert _connected_attach_user_ids(debug_log_rows) == ["alice@example.com"]
 
 
+class _RecordingUsageStore:
+    """Stands in for the usage-event store, keeping what was recorded."""
+
+    def __init__(self) -> None:
+        self.records: list[tuple[str, dict[str, Any]]] = []
+
+    def record(self, name: str, **fields: Any) -> None:
+        self.records.append((name, fields))
+
+
+async def test_a_person_typing_in_a_terminal_counts_once_per_session_hour() -> None:
+    """Keystrokes count toward daily active people; the terminal's own replies don't."""
+    from omnigent.server import session_live_state
+    from omnigent.server.usage_events import RecordedRecently
+
+    conv_store = _StubConversationStore()
+    conv_store.add("conv_alice", project_id="p" * 32)
+    perm_store = _StubPermissionStore()
+    perm_store.add_grant("alice@example.com", "conv_alice", LEVEL_OWNER)
+    app = FastAPI()
+    app.include_router(
+        create_terminal_attach_router(
+            auth_provider=UnifiedAuthProvider(source="header"),
+            permission_store=perm_store,  # type: ignore[arg-type]
+            conversation_store=conv_store,  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    usage = _RecordingUsageStore()
+    app.state.usage_events = usage
+    app.state.usage_events_recorded = RecordedRecently()
+    path = "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach"
+    person = {"X-Forwarded-Email": "alice@example.com", "User-Agent": "Mozilla/5.0"}
+    # A device-attributes reply alone, then keystrokes twice: one record for the hour.
+    frames = [b"\x1b[?1;2c", b"ls\n", b"pwd\n"]
+    for read_only in (True, False):
+        conn = _FakeRunnerWSConn(wait_close_after=len(frames))
+        set_runner_ws_factory(_FakeRunnerWSFactory(conn))
+        with TestClient(app).websocket_connect(
+            f"{path}?read_only={'true' if read_only else 'false'}", headers=person
+        ) as ws:
+            for frame in frames:
+                ws.send_bytes(frame)
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_bytes()
+    session_live_state.submit("test_drain", lambda: None).result(timeout=10)
+
+    assert usage.records == [
+        (
+            "terminal.input",
+            {
+                "created_at": usage.records[0][1]["created_at"],
+                "user_id": "alice@example.com",
+                "session_id": "conv_alice",
+                "surface": "web",
+                "project_id": "p" * 32,
+            },
+        )
+    ]
+
+
 async def test_attach_terminal_attributes_logs_with_permissions_disabled(
     debug_log_rows: list[dict[str, Any]], runner_client_reset: None
 ) -> None:

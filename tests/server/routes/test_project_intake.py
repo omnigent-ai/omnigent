@@ -5,6 +5,7 @@ from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.routes import project_tickets as ticket_routes
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_ticket_store import ProjectTicketStore
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
@@ -61,6 +62,14 @@ async def test_an_agent_files_an_attributed_ticket_on_a_shared_board_and_nothing
     ][0]
     assert created["session_id"] is None and created["agent_id"] is None
     assert created["payload"]["source"]["project_name"] == "Sender factory"
+    # Filing it isn't a person acting on this board; the receiver's own comment on it is.
+    activity = ProjectTicketStore(db_uri).human_ticket_activity
+    assert activity(receiver["id"], user_id=BOB, since_epoch=None) == []
+    commented = await client.post(
+        f"{tickets}/{ticket['id']}/comments", json={"text": "On it"}, headers=_as_user(BOB)
+    )
+    assert commented.status_code == 201, commented.text
+    assert [user for user, _ in activity(receiver["id"], user_id=BOB, since_epoch=None)] == [BOB]
     sessions = (
         await client.get(f"{tickets}/{ticket['id']}/sessions", headers=_as_user(BOB))
     ).json()

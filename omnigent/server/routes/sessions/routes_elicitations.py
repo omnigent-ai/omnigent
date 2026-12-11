@@ -26,6 +26,7 @@ from omnigent.server._elicitation_registry import (
 from omnigent.server.agent_session_scope import agent_control_refusal, is_agent_connection
 from omnigent.server.auth import (
     LEVEL_EDIT,
+    RESERVED_USER_LOCAL,
     AuthProvider,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -49,6 +50,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import (
     ElicitationResult,
 )
+from omnigent.server.usage_events import is_person_connection, record_usage_event
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
@@ -141,6 +143,14 @@ def register_elicitations_routes(
                 raise refusal
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
         await _resolve_elicitation(session_id, _resolve_data, runner_router, conversation_store)
+        if is_person_connection(request):
+            await record_usage_event(
+                request.app,
+                "prompt.answered",
+                project_id=conv.project_id or None,
+                user_id=user_id or RESERVED_USER_LOCAL,
+                session_id=session_id,
+            )
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.
         await _apply_pending_policy_ask_writes(
