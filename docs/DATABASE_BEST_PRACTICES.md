@@ -132,8 +132,9 @@ a statement a full unique key fixes:
 - a tuple `IN` that skips an index column: `tuple_(a, c).in_(...)` on an index
   `(a, b, c)` scans every `b`; add `b` to the tuple;
 - an aggregate (`COUNT`, `SUM`, `MIN(COALESCE(...))`) or `DISTINCT` over an
-  unbounded range (`MIN` or `MAX` of a bare indexed column with no `GROUP BY`
-  reads one entry and passes);
+  unbounded range (`MIN` or `MAX` of a bare column passes only when an index
+  leads with the `WHERE`'s equality columns and then that column, so the read
+  seeks to the qualifying extremum; a residual filter makes it scan);
 - a per-key reduction in SQL, such as a `GROUP BY` derived table that finds each
   key's newest row;
 - a `LEFT JOIN` whose `WHERE` rejects `NULL` on the right table (it runs as an
@@ -163,8 +164,11 @@ adds the index; the next PR moves the query to it").
 - `OR` of conditions on parameters only with an `EXISTS`
   (`or_(literal(is_admin), exists(...))`) may run the subquery for every row.
   Decide the parameter part in Python and add the `EXISTS` only when needed.
-- A subquery that fixes a column to a value and also correlates the same column
-  with the outer query does the join for nothing; drop the correlation.
+- A subquery that fixes a column to a value and also correlates it with an
+  outer column the outer query already fixes to the same value (`g.owner_id = 1
+  AND g.owner_id = o.id` under `WHERE o.id = 1`) repeats the filter; drop the
+  correlation. When the outer query does not fix that column, the correlation
+  restricts which outer rows match; keep it.
 - **Recommended:** two `EXISTS` in an `OR` that differ only by a value become one
   `EXISTS` with an `IN` list.
 
@@ -250,7 +254,9 @@ failures; the callback holds database work only, with side effects after it
 returns.
 
 **Required:** A new or changed `with_for_update()` in a transaction that writes
-nothing after it (autocommit included) does nothing; remove it. Do not set
+nothing after it (autocommit included) names what the lock keeps consistent:
+the later reads it serializes and the concurrent writer that takes the same
+lock. Without that, it is blocking: remove it. Do not set
 `SERIALIZABLE` for application transactions (on MySQL every read becomes a
 shared lock and read-then-update transactions deadlock); the CockroachDB
 schema-change transaction is exempt.
@@ -523,9 +529,10 @@ MySQL a `FORCE INDEX` naming an invisible index fails. An invisible `UNIQUE`
 index still enforces uniqueness and costs writes.
 
 **Required:** A data change in a migration (`op.execute` of `UPDATE`, `INSERT`,
-or `DELETE`, `op.bulk_insert`, `sa.update(...)`) is bounded and safe to rerun: it
-walks the table in primary-key batches, and its `WHERE` excludes rows it already
-changed. MySQL commits each DDL statement implicitly, so a failed migration
+or `DELETE`, `op.bulk_insert`, `sa.update(...)`) is bounded and safe to rerun. A
+write fixed by a full primary or unique key, or an idempotent write over a fixed
+set of rows, meets this as written. A change over a table that grows walks it in
+primary-key batches, and its `WHERE` excludes rows it already changed. MySQL commits each DDL statement implicitly, so a failed migration
 cannot roll back its data change. A large backfill runs from application code
 before the migration that depends on it.
 
