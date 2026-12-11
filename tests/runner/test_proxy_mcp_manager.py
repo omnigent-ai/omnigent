@@ -33,6 +33,7 @@ from omnigent.runner.mcp_execution_registry import (
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -371,6 +372,63 @@ async def test_call_tool_happy_path_returns_text() -> None:
     assert call.body["method"] == "tools/call"
     assert call.body["params"]["name"] == "github__search"
     assert call.body["params"]["arguments"] == {"query": "asyncio"}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_raises_relay_budget_to_the_servers_own_timeout() -> None:
+    """A relayed call to an MCP server with ``timeout: 900`` may run 900 s plus margin."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    transport = _StubTransport([_json_resp(result), _json_resp(result)])
+    manager = _make_manager(transport)
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="slow", transport="stdio", command="slow-mcp", timeout=900),
+            MCPServerConfig(name="fast", transport="stdio", command="fast-mcp"),
+        ],
+    )
+    slow = ToolCallDeadline(300, margin=15, limit=7215)
+    fast = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(slow):
+        await manager.call_tool(spec, "slow__wait", {})
+    with bind_tool_call_deadline(fast):
+        await manager.call_tool(spec, "fast__wait", {})
+
+    assert slow.seconds == 915
+    assert fast.seconds == 300
+
+
+@pytest.mark.parametrize(
+    ("servers", "tool_name", "expected"),
+    [
+        ([("team", 900), ("team__fast", None)], "team__fast__wait", 300),
+        ([("team", None), ("team__slow", 900)], "team__slow__wait", 915),
+        ([("team_", 900)], "team___wait", 915),
+    ],
+)
+@pytest.mark.asyncio
+async def test_call_tool_takes_the_timeout_of_the_server_routing_picks(
+    servers: list[tuple[str, int | None]], tool_name: str, expected: int
+) -> None:
+    """As in runner routing, the longest ``<server>__`` prefix owns the tool, timeout or not."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    manager = _make_manager(_StubTransport([_json_resp(result)]))
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name=name, transport="stdio", command=f"{name}-mcp", timeout=timeout)
+            for name, timeout in servers
+        ],
+    )
+    deadline = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(deadline):
+        await manager.call_tool(spec, tool_name, {})
+
+    assert deadline.seconds == expected
 
 
 @pytest.mark.asyncio
@@ -769,6 +827,7 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
 
 def test_proxy_call_timeout_exceeds_forward_timeout() -> None:
     """The outer MCP proxy timeout must exceed the AP→runner timeout."""
+    from omnigent.harnesses.claude_native.bridge import _TOOL_CALL_MAX_TIMEOUT_S
     from omnigent.runner.tool_dispatch import (
         _OS_ENV_SHELL_DEFAULT_TIMEOUT_S,
         _RUNNER_EXECUTION_TIMEOUT_S,
@@ -788,6 +847,10 @@ def test_proxy_call_timeout_exceeds_forward_timeout() -> None:
     assert MCP_PROXY_FORWARD_TIMEOUT_S < MCP_PROXY_CALL_TIMEOUT_S, (
         "Runner→AP outer timeout must exceed AP→runner forwarding timeout so "
         "the inner hop fails first with the useful runner-side error."
+    )
+    assert _RUNNER_EXECUTION_TIMEOUT_S < _TOOL_CALL_MAX_TIMEOUT_S < MCP_PROXY_FORWARD_TIMEOUT_S, (
+        "A native relay call raised to its tool's own timeout must still end "
+        "before the runner forwarding hop, after the runner's own execution limit."
     )
 
 

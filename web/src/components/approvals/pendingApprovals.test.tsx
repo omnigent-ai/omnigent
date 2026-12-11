@@ -8,11 +8,16 @@ import { type InboxItem, collectInboxItems } from "@/lib/inbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
 import * as sessionsApi from "@/lib/sessionsApi";
 
-import { useApprovalVerdicts } from "./pendingApprovals";
+import {
+  pendingSnapshotRefetchDelayMs,
+  useApprovalVerdicts,
+  usePendingApprovalItems,
+} from "./pendingApprovals";
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   approve: vi.fn(),
+  getSession: vi.fn(),
 }));
 
 function conversation(): Conversation {
@@ -53,6 +58,70 @@ function deferred() {
 afterEach(() => {
   resetLocalElicitationResolutionsForTests();
   vi.mocked(sessionsApi.approve).mockReset();
+  vi.mocked(sessionsApi.getSession).mockReset();
+  vi.useRealTimers();
+});
+
+describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
+  it("doubles the delay from 1 s and caps it at 15 s", () => {
+    const delays = [1, 2, 3, 4, 5, 6, 10].map(pendingSnapshotRefetchDelayMs);
+    expect(delays).toEqual([1000, 2000, 4000, 8000, 15_000, 15_000, 15_000]);
+  });
+
+  it("backs off re-reading a snapshot that still lists no prompts", async () => {
+    vi.useFakeTimers();
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderHook(() => usePendingApprovalItems([conversation()]), { wrapper });
+    const reads = () => vi.mocked(sessionsApi.getSession).mock.calls.length;
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toBe(1);
+    // Re-reads land 1 s, 2 s, 4 s and 8 s apart, then every 15 s.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reads()).toBe(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reads()).toBe(3);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(reads()).toBe(4);
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(reads()).toBe(5);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(reads()).toBe(5);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads()).toBe(6);
+  });
+
+  it("restarts at 1 s when the session row changes", async () => {
+    vi.useFakeTimers();
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    // One client across rerenders, so only the row change can reset the schedule.
+    const queryClient = new QueryClient();
+    const { rerender } = renderHook(({ rows }) => usePendingApprovalItems(rows), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+      initialProps: { rows: [conversation()] },
+    });
+    const reads = () => vi.mocked(sessionsApi.getSession).mock.calls.length;
+    // Reads at 0, 1 s and 3 s; the next is 4 s away.
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(reads()).toBe(3);
+
+    // An unchanged row keeps the current delay.
+    rerender({ rows: [conversation()] });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reads()).toBe(3);
+
+    rerender({ rows: [{ ...conversation(), updated_at: 1_700_000_001 }] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads()).toBe(4);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reads()).toBe(5);
+  });
 });
 
 describe("useApprovalVerdicts — send failures belong to their request", () => {

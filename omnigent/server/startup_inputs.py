@@ -206,6 +206,7 @@ class StartupInputContext:
     #: The input row's created_at, so claims can address it by its full primary key.
     input_created_at: int | None = None
     factory_level_cap: int | None = None
+    factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
 
@@ -250,7 +251,11 @@ class StartupInputContext:
     ) -> bool:
         # Leave the row queued throughout launch, authorization and policy checks.
         # A submitted native input is never replayed without its transcript receipt.
-        from omnigent.server.factory_turn_cap import inputs_closed, reserve_input
+        from omnigent.server.factory_turn_cap import (
+            cap_not_preserved,
+            inputs_closed,
+            reserve_input,
+        )
 
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
@@ -263,6 +268,10 @@ class StartupInputContext:
             status="incomplete",
             created_at=self.input_created_at,
         )
+        if won and self.factory_level_cap is not None and not capped:
+            # Caps were switched off while the capped input waited, so it fails, not runs uncapped.
+            await self._unclaim(store, session_id)
+            raise cap_not_preserved()
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
             # Only the claim's winner reserves, and before the prompt is sent: a claimant
@@ -569,6 +578,7 @@ class ManagedStartupInputs:
         first: bool = True,
         automatic: str | None = None,
         factory_level_cap: int | None = None,
+        factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
@@ -613,6 +623,7 @@ class ManagedStartupInputs:
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
                     factory_level_cap=factory_level_cap,
+                    factory_source_session_id=factory_source_session_id,
                 )
             }
         )
@@ -979,8 +990,10 @@ class ManagedStartupInputs:
                     return
                 try:
                     housekeeping_enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
-                    ids = await asyncio.to_thread(
-                        self.conversations.list_host_conversation_ids, host_id, after=after
+                    # One read per page of the host's sessions; it returns only those whose
+                    # recovery may do anything, so the rest are never read one by one.
+                    ids, next_after = await asyncio.to_thread(
+                        self.conversations.list_host_startup_work_page, host_id, after=after
                     )
                     for session_id in ids:
                         if self.hosts.get(host_id) is not connection:
@@ -988,7 +1001,7 @@ class ManagedStartupInputs:
                         scan_busy |= await self._recover_session(
                             app, session_id, connection, housekeeping_enabled=housekeeping_enabled
                         )
-                    after = ids[-1] if len(ids) == 32 else None
+                    after = next_after
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
                     after = None
@@ -1367,6 +1380,7 @@ class ManagedStartupInputs:
                 item.id,
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
+                factory_source_session_id=options.factory_source_session_id if options else None,
             )
             event = SessionEventInput(
                 type=item.type,

@@ -176,7 +176,7 @@ import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/ca
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import { holdsInitialDraft, isTempConvId, useChatStore } from "@/store/chatStore";
-import { tasksRequestSelectsTab, useSessionTasksActions } from "@/store/sessionTasksActions";
+import { useSessionTasksActions } from "@/store/sessionTasksActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
 import { subagentTabId } from "@/lib/subagentTabs";
@@ -239,7 +239,6 @@ import { ForkDialogContextProvider, type ForkDialogContextValue } from "./ForkDi
 import { resolveDefaultShell } from "./preferredShell";
 import { type ShellCloseCallbacks, WorkspacePanel } from "./WorkspacePanel";
 import { SessionRail } from "./SessionRail";
-import { TasksTabOnOpen } from "./TasksTabOnOpen";
 import {
   SessionCostButton,
   SessionOverview,
@@ -2761,15 +2760,14 @@ function AppShellImpl() {
         : [],
     [conversationId, sessionSpaces],
   );
-  // A click on the task preview or a task's marker, the agent's first plan, or opening a
-  // session with tasks asks for its Tasks tab; clear the one-shot request, then show it.
+  // A click on the task preview or a task's marker, or the agent's first plan, asks for its
+  // Tasks tab; clear the one-shot request, then show it. Opening a session keeps its own tab.
   const tasksTabToOpen = useSessionTasksActions((state) => state.tasksTabToOpen);
   useEffect(() => {
     if (tasksTabToOpen === null || tasksTabToOpen !== conversationId) return;
     const requestedBy = useSessionTasksActions.getState().tasksTabRequestedBy;
     useSessionTasksActions.setState({ tasksTabToOpen: null, tasksTabRequestedBy: "click" });
-    if (!railTabsAvailable.tasks || !tasksRequestSelectsTab(requestedBy, tabsModeRef.current))
-      return;
+    if (!railTabsAvailable.tasks) return;
     if (isMobileViewport()) {
       // Only a click opens the phone drawer; automatic requests would cover the chat.
       if (requestedBy !== "click") return;
@@ -2779,8 +2777,6 @@ function AppShellImpl() {
       }
     }
     selectRightRailTab("tasks");
-    // The rail keeps the session's saved open state, else the Workspace panel default.
-    if (requestedBy === "session-open") return;
     if (tabsModeRef.current) revealTabsSidebar();
     else setRightPanelOpenAnimated(true);
   });
@@ -3724,10 +3720,6 @@ function AppShellImpl() {
             data-ios-native={isIOSShell() ? "true" : undefined}
             data-android-native={isAndroidShell() ? "true" : undefined}
           >
-            <TasksTabOnOpen
-              conversationId={serverConversationId}
-              skip={canvasMode || hasWorkspaceUrlSignal(searchParams)}
-            />
             {/* Frameless-window titlebar stand-in (macOS Electron only): the
           sidebar's electron top margin (see index.css) frees this strip of
           canvas for the traffic lights, and the strip is the window's one

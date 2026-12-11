@@ -858,6 +858,62 @@ def codex_skill_sources(
     return CodexSkillSources(linked=linked, native=native)
 
 
+# Codex scans skill roots this deep (a skill directory at depth 6 is found, depth 7 is not).
+_CODEX_SKILL_MAX_DEPTH = 6
+
+
+def _find_codex_skill_dirs(source: Path) -> list[tuple[str, Path]]:
+    """
+    List ``(name, dir)`` for every skill directory under one skill root.
+
+    A directory holding ``SKILL.md`` is a skill and is not descended into.
+    Any other directory is a grouping directory and is scanned one level
+    deeper, up to :data:`_CODEX_SKILL_MAX_DEPTH`. Shallower skills come
+    first, so a top-level skill shadows a nested skill of the same name.
+    Hidden grouping directories such as Codex's own ``.system`` are not
+    descended into, and neither are symlinked or junctioned ones, which
+    stops cycles and keeps the scan inside the source tree. A skill
+    directory that is itself a link is still returned, as before.
+
+    :param source: One skill root, such as ``~/.codex/skills``.
+    :returns: Skill names with their directories, shallowest first.
+    """
+    found: list[tuple[str, Path]] = []
+    frontier = [source]
+    for _depth in range(_CODEX_SKILL_MAX_DEPTH):
+        next_frontier: list[Path] = []
+        for directory in frontier:
+            try:
+                children = sorted(directory.iterdir())
+            except OSError as exc:
+                # An unreadable directory (permission denied, races) must not
+                # abort skill discovery / session startup — skip it and continue.
+                logger.warning(
+                    "could not list codex skill directory %s (%s); skipping", directory, exc
+                )
+                continue
+            for child in children:
+                try:
+                    if not child.is_dir():
+                        continue
+                    if (child / "SKILL.md").is_file():
+                        found.append((child.name, child))
+                        continue
+                    descend = not (
+                        child.name.startswith(".") or child.is_symlink() or child.is_junction()
+                    )
+                except OSError as exc:
+                    # Deeper entries can lack search permission; skip just that entry.
+                    logger.warning(
+                        "could not inspect codex skill entry %s (%s); skipping", child, exc
+                    )
+                    continue
+                if descend:
+                    next_frontier.append(child)
+        frontier = next_frontier
+    return found
+
+
 def select_codex_skill_dirs(
     skills_filter: str | list[str],
     sources: list[Path],
@@ -875,9 +931,10 @@ def select_codex_skill_dirs(
         *sources*; ``"none"`` selects nothing; a ``list[str]`` selects
         only the named skills present in some source. Names not present
         are silently skipped.
-    :param sources: Ordered skill-dir roots (each containing
-        ``<name>/SKILL.md`` subdirs). The first source that contains a
-        given skill name wins.
+    :param sources: Ordered skill-dir roots. Skills sit at
+        ``<name>/SKILL.md`` or under grouping directories (see
+        :func:`_find_codex_skill_dirs`). The first source that contains a
+        given skill name wins, and within a source the shallowest skill wins.
     :returns: Ordered mapping of selected skill name → absolute dir.
     """
     if skills_filter == "none":
@@ -886,19 +943,8 @@ def select_codex_skill_dirs(
     for source in sources:
         if not source.is_dir():
             continue
-        try:
-            children = sorted(source.iterdir())
-        except OSError as exc:
-            # An unreadable source (permission denied, races) must not abort
-            # skill discovery / session startup — skip it and continue.
-            logger.warning("could not list codex skill source %s (%s); skipping", source, exc)
-            continue
-        for child in children:
-            if not child.is_dir():
-                continue
-            if not (child / "SKILL.md").is_file():
-                continue
-            available.setdefault(child.name, child)
+        for name, skill_dir in _find_codex_skill_dirs(source):
+            available.setdefault(name, skill_dir)
 
     if skills_filter == "all":
         names = list(available.keys())
@@ -918,6 +964,24 @@ def _is_linked_skill_dir(skill_dir: Path) -> bool:
     :returns: ``True`` when either entry is a symlink or a Windows junction.
     """
     return any(path.is_symlink() or path.is_junction() for path in (skill_dir, skill_dir.parent))
+
+
+def _is_under_linked_source(skill_dir: Path, sources: list[Path]) -> bool:
+    """
+    Return whether *skill_dir* lies beneath a skill root that is itself a link.
+
+    A nested skill's parent is a grouping directory, so
+    :func:`_is_linked_skill_dir` cannot see a linked root above it. Its
+    contents are still outside the granted tree, so it must stay a link.
+
+    :param skill_dir: A selected skill directory.
+    :param sources: The skill roots that were scanned.
+    :returns: ``True`` when the containing root is a symlink or junction.
+    """
+    return any(
+        skill_dir.is_relative_to(source) and (source.is_symlink() or source.is_junction())
+        for source in sources
+    )
 
 
 def _ignore_codex_skill_junctions(directory: str, names: list[str]) -> list[str]:
@@ -981,7 +1045,7 @@ def _populate_codex_skills(
         link_path = target_dir / name
         if link_path.exists() or link_path.is_symlink():
             continue
-        keep_link = _is_linked_skill_dir(skill_dir)
+        keep_link = _is_linked_skill_dir(skill_dir) or _is_under_linked_source(skill_dir, sources)
         if not copy_skills or keep_link:
             try:
                 # Resolve to absolute so the symlink doesn't break when

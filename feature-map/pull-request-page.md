@@ -107,7 +107,9 @@ answer, how a pending review is finished or discarded, and the commit history.
   `OMNIGENT_FEATURES=workspace_sidebar_v2,pull_requests_v2`, in a desktop app
   or a desktop browser. Open a session whose host serves the pull request
   methods. Choose **New tab → Pull Requests** in the workspace sidebar, then
-  select a pull request. It opens in a tab of its own.
+  select a pull request. It opens in a tab of its own. A session with one pull
+  request, linked or found on its branch, opens it directly. Its header's back
+  arrow shows the list, which then stays the list, also after a reload.
 - `composer-desktop`: With the same flags, click the desktop composer's pull
   request link. The session's only pull request opens in its own tab.
 - `command-palette`: With the same flags, ⌘K → **Show all pull requests**

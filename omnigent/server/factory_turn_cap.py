@@ -91,6 +91,11 @@ def entries(written: str | None) -> dict[str, int]:
         raise _refusal() from exc
 
 
+def cap_not_preserved() -> OmnigentError:
+    """The refusal for a capped message whose cap can't be kept, when sent or queued."""
+    return OmnigentError("The source session's cap cannot be preserved", code=ErrorCode.FORBIDDEN)
+
+
 def effective_level_cap(
     labels: Mapping[str, str], *, forwarded: bool, actor: Mapping[str, str] | None = None
 ) -> int | None:
