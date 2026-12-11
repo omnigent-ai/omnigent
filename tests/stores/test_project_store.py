@@ -641,14 +641,25 @@ def _project_reads(store: SqlAlchemyProjectStore) -> Iterator[list[tuple[str, An
         sa.event.remove(store._engine, "before_cursor_execute", record)
 
 
-def _bound_ids(reads: list[tuple[str, Any]]) -> set[str]:
-    """Hex form of every 16-byte id bound into the recorded statements."""
-    values = [
-        value
-        for _, parameters in reads
-        for value in (parameters.values() if isinstance(parameters, dict) else parameters)
-    ]
-    return {bytes(value).hex() for value in values if isinstance(value, bytes | memoryview)}
+@contextmanager
+def _bound_project_ids(store: SqlAlchemyProjectStore) -> Iterator[set[str]]:
+    """Collect every project id bound into ``projects`` reads, before driver conversion."""
+    ids: set[str] = set()
+
+    def record(_conn: Any, clause: Any, *_args: Any) -> None:
+        compiled = clause.compile() if isinstance(clause, sa.sql.Select) else None
+        if compiled is None or "FROM projects" not in str(compiled):
+            return
+        for value in compiled.params.values():
+            for item in value if isinstance(value, list | tuple) else [value]:
+                if isinstance(item, str) and re.fullmatch("[0-9a-f]{32}", item):
+                    ids.add(item)
+
+    sa.event.listen(store._engine, "before_execute", record)
+    try:
+        yield ids
+    finally:
+        sa.event.remove(store._engine, "before_execute", record)
 
 
 def test_list_page_walks_the_owner_index_with_a_keyset_cursor(
@@ -712,14 +723,26 @@ def test_get_many_reads_only_the_given_owned_ids_in_batches(
     theirs = store.create(_uid("many-bob"), "Bob", "bob@example.com")
     requested = [owned[2].id, owned[0].id, theirs.id, _uid("many-missing"), owned[0].id]
 
-    with _project_reads(store) as reads:
+    with _project_reads(store) as reads, _bound_project_ids(store) as bound:
         found = store.get_many(requested, user_id="alice@example.com")
     assert [p.id for p in found] == [
         p.id for p in sorted([owned[0], owned[2]], key=lambda p: (p.created_at, p.id))
     ]
     assert len(reads) == 2 and all(" IN " in statement for statement, _ in reads)
-    assert owned[1].id not in _bound_ids(reads)
+    assert owned[1].id not in bound and owned[0].id in bound
     assert store.get_many([], user_id="alice@example.com") == []
+
+
+def test_get_many_stays_in_the_active_workspace(store: SqlAlchemyProjectStore) -> None:
+    """The same id and owner in another workspace is not returned."""
+    from omnigent.db.db_models import workspace_scope
+
+    with workspace_scope(101):
+        here = store.create(_uid("many-workspace"), "Here", "alice")
+    with workspace_scope(102):
+        store.create(_uid("many-workspace"), "Elsewhere", "alice")
+    with workspace_scope(101):
+        assert store.get_many([here.id], user_id="alice") == [here]
 
 
 # ── single-user (None owner) vs multi-user isolation ────────────────────────
@@ -1060,11 +1083,11 @@ def test_order_validates_ownership_by_reading_only_the_submitted_ids(
     ids = [store.create(_uid(f"ordered-{index}"), f"O{index}", None).id for index in range(3)]
     unranked = store.create(_uid("ordered-unranked"), "Unranked", None)
 
-    with _project_reads(store) as reads:
+    with _project_reads(store) as reads, _bound_project_ids(store) as bound:
         store.save_order(ids[::-1], user_id=None)
     assert store.get_order(user_id=None) == ids[::-1]
     assert len(reads) == 2 and all(" IN " in statement for statement, _ in reads)
-    assert _bound_ids(reads) == set(ids) and unranked.id not in _bound_ids(reads)
+    assert bound == set(ids) and unranked.id not in bound
 
 
 def test_order_workspace_isolation(store: SqlAlchemyProjectStore) -> None:
