@@ -36,6 +36,7 @@ function createSshTargetChecks(deps) {
   // Read on each check, so the saved setting takes effect without a restart.
   const isAllowed = () => allowedForRun || deps.isAllowedEverywhere();
   // Servers the user said "Not now" to, so a server can't keep asking with new names.
+  // It holds until restart, even after another server's Allow.
   const declined = new Set();
   // Also kept here, so a record that fails to save isn't probed on every read.
   const proven = new Set();
@@ -111,7 +112,7 @@ function createSshTargetChecks(deps) {
       if (proven.has(key)) return Promise.resolve(true);
       const inFlight = pending.get(key);
       if (inFlight) return inFlight;
-      if (declined.has(serverUrl) && !isAllowed()) return Promise.resolve(false);
+      if (declined.has(serverUrl)) return Promise.resolve(false);
       if ((failedUntil.get(key) ?? 0) > now()) return Promise.resolve(false);
       failedUntil.delete(key);
       if (asking && !isAllowed()) return Promise.resolve("busy");

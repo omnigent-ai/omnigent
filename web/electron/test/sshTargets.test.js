@@ -65,10 +65,13 @@ describe("createSshTargetChecks", () => {
     assert.equal(declined.asked, 1);
     assert.equal(other.asked, 1, "only the other server is asked");
 
-    const afterAllow = counted(() => false);
-    assert.equal(await checks.verify(SERVER, "host-3", "a3", afterAllow), true);
-    assert.equal(afterAllow.asked, 0, "the other server's Allow covers it too");
-    assert.equal(afterAllow.probes, 1);
+    const afterAllow = counted(() => true);
+    assert.equal(await checks.verify(SERVER, "host-3", "a3", afterAllow), false);
+    assert.equal(
+      afterAllow.asked + afterAllow.probes,
+      0,
+      "Not now holds after another server's Allow",
+    );
   });
 
   it("leaves every other suggestion to a later read while a question is open", async () => {
@@ -233,7 +236,8 @@ describe("createSshTargetChecks", () => {
 
   it("still allows the rest of this run when the setting can't be saved", async (t) => {
     t.mock.method(console, "warn", () => {});
-    const checks = checksWith(undefined, {
+    const setting = { allowed: false, saves: 0 };
+    const checks = checksWith(setting, {
       saveAllowedEverywhere: () => {
         throw new Error("read-only");
       },
@@ -247,8 +251,9 @@ describe("createSshTargetChecks", () => {
     assert.equal(later.asked, 0);
     assert.equal(console.warn.mock.callCount(), 1);
 
+    assert.equal(setting.allowed, false, "nothing was saved");
     const nextRun = counted(() => false);
-    assert.equal(await checksWith().verify(SERVER, "host-1", "my-box", nextRun), false);
+    assert.equal(await checksWith(setting).verify(SERVER, "host-1", "my-box", nextRun), false);
     assert.equal(nextRun.asked, 1, "a restart asks again");
   });
 });
