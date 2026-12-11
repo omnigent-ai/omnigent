@@ -3231,6 +3231,8 @@ async def test_skill_slash_command_persists_visible_item_and_hidden_meta_message
             # The advanced browser tools switch was off at creation.
             "browser_agent_tools": False,
             "browser_trusted_input": False,
+            # The server's live host-Chrome answer, off here.
+            "chrome_browser_agent_tools": False,
             # The forwarded message is the meta item; its store id lets the
             # runner dedup it on a cold-cache history reload.
             "persisted_item_id": meta["id"],
@@ -5527,6 +5529,44 @@ async def test_get_session_labels_returns_labels_only(
         "id": session["id"],
         "labels": {"mode": "debug", "team": "infra", "omnigent.client_surface": "cli"},
     }
+
+
+async def test_get_session_labels_reads_only_the_keys_asked_for(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A keyed labels read loads and returns only those keys, however many others exist."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    agent = await create_test_agent(client)
+    unrelated = {f"note.{index}": "x" for index in range(30)}
+    session = await _create_session(
+        client, agent["id"], labels={**unrelated, "omnigent.browser_agent_tools": "trusted"}
+    )
+    reads: list[tuple[str, ...] | None] = []
+    original = sqlalchemy_store._fetch_labels
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        reads.append(kwargs.get("keys"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "_fetch_labels", recording)
+
+    resp = await client.get(
+        f"/v1/sessions/{session['id']}/labels",
+        params={"key": "omnigent.browser_agent_tools"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "id": session["id"],
+        "labels": {"omnigent.browser_agent_tools": "trusted"},
+    }
+    assert reads and all(keys == ("omnigent.browser_agent_tools",) for keys in reads)
+    too_many = await client.get(
+        f"/v1/sessions/{session['id']}/labels",
+        params={"key": [f"note.{index}" for index in range(17)]},
+    )
+    assert too_many.status_code == 400, too_many.text
 
 
 async def test_post_external_assistant_message_persists_and_streams(

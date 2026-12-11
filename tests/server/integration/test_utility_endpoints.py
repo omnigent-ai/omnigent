@@ -119,6 +119,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "floating_composer": False,
         "sidebar_saved_views": False,
         "chrome_browser": False,
+        "chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,
         "pull_requests_v2": False,
