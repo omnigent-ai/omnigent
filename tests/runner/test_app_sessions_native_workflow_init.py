@@ -995,7 +995,7 @@ async def test_ensure_native_terminal_rate_limited_returns_429_without_stack(
     failure_records = [
         record
         for record in caplog.records
-        if getattr(record, "event", None) == "terminal_start_failed"
+        if getattr(record, "event_name", None) == "terminal_start_failed"
     ]
     assert failure_records == []
     assert all(record.exc_info is None for record in caplog.records)

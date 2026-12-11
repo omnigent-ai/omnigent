@@ -9166,7 +9166,6 @@ def _native_terminal_start_error_payload(
             "message": f"{SESSION_AGENT_MISSING_MESSAGE} Error ID: {error_id}.",
         }
     if _is_rate_limited(exc):
-        # Retrying later is the fix, so say that rather than point at the log.
         _logger.warning(
             "Native %s terminal start rate limited; error_id=%s: %s",
             runtime_name,
