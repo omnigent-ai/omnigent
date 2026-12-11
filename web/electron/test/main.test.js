@@ -7873,6 +7873,75 @@ describe("SSH connect IPC", () => {
   });
 });
 
+describe("the SSH file access question", () => {
+  const server = "https://host.example/ml/omnigents";
+
+  for (const [label, leave] of [
+    ["closed", (h) => (h.win.isDestroyed = () => true)],
+    ["moved to another server", (h) => h.api.setWindowServerUrl(h.win, "https://other.example/")],
+  ]) {
+    it(`saves nothing when Allow comes after its window ${label}`, async (t) => {
+      const h = loadNavigationHarness({ serverUrl: server });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      const consent = Promise.withResolvers();
+      let asked = 0;
+      h.electron.dialog.showMessageBox = () => {
+        asked++;
+        return consent.promise;
+      };
+      const read = h.ipc.get("omnigent:workspace-socket-request")(
+        { sender: h.webContents, senderFrame: { url: server } },
+        {
+          hostId: "0123456789abcdef0123456789abcdef",
+          sshTarget: "devbox_alpha.ssh",
+          socketPath: "/tmp/omnigent-workspace-abc/workspace.sock",
+          path: "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadFile",
+          headers: {},
+          body: new Uint8Array(),
+        },
+      );
+      await until(() => asked === 1, "the question");
+      leave(h);
+      consent.resolve({ response: 1 });
+
+      await assert.rejects(read, /not allowed/);
+      const saved = fs.existsSync(h.settingsPath)
+        ? JSON.parse(fs.readFileSync(h.settingsPath))
+        : {};
+      assert.equal(saved.ssh_file_access_servers, undefined);
+    });
+  }
+
+  it("still asks a server that another server's saved Allow doesn't name", async (t) => {
+    const h = loadNavigationHarness({ serverUrl: server });
+    t.after(h.cleanup);
+    const saved = { ssh_file_access_servers: ["https://other.example/"] };
+    fs.writeFileSync(h.settingsPath, JSON.stringify(saved));
+    h.api.registerIpc();
+    const questions = [];
+    h.electron.dialog.showMessageBox = async (_win, options) => {
+      questions.push(options.message);
+      return { response: 0 };
+    };
+    const read = h.ipc.get("omnigent:workspace-socket-request")(
+      { sender: h.webContents, senderFrame: { url: server } },
+      {
+        hostId: "0123456789abcdef0123456789abcdef",
+        sshTarget: "devbox_alpha.ssh",
+        socketPath: "/tmp/omnigent-workspace-abc/workspace.sock",
+        path: "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadFile",
+        headers: {},
+        body: new Uint8Array(),
+      },
+    );
+
+    await assert.rejects(read, /not allowed/);
+    assert.deepEqual(questions, ["Read session files over SSH for host.example?"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(h.settingsPath)), saved);
+  });
+});
+
 describe("localhost previews for hosts reached over SSH", () => {
   const server = "https://host.example/ml/omnigents";
   const hostId = "0123456789abcdef0123456789abcdef";
