@@ -210,7 +210,7 @@ export interface InboxPaletteHandlers {
   markUnreadRead: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
   markAutomationRead: (runId: string) => void;
   /** The interrupted run's Dismiss. */
-  dismissInterruptedRun: (item: Extract<InboxEntry, { kind: "interrupted" }>["item"]) => void;
+  dismissInterruptedRun: (item: InterruptedRunItem) => void;
   /** Expands the unread card and focuses its reply field. */
   replyTo: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
 }

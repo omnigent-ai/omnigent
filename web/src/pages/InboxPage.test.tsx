@@ -1927,6 +1927,23 @@ describe("interrupted runs", () => {
     expect(screen.queryByTestId("inbox-interrupted")).toBeNull();
   });
 
+  it("opens the interrupted card on the Unread tab, which hides a waiting approval", async () => {
+    const approvalRow = conversation({ id: "sess_interrupted_tab_approval", title: "Deploy" });
+    const row = interruptedConversation("sess_interrupted_unread_tab");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([approvalRow, row]),
+    );
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    expect(await screen.findByText("Approve this?")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-interrupted")).toHaveAttribute("data-expanded", "false");
+    selectTab("Unread");
+    expect(screen.getByTestId("inbox-interrupted")).toHaveAttribute("data-expanded", "true");
+  });
+
   it("leaves out sub-agents, running sessions, and sessions without an interruption", () => {
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
       conversationsStub([

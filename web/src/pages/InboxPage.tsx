@@ -548,7 +548,7 @@ export function InboxPage() {
     })),
     ...visibleInterrupted.map((item) => ({
       kind: "interrupted" as const,
-      key: `interrupted:${item.row.id}`,
+      key: `interrupted:${interruptedRunKey(item)}`,
       at: item.interruptedAt,
       item,
     })),
@@ -573,9 +573,9 @@ export function InboxPage() {
   ]);
   // The newest approval starts expanded, else the newest interrupted run, so its
   // Resume is one click away.
-  const defaultExpandedKey = items[0]
-    ? `approval:${items[0].elicitation.elicitationId}`
-    : visibleInterrupted[0] && `interrupted:${visibleInterrupted[0].row.id}`;
+  const defaultExpandedKey = visibleApprovals[0]
+    ? `approval:${visibleApprovals[0].elicitation.elicitationId}`
+    : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
   const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);

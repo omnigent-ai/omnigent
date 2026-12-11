@@ -2718,12 +2718,11 @@ def register_events_routes(
                             request.app.state, "host_session_recoverer", None
                         ),
                     )
-            if (
-                stop_confirmed
-                and stop_conv is not None
-                and (stop_conv.labels or {}).get(RUN_INTERRUPTED_AT_LABEL_KEY)
+            if stop_conv is not None and (stop_conv.labels or {}).get(
+                RUN_INTERRUPTED_AT_LABEL_KEY
             ):
-                # The user ended the run, so the Inbox stops offering to resume it.
+                # The user ended the run (failed stops raised above), so the Inbox
+                # stops offering to resume it.
                 await asyncio.to_thread(
                     conversation_store.set_labels, session_id, {RUN_INTERRUPTED_AT_LABEL_KEY: ""}
                 )
