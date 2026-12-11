@@ -862,7 +862,7 @@ describe("Composer run in background", () => {
     expect(screen.queryByRole("button", { name: "Run in background" })).toBeNull();
   });
 
-  it("toasts the server's reason when the task can't be backgrounded", async () => {
+  it("toasts the server's reason when the task can't be backgrounded, then allows a retry", async () => {
     const error = vi.spyOn(toast, "error");
     onTestFinished(() => error.mockRestore());
     const { runInBackground } = renderRunInBackgroundComposer();
@@ -876,6 +876,17 @@ describe("Composer run in background", () => {
         description: "Couldn't reach this session's runner.",
       }),
     );
+
+    // A rejected tap re-enables the button so the user can try again.
+    runInBackground.mockRejectedValueOnce(
+      new ApiError("Couldn't reach this session's runner.", 503, "runner_unavailable"),
+    );
+    const button = screen.getByRole("button", { name: "Run in background" });
+    fireEvent.click(button);
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    expect(runInBackground).toHaveBeenCalledTimes(3);
   });
 });
 
