@@ -142,7 +142,7 @@ async def wait_out_rate_limits(
         remaining = deadline - _clock()
         if (_retry_after_seconds(response) or 0.0) > remaining:
             break
-        wait = retry_wait_seconds(response, backoff=backoff)
+        wait = retry_wait_seconds(response, backoff=backoff, max_hint=remaining)
         if wait >= remaining:
             wait, last_send = remaining, True
         backoff = min(backoff * 2, max_s)
