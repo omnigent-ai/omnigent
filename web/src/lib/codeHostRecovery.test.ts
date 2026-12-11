@@ -264,3 +264,79 @@ describe("githubRecoveryCopy on desktop", () => {
     expect(githubRecoveryCopy(recoveries[0]).hint).toContain("`gh auth login`");
   });
 });
+
+describe("githubRecovery with the host's PR read outcome", () => {
+  const signedIn = [account("octo", "success"), account("hubot", "success")];
+  const failed = (reason: string, accounts: PullRequestAccount[] | null = signedIn) =>
+    info({ accounts, pr_read: "failed", pr_read_reason: reason });
+
+  it.each([
+    ["not_found", "GitHub says this pull request doesn’t exist, or the account can’t see it."],
+    ["forbidden", "GitHub refused this account access to this pull request."],
+    ["sso_required", "This organization needs the account authorized for SSO."],
+    ["ip_allow_list", "This organization’s IP allow list blocks the session’s host."],
+    ["token_scopes", "The account’s token is missing a scope GitHub needs for this read."],
+    ["other", "GitHub couldn’t open this pull request."],
+  ])("reads %s as a refused read with its own copy and the account picker", (reason, copy) => {
+    const recovery = githubRecovery(failed(reason));
+    expect(recovery).toMatchObject({ kind: "read-failed", reason, canPickAccount: true });
+    const text = githubRecoveryCopy(recovery!);
+    expect(text).toEqual({
+      title: "Couldn’t open this pull request",
+      hint: `${copy} Check again, or pick another account.`,
+    });
+    expect(text.hint).not.toMatch(/may not have access|didn’t answer/);
+  });
+
+  it.each(["bad_credentials", "auth_required"])(
+    "reads %s as a sign-in problem even when the cached listing says signed in",
+    (reason) => {
+      expect(githubRecovery(failed(reason))).toMatchObject({ kind: "sign-in-not-working" });
+      expect(githubRecovery(failed(reason, []))).toEqual({
+        kind: "not-signed-in-or-unchecked",
+        signInHost: null,
+      });
+    },
+  );
+
+  it.each([
+    ["timed_out", "GitHub didn’t answer the session’s host in time. Retrying."],
+    ["rate_limited", "GitHub is rate limiting the session’s host. Retrying."],
+    ["unavailable", "GitHub couldn’t be reached from the session’s host. Retrying."],
+  ])("reads no answer for %s as retrying", (reason, copy) => {
+    const recovery = githubRecovery(
+      info({ accounts: signedIn, pr_read: "no_answer", pr_read_reason: reason }),
+    );
+    expect(recovery).toEqual({ kind: "read-no-answer", reason });
+    expect(githubRecoveryCopy(recovery!).hint).toBe(copy);
+  });
+
+  it("reads an unknown reason as other or unavailable, and an unknown outcome as absent", () => {
+    expect(githubRecovery(failed("<b>x</b>"))).toMatchObject({
+      kind: "read-failed",
+      reason: "other",
+    });
+    expect(
+      githubRecovery(info({ accounts: signedIn, pr_read: "no_answer", pr_read_reason: "new" })),
+    ).toEqual({ kind: "read-no-answer", reason: "unavailable" });
+    expect(
+      githubRecovery(info({ accounts: signedIn, pr_read: "later", pr_read_reason: "not_found" })),
+    ).toMatchObject({ kind: "repo-check-failed" });
+  });
+
+  it("offers no picker with one account, and claims nothing for an answered read", () => {
+    expect(githubRecovery(failed("not_found", [account("octo", "success")]))).toMatchObject({
+      kind: "read-failed",
+      canPickAccount: false,
+    });
+    expect(
+      githubRecovery(
+        info({
+          authenticated: true,
+          repo: { name_with_owner: "a/b", host: "github.com" },
+          pr_read: "answered",
+        }),
+      ),
+    ).toBeNull();
+  });
+});

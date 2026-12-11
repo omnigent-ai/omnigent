@@ -75,8 +75,10 @@ const UNOPENED = {
 let answers: Record<string, unknown>[] = [];
 let seen: { info?: PullRequestInfo; error?: unknown } = {};
 
+let poll = false;
+
 function Probe() {
-  const info = usePullRequestInfo("conv_1", { prUrl: PR });
+  const info = usePullRequestInfo("conv_1", { prUrl: PR, poll });
   seen = { info: info.data, error: info.error };
   return null;
 }
@@ -93,6 +95,7 @@ function renderProbe() {
 
 beforeEach(() => {
   seen = {};
+  poll = false;
   resetHostTransportRecovery();
   vi.stubGlobal(
     "fetch",
@@ -171,6 +174,74 @@ describe("a PR's read after the page has shown it", () => {
 
     await waitFor(() => expect(seen.info).toBeDefined());
     expect(seen.info?.pr).toBeNull();
+    expect(seen.error).toBeNull();
+  });
+});
+
+// The host's classified answer for a read that gave no PR.
+function classified(pr_read: string, pr_read_reason: string): Record<string, unknown> {
+  return { ...UNOPENED, pr_read, pr_read_reason };
+}
+
+describe("a PR read the host classified", () => {
+  it("fails a first read GitHub gave no answer for, and retries it on the failure backoff", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      poll = true;
+      answers = [classified("no_answer", "rate_limited")];
+      renderProbe();
+      await waitFor(() => expect(seen.error).toBeInstanceOf(PullRequestRefreshFailedError));
+      expect((seen.error as Error).message).toBe(
+        "GitHub is rate limiting the session’s host. Retrying.",
+      );
+      expect(seen.info).toBeUndefined();
+      const reads = () => vi.mocked(fetch).mock.calls.length;
+      const first = reads();
+
+      await act(async () => vi.advanceTimersByTimeAsync(59_000));
+      expect(reads()).toBe(first);
+      await act(async () => vi.advanceTimersByTimeAsync(1_500));
+      await waitFor(() => expect(reads()).toBe(first + 1));
+      await act(async () => vi.advanceTimersByTimeAsync(118_000));
+      expect(reads()).toBe(first + 1);
+      await act(async () => vi.advanceTimersByTimeAsync(3_000));
+      await waitFor(() => expect(reads()).toBe(first + 2));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a shown PR through a refused read, with the host's reason", async () => {
+    answers = [loaded("Add offline PRs"), classified("failed", "forbidden")];
+    const client = renderProbe();
+    await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
+
+    await act(() => client.refetchQueries());
+
+    await waitFor(() => expect(seen.error).toBeInstanceOf(PullRequestRefreshFailedError));
+    expect(seen.info?.pr?.title).toBe("Add offline PRs");
+    expect((seen.error as Error).message).toBe(
+      "GitHub refused this account access to this pull request.",
+    );
+  });
+
+  it("replaces a shown PR when GitHub refused the host's sign-in", async () => {
+    answers = [loaded("Add offline PRs"), classified("failed", "bad_credentials")];
+    const client = renderProbe();
+    await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
+
+    await act(() => client.refetchQueries());
+
+    await waitFor(() => expect(seen.info?.pr).toBeNull());
+    expect(seen.error).toBeNull();
+    expect(seen.info?.pr_read_reason).toBe("bad_credentials");
+  });
+
+  it("shows a refused first read as the host's answer", async () => {
+    answers = [classified("failed", "not_found")];
+    renderProbe();
+
+    await waitFor(() => expect(seen.info?.pr_read_reason).toBe("not_found"));
     expect(seen.error).toBeNull();
   });
 });

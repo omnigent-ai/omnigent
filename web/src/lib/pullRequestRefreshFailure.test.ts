@@ -1,7 +1,11 @@
 // Which reads that come back without a shown PR keep it, and why the page says they failed.
 
 import { describe, expect, it } from "vitest";
-import { lostLoadedPullRequest, lostPullRequestReason } from "@/lib/pullRequestRefreshFailure";
+import {
+  lostLoadedPullRequest,
+  lostPullRequestReason,
+  refreshFailureReason,
+} from "@/lib/pullRequestRefreshFailure";
 import {
   normalizePullRequestInfo,
   type PullRequestInfo,
@@ -121,5 +125,41 @@ describe("lostLoadedPullRequest", () => {
         }),
       ),
     ).toMatch(/in time/);
+  });
+});
+
+describe("refreshFailureReason", () => {
+  const read = (pr_read: string, pr_read_reason?: string) =>
+    info({ ...UNOPENED, pr_read, ...(pr_read_reason ? { pr_read_reason } : {}) });
+
+  it("fails every read GitHub gave no answer for, first or later, with retrying copy", () => {
+    const rateLimited = read("no_answer", "rate_limited");
+    expect(refreshFailureReason(undefined, rateLimited)).toBe(
+      "GitHub is rate limiting the session’s host. Retrying.",
+    );
+    expect(refreshFailureReason(SHOWN, rateLimited)).toBe(
+      "GitHub is rate limiting the session’s host. Retrying.",
+    );
+  });
+
+  it("keeps a shown PR through a refused read, with the host's reason", () => {
+    expect(refreshFailureReason(SHOWN, read("failed", "not_found"))).toBe(
+      "GitHub says this pull request doesn’t exist, or the account can’t see it.",
+    );
+    expect(refreshFailureReason(SHOWN, read("failed", "<b>x</b>"))).toBe(
+      "GitHub couldn’t open this pull request.",
+    );
+  });
+
+  it("takes a refused first read, and a refused sign-in, as the answer", () => {
+    expect(refreshFailureReason(undefined, read("failed", "not_found"))).toBeNull();
+    expect(refreshFailureReason(SHOWN, read("failed", "bad_credentials"))).toBeNull();
+    expect(refreshFailureReason(SHOWN, read("failed", "auth_required"))).toBeNull();
+  });
+
+  it("takes an answer, and keeps the older guess for a host that doesn't classify", () => {
+    expect(refreshFailureReason(SHOWN, info({ pr_read: "answered" }))).toBeNull();
+    expect(refreshFailureReason(SHOWN, info(UNOPENED))).toBe(lostPullRequestReason(info(UNOPENED)));
+    expect(refreshFailureReason(undefined, info(UNOPENED))).toBeNull();
   });
 });

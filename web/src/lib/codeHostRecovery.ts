@@ -22,7 +22,109 @@ export interface RecoveryAccount {
   check: AccountCheck;
 }
 
+/** Why GitHub gave the host no answer for the PR; the page retries these. */
+export type PullRequestNoAnswerReason = "timed_out" | "rate_limited" | "unavailable";
+/** Why GitHub refused the host's read of the PR. */
+export type PullRequestFailedReadReason =
+  | "auth_required"
+  | "bad_credentials"
+  | "sso_required"
+  | "ip_allow_list"
+  | "token_scopes"
+  | "not_found"
+  | "forbidden"
+  | "other";
+
+/** How the host's `gh pr view` ended, from its closed `pr_read` and `pr_read_reason` codes. */
+export type PullRequestRead =
+  | { outcome: "answered" }
+  | { outcome: "no_answer"; reason: PullRequestNoAnswerReason }
+  | { outcome: "failed"; reason: PullRequestFailedReadReason };
+
+const NO_ANSWER_REASONS: readonly string[] = ["timed_out", "rate_limited", "unavailable"];
+const FAILED_READ_REASONS: readonly string[] = [
+  "auth_required",
+  "bad_credentials",
+  "sso_required",
+  "ip_allow_list",
+  "token_scopes",
+  "not_found",
+  "forbidden",
+  "other",
+];
+
+/**
+ * The host's outcome for a PR read, or null for a host too old to send one (or an unknown
+ * outcome), which keeps today's path. An unknown reason reads as `unavailable` or `other`.
+ */
+export function pullRequestRead(info: {
+  pr_read?: string;
+  pr_read_reason?: string;
+}): PullRequestRead | null {
+  const reason = info.pr_read_reason ?? "";
+  switch (info.pr_read) {
+    case "answered":
+      return { outcome: "answered" };
+    case "no_answer":
+      return {
+        outcome: "no_answer",
+        reason: NO_ANSWER_REASONS.includes(reason)
+          ? (reason as PullRequestNoAnswerReason)
+          : "unavailable",
+      };
+    case "failed":
+      return {
+        outcome: "failed",
+        reason: FAILED_READ_REASONS.includes(reason)
+          ? (reason as PullRequestFailedReadReason)
+          : "other",
+      };
+    default:
+      return null;
+  }
+}
+
+/** A refused read that means the host's GitHub sign-in itself is gone or broken. */
+export function isSignInReadReason(reason: PullRequestFailedReadReason): boolean {
+  return reason === "auth_required" || reason === "bad_credentials";
+}
+
+/** Fixed plain-text copy per read reason; none of GitHub's own text is ever shown. */
+const PULL_REQUEST_READ_COPY: Record<
+  | PullRequestNoAnswerReason
+  | Exclude<PullRequestFailedReadReason, "auth_required" | "bad_credentials">,
+  string
+> = {
+  timed_out: "GitHub didn’t answer the session’s host in time. Retrying.",
+  rate_limited: "GitHub is rate limiting the session’s host. Retrying.",
+  unavailable: "GitHub couldn’t be reached from the session’s host. Retrying.",
+  not_found: "GitHub says this pull request doesn’t exist, or the account can’t see it.",
+  forbidden: "GitHub refused this account access to this pull request.",
+  sso_required: "This organization needs the account authorized for SSO.",
+  ip_allow_list: "This organization’s IP allow list blocks the session’s host.",
+  token_scopes: "The account’s token is missing a scope GitHub needs for this read.",
+  other: "GitHub couldn’t open this pull request.",
+};
+const SIGN_IN_READ_COPY = "The session’s host couldn’t confirm its GitHub sign-in.";
+
+/** The fixed copy for why a PR read gave no PR. */
+export function pullRequestReadCopy(
+  reason: PullRequestNoAnswerReason | PullRequestFailedReadReason,
+): string {
+  if (reason === "auth_required" || reason === "bad_credentials") return SIGN_IN_READ_COPY;
+  return PULL_REQUEST_READ_COPY[reason];
+}
+
 export type CodeHostRecovery =
+  /** GitHub refused the host's read of the PR, for a reason the host named. */
+  | {
+      kind: "read-failed";
+      reason: Exclude<PullRequestFailedReadReason, "auth_required" | "bad_credentials">;
+      accounts: RecoveryAccount[];
+      canPickAccount: boolean;
+    }
+  /** GitHub gave the host no answer for the PR; the page keeps retrying. */
+  | { kind: "read-no-answer"; reason: PullRequestNoAnswerReason }
   /** gh reports no working sign-in and lists no accounts, or its check failed. */
   | { kind: "not-signed-in-or-unchecked"; signInHost: string | null }
   /** gh lists accounts, but none passed its check. */
@@ -30,11 +132,14 @@ export type CodeHostRecovery =
   /** Every account's check timed out: GitHub didn't answer the host in time. */
   | { kind: "check-timed-out" }
   /**
-   * An account works, but the repository didn't open. The host doesn't say why,
-   * so missing access and a network or GitHub failure read the same.
+   * An account works, but the repository didn't open, from a host too old to say why.
+   * @deprecated Hosts that send `pr_read` get `read-failed`; remove in 0.27.0.
    */
   | { kind: "repo-check-failed"; accounts: RecoveryAccount[]; canPickAccount: boolean }
-  /** Signed in, but gh didn't say which accounts it has (an older gh). */
+  /**
+   * Signed in, but gh didn't say which accounts it has (an older gh).
+   * @deprecated Hosts that send `pr_read` get `read-failed`; remove in 0.27.0.
+   */
   | { kind: "repo-unreachable" }
   /** A host too old to list accounts; it may not even know whether gh is signed in. */
   | { kind: "unknown" };
@@ -93,6 +198,8 @@ export function signInHostEvidence(info: NormalizedPullRequestInfo): string | nu
 export function githubRecovery(info: NormalizedPullRequestInfo): CodeHostRecovery | null {
   if (info.provider !== "github") return null;
   const { auth } = info;
+  const read = pullRequestRead(info);
+  if (read && read.outcome !== "answered") return pullRequestReadRecovery(info, read);
   if (auth.authenticated && info.repo?.name_with_owner) return null;
   const accounts = auth.accounts;
   if (accounts === null) {
@@ -116,6 +223,31 @@ export function githubRecovery(info: NormalizedPullRequestInfo): CodeHostRecover
   // The panel's account selector offers every listed account where the provider can switch.
   const canPickAccount = info.capabilities.account_switching && accounts.length > 1;
   return { kind: "repo-check-failed", accounts: working, canPickAccount };
+}
+
+/** The recovery for a PR read the host classified; the account listing may be minutes old. */
+function pullRequestReadRecovery(
+  info: NormalizedPullRequestInfo,
+  read: Exclude<PullRequestRead, { outcome: "answered" }>,
+): CodeHostRecovery {
+  if (read.outcome === "no_answer") return { kind: "read-no-answer", reason: read.reason };
+  const accounts = info.auth.accounts ?? [];
+  const { reason } = read;
+  if (reason === "auth_required" || reason === "bad_credentials") {
+    return accounts.length
+      ? {
+          kind: "sign-in-not-working",
+          accounts: accounts.map(recoveryAccount),
+          signInHost: signInHostEvidence(info),
+        }
+      : { kind: "not-signed-in-or-unchecked", signInHost: signInHostEvidence(info) };
+  }
+  return {
+    kind: "read-failed",
+    reason,
+    accounts: accounts.map(recoveryAccount),
+    canPickAccount: info.capabilities.account_switching && accounts.length > 1,
+  };
 }
 
 /** What a remote no provider claims says about where its pull requests live. */
@@ -167,6 +299,14 @@ const CHECK_TIMED_OUT = {
   hint: "The session’s host didn’t hear back from GitHub in time. Check again in a moment.",
 };
 
+const READ_FAILED_TITLE = "Couldn’t open this pull request";
+const READ_NO_ANSWER_TITLE = "GitHub didn’t answer";
+
+function readFailedHint(reason: PullRequestFailedReadReason, canPickAccount: boolean): string {
+  const next = canPickAccount ? "Check again, or pick another account." : "Check again.";
+  return `${pullRequestReadCopy(reason)} ${next}`;
+}
+
 /** Missing access and a failed request look the same from the host, so the copy names both. */
 function repoCheckFailedHint(subject: string, canPickAccount: boolean): string {
   const next = canPickAccount ? "Check again, or pick another account." : "Check again.";
@@ -188,6 +328,13 @@ function desktopRecoveryCopy(
 ): { title: string; hint: string } {
   const notYet = `Omnigent can’t load pull requests with ${device}’s GitHub account yet.`;
   switch (recovery.kind) {
+    case "read-failed":
+      return {
+        title: READ_FAILED_TITLE,
+        hint: readFailedHint(recovery.reason, recovery.canPickAccount),
+      };
+    case "read-no-answer":
+      return { title: READ_NO_ANSWER_TITLE, hint: pullRequestReadCopy(recovery.reason) };
     case "not-signed-in-or-unchecked":
       return {
         title: "Can’t load this session’s pull requests",
@@ -220,6 +367,13 @@ function desktopRecoveryCopy(
 
 function webRecoveryCopy(recovery: CodeHostRecovery): { title: string; hint: string } {
   switch (recovery.kind) {
+    case "read-failed":
+      return {
+        title: READ_FAILED_TITLE,
+        hint: readFailedHint(recovery.reason, recovery.canPickAccount),
+      };
+    case "read-no-answer":
+      return { title: READ_NO_ANSWER_TITLE, hint: pullRequestReadCopy(recovery.reason) };
     case "not-signed-in-or-unchecked":
       return {
         title: "Sign in to GitHub on the host",

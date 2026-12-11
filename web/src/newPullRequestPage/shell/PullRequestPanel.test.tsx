@@ -2694,6 +2694,35 @@ describe("PullRequestPanel", () => {
     }
   });
 
+  it.each([
+    ["not_found", "GitHub says this pull request doesn’t exist, or the account can’t see it."],
+    ["<b>x</b>", "GitHub couldn’t open this pull request."],
+  ])(
+    "shows the host's reason %s for a refused first read, with the account picker",
+    (reason, copy) => {
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = false;
+      info.pr_read = "failed";
+      info.pr_read_reason = reason;
+      info.accounts = ["personal", "work"].map((login) => ({
+        login,
+        active: login === "personal",
+        state: "success",
+        host: "github.com",
+      }));
+      info.selected_account = "personal";
+      renderPanel();
+      const emptyState = screen.getByText("Couldn’t open this pull request").parentElement!;
+      expect(emptyState).toHaveTextContent(`${copy} Check again, or pick another account.`);
+      expect(emptyState).toContainElement(screen.getByRole("combobox", { name: "GitHub account" }));
+      expect(screen.queryByText(/may not have access/)).toBeNull();
+      expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+      expect(document.body.innerHTML).not.toContain("<b>x</b>");
+      expect(document.body).not.toHaveTextContent("<b>x</b>");
+    },
+  );
+
   it("hides the account selector when the provider can't switch accounts", () => {
     const info = state.info!.data!;
     info.repo = null;
