@@ -32,7 +32,16 @@ export class AmbiguousFactoryProjectError extends Error {
   }
 }
 
-async function findSharedProject(
+/** The shared project a name-only lookup resolved to: its last result, unless the name is ambiguous. */
+export function resolvedSharedProjectId(lookup: {
+  data?: string | null;
+  error: unknown;
+}): string | null {
+  return lookup.error instanceof AmbiguousFactoryProjectError ? null : (lookup.data ?? null);
+}
+
+/** Finds the one shared project with this name, walking every page; a second match is ambiguous. */
+export async function findSharedProject(
   projectName: string,
   after: string | null = null,
   cursors = new Set<string>(),
@@ -119,8 +128,7 @@ export function useFactoryProject(projectName: string): {
   const candidateId =
     (featureOn ? requestedId : null) ??
     ownId ??
-    (lookShared && !sharedAmbiguous ? shared.data : null) ??
-    null;
+    (lookShared ? resolvedSharedProjectId(shared) : null);
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
     queryFn: () => readFactorySettings(candidateId!),

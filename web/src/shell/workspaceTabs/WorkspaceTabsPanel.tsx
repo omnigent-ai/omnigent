@@ -1670,7 +1670,7 @@ function WorkspaceTabsPanelImpl({
       }
       case "space":
         // A space runs once: in the sidebar, never as a pane too.
-        return inPane ? null : spaceTabs.render(tab, selected, spaceToolbar);
+        return inPane ? null : spaceTabs.render(tab, selected, active, spaceToolbar);
       case "agent":
         return (
           <SubagentTabPane
