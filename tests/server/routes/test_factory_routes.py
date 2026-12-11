@@ -1272,10 +1272,12 @@ async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_k
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["get", "empty_patch"])
 async def test_a_cold_factory_settings_read_opens_the_seal_off_the_event_loop(
-    server: Any, db_uri: str, key_service: _CountingKeyService
+    server: Any, db_uri: str, key_service: _CountingKeyService, read: str
 ) -> None:
-    """A cold settings read decrypts in a worker thread, not on the request's event loop."""
+    """A cold settings read, from GET or an empty PATCH, decrypts in a worker thread, not on
+    the request's event loop."""
     client, _provider, _app = await server("factory")
     project_id = await _project(client, db_uri)
     await _set_mandate(client, project_id, "Cold read.")
@@ -1283,7 +1285,11 @@ async def test_a_cold_factory_settings_read_opens_the_seal_off_the_event_loop(
     key_service.reset()
     key_service.threads.clear()
     loop_thread = threading.get_ident()
-    response = await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
+    url = f"/v1/projects/{project_id}/factory"
+    if read == "get":
+        response = await client.get(url, headers=AS_ALICE)
+    else:
+        response = await client.patch(f"{url}/settings", json={}, headers=AS_ALICE)
     assert response.status_code == 200, response.text
     assert key_service.threads and loop_thread not in key_service.threads
 
