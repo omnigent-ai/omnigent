@@ -89,6 +89,18 @@ def is_session_agent_removed(response: httpx.Response) -> bool:
 _logger = logging.getLogger(__name__)
 
 
+async def _await_attempt(task: asyncio.Task[httpx.Response]) -> httpx.Response:
+    """Wait for a shared attempt; one retired under its caller fails as a lost connection."""
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if task.cancelled() and current is not None and not current.cancelling():
+            # Retiring a shared attempt must not cancel its independent callers.
+            raise ConnectionError("runner session initialization was cancelled") from None
+        raise
+
+
 class RunnerSessionInitializer:
     """Share initialization readiness within one runner tunnel generation."""
 
@@ -216,7 +228,7 @@ class RunnerSessionInitializer:
         task = asyncio.create_task(send, name=f"runner-session-init-{uuid4().hex}")
         self._tasks[key] = task
         task.add_done_callback(functools.partial(self._drop_failed, key))
-        return await asyncio.shield(task)
+        return await _await_attempt(task)
 
     async def initialized_on(self, conversation: Conversation, generation: int) -> bool:
         """Whether *generation* initialized this session, waiting for an attempt in flight.
@@ -411,13 +423,7 @@ class RunnerSessionInitializer:
             init_attempt_id=task.get_name().removeprefix("runner-session-init-"),
         )
         try:
-            response = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if task.cancelled() and current is not None and not current.cancelling():
-                # Retiring a shared attempt must not cancel its independent callers.
-                raise ConnectionError("runner session initialization was cancelled") from None
-            raise
+            response = await _await_attempt(task)
         except Exception:
             if self._tasks.get(key) is task:
                 self._tasks.pop(key, None)

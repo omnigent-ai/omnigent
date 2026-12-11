@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -21,7 +22,7 @@ RUNNER = "runner_notify_001"
 _HEADERS = {"X-Forwarded-Email": OWNER}
 
 
-@pytest.mark.parametrize("notify", ["answers", "fails"])
+@pytest.mark.parametrize("notify", ["answers", "fails", "retired"])
 async def test_child_create_records_its_runner_notify_and_never_fails_on_it(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
@@ -33,13 +34,17 @@ async def test_child_create_records_its_runner_notify_and_never_fails_on_it(
     from omnigent.server.routes import sessions as sessions_mod
 
     posts: list[dict[str, Any]] = []
+    entered = asyncio.Event()
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/sessions":
             posts.append(json.loads(request.content))
             if notify == "fails":
                 # Anything the notify raises, a storage error included, stays best effort.
                 raise OperationalError("SELECT 1", {}, Exception("database is gone"))
+            if notify == "retired":
+                entered.set()
+                await asyncio.Event().wait()  # until the runner's tunnel is retired
         return httpx.Response(201, json={})
 
     runner = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
@@ -68,11 +73,18 @@ async def test_child_create_records_its_runner_notify_and_never_fails_on_it(
     serving.append(runner)
 
     with caplog.at_level(logging.WARNING):
-        response = await auth_client.post(
-            "/v1/sessions",
-            json={"agent_id": agent["id"], "parent_session_id": parent_id},
-            headers=_HEADERS,
+        create = asyncio.create_task(
+            auth_client.post(
+                "/v1/sessions",
+                json={"agent_id": agent["id"], "parent_session_id": parent_id},
+                headers=_HEADERS,
+            )
         )
+        if notify == "retired":
+            # The runner's tunnel goes away mid-notify: its attempt is retired, not the create.
+            await asyncio.wait_for(entered.wait(), 10)
+            auth_app.state.runner_session_initializer.invalidate_runner(RUNNER)
+        response = await asyncio.wait_for(create, 30)
 
     assert response.status_code == 201, response.text
     body = response.json()
@@ -81,8 +93,8 @@ async def test_child_create_records_its_runner_notify_and_never_fails_on_it(
     assert child is not None and child.runner_id == RUNNER, child
     assert [post["session_id"] for post in posts] == [child_id]
     initializer = auth_app.state.runner_session_initializer
-    # A notify that answered is this tunnel's setup of the child; a failed one is not.
+    # A notify that answered is this tunnel's setup of the child; a failed or retired one is not.
     assert initializer.is_initialized(child, runner) is (notify == "answers")
     failed = [r for r in caplog.records if "Failed to notify runner about session" in r.message]
-    assert len(failed) == (notify == "fails"), [r.message for r in caplog.records]
+    assert len(failed) == (notify != "answers"), [r.message for r in caplog.records]
     await runner.aclose()
