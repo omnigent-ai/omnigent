@@ -12,6 +12,8 @@ import { FileViewer } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
+import { FileViewerContext } from "@/shell/FileViewerContext";
+import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import {
   holdRequest,
@@ -38,6 +40,16 @@ function URLState() {
 }
 
 afterEach(() => onlineManager.setOnline(true));
+
+const paths: string[] = [];
+const navigation = {
+  openFile: (p: string) => paths.push(p),
+  openGithubTab: () => {},
+  isChangedPath: () => false,
+  conversationId: "session",
+  workspaceRoot: null,
+  workspaceHome: null,
+};
 
 describe("Factory files", () => {
   // Persisted Edit preferences must never enable document writes or suppress comment permissions.
@@ -305,7 +317,7 @@ describe("Factory files", () => {
     },
   );
 
-  // BOM decoding must preserve saved offsets when a resolved comment is selected.
+  // BOM decoding must preserve saved comment offsets, including resolved deep links.
   it.each([false, true])(
     "keeps text inert and existing BOM-file comment coordinates stable: %s",
     async (bom) => {
@@ -323,11 +335,9 @@ describe("Factory files", () => {
             anchor_content: "Beta",
           },
         ];
-      const client = mount(view(1));
+      const client = mount(view(1), undefined, [bom ? "/?comment=comment" : "/"]);
       if (bom) {
-        const panel = await screen.findByTestId("comments-panel");
-        fireEvent.click(within(panel).getByRole("button", { name: /^Resolved/ }));
-        fireEvent.click(await screen.findByText("Review this"));
+        expect(await screen.findByText("Review this")).toBeVisible();
         const line = document.querySelector('[data-line="1"]')!;
         expect(line.textContent?.slice(6, 10)).toBe("Beta");
         await waitFor(() =>
@@ -806,38 +816,89 @@ describe("Factory files", () => {
     await screen.findByText("1 / 1");
   });
 
-  it("uses ordinary browser links while retaining toolbar file sharing", async () => {
-    const state = await serve();
-    state.content =
-      "[External guide](https://example.com/guide)\n\n[Project download](/v1/projects/project/files/other/content?download=1)";
-    state.comments = [comment];
-    vi.stubGlobal("__OMNIGENT_BASE_PATH__", "/proxy/6767");
-    userEvent.setup();
-    const opened: string[] = [];
-    vi.spyOn(window, "open").mockImplementation((url) => {
-      opened.push(String(url));
-      return null;
-    });
-    mount(view(1));
-    await mode("Preview");
-    const external = await screen.findByRole("link", { name: "External guide" });
-    expect(external).toHaveAttribute("href", "https://example.com/guide");
-    const download = screen.getByRole("link", { name: "Project download" });
-    expect(download).toHaveAttribute(
-      "href",
-      "/proxy/6767/v1/projects/project/files/other/content?download=1",
-    );
-    expect(fireEvent.click(download)).toBe(true);
-    expect(state.requests.some((row) => row.url.pathname.endsWith("/files/other"))).toBe(false);
-    expect(screen.queryByRole("button", { name: "Copy link to comment" })).toBeNull();
-    fireEvent.pointerDown(button("File actions"), { button: 0 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
-    const copied = new URL(await navigator.clipboard.readText());
-    expect(copied.pathname).toBe("/proxy/6767/projects/project");
-    expect(copied.searchParams.get("artifact")).toBe("file");
-    click("Open in new tab");
-    expect(new URL(opened[0]).searchParams.get("full")).toBe("1");
-  });
+  it.each([
+    ["", ""],
+    ["/mount", ""],
+    ["", "/proxy/6767"],
+  ])(
+    "routes same-project links in Markdown Preview before the session-file fallback: %s / base %s",
+    async (prefix, deploymentBase) => {
+      const state = await serve();
+      vi.stubGlobal("__OMNIGENT_BASE_PATH__", deploymentBase);
+      userEvent.setup();
+      const opened: string[] = [];
+      vi.spyOn(window, "open").mockImplementation((url) => {
+        opened.push(String(url));
+        return null;
+      });
+      state.content =
+        "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)\n\n[Same-file review](/v1/projects/project/files/file/content?comment=target)";
+      state.comments = [
+        comment,
+        { ...comment, id: "target", body: "Target review", status: "addressed" },
+      ];
+      paths.length = 0;
+      mount(
+        <RoutingProvider value={basenamedRouting(prefix)}>
+          <FileViewerContext.Provider value={navigation}>
+            <URLState />
+            <ProjectFileViewerHost projectId="project" level={2} />
+          </FileViewerContext.Provider>
+        </RoutingProvider>,
+        undefined,
+        [`${prefix}/?artifact=file&comment=comment`],
+      );
+      await mode("Preview");
+      const contentPath = `${deploymentBase}/v1/projects/project/files/other/content`;
+      const related = await screen.findByRole("link", { name: "Related notes" });
+      expect.soft(related).toHaveAttribute("href", contentPath);
+      expect
+        .soft(screen.getByRole("link", { name: "External guide" }))
+        .toHaveAttribute("href", "https://example.com/guide");
+      fireEvent.click(related, { ctrlKey: true });
+      expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}`);
+      fireEvent.click(screen.getByRole("link", { name: "Download" }));
+      expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}?download=1`);
+      fireEvent.pointerDown(button("File actions"), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
+      const copied = new URL(await navigator.clipboard.readText());
+      expect.soft(copied.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
+      expect(copied.searchParams.get("artifact")).toBe("file");
+      click("Open in new tab");
+      const openedViewer = new URL(opened.pop()!);
+      expect.soft(openedViewer.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
+      expect(openedViewer.searchParams.get("artifact")).toBe("file");
+      expect(openedViewer.searchParams.get("full")).toBe("1");
+      fireEvent.click(await screen.findByText("Relative notes"));
+      expect(paths).toEqual([]);
+      expect(screen.getByTestId("url")).toHaveTextContent("comment=comment");
+      await select(1, 9);
+      fill("File comment", "Keep the original link excerpt");
+      await mode("Preview");
+      click("Hide comments");
+      fireEvent.click(await screen.findByText("Same-file review"));
+      expect(await screen.findByText("Target review")).toBeVisible();
+      fireEvent.click(
+        within(screen.getByTestId("comments-panel")).getByRole("button", { name: /^Open/ }),
+      );
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original link excerpt");
+      click("Post comment");
+      await waitFor(() =>
+        expect(state.posted[0]).toMatchObject({
+          start_index: 1,
+          end_index: 9,
+          anchor_content: "External",
+        }),
+      );
+      const link = await screen.findByText("Related notes");
+      fireEvent.click(link);
+      await waitFor(() =>
+        expect(state.requests.some((r) => r.url.pathname.endsWith("/files/other"))).toBe(true),
+      );
+      expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
+      expect(paths).toEqual([]);
+    },
+  );
 });
 
 // These cases cross real renderers; mapped positions, not callback counts, establish the contract.

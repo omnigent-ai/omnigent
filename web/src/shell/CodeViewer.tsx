@@ -1,4 +1,4 @@
-import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import { useProjectFileScope, ProjectFileScopeContext } from "@/projectHome/projectFileViewerScope";
 // Syntax-highlighted file body with find-in-file, text-selection comments,
 // and interleaved comment indicators.
 //
@@ -65,6 +65,7 @@ import {
 } from "@/hooks/useFileContent";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
+import { withBasePath } from "@/lib/basePath";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
 import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
 import {
@@ -580,6 +581,39 @@ function ImageViewer({ data, path }: { data: FileContentResponse; path: string }
 // ---------------------------------------------------------------------------
 // CodeViewer — syntax-highlighted file body with interleaved comment threads
 // ---------------------------------------------------------------------------
+
+function ProjectMarkdownLink({
+  href,
+  children,
+  node: _node,
+  ...props
+}: ComponentPropsWithoutRef<"a"> & { node?: unknown; "data-omnigent-file"?: string }) {
+  const project = useContext(ProjectFileScopeContext);
+  const target = props["data-omnigent-file"] ?? href;
+  if (!target || !/^(https?:|mailto:|#|\/[^?#]*v1\/projects\/)/i.test(target))
+    return <span>{children}</span>;
+  return (
+    <a
+      {...props}
+      href={withBasePath(target)}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(event) => {
+        if (
+          project?.onOpenLink?.(
+            target,
+            event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !!props.download,
+          )
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+    >
+      {children}
+    </a>
+  );
+}
 
 const ProjectMarkdown = lazy(() =>
   import("@/projectHome/FactoryTicketMarkdown").then((module) => ({
@@ -1296,7 +1330,7 @@ function CodeViewerBody({
         renderedContent={
           projectFile ? (
             <Suspense fallback={<p>Loading Markdown…</p>}>
-              <ProjectMarkdown>{content}</ProjectMarkdown>
+              <ProjectMarkdown linkComponent={ProjectMarkdownLink}>{content}</ProjectMarkdown>
             </Suspense>
           ) : undefined
         }
