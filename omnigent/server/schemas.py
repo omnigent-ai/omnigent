@@ -6662,12 +6662,19 @@ class SessionProjectSummary(BaseModel):
         so the sidebar falls back to the default folder glyph.
     :param muted: Whether the owner muted notifications for every session in
         the project, read from its ``config``; ``False`` for a label-only folder.
+    :param lucide_icon: The project's chosen lucide-react icon name (e.g.
+        ``"FlaskConical"``), read from its ``config``; ``None`` when unset or
+        for a label-only folder. The web UI draws it in ``color``.
+    :param color: The project's chosen color (a web theme palette id), read
+        from its ``config``; ``None`` when unset or for a label-only folder.
     """
 
     id: str | None = None
     name: str
     icon: str | None = None
     muted: bool = False
+    lucide_icon: str | None = None
+    color: str | None = None
 
 
 class CreateProjectRequest(BaseModel):
@@ -6677,7 +6684,8 @@ class CreateProjectRequest(BaseModel):
     :param name: Human-readable project name. Trimmed; must be non-empty and
         at most 100 characters; unique among the caller's projects.
     :param config: Optional default session settings (opaque JSON object).
-        Omitted / empty stores no defaults.
+        Omitted / empty stores no defaults. Without an ``icon`` or a palette
+        ``color``, the server assigns a ``color``.
     :param factory_enabled: Whether the caller intends to turn on Factory after
         creation. This lets the server validate connected-host runtime defaults
         before the project row is written; Factory opt-in remains a separate route.

@@ -37,8 +37,12 @@ export interface ProjectConfig {
   agent_id?: string;
   /** Harness inherited by Factory role sessions unless the role overrides it. */
   harness?: string;
-  /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
+  /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Wins over `lucide_icon` and `color`. */
   icon?: string;
+  /** Chosen lucide-react icon name (e.g. "FlaskConical"), tinted by `color`. Unset → folder. */
+  lucide_icon?: string;
+  /** Chosen color: a theme palette id (see lib/projectColors). Unset → muted folder. */
+  color?: string;
   /**
    * The owner muted every session in the project: no notifications, unread
    * dots, or badge counts, as if each were muted. Unset = not muted.
@@ -127,8 +131,10 @@ export async function getProject(id: string, signal?: AbortSignal): Promise<Proj
 }
 
 /**
- * Create a project, optionally with initial `config` defaults. Rejects with the
- * server's message on a duplicate name (409) so callers can surface it inline.
+ * Create a project, optionally with initial `config` defaults. The server
+ * assigns a color when the config carries neither an emoji nor a color.
+ * Rejects with the server's message on a duplicate name (409) so callers can
+ * surface it inline.
  *
  * Only the New project button retries a create the rate limiter refused. A
  * create made on demand inside another action, like a move to a new project,
