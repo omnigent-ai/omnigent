@@ -30,10 +30,9 @@ function suggestedAlias(alias) {
  */
 function createSshTargetChecks(deps) {
   const now = deps.now ?? Date.now;
-  // Servers whose Allow couldn't be saved. Otherwise settings.json alone decides, so
-  // removing a server there asks again for its next destination not yet proven.
+  // Servers whose Allow couldn't be saved. Otherwise settings.json is reread on each
+  // check, so removing a server there asks again for its next unproven destination.
   const allowedForRun = new Set();
-  // Read on each check, so the saved list takes effect without a restart.
   const isAllowed = (serverUrl) => allowedForRun.has(serverUrl) || deps.isServerAllowed(serverUrl);
   // Servers the user said "Not now" to, so a server can't keep asking with new names.
   const declined = new Set();
