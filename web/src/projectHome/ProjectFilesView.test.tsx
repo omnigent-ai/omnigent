@@ -153,29 +153,39 @@ describe("Factory files", () => {
     },
   );
 
-  it("treats missing preview bytes and missing downloads separately from readable metadata", async () => {
-    const state = await serve();
-    state.file.content_type = "text/plain";
-    state.file.filename = "notes.txt";
-    state.contentStatus = 404;
-    mount();
-    await screen.findByRole("alert");
-    expect(screen.getByRole("heading", { name: "Design notes" })).toBeVisible();
-    expect(await manage()).toBeVisible();
-    expect(screen.getByLabelText("File comment")).toBeVisible();
-    click("Download");
-    await waitFor(() =>
-      expect(state.requests.filter((r) => r.url.pathname.endsWith("/content"))).toHaveLength(2),
-    );
-    expect(screen.getByRole("heading", { name: "Design notes" })).toBeVisible();
-    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
-    state.contentStatus = 200;
-    const downloads = captureDownloads();
-    click("Download");
-    await waitFor(() => expect(downloads).toHaveLength(1));
-    expect(screen.getAllByRole("alert")).toHaveLength(1);
-    expect(writes(state)).toEqual([]);
-  });
+  it.each([404, 500])(
+    "keeps preview and download recovery separate from readable metadata: %s",
+    async (status) => {
+      const state = await serve();
+      state.file.content_type = "text/plain";
+      state.file.filename = "notes.txt";
+      state.contentStatus = status;
+      mount();
+      await screen.findByRole("alert");
+      expect(screen.getByRole("heading", { name: "Design notes" })).toBeVisible();
+      if (status === 500) {
+        state.contentStatus = 200;
+        click("Retry preview");
+        expect(await screen.findByText(state.content as string)).toBeVisible();
+        expect(writes(state)).toEqual([]);
+        return;
+      }
+      expect(await manage()).toBeVisible();
+      expect(screen.getByLabelText("File comment")).toBeVisible();
+      click("Download");
+      await waitFor(() =>
+        expect(state.requests.filter((r) => r.url.pathname.endsWith("/content"))).toHaveLength(2),
+      );
+      expect(screen.getByRole("heading", { name: "Design notes" })).toBeVisible();
+      await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+      state.contentStatus = 200;
+      const downloads = captureDownloads();
+      click("Download");
+      await waitFor(() => expect(downloads).toHaveLength(1));
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+      expect(writes(state)).toEqual([]);
+    },
+  );
 
   it.each([
     ["text/plain", 2],
@@ -299,23 +309,33 @@ describe("Factory files", () => {
     expect(state.requests.some((r) => r.url.hostname === "images.example.test")).toBe(false);
   });
 
-  it("keeps a typed comment anchored to its original text when another highlight is clicked", async () => {
-    const state = await serve();
-    state.comments = [{ ...comment }];
-    mount();
-    await select(0, 7);
-    fill("File comment", "Keep original");
-    fireEvent.click(screen.getByText("Review this"));
-    await mode("Preview");
-    click("Post comment");
-    await waitFor(() => expect(state.posted).toHaveLength(1));
-    expect(state.posted[0]).toMatchObject({
-      body: "Keep original",
-      start_index: 0,
-      end_index: 7,
-      anchor_content: "Release",
-    });
-  });
+  it.each(["highlight", "collapsed", "clear"])(
+    "keeps a typed comment anchor through %s navigation",
+    async (action) => {
+      const state = await serve();
+      state.comments = [{ ...comment }];
+      mount();
+      await select(0, 7);
+      fill("File comment", "Keep original");
+      if (action === "highlight") fireEvent.click(screen.getByText("Review this"));
+      else if (action === "clear") click("Clear selection");
+      else {
+        const line = document.querySelector('[data-line="1"]')!;
+        const text = document.createTreeWalker(line, NodeFilter.SHOW_TEXT).nextNode()!;
+        window.getSelection()!.collapse(text, 0);
+        fireEvent.mouseUp(line);
+      }
+      await mode("Preview");
+      click("Post comment");
+      await waitFor(() => expect(state.posted).toHaveLength(1));
+      expect(state.posted[0]).toMatchObject({
+        body: "Keep original",
+        start_index: 0,
+        end_index: action === "clear" ? 0 : 7,
+        anchor_content: action === "clear" ? null : "Release",
+      });
+    },
+  );
 
   // Explicit Reply changes the intended target, unlike passive comment navigation.
   it.each(["draft", "addressed"] as const)(

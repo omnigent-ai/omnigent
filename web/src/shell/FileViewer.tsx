@@ -926,7 +926,10 @@ function FileViewerBody({
     return { ids: [...ids], fileCount: paths.size };
   }, [openComments, commentsQuery.data, sessionCommentsQuery.data, path]);
 
-  const handleSetActiveSelection = (selection: ActiveSelection | null, explicitReply = false) => {
+  const handleSetActiveSelection = (
+    selection: ActiveSelection | null,
+    explicitSelection = false,
+  ) => {
     // Comment navigation supersedes a citation, including clicks outside the editor.
     if (selection && filePosition) stopFilePosition(filePosition);
     let nextSelection = selection;
@@ -937,7 +940,12 @@ function FileViewerBody({
       if (comment) nextSelection = { ...selection, comment_id: comment.id };
     }
     if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
-    if (project && !explicitReply && pendingBodyRef.current && nextSelection?.comment_id)
+    if (
+      project &&
+      !explicitSelection &&
+      pendingBodyRef.current &&
+      (nextSelection === null || nextSelection.comment_id)
+    )
       nextSelection = activeSelection;
     setActiveSelection(nextSelection);
     if (selection !== null) {
@@ -2461,7 +2469,7 @@ function FileViewerBody({
                       level: project.level,
                       selectionTooLong: (activeSelection?.anchor_content.length ?? 0) > 2000,
                       paging: commentsQuery.projectPaging,
-                      onClearSelection: () => handleSetActiveSelection(null),
+                      onClearSelection: () => handleSetActiveSelection(null, true),
                       onReply: (comment) =>
                         handleSetActiveSelection(
                           {

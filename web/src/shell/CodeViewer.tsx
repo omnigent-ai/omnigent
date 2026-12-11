@@ -15,6 +15,7 @@ import { useFileViewer, type FilePosition } from "./FileViewerContext";
 import { isFilePositionPending } from "./filePositionState";
 import { createPortal } from "react-dom";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { Button } from "@/components/ui/button";
 import {
   createContext,
   isValidElement,
@@ -1068,9 +1069,16 @@ function CodeViewerBody({
 
   if (projectFile && fileQuery.isError)
     return (
-      <p role="alert">
+      <div role="alert">
         {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
-      </p>
+        <Button
+          variant="outline"
+          disabled={fileQuery.isFetching}
+          onClick={() => void fileQuery.refetch()}
+        >
+          Retry preview
+        </Button>
+      </div>
     );
   if (projectFile && isVideoFile(path, fileQuery.data?.content_type))
     return projectVideoUrl && mediaActive ? (
