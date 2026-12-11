@@ -2389,7 +2389,7 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
     from omnigent.db.db_models import SqlUser
     from omnigent.db.query_context import current_query_name
     from omnigent.db.utils import get_or_create_engine
-    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.access import FactoryAuthority, FactoryCaller
     from omnigent.factory.identity_sessions import start_identity_session
 
     client = client_for("factory")
@@ -2479,11 +2479,19 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
             assert calls == [*manager_calls, ("POST", "/internal/v1/role-sessions")]
             session = app.state.factory.conversation_store.get_conversation(owner["session_id"])
             assert session is not None and FACTORY_STARTED_BY_LABEL_KEY not in session.labels
+            _share(db_uri, project_id, LEVEL_EDIT)
+            source_headers = _agent_in(db_uri, project_id)
             with account_authority_scope(ALICE, None):
                 routed = await start_identity_session(
                     request,
                     app.state.factory,
-                    FactoryCaller(ALICE, project, LEVEL_OWNER, source_session_id=session.id),
+                    FactoryCaller(
+                        BOB,
+                        project,
+                        LEVEL_OWNER,
+                        source_session_id=source_headers[ORCHESTRATION_SOURCE_HEADER],
+                        authority=FactoryAuthority(ALICE),
+                    ),
                     role,
                 )
             assert calls == [

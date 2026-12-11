@@ -1218,6 +1218,47 @@ def register_events_routes(
             if isinstance(request, (_RunnerEventContext, StartupInputContext))
             else _get_user_id(request, auth_provider)
         )
+        authority_id = user_id
+        if isinstance(request, StartupInputContext) and request.factory_source_session_id:
+            from omnigent.factory.access import agent_caller
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+
+            factory = getattr(request.app.state, "factory", None)
+            project = None
+            if factory is not None and factory.may_be_enabled():
+                target = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id, label_keys=()
+                )
+                if target is not None and target.project_id:
+                    project = await asyncio.to_thread(factory.project, target.project_id)
+            if factory is not None and project is not None and factory.project_active(project):
+                source = await asyncio.to_thread(
+                    conversation_store.get_conversation, request.factory_source_session_id
+                )
+                if source is None or source.project_id != project.id:
+                    raise _session_not_found()
+                caller = await asyncio.to_thread(
+                    agent_caller,
+                    factory,
+                    project,
+                    request.factory_source_session_id,
+                    user_id,
+                    require_current_role=True,
+                    conversation=source,
+                )
+                caps_enabled = enabled(request.app, project.user_id)
+                cap = effective_level_cap(source.labels, forwarded=caps_enabled)
+                if (cap is not None or request.factory_level_cap is not None) and not caps_enabled:
+                    raise OmnigentError(
+                        "The source session's cap cannot be preserved", code=ErrorCode.FORBIDDEN
+                    )
+                if caller.level < LEVEL_EDIT:
+                    raise OmnigentError(
+                        "This needs Editor access to the project", code=ErrorCode.FORBIDDEN
+                    )
+                if cap is not None:
+                    request.factory_level_cap = min(cap, request.factory_level_cap or cap)
+                authority_id = caller.principal_id
         conv = None
         if external_transcript:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -1230,7 +1271,7 @@ def register_events_routes(
             if _has_bound_runner_authority(request, conv):
                 return user_id, conv
         access = await _require_access_and_level(
-            user_id,
+            authority_id,
             session_id,
             LEVEL_OWNER if external_transcript else LEVEL_EDIT,
             permission_store,
@@ -1743,6 +1784,7 @@ def register_events_routes(
         peer_message = body.type == "session_message"
         factory_message_actor: str | None = None
         forwarding_source_id: str | None = None
+        factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
@@ -1776,7 +1818,9 @@ def register_events_routes(
                 manager_alias=manager_alias,
             )
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
-            if factory_message_actor is not None:
+            if factory_message_actor is not None and not getattr(
+                request.state, "factory_message_project_active", False
+            ):
                 await _require_access_and_level(
                     factory_message_actor,
                     session_id,
@@ -1798,6 +1842,12 @@ def register_events_routes(
             same_project = getattr(request.state, "factory_same_project_message", False) or (
                 source.project_id is not None and source.project_id == conv.project_id
             )
+            if (
+                source.project_id is not None
+                and source.project_id == conv.project_id
+                and getattr(request.state, "factory_message_project_active", False)
+            ):
+                factory_source_session_id = source.id
             capped_project_relay = same_project and any(
                 key in source.labels for key in (TURN_LEVEL_CAP_LABEL, FORWARDED_INPUT_CAP_LABEL)
             )
@@ -2183,6 +2233,7 @@ def register_events_routes(
                 headers=request.headers,
                 first=False,
                 factory_level_cap=forwarding_cap,
+                factory_source_session_id=factory_source_session_id,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -4598,6 +4649,7 @@ def register_events_routes(
                 headers=request.headers,
                 first=False,
                 factory_level_cap=forwarding_cap,
+                factory_source_session_id=factory_source_session_id,
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {

@@ -29,7 +29,7 @@ from omnigent.db.account_authority import current_account_user, target_account_s
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Agent, Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import (
@@ -278,6 +278,18 @@ async def start_identity_session(
         and caller.source_session_id is None
         and caller.level_cap is None
     )
+    audit_router_start = router_start or (
+        caller.user_id not in (None, caller.project.user_id)
+        and caller.source_session_id is not None
+        and await asyncio.to_thread(is_live_router)
+    )
+    delegated_start = manager_start or audit_router_start
+    started_by = (
+        caller.user_id
+        if delegated_start
+        or (caller.source_session_id is not None and caller.user_id != caller.project.user_id)
+        else None
+    )
     if not caller.is_owner and not manager_start and not router_start:
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
@@ -285,10 +297,10 @@ async def start_identity_session(
     # The role transport owns the shared create flight and its borrowed candidates.
     scope = (
         await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
-        if manager_start or router_start or current_account_user() is None
+        if delegated_start or current_account_user() is None
         else nullcontext()
     )
-    starter_authority = RoleSessionAuthority.capture() if manager_start or router_start else None
+    starter_authority = RoleSessionAuthority.capture() if delegated_start else None
     with ExitStack() as stack:
         if starter_authority is not None:
             stack.enter_context(
@@ -306,11 +318,11 @@ async def start_identity_session(
             return await _start_identity_session(
                 request,
                 factory,
-                replace(caller, user_id=caller.project.user_id)
+                replace(caller, authority=FactoryAuthority(caller.project.user_id))
                 if manager_start or router_start
                 else caller,
                 identity_id,
-                started_by=caller.user_id if manager_start or router_start else None,
+                started_by=started_by,
                 starter_authority=starter_authority,
                 router_start=router_start,
                 router_check=(lambda: is_live_router(refresh_project=True))
@@ -353,7 +365,7 @@ async def replace_identity_session(
         if not factory.project_active(project):
             raise OmnigentError("Factory is no longer enabled", code=ErrorCode.FORBIDDEN)
         level = turn_level(factory, project, actor)
-        if level is None or level < caller.level:
+        if level is None:
             raise OmnigentError(
                 "The initiating actor's project access changed; retry",
                 code=ErrorCode.FORBIDDEN,
@@ -527,7 +539,7 @@ async def _start_identity_session(
                 "Only the project owner or current router can start this identity's session",
                 code=ErrorCode.FORBIDDEN,
             )
-        if started_by is not None and not router_start:
+        if started_by is not None and caller.source_session_id is None:
             level = await asyncio.to_thread(factory.project_level, project, started_by)
             if level is None or level < LEVEL_MANAGE:
                 raise OmnigentError(
@@ -575,7 +587,9 @@ async def _start_identity_session(
             if saved_host and not sandbox and hosts is not None:
                 from omnigent.server.routes._host_launch import resolve_host_owner
 
-                resolve_host_owner(user_id=caller.user_id, host_id=saved_host, host_store=hosts)
+                resolve_host_owner(
+                    user_id=caller.principal_id, host_id=saved_host, host_store=hosts
+                )
             online = (
                 hosts.is_online(saved_host)
                 if hosts is not None and saved_host and not sandbox
@@ -693,7 +707,7 @@ async def _start_identity_session(
                 ).get("use_worktree")
                 is True,
             ),
-            user_id=caller.user_id,
+            user_id=caller.principal_id,
             title=identity.name,
             fields=fields,
             identity_source=caller.source_session_id,

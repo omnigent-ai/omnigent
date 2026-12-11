@@ -61,6 +61,14 @@ pytestmark = pytest.mark.asyncio
         ("manager", "direct", "lead-to-role", "claude-sdk", None),
         ("editor", "immediate", "lead-to-role", "claude-sdk", None),
         ("editor", "queued", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-revoked", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-legacy", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-stale", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-late-cap", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-grantee", "lead-to-role", "claude-sdk", None),
+        ("owner", "queued-gate-off", "lead-to-role", "claude-sdk", None),
+        ("owner", "queued-project-off", "lead-to-role", "claude-sdk", None),
+        ("editor", "queued-revoked", "lead-to-role", "claude-sdk", "forwarded"),
         ("owner", "immediate", "lead-to-role", "claude-sdk", None),
         ("manager", "queued", "lead-to-role", "claude-sdk", None),
         ("editor", "queued", "role-to-lead", "claude-sdk", None),
@@ -75,6 +83,7 @@ pytestmark = pytest.mark.asyncio
         ("manager", "queued", "lead-to-role", "claude-sdk", "forwarded"),
         ("manager", "queued", "lead-to-role", "codex-native", "forwarded"),
         ("manager", "queued", "lead-to-role", "claude-sdk", "destination-read"),
+        ("owner", "queued", "lead-to-role", "claude-sdk", "created-read"),
         ("manager", "immediate", "lead-to-role", "claude-sdk", "immutable"),
         ("manager", "queued", "lead-to-role", "claude-sdk", "immutable"),
         ("manager", "immediate", "lead-to-role", "claude-sdk", "unavailable"),
@@ -96,15 +105,24 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
     harness,
     source_cap,
 ):
-    """A relay must not let an Editor obtain the reviewer's protected sign-off."""
+    """Role authority survives relays without losing the asker's audit trail or caps."""
     from omnigent.server.factory_turn_cap import effective_level_cap, reserve_input
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.server.startup_inputs import session_inputs
     from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
-    from tests.server.test_factory_tools import SHA, _call, _with_tools, _work_as_reviewer
+    from tests.server.test_factory_tools import (
+        SHA,
+        _call,
+        _created_session,
+        _with_tools,
+        _work_as_reviewer,
+    )
 
+    queued_variant = delivery
+    if delivery.startswith("queued-"):
+        delivery = "queued"
     client, source_id, target_id, headers = await _factory_message_peers(
         factory_client_for, db_uri, direction=direction, shared=author != "owner-only"
     )
@@ -116,7 +134,12 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
     }[author]
     app = client._transport.app
     store = app.state.factory.conversation_store
-    if source_cap in {"forwarded", "destination-read", "requester-off"}:
+    if source_cap == "created-read":
+        headers = await _created_session(
+            client, db_uri, store.get_conversation(target_id).project_id, LEVEL_READ
+        )
+        source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    elif source_cap in {"forwarded", "destination-read", "requester-off"}:
         reserve_input(store, source_id, "a" * 32, LEVEL_EDIT)
     elif source_cap is not None:
         store.set_labels(source_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
@@ -192,7 +215,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             )
         if delivery != "queued":
             store.set_labels(target_id, {"omnigent.startup": "ready"})
-            _bind_runner(db_uri, target_id)
+            target_runner_headers = _bind_runner(db_uri, target_id)
         if relay_child is not None:
             assert relay_child.project_id is None
             first_hop = await client.post(
@@ -209,6 +232,18 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             await session_inputs(app)._deliver(app, relay_child.id, saved_child)
             source_id = relay_child.id
             headers = {**HEADERS, **child_headers, ORCHESTRATION_SOURCE_HEADER: source_id}
+        if queued_variant == "queued-grantee":
+            permissions = SqlAlchemyPermissionStore(db_uri)
+            permissions.grant("manager@example.com", source_id, LEVEL_OWNER)
+            permissions.revoke("alice@example.com", source_id)
+            permissions.grant("manager@example.com", target_id, LEVEL_EDIT)
+            headers = {**headers, "X-Forwarded-Email": "manager@example.com"}
+            enabled_for = app.state.factory.enabled_for
+            monkeypatch.setattr(
+                app.state.factory,
+                "enabled_for",
+                lambda user: user != "manager@example.com" and enabled_for(user),
+            )
         response = await client.post(
             f"/v1/sessions/{target_id}/events",
             headers={"X-Forwarded-Email": actor} if delivery == "direct" else headers,
@@ -234,18 +269,65 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             pending = store.list_pending_inputs(target_id)
             assert len(pending) == 1 and pending[0].created_by == actor
             assert pending[0].data.startup_options.factory_level_cap == (
-                LEVEL_EDIT if source_cap else None
+                LEVEL_READ if source_cap == "created-read" else LEVEL_EDIT if source_cap else None
             )
             assert f"[Message from session {source_id}]" in str(pending[0].data)
+            assert pending[0].data.startup_options.factory_source_session_id == (
+                None if direction == "through-child" or author == "owner-only" else source_id
+            )
+            if queued_variant in {"queued-revoked", "queued-legacy", "queued-grantee"}:
+                from omnigent.factory.share_provider import SqlProjectShareProvider
+
+                project = app.state.factory.project(target.project_id)
+                SqlProjectShareProvider(db_uri).revoke(project, actor, actor="alice@example.com")
+            if queued_variant == "queued-legacy":
+                from omnigent.entities.conversation import StartupInputOptions
+
+                pending[0].data.startup_options = StartupInputOptions.model_validate(
+                    pending[0].data.startup_options.model_dump(
+                        exclude={"factory_source_session_id"}
+                    )
+                )
+            if queued_variant == "queued-stale":
+                source = store.get_conversation(source_id)
+                app.state.factory.identities.set_active_session(
+                    source.project_id, source.labels[PROJECT_IDENTITY_LABEL_KEY], None
+                )
+            if queued_variant == "queued-late-cap":
+                reserve_input(store, source_id, "b" * 32, LEVEL_EDIT)
+                source_cap = "late"
+            if queued_variant == "queued-gate-off":
+                app.state.feature_flags = resolve_feature_flags(
+                    {"OMNIGENT_FEATURES": "peer_session_messaging"}
+                )
+            if queued_variant == "queued-project-off":
+                app.state.factory.settings.update(
+                    target.project_id,
+                    actor_user_id="alice@example.com",
+                    changes={"enabled": False},
+                )
             store.set_labels(source_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
             if delivery == "queued":
                 store.set_labels(target_id, {"omnigent.startup": "ready"})
-                _bind_runner(db_uri, target_id)
+                target_runner_headers = _bind_runner(db_uri, target_id)
             # The capture runner has no live tunnel to drain saved inputs.
             await session_inputs(app)._deliver(app, target_id, pending[0])
+            if queued_variant in {"queued-gate-off", "queued-project-off"}:
+                assert captured["body"]["caller_user_id"] == actor
+                assert store.get_item(target_id, pending[0].id).status != "failed"
+                return
+            if queued_variant in {"queued-legacy", "queued-stale"}:
+                assert _TURN_ACTOR_LABEL not in store.get_conversation(target_id).labels
+                assert store.get_item(target_id, pending[0].id).status == "failed"
+                return
+            assert store.get_item(target_id, pending[0].id).status != "failed"
         assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
         assert effective_level_cap(store.get_conversation(target_id).labels, forwarded=True) == (
-            LEVEL_READ if source_cap == "destination-read" else LEVEL_EDIT if source_cap else None
+            LEVEL_READ
+            if source_cap in {"destination-read", "created-read"}
+            else LEVEL_EDIT
+            if source_cap
+            else None
         )
         if harness == "claude-sdk":
             assert captured["body"]["caller_user_id"] == actor
@@ -259,7 +341,8 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             assert captured["body"]["type"] == "message"
             assert captured["body"].get("factory_capped_input", False) is bool(source_cap)
         target_headers = {
-            **headers,
+            **HEADERS,
+            **target_runner_headers,
             ORCHESTRATION_SOURCE_HEADER: target_id,
         }
         failed, result = await _call(
@@ -269,19 +352,38 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             ticket_id=ticket.json()["id"],
             add_labels=[{"key": "approved", "value": SHA}],
         )
-        reviewer_author = (
-            direction == "lead-to-role" and author in {"owner", "manager"} and not source_cap
-        )
+        reviewer_author = direction == "lead-to-role" and not source_cap
         assert failed is not reviewer_author, result
         if failed:
             assert (
                 "needs Editor access"
-                if source_cap == "destination-read"
+                if source_cap in {"destination-read", "created-read"}
                 else "Only the project owner"
             ) in result
         stored = app.state.factory.tickets.get_ticket(target.project_id, ticket.json()["id"])
         assert stored is not None
         assert ("approved" in {label["key"] for label in stored.labels}) == reviewer_author
+        if reviewer_author:
+            for key in ("product-ok", "risk-ok", "owner-ok"):
+                failed, result = await _call(
+                    client,
+                    target_headers,
+                    "ticket_update",
+                    ticket_id=ticket.json()["id"],
+                    add_labels=[{"key": key, "value": SHA}],
+                )
+                assert failed and "person" in result, result
+            app.state.factory.identities.set_active_session(
+                target.project_id, target.labels[PROJECT_IDENTITY_LABEL_KEY], None
+            )
+            failed, result = await _call(
+                client,
+                target_headers,
+                "ticket_update",
+                ticket_id=ticket.json()["id"],
+                add_labels=[{"key": "approved", "value": "b" * 40}],
+            )
+            assert failed and "reviewer" in result, result
         if harness != "claude-sdk":
             from omnigent.server.schemas import SessionEventInput
 
@@ -385,7 +487,7 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
         ticket_id=ticket.json()["id"],
         add_labels=[{"key": "approved", "value": SHA}],
     )
-    assert failed and "Only the project owner" in result
+    assert not failed, result
 
 
 @pytest.mark.parametrize(
@@ -478,12 +580,12 @@ async def test_native_factory_actor_io(
 
 
 @pytest.mark.parametrize("actor", [None, "outsider@example.com"])
-async def test_shared_factory_messages_refuse_unattributable_input(
+async def test_shared_factory_messages_do_not_borrow_the_askers_authority(
     factory_client_for,  # noqa: F811
     db_uri,
     actor,
 ):
-    """Missing or unauthorized relay authors must never become the runner owner."""
+    """Verified same-project sessions may relay independently of the recorded asker."""
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 
     client, source_id, target_id, headers = await _factory_message_peers(
@@ -497,8 +599,10 @@ async def test_shared_factory_messages_refuse_unattributable_input(
         headers=headers,
         json={"type": "session_message", "data": {"message": "Please approve this change"}},
     )
-    assert response.status_code in (403, 404), response.text
-    assert store.list_pending_inputs(target_id) == []
+    assert response.status_code == 202, response.text
+    pending = store.list_pending_inputs(target_id)
+    assert len(pending) == 1
+    assert pending[0].created_by == (actor or "alice@example.com")
 
 
 @pytest.mark.parametrize(
@@ -654,16 +758,25 @@ async def _factory_message_peers(
     return client, source_id, target_id, headers
 
 
-@pytest.mark.parametrize("factory_scope", ["deployment-off", "project-off"])
+@pytest.mark.parametrize(
+    "factory_scope",
+    ["deployment-off", "project-off", "deployment-turns-off", "batch-turns-off"],
+)
 @pytest.mark.parametrize("direct_share", [False, True])
+@pytest.mark.parametrize("actor", [None, "alice@example.com", "outsider@example.com"])
 async def test_factory_off_peer_messages_add_no_factory_reads(
     factory_client_for,  # noqa: F811
     db_uri,
     factory_scope,
     direct_share,
+    actor,
 ):
-    """Guard flags-off behavior and count statements at the actual HTTP boundary."""
+    """Guard static and in-flight gate changes while keeping actor checks."""
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
     from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
     from tests._helpers.statements import recorded_statements
     from tests.server.routes.test_factory_identity_sessions import (
@@ -673,10 +786,10 @@ async def test_factory_off_peer_messages_add_no_factory_reads(
     )
 
     client = factory_client_for(
-        "peer_session_messaging" + (",factory" if factory_scope == "project-off" else "")
+        "peer_session_messaging" + (",factory" if factory_scope != "deployment-off" else "")
     )
     project_id, _ = await _project_with_identity(
-        client, db_uri, factory_on=factory_scope == "deployment-off"
+        client, db_uri, factory_on=factory_scope != "project-off"
     )
     app = client._transport.app
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
@@ -684,21 +797,60 @@ async def test_factory_off_peer_messages_add_no_factory_reads(
     SqlProjectShareProvider(db_uri).grant(project, "bob@example.com", LEVEL_EDIT, actor=ALICE)
     headers = _agent_in(db_uri, project_id)
     source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    if actor is not None:
+        app.state.factory.conversation_store.set_labels(source_id, {_TURN_ACTOR_LABEL: actor})
     target_headers = _agent_in(db_uri, project_id)
     target_id = target_headers[ORCHESTRATION_SOURCE_HEADER]
     app.state.factory.conversation_store.set_labels(target_id, {"omnigent.startup": "pending"})
     if direct_share:
         app.state.permission_store.grant("bob@example.com", source_id, LEVEL_EDIT)
+    off_after = 0
+    batch = factory_scope == "batch-turns-off"
+    live_toggle = factory_scope.endswith("turns-off")
+
+    def disable_factory(_conn, _cursor, statement, *_args):
+        nonlocal off_after
+        trigger = "insert into conversation_items" if batch else "from project_shares"
+        if not off_after and trigger in statement.lower():
+            app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "peer_session_messaging"}
+            )
+            off_after = len(statements)
+
+    engine = get_or_create_engine(db_uri)
     with recorded_statements(db_uri) as statements:
-        response = await client.post(
-            f"/v1/sessions/{target_id}/events",
-            headers=headers,
-            json={"type": "session_message", "data": {"message": "Keep existing behavior"}},
-        )
-    assert response.status_code == (403 if direct_share else 202), response.text
+        if live_toggle:
+            event.listen(engine, "after_cursor_execute", disable_factory)
+        try:
+            message = {"type": "session_message", "data": {"message": "Keep existing behavior"}}
+            response = await client.post(
+                f"/v1/sessions/{target_id}/events",
+                headers=headers,
+                json=[message, message] if batch else message,
+            )
+        finally:
+            if live_toggle:
+                event.remove(engine, "after_cursor_execute", disable_factory)
+    expected = 403 if direct_share else 202
+    if live_toggle and not direct_share:
+        assert off_after
+        if actor is None:
+            expected = 202 if batch else 403
+        elif actor != ALICE:
+            expected = 404
+    assert response.status_code == expected, response.text
+    if live_toggle and not direct_share:
+        if actor is None and not batch:
+            assert "initiating author is required" in response.text
+        elif actor is not None and actor != ALICE:
+            assert "Conversation not found" in response.text
+    if expected == 202:
+        pending = app.state.factory.conversation_store.list_pending_inputs(target_id)
+        assert len(pending) == (2 if batch else 1)
+        assert all(item.created_by == ALICE for item in pending)
     factory_reads = [
         statement
-        for statement in statements
+        for statement in statements[off_after:]
         if any(table in statement.lower() for table in ("factory_", *FACTORY_TABLES))
     ]
     print("FACTORY_OFF_STATEMENTS", factory_scope, direct_share, len(statements), factory_reads)

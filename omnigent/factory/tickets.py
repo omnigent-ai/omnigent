@@ -194,7 +194,7 @@ def require_level(caller: FactoryCaller, min_level: int) -> None:
 
     :raises OmnigentError: ``FORBIDDEN``.
     """
-    if caller.user_id is None and caller.project.user_id is not None:
+    if caller.principal_id is None and caller.project.user_id is not None:
         raise OmnigentError("Sign in to work on this board", code=ErrorCode.FORBIDDEN)
     if caller.level < min_level:
         raise OmnigentError(
@@ -733,10 +733,22 @@ def _approval_context(
     """Recheck approval authority under the project's lock, retaining the turn cap."""
     if not factory.project_active(project):
         raise _ticket_not_found()
-    level = factory.project_level(project, caller.user_id, session=session) or 0
-    if caller.level_cap is not None:
-        level = min(level, caller.level_cap)
-    current = replace(caller, project=project, level=level)
+    if caller.source_session_id is not None:
+        from omnigent.factory.access import agent_caller
+
+        current = agent_caller(
+            factory,
+            project,
+            caller.source_session_id,
+            caller.user_id,
+            caller.level_cap,
+            session=session,
+        )
+    else:
+        level = factory.project_level(project, caller.user_id, session=session) or 0
+        if caller.level_cap is not None:
+            level = min(level, caller.level_cap)
+        current = replace(caller, project=project, level=level)
     require_level(current, LEVEL_EDIT)
     return current, _reads(factory, current, labels, removed, session=session)
 
