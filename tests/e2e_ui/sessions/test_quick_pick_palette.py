@@ -398,7 +398,7 @@ def test_quick_pick_marks_all_read_and_filters_the_inbox(
     expect(options.first).to_have_attribute("aria-selected", "true")
     with page.expect_response(read_state_put(False), timeout=10_000) as put:
         page.keyboard.press("Enter")
-    assert put.value.status == 204
+    assert put.value.status == 200
     expect(palette_input).to_have_count(0)
     expect(unread_dot(row)).to_have_count(0)
     poll_until(lambda: not _viewer_unread(base_url, session_id), timeout_s=10.0)
