@@ -37,8 +37,16 @@ _INTEGER_CHECK = "ck_scheduled_tasks_idle_archive_minutes_integer"
 _POSITIVE_CHECK = "ck_scheduled_tasks_idle_archive_minutes_positive"
 
 
+def _has_column() -> bool:
+    columns = sa.inspect(op.get_bind()).get_columns("scheduled_tasks")
+    return any(column["name"] == "idle_archive_minutes" for column in columns)
+
+
 def upgrade() -> None:
     """Add the setting, leaving every existing task with it off."""
+    # A rerun over a schema that already has the column keeps it.
+    if _has_column():
+        return
     with op.batch_alter_table("scheduled_tasks") as batch:
         batch.add_column(sa.Column("idle_archive_minutes", sa.Integer(), nullable=True))
         batch.create_check_constraint(_POSITIVE_CHECK, "idle_archive_minutes > 0")
@@ -50,6 +58,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Drop the setting."""
+    if not _has_column():
+        return
     with op.batch_alter_table("scheduled_tasks") as batch:
         if op.get_bind().dialect.name in _SQLITE_FAMILY:
             # The rebuilt table would otherwise keep the CHECK on the dropped column.

@@ -1744,6 +1744,16 @@ def test_idle_archive_migration_leaves_existing_tasks_off_and_round_trips(
         command.upgrade(config, _IDLE_ARCHIVE_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.idle_archive_minutes)).scalars().all() == [None] * 2
+        conn.execute(tasks.update().where(tasks.c.id == b"b" * 16).values(idle_archive_minutes=45))
+        # A rerun over a schema that already has the column keeps it and its values.
+        config.attributes["connection"] = conn
+        command.stamp(config, _IDLE_ARCHIVE_PREVIOUS)
+        command.upgrade(config, _IDLE_ARCHIVE_REVISION)
+    with engine.begin() as conn:
+        saved = dict(
+            conn.execute(sa.select(tasks.c.id, tasks.c.idle_archive_minutes)).tuples().all()
+        )
+    assert saved == {b"a" * 16: None, b"b" * 16: 45}
 
 
 def test_timer_kind_downgrade_requires_live_connection() -> None:
