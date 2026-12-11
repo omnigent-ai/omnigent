@@ -310,6 +310,7 @@ async def test_first_message_schedules_background_semantic_title(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -380,6 +381,7 @@ async def test_create_titled_session_keeps_title_after_first_message(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -526,6 +528,7 @@ async def test_sidebar_rename_wins_in_flight_background_title(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -599,6 +602,7 @@ async def test_background_title_failure_does_not_break_subsequent_user_turn(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
