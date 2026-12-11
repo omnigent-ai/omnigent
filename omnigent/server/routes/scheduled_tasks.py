@@ -3118,12 +3118,6 @@ def create_scheduled_tasks_router(
         that exact session. Safety events (:data:`UNMUTABLE_EVENTS`) can never be
         suppressed by per-session muting.
         """
-        if not _session_triggers_enabled(request):
-            raise OmnigentError(
-                "Event-triggered automations are not enabled on this server "
-                "(features automations_v2 and session_triggers).",
-                code=ErrorCode.INVALID_INPUT,
-            )
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         caller_session_id: str | None = None
@@ -3140,6 +3134,12 @@ def create_scheduled_tasks_router(
             )
         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         _refuse_timer(stored)
+        if not _session_triggers_enabled(request):
+            raise OmnigentError(
+                "Event-triggered automations are not enabled on this server "
+                "(features automations_v2 and session_triggers).",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
         def _check_target(task: ScheduledTask) -> SessionTriggerConfig:
             if caller_session_id is not None and (
