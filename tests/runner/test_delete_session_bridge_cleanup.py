@@ -531,6 +531,16 @@ async def test_session_cleanup_ownership_grid(
         # Antigravity's native conversation ID is not its owning session ID.
         payload = {"session_id": "own", "conversation_id": "native-conversation"}
     (directory / record).write_text(json.dumps(payload))
+    # Successor attachments must survive the same ownership veto as their bridge.
+    cached = materialize_attachment(
+        {
+            "type": "input_file",
+            "filename": "shared.txt",
+            "file_data": "data:text/plain;base64,aGk=",
+        },
+        directory,
+    )
+    assert cached is not None
     # Explicit cleanup can remove its own legacy-marked folder even with a live PID.
     (directory / "owner.pid").write_text(str(os.getpid()))
     if record_owner == "handoff":
@@ -549,6 +559,11 @@ async def test_session_cleanup_ownership_grid(
     )
     async with httpx.AsyncClient(transport=transport, base_url="http://server.test") as client:
         await _delete_native_bridge_dirs(server_client=client, session_id="own")
-    assert directory.exists() is not removed
-    if record_owner == "handoff":
-        assert json.loads((directory / record).read_text())["active_session_id"] == "successor"
+        assert directory.exists() is not removed
+        assert cached.exists() is not removed
+        if record_owner == "handoff":
+            assert json.loads((directory / record).read_text())["active_session_id"] == "successor"
+            # The successor must also be able to remove the shared cache after clear.
+            await _delete_native_bridge_dirs(server_client=client, session_id="successor")
+            assert not directory.exists()
+            assert not attachment_cache_dir(directory).exists()
