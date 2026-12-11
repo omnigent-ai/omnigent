@@ -8806,14 +8806,17 @@ def _claude_launch_project_dir(cwd: Path, env: Mapping[str, str]) -> Path:
     :returns: ``<config dir>/projects/<sanitized cwd>``, where the config dir is
         ``CLAUDE_CONFIG_DIR`` (relative to *cwd*) or ``$HOME/.claude``.
     """
-    from omnigent.claude_paths import claude_account_home_dir, claude_joined_path
-    from omnigent.harnesses.claude_native.main import _sanitize_claude_project_name
+    from omnigent.claude_paths import (
+        claude_account_home_dir,
+        claude_joined_path,
+        claude_project_folder_name,
+    )
 
     config_dir = env.get("CLAUDE_CONFIG_DIR")
     if config_dir is None:
         config_dir = os.path.join(env.get("HOME") or str(claude_account_home_dir()), ".claude")
     projects = claude_joined_path(cwd, config_dir, "projects")
-    return projects / _sanitize_claude_project_name(str(cwd))
+    return projects / claude_project_folder_name(str(cwd))
 
 
 def _claude_terminal_pre_wrapper_env(spec: TerminalEnvSpec) -> dict[str, str]:

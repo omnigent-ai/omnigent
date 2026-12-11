@@ -16,7 +16,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -2134,10 +2133,17 @@ async def test_auto_create_claude_terminal_seeds_env_chdir_with_relative_config_
     assert settings["deniedMcpServers"] == [{"serverName": name} for name in denied]
 
 
+@pytest.mark.parametrize(
+    "launch_dir",
+    ["sub", "s" * 180, "a" * 200 + "/" + "b" * 100],
+    ids=["short", "over-200", "over-255"],
+)
 async def test_sandboxed_wrapped_launch_reads_transcripts_from_its_launch_project_folder(
-    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch_dir: str
 ) -> None:
     from unittest.mock import Mock
+
+    from claude_agent_sdk._internal.sessions import _sanitize_path
 
     from omnigent.harnesses.claude_native import bridge as claude_native_bridge
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
@@ -2145,7 +2151,7 @@ async def test_sandboxed_wrapped_launch_reads_transcripts_from_its_launch_projec
     from omnigent.spec.types import AgentSpec
 
     workspace = tmp_path / "workspace"
-    (workspace / "sub").mkdir(parents=True)
+    (workspace / launch_dir).mkdir(parents=True)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
@@ -2156,7 +2162,7 @@ async def test_sandboxed_wrapped_launch_reads_transcripts_from_its_launch_projec
         "omnigent.harness_startup_config.resolve_harness_args",
         lambda _harness, cli_args, cfg=None: [
             "-C",
-            "sub",
+            launch_dir,
             "CLAUDE_CONFIG_DIR=relcfg",
             "claude",
             *cli_args,
@@ -2180,9 +2186,9 @@ async def test_sandboxed_wrapped_launch_reads_transcripts_from_its_launch_projec
             agent_spec=sandboxed,
         )
 
-    launch_cwd = (workspace / "sub").resolve()
-    # Claude names a project folder by its cwd with each non-alphanumeric character as "-".
-    project = launch_cwd / "relcfg" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(launch_cwd))
+    launch_cwd = (workspace / launch_dir).resolve()
+    # The SDK's copy of the CLI's naming rule; a long name is cut short and hashed.
+    project = launch_cwd / "relcfg" / "projects" / _sanitize_path(str(launch_cwd))
     transcript = project / "session-1.jsonl"
     transcript.write_text(
         json.dumps(
