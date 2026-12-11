@@ -4734,8 +4734,35 @@ def register_core_routes(
                     f"To fork this session instead, run: omnigent run --fork {session_id}",
                     code=ErrorCode.FORBIDDEN,
                 )
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+        # The session's own runner names the input that started a queued turn. The
+        # label takes that stored input's sender; any other value is dropped.
+        turn_actor_writer = False
+        if body.labels and _TURN_ACTOR_LABEL in body.labels:
+            from omnigent.server.mcp_identity import runner_authorized
+
+            _conv_for_turn_actor = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            turn_actor_writer = _conv_for_turn_actor is not None and runner_authorized(
+                request, _conv_for_turn_actor
+            )
+            if turn_actor_writer:
+                from omnigent.util.uuid import parse_uuid
+
+                input_key = parse_uuid(body.labels.pop(_TURN_ACTOR_LABEL))
+                stored_input = (
+                    await asyncio.to_thread(conversation_store.get_item, session_id, input_key)
+                    if input_key is not None
+                    else None
+                )
+                if stored_input is not None and stored_input.created_by:
+                    body.labels[_TURN_ACTOR_LABEL] = stored_input.created_by
+                if not body.labels:
+                    body.labels = None
         if body.labels:
-            _reject_server_reserved_label_seed(body.labels)
+            _reject_server_reserved_label_seed(body.labels, allow_turn_actor=turn_actor_writer)
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.

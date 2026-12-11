@@ -9077,18 +9077,15 @@ async def _forward_event_to_runner(
         caller_user_id = RESERVED_USER_LOCAL
     if caller_user_id is not None:
         runner_body["caller_user_id"] = caller_user_id
-    # Persist the turn-initiating actor so /policies/evaluate and MCP
-    # tools/call can read it back on any server replica.  Skip system-driven
-    # forwards (sub-agent results, parent-wake carry created_by=None) — they
-    # must not stomp the in-flight turn's actor.
-    # Known gap: a queued message from user B can overwrite this label while
-    # user A's turn is still executing tool calls on a shared session.  The
-    # runner's _active_turns guard prevents two turns from running on the same
-    # session concurrently, but the label is written at server-forward time
-    # (before the runner queues the message), not at runner-turn-start time.
-    # For the common case (sequential users or single-user sessions) this is
-    # correct; strictly concurrent shared-session use is an accepted gap.
-    await _record_turn_actor(conversation_store, session_id, created_by)
+    # Client data never sets the turn input id.
+    runner_body.pop("turn_input_id", None)
+    queued_sender_input = False
+    if _session_status_from_cache(conv.id, conv.live_status) != "running":
+        # Idle: this forward starts the turn, so it records the sender now.
+        await _record_turn_actor(conversation_store, session_id, created_by)
+    elif created_by is not None:
+        # Mid-turn: the runner queues it and names this input when its turn starts.
+        queued_sender_input = True
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
     # merges these into the harness tool list (_merge_request_client_tools).
@@ -9411,6 +9408,8 @@ async def _forward_event_to_runner(
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
+    if queued_sender_input:
+        runner_body["turn_input_id"] = persisted_items[0].id
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming

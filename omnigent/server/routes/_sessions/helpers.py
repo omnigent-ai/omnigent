@@ -12178,6 +12178,7 @@ def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None,
     *,
     at_creation: bool = False,
+    allow_turn_actor: bool = False,
 ) -> None:
     """
     Reject a client-supplied label map that touches server-internal keys.
@@ -12190,6 +12191,8 @@ def _reject_server_reserved_label_seed(
     :param at_creation: Whether a session is being created, when a continuation
         may carry its predecessor's browser-tool label and copied loop and
         lifecycle attribution labels are discarded.
+    :param allow_turn_actor: Whether the caller is the session's authorized
+        runner, which pins the turn actor when a turn starts.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -12316,7 +12319,7 @@ def _reject_server_reserved_label_seed(
         )
     from omnigent.session_level_cap import reject_level_cap_labels
 
-    if _TURN_ACTOR_LABEL in labels:
+    if _TURN_ACTOR_LABEL in labels and not allow_turn_actor:
         raise OmnigentError(
             f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
