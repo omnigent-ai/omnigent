@@ -19,6 +19,7 @@ The server times each request itself (the duration its access log records). The 
 the ratio of the target's median to the control's: host load moves both alike. The refusal
 must carry the family-full error, and the family and the session count must not change.
 Before that, with one slot left, two concurrent creates must leave the family at its cap.
+Outside the latency lane the turn makes one target create and nothing is timed.
 
 The check is behind ``sibling_room_precheck``, which follows ``serving_capacity``. The test
 turns on ``serving_capacity``, a flag every branch knows, so the same test runs everywhere.
@@ -126,7 +127,11 @@ def _sessions(client: httpx.Client) -> list[dict]:
     rows: list[dict] = []
     after = None
     while True:
-        params: dict[str, object] = {"limit": 100, "expand_families": True, "visibility": "all"}
+        params: dict[str, str | int | bool] = {
+            "limit": 100,
+            "expand_families": True,
+            "visibility": "all",
+        }
         if after:
             params["after"] = after
         page = client.get("/v1/sessions", params=params)
@@ -329,7 +334,7 @@ def test_full_family_create_is_refused_before_it_is_stored(
             assert {row["id"] for row in _sessions(client)} == sessions_full
 
             # The family is full: time refused creates against the control, interleaved.
-            order = interleaved(_WARMUP_PAIRS + _PAIRS)
+            order = interleaved(_WARMUP_PAIRS + _PAIRS) if _LATENCY_LANE else ["target"]
             logged_before = len(_orchestrated_requests(stack.server_home))
             results = turn(
                 lead, "timed", [target if kind == "target" else control for kind in order]
@@ -350,32 +355,32 @@ def test_full_family_create_is_refused_before_it_is_stored(
             assert _family_members(client, family_id) == full_family
             assert {row["id"] for row in _sessions(client)} == sessions_full
 
-            timed = list(zip(order, logged, strict=True))[2 * _WARMUP_PAIRS :]
-            target_ms = [ms for kind, (_, ms) in timed if kind == "target"]
-            control_ms = [ms for kind, (_, ms) in timed if kind == "control"]
-            ratio = statistics.median(target_ms) / statistics.median(control_ms)
-            print(
-                json.dumps(
-                    {
-                        "target_ms": target_ms,
-                        "control_ms": control_ms,
-                        "target_median_ms": statistics.median(target_ms),
-                        "control_median_ms": statistics.median(control_ms),
-                        "ratio": round(ratio, 3),
-                        "budget": _FULL_FAMILY_TO_CONTROL_BUDGET,
-                        "database": "sqlite"
-                        if database_uri is None
-                        else database_uri.split(":")[0],
-                        "load1": os.getloadavg()[0],
-                    }
-                )
-            )
             deleted = client.delete(f"/v1/sessions/{joined[0]}")
             assert deleted.status_code == 200, deleted.text
 
-    if _LATENCY_LANE:
-        assert ratio <= _FULL_FAMILY_TO_CONTROL_BUDGET, (
-            f"A refused full-family create took {ratio:.2f}x the control's server time "
-            f"(budget {_FULL_FAMILY_TO_CONTROL_BUDGET}x): target {target_ms} ms, "
-            f"control {control_ms} ms"
-        )
+            if _LATENCY_LANE:
+                timed = list(zip(order, logged, strict=True))[2 * _WARMUP_PAIRS :]
+                target_ms = [ms for kind, (_, ms) in timed if kind == "target"]
+                control_ms = [ms for kind, (_, ms) in timed if kind == "control"]
+                ratio = statistics.median(target_ms) / statistics.median(control_ms)
+                print(
+                    json.dumps(
+                        {
+                            "target_ms": target_ms,
+                            "control_ms": control_ms,
+                            "target_median_ms": statistics.median(target_ms),
+                            "control_median_ms": statistics.median(control_ms),
+                            "ratio": round(ratio, 3),
+                            "budget": _FULL_FAMILY_TO_CONTROL_BUDGET,
+                            "database": "sqlite"
+                            if database_uri is None
+                            else database_uri.split(":")[0],
+                            "load1": os.getloadavg()[0],
+                        }
+                    )
+                )
+                assert ratio <= _FULL_FAMILY_TO_CONTROL_BUDGET, (
+                    f"A refused full-family create took {ratio:.2f}x the control's server time "
+                    f"(budget {_FULL_FAMILY_TO_CONTROL_BUDGET}x): target {target_ms} ms, "
+                    f"control {control_ms} ms"
+                )

@@ -11347,10 +11347,7 @@ def test_sibling_room_check_follows_a_store_that_maps_ids_and_leaves_out_members
 def test_sibling_room_check_defers_when_the_source_changes_before_the_lock(
     conversation_store, monkeypatch, change
 ):
-    # Between the check's unlocked read and its locked one, the source either leaves its
-    # family (which others then fill) or is archived in a full family. Admission decides
-    # either case otherwise (a new family; "Sibling source is no longer available"), so the
-    # check must not refuse.
+    # A changed source must defer to admission's current-state checks.
     from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS, sqlalchemy_store
 
