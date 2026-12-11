@@ -319,12 +319,13 @@ def register_items_routes(
         request: Request, body: SessionItemCatchUpRequest
     ) -> dict[str, object]:
         """
-        New items for up to 33 sessions bound to the calling runner, by binding token.
+        New items for up to 33 sessions, for the runner presenting a binding token.
 
-        Each served session gets an entry, with empty data when nothing is new. Sessions
-        unknown, bound elsewhere, or not owned by the runner's authority are listed in
-        ``skipped``. Raises 403 when the binding token is missing, and 401 when the runner
-        no longer has a delegated owner.
+        Each session passes the same read check as the per-session item read. Each served
+        session gets an entry, with empty data when nothing is new. Sessions that check
+        refuses, or that are bound to another runner when the token names one, are listed
+        in ``skipped``. Raises 403 when the binding token is missing, and the item read's
+        own error when the request has no identity.
         """
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         if not token:

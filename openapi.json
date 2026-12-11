@@ -23819,7 +23819,7 @@
     },
     "/v1/session-items/catch-up": {
       "post": {
-        "description": "New items for up to 33 sessions bound to the calling runner, by binding token.\n\nEach served session gets an entry, with empty data when nothing is new. Sessions\nunknown, bound elsewhere, or not owned by the runner's authority are listed in\n`skipped`. Raises 403 when the binding token is missing, and 401 when the runner\nno longer has a delegated owner.",
+        "description": "New items for up to 33 sessions, for the runner presenting a binding token.\n\nEach session passes the same read check as the per-session item read. Each served\nsession gets an entry, with empty data when nothing is new. Sessions that check\nrefuses, or that are bound to another runner when the token names one, are listed\nin `skipped`. Raises 403 when the binding token is missing, and the item read's\nown error when the request has no identity.",
         "operationId": "catch_up_session_items_v1_session_items_catch_up_post",
         "requestBody": {
           "content": {
