@@ -1120,6 +1120,7 @@ export function FactoryTicketBoard({
   // The generation of the latest explicit choice, the only kind the board remembers.
   // An explicit choice, from its entry until the URL commits it there; then only that entry counts.
   const explicitSelection = useRef<{
+    scope: string | null;
     generation: number;
     search: string;
     from: string;
@@ -1216,6 +1217,7 @@ export function FactoryTicketBoard({
       const search = withTicketFilters(searchParamsRef.current, next);
       if (explicit) {
         explicitSelection.current = {
+          scope: filterKey,
           generation: selectionGeneration.current,
           search: ticketFilterSearch(search),
           from: locationKeyRef.current,
@@ -1301,7 +1303,9 @@ export function FactoryTicketBoard({
   const selectionAtRequest = selectionGeneration.current;
   // The choice commits to the entry its replace lands on; any other entry ends it.
   const explicit = explicitSelection.current;
-  if (explicit !== null) {
+  // A viewer or project change, with or without a navigation, ends the choice.
+  if (explicit !== null && explicit.scope !== filterKey) explicitSelection.current = null;
+  if (explicit !== null && explicit.scope === filterKey) {
     if (explicit.to === null) {
       if (location.key !== explicit.from) {
         // Only the board's own replace commits the choice; another navigation ends it.
@@ -1309,9 +1313,14 @@ export function FactoryTicketBoard({
           explicit.to = location.key;
         else if (pendingFilters === null) explicitSelection.current = null;
       }
-    } else if (location.key !== explicit.to && location.key !== explicit.from) {
-      // The source entry is gone from history once the replace commits, so only a third entry ends it.
-      explicitSelection.current = null;
+    } else if (location.key !== explicit.to) {
+      // The board's own REPLACE that keeps the viewer, the project and the filters keeps the choice.
+      const keeps =
+        navigationType === "REPLACE" &&
+        explicit.scope === filterKey &&
+        ticketFilterSearch(searchParams) === explicit.search;
+      if (keeps) explicit.to = location.key;
+      else if (location.key !== explicit.from) explicitSelection.current = null;
     }
   }
   const actions: TicketActions = actionsAvailable

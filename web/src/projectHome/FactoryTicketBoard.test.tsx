@@ -7176,6 +7176,8 @@ describe("Factory board groups", () => {
       ownerHandoffs: true,
       permission: LEVEL_MANAGE,
       ownerEcho: "valid" as "valid" | "missing" | "different",
+      /** Holds board reads for two or more owners until released. */
+      hold: null as Promise<void> | null,
     };
     const recorded = serve({
       owned: true,
@@ -7187,8 +7189,10 @@ describe("Factory board groups", () => {
         ticket_filter_groups: state.groups,
         ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
       }),
-      override: (_method, path, _body, url) => {
+      override: async (_method, path, _body, url) => {
         const owners = url.searchParams.getAll("owner");
+        if (state.hold && owners.length > 1 && /\/tickets(\/summary)?$/.test(path))
+          await state.hold;
         const applied = state.ownerEcho === "valid" ? owners : owners.slice(-1);
         const filtered = rows.filter((row) => !applied.length || applied.includes(row.owner_id));
         const echo =
@@ -7426,6 +7430,38 @@ describe("Factory board groups", () => {
       ).toBeInTheDocument(),
     );
 
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    expect(
+      within(screen.getByRole("region", { name: "Board controls" })).getByRole("button", {
+        name: "Filter tickets, 1 applied",
+      }),
+    ).toBeVisible();
+  });
+
+  it("keeps the one owner a refused two-owner choice falls back to, across an incidental Files replace", async () => {
+    const { state, firstOwner, secondOwner, controls, board, toggleOwner } =
+      await renderOwnerCandidates();
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    let release!: () => void;
+    state.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    state.ownerEcho = "missing";
+    await toggleOwner(`Sam ${firstOwner}`);
+    await toggleOwner(`Sam ${secondOwner}`);
+    // Opening Files replaces the entry with the same filters while the two-owner reads are held.
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    await screen.findByRole("tabpanel", { name: "Files" });
+    release();
+    await controls.findByText(
+      "This server can filter by one owner at a time. Kept the first selected owner.",
+    );
+
+    // A server that now takes both owners shows a stored two-owner choice as two applied.
+    state.ownerEcho = "valid";
     fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
     expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
