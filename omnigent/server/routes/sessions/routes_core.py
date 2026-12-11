@@ -2366,6 +2366,7 @@ def register_core_routes(
                         "agent_id": conv.agent_id,
                         "sub_agent_name": conv.sub_agent_name,
                     }
+                    enveloped = False
                     if conv.agent_id is not None:
                         try:
                             # ``initial_items`` are already persisted and forwarded by
@@ -2382,6 +2383,7 @@ def register_core_routes(
                                 ),
                                 conv,
                             )
+                            enveloped = True
                         except Exception:
                             # Must not fail the create, but the degradation loses the
                             # seeded override — surface it instead of silently
@@ -2393,9 +2395,17 @@ def register_core_routes(
                                 resp.id,
                                 exc_info=True,
                             )
+                    initializer = getattr(request.app.state, "runner_session_initializer", None)
                     try:
-                        await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
-                    except (httpx.HTTPError, ConnectionError):
+                        send = _rc.post("/v1/sessions", json=init_body, timeout=10.0)
+                        if initializer is None or not enveloped:
+                            # An id-only fallback isn't a full setup, so it isn't recorded.
+                            await send
+                        else:
+                            # Recorded for the runner's tunnel, so recovering the parent's tree
+                            # joins this setup instead of resuming the session's first turn again.
+                            await initializer.record(conv, _rc, send)
+                    except Exception:  # The notify is best effort: it never fails the create.
                         _logger.warning(
                             "Failed to notify runner about session %s",
                             resp.id,
@@ -2995,6 +3005,7 @@ def register_core_routes(
                         result.agent_id,
                         runner_router,
                         conversation_store=conversation_store,
+                        initializer=getattr(request.app.state, "runner_session_initializer", None),
                     )
                 # Grant the creator ownership BEFORE scheduling the managed
                 # launch, mirroring the JSON path: a managed-guard failure
