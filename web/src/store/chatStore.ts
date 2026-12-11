@@ -8020,8 +8020,9 @@ const presenceIdle = createPresenceIdleTracker({
 // A planned recycle (the age cap below, or a presence flip) opens the
 // replacement stream before closing the old one, and moves the pump onto it
 // once the server's stream positions prove nothing fell between them (see
-// `streamHandoff`). An unproven but open replacement becomes the reconnect's
-// stream, with the full catch-up; one that never answers is reopened.
+// `streamHandoff`). A replacement the old stream never caught up with becomes the
+// reconnect's stream, with the full catch-up; one that never answers, or whose
+// position can't be compared, is reopened.
 
 /** How long a replacement stream gets to send its first frame. */
 export const HANDOFF_READY_TIMEOUT_MS = 10_000;
@@ -8263,8 +8264,8 @@ export async function startStreamPump(
         }
       })
     : undefined;
-  // An open replacement whose continuity a handoff couldn't prove. It becomes the
-  // next connection in place of a new open, so the server sets up one stream, not two.
+  // An open replacement the old stream never caught up with. It becomes the next
+  // connection in place of a new open, so the server sets up one stream, not two.
   let carried: CarriedStream | null = null;
   const takeCarried = (): CarriedStream | null => {
     const next = carried;
@@ -8330,8 +8331,9 @@ export async function startStreamPump(
 
       // Open the replacement and move the pump onto it when the server's positions
       // prove nothing fell between the two connections; otherwise the loop reconnects
-      // (on the replacement, if open) and catches up. Resolves whether the replacement
-      // took over reporting a presence flag that has since changed.
+      // (on the replacement, if the old stream never caught up with it) and catches up.
+      // Resolves whether the replacement took over reporting a presence flag that has
+      // since changed.
       const handOff = async (): Promise<boolean> => {
         const old = attempt;
         const live = splice;
@@ -8416,16 +8418,20 @@ export async function startStreamPump(
             // No first frame: the replacement is dead, so reopen.
             if (first === null) return fallBack();
             const joined = first.position;
-            // Switch right after the old stream delivers the replacement's joining position,
-            // so the pump gets what one stream joining there delivers: the replacement's
-            // connect snapshot, then every later event. An old stream already past it can't.
-            const proven =
-              joined !== null &&
-              (await live.switchAt(joined, frames, HANDOFF_CATCHUP_TIMEOUT_MS, next.signal));
+            // Switch where the old stream stands once it has delivered the replacement's
+            // joining position in full (see `streamHandoff`).
+            const outcome =
+              joined === null
+                ? "unusable"
+                : await live.switchAt(joined, frames, HANDOFF_CATCHUP_TIMEOUT_MS, next.signal);
             if (old.signal.aborted) return;
-            if (!proven) {
-              // Unproven, but open: the replacement becomes the reconnect's stream, read
-              // from its first byte, so the full catch-up runs on it and nothing reopens.
+            // No position, or another topic's: both connections may carry events the pump
+            // can't tell apart, so reopen.
+            if (outcome === "unusable") return fallBack();
+            if (outcome === "behind") {
+              // The old stream never got there, so the replacement holds nothing it delivered:
+              // it becomes the reconnect's stream, read from its first byte, so the full
+              // catch-up runs on it and nothing reopens.
               carried = {
                 response: new Response(untouched, {
                   status: res.status,
@@ -8465,6 +8471,9 @@ export async function startStreamPump(
             void refreshUnsignalledState(id, set, get).catch((err: unknown) =>
               console.warn(`Session ${id}: refresh after a stream handoff failed`, err),
             );
+            // Past the joining position the replacement's snapshot was dropped. Its prompt to
+            // refetch the changed files is the one part a live stream may not repeat.
+            if (outcome === "past") scheduleWorkspaceFilesystemInvalidation(id);
             stalePresence = presenceIdle.idleNow() !== idle;
           } finally {
             clearTimeout(readyDeadline);

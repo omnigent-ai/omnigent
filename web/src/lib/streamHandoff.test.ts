@@ -177,7 +177,7 @@ describe("SpliceableSseBody", () => {
     // starts a frame it never finishes.
     old.push(frame("e", { n: 1 }, "t-1") + frame("e", { n: 2 }, "t-2") + "event: e\nid: t-3\n");
     expect(await readFrame(reader)).toBe(frame("e", { n: 1 }, "t-1"));
-    await expect(switched).resolves.toBe(true);
+    await expect(switched).resolves.toBe("at");
     sendJoinedStream(replacement, 1);
     // Everything after t-1 comes from the replacement, its connect snapshot first, as on a
     // stream that joined there; its replay at t-1 is dropped.
@@ -202,7 +202,7 @@ describe("SpliceableSseBody", () => {
     const { replacement, next } = await joinedAt(1);
     await expect(
       splice.switchAt({ token: "t", seq: 1 }, next, 5_000, new AbortController().signal),
-    ).resolves.toBe(true);
+    ).resolves.toBe("at");
     // The switch closed the old connection's body, so nothing more is read from it.
     expect(() => old.push(frame("e", { n: 2 }, "t-2"))).toThrow();
     sendJoinedStream(replacement, 1);
@@ -213,7 +213,56 @@ describe("SpliceableSseBody", () => {
     ]);
   });
 
-  it("stays on the old connection once it is past the joining position, on another topic, out of time or aborted", async () => {
+  it("switches where the old connection stands past the joining position, dropping the replacement's frames through there", async () => {
+    const old = pushable();
+    const splice = new SpliceableSseBody(new SseFrameReader(old.body));
+    const reader = splice.body.getReader();
+    old.push(frame("session.heartbeat", {}, "t-0"));
+    old.push(frame("e", { n: 1 }, "t-1"));
+    old.push(frame("e", { n: 2 }, "t-2"));
+    await readFrame(reader);
+    await readFrame(reader);
+    await readFrame(reader);
+    // The replacement joined at t-1; the old connection is already at t-2.
+    const { replacement, next } = await joinedAt(1);
+    await expect(
+      splice.switchAt({ token: "t", seq: 1 }, next, 5_000, new AbortController().signal),
+    ).resolves.toBe("past");
+    sendJoinedStream(replacement, 1);
+    // Its replay, its connect snapshot (which may predate t-2) and t-2 itself are dropped.
+    expect(await readRest(reader)).toEqual([frame("e", { n: 3 }, "t-3")]);
+    expect(splice.position).toEqual({ token: "t", seq: 3 });
+  });
+
+  it("waits for the old connection's frames at its own joining position before switching there", async () => {
+    const old = pushable();
+    const splice = new SpliceableSseBody(new SseFrameReader(old.body));
+    const reader = splice.body.getReader();
+    // Only the old connection's ready frame has arrived; its in-flight replay shares t-0.
+    old.push(frame("session.heartbeat", {}, "t-0"));
+    await readFrame(reader);
+    const { replacement, next } = await joinedAt(0);
+    const switched = splice.switchAt(
+      { token: "t", seq: 0 },
+      next,
+      5_000,
+      new AbortController().signal,
+    );
+    old.push(frame("response.created", { replay: "old" }, "t-0"));
+    expect(await readFrame(reader)).toBe(frame("response.created", { replay: "old" }, "t-0"));
+    // A later frame, its connect snapshot, completes t-0: then it switches.
+    old.push(frame("session.resource.created", { snapshot: "old" }));
+    expect(await readFrame(reader)).toBe(frame("session.resource.created", { snapshot: "old" }));
+    await expect(switched).resolves.toBe("at");
+    sendJoinedStream(replacement, 0);
+    expect(await readRest(reader)).toEqual([
+      frame("session.resource.created", { snapshot: true }),
+      frame("e", { n: 1 }, "t-1"),
+      frame("e", { n: 2 }, "t-2"),
+    ]);
+  });
+
+  it("stays on the old connection on another topic, short of the joining position or aborted", async () => {
     const old = pushable();
     const splice = new SpliceableSseBody(new SseFrameReader(old.body));
     const reader = splice.body.getReader();
@@ -223,19 +272,20 @@ describe("SpliceableSseBody", () => {
     await readFrame(reader);
     const unused = () => new SseFrameReader(pushable().body);
     const live = new AbortController().signal;
-    // Past it: a snapshot taken at t-0 could predate t-1, which the switch would drop.
-    expect(await splice.switchAt({ token: "t", seq: 0 }, unused(), 5_000, live)).toBe(false);
-    expect(await splice.switchAt({ token: "other", seq: 1 }, unused(), 5_000, live)).toBe(false);
-    expect(await splice.switchAt({ token: "t", seq: 9 }, unused(), 10, live)).toBe(false);
+    expect(await splice.switchAt({ token: "other", seq: 1 }, unused(), 5_000, live)).toBe(
+      "unusable",
+    );
+    // Never got there: it handed over nothing the replacement holds.
+    expect(await splice.switchAt({ token: "t", seq: 9 }, unused(), 10, live)).toBe("behind");
     const aborted = new AbortController();
     aborted.abort();
     expect(await splice.switchAt({ token: "t", seq: 1 }, unused(), 5_000, aborted.signal)).toBe(
-      false,
+      "unusable",
     );
     const later = new AbortController();
     const waiting = splice.switchAt({ token: "t", seq: 2 }, unused(), 5_000, later.signal);
     later.abort();
-    await expect(waiting).resolves.toBe(false);
+    await expect(waiting).resolves.toBe("unusable");
     // None of them switched, later either.
     old.push(frame("e", {}, "t-2"));
     expect(await readFrame(reader)).toBe(frame("e", {}, "t-2"));
@@ -246,7 +296,9 @@ describe("SpliceableSseBody", () => {
     const old = pushable();
     const splice = new SpliceableSseBody(new SseFrameReader(old.body));
     old.push(frame("session.heartbeat", {}, "t-0"));
+    old.push(frame("session.heartbeat", {}));
     const reader = splice.body.getReader();
+    await readFrame(reader);
     await readFrame(reader);
     const replacement = pushable();
     const next = new SseFrameReader(replacement.body);
@@ -256,7 +308,7 @@ describe("SpliceableSseBody", () => {
     const pending = reader.read();
     await expect(
       splice.switchAt({ token: "t", seq: 0 }, next, 5_000, new AbortController().signal),
-    ).resolves.toBe(true);
+    ).resolves.toBe("at");
     replacement.push(frame("e", { n: 1 }, "t-1"));
     const { value } = await pending;
     expect(new TextDecoder().decode(value)).toBe(frame("e", { n: 1 }, "t-1"));

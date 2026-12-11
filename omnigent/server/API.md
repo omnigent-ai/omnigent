@@ -1598,11 +1598,14 @@ their tokens match; a token lasts while the session has at least one
 open stream on that process. A client that opens a second stream while
 its first is still open, and whose first stream has delivered a position
 with the same token and a `seq` at least the second stream's joining
-`seq`, has missed nothing between them. The second stream's
-snapshot-on-connect can predate its later events, so a client moving onto
-it should do so right after the first stream delivers exactly the joining
-position, dropping the second stream's frames up to it. Clients that don't
-need this can ignore `id:`.
+`seq`, has missed nothing between them. A stream's first frame and its
+replay share its joining position, so a position is complete once a later
+frame follows. To move onto the second stream, switch right after the first
+delivers a complete position P at or past the second's joining position, and
+drop the second stream's frames up to P. If P is past the joining position,
+that includes the second stream's snapshot-on-connect, which can predate
+events the first stream delivered. Clients that don't need this can ignore
+`id:`.
 
 The stream stays open until the client disconnects or the conversation
 is closed; events flow in publish order. Multiple subscribers to the
