@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 import math
 import os
@@ -103,6 +104,11 @@ _WAKE_POST_RETRY_MAX_DELAY_S = 4.0
 # 4xx statuses that are transient and worth retrying (mirrors the forwarder's
 # classification): everything else in 4xx is a permanent client-side rejection.
 _WAKE_POST_TRANSIENT_4XX = frozenset({408, 409, 425, 429})
+
+# A wake is an automated caller, so it waits out a 429 for up to two minutes (contract
+# v1.1 gives automated callers 60-120 s): Retry-After as a floor, a jittered backoff,
+# and the same stable_id on every send, so a short limit never strands the parent.
+_WAKE_POST_RATE_LIMIT_BUDGET_S = 120.0
 
 
 @dataclasses.dataclass
@@ -1332,6 +1338,8 @@ async def _deliver_subagent_wake_post(
     retries transient failures up to :data:`_WAKE_POST_MAX_ATTEMPTS` with
     exponential backoff, because the wake is the sole delivery signal for
     the last child of a fan-out. Permanent 4xx rejections stop immediately.
+    A 429 is waited out first, for up to :data:`_WAKE_POST_RATE_LIMIT_BUDGET_S`,
+    and one that outlasts that wait fails without further retries.
 
     :param server_client: Omnigent HTTP client for the runner subprocess.
     :param parent_id: Parent session to wake, e.g. ``"conv_parent123"``.
@@ -1343,37 +1351,55 @@ async def _deliver_subagent_wake_post(
     :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
         failed (transport error, timeout, or non-2xx response).
     """
+    from omnigent.util.http_retry import wait_out_rate_limits
+
     stable_id = stable_id or uuid.uuid4().hex
     attribution_created_by = created_by
     for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
         try:
-            resp = await server_client.post(
-                f"/v1/sessions/{parent_id}/events",
-                json={
-                    "type": "message",
-                    "data": {
-                        "role": "user",
-                        "stable_id": stable_id,
-                        "content": [{"type": "input_text", "text": notice}],
+            # A 429 comes before the server parks the POST at an ASK gate, so
+            # re-sending the same stable_id can't raise a second approval card.
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.post,
+                    f"/v1/sessions/{parent_id}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "stable_id": stable_id,
+                            "content": [{"type": "input_text", "text": notice}],
+                        },
+                        **(
+                            {"created_by": attribution_created_by}
+                            if attribution_created_by is not None
+                            else {}
+                        ),
                     },
-                    **(
-                        {"created_by": attribution_created_by}
-                        if attribution_created_by is not None
-                        else {}
-                    ),
-                },
-                # The server gates this injected wake at the parent's REQUEST
-                # phase, which can PARK on a human ASK (e.g. session_cost_budget)
-                # for up to the deciding policy's ``ask_timeout`` (default one
-                # day). A 30s read budget severed that park after 30s → the
-                # TimeoutError below retried → each retry re-posted the notice
-                # and parked ANOTHER gate → duplicate approval cards, and the
-                # gate never cleanly blocked. Hold the read budget at one day so
-                # this POST waits for the real verdict (one held connection, one
-                # card); fast connect so an unreachable parent runner still
-                # fails out into the bounded retry below.
-                timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+                    # The server gates this injected wake at the parent's REQUEST
+                    # phase, which can PARK on a human ASK (e.g. session_cost_budget)
+                    # for up to the deciding policy's ``ask_timeout`` (default one
+                    # day). A 30s read budget severed that park after 30s → the
+                    # TimeoutError below retried → each retry re-posted the notice
+                    # and parked ANOTHER gate → duplicate approval cards, and the
+                    # gate never cleanly blocked. Hold the read budget at one day so
+                    # this POST waits for the real verdict (one held connection, one
+                    # card); fast connect so an unreachable parent runner still
+                    # fails out into the bounded retry below.
+                    timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+                ),
+                budget_s=_WAKE_POST_RATE_LIMIT_BUDGET_S,
             )
+            if resp.status_code == 429:
+                # Still rate limited after the whole wait: the bounded retries
+                # below are for 5xx and transport failures, not to stack on it.
+                _logger.debug(
+                    "Sub-agent wake POST for parent=%s still rate limited after %.0fs",
+                    parent_id,
+                    _WAKE_POST_RATE_LIMIT_BUDGET_S,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+                return False
             # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
             # failure — httpx does not raise on status by itself.
             resp.raise_for_status()
