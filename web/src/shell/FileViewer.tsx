@@ -1,4 +1,5 @@
 import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import { anchorStartIn } from "./commentAnchoring";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
 // Layout:
@@ -166,7 +167,7 @@ import { CommentsPanel, type ActiveSelection } from "./CommentsPanel";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { useScrollRestore } from "./useScrollRestore";
-import { isPdfAnchor } from "./pdfCommentHelpers";
+import { decodePdfAnchor, isPdfAnchor, pdfAnchorMatchesPage } from "./pdfCommentHelpers";
 
 // Load the editor on diff intent, in parallel with the file requests.
 const loadMonacoDiffViewer = () => import("./MonacoDiffViewer");
@@ -201,34 +202,36 @@ export function classifyAndRemapComments(
   comments: Comment[],
   fileContent: string,
   remapFormatted?: ((comment: Comment, content: string) => Comment) | null,
+  remapAddressed = false,
 ): { open: Comment[]; addressed: Comment[] } {
   const open: Comment[] = [];
   const addressed: Comment[] = [];
 
   for (const c of comments) {
-    if (c.status === "addressed") {
+    const bucket = c.status === "addressed" ? addressed : open;
+    if (c.status === "addressed" && !remapAddressed) {
       addressed.push(c);
       continue;
     }
     // Draft with no anchor — keep as-is.
     if (!c.anchor_content) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // PDF anchors store geometry in anchor_content; byte-offset remapping does
     // not apply to binary PDF content.
     if (isPdfAnchor(c.anchor_content)) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // File not yet loaded — keep at stored offsets rather than dropping.
     if (!fileContent) {
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     // Keep raw spans while loading; a failed import (null) uses legacy search.
     if (isFormattedMarkdownAnchor(c) && remapFormatted !== null) {
-      open.push(remapFormatted?.(c, fileContent) ?? c);
+      bucket.push(remapFormatted?.(c, fileContent) ?? c);
       continue;
     }
     // Search near the stored offset first to handle the common case of a
@@ -255,14 +258,14 @@ export function classifyAndRemapComments(
     const idx = nearbyIdx !== -1 ? nearbyIdx : fileContent.indexOf(c.anchor_content);
     if (idx === -1) {
       // Anchor not found anywhere — keep at stored offsets rather than dropping.
-      open.push(c);
+      bucket.push(c);
       continue;
     }
     if (idx !== c.start_index) {
       // Text moved — update offsets.
-      open.push({ ...c, start_index: idx, end_index: idx + c.anchor_content.length });
+      bucket.push({ ...c, start_index: idx, end_index: idx + c.anchor_content.length });
     } else {
-      open.push(c);
+      bucket.push(c);
     }
   }
 
@@ -695,6 +698,8 @@ function FileViewerBody({
   // Tracks the in-progress comment textarea body. Used by MarkdownCommentPlugin
   // to decide whether to preserve the pending mark when the user clicks away.
   const pendingBodyRef = useRef("");
+  const selectionRef = useRef(activeSelection);
+  selectionRef.current = activeSelection;
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
   const isEditorDirtyRef = useRef(false);
@@ -736,12 +741,12 @@ function FileViewerBody({
   const [tocOpen, setTocOpen] = useState(false);
   // Reset selection state whenever the file changes.
   useEffect(() => {
-    setActiveSelection(null);
+    if (!projectDocument) setActiveSelection(null);
     setViewedSelection(null);
     handleDirtyChange(false);
     setSaveStatus("idle");
     setTocOpen(false);
-  }, [path, handleDirtyChange]);
+  }, [path, handleDirtyChange, projectDocument]);
   // Reset comments initialization when the viewer transitions from closed to open,
   // so the panel state is derived from the freshly-opened file's comments.
   // When navigating via < > arrows (path changes while already open), the
@@ -888,7 +893,8 @@ function FileViewerBody({
     ((comment: Comment, content: string) => Comment) | null
   >();
   const needsMarkdownRemap = allComments.some(
-    (comment) => comment.status !== "addressed" && isFormattedMarkdownAnchor(comment),
+    (comment) =>
+      (comment.status !== "addressed" || projectDocument) && isFormattedMarkdownAnchor(comment),
   );
   useEffect(() => {
     if (!needsMarkdownRemap || remapFormatted !== undefined) return;
@@ -907,10 +913,254 @@ function FileViewerBody({
       cancelled = true;
     };
   }, [needsMarkdownRemap, remapFormatted]);
-  const { open: openComments, addressed: addressedComments } = useMemo(
-    () => classifyAndRemapComments(allComments, fileContent, remapFormatted),
-    [allComments, fileContent, remapFormatted],
+  const [projectAnchorMatch, setProjectAnchorMatch] = useState<{
+    content: string;
+    match: (comment: Comment) => boolean;
+    originalRangeMatches: (comment: Comment) => boolean;
+    remap: (comment: Comment) => Comment | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!projectDocument || detectLang(path) !== "markdown" || !fileQuery.data) return;
+    let cancelled = false;
+    const sourceAnchor = (comment: Comment): Comment | null => {
+      if (!comment.anchor_content || isFormattedMarkdownAnchor(comment)) return null;
+      const start = anchorStartIn(fileContent, comment.anchor_content, comment.start_index);
+      return start < 0
+        ? null
+        : {
+            ...comment,
+            start_index: start,
+            end_index: start + comment.anchor_content.length,
+          };
+    };
+    void Promise.all([
+      import("@tiptap/core"),
+      import("@tiptap/markdown"),
+      import("./markdownDocumentExtensions"),
+      import("./TipTapEditorHelpers"),
+      import("./tiptapMarkdownPatches"),
+    ])
+      .then(([core, markdown, extensions, helpers, patches]) => {
+        patches.installMarkdownParserPatch();
+        const configured = extensions.createMarkdownDocumentExtensions("", "");
+        const manager = new markdown.MarkdownManager({ extensions: configured });
+        const doc = core.getSchema(configured).nodeFromJSON(manager.parse(fileContent));
+        const remap = (comment: Comment) =>
+          sourceAnchor(comment) ??
+          (helpers.findPmRangeForComment(doc, comment, fileContent, manager)
+            ? helpers.remapMarkdownComment(doc, comment, fileContent, manager)
+            : null);
+        if (!cancelled)
+          setProjectAnchorMatch({
+            content: fileContent,
+            match: (comment) =>
+              helpers.findPmRangeForComment(doc, comment, fileContent, manager) !== null ||
+              sourceAnchor(comment) !== null,
+            remap,
+            originalRangeMatches: (comment) => {
+              const moved = remap(comment);
+              return (
+                moved?.start_index === comment.start_index && moved.end_index === comment.end_index
+              );
+            },
+          });
+      })
+      .catch(() => {
+        if (!cancelled)
+          setProjectAnchorMatch({
+            content: fileContent,
+            match: (comment) => sourceAnchor(comment) !== null,
+            originalRangeMatches: (comment) =>
+              fileContent.slice(comment.start_index, comment.end_index) === comment.anchor_content,
+            remap: sourceAnchor,
+          });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectDocument, path, fileQuery.data, fileContent]);
+  const markdownAnchorPending =
+    !!project && detectLang(path) === "markdown" && projectAnchorMatch?.content !== fileContent;
+  // Confirm cached byte changes before retiring geometry; a refetch alone is not a change.
+  const pdfBlob =
+    project && fileQuery.data?.content_type === "application/pdf" ? fileQuery.data.blob : undefined;
+  const [pdfTextPages, setPdfTextPages] = useState({
+    blob: pdfBlob,
+    pages: new Map<number, HTMLElement>(),
+  });
+  const handlePdfTextLayerReady = useCallback(
+    (page: number, element: HTMLElement) =>
+      setPdfTextPages((current) => ({
+        blob: pdfBlob,
+        pages: new Map(current.blob === pdfBlob ? current.pages : []).set(page, element),
+      })),
+    [pdfBlob],
   );
+  const [pdfAnchorVersion, setPdfAnchorVersion] = useState<{
+    blob: Blob;
+    bytes: Uint8Array;
+    generation: number;
+    currentIds: Set<string>;
+    selection: ActiveSelection | null;
+  } | null>(null);
+  const firstPdfBlobRef = useRef(pdfBlob);
+  if (!firstPdfBlobRef.current && pdfBlob) firstPdfBlobRef.current = pdfBlob;
+  const pdfAnchorVersionRef = useRef(pdfAnchorVersion);
+  pdfAnchorVersionRef.current = pdfAnchorVersion;
+  const pdfSelectionRef = useRef(activeSelection);
+  pdfSelectionRef.current = activeSelection;
+  useEffect(() => {
+    if (!pdfBlob) return;
+    let cancelled = false;
+    const previous = pdfAnchorVersionRef.current;
+    const captured = pdfSelectionRef.current;
+    const currentBytes = pdfBlob.arrayBuffer().then((buffer) => new Uint8Array(buffer));
+    const baselineBytes = previous
+      ? Promise.resolve(previous.bytes)
+      : firstPdfBlobRef.current === pdfBlob
+        ? currentBytes
+        : firstPdfBlobRef.current!.arrayBuffer().then((buffer) => new Uint8Array(buffer));
+    void Promise.all([currentBytes, baselineBytes]).then(([bytes, baseline]) => {
+      if (cancelled) return;
+      const changed =
+        baseline.length !== bytes.length || bytes.some((byte, index) => byte !== baseline[index]);
+      setPdfAnchorVersion((current) => ({
+        blob: pdfBlob,
+        bytes,
+        generation: (previous?.generation ?? 0) + (changed ? 1 : 0),
+        currentIds: changed ? new Set() : (current?.currentIds ?? new Set()),
+        selection: changed ? captured : (current?.selection ?? null),
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfBlob]);
+  const pdfAnchorPending = !!pdfBlob && pdfAnchorVersion?.blob !== pdfBlob;
+  const stalePdfSelection = pdfAnchorVersion?.selection;
+  const unanchoredIds = useMemo(
+    () =>
+      new Set(
+        project && fileQuery.data
+          ? allComments
+              .filter((comment) => {
+                if (!comment.anchor_content)
+                  return comment.start_index !== 0 || comment.end_index !== 0;
+                if (isPdfAnchor(comment.anchor_content)) {
+                  const anchor = decodePdfAnchor(comment.anchor_content);
+                  const page =
+                    pdfTextPages.blob === pdfBlob
+                      ? pdfTextPages.pages.get(anchor?.page ?? 0)
+                      : undefined;
+                  return (
+                    fileQuery.data.content_type !== "application/pdf" ||
+                    !anchor ||
+                    !page ||
+                    !pdfAnchorMatchesPage(anchor, page) ||
+                    pdfAnchorPending
+                  );
+                }
+                if (detectLang(path) === "markdown")
+                  return !markdownAnchorPending && !projectAnchorMatch?.match(comment);
+                return anchorStartIn(fileContent, comment.anchor_content, comment.start_index) < 0;
+              })
+              .map((comment) => comment.id)
+          : [],
+      ),
+    [
+      project,
+      fileQuery.data,
+      allComments,
+      fileContent,
+      path,
+      projectAnchorMatch,
+      markdownAnchorPending,
+      pdfAnchorPending,
+      pdfBlob,
+      pdfTextPages,
+    ],
+  );
+  const viewerSelection = useMemo(() => {
+    if (!projectDocument || !activeSelection) return activeSelection;
+    if (activeSelection.comment_id && unanchoredIds.has(activeSelection.comment_id)) return null;
+    if (!fileQuery.data || markdownAnchorPending) return null;
+    const anchor = activeSelection.anchor_content;
+    if (!anchor) return activeSelection;
+    if (isPdfAnchor(anchor))
+      return fileQuery.data.content_type !== "application/pdf" ||
+        !decodePdfAnchor(anchor) ||
+        pdfAnchorPending ||
+        activeSelection === stalePdfSelection
+        ? null
+        : activeSelection;
+    const comment: Comment = {
+      ...activeSelection,
+      id: "",
+      conversation_id: conversationId,
+      path,
+      body: "",
+      status: "draft",
+      created_at: 0,
+      updated_at: 0,
+      created_by: null,
+    };
+    if (detectLang(path) === "markdown") {
+      const moved = projectAnchorMatch?.remap(comment);
+      if (!moved) return null;
+      return moved.start_index === activeSelection.start_index &&
+        moved.end_index === activeSelection.end_index
+        ? activeSelection
+        : { ...activeSelection, start_index: moved.start_index, end_index: moved.end_index };
+    }
+    const start = anchorStartIn(fileContent, anchor, activeSelection.start_index);
+    if (start < 0) return null;
+    return start === activeSelection.start_index
+      ? activeSelection
+      : { ...activeSelection, start_index: start, end_index: start + anchor.length };
+  }, [
+    projectDocument,
+    activeSelection,
+    fileQuery.data,
+    markdownAnchorPending,
+    unanchoredIds,
+    stalePdfSelection,
+    pdfAnchorPending,
+    conversationId,
+    path,
+    projectAnchorMatch,
+    fileContent,
+  ]);
+  const draftAnchorStale = !!(
+    project &&
+    activeSelection?.anchor_content &&
+    fileQuery.data &&
+    !markdownAnchorPending &&
+    !viewerSelection
+  );
+  const { open: openComments, addressed: addressedComments } = useMemo(
+    () =>
+      classifyAndRemapComments(
+        allComments.filter((c) => !unanchoredIds.has(c.id)),
+        fileContent,
+        remapFormatted,
+        projectDocument,
+      ),
+    [allComments, fileContent, remapFormatted, unanchoredIds, projectDocument],
+  );
+  const documentSelection = useMemo(() => {
+    if (!viewedSelection) return viewerSelection;
+    const comment = [...openComments, ...addressedComments].find(
+      (candidate) => candidate.id === viewedSelection.comment_id,
+    );
+    return comment
+      ? {
+          ...viewedSelection,
+          start_index: comment.start_index,
+          end_index: comment.end_index,
+          anchor_content: comment.anchor_content ?? "",
+        }
+      : null;
+  }, [viewedSelection, viewerSelection, openComments, addressedComments]);
   // Address All sends Files drafts across paths; this file's own query supplies its drafts.
   // Until both lists load, a send would silently skip the unloaded list's drafts.
   const { ids: addressableCommentIds, fileCount: addressableFileCount } = useMemo(() => {
@@ -926,33 +1176,46 @@ function FileViewerBody({
     return { ids: [...ids], fileCount: paths.size };
   }, [openComments, commentsQuery.data, sessionCommentsQuery.data, path]);
 
-  const handleSetActiveSelection = (
-    selection: ActiveSelection | null,
-    explicitSelection = false,
-  ) => {
-    // Comment navigation supersedes a citation, including clicks outside the editor.
-    if (selection && filePosition) stopFilePosition(filePosition);
-    let nextSelection = selection;
-    if (selection && selection.comment_id == null) {
-      const comment = openComments.find(
-        (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
-      );
-      if (comment) nextSelection = { ...selection, comment_id: comment.id };
-    }
-    if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
-    if (
-      project &&
-      !explicitSelection &&
-      pendingBodyRef.current &&
-      (nextSelection === null || nextSelection.comment_id)
-    )
-      nextSelection = activeSelection;
-    setActiveSelection(nextSelection);
-    if (selection !== null) {
-      commentsInitializedRef.current = true;
-      setCommentsOpen(true);
-    }
-  };
+  // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
+  const [dismissedPosition, setDismissedPosition] = useState<FilePosition>();
+  const [appliedNavigation, setAppliedNavigation] = useState({ conversationId, path, position });
+  const lastNavigationRef = useRef(appliedNavigation);
+  const appliedPosition =
+    appliedNavigation.conversationId === conversationId && appliedNavigation.path === path
+      ? appliedNavigation.position
+      : undefined;
+  const filePosition =
+    appliedPosition !== dismissedPosition && !isFilePositionDismissed(appliedPosition)
+      ? appliedPosition
+      : undefined;
+  const handleSetActiveSelection = useCallback(
+    (selection: ActiveSelection | null, explicitSelection = false) => {
+      // Comment navigation supersedes a citation, including clicks outside the editor.
+      if (selection && filePosition) stopFilePosition(filePosition);
+      let nextSelection = selection;
+      if (selection && selection.comment_id == null) {
+        const comment = openComments.find(
+          (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
+        );
+        if (comment) nextSelection = { ...selection, comment_id: comment.id };
+      }
+      if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
+      // Reading another comment must not move an unsent draft's anchor.
+      if (
+        project &&
+        !explicitSelection &&
+        pendingBodyRef.current &&
+        (nextSelection === null || nextSelection.comment_id)
+      )
+        nextSelection = selectionRef.current;
+      setActiveSelection(nextSelection);
+      if (selection !== null) {
+        commentsInitializedRef.current = true;
+        setCommentsOpen(true);
+      }
+    },
+    [filePosition, openComments, project],
+  );
 
   // Apply the linked comment (from ?comment= URL param) once per lifecycle.
   // Waits for fileQuery.data so classifyAndRemapComments has run with real content,
@@ -1257,22 +1520,10 @@ function FileViewerBody({
     lang,
     largeMarkdown: markdownSourceFallback ?? false,
     largeMarkdownVisitMode,
-    deepLinkedComment: deepLinkBiasPath === path,
+    deepLinkedComment: deepLinkBiasPath === path && (!projectDocument || lang !== "markdown"),
     previewHidesComments: previewHidesComments(path),
     preference: previewableViewMode,
   });
-  // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
-  const [dismissedPosition, setDismissedPosition] = useState<FilePosition>();
-  const [appliedNavigation, setAppliedNavigation] = useState({ conversationId, path, position });
-  const lastNavigationRef = useRef(appliedNavigation);
-  const appliedPosition =
-    appliedNavigation.conversationId === conversationId && appliedNavigation.path === path
-      ? appliedNavigation.position
-      : undefined;
-  const filePosition =
-    appliedPosition !== dismissedPosition && !isFilePositionDismissed(appliedPosition)
-      ? appliedPosition
-      : undefined;
   // Citations preserve diff mode; previewable files need source to expose line numbers.
   const viewMode: "editor" | "preview" | "source" | "diff" =
     project && !isPdf && !isImage && !isVideo
@@ -2409,7 +2660,7 @@ function FileViewerBody({
                         wrapLines={wrapLines}
                         conversationId={conversationId}
                         comments={openComments}
-                        activeSelection={viewedSelection ?? activeSelection}
+                        activeSelection={documentSelection}
                         onSetActiveSelection={handleSetActiveSelection}
                         pendingBodyRef={pendingBodyRef}
                         attachToAgent={attachToAgent}
@@ -2424,6 +2675,7 @@ function FileViewerBody({
               ) : (
                 (!isEditorDirty && projectFallback) || (
                   <CodeViewer
+                    onPdfTextLayerReady={project ? handlePdfTextLayerReady : undefined}
                     position={filePosition}
                     conversationId={conversationId}
                     path={path}
@@ -2432,7 +2684,7 @@ function FileViewerBody({
                     onSaveStatusChange={setSaveStatus}
                     comments={openComments}
                     addressedComments={addressedComments}
-                    activeSelection={viewedSelection ?? activeSelection}
+                    activeSelection={documentSelection}
                     onSetActiveSelection={handleSetActiveSelection}
                     pendingBodyRef={pendingBodyRef}
                     panelOpen={open}
@@ -2458,18 +2710,42 @@ function FileViewerBody({
             <p role="alert">{projectDownloadError.message}</p>
           )}
           {project && projectCommentError && <p role="alert">{projectCommentError.message}</p>}
+          {draftAnchorStale && (
+            <p role="status" className="p-2 text-muted-foreground">
+              Draft is unanchored: the selected text is no longer available. Your comment text is
+              kept.
+            </p>
+          )}
           {(commentsOpen || projectDocument) && !projectReadDenied && (
             <CommentsPanel
               hidden={!commentsOpen}
-              comments={openComments}
-              addressedComments={addressedComments}
+              comments={
+                project
+                  ? [
+                      ...openComments,
+                      ...allComments.filter((c) => c.status === "draft" && unanchoredIds.has(c.id)),
+                    ]
+                  : openComments
+              }
+              addressedComments={
+                project
+                  ? [
+                      ...addressedComments,
+                      ...allComments.filter(
+                        (c) => c.status === "addressed" && unanchoredIds.has(c.id),
+                      ),
+                    ]
+                  : addressedComments
+              }
               projectOptions={
                 project
                   ? {
                       level: project.level,
                       selectionTooLong: (activeSelection?.anchor_content.length ?? 0) > 2000,
+                      selectionUnavailable: activeSelection !== null && viewerSelection === null,
                       paging: commentsQuery.projectPaging,
                       onClearSelection: () => handleSetActiveSelection(null, true),
+                      unanchoredIds,
                       onReply: (comment) =>
                         handleSetActiveSelection(
                           {
@@ -2497,16 +2773,38 @@ function FileViewerBody({
               onCopyCommentLink={project ? undefined : copyCommentLink}
               onAddComment={(body) => {
                 if (project) {
-                  if ((activeSelection?.anchor_content.length ?? 0) > 2000)
+                  if (activeSelection !== null && viewerSelection === null)
                     return Promise.resolve(false);
+                  const selection = viewerSelection;
+                  if ((selection?.anchor_content.length ?? 0) > 2000) return Promise.resolve(false);
+                  const submittedPdfGeneration = pdfAnchorPending
+                    ? undefined
+                    : pdfAnchorVersion?.generation;
                   return writeProjectComment(() =>
-                    addComment.mutateAsync({
-                      path,
-                      body,
-                      start_index: activeSelection?.start_index ?? 0,
-                      end_index: activeSelection?.end_index ?? 0,
-                      anchor_content: activeSelection?.anchor_content || null,
-                    }),
+                    addComment
+                      .mutateAsync({
+                        path,
+                        body,
+                        start_index: selection?.start_index ?? 0,
+                        end_index: selection?.end_index ?? 0,
+                        anchor_content: selection?.anchor_content || null,
+                      })
+                      .then((created) => {
+                        if (
+                          selection &&
+                          isPdfAnchor(selection.anchor_content) &&
+                          submittedPdfGeneration !== undefined
+                        )
+                          setPdfAnchorVersion((current) =>
+                            current?.generation === submittedPdfGeneration
+                              ? {
+                                  ...current,
+                                  currentIds: new Set([...current.currentIds, created.id]),
+                                }
+                              : current,
+                          );
+                        return true;
+                      }),
                   ).then((saved) => {
                     if (saved)
                       setActiveSelection((current) =>
@@ -2536,9 +2834,14 @@ function FileViewerBody({
                 sender.mutate({ comment_ids: addressableCommentIds });
               }}
               onClickComment={(comment) => {
+                if (unanchoredIds.has(comment.id)) return;
+                if (project && detectLang(path) === "markdown") {
+                  setPreviewableViewMode("source");
+                  setLargeMarkdownMode({ conversationId, path, mode: "source" });
+                }
                 // A data table or chart can't show comment anchors, so picking a comment
                 // opens Source as a ?comment= link does; the toggle still reaches the preview.
-                if (previewHidesComments(path)) setDeepLinkBiasPath(path);
+                if (project || previewHidesComments(path)) setDeepLinkBiasPath(path);
                 handleSetActiveSelection({
                   start_index: comment.start_index,
                   end_index: comment.end_index,

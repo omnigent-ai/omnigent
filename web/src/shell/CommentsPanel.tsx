@@ -39,7 +39,7 @@ export interface CommentsPanelProps {
   projectOptions?: {
     level: number;
     selectionTooLong: boolean;
-    selectionUnavailable?: boolean;
+    selectionUnavailable: boolean;
     paging?: {
       hasMore: boolean;
       loading: boolean;
@@ -47,7 +47,7 @@ export interface CommentsPanelProps {
       retry: () => void;
       load: () => void;
     };
-    unanchoredIds?: ReadonlySet<string>;
+    unanchoredIds: ReadonlySet<string>;
     onStatus: (comment: Comment) => void;
     onReply: (comment: Comment) => void;
     onClearSelection: () => void;
@@ -532,7 +532,7 @@ export function CommentsPanel({
                     }
                     onEdit={canModify(c) ? (newBody) => onEditComment(c.id, newBody) : undefined}
                     onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
-                    unanchored={projectOptions?.unanchoredIds?.has(c.id)}
+                    unanchored={projectOptions?.unanchoredIds.has(c.id)}
                     onStatus={
                       projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
                     }
@@ -570,7 +570,7 @@ export function CommentsPanel({
                       : undefined
                   }
                   onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
-                  unanchored={projectOptions?.unanchoredIds?.has(c.id)}
+                  unanchored={projectOptions?.unanchoredIds.has(c.id)}
                   onStatus={
                     projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
                   }

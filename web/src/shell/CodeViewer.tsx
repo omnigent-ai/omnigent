@@ -592,6 +592,7 @@ export interface CodeViewerProps {
   conversationId: string;
   path: string;
   fileQuery: ReturnType<typeof useFileContent>;
+  onPdfTextLayerReady?: (page: number, element: HTMLElement) => void;
   comments: Comment[];
   /** Addressed comments are available for temporarily revealing a selected anchor. */
   addressedComments?: Comment[];
@@ -671,6 +672,7 @@ function SessionCodeViewer(props: CodeViewerProps) {
 
 function CodeViewerBody({
   canEdit,
+  onPdfTextLayerReady,
   position,
   conversationId,
   path,
@@ -1011,7 +1013,7 @@ function CodeViewerBody({
     };
     container.addEventListener("mouseup", handleMouseUp);
     return () => container.removeEventListener("mouseup", handleMouseUp);
-  }, [rawLines]);
+  }, [rawLines, viewMode]);
 
   // Dismiss the floating buttons on any mousedown outside of them, or on any
   // scroll. Both the "Add comment" and "Attach to agent" buttons must be
@@ -1133,6 +1135,7 @@ function CodeViewerBody({
           <ProjectPdfViewer
             data={projectPdf}
             selectionActionContainer={projectFile?.portalContainer}
+            onTextLayerReady={onPdfTextLayerReady}
             canComment={canEdit}
             comments={previewComments}
             activeSelection={activeSelection}
