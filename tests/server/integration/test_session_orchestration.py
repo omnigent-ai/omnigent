@@ -4905,3 +4905,70 @@ async def test_explicit_host_defaults_to_caller_host_and_lists_owned_hosts_on_er
     assert created_conv.workspace == "/repos/review"
     assert any(isinstance(f, HostCreateWorktreeFrame) for f in frames)
     assert any(isinstance(f, HostLaunchRunnerFrame) for f in frames)
+
+    # 4. A full leading window of excluded managed sandboxes returns an empty resumable page
+    #    with next_cursor (never falsely reported as exhausted), and malformed cursors return 400.
+    auth_app.state.sibling_session_destinations = lambda: SiblingSessionDestinations.ANY_HOST
+    for index in range(50):
+        host_store.register_managed_host(
+            host_id=uuid4().hex,
+            name=f"aaa-managed-{index:02d}",
+            user_id="alice",
+            token=f"sandbox-tok-{index}",
+            provider="modal",
+            sandbox_id=f"sb-lead-{index}",
+            token_expires_at=now_epoch() + 600,
+        )
+    before_paging = {s.id for s in store.list_conversations().data}
+    empty_page = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "agent_id": source["agent_id"],
+                    "placement": "host",
+                    "host_id": "unknown-host",
+                    "workspace": "/repos/example",
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert empty_page["hosts"] == []
+    assert empty_page.get("next_cursor")
+    assert "no eligible owned hosts in this page" in empty_page["error"]
+    assert "no owned hosts are registered" not in empty_page["error"]
+
+    second_page = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "agent_id": source["agent_id"],
+                    "placement": "host",
+                    "host_id": "unknown-host",
+                    "host_cursor": empty_page["next_cursor"],
+                    "workspace": "/repos/example",
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert second_page["hosts"] == expected_hosts
+    assert "next_cursor" not in second_page
+
+    bad_cursor_resp = await auth_client.post(
+        "/v1/sessions/orchestrated/host",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={
+            "agent_id": source["agent_id"],
+            "host_id": "unknown-host",
+            "host_cursor": "not-a-valid-cursor",
+            "workspace": "/repos/example",
+        },
+    )
+    assert bad_cursor_resp.status_code == 400
+    assert "Invalid host_cursor" in bad_cursor_resp.text
+    assert {s.id for s in store.list_conversations().data} == before_paging

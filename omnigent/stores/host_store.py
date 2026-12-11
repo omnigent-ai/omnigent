@@ -11,6 +11,7 @@ connection state is tracked separately in the in-memory
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -46,6 +47,7 @@ from omnigent.db.utils import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 # A host is considered live only if its row was touched (connect or
 # heartbeat) within this window. The host tunnel's ping loop writes a
@@ -60,6 +62,51 @@ HOST_LIVENESS_TTL_S = 90
 
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
+_HOST_CURSOR_MAX_CHARS = 512
+_HOST_NAME_MAX_CHARS = 64
+
+
+def encode_owned_host_cursor(name: str, host_id: str) -> str:
+    """Encode an opaque keyset cursor for ``uq_hosts_workspace_user_id_name``.
+
+    :param name: Host ``name`` from the last examined row.
+    :param host_id: Host ``host_id`` from the last examined row.
+    :returns: Base64url-encoded JSON cursor string.
+    """
+    payload = json.dumps(
+        {"name": name, "id": uuid_to_bytes(host_id).hex()},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii")
+
+
+def decode_owned_host_cursor(cursor: str) -> tuple[str, str]:
+    """Decode and validate a cursor minted by :func:`encode_owned_host_cursor`.
+
+    :param cursor: Opaque pagination cursor from a prior page.
+    :returns: ``(name, host_id)`` keyset tuple to resume strictly after.
+    :raises ValueError: If *cursor* is malformed, oversized, or invalid.
+    """
+    if not isinstance(cursor, str) or not cursor or len(cursor) > _HOST_CURSOR_MAX_CHARS:
+        raise ValueError("Invalid host_cursor")
+    try:
+        raw = base64.b64decode(cursor, altchars=b"-_", validate=True).decode("utf-8")
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("Invalid host_cursor") from exc
+    if not isinstance(parsed, dict) or set(parsed) != {"name", "id"}:
+        raise ValueError("Invalid host_cursor")
+    name = parsed.get("name")
+    raw_id = parsed.get("id")
+    if not isinstance(name, str) or not 1 <= len(name) <= _HOST_NAME_MAX_CHARS:
+        raise ValueError("Invalid host_cursor")
+    if not isinstance(raw_id, str):
+        raise ValueError("Invalid host_cursor")
+    try:
+        host_id = uuid_to_bytes(raw_id).hex()
+    except InvalidUuidError as exc:
+        raise ValueError("Invalid host_cursor") from exc
+    return name, host_id
 
 
 class _HostOwnershipError(IntegrityError):
@@ -925,21 +972,29 @@ class HostStore:
         self,
         user_id: str,
         *,
+        cursor: str | None = None,
         limit: int = 50,
-    ) -> list[Host]:
-        """Return a bounded list of active, non-sandbox hosts owned by *user_id*.
+    ) -> tuple[list[Host], str | None]:
+        """Return one bounded page of active, non-sandbox hosts owned by *user_id*.
 
-        Traverses ``uq_hosts_workspace_user_id_name`` in ascending ``name`` order
-        with an explicit ``LIMIT`` and no unindexed residual predicates so scanned
-        rows stay ``O(limit)``. Deleted tombstones and server-managed sandbox rows
-        are filtered in Python from that bounded slice.
+        Traverses ``uq_hosts_workspace_user_id_name`` in ascending
+        ``(name, host_id)`` order with ``LIMIT limit + 1`` and no unindexed
+        residual predicates so scanned rows stay ``O(limit)``. Deleted
+        tombstones and server-managed sandbox rows are filtered in Python from
+        the examined window. ``next_cursor`` is computed from the last examined
+        row (even when filtered out) whenever more rows remain, keeping empty
+        filtered pages resumable.
 
         :param user_id: Owner user ID, e.g. ``"alice@example.com"``.
+        :param cursor: Opaque cursor from a previous page's ``next_cursor``.
         :param limit: Maximum host rows examined, e.g. ``50``.
-        :returns: Active external :class:`Host` records from that bounded window.
+        :returns: ``(hosts, next_cursor)`` where ``next_cursor`` is ``None`` on
+            exhaustion.
+        :raises ValueError: If *limit* is not positive or *cursor* is malformed.
         """
-        if limit <= 0:
+        if isinstance(limit, bool) or limit <= 0:
             raise ValueError("limit must be positive")
+        after = decode_owned_host_cursor(cursor) if cursor is not None else None
         with self._session("list_owned_external_hosts") as session:
             stmt = (
                 select(SqlHost)
@@ -948,15 +1003,30 @@ class HostStore:
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.user_id == user_id,
                 )
-                .order_by(SqlHost.name.asc())
-                .limit(limit)
+                .order_by(SqlHost.name.asc(), SqlHost.host_id.asc())
+                .limit(limit + 1)
             )
-            rows = session.execute(stmt).scalars().all()
-            return [
-                _row_to_host(row)
-                for row in rows
-                if row.deleted_at is None and row.sandbox_provider is None
-            ]
+            if after is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlHost.name, SqlHost.host_id),
+                        after,
+                    )
+                )
+            raw_rows = list(session.execute(stmt).scalars().all())
+        examined = raw_rows[:limit]
+        next_cursor = (
+            encode_owned_host_cursor(examined[-1].name, examined[-1].host_id)
+            if len(raw_rows) > limit and examined
+            else None
+        )
+        hosts = [
+            _row_to_host(row)
+            for row in examined
+            if row.deleted_at is None and row.sandbox_provider is None
+        ]
+        return hosts, next_cursor
 
     def list_current_managed_sandbox_hosts_page(
         self,

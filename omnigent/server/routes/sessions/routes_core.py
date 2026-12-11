@@ -339,7 +339,12 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.host_store import Host, HostStore, host_is_live
+from omnigent.stores.host_store import (
+    Host,
+    HostStore,
+    decode_owned_host_cursor,
+    host_is_live,
+)
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.session_pull_request_store import SessionSummary
@@ -421,12 +426,18 @@ def _resolve_owned_explicit_host(
 def _owned_host_summaries(
     host_store: HostStore | None,
     user_id: str | None,
-) -> list[dict[str, Any]]:
-    """Return a bounded summary of non-sandbox hosts owned by *user_id*."""
+    *,
+    cursor: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Return one bounded page of non-sandbox hosts owned by *user_id* and its cursor."""
     if host_store is None:
-        return []
+        return [], None
     owner_id = user_id if user_id is not None else RESERVED_USER_LOCAL
-    hosts = host_store.list_owned_external_hosts(owner_id, limit=_EXPLICIT_HOST_LIST_LIMIT)
+    hosts, next_cursor = host_store.list_owned_external_hosts(
+        owner_id,
+        cursor=cursor,
+        limit=_EXPLICIT_HOST_LIST_LIMIT,
+    )
     now = now_epoch()
     summaries = [
         {
@@ -438,24 +449,38 @@ def _owned_host_summaries(
         for host in hosts
     ]
     summaries.sort(key=lambda item: (not item["online"], item["name"]))
-    return summaries
+    return summaries, next_cursor
 
 
 def _host_selection_error(
     host_store: HostStore | None,
     user_id: str | None,
     *,
+    cursor: str | None = None,
     missing_for_hostless: bool,
     unknown_host_id: str | None = None,
 ) -> HostSelectionError:
-    """Build a :class:`HostSelectionError` carrying the caller's owned hosts."""
-    owned_hosts = _owned_host_summaries(host_store, user_id)
-    suffix = "choose one of your owned hosts" if owned_hosts else "no owned hosts are registered"
+    """Build a :class:`HostSelectionError` carrying a resumable page of owned hosts."""
+    owned_hosts, next_cursor = _owned_host_summaries(host_store, user_id, cursor=cursor)
+    if owned_hosts and next_cursor is not None:
+        suffix = (
+            f"choose one of your owned hosts or retry with host_cursor={next_cursor!r} "
+            "to inspect more hosts"
+        )
+    elif owned_hosts:
+        suffix = "choose one of your owned hosts"
+    elif next_cursor is not None:
+        suffix = (
+            f"no eligible owned hosts in this page; retry with host_cursor={next_cursor!r} "
+            "to inspect more hosts"
+        )
+    else:
+        suffix = "no owned hosts are registered"
     if missing_for_hostless:
         message = f"host_id is required when the calling session has no host; {suffix}"
     else:
         message = f"Unknown host_id {unknown_host_id!r}; {suffix}"
-    return HostSelectionError(message, hosts=owned_hosts)
+    return HostSelectionError(message, hosts=owned_hosts, next_cursor=next_cursor)
 
 
 # Wider re-reads one session-list page may spend making room for dropped side
@@ -2085,6 +2110,16 @@ def register_core_routes(
                 "Explicit host placement requires workspace on an external host",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if body.host_cursor is not None:
+            if not explicit_host:
+                raise OmnigentError(
+                    "host_cursor is only supported for explicit host placement",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            try:
+                decode_owned_host_cursor(body.host_cursor)
+            except ValueError as exc:
+                raise OmnigentError("Invalid host_cursor", code=ErrorCode.INVALID_INPUT) from exc
         orchestration_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
         source = None
         if orchestration_source is not None:
@@ -2167,6 +2202,7 @@ def register_core_routes(
                             _host_selection_error,
                             host_store,
                             user_id,
+                            cursor=body.host_cursor,
                             missing_for_hostless=host_id_omitted,
                             unknown_host_id=destination_host,
                         )
@@ -2182,6 +2218,7 @@ def register_core_routes(
                                 _host_selection_error,
                                 host_store,
                                 user_id,
+                                cursor=body.host_cursor,
                                 missing_for_hostless=False,
                                 unknown_host_id=destination_host,
                             )

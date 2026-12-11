@@ -997,7 +997,8 @@ class SysSessionCreateTool(Tool):
             "on the caller's host/workspace; placement='host' uses your chosen host_id "
             "(defaulting to your own host when omitted) and absolute workspace, optionally "
             "creating a git worktree. If host_id is omitted without a current host or is "
-            "unknown, the error lists your owned hosts. "
+            "unknown, the error lists a page of your owned hosts (with next_cursor when "
+            "more rows remain; retry with host_cursor to continue). "
             "placement='managed' creates one on a new sandbox "
             "using the server's configured default provider. These sessions are grouped as "
             "nested agents when enabled on the server; otherwise they appear at the top level. "
@@ -1054,6 +1055,13 @@ class SysSessionCreateTool(Tool):
                             "description": (
                                 "Owned host ID for placement='host'; defaults to the caller's "
                                 "own host when omitted."
+                            ),
+                        },
+                        "host_cursor": {
+                            "type": "string",
+                            "description": (
+                                "Opaque next_cursor from a prior placement='host' host-selection "
+                                "error to inspect the next page of owned hosts."
                             ),
                         },
                         "workspace": {

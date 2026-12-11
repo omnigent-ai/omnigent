@@ -2737,7 +2737,7 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
 
 
 def test_list_owned_external_hosts_bounds_scan_and_filters_sandboxes(db_uri):
-    """Explicit-host discovery scans O(limit) rows by name and excludes sandboxes/other users."""
+    """Explicit-host discovery paginates O(limit) rows across filtered windows."""
     from tests._helpers.statements import recorded_statements
 
     store = HostStore(db_uri)
@@ -2759,7 +2759,7 @@ def test_list_owned_external_hosts_bounds_scan_and_filters_sandboxes(db_uri):
     store.upsert_on_connect(h_beta, "beta-linux", "alice")
     store.register_managed_host(
         host_id=h_managed,
-        name="managed-0001",
+        name="00-managed-0001",
         user_id="alice",
         token="tok-1",
         provider="modal",
@@ -2768,7 +2768,7 @@ def test_list_owned_external_hosts_bounds_scan_and_filters_sandboxes(db_uri):
     )
     store.register_managed_host(
         host_id=h_deleted,
-        name="managed-0002",
+        name="01-deleted-0002",
         user_id="alice",
         token="tok-2",
         provider="modal",
@@ -2780,14 +2780,18 @@ def test_list_owned_external_hosts_bounds_scan_and_filters_sandboxes(db_uri):
 
     with pytest.raises(ValueError, match="limit must be positive"):
         store.list_owned_external_hosts("alice", limit=0)
+    for bad_cursor in ("", "not-base64!", "e30=", "eyJuYW1lIjoiYSIsImlkIjoibm90LWEtdXVpZCJ9"):
+        with pytest.raises(ValueError, match="Invalid host_cursor"):
+            store.list_owned_external_hosts("alice", cursor=bad_cursor, limit=10)
 
     with recorded_statements(engines=[store._engine]) as statements:
-        listed = store.list_owned_external_hosts("alice", limit=50)
+        listed, exhausted = store.list_owned_external_hosts("alice", limit=50)
     assert [(h.host_id, h.name) for h in listed] == [
         (h_alpha, "alpha-mac"),
         (h_beta, "beta-linux"),
         (h_zeta, "zeta-box"),
     ]
+    assert exhausted is None
     assert listed[0].configured_harnesses == {"claude-sdk": True, "codex": "needs-auth"}
     assert all(h.user_id == "alice" and h.sandbox_provider is None for h in listed)
 
@@ -2795,13 +2799,33 @@ def test_list_owned_external_hosts_bounds_scan_and_filters_sandboxes(db_uri):
     assert len(selects) == 1
     normalized = selects[0].replace('"', "").replace("`", "")
     where_tail = normalized.split("WHERE", 1)[1]
-    assert "ORDER BY hosts.name ASC" in where_tail
+    assert "ORDER BY hosts.name ASC, hosts.host_id ASC" in where_tail
     assert "LIMIT" in where_tail
     assert "sandbox_provider" not in where_tail
     assert "deleted_at" not in where_tail
 
-    bounded = store.list_owned_external_hosts("alice", limit=2)
-    assert [(h.host_id, h.name) for h in bounded] == [
+    # Full leading window of excluded rows returns an empty page that stays resumable.
+    page1, cursor1 = store.list_owned_external_hosts("alice", limit=2)
+    assert page1 == []
+    assert cursor1 is not None
+
+    with recorded_statements(engines=[store._engine]) as resumed_statements:
+        page2, cursor2 = store.list_owned_external_hosts("alice", cursor=cursor1, limit=2)
+    assert [(h.host_id, h.name) for h in page2] == [
         (h_alpha, "alpha-mac"),
         (h_beta, "beta-linux"),
     ]
+    assert cursor2 is not None
+    resumed_selects = [
+        s for s in resumed_statements if "FROM hosts" in s.replace('"', "").replace("`", "")
+    ]
+    assert len(resumed_selects) == 1
+    resumed_tail = resumed_selects[0].replace('"', "").replace("`", "").split("WHERE", 1)[1]
+    assert "ORDER BY hosts.name ASC, hosts.host_id ASC" in resumed_tail
+    assert "LIMIT" in resumed_tail
+    assert "sandbox_provider" not in resumed_tail
+    assert "deleted_at" not in resumed_tail
+
+    page3, cursor3 = store.list_owned_external_hosts("alice", cursor=cursor2, limit=2)
+    assert [(h.host_id, h.name) for h in page3] == [(h_zeta, "zeta-box")]
+    assert cursor3 is None

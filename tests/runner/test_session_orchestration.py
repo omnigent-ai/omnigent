@@ -1539,7 +1539,6 @@ async def test_explicit_host_create_preserves_worktree_and_project(
     "arguments",
     [
         {"placement": "host"},
-        {"placement": "host", "host_id": "   ", "workspace": "/repo"},
         {"placement": "same_host", "host_id": "host"},
         {"workspace": "/repo"},
         {"placement": "host", "host_id": "host", "workspace": "/repo", "git": {}},
@@ -1908,16 +1907,20 @@ async def test_pr_link_tool_answers_with_a_short_summary(answer: dict[str, objec
 
 @pytest.mark.asyncio
 async def test_host_create_omitted_host_defaults_and_surfaces_host_selection_errors():
-    """Omitting host_id on placement='host' sends no host override, and host errors keep hosts."""
+    """Omitting host_id negotiates capability, forwards host_cursor, and preserves host errors."""
     from omnigent.session_host import get_session_host, set_session_host
     from omnigent.tools.builtins.spawn import SysSessionCreateTool
 
     schema = SysSessionCreateTool().get_schema()["function"]
     assert "default" in schema["parameters"]["properties"]["host_id"]["description"].lower()
+    assert "host_cursor" in schema["parameters"]["properties"]
 
     requests: list[httpx.Request] = []
     resolved_host = uuid4().hex
+    explicit_host = uuid4().hex
     created_session = uuid4().hex
+    legacy_session = uuid4().hex
+    page_cursor = "eyJuYW1lIjoiYWEiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIn0="
     owned_hosts = [
         {
             "id": resolved_host,
@@ -1933,26 +1936,37 @@ async def test_host_create_omitted_host_defaults_and_surfaces_host_selection_err
         },
     ]
 
+    info_payload: dict[str, object] = {
+        "scripted_sessions": True,
+        "scripted_sessions_default_host": True,
+    }
     mode = "ok"
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if request.url.path == "/v1/info":
-            return httpx.Response(200, json={"scripted_sessions": True})
+            return httpx.Response(200, json=info_payload)
         if mode == "ok":
             return httpx.Response(201, json={"id": created_session, "host_id": resolved_host})
+        if mode == "legacy_ok":
+            return httpx.Response(201, json={"id": legacy_session, "host_id": explicit_host})
         return httpx.Response(
             400,
             json={
                 "error": {
                     "code": "invalid_input",
-                    "message": "Unknown host_id 'nope'; choose one of your owned hosts",
+                    "message": (
+                        "Unknown host_id 'nope'; choose one of your owned hosts or retry "
+                        f"with host_cursor={page_cursor!r} to inspect more hosts"
+                    ),
                     "hosts": owned_hosts,
+                    "next_cursor": page_cursor,
                 }
             },
         )
 
     set_session_host(created_session, None)
+    set_session_host(legacy_session, None)
     try:
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(respond), base_url="http://server"
@@ -1981,6 +1995,7 @@ async def test_host_create_omitted_host_defaults_and_surfaces_host_selection_err
                             "agent_id": "worker",
                             "placement": "host",
                             "host_id": "nope",
+                            "host_cursor": page_cursor,
                             "workspace": "/repos/example",
                         }
                     ),
@@ -1989,8 +2004,66 @@ async def test_host_create_omitted_host_defaults_and_surfaces_host_selection_err
                 )
             )
 
+            # Older server: advertises scripted_sessions without scripted_sessions_default_host.
+            info_payload = {"scripted_sessions": True}
+            posts_before_legacy = sum(1 for r in requests if r.method == "POST")
+            for extra in ({}, {"git": {"branch_name": "review"}}):
+                legacy_omitted = json.loads(
+                    await execute_tool(
+                        tool_name="sys_session_create",
+                        arguments=json.dumps(
+                            {
+                                "agent_id": "worker",
+                                "placement": "host",
+                                "workspace": "/repos/example",
+                                **extra,
+                            }
+                        ),
+                        server_client=client,
+                        conversation_id="manager",
+                    )
+                )
+                assert "explicit host_id" in legacy_omitted["error"]
+                assert "sys_session_get_info" in legacy_omitted["error"]
+            legacy_cursor = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(
+                        {
+                            "agent_id": "worker",
+                            "placement": "host",
+                            "host_id": explicit_host,
+                            "host_cursor": page_cursor,
+                            "workspace": "/repos/example",
+                        }
+                    ),
+                    server_client=client,
+                    conversation_id="manager",
+                )
+            )
+            assert "host_cursor" in legacy_cursor["error"]
+            assert sum(1 for r in requests if r.method == "POST") == posts_before_legacy
+
+            mode = "legacy_ok"
+            legacy_explicit = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(
+                        {
+                            "agent_id": "worker",
+                            "placement": "host",
+                            "host_id": explicit_host,
+                            "workspace": "/repos/example",
+                            "git": {"branch_name": "review"},
+                        }
+                    ),
+                    server_client=client,
+                    conversation_id="manager",
+                )
+            )
+
         posts = [r for r in requests if r.method == "POST"]
-        assert len(posts) == 2
+        assert len(posts) == 3
         assert posts[0].url.path == "/v1/sessions/orchestrated/host"
         first_body = json.loads(posts[0].content)
         assert "host_id" not in first_body
@@ -2000,10 +2073,23 @@ async def test_host_create_omitted_host_defaults_and_surfaces_host_selection_err
         assert created["conversation_id"] == created_session
         assert get_session_host(created_session) == resolved_host
 
+        second_body = json.loads(posts[1].content)
+        assert second_body["host_cursor"] == page_cursor
         assert failed == {
-            "error": "Unknown host_id 'nope'; choose one of your owned hosts",
+            "error": (
+                "Unknown host_id 'nope'; choose one of your owned hosts or retry "
+                f"with host_cursor={page_cursor!r} to inspect more hosts"
+            ),
             "hosts": owned_hosts,
+            "next_cursor": page_cursor,
         }
         assert len(json.dumps(failed)) > 200
+
+        third_body = json.loads(posts[2].content)
+        assert third_body["host_id"] == explicit_host
+        assert posts[2].extensions["omnigent_host_id"] == explicit_host
+        assert legacy_explicit["conversation_id"] == legacy_session
+        assert get_session_host(legacy_session) == explicit_host
     finally:
         set_session_host(created_session, None)
+        set_session_host(legacy_session, None)
