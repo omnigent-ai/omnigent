@@ -346,6 +346,7 @@ def test_permission_prompt_returns_to_web_after_bearer_lapse(
                 metadata={
                     "workspace": str(workspace),
                     "labels": {"omnigent.wrapper": "claude-code-native-ui"},
+                    "terminal_launch_args": ["--permission-mode", "default"],
                 },
             )
             response.raise_for_status()
