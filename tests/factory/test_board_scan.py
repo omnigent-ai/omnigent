@@ -1128,6 +1128,14 @@ async def test_untriaged_exclusions_remain_quiet(scan_board, reason, caplog):
 _PR = "https://github.com/example-org/example-repo/pull/{}"
 
 
+# Repository visibility by fake state; only an exact ``private: false`` is public.
+_VISIBILITY: dict[str, dict] = {
+    "merged-private": {"base": {"repo": {"private": True}}},
+    "merged-no-visibility": {"base": {"repo": {}}},
+    "merged-string-visibility": {"base": {"repo": {"private": "false"}}},
+}
+
+
 class _GitHub:
     """GitHub's REST API for pull requests, with a fixed state per PR number."""
 
@@ -1156,7 +1164,7 @@ class _GitHub:
                 headers={"x-ratelimit-remaining": "0", "retry-after": "60"},
                 json={"message": "API rate limit exceeded"},
             )
-        age = {"merged": 60, "merged-long-ago": 3 * 86400}.get(state)
+        age = 3 * 86400 if state == "merged-long-ago" else 60 if "merged" in state else None
         merged_at = (
             datetime.fromtimestamp(self.clock() - age, UTC).isoformat()
             if age is not None
@@ -1171,6 +1179,7 @@ class _GitHub:
                 "merged_at": merged_at,
                 "draft": False,
                 "head": {"sha": "a" * 40},
+                **_VISIBILITY.get(state, {"base": {"repo": {"private": False}}}),
             },
         )
 
@@ -1254,6 +1263,9 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(sc
         ({7: "error"}, []),
         ({7: "limited"}, []),
         ({7: "hidden"}, []),
+        ({7: "merged-private"}, []),
+        ({7: "merged-no-visibility"}, []),
+        ({7: "merged-string-visibility"}, []),
         ({7: "merged-long-ago"}, []),
         ({7: "merged", 8: "open"}, [7]),
         ({7: "merged", 8: "merged"}, [7, 8]),
@@ -1263,6 +1275,9 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(sc
         "provider-error",
         "rate-limited",
         "hidden",
+        "private-repo",
+        "visibility-missing",
+        "visibility-not-boolean",
         "old-merge",
         "one-of-two-merged",
         "two-merged",
@@ -1367,7 +1382,7 @@ async def test_a_refused_token_pauses_the_accounts_merge_checks(scan_board, gith
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["closed", "merged-long-ago"])
+@pytest.mark.parametrize("state", ["closed", "merged-long-ago", "merged-private"])
 async def test_a_settled_pull_request_is_read_once(scan_board, github, state):
     board, clock = scan_board
     project = board.project()
@@ -1378,6 +1393,50 @@ async def test_a_settled_pull_request_is_read_once(scan_board, github, state):
         await board.worker._board_scan.maybe_scan(leased=False)
         clock.now += 400
     assert fake.pull_reads[7] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_project_without_a_recipient_does_not_hide_a_merge_from_another(
+    scan_board, github
+):
+    # Projects of one owner share each PR's read; the earlier project's status is reused.
+    board, clock = scan_board
+    silent = board.project("a" * 32)  # Scanned first: its role has no running session.
+    ticket = _ticket(board, silent, board.role(silent, "Engineer", running=False))
+    tickets.update_ticket(board.factory, board.person(silent), ticket["id"], stage_id="review")
+    tickets.comment_on_ticket(
+        board.factory,
+        board.person(silent),
+        ticket["id"],
+        text="Published the change",
+        outputs=[{"type": "pull_request", "url": _PR.format(7)}],
+    )
+    other = board.project("b" * 32)
+    woken = _in_review(board, other, board.role(other, "Engineer"), [7])
+    fake = _GitHub({7: "merged"}, clock)
+    await _scanner(board, clock, fake)._board_scan.maybe_scan(leased=False)
+    assert fake.pull_reads[7] == 1
+    assert _reminders(board, silent, ticket) == []
+    assert len(_reminders(board, other, woken)) == 1
+
+
+@pytest.mark.asyncio
+async def test_one_accounts_read_never_answers_another_account(scan_board, github):
+    # Each owner's read stays under that owner's credential, so both PRs are read.
+    board, clock = scan_board
+    first = board.project("a" * 32)
+    second = board.project("b" * 32, owner="other@example.com")
+    for project in (first, second):
+        _in_review(board, project, board.role(project, "Engineer"), [7])
+    fake = _GitHub({7: "open"}, clock)
+    scanner = _scanner(board, clock, fake)
+
+    async def per_owner(user_id: str | None) -> tuple[str, str | None]:
+        return f"account:{user_id}", f"token-{user_id}"
+
+    scanner._board_scan._github_credential = per_owner
+    await scanner._board_scan.maybe_scan(leased=False)
+    assert fake.pull_reads[7] == 2
 
 
 @pytest.mark.asyncio

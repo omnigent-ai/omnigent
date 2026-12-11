@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
+from typing import Any
 
 import httpx
 from cachetools import LRUCache
@@ -145,7 +146,10 @@ class BoardScan:
         self._github_credential = github_credential or _public_credential
         # Merged links this process already reminded about; the event id is the durable dedupe.
         self._merge_reminded: LRUCache[tuple[int, str, str, str], bool] = LRUCache(4096)
-        self._merge_read_at: LRUCache[tuple[str, str], float] = LRUCache(4096)
+        # Each PR's last read by account: when, and the status, which every project reuses.
+        self._merge_read: LRUCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
+            LRUCache(4096)
+        )
         # Each project's own rotation through its review tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
 
@@ -536,6 +540,11 @@ class BoardScan:
             return 0
         now = self._monotonic()
         pending: dict[str, list[Ticket]] = {}
+        reused: dict[str, list[Ticket]] = {}
+
+        def read_at(url: str) -> float:
+            return self._merge_read.get((credential, url), (float("-inf"), None))[0]
+
         for index, ticket in enumerate(ordered):
             if index >= MERGE_CHECKS_PER_TICK or len(pending) >= MERGE_CHECKS_PER_TICK:
                 # Resume after the last ticket whose links this tick read.
@@ -553,19 +562,23 @@ class BoardScan:
             except EnvelopeDecodeError:
                 _logger.warning("Board scan skipped unreadable links on T-%s", ticket.number)
                 continue
-            due = [
-                url
-                for url, _ in linked_pull_requests(
-                    ((event.position, event.payload) for event in outputs), 20
-                )
-                if github_pr_status.is_github_pull_request(url)
-                and not github_pr_status.is_settled(url)
-                and (*scope, ticket.id, url) not in self._merge_reminded
-                and now - self._merge_read_at.get((credential, url), -MERGE_REREAD_SECONDS)
-                >= MERGE_REREAD_SECONDS
-            ]
+            due = []
+            for url, _ in linked_pull_requests(
+                ((event.position, event.payload) for event in outputs), 20
+            ):
+                if (
+                    not github_pr_status.is_github_pull_request(url)
+                    or github_pr_status.is_settled(url)
+                    or (*scope, ticket.id, url) in self._merge_reminded
+                ):
+                    continue
+                if now - read_at(url) >= MERGE_REREAD_SECONDS:
+                    due.append(url)
+                else:
+                    # Read recently, perhaps for another project: reuse that status for free.
+                    reused.setdefault(url, []).append(ticket)
             # Least recently read first, so a ticket with many links reads each in turn.
-            due.sort(key=lambda url: self._merge_read_at.get((credential, url), float("-inf")))
+            due.sort(key=read_at)
             full = False
             for url in due:
                 if url not in pending and len(pending) >= MERGE_CHECKS_PER_TICK:
@@ -577,25 +590,38 @@ class BoardScan:
                 last = ordered[index - 1] if index > 0 else ticket
                 self._merge_cursor[scope] = f"{last.created_at}:{last.id}"
                 break
-        if not pending or self._monotonic() >= deadline or not await asyncio.to_thread(self._open):
+        if self._monotonic() >= deadline or not await asyncio.to_thread(self._open):
             return 0
-        for url in pending:
-            self._merge_read_at[(credential, url)] = now
-        try:
-            statuses = await github_pr_status.pull_request_statuses(
-                list(pending),
-                scope=credential,
-                token=token,
-                transport=self._github_transport,
-                deadline_s=MERGE_READ_DEADLINE_S,
-                checks=False,
-                public_fallback=False,
-                pause_account=True,
-                now=self._monotonic,
-            )
-        except Exception:
-            _logger.warning("Board scan could not read pull request state", exc_info=True)
+        statuses = [
+            status
+            for url in reused
+            if (status := self._merge_read[(credential, url)][1]) is not None
+        ]
+        if pending:
+            for url in pending:
+                self._merge_read[(credential, url)] = (now, None)
+            try:
+                fetched = await github_pr_status.pull_request_statuses(
+                    list(pending),
+                    scope=credential,
+                    token=token,
+                    transport=self._github_transport,
+                    deadline_s=MERGE_READ_DEADLINE_S,
+                    checks=False,
+                    public_fallback=False,
+                    pause_account=True,
+                    now=self._monotonic,
+                )
+            except Exception:
+                _logger.warning("Board scan could not read pull request state", exc_info=True)
+                fetched = []
+            for status in fetched:
+                self._merge_read[(credential, status["url"])] = (now, status)
+            statuses.extend(fetched)
+        if not statuses:
             return 0
+        for url, listed in reused.items():
+            pending.setdefault(url, []).extend(listed)
         written = 0
         router: Conversation | None = None
         router_loaded = False
@@ -605,9 +631,13 @@ class BoardScan:
             url = status["url"]
             state = status.get("state")
             recent = state == "MERGED" and self._recent(status.get("merged_at"))
-            if state == "CLOSED" or (state == "MERGED" and not recent):
+            # A private repository's PR state never reaches a reminder that members can see.
+            public = status.get("public") is True
+            if state is not None and (
+                state == "CLOSED" or not public or (state == "MERGED" and not recent)
+            ):
                 github_pr_status.mark_settled(url)
-            if not recent:
+            if not recent or not public:
                 continue
             for listed in pending.get(url, []):
                 # A reminder written this pass moves the ticket's snapshot on.

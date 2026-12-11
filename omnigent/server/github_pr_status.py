@@ -313,6 +313,10 @@ async def _read_status(url: str, fetch: Fetch, *, checks: bool = True) -> dict[s
     if not checks:
         merged_at = pr.get("merged_at")
         status["merged_at"] = merged_at if isinstance(merged_at, str) else None
+        # Public only when GitHub says so; a missing field counts as private.
+        base = pr.get("base")
+        repo = base.get("repo") if isinstance(base, dict) else None
+        status["public"] = isinstance(repo, dict) and repo.get("private") is False
     return status
 
 
