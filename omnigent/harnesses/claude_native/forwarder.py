@@ -400,7 +400,7 @@ _TRANSCRIPT_NOT_YET_PRESENT = "not_yet_present"
 _TRANSCRIPT_UNUSABLE = "unusable"
 
 
-def _transcript_shape(transcript_path: Path) -> str:
+def _transcript_shape(transcript_path: Path, transcript_root: Path | None = None) -> str:
     """
     Classify a hook-reported transcript path as readable, not yet written, or unusable.
 
@@ -410,7 +410,17 @@ def _transcript_shape(transcript_path: Path) -> str:
         file is absent under a searchable directory; ``"unusable"`` for anything
         else, including unreadable files, directories, a non-directory parent,
         an unsearchable ancestor, and special files.
+    :param transcript_root: A sandboxed session's transcript root. When set, the
+        path is classified by a confined open instead.
     """
+    if transcript_root is not None:
+        try:
+            with open_transcript(transcript_path, transcript_root):
+                return _TRANSCRIPT_FILE
+        except FileNotFoundError:
+            return _TRANSCRIPT_NOT_YET_PRESENT
+        except OSError:
+            return _TRANSCRIPT_UNUSABLE
     try:
         status = os.stat(transcript_path)
     except FileNotFoundError:
@@ -1712,7 +1722,15 @@ async def forward_claude_transcript_to_session(
                     )
                     if (
                         transcript_path is not None
-                        and _transcript_shape(transcript_path) == _TRANSCRIPT_UNUSABLE
+                        and _transcript_shape(
+                            transcript_path,
+                            *(
+                                (root,)
+                                if (root := sandboxed_transcript_root(bridge_dir)) is not None
+                                else ()
+                            ),
+                        )
+                        == _TRANSCRIPT_UNUSABLE
                     ):
                         # Reads of an unusable transcript would raise and restart this
                         # loop, so the poll forwards hook records only; the saved
@@ -2559,6 +2577,11 @@ async def _forward_one_subagent(
     if transcript_root is not None and not _SANDBOXED_PLAIN_ID_RE.fullmatch(entry.subagent_id):
         return
     jsonl_path = subagents_dir / f"agent-{entry.subagent_id}.jsonl"
+    if (
+        transcript_root is not None
+        and contained_transcript_path(jsonl_path, transcript_root) is None
+    ):
+        return
     if not jsonl_path.exists():
         return
     result = await asyncio.to_thread(
@@ -3007,6 +3030,11 @@ def _spawn_tool_use_ids_cached(
     :returns: Spawn tool-use ids owned by this transcript; empty when it
         cannot be read.
     """
+    if (
+        transcript_root is not None
+        and contained_transcript_path(transcript_path, transcript_root) is None
+    ):
+        return frozenset()
     try:
         stat = transcript_path.stat()
     except OSError:
@@ -3562,6 +3590,11 @@ def _transcript_cost_size_cached(
     :returns: Cumulative USD cost, or ``None`` when nothing is priceable
         (missing file included).
     """
+    if (
+        transcript_root is not None
+        and contained_transcript_path(transcript_path, transcript_root) is None
+    ):
+        return None
     try:
         size = transcript_path.stat().st_size
     except OSError:

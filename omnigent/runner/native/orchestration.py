@@ -9838,7 +9838,7 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.bridge import (
         read_claude_session_id as _read_csid_pre_wipe,
     )
-    from omnigent.harnesses.claude_native.main import _claude_projects_dir
+    from omnigent.harnesses.claude_native.main import _claude_project_dir_for_cwd
 
     _pre_wipe_claude_sid = _read_csid_pre_wipe(_bridge_dir_for_bridge_id(bridge_id))
     # The agent's declared os_env.sandbox, already overridden by any
@@ -9850,9 +9850,10 @@ async def _auto_create_claude_terminal(
         session_id,
         bridge_id=bridge_id,
         workspace=Path(workspace),
-        # A sandboxed terminal's transcripts may only be read under its projects folder.
+        # A sandboxed terminal's transcripts may only be read under this session's
+        # own project folder, which also holds its sub-agents' transcripts.
         sandboxed_transcript_root=(
-            _claude_projects_dir()
+            _claude_project_dir_for_cwd(Path(workspace).resolve())
             if agent_sandbox is not None and agent_sandbox.type != "none"
             else None
         ),

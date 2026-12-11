@@ -65,7 +65,6 @@ from omnigent.harnesses.claude_native.bridge import (
     post_tools_changed,
     prepare_bridge_dir,
     program_status_turn_error,
-    read_assistant_text_since,
     read_claude_session_id,
     read_hook_events_from_offset,
     read_launch_model,
@@ -1052,49 +1051,6 @@ def test_bridge_writers_preserve_concurrent_identity_and_model_updates(
     else:
         assert claude_native_bridge.read_active_session_id(bridge_dir) == "conv_new"
         assert read_launch_model(bridge_dir) == "model_new"
-
-
-def test_read_assistant_text_since_parses_claude_jsonl(tmp_path: Path) -> None:
-    """
-    Transcript parsing returns only assistant text after the cursor.
-
-    The parser must not echo channel/user records back into the
-    Omnigent assistant stream.
-    """
-    transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text(
-        "\n".join(
-            [
-                json.dumps({"message": {"role": "user", "content": "hi"}}),
-                json.dumps(
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": [{"type": "text", "text": "first"}],
-                        }
-                    }
-                ),
-                json.dumps(
-                    {
-                        "message": {
-                            "role": "assistant",
-                            "content": [
-                                {"type": "thinking", "thinking": "..."},
-                                {"type": "text", "text": "second"},
-                            ],
-                        }
-                    }
-                ),
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    cursor, chunks = read_assistant_text_since(transcript_path, 1)
-
-    assert cursor == 3, "cursor should advance past all three complete transcript records"
-    assert chunks == ["first", "second"]
 
 
 def test_read_transcript_items_since_parses_claude_visible_events(tmp_path: Path) -> None:
@@ -19448,8 +19404,8 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
 
 
 # ── Sandboxed transcript root ─────────────────────────────────────────────────
-# A sandboxed session's bridge config names the folder its transcripts live
-# under; every host read of a child-reported transcript path stays inside it.
+# A sandboxed session's own transcript folder is held in runner memory; every host
+# read of a child-reported transcript path stays inside it.
 
 _ASSISTANT_LINE = (
     json.dumps(
@@ -19464,18 +19420,18 @@ _ASSISTANT_LINE = (
 
 
 def _sandboxed_bridge(tmp_path: Path, *, sandboxed: bool = True) -> tuple[Path, Path, Path]:
-    """A bridge dir, its transcript root, and a readable file outside that root."""
-    bridge_dir = tmp_path / "bridge"
-    root = tmp_path / "projects"
-    (root / "workspace").mkdir(parents=True)
+    """A prepared bridge dir, its session's project folder, and a file outside it."""
+    projects = tmp_path / "projects"
+    root = projects / "-workspace"
+    root.mkdir(parents=True)
     outside = tmp_path / "outside" / "secret.jsonl"
     outside.parent.mkdir()
     outside.write_text(_ASSISTANT_LINE, encoding="utf-8")
-    bridge_dir.mkdir(mode=0o700)
-    config = {"token": "unused"}
-    if sandboxed:
-        config["sandboxed_transcript_root"] = str(root)
-    (bridge_dir / "bridge.json").write_text(json.dumps(config), encoding="utf-8")
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_sandboxed",
+        workspace=tmp_path / "workspace",
+        sandboxed_transcript_root=root if sandboxed else None,
+    )
     return bridge_dir, root, outside
 
 
@@ -19490,21 +19446,40 @@ def _start_session(bridge_dir: Path, transcript_path: Path) -> None:
     )
 
 
+def _read_items(path: Path, root: Path) -> list[Any]:
+    return read_transcript_items_from_offset(
+        path, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
+    ).items
+
+
 def test_sandboxed_bridge_refuses_a_reported_transcript_outside_its_root(tmp_path: Path) -> None:
     bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
 
     _start_session(bridge_dir, outside)
 
     assert read_transcript_path(bridge_dir) is None
-    inside = root / "workspace" / "session-1.jsonl"
+    inside = root / "session-1.jsonl"
     inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
     _start_session(bridge_dir, inside)
     assert read_transcript_path(bridge_dir) == inside
+    assert [item.item_type for item in _read_items(inside, root)] == ["message"]
+
+
+def test_sandboxed_bridge_refuses_another_projects_transcript(tmp_path: Path) -> None:
+    bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    other_project = root.parent / "-other-workspace" / "other-session.jsonl"
+    other_project.parent.mkdir()
+    other_project.write_text(_ASSISTANT_LINE, encoding="utf-8")
+
+    _start_session(bridge_dir, other_project)
+
+    assert read_transcript_path(bridge_dir) is None
+    assert _read_items(other_project, root) == []
 
 
 def test_sandboxed_bridge_refuses_a_transcript_symlinked_out_of_its_root(tmp_path: Path) -> None:
     bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    link = root / "workspace" / "session-1.jsonl"
+    link = root / "session-1.jsonl"
     link.symlink_to(outside)
 
     _start_session(bridge_dir, link)
@@ -19514,21 +19489,26 @@ def test_sandboxed_bridge_refuses_a_transcript_symlinked_out_of_its_root(tmp_pat
 
 def test_sandboxed_read_refuses_a_transcript_swapped_for_a_symlink(tmp_path: Path) -> None:
     _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    transcript = root / "workspace" / "session-1.jsonl"
+    transcript = root / "session-1.jsonl"
     transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
     transcript.unlink()
     transcript.symlink_to(outside)
 
-    result = read_transcript_items_from_offset(
-        transcript, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
-    )
+    assert _read_items(transcript, root) == []
 
-    assert result.items == []
+
+def test_sandboxed_read_refuses_an_ancestor_folder_swapped_for_a_symlink(tmp_path: Path) -> None:
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    (root / "session-1").symlink_to(outside.parent, target_is_directory=True)
+    transcript = root / "session-1" / outside.name
+    assert transcript.read_text(encoding="utf-8") == _ASSISTANT_LINE
+
+    assert _read_items(transcript, root) == []
 
 
 def test_sandboxed_read_refuses_a_dot_dot_path_out_of_its_root(tmp_path: Path) -> None:
     _bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
-    subagents = root / "workspace" / "session-1" / "subagents"
+    subagents = root / "session-1" / "subagents"
     (subagents / "agent-..").mkdir(parents=True)
     # A tampered sub-agent id of "../../../../../outside/secret" names this file.
     escaping = (
@@ -19536,11 +19516,7 @@ def test_sandboxed_read_refuses_a_dot_dot_path_out_of_its_root(tmp_path: Path) -
     )
     assert escaping.read_text(encoding="utf-8") == _ASSISTANT_LINE
 
-    result = read_transcript_items_from_offset(
-        escaping, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
-    )
-
-    assert result.items == []
+    assert _read_items(escaping, root) == []
 
 
 def test_sandboxed_bridge_drops_a_crafted_hooks_jsonl_transcript_path(tmp_path: Path) -> None:
@@ -19562,6 +19538,32 @@ def test_sandboxed_bridge_drops_a_crafted_hooks_jsonl_transcript_path(tmp_path: 
     assert result.records[0].transcript_path is None
 
 
+def test_sandboxed_bridge_stays_confined_when_its_bridge_files_are_replaced(
+    tmp_path: Path,
+) -> None:
+    bridge_dir, _root, outside = _sandboxed_bridge(tmp_path)
+    # Everything the session could reach in its bridge folder, removed or rewritten.
+    for child in bridge_dir.iterdir():
+        if child.is_file():
+            child.unlink()
+    (bridge_dir / "bridge.json").write_text(json.dumps({"token": "forged"}), encoding="utf-8")
+
+    _start_session(bridge_dir, outside)
+
+    assert read_transcript_path(bridge_dir) is None
+
+
+def test_sandboxed_cursor_fingerprint_does_not_read_through_a_symlink(tmp_path: Path) -> None:
+    from omnigent.harnesses.claude_native.forwarder import _jsonl_cursor_fingerprint
+
+    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    link = root / "session-1.jsonl"
+    link.symlink_to(outside)
+    assert _jsonl_cursor_fingerprint(link, 10) is not None
+
+    assert _jsonl_cursor_fingerprint(link, 10, transcript_root=root) is None
+
+
 def test_unsandboxed_bridge_reads_reported_transcripts_as_before(tmp_path: Path) -> None:
     bridge_dir, _root, outside = _sandboxed_bridge(tmp_path, sandboxed=False)
 
@@ -19574,26 +19576,74 @@ def test_unsandboxed_bridge_reads_reported_transcripts_as_before(tmp_path: Path)
     assert [item.item_type for item in result.items] == ["message"]
 
 
-def test_sandboxed_read_refuses_an_ancestor_folder_swapped_for_a_symlink(tmp_path: Path) -> None:
-    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    transcript = root / "workspace" / outside.name
-    shutil.rmtree(root / "workspace")
-    (root / "workspace").symlink_to(outside.parent, target_is_directory=True)
-    assert transcript.read_text(encoding="utf-8") == _ASSISTANT_LINE
+def test_sandboxed_root_holds_in_a_process_without_runner_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
+    # Another host process, such as the native executor, starts with empty memory.
+    monkeypatch.setattr(claude_native_bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
+    monkeypatch.setattr(claude_native_bridge, "_TRANSCRIPT_ROOT_RECORDS", {})
 
-    result = read_transcript_items_from_offset(
-        transcript, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
+    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+
+    assert found == Path(os.path.realpath(root))
+    assert _read_items(outside, found) == []
+
+
+def test_unreadable_sandboxed_root_record_refuses_every_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, root, _outside = _sandboxed_bridge(tmp_path)
+    inside = root / "session-1.jsonl"
+    inside.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    monkeypatch.setattr(claude_native_bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
+    monkeypatch.setattr(claude_native_bridge, "_TRANSCRIPT_ROOT_RECORDS", {})
+    record = bridge_dir.parent / "transcript-roots" / bridge_dir.name
+    record.write_text("not json", encoding="utf-8")
+
+    found = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+
+    assert found is not None
+    assert _read_items(inside, found) == []
+
+
+def test_unsandboxed_session_has_no_root_in_any_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+    monkeypatch.setattr(claude_native_bridge, "_SANDBOXED_TRANSCRIPT_ROOTS", {})
+
+    assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is None
+    assert not (bridge_dir.parent / "transcript-roots" / bridge_dir.name).exists()
+
+
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs the bwrap binary")
+def test_bwrap_policy_grants_no_path_to_the_transcript_root_records(tmp_path: Path) -> None:
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.sandbox import _get_backend, resolve_sandbox, with_additional_write_roots
+
+    workspace = tmp_path / "workspace"
+    private_dir = tmp_path / "terminal"
+    workspace.mkdir()
+    private_dir.mkdir()
+    spec = OSEnvSpec(
+        type="caller_process", cwd=str(workspace), sandbox=OSEnvSandboxSpec(type="linux_bwrap")
     )
+    policy = with_additional_write_roots(resolve_sandbox(spec, workspace), [private_dir])
+    argv = _get_backend("linux_bwrap").wrap_launcher_argv(["/bin/true"], policy, workspace)
+    production_records = (
+        claude_native_bridge._BRIDGE_ROOT_PARENT / "claude-native" / "transcript-roots"
+    )
+    guarded = {
+        str(production_records),
+        *(str(p) for p in production_records.parents if p != Path("/")),
+    }
 
-    assert result.items == []
+    binds = {
+        argv[index + 1]
+        for index, arg in enumerate(argv[:-1])
+        if arg in ("--bind", "--ro-bind", "--bind-try", "--ro-bind-try")
+    }
 
-
-def test_sandboxed_cursor_fingerprint_does_not_read_through_a_symlink(tmp_path: Path) -> None:
-    from omnigent.harnesses.claude_native.forwarder import _jsonl_cursor_fingerprint
-
-    _bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
-    link = root / "workspace" / "session-1.jsonl"
-    link.symlink_to(outside)
-    assert _jsonl_cursor_fingerprint(link, 10) is not None
-
-    assert _jsonl_cursor_fingerprint(link, 10, transcript_root=root) is None
+    assert "--tmpfs" in argv and argv[argv.index("--tmpfs") + 1] == "/tmp"
+    assert not binds & guarded

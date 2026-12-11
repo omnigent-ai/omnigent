@@ -1959,9 +1959,9 @@ def prepare_bridge_dir(
         translation: a gateway-managed picker names rows by served id, and
         no pin spells those.
     :param sandboxed_transcript_root: For a session whose terminal runs in a
-        sandbox, the folder its transcripts live under. Every host read of a
-        transcript path is then confined to it. ``None`` for an unsandboxed
-        session, whose reads are unchanged.
+        sandbox, its own transcript folder. It's kept in runner memory, and every
+        host read of a transcript path is then confined to it. ``None`` for an
+        unsandboxed session, whose reads are unchanged.
     :returns: Bridge directory path.
     """
     resolved_bridge_id = bridge_id or conversation_id
@@ -2000,8 +2000,7 @@ def prepare_bridge_dir(
             payload["model_env"] = model_env
         if picker_values is not None:
             payload["model_picker_values"] = list(picker_values)
-        if sandboxed_transcript_root is not None:
-            payload[_SANDBOXED_TRANSCRIPT_ROOT_KEY] = os.path.realpath(sandboxed_transcript_root)
+        set_sandboxed_transcript_root(bridge_dir, sandboxed_transcript_root)
         _write_json_file(bridge_dir / _CONFIG_FILE, payload)
         if previous_session_id != conversation_id:
             # A window opened for another session must not answer this one's hooks.
@@ -3740,9 +3739,82 @@ def _merge_disallowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str
     return args
 
 
-# Config key naming the folder a sandboxed session's transcripts must stay under.
-# The runner writes it when it prepares the bridge; it is absent when unsandboxed.
-_SANDBOXED_TRANSCRIPT_ROOT_KEY = "sandboxed_transcript_root"
+# Transcript roots of sandboxed sessions. The runner, which every relay and forwarder
+# read runs in, holds them in memory; ``prepare_bridge_dir`` sets the entry before any
+# reader starts. Readers in other host processes, such as the native executor, use an
+# owner-only record the runner writes beside the bridge folders, never inside one, so
+# the sandboxed session can neither reach nor remove it. A record that exists but
+# can't be read refuses every transcript read; no record means unsandboxed.
+_TRANSCRIPT_ROOT_RECORD_DIR_NAME = "transcript-roots"
+# A root that matches no path, used when a sandboxed session's record is unreadable.
+_REFUSED_TRANSCRIPT_ROOT = Path(os.sep, "\x00refused-transcript-root")
+_SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
+_TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], Path]] = {}
+_SANDBOXED_TRANSCRIPT_ROOTS_LOCK = threading.Lock()
+
+
+def _transcript_root_key(bridge_dir: Path) -> str:
+    return os.path.normpath(os.path.abspath(bridge_dir))
+
+
+def _transcript_root_record(bridge_dir: Path) -> Path:
+    return bridge_dir.parent / _TRANSCRIPT_ROOT_RECORD_DIR_NAME / bridge_dir.name
+
+
+def set_sandboxed_transcript_root(bridge_dir: Path, root: Path | None) -> None:
+    """
+    Record, or clear, the transcript root a sandboxed session's reads must stay under.
+
+    :param bridge_dir: Bridge directory path.
+    :param root: The session's own transcript folder, or ``None`` for an
+        unsandboxed session.
+    :raises ValueError: When *root* is not an absolute path.
+    """
+    if root is not None and not root.is_absolute():
+        raise ValueError("a sandboxed transcript root must be absolute")
+    resolved = Path(os.path.realpath(root)) if root is not None else None
+    record = _transcript_root_record(bridge_dir)
+    if resolved is None:
+        record.unlink(missing_ok=True)
+    else:
+        _ensure_secure_dir(record.parent)
+        _write_json_file(record, {"root": str(resolved)})
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        _SANDBOXED_TRANSCRIPT_ROOTS[_transcript_root_key(bridge_dir)] = resolved
+
+
+def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
+    """Read the owner-only record; ``None`` only when there is none at all."""
+    record = _transcript_root_record(bridge_dir)
+    try:
+        status = os.lstat(record)
+        folder = os.lstat(record.parent)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _REFUSED_TRANSCRIPT_ROOT
+    owner = os.getuid() if hasattr(os, "getuid") else None
+    if (
+        not stat.S_ISREG(status.st_mode)
+        or not stat.S_ISDIR(folder.st_mode)
+        or (owner is not None and (status.st_uid != owner or folder.st_uid != owner))
+        or stat.S_IMODE(status.st_mode) & 0o077
+        or stat.S_IMODE(folder.st_mode) & 0o077
+    ):
+        return _REFUSED_TRANSCRIPT_ROOT
+    identity = (status.st_ino, status.st_mtime_ns, status.st_size)
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        cached = _TRANSCRIPT_ROOT_RECORDS.get(key)
+    if cached is not None and cached[0] == identity:
+        return cached[1]
+    data = _read_json_file(record)
+    raw = data.get("root") if isinstance(data, dict) else None
+    if not isinstance(raw, str) or not os.path.isabs(raw):
+        return _REFUSED_TRANSCRIPT_ROOT
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        _TRANSCRIPT_ROOT_RECORDS[key] = (identity, Path(raw))
+    return Path(raw)
 
 
 def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
@@ -3751,11 +3823,14 @@ def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
 
     :param bridge_dir: Bridge directory path.
     :returns: The root every transcript read must stay under, or ``None`` for an
-        unsandboxed session, whose reads are unrestricted as before.
+        unsandboxed session, whose reads are unrestricted as before. A sandboxed
+        session whose record can't be read gets a root that refuses every read.
     """
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
-    raw = config.get(_SANDBOXED_TRANSCRIPT_ROOT_KEY) if isinstance(config, dict) else None
-    return Path(raw) if isinstance(raw, str) and raw else None
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if key in _SANDBOXED_TRANSCRIPT_ROOTS:
+            return _SANDBOXED_TRANSCRIPT_ROOTS[key]
+    return _read_transcript_root_record(bridge_dir)
 
 
 def contained_transcript_path(path: str | Path, root: Path | None) -> Path | None:
@@ -3770,6 +3845,8 @@ def contained_transcript_path(path: str | Path, root: Path | None) -> Path | Non
     """
     if root is None:
         return Path(path)
+    if root == _REFUSED_TRANSCRIPT_ROOT:
+        return None
     base = os.path.normpath(str(root)).rstrip(os.sep) + os.sep
     try:
         named = os.path.normpath(os.path.abspath(path))
@@ -4068,22 +4145,6 @@ def read_seen_claude_session_ids(bridge_dir: Path) -> set[str]:
     return seen
 
 
-def count_transcript_lines(transcript_path: Path) -> int:
-    """
-    Count JSONL records currently present in a Claude transcript.
-
-    :param transcript_path: Claude transcript path, e.g.
-        ``"/home/user/.claude/projects/x/session.jsonl"``.
-    :returns: Number of newline-delimited records. Missing files
-        count as zero.
-    """
-    try:
-        with transcript_path.open("r", encoding="utf-8") as handle:
-            return sum(1 for _line in handle)
-    except FileNotFoundError:
-        return 0
-
-
 def _read_transcript_lines(
     transcript_path: Path, transcript_root: Path | None
 ) -> list[str] | None:
@@ -4258,34 +4319,6 @@ def _local_command_name(content: str) -> str | None:
         return None
     name = name_match.group(1).strip()
     return name or None
-
-
-def read_assistant_text_since(
-    transcript_path: Path,
-    start_line: int,
-) -> tuple[int, list[str]]:
-    """
-    Read assistant text blocks appended after a transcript cursor.
-
-    :param transcript_path: Claude transcript path, e.g.
-        ``"/home/user/.claude/projects/x/session.jsonl"``.
-    :param start_line: Zero-based line cursor captured before a
-        message is injected into the Claude terminal.
-    :returns: ``(new_cursor, text_chunks)``.
-    """
-    texts: list[str] = []
-    cursor = 0
-    try:
-        with transcript_path.open("r", encoding="utf-8") as handle:
-            for cursor, line in enumerate(handle, start=1):
-                if cursor <= start_line:
-                    continue
-                text = _assistant_text_from_transcript_line(line)
-                if text:
-                    texts.append(text)
-    except FileNotFoundError:
-        return start_line, []
-    return cursor, texts
 
 
 def read_transcript_items_since(
