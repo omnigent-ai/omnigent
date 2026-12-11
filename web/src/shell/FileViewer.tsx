@@ -1231,13 +1231,14 @@ function FileViewerBody({
   // ensuring activeSelection uses remapped indices that match open comments.
   useEffect(() => {
     if (linkedCommentAppliedRef.current) return;
+    if (project && (projectReadDenied || readRecoveryPending)) return;
     const commentId = initialCommentIdRef.current;
-    if (!commentId || fileQuery.data === undefined) return;
+    if (!commentId || (fileQuery.data === undefined && !(project && projectFallback))) return;
     const comment = (project ? [...openComments, ...addressedComments] : openComments).find(
       (c) => c.id === commentId,
     );
     if (!comment) {
-      if (!project || !open || !projectPaging || projectReadDenied || readRecoveryPending) return;
+      if (!project || !open || !projectPaging) return;
       setLinkedCommentStatus("Finding linked comment…");
       if (projectPaging.loading) return;
       if (
@@ -1262,6 +1263,7 @@ function FileViewerBody({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     fileQuery.data,
+    projectFallback,
     projectReadDenied,
     readRecoveryPending,
     openComments,
