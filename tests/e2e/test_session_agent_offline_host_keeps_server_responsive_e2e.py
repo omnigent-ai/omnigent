@@ -7,11 +7,14 @@ from the host store. If that read runs on the server's event loop, a slow
 database turns every agent-panel open for an offline host into a stall of every
 request and socket message the server handles.
 
-The server and host are real; the database is SQLite. The test binds a Claude
-native session to the host, then stops the host and waits until the server
-reports it offline. A bootstrap fault then makes the ``hosts`` table slow: once
-the test writes the delay file, every read from it waits that long, in whichever
-thread runs it, and records whether that thread was the server's event loop.
+The server and host are real; the database is SQLite. The host gets a stand-in
+``claude`` executable that only answers ``--version``, so it reports the Claude
+CLI installed but signed out, which doesn't block creating a session, and no
+real CLI runs. The test binds a Claude native session to the host, then stops
+the host and waits until the server reports it offline. A bootstrap fault then
+makes the ``hosts`` table slow: once the test writes the delay file, every read
+from it waits that long, in whichever thread runs it, and records whether that
+thread was the server's event loop.
 The test opens the session's agent while a probe GETs ``/health`` back to back.
 The host read must not run on the loop, and every probe call that overlaps the
 request must answer within the limit.
@@ -24,6 +27,8 @@ Run:
 from __future__ import annotations
 
 import json
+import os
+import stat
 import time
 from pathlib import Path
 
@@ -88,6 +93,24 @@ _HOST_READ_DELAY_S = 2.0
 _MAX_PROBE_LATENCY_S = 0.5
 _MIN_PROBE_CALLS = 5
 _OFFLINE_TIMEOUT_S = 60.0
+# Answers the host's version probe; any other call (sign-in check, launch) fails.
+_STAND_IN_CLAUDE = """#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "2.1.999 (Claude Code)"
+    exit 0
+fi
+exit 1
+"""
+
+
+def _stand_in_cli_dir(root: Path) -> Path:
+    """A directory holding the stand-in ``claude`` executable."""
+    bin_dir = root / "stand-in-bin"
+    bin_dir.mkdir()
+    claude = bin_dir / "claude"
+    claude.write_text(_STAND_IN_CLAUDE)
+    claude.chmod(claude.stat().st_mode | stat.S_IXUSR)
+    return bin_dir
 
 
 def _hits(path: Path) -> list[tuple[float, str]]:
@@ -124,7 +147,8 @@ def test_opening_an_offline_hosts_session_agent_with_a_slow_database_keeps_other
         server_cwd=_REPO,
         health_timeout=120,
     ) as stack:
-        stack.start_host(cwd=_REPO)
+        stand_in = _stand_in_cli_dir(tmp_path)
+        stack.start_host(env={"PATH": f"{stand_in}:{os.environ.get('PATH', '')}"}, cwd=_REPO)
         with httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client:
             session_id = create_native_session(
                 client,
