@@ -5,6 +5,7 @@ import { useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { factoryKeys } from "@/lib/factoryApi";
+import { FileViewer } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
@@ -229,7 +230,7 @@ describe("Factory files", () => {
   );
 
   it.each(["notes.txt", "notes.csv", "notes.tsv"])(
-    "refuses lossy edit decoding: %s",
+    "previews legacy text with replacement characters without allowing edits: %s",
     async (filename) => {
       const state = await serve();
       state.file.filename = filename;
@@ -240,7 +241,8 @@ describe("Factory files", () => {
           : "text/plain";
       state.content = new Uint8Array([99, 97, 102, 233]);
       mount();
-      expect(await screen.findByText("Preview not available for binary files.")).toBeVisible();
+      await mode("Source");
+      expect(await screen.findByText("caf�")).toBeVisible();
       fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), { button: 0 });
       expect(await screen.findByRole("menuitem", { name: "Source" })).toBeVisible();
       expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();
@@ -677,23 +679,46 @@ describe("Factory files", () => {
   );
 
   // A renderer's early return can silently bypass Preview's shared search controls.
-  it("finds text through File actions in project Markdown Preview", async () => {
-    vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect());
-    const state = await serve();
-    state.content = "# Search guide\n\nFirst needle, then another needle.";
-    mount();
-    await mode("Preview");
-    await screen.findByRole("heading", { name: "Search guide" });
-    fireEvent.pointerDown(button("File actions"), { button: 0 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: /Find in file/i }));
-    const search = await screen.findByPlaceholderText("Find…");
-    fireEvent.change(search, { target: { value: "needle" } });
-    await screen.findByText("1 / 2");
-    click("Next match");
-    expect(screen.getByText("2 / 2")).toBeVisible();
-    fireEvent.keyDown(search, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByPlaceholderText("Find…")).toBeNull());
-  });
+  it.each([true, false])(
+    "finds text and exposes only supported Preview actions: project=%s",
+    async (project) => {
+      vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect());
+      const state = await serve();
+      state.content = "# Search guide\n\nFirst needle, then another needle.";
+      state.onRequest = (request) =>
+        request.url.pathname.endsWith("/filesystem/notes.md")
+          ? json({
+              path: "notes.md",
+              content_type: "text/markdown",
+              encoding: "utf-8",
+              content: state.content,
+            })
+          : undefined;
+      mount(
+        project ? undefined : (
+          <FileViewer
+            open
+            conversationId="session"
+            path="notes.md"
+            permissionLevel={1}
+            onClose={() => {}}
+          />
+        ),
+      );
+      await mode("Preview");
+      await screen.findByRole("heading", { name: "Search guide" });
+      expect(!!screen.queryByRole("button", { name: "Show table of contents" })).toBe(!project);
+      fireEvent.pointerDown(button(project ? "File actions" : "View settings"), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Find in file/i }));
+      const search = await screen.findByPlaceholderText("Find…");
+      fireEvent.change(search, { target: { value: "needle" } });
+      await screen.findByText("1 / 2");
+      click("Next match");
+      expect(screen.getByText("2 / 2")).toBeVisible();
+      fireEvent.keyDown(search, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByPlaceholderText("Find…")).toBeNull());
+    },
+  );
 
   // Closing a menu must not return focus to its trigger while Find is accepting input.
   it("keeps Find focused after the File actions menu closes", async () => {

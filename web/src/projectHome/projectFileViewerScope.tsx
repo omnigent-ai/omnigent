@@ -35,10 +35,10 @@ export function projectFileContentUrl(id: string): string | null {
     : null;
 }
 
-/** Decode strict UTF-8 without a leading BOM, preserving existing comment coordinates. */
+/** Decode like Blob.text(), replacing invalid UTF-8 and stripping a leading BOM. */
 export async function decodeProjectText(blob: Blob): Promise<string | null> {
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(await blob.arrayBuffer());
+    return new TextDecoder("utf-8").decode(await blob.arrayBuffer());
   } catch {
     return null;
   }

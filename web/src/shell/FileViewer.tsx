@@ -1702,7 +1702,7 @@ function FileViewerBody({
     });
   }
   // Table of contents for markdown preview
-  if (lang === "markdown" && viewMode === "preview") {
+  if (!projectDocument && lang === "markdown" && viewMode === "preview") {
     toolbarActions.push({
       key: "toc",
       label: tocOpen ? "Hide table of contents" : "Show table of contents",
