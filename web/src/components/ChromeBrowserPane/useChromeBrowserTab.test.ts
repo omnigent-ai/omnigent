@@ -172,6 +172,23 @@ describe("useChromeBrowserTab closing a new tab taken off the rail", () => {
     expect(takeChromeBrowserCloses("conv_h")).toEqual(closes ? ["n1"] : []);
   });
 
+  it("closes its tab when a reconnect has none of the old tabs but answers it", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, [TABS[0]], "t1", { firstOfConnection: true });
+    act(() => result.current.openTab());
+    const [sent] = sendQueued(() => result.current);
+    act(() => result.current.cancelOpening(result.current.opening[0].key));
+
+    // Another window closed the old tab; the host opened this one before the drop.
+    report(result.current, [blank("n1")], "n1", {
+      firstOfConnection: true,
+      requests: { opened: { [sent.requestId]: "n1" }, failed: [] },
+    });
+
+    expect(takeChromeBrowserCloses("conv_h")).toEqual(["n1"]);
+    expect(result.current.tabs).toEqual([]);
+  });
+
   it("closes a tab known only by its request after a reload only while blank", () => {
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
     report(result.current, TABS, "t1", { firstOfConnection: true });

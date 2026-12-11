@@ -501,8 +501,11 @@ export function useChromeBrowserTab(conversationId: string) {
           // no second tab. A refused page is tried again below. One taken off the rail isn't
           // asked again, but is kept until an answer says which tab to close, however late.
           opening = opening.flatMap((tab) => {
-            // With every tab lost, the host has no answer left to give one taken off the rail.
-            if (tab.cancelled) return lostAll ? [] : [tab];
+            // One taken off the rail waits for its answer, which closes its tab, below. With every
+            // saved tab gone and no answer for it now, the host has none left to give.
+            if (tab.cancelled) {
+              return lostAll && answers.opened[tab.requestId] === undefined ? [] : [tab];
+            }
             if (!tab.sent && !tab.failed) return [tab];
             if (tab.failed) return [];
             resend.push(tab);

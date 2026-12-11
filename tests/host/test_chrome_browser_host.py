@@ -24,6 +24,7 @@ import psutil
 import pytest
 import yaml
 from click.testing import CliRunner
+from filelock import FileLock
 
 from omnigent.cli import cli as cli_group
 from omnigent.cli_diagnostics import suppresses_recovery_hint
@@ -420,13 +421,15 @@ async def test_stopping_drops_a_sessions_answers_before_giving_up_its_tabs(
         ),
     )
 
-    def disk_full(path: Path, state: Any) -> None:
-        raise OSError("No space left on device")
-
-    # Only the state file's own write fails, beneath the real read-change-write.
-    monkeypatch.setattr(chrome_browser_state, "write_state", disk_full)
-    with pytest.raises(OSError, match="No space"):
-        await host.close_runner_tabs("runner-a", {"session-a": "runner-a"})
+    # Another writer holds the state file's lock past the wait; the request file is free.
+    monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 0.1)
+    held = FileLock(str(host.state_file) + ".lock")
+    held.acquire()
+    try:
+        with pytest.raises(TimeoutError):
+            await host.close_runner_tabs("runner-a", {"session-a": "runner-a"})
+    finally:
+        held.release()
 
     # The tabs stay the session's, to claim and close later; no answer names them any more.
     assert read_state(host.state_file).tabs == {"session-a": ["TAB1"]}

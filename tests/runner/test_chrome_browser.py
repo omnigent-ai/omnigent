@@ -46,8 +46,9 @@ from omnigent.runner.chrome_browser_state import (
     SETUP_RUNNING,
     ChromeBrowserSetup,
     ChromeBrowserState,
-    ChromeTabRequests,
     read_state,
+    read_tab_requests,
+    tab_requests_path,
     update_state,
     write_state,
 )
@@ -1513,53 +1514,6 @@ class _LeavingViewer(_FakeViewer):
         await super().send_text(data)
 
 
-class _SlowTabRequests(MemoryTabRequests):
-    """A ledger whose records fail while *failing* is set, then wait for *released*."""
-
-    failing = True
-
-    def __init__(self, scope: str) -> None:
-        super().__init__(scope)
-        self.released = asyncio.Event()
-
-    async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
-        if self.failing:
-            raise TimeoutError("the request file stayed locked")
-        await self.released.wait()
-        return await super().record(request_id, tab_id)
-
-
-async def test_an_unrecorded_answer_still_holds_while_another_connection_records_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
-    requests = _SlowTabRequests("session-slow")
-    first_chrome = _FakeChrome(created_id="page-2")
-    first, first_task = await _start(first_chrome, tab_requests=requests)
-    first.say(type="new_tab", request_id="r1")
-    await poll_until_async(lambda: first_chrome.sent("Target.createTarget"), timeout_s=5)
-    await _settle()
-    # Writes work again, slowly: the first connection's clock is recording the kept answer.
-    requests.failing = False
-    await asyncio.sleep(0.2)
-
-    second_chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
-    second, second_task = await _start(second_chrome, tab_requests=requests)
-    second.say(type="new_tab", request_id="r1")
-    await _settle()
-    requests.released.set()
-
-    await poll_until_async(
-        lambda: any(
-            state.get("opened_requests") == {"r1": "page-2"} for state in second.of_type("state")
-        ),
-        timeout_s=5,
-    )
-    assert second_chrome.sent("Target.createTarget") == []
-    await _finish(first, first_task)
-    await _finish(second, second_task)
-
-
 async def test_a_request_answered_on_one_connection_is_known_on_the_next() -> None:
     requests = MemoryTabRequests("session-a")
     chrome = _FakeChrome(created_id="page-2")
@@ -1656,47 +1610,97 @@ async def test_a_request_whose_tab_shows_a_hidden_page_counts_as_answered() -> N
     await _finish(viewer, task)
 
 
-class _FlakyTabRequests(MemoryTabRequests):
-    """A ledger whose records fail while *failing* is set, as a busy request file's do."""
-
-    failing = True
-    # Each try to record, which the ownership clock makes once a tick while one is kept.
-    record_tries = 0
-
-    async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
-        self.record_tries += 1
-        if self.failing:
-            raise TimeoutError("the request file stayed locked")
-        return await super().record(request_id, tab_id)
+def _hold_request_file(state_file: Path) -> FileLock:
+    """Hold the request file's lock, as another writer would."""
+    held = FileLock(str(tab_requests_path(state_file)) + ".lock")
+    held.acquire()
+    return held
 
 
-async def test_an_answer_that_couldnt_be_recorded_is_kept_and_recorded_later(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_an_answer_kept_while_the_request_file_is_locked_holds_across_a_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
-    requests = _FlakyTabRequests("session-flaky")
+    monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 0.1)
+    state_file = tmp_path / "state.json"
+    # Each try to write the request file, passed through to the real write.
+    writes: list[None] = []
+    real_update = chrome_browser.update_tab_requests
+
+    def counted_update(*args: Any, **kwargs: Any) -> Any:
+        writes.append(None)
+        return real_update(*args, **kwargs)
+
+    monkeypatch.setattr(chrome_browser, "update_tab_requests", counted_update)
     chrome = _FakeChrome(created_id="page-2")
-    viewer, task = await _start(chrome, tab_requests=requests)
-    viewer.say(type="new_tab", request_id="r1")
-    await poll_until_async(lambda: chrome.sent("Target.createTarget"), timeout_s=5)
-    await _settle()
+    viewer, task = await _start_owned(chrome, state_file, "session-locked")
+    held = _hold_request_file(state_file)
+    try:
+        viewer.say(type="new_tab", request_id="r1")
+        await poll_until_async(
+            lambda: viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"},
+            timeout_s=5,
+        )
+        # The kept answer doesn't make the clock send a state on every tick meanwhile: a few
+        # ticks' tries to write it go by, and no state.
+        states = len(viewer.of_type("state"))
+        tries = len(writes)
+        await poll_until_async(lambda: len(writes) >= tries + 3, timeout_s=5)
+        assert len(viewer.of_type("state")) == states
+        await _finish(viewer, task)
 
-    # Asked again on the same connection: the kept answer holds, so no second tab opens.
-    viewer.say(type="new_tab", request_id="r1")
-    await _settle()
-    assert len(chrome.sent("Target.createTarget")) == 1
-    assert viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"}
+        # A new connection, with the file still locked: the answer holds, and opens nothing.
+        again = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+        viewer, task = await _start_owned(again, state_file, "session-locked")
+        assert viewer.of_type("ready")[0]["opened_requests"] == {"r1": "page-2"}
+        viewer.say(type="new_tab", request_id="r1")
+        await _settle()
+        assert again.sent("Target.createTarget") == []
+    finally:
+        held.release()
 
-    # Kept answers don't make the clock send a state on every tick while writes still fail.
-    states = len(viewer.of_type("state"))
-    tries = requests.record_tries
-    await poll_until_async(lambda: requests.record_tries >= tries + 3, timeout_s=5)
-    assert len(viewer.of_type("state")) == states
-
-    # Once the ledger takes writes again, the answer is recorded for other connections too.
-    requests.failing = False
-    await poll_until_async(lambda: requests._requests.opened == {"r1": "page-2"}, timeout_s=5)
+    # Once the file frees, the answer is written for every runner to read.
+    await poll_until_async(
+        lambda: read_tab_requests(state_file).sessions.get("session-locked") is not None,
+        timeout_s=5,
+    )
+    assert read_tab_requests(state_file).sessions["session-locked"].opened == {"r1": "page-2"}
     await _finish(viewer, task)
+
+
+async def test_a_request_asked_while_another_connection_writes_its_answer_opens_no_tab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 0.1)
+    state_file = tmp_path / "state.json"
+    chrome = _FakeChrome(created_id="page-2")
+    first, first_task = await _start_owned(chrome, state_file, "session-flush")
+    held = _hold_request_file(state_file)
+    try:
+        first.say(type="new_tab", request_id="r1")
+        await poll_until_async(lambda: chrome.sent("Target.createTarget"), timeout_s=5)
+        await _settle()
+        # Writes now wait for the lock rather than give up: the first connection's clock is
+        # mid-write of the kept answer when another connection asks for it.
+        monkeypatch.setattr(chrome_browser_state, "_LOCK_TIMEOUT_S", 5.0)
+        await asyncio.sleep(0.1)
+        other = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+        second, second_task = await _start_owned(other, state_file, "session-flush")
+        second.say(type="new_tab", request_id="r1")
+        await _settle()
+    finally:
+        held.release()
+
+    await poll_until_async(
+        lambda: any(
+            state.get("opened_requests") == {"r1": "page-2"} for state in second.of_type("state")
+        ),
+        timeout_s=5,
+    )
+    assert other.sent("Target.createTarget") == []
+    await _finish(first, first_task)
+    await _finish(second, second_task)
 
 
 async def test_a_request_asked_on_two_connections_at_once_opens_one_tab(
