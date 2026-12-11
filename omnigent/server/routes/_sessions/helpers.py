@@ -13676,6 +13676,20 @@ def _hold_model_options_after_failure(session_id: str) -> None:
     _model_options_failure_hold[session_id] = (hold_s, _model_options_hold_clock() + hold_s)
 
 
+def _forget_model_options_fetch(session_id: str, fetch: asyncio.Task[None]) -> None:
+    """
+    Drop a finished catalog fetch from the in-flight map, unless a newer one replaced it.
+
+    A cancelled fetch finishes a loop turn after its cancel. By then a rebind may
+    have started the next fetch under the same session, which must stay tracked.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    :param fetch: The fetch that finished.
+    """
+    if _model_options_inflight.get(session_id) is fetch:
+        _model_options_inflight.pop(session_id, None)
+
+
 def _clear_model_options_hold(session_id: str) -> None:
     """
     Let the next snapshot ask for a session's catalog at once: its native pane is up.
@@ -13889,7 +13903,7 @@ def prefetch_session_routing_catalogs(
         )
         _model_options_inflight[session_id] = options_task
         options_task.add_done_callback(
-            lambda _task, sid=session_id: _model_options_inflight.pop(sid, None)
+            lambda done, sid=session_id: _forget_model_options_fetch(sid, done)
         )
     _catalog_prefetch_tasks.add(
         task := asyncio.create_task(
@@ -14051,6 +14065,7 @@ __all__ = [
     "_find_devin_native_subagent_child",
     "_find_subagent_child_by_title",
     "_flush_relay_text",
+    "_forget_model_options_fetch",
     "_format_sse",
     "_forward_approval_to_runner",
     "_forward_session_change_to_runner",
