@@ -35,3 +35,12 @@ def forget_session_instructions(session_id: str) -> None:
 def latest_session_instructions(session_id: str) -> str | None:
     """Return the saved text that each native launch of *session_id* adds, or ``None``."""
     return _latest.get(session_id)
+
+
+def instructions_changed_since_delivery(session_id: str, current: str) -> bool:
+    """Whether *current* differs from the text last delivered for *session_id*.
+
+    A session that never received text compares as ``""``. Reads only this
+    process's memory, so a per-turn check costs nothing.
+    """
+    return (_latest.get(session_id) or "") != current
