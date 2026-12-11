@@ -1,13 +1,29 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { useAgentCatalog } from "@/hooks/useAvailableAgents";
+import { useHosts } from "@/hooks/useHosts";
+import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import {
   getFactorySessionDefaults,
   updateFactorySessionDefaults,
   type FactorySessionDefaults as Defaults,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+
+/** Select sentinel for "Agent default"; Radix Select can't hold an empty value. */
+const AGENT_DEFAULT = "__agent_default__";
+const ALL_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].map(
+  (value) => ({ value, label: normalizeEffortLabel(value) }),
+);
 
 export function FactorySessionDefaults({
   projectId,
@@ -64,9 +80,28 @@ function DefaultsForm({
   reload: () => Promise<unknown>;
   refuse: () => void;
 }) {
-  const [model, setModel] = useState(defaults.model ?? "");
-  const [effort, setEffort] = useState(defaults.effort ?? "");
+  // Project config isn't typed, so an empty or non-text saved value reads as no default.
+  const [model, setModel] = useState(textOrNull(defaults.model));
+  const [effort, setEffort] = useState(textOrNull(defaults.effort));
   const [busy, setBusy] = useState(false);
+  const modelId = useId();
+  const effortId = useId();
+  // The project's agent from this viewer's catalog, else its harness from the server,
+  // since a Manager can't list the owner's private agent. Reads pause while inactive.
+  const { data: agents } = useAgentCatalog(enabled && defaults.agent_id !== null);
+  const listed = agents?.find((a) => a.id === defaults.agent_id) ?? null;
+  const agent = listed ?? (defaults.harness ? { name: "", harness: defaults.harness } : null);
+  // Live model catalogs are per host, so read only the project's own host, when this
+  // viewer can reach it, never another host standing in for the owner's.
+  const onlineHosts = (useHosts({ enabled }).data ?? []).filter((h) => h.status === "online");
+  const catalogHostId = onlineHosts.find((h) => h.host_id === defaults.host_id)?.host_id ?? null;
+  const choices = useAgentModelChoices(agent, enabled ? catalogHostId : null);
+  // A saved model or level the lists don't offer still shows, so nothing is lost silently.
+  const modelMissing = model !== null && !choices.modelOptions.some((m) => m.id === model);
+  // Where no ladder applies or it isn't known yet, every level stays available, as before.
+  const ladder = choices.effortLadder(model);
+  const effortOptions = ladder && ladder.length > 0 ? ladder : ALL_EFFORTS;
+  const effortMissing = effort !== null && !effortOptions.some((e) => e.value === effort);
   const [message, setMessage] = useState("");
   const [conflict, setConflict] = useState(false);
   const editable = enabled && !busy && !conflict;
@@ -75,8 +110,8 @@ function DefaultsForm({
     setMessage("");
     try {
       await updateFactorySessionDefaults(projectId, {
-        model: model.trim() || null,
-        effort: effort || null,
+        model,
+        effort,
         expected: { model: defaults.model, effort: defaults.effort },
       });
       await reload();
@@ -125,31 +160,64 @@ function DefaultsForm({
           {reason}
         </p>
       ))}
-      <label className="block space-y-1">
-        <span>Default model</span>
-        <Input
-          value={model}
-          placeholder="Agent default"
+      <div className="space-y-1">
+        <label htmlFor={modelId} className="block">
+          Default model
+        </label>
+        <Select
+          value={model ?? AGENT_DEFAULT}
+          onValueChange={(next) => {
+            const picked = next === AGENT_DEFAULT ? null : next;
+            setModel(picked);
+            if (choices.effortClearsOnModel(effort, picked)) setEffort(null);
+          }}
           disabled={!editable || !defaults.can_edit.includes("model")}
-          onChange={(event) => setModel(event.target.value)}
-        />
-      </label>
-      <label className="block space-y-1">
-        <span>Default effort</span>
-        <select
-          className="rounded-md border bg-background p-2"
-          value={effort}
-          disabled={!editable || !defaults.can_edit.includes("effort")}
-          onChange={(event) => setEffort(event.target.value)}
         >
-          <option value="">Agent default</option>
-          {["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].map((value) => (
-            <option key={value} value={value}>
-              {value}
-            </option>
-          ))}
-        </select>
-      </label>
+          <SelectTrigger id={modelId} className="w-full">
+            <SelectValue placeholder="Agent default" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={AGENT_DEFAULT}>Agent default</SelectItem>
+            {choices.modelOptions.map((option) => (
+              <SelectItem key={option.id} value={option.id}>
+                {option.label}
+              </SelectItem>
+            ))}
+            {modelMissing && <SelectItem value={model}>{model}</SelectItem>}
+          </SelectContent>
+        </Select>
+        {choices.modelOptions.length === 0 && (
+          <p className="text-muted-foreground text-sm">
+            No model list is available for this agent here. Ask the owner to choose a model in the
+            project's settings.
+          </p>
+        )}
+      </div>
+      <div className="space-y-1">
+        <label htmlFor={effortId} className="block">
+          Default effort
+        </label>
+        <Select
+          value={effort ?? AGENT_DEFAULT}
+          onValueChange={(next) => setEffort(next === AGENT_DEFAULT ? null : next)}
+          disabled={!editable || !defaults.can_edit.includes("effort")}
+        >
+          <SelectTrigger id={effortId} className="w-full">
+            <SelectValue placeholder="Agent default" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={AGENT_DEFAULT}>Agent default</SelectItem>
+            {effortOptions.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+            {effortMissing && (
+              <SelectItem value={effort}>{normalizeEffortLabel(effort)}</SelectItem>
+            )}
+          </SelectContent>
+        </Select>
+      </div>
       {message && <p role="status">{message}</p>}
       {conflict ? (
         <Button variant="outline" onClick={() => void reload()}>
@@ -162,4 +230,8 @@ function DefaultsForm({
       )}
     </div>
   );
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
 }

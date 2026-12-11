@@ -227,12 +227,35 @@ it("shows no helper limit when the server omits it, so there is nothing to save"
   expect(writes).toEqual([]);
 });
 
+/** Opens an app `Select` by its label and picks the named option. */
+async function pick(label: string, option: string) {
+  fireEvent.pointerDown(screen.getByRole("combobox", { name: label }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  fireEvent.click(await screen.findByRole("option", { name: option }));
+}
+
+/** Answers the agent catalog with the owner's Claude Code agent; other reads answer empty. */
+function serveAgentCatalog(url: string) {
+  if (!url.includes("/v1/agents")) return null;
+  return new Response(
+    JSON.stringify({
+      data: [{ id: "owner-agent", name: "claude-native-ui", harness: "claude-native" }],
+      has_more: false,
+    }),
+    { status: 200 },
+  );
+}
+
 it("loads Manager session defaults only in Advanced, keeps owner fields read-only, and reloads conflicts", async () => {
   let reads = 0;
   const writes: unknown[] = [];
   let current = { model: "example-model", effort: "medium" };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    const catalog = serveAgentCatalog(url);
+    if (catalog) return catalog;
     if (!url.endsWith("/factory/session-defaults")) {
       return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
     }
@@ -245,54 +268,140 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
       return new Response(JSON.stringify(current), { status: 403 });
     }
     reads++;
-    return new Response(
-      JSON.stringify({
-        host_type: "local",
-        host_id: "owner-host",
-        host_name: "Owner's computer",
-        workspace: "/example",
-        use_worktree: true,
-        base_branch: "main",
-        agent_id: "owner-agent",
-        agent_name: "The owner's agent",
-        ...current,
-        can_edit: ["model", "effort"],
-        unavailable: {},
-      }),
-      { status: 200 },
-    );
+    return new Response(JSON.stringify({ ...sessionDefaults, ...current }), { status: 200 });
   });
   renderRules("rules_section=mandate", LEVEL_MANAGE);
   expect(reads).toBe(0);
   fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
-  const model = await screen.findByRole("textbox", { name: "Default model" });
+  const model = await screen.findByRole("combobox", { name: "Default model" });
   expect(reads).toBe(1);
   expect(screen.getByText("Owner's computer")).toBeTruthy();
   expect(screen.getByText("The owner's agent")).toBeTruthy();
   expect(screen.queryByRole("textbox", { name: "Working directory" })).toBeNull();
-  fireEvent.change(model, { target: { value: "new-model" } });
-  fireEvent.change(screen.getByRole("combobox", { name: "Default effort" }), {
-    target: { value: "high" },
+  // A saved model the agent's list doesn't offer still shows as the current choice.
+  expect(model.textContent).toContain("example-model");
+  fireEvent.pointerDown(model, { button: 0, pointerType: "mouse" });
+  await screen.findByRole("option", { name: "Opus" });
+  expect(screen.getByRole("option", { name: "example-model" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("option", { name: "Opus" }));
+  // Effort lists only the levels the agent's harness supports.
+  fireEvent.pointerDown(screen.getByRole("combobox", { name: "Default effort" }), {
+    button: 0,
+    pointerType: "mouse",
   });
+  await screen.findByRole("option", { name: "High" });
+  expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+    "Agent default",
+    "Low",
+    "Medium",
+    "High",
+    "xHigh",
+    "Max",
+  ]);
+  fireEvent.click(screen.getByRole("option", { name: "High" }));
   fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
   await screen.findByText(
     "Session defaults changed. Reload the current values before saving again.",
   );
   expect(writes).toEqual([
-    { model: "new-model", effort: "high", expected: { model: "example-model", effort: "medium" } },
+    { model: "opus", effort: "high", expected: { model: "example-model", effort: "medium" } },
   ]);
   fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
   await waitFor(() =>
-    expect((screen.getByRole("textbox", { name: "Default model" }) as HTMLInputElement).value).toBe(
+    expect(screen.getByRole("combobox", { name: "Default model" }).textContent).toContain(
       "another-model",
     ),
   );
   expect(reads).toBe(2);
+  await pick("Default model", "Agent default");
   fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
   await screen.findByText(
     "Session defaults are read-only. Manager access is required to view or change them.",
   );
+  expect(writes[1]).toEqual({
+    model: null,
+    effort: "high",
+    expected: { model: "another-model", effort: "high" },
+  });
   expect(screen.queryByRole("button", { name: "Save session defaults" })).toBeNull();
+});
+
+/** Serves session defaults with *extra*, records writes, and lists no agents to this Manager. */
+function serveDefaultsWithoutCatalog(extra: Record<string, unknown>) {
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/factory/session-defaults")) {
+      if (init?.method === "PATCH") {
+        writes.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ model: null, effort: "ultra" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ...sessionDefaults, ...extra }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [], next_cursor: null, has_more: false }), {
+      status: 200,
+    });
+  });
+  return writes;
+}
+
+it("offers the owner's agent's choices to a Manager whose catalog doesn't list it", async () => {
+  serveDefaultsWithoutCatalog({ harness: "claude-native" });
+  renderRules("rules_section=mandate", LEVEL_MANAGE);
+  fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+  fireEvent.pointerDown(await screen.findByRole("combobox", { name: "Default model" }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  expect(await screen.findByRole("option", { name: "Opus" })).toBeTruthy();
+});
+
+it.each([null, "claude-sdk"])(
+  "keeps every level and a saved one when the agent's levels are unknown (%s)",
+  async (harness) => {
+    const writes = serveDefaultsWithoutCatalog({ effort: "ultra", harness });
+    renderRules("rules_section=mandate", LEVEL_MANAGE);
+    fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+    await screen.findByRole("combobox", { name: "Default model" });
+    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Default effort" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    await screen.findByRole("option", { name: "High" });
+    expect(screen.getAllByRole("option")).toHaveLength(9);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("listbox")).toBeNull());
+    await pick("Default model", "Agent default");
+    fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toEqual({
+      model: null,
+      effort: "ultra",
+      expected: { model: "example-model", effort: "ultra" },
+    });
+  },
+);
+
+it("shows session defaults with no editable field to a session that may not change them", async () => {
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = String(input);
+    const catalog = serveAgentCatalog(url);
+    if (catalog) return catalog;
+    if (url.endsWith("/factory/session-defaults")) {
+      return new Response(JSON.stringify({ ...sessionDefaults, can_edit: [] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
+  });
+  renderRules("rules_section=mandate", LEVEL_MANAGE);
+  fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
+  const model = await screen.findByRole("combobox", { name: "Default model" });
+  expect((model as HTMLButtonElement).disabled).toBe(true);
+  expect(
+    (screen.getByRole("combobox", { name: "Default effort" }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  expect(
+    (screen.getByRole("button", { name: "Save session defaults" }) as HTMLButtonElement).disabled,
+  ).toBe(true);
 });
 
 // Old bookmarks and unrelated panel state can break despite correct-looking section links.
