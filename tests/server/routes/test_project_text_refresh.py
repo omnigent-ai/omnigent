@@ -1,4 +1,4 @@
-# Guards project-text edits. The flag test is a gate proof, so it also passes on the base.
+# Guards project-text edits: live sessions get new text, or one reset on an old runner.
 """A Factory mandate or persona edit reaches the live sessions it changes; the flag gates it."""
 
 from __future__ import annotations
@@ -46,6 +46,11 @@ AGENT_ID = generate_agent_id()
 OTHER_ROLE_ID = "role-other"
 _BACKGROUND_TASK_PREFIXES = ("project-text-refresh:", "relaunch-stale-runner:")
 MakeApp = Callable[[str], Awaitable[tuple[httpx.AsyncClient, Any]]]
+# Measured on one page of matches: the edit and its refresh reads, then the statements one
+# refresh-only request costs. Flat in the number of runners; a project with no candidates
+# costs the edit alone (21 statements).
+FIXED_STATEMENTS = 31
+PUSH_STATEMENTS = 9
 
 
 @pytest_asyncio.fixture
@@ -88,9 +93,43 @@ def _runner(requests: list[httpx.Request]) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(record), base_url="http://runner")
 
 
-def _attach_runner(app: Any, requests: list[httpx.Request], *, capabilities: list[str]) -> None:
+def _flaky_runner(requests: list[httpx.Request]) -> httpx.AsyncClient:
+    """A runner whose first reset fails and whose later requests succeed."""
+
+    def record(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        resets = [item for item in requests if item.url.path.endswith("/reset-state")]
+        if request.url.path.endswith("/reset-state") and len(resets) == 1:
+            return httpx.Response(500, json={"error": "reset refused"})
+        return httpx.Response(200, json={"status": "ok"})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(record), base_url="http://runner")
+
+
+def _stepped_runner(
+    requests: list[httpx.Request], gates: list[asyncio.Event]
+) -> httpx.AsyncClient:
+    """A runner that holds request ``i`` until ``gates[i]`` is set; later requests pass."""
+
+    async def record(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        index = len(requests) - 1
+        if index < len(gates):
+            await gates[index].wait()
+        return httpx.Response(200, json={"status": "ok"})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(record), base_url="http://runner")
+
+
+def _attach_runner(
+    app: Any,
+    requests: list[httpx.Request],
+    *,
+    capabilities: list[str],
+    runner: httpx.AsyncClient | None = None,
+) -> None:
     register_test_runner(app, RUNNER_ID, capabilities=capabilities)
-    app.state.runner_router._clients[RUNNER_ID] = _runner(requests)
+    app.state.runner_router._clients[RUNNER_ID] = runner or _runner(requests)
 
 
 def _live_session(
@@ -121,21 +160,25 @@ def _live_session(
 
 
 def _pushed(requests: list[httpx.Request]) -> list[tuple[str, str]]:
-    """(session id, pushed text) for each session-init the runner received, in order."""
+    """(session id, text) for each refresh-only request the runner received, in order."""
     pushed = []
     for request in requests:
-        if request.method == "POST" and request.url.path == "/v1/sessions":
+        if request.method == "POST" and request.url.path.endswith("/instructions"):
             body = json.loads(request.content)
-            pushed.append(
-                (body["session_id"], body[SESSION_INIT_PAYLOAD_KEY]["session_instructions"])
-            )
+            pushed.append((request.url.path.split("/")[3], body["session_instructions"]))
     return pushed
 
 
-async def _initialize(
-    app: Any, db_uri: str, session_id: str, requests: list[httpx.Request]
-) -> None:
-    """Initialize *session_id* on the fake runner through the real initializer, then forget it."""
+def _init_bodies(requests: list[httpx.Request]) -> list[dict[str, Any]]:
+    return [
+        json.loads(request.content)
+        for request in requests
+        if request.method == "POST" and request.url.path == "/v1/sessions"
+    ]
+
+
+async def _initialize(app: Any, db_uri: str, session_id: str) -> None:
+    """Initialize *session_id* on the fake runner through the real initializer."""
     conversation = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conversation is not None
     runner = app.state.runner_router._clients[RUNNER_ID]
@@ -143,7 +186,6 @@ async def _initialize(
         conversation, runner, timeout=10
     )
     assert response.status_code == 200, response.text
-    requests.clear()
 
 
 def _resets(requests: list[httpx.Request]) -> list[str]:
@@ -177,25 +219,16 @@ def _status(session_id: str, status: str) -> Iterator[None]:
         _session_status_cache.pop(session_id, None)
 
 
-async def _edit_mandate(client: httpx.AsyncClient, project_id: str, mandate: str) -> None:
-    response = await client.patch(
-        f"/v1/projects/{project_id}/factory/settings", json={"mandate": mandate}, headers=AS_ALICE
-    )
-    assert response.status_code == 200, response.text
-    await _settle()
-
-
-# The edit and its refresh reads, including the count read taken only at the cap, then one
-# push body read per handled session.
-FIXED_STATEMENTS = 29
-PUSH_STATEMENTS = 12
-
-
 async def _edit_mandate_nowait(client: httpx.AsyncClient, project_id: str, mandate: str) -> None:
     response = await client.patch(
         f"/v1/projects/{project_id}/factory/settings", json={"mandate": mandate}, headers=AS_ALICE
     )
     assert response.status_code == 200, response.text
+
+
+async def _edit_mandate(client: httpx.AsyncClient, project_id: str, mandate: str) -> None:
+    await _edit_mandate_nowait(client, project_id, mandate)
+    await _settle()
 
 
 @pytest.mark.asyncio
@@ -210,7 +243,8 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     second = _live_session(db_uri, project_id)
     elsewhere = _live_session(db_uri, await _project(client, db_uri))
     for session_id in (first, second):
-        await _initialize(app, db_uri, session_id, requests)
+        await _initialize(app, db_uri, session_id)
+    requests.clear()
 
     await _edit_mandate(client, project_id, "Ship weekly.")
     pushed = _pushed(requests)
@@ -225,6 +259,7 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     assert all("Ship daily." in text and "Ship weekly." not in text for text in latest.values())
     assert elsewhere not in {session_id for session_id, _ in pushed}
     assert _resets(requests) == []
+    assert _init_bodies(requests) == []
 
 
 @pytest.mark.asyncio
@@ -236,8 +271,11 @@ async def test_a_persona_edit_pushes_only_the_sessions_of_that_role(
     _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
     project_id = await _project(client, db_uri)
     lead_session = _live_session(db_uri, project_id, identity_id=LEAD_IDENTITY_UUID)
-    await _initialize(app, db_uri, lead_session, requests)
-    _live_session(db_uri, project_id, identity_id=OTHER_ROLE_ID)
+    other_session = _live_session(db_uri, project_id, identity_id=OTHER_ROLE_ID)
+    # Both sessions are ready, so only the persona filter keeps the other role out.
+    for session_id in (lead_session, other_session):
+        await _initialize(app, db_uri, session_id)
+    requests.clear()
 
     edited = await client.patch(
         f"/v1/projects/{project_id}/identities/orchestrator",
@@ -334,15 +372,34 @@ async def test_an_opencode_session_is_relaunched_rather_than_pushed_even_on_a_ne
     assert _pushed(requests) == []
 
 
-def _gated_runner(requests: list[httpx.Request], gate: asyncio.Event) -> httpx.AsyncClient:
-    """A runner that records each request, then answers once *gate* is set."""
+@pytest.mark.asyncio
+async def test_a_failed_reset_is_retried_by_the_next_edit_and_the_next_launch_has_the_text(
+    factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
+) -> None:
+    client, app = factory_app
+    requests: list[httpx.Request] = []
+    _attach_runner(
+        app,
+        requests,
+        capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH],
+        runner=_flaky_runner(requests),
+    )
+    project_id = await _project(client, db_uri)
+    session_id = _live_session(db_uri, project_id, harness="opencode-native")
+    await _initialize(app, db_uri, session_id)
+    requests.clear()
 
-    async def record(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        await gate.wait()
-        return httpx.Response(200, json={"status": "ok"})
-
-    return httpx.AsyncClient(transport=httpx.MockTransport(record), base_url="http://runner")
+    with _status(session_id, "idle"):
+        await _edit_mandate(client, project_id, "Ship weekly.")
+        assert _resets(requests) == [session_id]
+        await _edit_mandate(client, project_id, "Ship daily.")
+    assert _resets(requests) == [session_id, session_id]
+    # The reset that succeeded leaves the session to re-initialize with the current text.
+    requests.clear()
+    await _initialize(app, db_uri, session_id)
+    [init_body] = _init_bodies(requests)
+    text = init_body[SESSION_INIT_PAYLOAD_KEY]["session_instructions"]
+    assert "Ship daily." in text and "Ship weekly." not in text
 
 
 @pytest.mark.asyncio
@@ -355,7 +412,8 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
     project_id = await _project(client, db_uri)
     sessions = [_live_session(db_uri, project_id) for _ in range(MAX_SESSIONS_PER_EDIT + 5)]
     for session_id in sessions:
-        await _initialize(app, db_uri, session_id, requests)
+        await _initialize(app, db_uri, session_id)
+        requests.clear()
 
     with caplog.at_level(logging.INFO, logger="omnigent.server.project_text_refresh"):
         with recorded_statements(db_uri) as statements:
@@ -364,36 +422,47 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
     pushed = _pushed(requests)
     assert len(pushed) == MAX_SESSIONS_PER_EDIT
     assert len({session_id for session_id, _ in pushed}) == MAX_SESSIONS_PER_EDIT
-    assert any("5 session(s) past the cap" in record.getMessage() for record in caplog.records)
+    assert any("5 matching session(s)" in record.getMessage() for record in caplog.records)
     assert len(statements) == FIXED_STATEMENTS + PUSH_STATEMENTS * MAX_SESSIONS_PER_EDIT
 
 
 @pytest.mark.asyncio
-async def test_edits_during_a_run_cost_one_rerun_with_the_latest_text(
+async def test_edits_during_a_run_and_its_rerun_each_cost_at_most_one_more_pass(
     factory_app: tuple[httpx.AsyncClient, Any], db_uri: str
 ) -> None:
     client, app = factory_app
     requests: list[httpx.Request] = []
-    gate = asyncio.Event()
-    gate.set()
-    register_test_runner(app, RUNNER_ID, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
-    app.state.runner_router._clients[RUNNER_ID] = _gated_runner(requests, gate)
+    # Empty while the session initializes, so its init passes; filled once the edits start.
+    gates: list[asyncio.Event] = []
+    _attach_runner(
+        app,
+        requests,
+        capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH],
+        runner=_stepped_runner(requests, gates),
+    )
     project_id = await _project(client, db_uri)
     session_id = _live_session(db_uri, project_id)
-    await _initialize(app, db_uri, session_id, requests)
+    await _initialize(app, db_uri, session_id)
+    requests.clear()
+    gates.extend([asyncio.Event(), asyncio.Event()])
+    first_run_gate, rerun_gate = gates
 
-    gate.clear()
     await _edit_mandate_nowait(client, project_id, "First.")
     await poll_until_async(lambda: len(requests) == 1, timeout_s=10.0, interval_s=0.01)
-    for mandate in ("Second.", "Third.", "Fourth."):
+    for mandate in ("Second.", "Third."):
         await _edit_mandate_nowait(client, project_id, mandate)
-    gate.set()
+    first_run_gate.set()
+    await poll_until_async(lambda: len(requests) == 2, timeout_s=10.0, interval_s=0.01)
+    # This edit lands during the rerun, so it earns one more pass with its text.
+    await _edit_mandate_nowait(client, project_id, "Fourth.")
+    rerun_gate.set()
     await _settle()
 
     pushed = _pushed(requests)
-    assert [session for session, _ in pushed] == [session_id, session_id]
+    assert [session for session, _ in pushed] == [session_id] * 3
     assert "First." in pushed[0][1]
-    assert "Fourth." in pushed[1][1]
+    assert "Third." in pushed[1][1]
+    assert "Fourth." in pushed[2][1]
 
 
 @pytest.mark.asyncio
