@@ -27,6 +27,11 @@ outcome — a 499 ("client closed request") response with no unhandled-exception
 error log — while a *genuine* handler exception still books as an unhandled
 500 ``internal_error``.
 
+When the request's own task is cancelled instead (a proxy sever or a
+graceful-shutdown deadline), the middleware sees a bare ``CancelledError``
+while awaiting ``call_next``; it must book the same 499 rather than ``ok``
+with no status, and keep propagating the cancellation.
+
 The fault routes are mounted on the **real** ``create_app`` ASGI stack, so the
 tests drive the genuine ``_record_server_metrics`` middleware and the genuine
 catch-all ``Exception`` handler.
@@ -36,12 +41,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi import APIRouter, Request
 
+from omnigent import debug_logging as dl
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as app_module
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -55,6 +62,7 @@ pytestmark = pytest.mark.asyncio
 
 _CANCELLED_PATH = "/v1/__test_cancelled_midflight"
 _BOOM_PATH = "/v1/__test_genuine_error"
+_SLOW_READ_PATH = "/v1/__test_slow_read"
 
 
 def _build_fault_router() -> APIRouter:
@@ -70,6 +78,10 @@ def _build_fault_router() -> APIRouter:
 
     ``_BOOM_PATH`` raises a genuine ``RuntimeError`` — the unhandled-server-
     error shape that must keep booking as a 500.
+
+    ``_SLOW_READ_PATH`` stands in for a slow proxied read: it signals
+    ``app.state.slow_read_started`` and then waits until its request task is
+    cancelled.
     """
     router = APIRouter()
 
@@ -87,6 +99,12 @@ def _build_fault_router() -> APIRouter:
     @router.get(_BOOM_PATH)
     async def _genuine_error(request: Request) -> dict[str, str]:
         raise RuntimeError("boom")
+
+    @router.get(_SLOW_READ_PATH)
+    async def _slow_read(request: Request) -> dict[str, str]:
+        request.app.state.slow_read_started.set()
+        await asyncio.sleep(3600)
+        return {"unreachable": "true"}  # pragma: no cover
 
     return router
 
@@ -194,3 +212,54 @@ async def test_genuine_handler_error_still_books_as_unhandled_500(
     assert matching, "a genuine error must still reach the catch-all handler"
     exc = matching[0].exc_info[1] if matching[0].exc_info else None
     assert isinstance(exc, RuntimeError) and str(exc) == "boom", exc
+
+
+async def test_cancelled_request_task_books_as_client_closed(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A request whose own task is cancelled mid-read books 499, not ok/none."""
+    monkeypatch.setattr(dl.DebugLogHandler, "_FLUSH_WAIT", 0.01)
+    monkeypatch.setattr(dl, "_active_sink", None)
+    end_rows: list[dl.DebugLogRow] = []
+    got_end = threading.Event()
+
+    def send(batch: list[dl.DebugLogRow]) -> None:
+        for row in batch:
+            if row["event_name"] == "_slow_read" and row["attributes"].get("phase") != "start":
+                end_rows.append(row)
+                got_end.set()
+
+    dl.attach_debug_log_sink([], source="server", level=logging.INFO, send=send)
+    sink = dl._active_sink
+    assert sink is not None
+    app = _make_app(db_uri, tmp_path)
+    app.state.slow_read_started = asyncio.Event()
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            caplog.set_level(logging.INFO, logger="omnigent.server.app")
+            request_task = asyncio.create_task(client.get(_SLOW_READ_PATH))
+            await asyncio.wait_for(app.state.slow_read_started.wait(), timeout=10)
+            request_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request_task
+        assert await asyncio.to_thread(got_end.wait, 5.0), "no audit end row was emitted"
+    finally:
+        dl.audit_event_logger().removeHandler(sink)
+        dl.sse_event_logger().removeHandler(sink)
+        sink.close()
+
+    assert [(row["attributes"]["phase"], row["attributes"]["status"]) for row in end_rows] == [
+        ("ok", "499")
+    ]
+    assert any(
+        rec.name == "omnigent.server.app"
+        and rec.levelno == logging.INFO
+        and rec.getMessage()
+        == f"Request cancelled while awaiting a response: GET {_SLOW_READ_PATH}"
+        for rec in caplog.records
+    ), f"captured: {[(r.levelname, r.getMessage()) for r in caplog.records]!r}"

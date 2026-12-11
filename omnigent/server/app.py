@@ -3812,6 +3812,16 @@ def create_app(
                 status_code=_HTTP_CLIENT_CLOSED_REQUEST,
                 headers={"X-Request-Id": request_id},
             )
+        except asyncio.CancelledError:
+            # This request's own task was cancelled while awaiting the
+            # downstream app (a proxy sever or graceful-shutdown deadline).
+            status_code = _HTTP_CLIENT_CLOSED_REQUEST
+            _logger.info(
+                "Request cancelled while awaiting a response: %s %s",
+                request.method,
+                request.url.path,
+            )
+            raise
         except Exception:
             failed = True
             raise
