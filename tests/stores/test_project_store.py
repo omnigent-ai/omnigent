@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -622,6 +624,65 @@ def test_list_empty(store: SqlAlchemyProjectStore) -> None:
     assert store.list(user_id="alice@example.com") == []
 
 
+@contextmanager
+def _project_reads(store: SqlAlchemyProjectStore) -> Iterator[list[tuple[str, Any]]]:
+    """Record each statement on the ``projects`` table with its parameters."""
+    reads: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        if "FROM projects" in statement:
+            reads.append((statement, parameters))
+
+    sa.event.listen(store._engine, "before_cursor_execute", record)
+    try:
+        yield reads
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record)
+
+
+def test_list_walks_index_ordered_keyset_pages_up_to_the_cap(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each ``list`` read is a LIMITed index seek; the walk stops at the cap."""
+    monkeypatch.setattr(project_store_module, "_LIST_PAGE_SIZE", 2)
+    monkeypatch.setattr(project_store_module, "MAX_LISTED_PROJECTS", 5)
+    for index in range(6):
+        store.create(_uid(f"walk-{index}"), f"Walk {index}", "alice@example.com")
+    store.create(_uid("walk-bob"), "Bob", "bob@example.com")
+    everything, _ = store.list_page(user_id="alice@example.com", limit=10)
+
+    with _project_reads(store) as reads:
+        listed = store.list(user_id="alice@example.com")
+    assert listed == everything[:5]
+    assert len(reads) == 3 and all("LIMIT" in statement for statement, _ in reads)
+    with _project_reads(store) as single:
+        assert [p.name for p in store.list(user_id="bob@example.com")] == ["Bob"]
+    assert len(single) == 1
+    if store._engine.dialect.name == "sqlite":
+        statement, parameters = reads[1]
+        with store._engine.connect() as connection:
+            plan = str(
+                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+            )
+        assert "ix_projects_user_id" in plan and "TEMP B-TREE" not in plan, plan
+
+
+def test_get_many_reads_only_the_given_owned_ids_in_batches(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``get_many`` skips other owners and unknown ids and returns ``list`` order."""
+    monkeypatch.setattr(project_store_module, "_ID_BATCH_SIZE", 2)
+    owned = [store.create(_uid(f"many-{seed}"), seed, "alice@example.com") for seed in "abc"]
+    theirs = store.create(_uid("many-bob"), "Bob", "bob@example.com")
+    requested = [owned[2].id, owned[0].id, theirs.id, _uid("many-missing"), owned[0].id]
+
+    with _project_reads(store) as reads:
+        found = store.get_many([*requested, owned[1].id], user_id="alice@example.com")
+    assert found == store.list(user_id="alice@example.com")
+    assert len(reads) == 3 and all(" IN " in statement for statement, _ in reads)
+    assert store.get_many([], user_id="alice@example.com") == []
+
+
 # ── single-user (None owner) vs multi-user isolation ────────────────────────
 
 
@@ -950,6 +1011,28 @@ def test_order_owner_isolation_and_last_write_wins(store: SqlAlchemyProjectStore
     store.save_order(None, user_id=None)
     assert store.get_order(user_id=None) is None
     assert store.get_order(user_id="alice") == [other.id]
+
+
+def test_order_validates_ownership_by_reading_only_the_submitted_ids(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saving an order reads the submitted ids in batches, not every owned project."""
+    monkeypatch.setattr(project_store_module, "_ID_BATCH_SIZE", 2)
+    ids = [store.create(_uid(f"ordered-{index}"), f"O{index}", None).id for index in range(3)]
+    store.create(_uid("ordered-unranked"), "Unranked", None)
+
+    with _project_reads(store) as reads:
+        store.save_order(ids[::-1], user_id=None)
+    assert store.get_order(user_id=None) == ids[::-1]
+    assert len(reads) == 2 and all(" IN " in statement for statement, _ in reads)
+
+
+def test_name_probe_stops_at_the_first_match(store: SqlAlchemyProjectStore) -> None:
+    """The duplicate-name probe is LIMITed to one row."""
+    with _project_reads(store) as reads:
+        store.create(_uid("probe"), "Probe", "alice@example.com")
+    probes = [statement for statement, _ in reads if statement.lstrip().startswith("SELECT")]
+    assert len(probes) == 1 and "LIMIT" in probes[0], probes
 
 
 def test_order_workspace_isolation(store: SqlAlchemyProjectStore) -> None:

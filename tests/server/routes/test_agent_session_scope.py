@@ -24,6 +24,7 @@ from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
@@ -401,6 +402,8 @@ async def test_session_project_summaries_follow_the_callers_scope(
         monkeypatch.setattr(AgentSessionScope, "source", unreachable)
     elif caller in {"named", "token_only", "unverified"}:
         monkeypatch.setattr(SqlAlchemyConversationStore, "list_projects", unreachable)
+        # A scoped caller reads only its sessions' projects, not the owner's whole list.
+        monkeypatch.setattr(SqlAlchemyProjectStore, "list", unreachable)
 
     response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
     assert response.status_code == 200, response.text
