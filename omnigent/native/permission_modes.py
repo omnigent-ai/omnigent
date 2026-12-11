@@ -117,21 +117,18 @@ def without_codex_permission_args(args: Sequence[str] | None) -> list[str]:
     index = 0
     while index < len(args):
         arg = args[index]
+        # A following option is never a value; e.g. a bare ``-c`` is Claude's ``--continue``.
+        has_value = index + 1 < len(args) and not args[index + 1].startswith("-")
         if arg == "--dangerously-bypass-approvals-and-sandbox":
             index += 1
             continue
         if arg in value_options:
-            index += 2
+            index += 2 if has_value else 1
             continue
         if arg.startswith(("--ask-for-approval=", "-a=", "--sandbox=", "-s=")):
             index += 1
             continue
-        # An option after ``-c`` is not its value: there ``-c`` is Claude's bare ``--continue``.
-        if (
-            arg in {"--config", "-c"}
-            and index + 1 < len(args)
-            and not args[index + 1].startswith("-")
-        ):
+        if arg in {"--config", "-c"} and has_value:
             key = args[index + 1].partition("=")[0].strip()
             if key in config_keys:
                 index += 2
