@@ -783,6 +783,55 @@ class ResourceEventData(BaseModel):
     resource: dict[str, Any] | None = None
 
 
+class A2uiProducerData(BaseModel):
+    """
+    Who produced an A2UI surface.
+
+    :param kind: ``"tool"`` for the ``sys_a2ui_render`` tool (interactive),
+        ``"mcp"`` for a managed-MCP tool result (display-only).
+    :param name: Agent name for ``tool``, MCP server name for ``mcp``.
+    """
+
+    kind: Literal["tool", "mcp"]
+    name: str
+
+
+class A2uiSurfaceMutationData(BaseModel):
+    """
+    One accepted change to an A2UI surface instance.
+
+    Clients fold these per ``instance_id`` in ``revision`` order to draw the
+    surface; the creating item (revision 1) anchors it in the transcript.
+    Listed in :data:`NON_CONTENT_ITEM_TYPES`, so it never reaches the model.
+
+    :param instance_id: Server-assigned instance id (32 hex chars).
+    :param surface_id: The producer's ``surfaceId``, e.g. ``"booking"``.
+    :param revision: 1 for the creating item, then +1 per mutation.
+    :param op_id: Producer operation id shared by one batch, e.g. a tool
+        ``call_id``; survives transport retries.
+    :param owner_invocation_id: Invocation that rendered it, when known.
+    :param producer: Who produced the surface.
+    :param title: Display title from the ``createSurface`` extension
+        ``metadata.extensions.omnigent_title``, else the ``surface_id``.
+    :param catalog_id: The catalog the surface uses.
+    :param interactive: ``False`` for display-only (MCP) surfaces.
+    :param closed: ``True`` on the item that closes the instance.
+    :param messages: The A2UI v1.0 messages addressed to this instance.
+    """
+
+    instance_id: str
+    surface_id: str
+    revision: int = Field(ge=1)
+    op_id: str
+    owner_invocation_id: str | None = None
+    producer: A2uiProducerData
+    title: str | None = None
+    catalog_id: str
+    interactive: bool
+    closed: bool = False
+    messages: list[dict[str, Any]]
+
+
 class TerminalCommandSubmission(BaseModel):
     """Server-owned identity of the web submission consumed by a shell input."""
 
@@ -960,6 +1009,7 @@ ItemData = (
     | RoutingDecisionData
     | SlashCommandData
     | TerminalCommandData
+    | A2uiSurfaceMutationData
 )
 
 ITEM_TYPE_TO_DATA_CLS: dict[str, type[BaseModel]] = {
@@ -974,6 +1024,7 @@ ITEM_TYPE_TO_DATA_CLS: dict[str, type[BaseModel]] = {
     "routing_decision": RoutingDecisionData,
     "slash_command": SlashCommandData,
     "terminal_command": TerminalCommandData,
+    "a2ui_surface_mutation": A2uiSurfaceMutationData,
 }
 
 # Item types that are metadata / lifecycle events — not content
@@ -981,6 +1032,7 @@ ITEM_TYPE_TO_DATA_CLS: dict[str, type[BaseModel]] = {
 # Used by _sync_history and _load_initial_history to filter.
 NON_CONTENT_ITEM_TYPES: frozenset[str] = frozenset(
     {
+        "a2ui_surface_mutation",
         "compaction",
         "error",
         "resource_event",
