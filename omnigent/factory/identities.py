@@ -106,7 +106,7 @@ def _role_agent_and_spec(
                 spec = factory.agent_cache.load_spec(
                     agent.id, agent.bundle_location, expand_env=agent.operator_authored
                 )
-            except Exception:
+            except (OmnigentError, KeyError, ValueError, ImportError, OSError):
                 _logger.warning("agent %r spec failed to load", agent.id)
         cache[key] = (agent, spec)
     return cache[key]
