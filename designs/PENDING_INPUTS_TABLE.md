@@ -384,16 +384,31 @@ Schema and code ship separately, in this order:
    releases, each worker also runs a slow item-based sweep, one per host or
    runner every 10 minutes. It delivers anything the union missed and logs a
    mismatch counter.
-5. **Cleanup.** Remove the flags once no supported version older than
-   step 2 can run, including on rollback. Remove the item-based sweep at the
-   same point, not earlier: until then, an older server that crashes between
-   its item and its label leaves an input that only the sweep can find.
-   Claims keep checking the item status.
+5. **Cleanup**, in two stages. Until both are done, an older server that
+   crashes between its item and its label leaves an input only the sweep
+   can find:
+   1. A release removes `pending_input_index_writes`, so it always writes
+      the index.
+   2. Once that release is the oldest version that can run, including on
+      rollback, a later release runs the reconcile once more. It then
+      removes the item-based sweep and `pending_input_index_reads`.
+
+   Claims keep checking the item status throughout.
 
 Feature-flag checks:
 
-- Both flags are read at the point of use, inside the store transaction and
-  at the top of each worker pass. They take effect live.
+- Both flags are `FeatureDefinition` entries in
+  `omnigent/server/feature_flags.py`. They are read through the app's
+  `FeatureFlags` provider at each point of use, as `host_saved_input_scan`
+  is:
+  - Writes are checked inside the store transaction. The store takes a
+    predicate from the app instead of a value cached at construction.
+  - Reads are checked at the top of each worker pass.
+
+  Nothing caches the value. A deployment whose provider resolves flags live
+  gets a live switch. With the default provider, built once from
+  `OMNIGENT_FEATURES`, a change takes effect on restart, as it does for every
+  other server flag.
 - Turning reads off goes back to item reads, which are always complete
   because items are always written.
 - Turning writes off also turns reads off. Turning writes back on requires
@@ -441,6 +456,9 @@ Feature-flag checks:
   is still discovered through its label and is never claimed twice once
   reads are on. An input saved with no index row and no label (the crash
   window) is found by the sweep.
+- Cleanup-era test: a reader with the sweep removed, next to a writer that
+  has index writes off, misses nothing only if the stage 1 release is the
+  oldest that can run. This is a guard for the cleanup criterion.
 - Lock-order tests: `delete_conversation` concurrent with a transition and
   with the reconcile on the same conversation, on PostgreSQL and MySQL.
 - Query-count tests for one idle host-worker page and one idle runner-worker
