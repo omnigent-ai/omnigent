@@ -1707,6 +1707,12 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
 
     _run_repository_git: GitCommandRunner | None = None
 
+    def __init__(self, watch_path: Path) -> None:
+        super().__init__(watch_path)
+        # Each child's repository verdict under its ``.git`` entry's stat, so
+        # routing a path costs one stat. Request copies share it with this one.
+        self._repository_verdicts: dict[Path, tuple[tuple[int, int, int], bool]] = {}
+
     def needs_snapshot(self, path: str) -> bool:
         return self._owner(path) is None and super().needs_snapshot(path)
 
@@ -1744,7 +1750,7 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
                     if entry.name in _SKIP_DIRS or not entry.is_dir(follow_symlinks=False):
                         continue
                     root = Path(entry.path)
-                    if _is_readable_git_repo(root):
+                    if self._is_repository(root, revalidate=True):
                         roots[entry.name] = root
                         if len(roots) > 32:
                             raise GitStatusUnavailable("Workspace exceeds 32 repositories")
@@ -1762,7 +1768,28 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         if len(parts) < 2 or parts[0] in _SKIP_DIRS:
             return None
         root = self._cwd / parts[0]
-        return (parts[0], root) if not root.is_symlink() and _is_readable_git_repo(root) else None
+        return (parts[0], root) if not root.is_symlink() and self._is_repository(root) else None
+
+    def _is_repository(self, root: Path, *, revalidate: bool = False) -> bool:
+        """Return whether *root* is a repository git can read.
+
+        The verdict is kept until *root*'s ``.git`` entry changes; *revalidate*
+        checks again regardless, as discovery does for every listing.
+
+        :param root: A direct child of the workspace.
+        :param revalidate: Ignore a kept verdict.
+        """
+        try:
+            git_entry = (root / ".git").stat()
+        except OSError:
+            return False
+        signature = (git_entry.st_ino, git_entry.st_mtime_ns, git_entry.st_size)
+        kept = self._repository_verdicts.get(root)
+        if not revalidate and kept is not None and kept[0] == signature:
+            return kept[1]
+        verdict = _is_readable_git_repo(root)
+        self._repository_verdicts[root] = (signature, verdict)
+        return verdict
 
     def _reader(self, root: Path) -> GitFilesystemRegistry:
         if self._run_repository_git is None:
