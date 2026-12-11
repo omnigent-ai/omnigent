@@ -3655,9 +3655,16 @@ async def test_a_role_whose_agent_spec_wont_load_still_lists_and_saves(
         return original_load_spec(self, agent_id, *args, **kwargs)
 
     monkeypatch.setattr(AgentCache, "load_spec", load_spec)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "permission_mode": "read-only"},
+    )
     listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
     assert listed.status_code == 200, listed.text
     [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
+    assert role["saved_permission_mode"] == "read-only"
     assert role["effective_harness"] is None
     assert role["effective_permission_mode"] is None
     assert role["available_permission_modes"] == []
@@ -3734,7 +3741,7 @@ async def test_a_role_with_no_agent_shows_unknown_permission_fields(
     read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
     assert read.status_code == 200, read.text
     body = read.json()
-    assert body["saved_permission_mode"] is None
+    assert body["saved_permission_mode"] == "read-only"
     assert body["effective_permission_mode"] is None
     assert body["effective_harness"] is None
     assert body["available_permission_modes"] == []

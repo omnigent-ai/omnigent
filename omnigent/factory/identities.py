@@ -125,14 +125,15 @@ def _role_permission(
     The role's override wins, then the project's mode, then its agent's mode when the
     agent runs on this harness, then the harness default.
     """
+    saved = overrides.get("permission_mode")
+    saved = saved if isinstance(saved, str) else None
     agent, spec = _role_agent_and_spec(factory, project, identity_agent_id, cache)
+    # Without a readable agent the effective fields are unknown, but the stored mode still shows.
     if agent is None:
-        # Launch falls back to a default agent here, which this view can't pick, so the role's
-        # harness and modes are unknown.
-        return _RolePermission(None, None, None)
+        # Launch falls back to a default agent here, which this view can't pick.
+        return _RolePermission(None, saved, None)
     if spec is None and factory.agent_cache is not None:
-        # The agent exists but its spec failed to load, so none of the role's modes are known.
-        return _RolePermission(None, None, None)
+        return _RolePermission(None, saved, None)
     native = native_coding_agent_for_agent_name(agent.name)
     declared = spec_harness(spec)
     declared = canonicalize_harness(declared) or declared
@@ -143,8 +144,6 @@ def _role_permission(
         harness = canonicalize_harness(setting) or setting
     else:
         harness = declared
-    saved = overrides.get("permission_mode")
-    saved = saved if isinstance(saved, str) else None
     project_mode = project.config.get("permission_mode")
     project_mode = project_mode if isinstance(project_mode, str) else None
     spec_mode = None
