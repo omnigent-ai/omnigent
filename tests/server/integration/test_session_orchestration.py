@@ -2937,7 +2937,7 @@ async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(
     )
     assert response.status_code == 201, response.text
     created = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
-    assert created.terminal_launch_args == full_access
+    assert created is not None and created.terminal_launch_args == full_access
 
 
 async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(

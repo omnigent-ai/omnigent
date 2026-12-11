@@ -932,10 +932,15 @@ async def test_factory_off_agent_skip_mode_check_makes_no_project_read(
     db_uri: str,
 ) -> None:
     """With Factory off on the deployment, an agent's skip-mode change reads no project."""
+    import uuid
+
     from tests.server.routes.test_factory_identity_sessions import HEADERS
 
     auth_app.state.one_time_automations_enabled = True
-    source = _owned_session(db_uri)
+    # A project-backed source, so only the Factory gate can keep the project unread.
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Board", "alice@example.com")
+    source = _owned_session(db_uri, project_id=project_id)
     token = "scheduled-agent-skip-token"
     SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
     agent_headers = {
