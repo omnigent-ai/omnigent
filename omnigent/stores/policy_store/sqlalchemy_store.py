@@ -36,6 +36,7 @@ from omnigent.stores.policy_store import (
     ManagedSessionPolicy,
     PolicyStore,
     SessionPolicyLimitExceeded,
+    SessionPolicyNameConflict,
 )
 
 
@@ -60,6 +61,10 @@ def _to_entity(row: SqlPolicy) -> Policy:
         created_by=row.created_by,
         workspace_id=row.workspace_id,
     )
+
+
+# How often a managed sync runs before a lost insert race is reported.
+_SYNC_MANAGED_ATTEMPTS = 3
 
 
 def _bounded_session_rows(session: Session, session_id: str) -> list[SqlPolicy]:
@@ -294,11 +299,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
             holders = {row.name: row.id for row in rows}
             for policy_id, policy in wanted.items():
                 if holders.get(policy.name, policy_id) != policy_id:
-                    raise IntegrityError(
-                        "Duplicate session policy name",
-                        params={"name": policy.name},
-                        orig=Exception(f"UNIQUE constraint: name={policy.name!r}"),
-                    )
+                    raise SessionPolicyNameConflict(policy.name)
             changed = 0
             for row in rows:
                 if row.id not in wanted and manages(row.id, row.name):
@@ -340,7 +341,17 @@ class SqlAlchemyPolicyStore(PolicyStore):
                 changed += 1
             return changed
 
-        return run_write_transaction(self._session_immediate, "sync_managed_policies", write)
+        # A sync racing this one for the same session can insert the same rows first.
+        # That insert fails here on the primary key; the next attempt reads its rows.
+        for attempt in range(_SYNC_MANAGED_ATTEMPTS):
+            try:
+                return run_write_transaction(
+                    self._session_immediate, "sync_managed_policies", write
+                )
+            except IntegrityError:
+                if attempt == _SYNC_MANAGED_ATTEMPTS - 1:
+                    raise
+        raise AssertionError("unreachable")
 
     def list_managed(
         self, session_id: str, *, manages: Callable[[str, str], bool]

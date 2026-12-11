@@ -20,6 +20,14 @@ class SessionPolicyLimitExceeded(Exception):
     """The session holds more policies than a managed read may examine."""
 
 
+class SessionPolicyNameConflict(Exception):
+    """A managed policy's name is held by a session policy the manager does not own."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.name = name
+
+
 @dataclass(frozen=True)
 class ManagedSessionPolicy:
     """A session policy that something other than the session's owner keeps in place.
@@ -181,8 +189,11 @@ class PolicyStore(ABC):
         :param policies: The managed policies it should end with.
         :param manages: Whether the row with this ID and name is the manager's.
         :returns: How many rows were inserted, rewritten or deleted.
-        :raises IntegrityError: A name is held by a row with another ID; its
-            ``params["name"]`` is that name. Nothing is written.
+        Two syncs of the same policies that race converge: the one that loses
+        the insert reads again and finds the rows in place.
+
+        :raises SessionPolicyNameConflict: A name is held by a row with another
+            ID. Nothing is written.
         :raises SessionPolicyLimitExceeded: The session holds more than
             :data:`MANAGED_SESSION_POLICY_READ_LIMIT` policies. Nothing is written.
         """

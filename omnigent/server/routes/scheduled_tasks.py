@@ -1207,7 +1207,8 @@ def create_scheduled_tasks_router(
         try:
             # Named on the session before any policy goes on, and released only once all
             # are off, so a failure part way is retried by the task's next run. Released
-            # only while the label is still this task's: another automation may hold it.
+            # only while the label is still this task's: another automation may hold it,
+            # and then nothing retries a removal that failed here.
             if policies:
                 await asyncio.to_thread(
                     conversation_store.set_labels,

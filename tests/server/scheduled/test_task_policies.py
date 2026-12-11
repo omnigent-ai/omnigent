@@ -316,9 +316,12 @@ async def test_while_the_feature_is_off_a_guarded_session_launches_nothing_and_r
     # Everything else launches as it did before automations had policies.
     await set_launched_session_policies(tree(_RUN_LABELS), launched, enabled=False, **stores)
     await set_launched_session_policies(None, launched, enabled=False, **stores)
-    await set_launched_session_policies(RuntimeError("down"), launched, enabled=False, **stores)
 
     assert store.list_for_session(launched) == []
-    # On, a lookup that failed refuses the launch.
-    with pytest.raises(OmnigentError, match="was not started"):
-        await set_launched_session_policies(RuntimeError("down"), launched, enabled=True, **stores)
+    # A launcher whose root could not be read may be guarded, so it launches nothing
+    # either, whatever the feature says.
+    for enabled in (False, True):
+        with pytest.raises(OmnigentError, match="was not started"):
+            await set_launched_session_policies(
+                RuntimeError("down"), launched, enabled=enabled, **stores
+            )

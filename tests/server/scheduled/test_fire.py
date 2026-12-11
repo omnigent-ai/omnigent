@@ -91,6 +91,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.policy_store import SessionPolicyNameConflict
 from tests.server.helpers import build_agent_bundle
 
 # The trigger form's saved state; see encodeTriggerPrompt in web/.../triggerTemplates.ts.
@@ -705,11 +706,7 @@ class FakePolicyStore:
         wanted = {policy.policy_id: policy for policy in policies}
         for policy_id, policy in wanted.items():
             if any(row.name == policy.name and row.id != policy_id for row in live.values()):
-                raise IntegrityError(
-                    "Duplicate session policy name",
-                    params={"name": policy.name},
-                    orig=Exception(policy.name),
-                )
+                raise SessionPolicyNameConflict(policy.name)
         changed = 0
         for row in live.values():
             if row.id not in wanted and manages(row.id, row.name):

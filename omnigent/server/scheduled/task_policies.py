@@ -16,8 +16,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from sqlalchemy.exc import IntegrityError
-
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
@@ -29,7 +27,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_POLICIES_CLEARED,
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
 )
-from omnigent.stores.policy_store import ManagedSessionPolicy
+from omnigent.stores.policy_store import ManagedSessionPolicy, SessionPolicyNameConflict
 
 _logger = logging.getLogger(__name__)
 
@@ -95,9 +93,8 @@ async def sync_task_policies(
         changed = await asyncio.to_thread(
             policy_store.sync_managed, session_id, wanted, manages=manages
         )
-    except IntegrityError as exc:
-        params = exc.params if isinstance(exc.params, dict) else {}
-        raise TaskPolicyConflict(str(params.get("name", ""))) from None
+    except SessionPolicyNameConflict as exc:
+        raise TaskPolicyConflict(exc.name) from None
     except Exception as exc:
         raise TaskPoliciesNotSet from exc
     if changed:
@@ -278,8 +275,8 @@ async def set_launched_session_policies(
         session, or the error it raised.
     :param enabled: Whether the automation policies feature is on. Off, a launch
         from a session an automation keeps policies on is refused without
-        reading or writing any policy, and a failed lookup is let through, as
-        it was before automations had policies.
+        reading or writing any policy. A lookup that failed refuses the launch
+        either way: the launcher's root could not be read, so it may be guarded.
     :raises OmnigentError: The policies could not be found out or set, or the
         feature is off, so the launch must not go on.
     """
@@ -287,8 +284,6 @@ async def set_launched_session_policies(
         return
     try:
         if isinstance(tree, Exception):
-            if not enabled:
-                return
             raise tree
         if tree.policy_task_id is None:
             return

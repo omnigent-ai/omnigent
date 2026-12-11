@@ -1687,9 +1687,10 @@ async def _sync_continued_session_policies(
 ) -> None:
     """Bring the session's task policies up to date before this run's prompt.
 
-    Setting them fails closed. Removing them is retried by the next run, since a
-    policy too many only restricts. Does nothing for a session no task keeps
-    policies on, or while the feature is off.
+    Setting them fails closed. Removing them is retried by the next run while the
+    session's label still names the task, since a policy too many only restricts;
+    once another task holds the label they stay until removed by hand. Does
+    nothing for a session no task keeps policies on, or while the feature is off.
 
     :raises AutomationPoliciesDisabled: The task has policies and the feature is off.
     :raises TaskPolicyConflict: See :func:`sync_task_policies`.
