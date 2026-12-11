@@ -12367,7 +12367,10 @@ async def _evaluate_policy_with_fresh_engine(
         engine = await asyncio.to_thread(
             _build_policy_engine_from_spec, spec, session_id, conversation_store, conv
         )
-        return engine, await engine.evaluate(ctx)
+        # The evaluation's label and session-state writes are store transactions:
+        # run them in a worker, still under this session's evaluation lock, so they
+        # land in the order they did on the event loop.
+        return engine, await engine.evaluate(ctx, run_writes=to_thread_joined)
 
 
 async def _evaluate_tool_call_policy(
