@@ -330,14 +330,19 @@ def _standby_enabled() -> bool:
 
 def _adopt_login_environment() -> None:
     """Take the environment a login shell gives the host on the cold path."""
+    # A profile may print to stdout; only what follows the marker is the environment.
+    marker = b"\0omnigent-login-environment\0"
     output = subprocess.run(
-        ["bash", "-lc", "exec env -0"],
+        ["bash", "-lc", "printf '\\0omnigent-login-environment\\0'; exec env -0"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         check=True,
         timeout=60,
     ).stdout
+    _, found, output = output.rpartition(marker)
+    if not found:
+        raise BootstrapError("The login shell did not report its environment.")
     entries = (os.fsdecode(entry).partition("=") for entry in output.split(b"\0") if entry)
     environment = {name: value for name, separator, value in entries if name and separator}
     os.environ.clear()
