@@ -275,6 +275,9 @@ _logger = logging.getLogger(__name__)
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
+# The ``Retry-After`` a ``RATE_LIMITED`` error sends, matching its "try again in a
+# minute".
+_RATE_LIMITED_RETRY_AFTER_S = 60
 
 
 @dataclass(frozen=True)
@@ -3986,7 +3989,15 @@ def create_app(
             if isinstance(exc, WrongReplicaError)
             else {"code": exc.code, "message": exc.message}
         )
-        return JSONResponse(status_code=exc.http_status, content={"error": error})
+        # A rate limit says when to retry, as the server's own 429s do. It relays a
+        # limit that work for this request hit, not a server budget, so it names no
+        # ``error.limit``.
+        headers = (
+            {"Retry-After": str(_RATE_LIMITED_RETRY_AFTER_S)}
+            if exc.code == ErrorCode.RATE_LIMITED
+            else None
+        )
+        return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(

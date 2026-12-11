@@ -2752,6 +2752,45 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
 
 
 @pytest.mark.asyncio
+async def test_rate_limited_error_says_when_to_retry(app: FastAPI) -> None:
+    """
+    A ``RATE_LIMITED`` 429 carries ``Retry-After``; other codes don't.
+
+    :param app: The real application, for its registered handlers.
+    :returns: None.
+    """
+    import json
+
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    handler = app.exception_handlers[OmnigentError]
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            "raw_path": b"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+
+    limited = await handler(
+        request, OmnigentError("Rate limited by the server.", code=ErrorCode.RATE_LIMITED)
+    )
+    missing = await handler(request, OmnigentError("No such terminal.", code=ErrorCode.NOT_FOUND))
+
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "60"
+    assert json.loads(limited.body)["error"] == {
+        "code": "rate_limited",
+        "message": "Rate limited by the server.",
+    }
+    assert missing.status_code == 404
+    assert "retry-after" not in missing.headers
+
+
+@pytest.mark.asyncio
 async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unhandled(
     app: FastAPI,
     caplog: pytest.LogCaptureFixture,
