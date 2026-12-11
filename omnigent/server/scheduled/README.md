@@ -544,7 +544,7 @@ event-triggered tasks then run on their rule.
 
 The `omnigent` provider ([session_triggers.py](session_triggers.py)) fires on
 the server's own session events: `session.created`, `session.renamed`,
-`session.archived`, `session.unarchived`, `session.deleted`, `turn.completed`,
+`session.archived`, `session.unarchived`, `turn.completed`,
 `turn.failed`, `input.requested` (an approval or a question), `input.resolved`
 and `comment.created`; and, when Factory runs, on project ticket activity:
 `ticket.created`, `ticket.updated`, `ticket.ask` and `ticket.comment`.
@@ -573,8 +573,9 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
 
 - The server queues each event where it happens; one background worker matches
   it and records runs, so matching and recording happen off the request path
-  (only resolving a native session's harness and, for a deletion, who may hear
-  of it are read there). A run
+  (only resolving a native session's harness is read there). Turning the
+  feature off stops the worker before its next page of tasks and before each
+  task's write. A run
   survives a replica restart once it is recorded; an event still queued when
   the replica stops is lost. A turn the runner drives ends at its
   `response.completed`. A native turn ends when its forwarder reports it
@@ -587,9 +588,10 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
 - By default a task ignores the sessions it created or continues, and their
   sub-agents, so its own turns cannot trigger it again.
 - A task records a run only while it has fewer than 10 event runs from the last
-  minute (read from the task's newest runs through the scheduled-at index); an
-  event past that is dropped, and one `skipped` run (`rate_limited`) per minute
-  records the drop.
+  minute. The check reads at most the task's 20 newest runs of that minute through
+  the scheduled-at index, and 20 runs of any kind in a minute count as over the cap.
+  An event past the cap is dropped, and one `skipped` run (`rate_limited`) per
+  minute records the drop.
 - A task that continues one session sends each event's run into that session
   as it is claimed, also while the session is busy: a native CLI holds the
   message until its turn ends, and other harnesses take it into the running
