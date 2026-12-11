@@ -1,5 +1,5 @@
 // Rules deep links must survive navigation and provide usable clipboard feedback.
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { Toaster, toast } from "sonner";
@@ -16,6 +16,34 @@ const settings: FactorySettings = {
   stages: { stages: [] },
   permission_level: LEVEL_READ,
 };
+const identities = [
+  {
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    instructions: "Coordinate this project.",
+    agent_id: null,
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    router: true,
+    reviewer: false,
+    retired: null,
+  },
+  {
+    id: "reviewer",
+    name: "Reviewer",
+    is_lead: false,
+    instructions: "Review changes.",
+    agent_id: null,
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    router: false,
+    reviewer: true,
+    retired: null,
+  },
+];
 const execCommandDescriptor = Object.getOwnPropertyDescriptor(document, "execCommand");
 
 afterEach(() => {
@@ -55,48 +83,23 @@ function renderRules(
     pageParams: [null],
   });
   client.setQueryData(factoryKeys.identities(projectId), {
-    data: [
-      {
-        id: "orchestrator",
-        name: "Lead",
-        is_lead: true,
-        instructions: "Coordinate this project.",
-        agent_id: null,
-        session_overrides: {},
-        active_session_id: null,
-        created_by_session_id: null,
-        router: true,
-        reviewer: false,
-        retired: null,
-      },
-      {
-        id: "reviewer",
-        name: "Reviewer",
-        is_lead: false,
-        instructions: "Review changes.",
-        agent_id: null,
-        session_overrides: {},
-        active_session_id: null,
-        created_by_session_id: null,
-        router: false,
-        reviewer: true,
-        retired: null,
-      },
-    ],
+    data: identities,
     next_cursor: null,
     router_identity_id: "orchestrator",
     reviewer_identity_id: "reviewer",
     reviewer_identity_ids: ["reviewer"],
   });
-  const tree = (current: Partial<FactorySettings>) => (
+  let currentSettings = extra;
+  let visibility = { active: true, viewActive: true };
+  const tree = () => (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[`${projectPath}?tab=rules&${search}`]}>
         <FactoryProjectRules
           projectId={projectId}
           projectName="Example"
-          settings={{ ...settings, permission_level: permissionLevel, ...current }}
-          active
-          viewActive
+          settings={{ ...settings, permission_level: permissionLevel, ...currentSettings }}
+          active={visibility.active}
+          viewActive={visibility.viewActive}
           owner={false}
           reviewWorkflow
           onMandate={() => undefined}
@@ -107,11 +110,17 @@ function renderRules(
       </MemoryRouter>
     </QueryClientProvider>
   );
-  const view = render(tree(extra));
+  const view = render(tree());
   // A settings refresh, as when another Manager saves; the page keeps its state.
-  const refreshSettings = (changed: Partial<FactorySettings>) =>
-    view.rerender(tree({ ...extra, ...changed }));
-  return { client, refreshSettings };
+  const refreshSettings = (changed: Partial<FactorySettings>) => {
+    currentSettings = { ...extra, ...changed };
+    view.rerender(tree());
+  };
+  const setVisibility = (active: boolean, viewActive: boolean) => {
+    visibility = { active, viewActive };
+    view.rerender(tree());
+  };
+  return { client, refreshSettings, setVisibility };
 }
 
 const sessionDefaults = {
@@ -585,6 +594,91 @@ it("focuses Routing when a read-only user opens Agent teams from the overview", 
   expect(screen.getByTestId("location")).toHaveTextContent(
     "tab=rules&rules_section=team&team_member=routing",
   );
+});
+
+it("replaces a created member's URL while a phone panel covers the Rules page", async () => {
+  let finishCreate: () => void = () => undefined;
+  const pendingCreate = new Promise<void>((resolve) => {
+    finishCreate = resolve;
+  });
+  let createStarted = false;
+  let createdOnServer = false;
+  let proposalReads = 0;
+  const created = {
+    id: "created-member",
+    name: "Builder",
+    is_lead: false,
+    instructions: "Build what's planned.",
+    agent_id: null,
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    router: false,
+    reviewer: false,
+    retired: null,
+  };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/identities") && init?.method === "POST") {
+      createStarted = true;
+      await pendingCreate;
+      createdOnServer = true;
+      return new Response(JSON.stringify(created), { status: 201 });
+    }
+    if (url.endsWith("/identities")) {
+      return new Response(
+        JSON.stringify({
+          data: createdOnServer ? [...identities, created] : identities,
+          next_cursor: null,
+          router_identity_id: null,
+          reviewer_identity_id: null,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/factory/session-defaults")) {
+      return new Response(JSON.stringify(sessionDefaults), { status: 200 });
+    }
+    if (url.endsWith("/factory/mandate-proposals")) {
+      proposalReads += 1;
+      return new Response(JSON.stringify({ items: [], next_cursor: null }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
+  });
+
+  const { client, setVisibility } = renderRules("rules_section=team", LEVEL_MANAGE);
+  await act(() =>
+    client.invalidateQueries({
+      queryKey: factoryKeys.mandateProposals(projectId),
+      exact: true,
+    }),
+  );
+  expect(proposalReads).toBe(0);
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Team" })).getByRole("button", {
+      name: "New team member",
+    }),
+  );
+  fireEvent.change(screen.getByRole("textbox", { name: "Name" }), {
+    target: { value: created.name },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+    target: { value: created.instructions },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Add member" }));
+  await waitFor(() => expect(createStarted).toBe(true));
+
+  // The Rules view remains selected while a phone panel temporarily covers its main area.
+  setVisibility(false, true);
+  await act(async () => {
+    finishCreate();
+    await pendingCreate;
+  });
+
+  await waitFor(() => {
+    const url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
+    expect(url.searchParams.get("team_member")).toBe(created.id);
+  });
 });
 
 // When both clipboard paths fail, keep the recovery URL instead of claiming success.

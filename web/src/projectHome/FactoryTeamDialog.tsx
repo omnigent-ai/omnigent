@@ -249,11 +249,14 @@ export function FactoryTeamEditor({
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const [routingOpen, setRoutingOpen] = useState(initialSelection === TEAM_ROUTING);
+  const routingOpenRef = useRef(routingOpen);
   useEffect(() => {
     if (initialSelection === TEAM_ROUTING) {
+      routingOpenRef.current = true;
       setRoutingOpen(true);
     } else {
       setSelected(initialSelection);
+      routingOpenRef.current = false;
       setRoutingOpen(false);
     }
   }, [initialSelection]);
@@ -272,16 +275,23 @@ export function FactoryTeamEditor({
   }, [active, focusOnEntry, identities.data, initialSelection]);
   const select = (id: string, replace = false) => {
     setSelected(id);
+    routingOpenRef.current = false;
     setRoutingOpen(false);
     onSelectionChange?.(id, replace);
   };
   const selectAfterWrite = (id: string, expected: string) => {
     if (!mounted.current || !activeRef.current || selectedRef.current !== expected) return;
+    if (routingOpenRef.current) {
+      selectedRef.current = id;
+      setSelected(id);
+      return;
+    }
     select(id, true);
   };
   const openRouting = () => {
     // Clicking the nav item keeps focus there; entry-point actions focus the picker.
     focusedRouting.current = true;
+    routingOpenRef.current = true;
     setRoutingOpen(true);
     onSelectionChange?.(TEAM_ROUTING);
   };

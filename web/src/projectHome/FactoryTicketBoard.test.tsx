@@ -2986,12 +2986,35 @@ describe("Factory Summary navigation", () => {
     return undefined;
   };
 
-  function serveNavigation(beta: boolean | undefined) {
+  function serveNavigation(beta: boolean | undefined, level = LEVEL_EDIT) {
     return serve({
       owned: false,
-      level: LEVEL_EDIT,
+      level,
       betaAvailable: beta,
       override: (method, path) => {
+        const projectPath = `/v1/projects/${PROJECT_ID}`;
+        if (method === "GET" && path === `${projectPath}/factory/shares`)
+          return [200, { object: "list", data: [], next_cursor: null }];
+        if (method === "GET" && path === `${projectPath}/factory/mandate-proposals`)
+          return [200, { items: [], next_cursor: null }];
+        if (method === "GET" && path === `${projectPath}/factory/session-defaults`)
+          return [
+            200,
+            {
+              host_type: null,
+              host_id: null,
+              host_name: null,
+              workspace: null,
+              use_worktree: null,
+              base_branch: null,
+              agent_id: null,
+              agent_name: null,
+              model: null,
+              effort: null,
+              can_edit: ["model", "effort"],
+              unavailable: {},
+            },
+          ];
         const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
         if (method === "GET" && path === ticketPath)
           return [200, ticket({ related_ids: [NEW_TICKET_ID] })];
@@ -3219,7 +3242,7 @@ describe("Factory Summary navigation", () => {
   });
 
   it("keeps Rules focus and scroll across ticket, Files and Team navigation", async () => {
-    const recorded = serveNavigation(true);
+    const recorded = serveNavigation(true, LEVEL_MANAGE);
     const client = renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
       factoryAvailable: true,
     });
@@ -3244,19 +3267,41 @@ describe("Factory Summary navigation", () => {
     fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
     expect(rules().getByRole("heading", { name: "Rules" })).toBeVisible();
     expect(rulesScroll.scrollTop).toBe(80);
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    const helperLimit = rules().getByRole("spinbutton", {
+      name: "Helpers per role at once",
+    });
+    fireEvent.change(helperLimit, { target: { value: "4" } });
+    expect(rules().getByText("Not saved yet.")).toBeVisible();
     fireEvent.click(rulesSections().getByRole("link", { name: "Who approves what" }));
     fireEvent.click(
       within(screen.getByTestId("factory-rules-content")).getByRole("button", {
-        name: "Open Team",
+        name: "Edit team and routing",
       }),
     );
     expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Routing" })).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
-    const identityReads = recorded.filter(({ path }) => path.endsWith("/identities")).length;
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    expect(rules().getByRole("spinbutton", { name: "Helpers per role at once" })).toBe(helperLimit);
+    expect(helperLimit).toHaveValue(4);
+    expect(rules().getByText("Not saved yet.")).toBeVisible();
+    fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+    const identityReads = () =>
+      recorded.filter(
+        ({ method, path }) =>
+          method === "GET" && path.startsWith(`/v1/projects/${PROJECT_ID}/identities`),
+      );
+    const overviewIdentitiesKey = [...factoryKeys.identities(PROJECT_ID), "rules"] as const;
+    await waitFor(() =>
+      expect(client.getQueryState(overviewIdentitiesKey)?.status).toBe("success"),
+    );
+    const readsWhileTeamOpen = identityReads().length;
+    await act(() => client.invalidateQueries({ queryKey: overviewIdentitiesKey, exact: true }));
+    expect(identityReads()).toHaveLength(readsWhileTeamOpen);
     fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
-    await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
-    expect(recorded.filter(({ path }) => path.endsWith("/identities"))).toHaveLength(identityReads);
+    expect(screen.getByTestId("factory-team-editor")).not.toBeVisible();
   });
 
   it("keeps the phone lane scroll while Summary hides the mounted board", async () => {

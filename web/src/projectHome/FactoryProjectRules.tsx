@@ -66,9 +66,9 @@ export function FactoryProjectRules({
   const [search] = useSearchParams();
   const navigate = useNavigate();
   const latestSearch = useRef(search);
-  const visible = useRef(active);
+  const visible = useRef(viewActive);
   latestSearch.current = search;
-  visible.current = active;
+  visible.current = viewActive;
   const [opened, setOpened] = useState(active);
   if (active && !opened) setOpened(true);
   const requested = search.get("rules_section");
@@ -168,19 +168,21 @@ export function FactoryProjectRules({
                 )}
               </div>
             )}
-            {opened && selected !== "team" && (
-              <FactoryRulesOverview
-                projectId={projectId}
-                settings={settings}
-                owner={owner}
-                active={active}
-                onMandate={onMandate}
-                onTeam={() => openTeam(TEAM_ROUTING)}
-                onStages={onStages}
-                onShare={onShare}
-                onSettings={onSettings}
-                selected={selected}
-              />
+            {opened && (
+              <div hidden={selected === "team"}>
+                <FactoryRulesOverview
+                  projectId={projectId}
+                  settings={settings}
+                  owner={owner}
+                  active={active && selected !== "team"}
+                  onMandate={onMandate}
+                  onTeam={() => openTeam(TEAM_ROUTING)}
+                  onStages={onStages}
+                  onShare={onShare}
+                  onSettings={onSettings}
+                  selected={selected}
+                />
+              </div>
             )}
           </section>
         </div>

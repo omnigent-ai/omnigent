@@ -3230,6 +3230,49 @@ describe("the Team's layout", () => {
     expect(writes(recorded)).toEqual([]);
   });
 
+  it("keeps Routing open when a delayed member creation finishes", async () => {
+    let finishCreate: () => void = () => undefined;
+    const pendingCreate = new Promise<void>((resolve) => {
+      finishCreate = resolve;
+    });
+    const recorded = serve({
+      owned: true,
+      override: async (method, path) => {
+        if (method === "POST" && path === `${PROJECT}/identities`) await pendingCreate;
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "New team member");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Builder" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Build what's planned." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add member" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+
+    pick(dialog, "Routing");
+    await act(async () => {
+      finishCreate();
+      await pendingCreate;
+    });
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("button", { name: "Add member", hidden: true })).toBeNull(),
+    );
+
+    expect(within(dialog).getByRole("heading", { name: "Routing" })).toBeVisible();
+    expect(
+      within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Builder" }),
+    ).toBeVisible();
+    pick(dialog, "New team member");
+    expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("");
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue("");
+    expect(within(dialog).getByRole("button", { name: "Add member" })).toBeDisabled();
+  });
+
   it("says why Save is off while the settings that block it are folded away", async () => {
     const unsafeMode = [...APPROVAL_SKIPPING_MODES][0];
     serve({

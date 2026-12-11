@@ -113,7 +113,7 @@ export function FactoryRulesOverview({
   const manage = settings.permission_level >= LEVEL_MANAGE;
   const pendingProposals = usePendingMandateProposals(
     projectId,
-    manage && !refusal.data,
+    active && manage && !refusal.data,
     settings.beta_available === true,
   );
   // Observe Team's cache without changing its query function or starting a read.
@@ -178,7 +178,9 @@ export function FactoryRulesOverview({
     void client.cancelQueries({ queryKey: factorySharesKey(projectId) });
   }, [refused, client, projectId]);
   if (refused)
-    return <p role="status">Rules are unavailable. Reload the page to check access again.</p>;
+    return active ? (
+      <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const pages = identities.isError ? [] : (identities.data?.pages ?? []);
   const roles = [
     ...new Map(pages.flatMap((page) => page.data).map((role) => [role.id, role])).values(),
