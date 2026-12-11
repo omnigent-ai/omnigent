@@ -67,6 +67,7 @@ import {
   WorkingIndicatorRow,
   bubbleKey,
   collectPendingElicitations,
+  computeIsTurnActive,
   computeIsWorking,
   extractUserText,
   isSystemBubble,
@@ -266,6 +267,9 @@ function TranscriptImpl({
   const activeResponse = useChatStore((s) => s.activeResponse);
   const interruptedResponseIds = useChatStore((s) => s.interruptedResponseIds);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
+  const turnActive = useChatStore((s) =>
+    computeIsTurnActive(s.sessionStatus, s.status === "streaming"),
+  );
   const sandboxFailed = useChatStore((s) => s.sandboxStatus?.stage === "failed");
   const subagentRoutingOverride = useChatStore((s) => s.subagentRoutingOverride);
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
@@ -385,6 +389,9 @@ function TranscriptImpl({
       hasMoreHistory,
       loadingMoreHistory,
       showsWorking,
+      // Background shells outliving a finished turn keep `showsWorking` lit for
+      // the Working row, but must not make the settled last reply live again.
+      replyLive: showsWorking && turnActive,
     }),
     [
       conversationId,
@@ -398,6 +405,7 @@ function TranscriptImpl({
       hasMoreHistory,
       loadingMoreHistory,
       showsWorking,
+      turnActive,
     ],
   );
   const [nativeFindConversationId, setNativeFindConversationId] = useState<string | null>(null);
@@ -561,7 +569,7 @@ function TranscriptImpl({
                   bubbles={display.streamBubbles}
                   scrollEl={scroller?.el ?? null}
                   lastAssistantIndex={lastAssistantIndex}
-                  showsWorking={display.showsWorking}
+                  showsWorking={display.replyLive}
                   sessionIdle={sessionStatus === "idle"}
                   conversationId={display.conversationId}
                   hasTasks={display.hasTasks}

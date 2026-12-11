@@ -4,12 +4,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
+import type { AnyBlock, BlockContext } from "@/lib/blocks";
 import type { Bubble } from "@/lib/renderItems";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";
 import { useChatStore } from "@/store/chatStore";
 import type * as StickToBottomModule from "use-stick-to-bottom";
 import {
   isNativeFindShortcut,
+  Transcript,
   type TranscriptGeometry,
   VirtualBubbleList,
   visibleTranscriptBubbles,
@@ -33,6 +35,13 @@ vi.mock("use-stick-to-bottom", async (importOriginal) => {
 afterEach(() => {
   cleanup();
   scrollContext.current = null;
+  useChatStore.setState({
+    blocks: [],
+    conversationId: null,
+    sessionStatus: "idle",
+    status: "idle",
+    backgroundTaskCount: 0,
+  });
 });
 
 const bubble: Extract<Bubble, { kind: "user" }> = {
@@ -879,4 +888,101 @@ it("leaves the above-list shift to the observer during normal paging", () => {
     restoreMock();
     vi.unstubAllGlobals();
   }
+});
+
+function settledBlockCtx(itemId: string | null = null): BlockContext {
+  return { agent: "test", depth: 0, turn: 0, timestamp: 0, responseId: "resp_settled", itemId };
+}
+
+// One finished turn: a tool call, then the reply.
+const settledTurnBlocks: AnyBlock[] = [
+  {
+    type: "user_message",
+    ctx: settledBlockCtx("user-1"),
+    content: [{ type: "input_text", text: "do it" }],
+  },
+  {
+    type: "response_start",
+    ctx: settledBlockCtx(),
+    model: "test",
+    responseId: "resp_settled",
+    conversationId: "conv-test",
+  },
+  {
+    type: "tool_group",
+    ctx: settledBlockCtx("tool-1"),
+    executions: [
+      {
+        name: "Bash",
+        arguments: {},
+        argsSummary: "",
+        callId: "call_1",
+        agentName: "test",
+        executedBy: "server",
+        output: null,
+      },
+    ],
+    iteration: 0,
+  },
+  {
+    type: "tool_result",
+    ctx: settledBlockCtx("result-1"),
+    name: "Bash",
+    callId: "call_1",
+    agentName: "test",
+    output: "ok",
+  },
+  {
+    type: "text_done",
+    ctx: settledBlockCtx("text-1"),
+    fullText: "All done.",
+    hasCodeBlocks: false,
+  },
+  { type: "response_end", ctx: settledBlockCtx(), status: "completed", response: null },
+];
+
+// `showsWorking` stays lit because a background shell is still running.
+function renderTurnWithBackgroundShell(sessionStatus: "idle" | "waiting") {
+  useChatStore.setState({
+    blocks: settledTurnBlocks,
+    conversationId: "conv-test",
+    sessionStatus,
+    status: "idle",
+    backgroundTaskCount: 1,
+  });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <Transcript
+          setConversationEl={vi.fn()}
+          containerEl={null}
+          scroller={null}
+          setScroller={vi.fn()}
+          sendScrollNonce={0}
+          hasMoreHistory={false}
+          loadingMoreHistory={false}
+          isMobileViewport={false}
+          showsWorking
+          agentsError={null}
+          sandboxLaunching={false}
+          spacerMeasureRef={{ current: null }}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  // Native find mounts every row in normal flow, so the reply is inspectable.
+  fireEvent.keyDown(window, { key: "f", metaKey: true });
+}
+
+it("folds a finished reply while only a background shell keeps the session working", async () => {
+  renderTurnWithBackgroundShell("idle");
+
+  expect(await screen.findByRole("button", { name: /^Worked/ })).toBeInTheDocument();
+});
+
+it("keeps the reply unfolded while the agent's turn is still active", async () => {
+  renderTurnWithBackgroundShell("waiting");
+
+  await screen.findByText("All done.");
+  expect(screen.queryByRole("button", { name: /^Worked/ })).toBeNull();
 });
