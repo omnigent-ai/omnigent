@@ -11,12 +11,12 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
       <svg ref={ref} viewBox="0 0 1024 1024" fill="none" aria-hidden="true" {...props}>
         <defs>
           <clipPath id={headClipId}>
-            <rect x="-10" y="-300" width="276" height="1200" />
-            <rect x="638" y="-300" width="262" height="1200" />
-            <rect x="266" y="198" width="372" height="702" />
+            <rect x="-400" y="-400" width="666" height="1800" transform="translate(0 55)" />
+            <rect x="638" y="-400" width="662" height="1800" transform="translate(0 55)" />
+            <rect x="266" y="178" width="372" height="1400" transform="translate(0 55)" />
             <path
               d="M282 210 C275 82 323 -79 438 -106 C532 -128 627 -76 656 37 C664 67 677 94 676 116 C653 106 629 111 622 131 C618 153 620 188 622 210 Z"
-              transform="translate(0 20)"
+              transform="translate(0 55)"
             />
           </clipPath>
           <clipPath id={hatClipId}>
@@ -210,7 +210,7 @@ export const OttoIcon = forwardRef<SVGSVGElement, SVGProps<SVGSVGElement>>(
               />
             </g>
           </g>
-          <g transform="translate(0 20)">
+          <g transform="translate(0 55)">
             <path
               d="M282 210 C275 82 323 -79 438 -106 C532 -128 627 -76 656 37 C664 67 677 94 676 116 C653 106 629 111 622 131 C618 153 620 188 622 210 Z"
               fill="#E3242B"
