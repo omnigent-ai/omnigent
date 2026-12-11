@@ -6,8 +6,10 @@ import pytest
 
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
+    AUTOMATIC_REVIEW_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
+    automatic_review_launch_args,
     created_session_launch_args,
     inherited_permission_mode,
 )
@@ -99,3 +101,14 @@ def test_a_mode_that_skips_approval_is_not_inherited(
     harness: str, mode: str, child_harness: str
 ) -> None:
     assert inherited_permission_mode(harness, mode, child_harness) is None
+
+
+@pytest.mark.parametrize(("harness", "mode"), sorted(AUTOMATIC_REVIEW_PERMISSION_MODES.items()))
+def test_automatic_review_mode_keeps_approval(harness: str, mode: str) -> None:
+    assert mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+    assert automatic_review_launch_args(harness) == list(PERMISSION_LAUNCH_ARGS[harness][mode])
+
+
+@pytest.mark.parametrize("harness", [None, "claude-sdk", "antigravity-native", "opencode-native"])
+def test_harness_without_an_automatic_review_mode(harness: str | None) -> None:
+    assert automatic_review_launch_args(harness) is None

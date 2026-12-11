@@ -409,7 +409,11 @@ const PULL_REQUESTS_V2_OFF =
   "Shows only where Pull Requests v2 is on; the web › pull requests v2 scenario checks it.";
 const CHROME_BROWSER_OFF =
   "Shows only where the server offers the Chrome browser; the web › Chrome browser scenario checks it.";
+const AUTOMATIC_APPROVAL_OFF =
+  "Shows only where the server stores an automatic approval default; the web › automatic approval scenarios check it.";
+const AUTOMATIC_APPROVAL_INFO = { automatic_approval_default: true };
 const GENERAL_WEB_HIDES = {
+  "automatic-approval-default": AUTOMATIC_APPROVAL_OFF,
   "default-browser": CHROME_BROWSER_OFF,
   "chrome-browser-host-chrome": CHROME_BROWSER_OFF,
   "chrome-browser-profile-setup": CHROME_BROWSER_OFF,
@@ -803,6 +807,33 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         body: { detail: "Unavailable" },
         status: 503,
       },
+    ],
+  },
+  {
+    section: "general",
+    scenario: "web › automatic approval",
+    info: AUTOMATIC_APPROVAL_INFO,
+    ready: [TITLES_LOADED, { row: "automatic-approval-default" }],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "automatic-approval-default"),
+    ),
+    states: { "session-title-instructions": ["loaded"] },
+    routes: [{ url: "/v1/settings/automatic-approval", body: { enabled: true } }],
+  },
+  {
+    section: "general",
+    scenario: "web › automatic approval failed to load",
+    info: AUTOMATIC_APPROVAL_INFO,
+    ready: [TITLES_LOADED, "Couldn't load automatic approval."],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "automatic-approval-default"),
+    ),
+    states: {
+      "session-title-instructions": ["loaded"],
+      "automatic-approval-default": ["load failed"],
+    },
+    routes: [
+      { url: "/v1/settings/automatic-approval", body: { detail: "Unavailable" }, status: 503 },
     ],
   },
   {

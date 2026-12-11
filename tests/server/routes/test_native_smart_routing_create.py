@@ -29,6 +29,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlConversation
 from omnigent.db.utils import generate_agent_id
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY, ROUTING_DECISION_LABEL_KEY
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.common import (
@@ -101,7 +102,12 @@ SPAWN_PAYLOAD = {
 }
 
 
-async def _native_wrappers(client: httpx.AsyncClient, db_uri: str) -> dict[str, str]:
+async def _native_wrappers(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    *,
+    executor: dict[str, Any] | None = None,  # type: ignore[explicit-any]
+) -> dict[str, str]:
     """Register both native wrapper agents and return ``harness -> agent_id``.
 
     The server resolves a routed harness to its wrapper by agent NAME via
@@ -111,9 +117,12 @@ async def _native_wrappers(client: httpx.AsyncClient, db_uri: str) -> dict[str, 
 
     :param client: Test HTTP client.
     :param db_uri: Database URI for a direct store handle.
+    :param executor: Optional executor block for the shared bundle's spec.
     :returns: ``{"claude-native": id, "codex-native": id}``.
     """
-    source = await create_test_agent(client, name="native-wrapper-bundle-source")
+    source = await create_test_agent(
+        client, name="native-wrapper-bundle-source", executor=executor
+    )
     store = SqlAlchemyAgentStore(db_uri)
     bundle = store.get(str(source["id"]))
     assert bundle is not None
@@ -418,6 +427,32 @@ async def test_create_binds_the_wrapper_the_router_picked(
     assert created.json()["model_override"] == picked_model
     assert created.json()["agent_id"] == wrappers[expected_harness]
     assert "harness_override" not in created.json()
+
+
+@pytest.mark.parametrize(
+    ("picked_model", "expected_args"),
+    [
+        (CLAUDE_MODEL, PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]),
+        (GPT_MODEL, PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]),
+    ],
+)
+async def test_automatic_approval_default_follows_the_routed_wrapper(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    picked_model: str,
+    expected_args: list[str],
+) -> None:
+    """The routed wrapper's harness picks the mode, not the shared bundle's spec."""
+    await client.put("/v1/settings/automatic-approval", json={"enabled": True})
+    wrappers = await _native_wrappers(
+        client, db_uri, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    routing_client = FakeRoutingClient(RoutingResult(model=picked_model, rationale="sized task"))
+
+    created = await _create_smart_routing_session(client, wrappers, routing_client)
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] == expected_args
 
 
 async def test_router_is_offered_both_native_families(

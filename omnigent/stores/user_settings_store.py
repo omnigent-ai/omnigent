@@ -34,6 +34,9 @@ from omnigent.server.server_config import (
 _logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
+AUTOMATIC_APPROVAL_DEFAULT_PREFERENCE_KEY = "automatic_approval_default"
+# The stored value when the setting is on; an absent row means off.
+_ENABLED_VALUE = "1"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 
@@ -117,6 +120,55 @@ class UserSettingsStore:
 
         run_write_transaction(self._session_immediate, "save_session_title_instructions", write)
         return value or None
+
+    def get_automatic_approval_default(self, *, user_id: str | None) -> bool:
+        """Return whether the user's new sessions start in automatic-review mode."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._session("read_automatic_approval_default") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == AUTOMATIC_APPROVAL_DEFAULT_PREFERENCE_KEY,
+                )
+            )
+        if raw is None:
+            return False
+        try:
+            return decode(raw, max_decoded_bytes=16) == _ENABLED_VALUE
+        except (ValueError, zstandard.ZstdError):
+            _logger.warning("stored automatic approval default is unreadable — treating it as off")
+            return False
+
+    def save_automatic_approval_default(self, enabled: bool, *, user_id: str | None) -> bool:
+        """Turn the user's automatic approval default on or off.
+
+        :param enabled: Whether new sessions start in automatic-review mode.
+        :param user_id: The authenticated user, or ``None`` in single-user mode.
+        :returns: The saved setting.
+        """
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            if enabled:
+                upsert_preference_row(
+                    session,
+                    user_id=preference_user_id,
+                    key=AUTOMATIC_APPROVAL_DEFAULT_PREFERENCE_KEY,
+                    value=_ENABLED_VALUE,
+                )
+                return
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == AUTOMATIC_APPROVAL_DEFAULT_PREFERENCE_KEY,
+                )
+            )
+
+        run_write_transaction(self._session_immediate, "save_automatic_approval_default", write)
+        return enabled
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows

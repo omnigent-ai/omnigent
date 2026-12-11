@@ -29,6 +29,11 @@ local; automatic client sync and shared/machine scope controls remain deferred.
   selection/arguments and launcher plugin opt-outs; preserve local-only values.
 - `configuration-onboarding`: offer save/import once per interactive login
   context; declining is remembered and headless startup never prompts.
+- `automatic-approval-default`: an account setting that starts new top-level
+  managed sessions in their harness's automatic-review mode (Claude Auto, Codex
+  Approve for me, Cursor Auto-review, Devin Smart). Explicit modes or arguments,
+  a remembered non-default composer mode, child, scheduled and Factory sessions
+  keep their own mode; it never skips approval.
 
 ## How to get to it (user POV)
 
@@ -50,6 +55,13 @@ native terminal controls, and fork dialog have separate selection paths; see
 [Composer](./composer.md). Settings → Harnesses → select a host → a Claude or
 Codex card/gear → Settings shows read-only startup configuration. The Plugins
 tab shows inventory; both are covered in [Native harnesses](./native-harnesses.md).
+
+**Automatic approval default:** Settings → General → Sessions → "Automatic
+approval for new sessions" (or search Settings for "automatic approval"). The
+API is `GET`/`PUT /v1/settings/automatic-approval` with `{"enabled": bool}`, and
+`/v1/info` reports `automatic_approval_default`. A create request may send
+`automatic_approval: true|false` to override it; Smart Routing applies it after
+routing, using the routed wrapper's harness.
 
 **Shared operations API:** on an isolated server configured with
 `shared_preferences_authority_id`, use `GET /v1/preferences/shared` and

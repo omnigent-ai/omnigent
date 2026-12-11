@@ -685,6 +685,21 @@
         "title": "AgentObject",
         "type": "object"
       },
+      "AutomaticApprovalDefault": {
+        "additionalProperties": false,
+        "description": "Whether the caller's new sessions start in their harness's automatic-review mode.\n\nApplies to top-level sessions on Claude Code (Auto), Codex (Approve for me),\nCursor (Auto-review) and Devin (Smart). Other harnesses keep their own default,\nand no session gets a mode that skips approval.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "AutomaticApprovalDefault",
+        "type": "object"
+      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -7195,6 +7210,18 @@
             "default": null,
             "title": "Agent Id"
           },
+          "automatic_approval": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Automatic Approval"
+          },
           "cost_control_mode_override": {
             "anyOf": [
               {
@@ -8689,6 +8716,11 @@
           "archive_worktree_cleanup": {
             "default": true,
             "title": "Archive Worktree Cleanup",
+            "type": "boolean"
+          },
+          "automatic_approval_default": {
+            "default": false,
+            "title": "Automatic Approval Default",
             "type": "boolean"
           },
           "automation_trigger_poll_minutes": {
@@ -10270,6 +10302,18 @@
           "agent_id": {
             "title": "Agent Id",
             "type": "string"
+          },
+          "automatic_approval": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Automatic Approval"
           },
           "cost_control_mode_override": {
             "anyOf": [
@@ -30719,6 +30763,68 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/automatic-approval": {
+      "get": {
+        "description": "Read whether the caller's new sessions start in automatic-review mode.",
+        "operationId": "get_automatic_approval_default_v1_settings_automatic_approval_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomaticApprovalDefault"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Automatic Approval Default",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Turn the caller's automatic approval default on or off.",
+        "operationId": "save_automatic_approval_default_v1_settings_automatic_approval_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutomaticApprovalDefault"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomaticApprovalDefault"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Automatic Approval Default",
+        "tags": [
+          "settings"
         ]
       }
     },

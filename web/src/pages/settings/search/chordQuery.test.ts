@@ -352,6 +352,7 @@ const SHOWN: SettingsAvailability = {
   integrationProviders: { github: true, databricks: true },
   projectKanban: true,
   sessionTitleInstructions: true,
+  automaticApprovalDefault: true,
   floatingPanes: true,
   proactiveAgent: true,
   pullRequestsV2: true,

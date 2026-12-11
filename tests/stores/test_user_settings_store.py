@@ -11,6 +11,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.server_config import SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
 from omnigent.stores.user_settings_store import (
+    AUTOMATIC_APPROVAL_DEFAULT_PREFERENCE_KEY,
     SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
     UserSettingsStore,
     open_user_settings_store,
@@ -26,7 +27,13 @@ def store(db_uri: str) -> UserSettingsStore:
     return UserSettingsStore(db_uri)
 
 
-def _write_raw_value(db_uri: str, user_id: str, value: bytes) -> None:
+def _write_raw_value(
+    db_uri: str,
+    user_id: str,
+    value: bytes,
+    *,
+    key: str = SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
+) -> None:
     with get_or_create_engine(db_uri).begin() as connection:
         # Untyped columns skip the value codec while letting each dialect quote ``key``.
         raw_preferences = table(
@@ -40,7 +47,7 @@ def _write_raw_value(db_uri: str, user_id: str, value: bytes) -> None:
             insert(raw_preferences).values(
                 workspace_id=0,
                 user_id=user_id,
-                key=SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
+                key=key,
                 value=value,
             )
         )
@@ -161,3 +168,36 @@ def test_single_user_resolver_reads_local_user(store: UserSettingsStore) -> None
     )
 
     assert resolve("conv_any") == "Local rule."
+
+
+def test_automatic_approval_default_round_trips_per_user(store: UserSettingsStore) -> None:
+    assert store.get_automatic_approval_default(user_id=ALICE) is False
+
+    assert store.save_automatic_approval_default(True, user_id=ALICE) is True
+    store.save_automatic_approval_default(True, user_id=None)
+
+    assert store.get_automatic_approval_default(user_id=ALICE) is True
+    assert store.get_automatic_approval_default(user_id=BOB) is False
+    assert store.get_automatic_approval_default(user_id=None) is True
+    with workspace_scope(101):
+        assert store.get_automatic_approval_default(user_id=ALICE) is False
+
+    assert store.save_automatic_approval_default(False, user_id=ALICE) is False
+    assert store.get_automatic_approval_default(user_id=ALICE) is False
+    assert store.get_automatic_approval_default(user_id=None) is True
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param(b"\x00\x07unknown codec", id="unknown-codec"),
+        pytest.param(b"0", id="other-value"),
+        pytest.param(b"1" * 17, id="over-limit"),
+    ],
+)
+def test_unreadable_automatic_approval_default_is_off(
+    store: UserSettingsStore, db_uri: str, stored: bytes
+) -> None:
+    _write_raw_value(db_uri, ALICE, stored, key=AUTOMATIC_APPROVAL_DEFAULT_PREFERENCE_KEY)
+
+    assert store.get_automatic_approval_default(user_id=ALICE) is False

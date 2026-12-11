@@ -10,6 +10,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.schemas import (
+    AutomaticApprovalDefault,
     SessionTitleInstructionsRequest,
     SessionTitleInstructionsResponse,
 )
@@ -63,5 +64,23 @@ def create_user_settings_router(
         return SessionTitleInstructionsResponse(
             instructions=instructions, max_chars=SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
         )
+
+    @router.get("/settings/automatic-approval", response_model=AutomaticApprovalDefault)
+    async def get_automatic_approval_default(request: Request) -> AutomaticApprovalDefault:
+        """Read whether the caller's new sessions start in automatic-review mode."""
+        user_id = require_user(request, auth_provider)
+        enabled = await asyncio.to_thread(store.get_automatic_approval_default, user_id=user_id)
+        return AutomaticApprovalDefault(enabled=enabled)
+
+    @router.put("/settings/automatic-approval", response_model=AutomaticApprovalDefault)
+    async def save_automatic_approval_default(
+        request: Request, body: AutomaticApprovalDefault
+    ) -> AutomaticApprovalDefault:
+        """Turn the caller's automatic approval default on or off."""
+        user_id = require_user(request, auth_provider)
+        enabled = await asyncio.to_thread(
+            store.save_automatic_approval_default, body.enabled, user_id=user_id
+        )
+        return AutomaticApprovalDefault(enabled=enabled)
 
     return router

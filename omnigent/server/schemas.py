@@ -1787,6 +1787,16 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         the spec's declared harness. Create-time only — there is no
         PATCH path, since the harness process spawns on the first
         turn.
+    :param automatic_approval: Whether a top-level session starts in its
+        harness's automatic-review mode (Claude Code ``auto``, Codex
+        ``approve-for-me``, Cursor ``auto-review``, Devin ``smart``), applied
+        after the harness is resolved, Smart Routing included. ``None`` (the
+        default) uses the caller's saved default from
+        ``/v1/settings/automatic-approval``; ``false`` opts this session out.
+        ``terminal_launch_args``, ``permission_mode`` and an agent spec's own
+        mode win. Ignored for child, worker, automation and Factory role
+        sessions, which keep their own permission rules, and for harnesses
+        without such a mode.
     :param smart_routing_message: The user's first-message text, used to
         route the harness at create time. Only read on the top-level
         Smart Routing path (``harness_override: "auto"`` on a native
@@ -1828,6 +1838,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     git: SessionGitOptions | None = None
     terminal_launch_args: list[str] | None = None
     permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
+    automatic_approval: Annotated[bool, Strict()] | None = None
     model_override: str | None = None
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
@@ -6579,6 +6590,19 @@ class SessionTitleInstructionsResponse(BaseModel):
 
     instructions: str | None
     max_chars: int
+
+
+class AutomaticApprovalDefault(BaseModel):
+    """Whether the caller's new sessions start in their harness's automatic-review mode.
+
+    Applies to top-level sessions on Claude Code (Auto), Codex (Approve for me),
+    Cursor (Auto-review) and Devin (Smart). Other harnesses keep their own default,
+    and no session gets a mode that skips approval.
+    """
+
+    enabled: Annotated[bool, Strict()]
+
+    model_config = ConfigDict(extra="forbid")
 
 
 # ── Projects ──────────────────────────────────────────────────────

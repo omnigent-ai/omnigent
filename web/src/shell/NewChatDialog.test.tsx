@@ -12703,6 +12703,124 @@ describe("claude-code default permission mode (payload anchor for Auto)", () => 
     expect(raw).not.toContain("permission");
   });
 });
+describe("account automatic approval default", () => {
+  beforeEach(setupLandingMocks);
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+  });
+
+  const CAPABLE = { automatic_approval_default: true };
+
+  function mockAutomaticApprovalDefault(enabled: boolean): void {
+    authenticatedFetchMock.mockImplementation(async (url) =>
+      url === "/v1/settings/automatic-approval"
+        ? new Response(JSON.stringify({ enabled }), { status: 200 })
+        : ({ ok: true, json: async () => ({ id: "conv_new" }) } as unknown as Response),
+    );
+  }
+
+  async function expectMode(label: string): Promise<void> {
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        `Permission mode: ${label}`,
+      ),
+    );
+  }
+
+  it.each([
+    ["a1", "Auto", ["--permission-mode", "auto"]],
+    [
+      "a2",
+      "Approve for me",
+      [
+        "--sandbox",
+        "workspace-write",
+        "--ask-for-approval",
+        "on-request",
+        "-c",
+        'approvals_reviewer="auto_review"',
+      ],
+    ],
+  ])("starts %s in its automatic mode", async (agentId, label, args) => {
+    mockAutomaticApprovalDefault(true);
+    renderLanding(CAPABLE);
+    selectAgent(agentId);
+    await expectMode(label);
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.terminal_launch_args).toEqual(args);
+    expect(body).not.toHaveProperty("automatic_approval");
+  });
+
+  it("keeps a remembered non-default mode", async () => {
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "claude-native": { mode: "plan" } }),
+    );
+    mockAutomaticApprovalDefault(true);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalled());
+
+    await expectMode("Plan");
+  });
+
+  it("opts out when Manual is picked", async () => {
+    mockAutomaticApprovalDefault(true);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await expectMode("Auto");
+    pickPermissionOption("default");
+    await expectMode("Manual");
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.terminal_launch_args).toBeUndefined();
+    expect(body.automatic_approval).toBe(false);
+  });
+
+  it("sends Manual as an opt-out while the default is off", async () => {
+    mockAutomaticApprovalDefault(false);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await expectMode("Manual");
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.terminal_launch_args).toBeUndefined();
+    expect(body.automatic_approval).toBe(false);
+  });
+
+  it("sends nothing new to a server without the setting", async () => {
+    mockAutomaticApprovalDefault(true);
+    renderLanding();
+    selectAgent("a1");
+
+    const { raw } = await submitAndReadBody();
+
+    expect(raw).not.toContain("automatic_approval");
+    expect(JSON.parse(raw).terminal_launch_args).toBeUndefined();
+    expect(authenticatedFetchMock).not.toHaveBeenCalledWith(
+      "/v1/settings/automatic-approval",
+      expect.anything(),
+    );
+  });
+
+  it("leaves Smart Routing to the server", async () => {
+    mockAutomaticApprovalDefault(true);
+    renderLanding({ ...CAPABLE, smart_routing_enabled: true });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-harness-smart-routing"));
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.harness_override).toBe("auto");
+    expect(body.terminal_launch_args).toBeUndefined();
+    expect(body).not.toHaveProperty("automatic_approval");
+  });
+});
 // ---------------------------------------------------------------------------
 // Smart Routing on a BUNDLE agent (Debby / Polly). Their brain runs on
 // claude-sdk — not one of the two routable native harnesses — so the per-turn
