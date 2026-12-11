@@ -81,6 +81,12 @@ describe("parseShellToolOutput", () => {
       cwd: null,
     });
     expect(parseShellToolOutput("log\n[exit code: 1]", "plain").text).toBe("log\n[exit code: 1]");
+    expect(parseShellToolOutput("[exit code: 2]\n", "plain")).toEqual({
+      text: "[exit code: 2]",
+      exitCode: null,
+      timedOut: false,
+      cwd: null,
+    });
   });
 
   it("keeps color escapes and drops the rest", () => {

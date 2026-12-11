@@ -183,3 +183,5 @@ Read these with `read_skill_file` (`skill_name` `space`) when you need them:
   pending, failed and disabled states.
 - `references/example-page.html`: a working page with a records list, an add field, an action button and
   an on-load watch.
+- `references/templates.md`: making a template from a space: a new space made as a template, with a
+  generalized page, made-up sample data and no publishing by you. Read it when a person asks for one.

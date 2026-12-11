@@ -6,9 +6,9 @@ import { useEffect, useRef } from "react";
 import { type PaletteCommand, AVAILABLE } from "@/store/paletteCommands";
 
 /** The tree header's button and the ⌘K row. */
-export const FILTER_TREE_BY_NAME_LABEL = "Filter Files Tree by Name";
+export const FILTER_TREE_BY_NAME_LABEL = "Filter Files tree by name";
 /** Ends a name filter, from the filter's strip and ⌘K. */
-export const CLEAR_TREE_FILTER_LABEL = "Clear Files Tree Filter";
+export const CLEAR_TREE_FILTER_LABEL = "Clear Files tree filter";
 
 /** Sessions whose tree was asked to open its filter, before one took it up. */
 const pendingRequests = new Set<string>();

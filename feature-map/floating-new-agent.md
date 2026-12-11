@@ -24,6 +24,10 @@ off by default.
   The draft, attachments and choices survive until the next open. Put away after
   opening over another app, the panel goes back to that app instead of raising an
   Omnigent window.
+- `find`: with the CodeMirror prompt editor (`chat_composer_codemirror`), ⌘F in
+  the panel's prompt opens a find bar for the prompt text, with previous and next
+  match, match case and close. Only the panel's prompt has it; in a main window
+  ⌘F stays the window's own find.
 - `launch`: ⌘↵ (shown beside the send button; plain ↵ adds a line) or the send
   button creates the session on the chosen host and folder, or in a new
   sandbox. The session opens in an Omnigent window of the same

@@ -1,7 +1,7 @@
 // Each send of a change to a PR's state is one attempt, named on the notice it leaves. A page
 // that owns its toasts' recovery records the attempts it started, by that scope, and the PRs a
 // batch left alone, so it can list what's left to see. Where GitHub may have made a change, the
-// page report it was sent with waits here for Check Again: only a fresh read showing that very
+// page report it was sent with waits here for Check again: only a fresh read showing that very
 // change made reports it, and only once, to that attempt's page.
 
 import { useSyncExternalStore } from "react";
@@ -22,7 +22,7 @@ export function newChangeAttempt(): string {
 
 const unconfirmed = new Map<string, PullRequestActionReport>();
 
-/** Keep `report` for an attempt GitHub may have made, until a Check Again settles it. */
+/** Keep `report` for an attempt GitHub may have made, until a Check again settles it. */
 export function keepUnconfirmedReport(attempt: string, report: PullRequestActionReport): void {
   unconfirmed.set(attempt, report);
 }
@@ -34,7 +34,7 @@ export function takeUnconfirmedReport(attempt: string): PullRequestActionReport 
   return report;
 }
 
-/** A change Check Again can confirm, by its store's own name. */
+/** A change Check again can confirm, by its store's own name. */
 export type CheckedChange =
   StateChangeOperation | Extract<LifecycleActionId, "convert_to_draft" | "ready_for_review">;
 

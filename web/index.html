@@ -46,6 +46,11 @@
         }
       }
       @media (prefers-color-scheme: dark) {
+        /* The canvas matches the splash until the theme provider sets .light or .dark. */
+        html:not(.light, .dark),
+        html:not(.light, .dark) body {
+          background: #0d1218;
+        }
         #boot-loading {
           background: #0d1218;
           color: #92a4b3;

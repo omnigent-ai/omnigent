@@ -35,7 +35,6 @@ import type { LucideIcon } from "lucide-react";
 import { LOOP_TIMER_ORIGIN } from "@/lib/sessionTimersApi";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { askUserQuestionPayloadOf } from "@/lib/askUserQuestion";
 import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
 import {
   Message,
@@ -67,6 +66,8 @@ import {
 } from "@/components/blocks/StatusBlocks";
 import { SystemMessageView } from "@/components/blocks/SystemMessage";
 import { ActivityNotice } from "@/components/blocks/TaskActivityMessage";
+import { TicketUpdatePreview } from "./TicketUpdateCards";
+import { parseTicketUpdateMessage } from "@/lib/ticketUpdateMessage";
 import {
   isSystemUserContent,
   parseSystemMessage,
@@ -75,7 +76,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
-import { formatMessageTimestamp } from "@/lib/relativeTime";
+import { formatDuration, formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import {
   splitKnownSlashCommand,
@@ -98,14 +99,28 @@ import {
   PENDING_FILE_PREFIX,
   slashCommandEchoItemId,
 } from "@/lib/blocks";
-import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
+import {
+  type Bubble,
+  type RateLimitedSend,
+  type RenderItem,
+  bubblesEqual,
+} from "@/lib/renderItems";
 import { isCommandListed } from "@/store/paletteCommands";
 import { forkFromResponseAvailability, userMessageLinkId } from "./messageActions";
 import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
 import { ApiError, continueFailedTurn, retrySession } from "@/lib/sessionsApi";
-import { useChatStore, withoutFailedInputs, type PendingUserMessage } from "@/store/chatStore";
+import {
+  isRateLimitedBubbleId,
+  isRateLimitHeld,
+  pendingMessageContent,
+  rateLimitedBubbleId,
+  useChatStore,
+  withoutFailedInputs,
+  type PendingUserMessage,
+  type QueuedMessage,
+} from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { supersedePlanStop } from "@/store/planStops";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
@@ -321,6 +336,101 @@ export function buildPendingBubbles(
       ...(p.uploadFailure !== undefined ? { uploadFailure: p.uploadFailure } : {}),
     };
   });
+}
+
+/**
+ * Bubbles for sends a rate limit refused, queued to go again: they stay in the transcript
+ * as pending messages, where they were sent, rather than in the composer's queue.
+ *
+ * @param queued - the conversation's queued messages, in queue order.
+ * @param selfAuthor - the viewer's attribution id, or null.
+ * @param actions - what Retry and Remove do to a queued message.
+ */
+export function buildRateLimitedBubbles(
+  queued: QueuedMessage[],
+  selfAuthor: string | null,
+  actions: {
+    retry: (queueId: string) => void;
+    remove: (queueId: string) => void;
+  },
+): Bubble[] {
+  return queued.flatMap((message): Bubble[] => {
+    const rateLimit = message.rateLimit;
+    if (rateLimit === undefined || !isRateLimitHeld(message, queued)) return [];
+    return [
+      {
+        kind: "user",
+        itemId: rateLimitedBubbleId(message.stableId ?? message.queueId),
+        pending: true,
+        content: pendingMessageContent(message.text, message.files),
+        ...(selfAuthor !== null ? { createdBy: selfAuthor } : {}),
+        rateLimited: {
+          resendAt: rateLimit.resendAt,
+          refused: rateLimit.retries > 0 || message.requiresRetry === true,
+          waitsForRetry: message.requiresRetry === true,
+          failed: rateLimit.failed === true,
+          retry: () => actions.retry(message.queueId),
+          remove: () => actions.remove(message.queueId),
+        },
+      },
+    ];
+  });
+}
+
+/** Under a rate-limited send: when it goes again, or that it waits for the user's Retry. */
+function RateLimitedSendNotice({ send }: { send: RateLimitedSend }) {
+  const [now, setNow] = useState(() => Date.now());
+  const counting = send.resendAt !== null && !send.waitsForRetry;
+  useEffect(() => {
+    if (!counting) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [counting]);
+  const seconds = send.resendAt === null ? 0 : Math.ceil((send.resendAt - now) / 1_000);
+  const action = "h-auto px-1 text-[11px] underline underline-offset-2";
+  return (
+    <div
+      data-testid="message-rate-limited"
+      className={cn(
+        "flex items-center gap-1 pt-1 text-[11px] leading-4",
+        send.waitsForRetry && send.failed ? "text-destructive" : "text-muted-foreground",
+      )}
+    >
+      {send.waitsForRetry ? (
+        <>
+          {send.failed ? "Not sent." : "Rate limited: not sent."}
+          <Button
+            variant="link"
+            size="xs"
+            className={action}
+            aria-label="Retry sending this message"
+            onClick={send.retry}
+          >
+            Retry
+          </Button>
+        </>
+      ) : (
+        <>
+          <Loader2Icon size={12} className="animate-spin" aria-hidden />
+          {!send.refused
+            ? "Sending…"
+            : seconds > 0
+              ? `Rate limited, retrying in ${formatDuration(seconds)}`
+              : "Rate limited, sending…"}
+        </>
+      )}
+      {/* Until it goes, the user can drop it. */}
+      <Button
+        variant="link"
+        size="xs"
+        className={action}
+        aria-label="Remove this unsent message"
+        onClick={send.remove}
+      >
+        Remove
+      </Button>
+    </div>
+  );
 }
 
 /**
@@ -589,18 +699,6 @@ export function collectPendingElicitations(bubbles: Bubble[]): ElicitationItem[]
   return pending;
 }
 
-// Keyboard input drives the newest pending AskUserQuestion. A newer one still
-// awaiting delivery holds the keys, so older questions stay inert.
-export function keyboardActiveQuestionId(pending: ElicitationItem[]): string | null {
-  for (let index = pending.length - 1; index >= 0; index -= 1) {
-    const item = pending[index]!;
-    if (askUserQuestionPayloadOf(item) === null) continue;
-    const awaitingDelivery = item.nativeDelivery && item.nativeDelivery.state !== "ready";
-    return awaitingDelivery ? null : item.elicitationId;
-  }
-  return null;
-}
-
 // Drop the pending elicitation cards from the transcript bubbles so they
 // don't render twice. Returns the input array unchanged when nothing is
 // pending, so the memo stays stable.
@@ -747,6 +845,9 @@ function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
  * @param options.answerableInChat - A pending chat card can answer the block.
  * @param options.terminalView - The Chat/Terminal toggle reaches the agent's terminal.
  */
+/** Shown while an Interrupt waits for the server to take it. */
+const STOPPING_LABEL = "Stopping…";
+
 export function workingIndicatorLabel(
   tick = 0,
   blockedOn: string | null = null,
@@ -781,6 +882,7 @@ export function WorkingIndicator() {
   const rootSessionStatus = useChatStore((s) => s.sessionStatus);
   const rootLocalSending = useChatStore((s) => s.status === "streaming");
   const rootBlockedOn = useChatStore((s) => s.blockedOn);
+  const rootStopRequested = useChatStore((s) => s.stopRequested);
   const rootHasOwnPendingElicitation = useChatStore((s) =>
     hasPendingOwnElicitation(s.blocks, s.conversationId),
   );
@@ -788,6 +890,7 @@ export function WorkingIndicator() {
   const terminalFirst = useTerminalFirst();
   const bgCount = scopedConversationId ? scopedState.backgroundTaskCount : rootBgCount;
   const blockedOn = scopedConversationId ? scopedState.blockedOn : rootBlockedOn;
+  const stopRequested = scopedConversationId ? scopedState.stopRequested : rootStopRequested;
   const hasOwnPendingElicitation = scopedConversationId
     ? hasPendingOwnElicitation(scopedState.blocks, scopedConversationId)
     : rootHasOwnPendingElicitation;
@@ -804,7 +907,8 @@ export function WorkingIndicator() {
     blockedOn,
     scopedConversationId ? scopedState.status === "streaming" : rootLocalSending,
   );
-  if (waitsOnBackgroundAgents) {
+  // A stop still waiting for the server outranks what the session waits on.
+  if (waitsOnBackgroundAgents && !stopRequested) {
     // The turn ended and the composer is free, but the session isn't idle:
     // name the agent it still waits on rather than shimmering "Working…".
     const label = backgroundAgentsLabel(backgroundAgents);
@@ -827,7 +931,7 @@ export function WorkingIndicator() {
   // Background shells outliving a finished turn keep the session in progress,
   // but the agent isn't thinking: show the static terminal glyph, not a spinner.
   // The main composer's pill announces the count; side chats have no pill.
-  if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking)) {
+  if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking) && !stopRequested) {
     const label = `${bgCount} background task${bgCount === 1 ? "" : "s"} running`;
     return (
       <>
@@ -847,17 +951,19 @@ export function WorkingIndicator() {
       </>
     );
   }
-  const label = workingIndicatorLabel(tick, blockedOn, {
-    answerableInChat: hasOwnPendingElicitation,
-    // The toggle switches to the root session's terminal, not a side chat's.
-    terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
-  });
+  const label = stopRequested
+    ? STOPPING_LABEL
+    : workingIndicatorLabel(tick, blockedOn, {
+        answerableInChat: hasOwnPendingElicitation,
+        // The toggle switches to the root session's terminal, not a side chat's.
+        terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
+      });
   return (
     <>
       {/* Sole aria-live region: a stable "Working…" or block reason, so the rotating
           label isn't re-announced. The visible shimmer below stays aria-hidden. */}
       <span role="status" aria-live="polite" className="sr-only">
-        {blockedOn ? label : "Working…"}
+        {blockedOn || stopRequested ? label : "Working…"}
       </span>
       <Message from="assistant" data-testid="working-indicator" aria-hidden="true">
         <MessageContent>
@@ -1214,7 +1320,13 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 // How a composer reply quote is serialized into the sent text (see serializeReplyDraft).
 const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
 
-function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+function UserBubble({
+  bubble,
+  skipTicketUpdates = false,
+}: {
+  bubble: Extract<Bubble, { kind: "user" }>;
+  skipTicketUpdates?: boolean;
+}) {
   // Scoped so a side-chat bubble builds attachment URLs against the CHILD, not
   // the main conversation the root store projects.
   const sessionId = useScopedConversationId();
@@ -1248,6 +1360,10 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const fileChips = bubble.content.filter(
     (c): c is Extract<MessageContentBlock, { type: "input_file" }> => c.type === "input_file",
   );
+  const ticketUpdate =
+    !skipTicketUpdates && !origin && !isShellCommand && !images.length && !fileChips.length
+      ? parseTicketUpdateMessage(text)
+      : null;
   // "@"-tagged files and sessions ride in as text markers; render them as
   // inline pills where they sit in the sentence.
   const renderedText = isShellCommand ? text : userMarkdownText(bubble.content);
@@ -1284,6 +1400,19 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
     const parsed = parseSystemMessage(text);
     if (parsed) return <SystemMessageView message={parsed} />;
   }
+  if (ticketUpdate && !bubble.pending && !bubble.undelivered) {
+    return (
+      <TicketUpdatePreview
+        message={ticketUpdate}
+        messageId={bubble.itemId}
+        author={bubble.createdBy}
+        systemText={joinTextBlocks(bubble.content)}
+        sessionId={sessionId}
+        createdAtS={bubble.createdAtS}
+        fallback={<UserBubble bubble={bubble} skipTicketUpdates />}
+      />
+    );
+  }
   // Parsed from the rendered text, so its words keep their mention pills.
   const designRequest = isShellCommand || origin ? null : parseDesignRequest(renderedText);
   if (origin && collapsesOrigin && !originExpanded) {
@@ -1315,7 +1444,11 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
       data-role="user"
       data-user-message-id={bubble.itemId}
       data-message-id={bubble.itemId}
-      className={cn("max-w-[640px]", bubble.pending && "animate-user-message-enter")}
+      // A rate-limited send was already on screen: it doesn't enter again as it waits or resends.
+      className={cn(
+        "max-w-[640px]",
+        bubble.pending && !isRateLimitedBubbleId(bubble.itemId) && "animate-user-message-enter",
+      )}
       onClick={toggleActions}
     >
       <div className="ml-auto flex w-fit max-w-full flex-col items-end">
@@ -1534,6 +1667,7 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
         {bubble.undelivered && (
           <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
         )}
+        {bubble.rateLimited !== undefined && <RateLimitedSendNotice send={bubble.rateLimited} />}
         {bubble.pending && bubble.stillSending && (
           <div
             className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-muted-foreground"

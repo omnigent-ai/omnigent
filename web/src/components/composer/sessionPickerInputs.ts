@@ -3,7 +3,11 @@ import { agentDisplayLabel } from "@/components/AgentInfo";
 import { isCostRoutingSession } from "@/components/CostRoutingControl";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
-import { BRAIN_HARNESS_LABELS, useHarnessEffortFamilies } from "@/lib/agentLabels";
+import {
+  BRAIN_HARNESS_LABELS,
+  useAcpHarnessIds,
+  useHarnessEffortFamilies,
+} from "@/lib/agentLabels";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import {
@@ -212,6 +216,7 @@ export function useSessionPickerInputs(
   const serverInfo = useServerInfo();
   const { data: hostRows } = useHosts();
   const harnessEffortFamilies = useHarnessEffortFamilies();
+  const acpHarnessIds = useAcpHarnessIds();
   const sessionModelOptions = useSessionField(sessionId, (state) => state.codexModelOptions);
   const llmModel = useSessionField(sessionId, (state) => state.llmModel);
   const sessionModelOverride = useSessionField(sessionId, (state) => state.sessionModelOverride);
@@ -253,7 +258,11 @@ export function useSessionPickerInputs(
     options.launchPreviewOptions !== undefined &&
     codexModelOptions === options.launchPreviewOptions;
 
-  const modelPickerKind = modelPickerKindForConv(capabilitySource, codexModelOptions);
+  const modelPickerKind = modelPickerKindForConv(
+    capabilitySource,
+    codexModelOptions,
+    acpHarnessIds,
+  );
   // Effort ladders key on the model the session is actually on: the reported
   // `llmModel`, then the pinned `model_override` (devin pins its family there).
   const sdkEffortFamily = sdkEffortFamilyForHarness(

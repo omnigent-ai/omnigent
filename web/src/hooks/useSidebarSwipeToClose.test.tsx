@@ -8,6 +8,7 @@ const HOLD_MS = 250;
 
 function Harness(props: {
   enabled?: boolean;
+  adjacentEdgeHitPx?: number;
   onDragProgress: (progress: number | null) => void;
   onSettle: (close: boolean) => void;
 }) {
@@ -17,12 +18,14 @@ function Harness(props: {
     enabled: props.enabled ?? true,
     drawerRef,
     scrimRef,
+    surfaceSelector: ".app-shell",
+    adjacentEdgeHitPx: props.adjacentEdgeHitPx,
     holdMs: HOLD_MS,
     onDragProgress: props.onDragProgress,
     onSettle: props.onSettle,
   });
   return (
-    <>
+    <div className="app-shell">
       <button type="button" ref={scrimRef} data-testid="scrim" />
       <aside ref={drawerRef} data-testid="drawer">
         <div data-testid="row">row</div>
@@ -32,21 +35,32 @@ function Harness(props: {
         <div data-sidebar-resize-handle="" data-testid="resize-handle" />
       </aside>
       <div data-testid="outside">outside</div>
-    </>
+      <div data-testid="outside-scroller" style={{ overflowX: "auto" }}>
+        <span data-testid="outside-scroller-content">wide</span>
+      </div>
+    </div>
   );
 }
 
-function setup(enabled = true) {
+function setup(enabled = true, adjacentEdgeHitPx = 0) {
   const onDragProgress = vi.fn();
   const onSettle = vi.fn();
   const view = render(
-    <Harness enabled={enabled} onDragProgress={onDragProgress} onSettle={onSettle} />,
+    <Harness
+      enabled={enabled}
+      adjacentEdgeHitPx={adjacentEdgeHitPx}
+      onDragProgress={onDragProgress}
+      onSettle={onSettle}
+    />,
   );
   const drawer = view.getByTestId("drawer");
-  drawer.getBoundingClientRect = () => ({ width: DRAWER_WIDTH }) as DOMRect;
+  drawer.getBoundingClientRect = () => ({ width: DRAWER_WIDTH, right: DRAWER_WIDTH }) as DOMRect;
   const scroller = view.getByTestId("scroller");
   Object.defineProperty(scroller, "scrollWidth", { value: 600 });
   Object.defineProperty(scroller, "clientWidth", { value: 200 });
+  const outsideScroller = view.getByTestId("outside-scroller");
+  Object.defineProperty(outsideScroller, "scrollWidth", { value: 600 });
+  Object.defineProperty(outsideScroller, "clientWidth", { value: 200 });
   return { ...view, onDragProgress, onSettle };
 }
 
@@ -221,6 +235,42 @@ describe("useSidebarSwipeToClose", () => {
     swipe(getByTestId("scrim"), { x: 350, dx: -200, steps: 10, stepMs: 80 });
 
     expect(onSettle).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it.each([
+    ["starts inside the adjacent divider boundary", 12, 24, true],
+    ["starts at the adjacent divider boundary", 24, 24, true],
+    ["does not start outside the adjacent divider boundary", 25, 24, false],
+    ["does not start when the adjacent hit area is disabled", 12, 0, false],
+  ])("%s", (_label, offset, adjacentEdgeHitPx, claimed) => {
+    const { getByTestId, onDragProgress, onSettle } = setup(true, adjacentEdgeHitPx);
+
+    const { moves, end } = swipe(getByTestId("outside"), {
+      x: DRAWER_WIDTH + offset,
+      dx: -150,
+      steps: 10,
+      stepMs: 80,
+    });
+
+    expect(onDragProgress.mock.calls.length > 0).toBe(claimed);
+    expect(onSettle).toHaveBeenCalledTimes(claimed ? 1 : 0);
+    if (claimed) expect(onSettle).toHaveBeenCalledWith(true);
+    expect(moves.some((move) => move.defaultPrevented)).toBe(claimed);
+    expect(end.defaultPrevented).toBe(claimed);
+  });
+
+  it("leaves horizontally scrollable content beside a docked drawer alone", () => {
+    const { getByTestId, onDragProgress, onSettle } = setup(true, 24);
+
+    const { moves, end } = swipe(getByTestId("outside-scroller-content"), {
+      x: DRAWER_WIDTH + 12,
+      dx: -150,
+    });
+
+    expect(onDragProgress).not.toHaveBeenCalled();
+    expect(onSettle).not.toHaveBeenCalled();
+    expect(moves.some((move) => move.defaultPrevented)).toBe(false);
+    expect(end.defaultPrevented).toBe(false);
   });
 
   it.each([

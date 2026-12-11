@@ -101,6 +101,28 @@ describe("useResizableSidebar", () => {
     expect(readPanelSizePreference("sidebarWidthPx")).toBe(320);
   });
 
+  it("exposes its width and bounds as the separator's value attributes", () => {
+    const { result } = renderHook(() => useResizableSidebar());
+    const separatorValues = () => {
+      const {
+        "aria-valuenow": now,
+        "aria-valuemin": min,
+        "aria-valuemax": max,
+      } = result.current.handleProps;
+      return { now, min, max };
+    };
+
+    expect(separatorValues()).toEqual({ now: 320, min: 220, max: 1000 });
+
+    nudge(result, "ArrowRight");
+    expect(separatorValues().now).toBe(340);
+
+    // The ceiling follows the viewport, so the maximum is read on each render.
+    setInnerWidth(1200);
+    act(() => window.dispatchEvent(new Event("resize")));
+    expect(separatorValues()).toEqual({ now: 340, min: 220, max: 600 });
+  });
+
   it("clamps between 220px and half the viewport", () => {
     const { result } = renderHook(() => useResizableSidebar());
 

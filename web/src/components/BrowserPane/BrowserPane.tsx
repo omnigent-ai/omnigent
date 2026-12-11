@@ -62,11 +62,15 @@ import { readSavedBrowserPage } from "@/lib/browserTabPages";
 import { browserViewOwnerId } from "@/lib/browserTabs";
 import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
 import { resolveIdentity, subscribeIdentity } from "@/lib/identity";
+import { attachBrowserView, detachBrowserView } from "@/lib/browserViewAttachment";
 import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { previewHostOptions, withPreviewHostRetry } from "@/lib/previewHostOptions";
 import { cn } from "@/lib/utils";
 // Say when the tab's page is open in another desktop window.
 import { OpenElsewhereHint } from "@/components/BrowserPane/agentTools/OpenElsewhereHint";
+import { BrowserToolbarOverflow } from "@/components/BrowserPane/toolbar/BrowserToolbarOverflow";
+import { BrowserToolbarTooltips } from "@/components/BrowserPane/toolbar/BrowserToolbarTooltips";
+import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import {
   DesktopDesignTools,
   useHasDesktopDesignTools,
@@ -666,7 +670,7 @@ export function BrowserPane({
     if (!browserSupported || !hasView || !active) return;
     const bridge = getBridge();
     if (!bridge?.browserSetActive) return;
-    void bridge.browserSetActive(conversationId);
+    void attachBrowserView(conversationId);
     // Measure after a couple of frames so any pane-open transition settles
     // before the first bounds land (the rAF loop below corrects stragglers).
     let frame = 0;
@@ -684,10 +688,10 @@ export function BrowserPane({
       cancelled = true;
       lastBoundsRef.current = null;
       if (designModeRef.current) void getBridge()?.browserDisableDesignMode?.(conversationId);
-      // Detach whatever is currently active (this pane owned it). The view
-      // survives in the registry; only an explicit close destroys it.
+      // Detach this pane's page, unless another page was shown since: the window shows one at a
+      // time. The view survives in the registry; only an explicit close destroys it.
       try {
-        void getBridge()?.browserSetActive?.(null);
+        void detachBrowserView(conversationId);
       } catch {
         /* swallow — window may be tearing down */
       }
@@ -700,7 +704,7 @@ export function BrowserPane({
     if (focus === "address") {
       addressBarRef.current?.focus();
     } else if (focus === "page" && hasView && active) {
-      void getBridge()?.browserSetActive?.(conversationId, { focus: true });
+      void attachBrowserView(conversationId, { focus: true });
     } else {
       return;
     }
@@ -901,6 +905,11 @@ export function BrowserPane({
         >
           <SquareDashedMousePointerIcon className="size-4" />
         </button>
+        {/* The row's last children: a More tools menu when it's narrow, and its tooltips. */}
+        <RenderErrorBoundary name="the browser toolbar's extras" fallback={null}>
+          <BrowserToolbarOverflow active={active} />
+          <BrowserToolbarTooltips />
+        </RenderErrorBoundary>
       </div>
       {navigationError && (
         <div role="alert" className="px-2 py-1 text-destructive text-xs">

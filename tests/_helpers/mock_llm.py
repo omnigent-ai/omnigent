@@ -1,6 +1,16 @@
 """Mock-provider readiness and captured request inspection, shared by process and browser tests."""
 
+from pathlib import Path
+
 import httpx
+
+
+def mock_llm_url(log_path: Path) -> str | None:
+    """Read the complete startup announcement, or return None while the server boots."""
+    for line in log_path.read_text().splitlines(keepends=True):
+        if line.startswith("MOCK_LLM_PORT=") and line.endswith("\n"):
+            return f"http://127.0.0.1:{int(line.removeprefix('MOCK_LLM_PORT='))}"
+    return None
 
 
 def mock_llm_answers(base_url: str) -> bool:

@@ -5,6 +5,7 @@ import { ChatPaneStrip } from "./ChatPaneStrip";
 import {
   claimChatPaneViewToggleHost,
   releaseChatPaneViewToggleHost,
+  useChatPaneTasksHost,
   useChatPaneViewToggleHost,
 } from "./chatPaneToolbarHost";
 
@@ -17,6 +18,15 @@ function SwitchHost({ conversationId }: { conversationId: string }) {
   return (
     <output data-testid="host">
       {host?.dataset.chatPaneViewToggleHost !== undefined ? "chat row" : "other"}
+    </output>
+  );
+}
+
+function TasksHost({ conversationId }: { conversationId: string }) {
+  const host = useChatPaneTasksHost(conversationId);
+  return (
+    <output data-testid="tasks-host">
+      {host?.dataset.chatPaneTasksHost !== undefined ? "chat row" : "thread"}
     </output>
   );
 }
@@ -64,5 +74,34 @@ describe("ChatPaneStrip", () => {
     rerender(<ChatPaneStrip conversationId="session-1" overChat={false} />);
     expect(chatRow()).not.toBeVisible();
     act(() => releaseChatPaneViewToggleHost("session-1", paneRow));
+  });
+
+  it("offers its start to the task preview while it shows, and takes it back once hidden", () => {
+    render(
+      <>
+        <ChatPaneStrip conversationId="session-1" overChat />
+        <TasksHost conversationId="session-1" />
+      </>,
+    );
+    expect(screen.getByTestId("tasks-host")).toHaveTextContent("chat row");
+    const tasksHost = chatRow().querySelector("[data-chat-pane-tasks-host]")!;
+    // It comes before the switch, so the tasks sit at the row's start.
+    const switchHost = chatRow().querySelector("[data-chat-pane-view-toggle-host]")!;
+    expect(tasksHost.compareDocumentPosition(switchHost)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    // It spans the row's free space, so over the chat it lets clicks through to the thread.
+    expect(tasksHost).not.toHaveClass("pointer-events-auto");
+
+    const paneRow = document.createElement("span");
+    act(() => claimChatPaneViewToggleHost("session-1", paneRow));
+    expect(screen.getByTestId("tasks-host")).toHaveTextContent("thread");
+    act(() => releaseChatPaneViewToggleHost("session-1", paneRow));
+    expect(screen.getByTestId("tasks-host")).toHaveTextContent("chat row");
+  });
+
+  it("lets go of the task preview's spot when it unmounts", () => {
+    const { unmount } = render(<ChatPaneStrip conversationId="session-1" overChat />);
+    render(<TasksHost conversationId="session-1" />);
+    unmount();
+    expect(screen.getByTestId("tasks-host")).toHaveTextContent("thread");
   });
 });

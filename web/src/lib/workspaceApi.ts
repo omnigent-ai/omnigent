@@ -10,6 +10,8 @@ import {
   ContentEncoding,
   EntryType,
   FileSearchMode,
+  FileSearchSource,
+  NestedRepositoryHandling,
   SearchOrder,
   WorkspaceService,
   type ComparisonSchema,
@@ -441,6 +443,11 @@ interface CallOptions {
   answerCodes?: ReadonlySet<Code>;
   /** Throw an answer to the caller, for methods REST can't answer instead. */
   throwAnswers?: boolean;
+  /**
+   * A failure sets only this method aside on the route, for an optional method whose caller
+   * reads another way, so a slow or failed answer doesn't stop the route's other reads.
+   */
+  setsAsideOnly?: boolean;
 }
 
 /**
@@ -466,6 +473,7 @@ async function viaWorkspaceApi<T>(
     usesFeatures = [],
     answerCodes = ANSWER_CODES,
     throwAnswers = false,
+    setsAsideOnly = false,
   }: CallOptions = {},
 ): Promise<T | null> {
   const checked = !BASELINE_METHODS.has(method) || features.length > 0;
@@ -511,7 +519,7 @@ async function viaWorkspaceApi<T>(
         continue;
       }
       // The host listed a method it doesn't serve, e.g. one the server turned off.
-      if (checked && code === Code.Unimplemented) {
+      if ((checked && code === Code.Unimplemented) || setsAsideOnly) {
         unsupportedUntil.set(unsupportedKey, Date.now() + ROUTE_RETRY_MS);
         continue;
       }
@@ -611,6 +619,19 @@ export interface FoundEntries {
   truncated: boolean;
 }
 
+/**
+ * Whether a search left out files its source covers. Git's index never lists untracked files,
+ * so an index-only search leaving them out is complete; a failed untracked listing isn't.
+ */
+function leftFilesOut(response: {
+  indexIncomplete: boolean;
+  untrackedUnavailable: boolean;
+  source: FileSearchSource;
+}): boolean {
+  const untrackedLeftOutByChoice = response.source === FileSearchSource.GIT_INDEX;
+  return response.indexIncomplete || (response.untrackedUnavailable && !untrackedLeftOutByChoice);
+}
+
 export interface FileSearchOptions {
   /** Workspace-relative directory to search under, ``""`` for the root. */
   path: string;
@@ -619,8 +640,14 @@ export interface FileSearchOptions {
   exclude: string;
   /** Maximum entries, 1 to 500. */
   limit: number;
-  /** Search what Git ignores too, as REST does; otherwise only what Git lists. */
+  /** Search what Git ignores too, as REST does; only when searching the working tree. */
   includeGitIgnored?: boolean;
+  /**
+   * Search only Git's index, never walking the disk, so a large checkout answers at once:
+   * untracked and ignored files are left out, and the result says files may be missing.
+   * Otherwise the working tree is searched, untracked files included.
+   */
+  indexedOnly?: boolean;
 }
 
 /**
@@ -634,7 +661,14 @@ export interface FileSearchOptions {
 export function searchFilesViaWorkspaceApi(
   sessionId: string,
   query: string,
-  { path, include, exclude, limit, includeGitIgnored = true }: FileSearchOptions,
+  {
+    path,
+    include,
+    exclude,
+    limit,
+    includeGitIgnored = true,
+    indexedOnly = false,
+  }: FileSearchOptions,
   signal?: AbortSignal,
 ): Promise<FoundEntries | null> {
   return viaWorkspaceApi(
@@ -649,6 +683,8 @@ export function searchFilesViaWorkspaceApi(
           path,
           include: splitGlobList(include),
           exclude: splitGlobList(exclude),
+          // Named either way: a host's default is Git's index alone.
+          source: indexedOnly ? FileSearchSource.GIT_INDEX : FileSearchSource.WORKING_TREE,
           // The REST search walks ignored files too, so by default they stay findable.
           includeGitIgnored,
         },
@@ -661,7 +697,7 @@ export function searchFilesViaWorkspaceApi(
           result.entry ? [listedEntry(result.entry)] : [],
         ),
         hasMore: response.truncated,
-        truncated: response.indexIncomplete || response.untrackedUnavailable,
+        truncated: leftFilesOut(response),
       };
     },
     { signal, features: ["search_files.substring"] },
@@ -714,7 +750,15 @@ export function rankFilesViaWorkspaceApi(
     "searchFiles",
     async (client) => {
       const response = await client.searchFiles(
-        { query, mode: FileSearchMode.FUZZY, maximumResults: limit, path, includeGitIgnored },
+        {
+          query,
+          mode: FileSearchMode.FUZZY,
+          maximumResults: limit,
+          path,
+          includeGitIgnored,
+          // Ranking is for typing, so it never waits on walking the disk.
+          source: FileSearchSource.GIT_INDEX,
+        },
         { signal },
       );
       if (response.refreshing) return null;
@@ -731,7 +775,7 @@ export function rankFilesViaWorkspaceApi(
             : [],
         ),
         hasMore: response.truncated,
-        truncated: response.indexIncomplete || response.untrackedUnavailable,
+        truncated: leftFilesOut(response),
       };
     },
     {
@@ -874,12 +918,111 @@ export function listWorkingCopyChangesViaWorkspaceApi(
   comparison: ComparisonInit,
   signal?: AbortSignal,
   repository = "",
+  nestedRepositories = NestedRepositoryHandling.AS_GITLINK,
 ): Promise<ListWorkingCopyChangesResponse | null> {
   return viaWorkspaceApi(
     sessionId,
     "listWorkingCopyChanges",
-    (client) => client.listWorkingCopyChanges({ comparison, repository }, { signal }),
+    // Every reader of this listing reads a snapshot's head side from the snapshot, so it
+    // asks for one; a host without snapshots ignores the field and lists the working tree.
+    // Only a caller that can list a nested repository another way asks to be told of one.
+    (client) =>
+      client.listWorkingCopyChanges(
+        { comparison, repository, fromSnapshot: true, nestedRepositories },
+        { signal },
+      ),
     { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison, repository) },
+  );
+}
+
+/** Lists working-copy comparisons from a snapshot commit instead of the working tree. */
+export const WORKING_COPY_SNAPSHOT_FEATURE = "comparison.working_copy_snapshot";
+
+/**
+ * Whether the session's host lists the working copy from snapshot commits, so its
+ * uncommitted changes come from the host rather than the runner's walk of the working tree.
+ */
+export async function servesWorkingCopySnapshotsViaWorkspaceApi(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const served = await viaWorkspaceApi(sessionId, "listWorkingCopyChanges", async () => true, {
+    ...GIT_OPTIONS,
+    signal,
+    features: [WORKING_COPY_SNAPSHOT_FEATURE],
+  });
+  return served === true;
+}
+
+/** One file of a comparison's patch: its `diff --git` text, or none when over the host's limit. */
+export interface ComparisonFilePatch {
+  path: string;
+  /** Null when the patch isn't UTF-8, or the file's patch is over the host's limit. */
+  patch: string | null;
+}
+
+/** One page of a comparison's patch, and where the next one starts; empty when it's the last. */
+export interface ComparisonPatchPage {
+  files: ComparisonFilePatch[];
+  nextStartAfter: string;
+}
+
+const patchText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Read one page of the patch between two commits of a listed comparison.
+ *
+ * :returns: Null when no route's host serves the method, or the host refused this
+ *     comparison, e.g. a snapshot no longer kept; the caller then reads files one by one.
+ */
+export function readComparisonPatchViaWorkspaceApi(
+  sessionId: string,
+  request: { base: string; head: string; startAfter: string; ignoreWhitespace: boolean },
+  signal?: AbortSignal,
+  repository = "",
+): Promise<ComparisonPatchPage | null> {
+  return viaWorkspaceApi(
+    sessionId,
+    "readComparisonPatch",
+    async (client) => {
+      const files: ComparisonFilePatch[] = [];
+      let nextStartAfter: string | null = null;
+      for await (const message of client.readComparisonPatch(
+        { ...request, repository },
+        { signal },
+      )) {
+        // Parts after the page's end, or a second end, make the page unusable.
+        if (nextStartAfter !== null) throw new UnusableAnswerError("The patch page went on");
+        if (message.part.case === "file") {
+          const { path, patch, tooLarge } = message.part.value;
+          let text: string | null = null;
+          if (!tooLarge) {
+            try {
+              text = patchText.decode(patch);
+            } catch {
+              text = null; // not UTF-8: that file is read whole instead
+            }
+          }
+          files.push({ path, patch: text });
+        } else if (message.part.case === "page") {
+          nextStartAfter = message.part.value.nextStartAfter;
+        }
+      }
+      // Skips this method on the route only; its other reads keep it.
+      if (nextStartAfter === null) throw new UnusableAnswerError("The patch page ended early");
+      // The next page starts after this one's last file, or the caller could ask without end.
+      if (nextStartAfter && nextStartAfter !== files.at(-1)?.path) {
+        throw new UnusableAnswerError("The patch page's cursor isn't its last file");
+      }
+      return { files, nextStartAfter };
+    },
+    {
+      signal,
+      answerCodes: FILE_STATE_ANSWER_CODES,
+      features: repositoryFeatures(repository),
+      // A patch past the host's deadline leaves the route to read the files whole.
+      setsAsideOnly: true,
+    },
   );
 }
 
@@ -956,7 +1099,13 @@ export function listBranchCommitsViaWorkspaceApi(
     "listBranchCommits",
     (client) =>
       client.listBranchCommits(
-        { baseRevision: range.base, headRevision: range.head, repository },
+        // The Commits list shows the working copy's snapshot, where the host keeps one.
+        {
+          baseRevision: range.base,
+          headRevision: range.head,
+          repository,
+          includeWorkingCopy: true,
+        },
         { signal },
       ),
     {

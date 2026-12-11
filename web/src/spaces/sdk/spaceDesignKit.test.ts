@@ -236,6 +236,18 @@ describe("design kit", () => {
     expect(below.sort()).toEqual((KNOWN_BELOW_MINIMUM[`${palette} ${mode}`] ?? []).slice().sort());
   });
 
+  // A working row (a pending add or action) is text, not a control, so it shows no hover fill. Its
+  // muted text on that fill would be 4.29:1 in the default light palette, below the 4.5:1 it needs.
+  it("paints no hover fill on working rows", () => {
+    const hoverFills = [...SPACE_DESIGN_KIT_CSS.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+      .filter(([, selector, body]) => selector.includes(":hover") && /background\s*:/.test(body))
+      .map(([, selector]) => selector.trim());
+    expect(hoverFills).toContain(".omni-row:not(.omni-working):hover");
+    for (const selector of hoverFills) {
+      if (selector.includes(".omni-row")) expect(selector).toContain(":not(.omni-working)");
+    }
+  });
+
   // The hover fill mixes 12% of the text colour into the fill (see the kit's `:hover` rules).
   it.each(["light", "dark"] as const)(
     "keeps filled-control text readable on its hover fill in the default palette, %s",

@@ -147,6 +147,24 @@ describe("UI feature overrides", () => {
     ]);
   });
 
+  it.each([
+    { served: false, override: true },
+    { served: true, override: false },
+  ])(
+    "overrides Terminal theme colors from $served to $override and back to the server's value",
+    ({ served, override }) => {
+      const reported = info({ quick_pick_palette: true, terminal_theme_colors: served });
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(served);
+      expect(writeUiFeatureOverride("terminal_theme_colors", override)).toBe(true);
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(override);
+      expect(
+        activeUiFeatureOverrides(reported).map(({ feature, value }) => [feature, value]),
+      ).toEqual([["terminal_theme_colors", override]]);
+      expect(writeUiFeatureOverride("terminal_theme_colors", null)).toBe(true);
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(served);
+    },
+  );
+
   it("gives floating panes no override of its own", () => {
     localStorage.setItem(key, JSON.stringify({ floating_panes: true }));
     expect(readUiFeatureOverrides()).toEqual({});
@@ -174,6 +192,19 @@ describe("UI feature overrides", () => {
       expect(isFeatureEnabled(reported, "floating_panes")).toBe(sidebar);
     },
   );
+
+  it("opens pull requests in Omnigent with a browser's Pull Requests v2, as the server would", () => {
+    // The server's v2 is off and its click policy follows it.
+    const reported = info({
+      quick_pick_palette: true,
+      pull_requests_v2: false,
+      pull_request_open_in_omnigent: false,
+    });
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(true);
+    expect(writeUiFeatureOverride("pull_requests_v2", null)).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(false);
+  });
 
   it.each([
     { sidebar: true, floating: false, override: false },

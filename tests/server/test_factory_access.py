@@ -70,10 +70,10 @@ for _name in _PROVIDER_METHODS:
 
 
 def _app(
-    db_uri: str, tmp_path: Path, features: str | FeatureFlags
+    db_uri: str, tmp_path: Path, features: str | FeatureFlags, *, plane: str | None = None
 ) -> tuple[FastAPI, _RecordingShares]:
     provider = _RecordingShares(db_uri)
-    return _build_app(db_uri, tmp_path, provider, features), provider
+    return _build_app(db_uri, tmp_path, provider, features, plane=plane), provider
 
 
 def _client(app: FastAPI) -> httpx.AsyncClient:

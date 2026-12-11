@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Literal, TypeAlias
 
 RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_ID"
 ORCHESTRATION_SOURCE_HEADER = "X-Omnigent-Orchestration-Source"
@@ -91,6 +92,14 @@ RUNNER_SIGN_IN_PENDING_WAIT_S = 150.0
 # scrub.
 OMNIGENT_SESSION_ENV_VAR = "OMNIGENT"
 OMNIGENT_SESSION_ENV_VALUE = "1"
+
+# How the server says the session came to exist, stamped into every harness
+# launch: "interactive", "automation" or "unknown". The server derives it from
+# the session's ancestry (omnigent.server.session_provenance); the runner never
+# trusts an inherited value, and only "interactive" means no automation was found.
+EXECUTION_SOURCE_ENV_VAR = "OMNIGENT_EXECUTION_SOURCE"
+ExecutionSource: TypeAlias = Literal["interactive", "automation", "unknown"]
+EXECUTION_SOURCES: frozenset[str] = frozenset({"interactive", "automation", "unknown"})
 
 # Env vars carrying the runner's control-plane auth secret. The tunnel
 # binding token is seeded into the runner process by the launcher and
