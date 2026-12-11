@@ -43,7 +43,7 @@ _BROWSER = (
 def shed_server(
     built_spa: None, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[tuple[str, Path]]:
-    """A server whose only traffic-shed setting is an override file; yields its URL and the file."""
+    """A server whose only shed setting is an override file; yields its URL and the file."""
     root = tmp_path_factory.mktemp("shed_server")
     override = root / "shed"
     override.write_text("")
@@ -77,7 +77,7 @@ def _run_until(page: Page, check: Callable[[], bool], timeout_s: float) -> bool:
 def test_shed_rename_lands_after_the_shed_lifts_with_the_default_hint(
     page: Page, shed_server: tuple[str, Path]
 ) -> None:
-    """People's writes shed for about 45 s, then unshed: a rename sent meanwhile lands on its own."""
+    """People's writes shed ~45 s, then unshed: a rename sent meanwhile lands on its own."""
     base_url, override = shed_server
     with httpx.Client(
         base_url=base_url, timeout=30.0, trust_env=False, headers={"User-Agent": _BROWSER}
@@ -137,9 +137,7 @@ def test_shed_rename_lands_after_the_shed_lifts_with_the_default_hint(
             timeout_s=max(0.0, first + _LAND_BY_S - time.monotonic()),
         )
         timeline = [(round(t - first, 1), status, hint) for t, status, hint in attempts]
-        print(
-            f"shed lifted at {lifted_at:.1f} s; rename attempts (s, status, Retry-After): {timeline}"
-        )
+        print(f"shed lifted at {lifted_at:.1f} s; rename attempts (s, status, hint): {timeline}")
 
         failures: list[str] = []
         if attempts[0][1] != 429:
