@@ -65,6 +65,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -76,8 +77,8 @@ from omnigent import config as _config
 from omnigent.git_providers import EnvInstances, host_of
 from omnigent.git_providers.github import GitHubProvider
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.runner import gh_call_tally, pr_resource
 from omnigent.runner import github_review_fields as review_fields
-from omnigent.runner import pr_resource
 from omnigent.runner.git_providers import (
     COMMIT_OBJECT,
     MERGE_OPTIONS_OBJECT,
@@ -115,9 +116,14 @@ _bound_pr_token: ContextVar[tuple[str, str | None] | None] = ContextVar(
 
 @dataclass
 class GhCallCount:
-    """How many ``gh`` processes started inside a :func:`_gh_call_count_scope`."""
+    """How many ``gh`` processes started inside a :func:`_gh_call_count_scope`.
+
+    :ivar by_command: The same starts by ``(command, host)``, as
+        :func:`gh_call_tally.gh_command` names them, e.g. ``("pr view", "github.com")``.
+    """
 
     started: int = 0
+    by_command: Counter[tuple[str, str | None]] = field(default_factory=Counter)
 
 
 _gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", default=None)
@@ -285,6 +291,9 @@ def _gh(
     invocation = _gh_invocation(argv, token=token, host=_gh_target_host.get())
     if (count := _gh_call_count.get()) is not None:
         count.started += 1
+        command, host = gh_call_tally.gh_command(argv)
+        count.by_command[(command, host or invocation.host)] += 1
+    gh_call_tally.TALLY.record(argv, invocation.host)
     result = _run(invocation.argv, cwd=cwd, timeout=timeout, env=invocation.env)
     if (
         deadline is not None
