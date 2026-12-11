@@ -2465,6 +2465,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         return conversation_id
 
+    def _public_conversation_id(self, stored: str) -> str:
+        """Return the public id of a stored session; stores that map ids override this."""
+        return stored
+
     def get_session_family(self, session_id: str) -> list[Conversation]:
         source = self.get_conversation(session_id)
         if source is None:
@@ -5446,12 +5450,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
         """Walk the root index for ids and parents, then read usage by those ids."""
+        stored_root_id = self._conversation_storage_id(root_conversation_id)
         with self._conv_session("list_spawn_tree_usage") as session:
             members = session.execute(
                 select(SqlConversation.id, SqlConversation.parent_conversation_id)
                 .where(
                     SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.root_conversation_id == root_conversation_id,
+                    SqlConversation.root_conversation_id == stored_root_id,
                 )
                 .order_by(SqlConversation.id)
                 .limit(limit + 1)
@@ -5474,9 +5479,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 }
         rows = [
             SpawnTreeUsage(
-                id=str(row.id),
+                id=self._public_conversation_id(str(row.id)),
                 parent_conversation_id=(
-                    str(row.parent_conversation_id) if row.parent_conversation_id else None
+                    self._public_conversation_id(str(row.parent_conversation_id))
+                    if row.parent_conversation_id is not None
+                    else None
                 ),
                 session_usage=json.loads(usage) if (usage := usage_by_id.get(str(row.id))) else {},
             )
