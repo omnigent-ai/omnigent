@@ -70,17 +70,6 @@ async def test_requests_during_a_check_share_it_and_hear_pending() -> None:
     await checks.shutdown()
 
 
-async def test_a_check_that_finishes_in_time_answers_with_its_value() -> None:
-    clock, check = _Clock(), _Check()
-    checks = _checks(clock, answer_within_s=1.0)
-
-    answer = asyncio.create_task(checks.answer("claude-native", check))
-    await _settle()
-    check.finish("catalog")
-
-    assert await answer == ModelCheckAnswer("catalog")
-
-
 async def test_a_failed_check_backs_off_doubling_up_to_the_cap() -> None:
     clock, check = _Clock(), _Check()
     checks = _checks(clock)

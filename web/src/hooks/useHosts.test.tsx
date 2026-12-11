@@ -1401,6 +1401,41 @@ describe("host model check answers", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("retries once while an ordinary poll is still in flight", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const slowPoll = deferred<Response>();
+    fetchMock
+      .mockResolvedValueOnce(failed(60))
+      .mockReturnValueOnce(slowPoll.promise)
+      .mockResolvedValue(checking(5));
+    const { result } = renderHook(
+      () => ({
+        options: useHostModelOptions("host_1", "claude-native"),
+        retry: useRetryHostModelCheck("host_1", "claude-native"),
+      }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(result.current.options.error).toBeInstanceOf(HostModelCatalogUnavailable),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(61_000));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(fetchMock.mock.calls[1][0]).toBe(CATALOG_URL);
+    // The reason stays up during that poll, so Try again can be clicked mid-poll.
+    expect(result.current.options.error?.message).toContain("didn't answer the model check");
+    act(() => {
+      result.current.retry();
+      result.current.retry();
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(fetchMock.mock.calls[2][0]).toBe(`${CATALOG_URL}?refresh=true`);
+    await act(async () => slowPoll.resolve(failed(60)));
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    const forced = fetchMock.mock.calls.filter(([url]) => String(url).includes("refresh=true"));
+    expect(forced).toHaveLength(1);
+  });
+
   it("retries a failed check once, then only observes the check it started", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
     vi.useFakeTimers({ shouldAdvanceTime: true });

@@ -360,7 +360,11 @@ export function useRetryHostModelCheck(hostId: string | null, harness: string): 
     const forcedKey = JSON.stringify(queryKey);
     if (forced.has(forcedKey)) return;
     forced.add(forcedKey);
-    void queryClient.refetchQueries({ queryKey, exact: true }, { cancelRefetch: true });
+    // A catalog-less query joins a poll in flight rather than restarting it, so
+    // drop that poll first; the retry's own request then goes out right away.
+    void queryClient
+      .cancelQueries({ queryKey, exact: true })
+      .then(() => queryClient.refetchQueries({ queryKey, exact: true }));
   }, [queryClient, hostId, harness, server]);
 }
 

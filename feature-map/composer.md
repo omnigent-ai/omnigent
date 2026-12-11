@@ -692,6 +692,12 @@ and opens the composer with its prompt`).
   opens the agent/model picker here.
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort before launch.
   The menu previews the choice briefly while focus stays in the message box.
+- When the selected host can't list a harness's models yet, the model menu says
+  why: "Still checking which Claude models this host can use." while its check
+  runs, then the failure (for example "Claude didn't answer the model check
+  within 60 s on this host — see the host log.") with **Try again**, which runs
+  the check once more; Default stays launchable. A harness with no pre-launch
+  catalog says so and isn't asked again.
 - With a managed sandbox selected and no connected host, the model picker lists
   the sandbox's default catalog when `/v1/info` advertises `default_models` (an
   unbound gateway with `sandbox.model_discovery`, or a provider hook): rows under
@@ -965,6 +971,11 @@ composer with its prompt`).
   `tests/e2e_ui/start_session/test_codex_catalog_availability.py::test_codex_prelaunch_label_reflects_catalog_availability`
   (desktop and mobile; populated catalogs without a default, empty catalogs, and probe failures),
   `tests/e2e_ui/start_session/test_composer_transition.py::test_selected_model_survives_delayed_create`
+- **`model-picker`, new-session composer, host check pending or failed:**
+  `tests/e2e_ui/start_session/test_host_model_check_reason.py::test_new_chat_model_menu_says_why_the_host_has_no_claude_models`
+  (real host whose `claude` hangs on the model check: pending text, then the
+  failure reason and **Try again**, which sends one `refresh`); re-ask cadence in
+  `web/src/hooks/useHosts.test.tsx` ("host model check answers").
 - **`effort-picker`, new-session composer:**
   `tests/e2e_ui/start_session/test_codex_effort_prelaunch.py::test_new_codex_session_gear_offers_reasoning_effort`
 - **`project-session-defaults`:**
