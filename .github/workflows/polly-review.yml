@@ -37,6 +37,10 @@ on:
         description: Review even if this PR commit already has a review.
         default: false
         type: boolean
+      dry_run:
+        description: Review without posting anything to the PR; write the review to the job summary.
+        default: false
+        type: boolean
       source_session_id:
         description: Optional originating Omnigent session for usage attribution.
         required: false
@@ -185,7 +189,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
           COMMENT_BODY: ${{ github.event.comment.body }}
-          FORCE_REVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}
+          FORCE_REVIEW: ${{ github.event_name == 'workflow_dispatch' && (inputs.force || inputs.dry_run) || false }}
         run: |
           set -euo pipefail
 
@@ -983,7 +987,7 @@ jobs:
       # Runs even though "Run Polly review" failed (hence !cancelled()), but
       # only for a capacity/overload failure — a genuine failure gets no note.
       - name: Note model-capacity failure
-        if: ${{ !cancelled() && steps.polly.outputs.model_at_capacity == 'true' }}
+        if: ${{ !cancelled() && steps.polly.outputs.model_at_capacity == 'true' && !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -1026,9 +1030,13 @@ jobs:
             exit 1
           fi
 
+      - name: Write dry-run review to the job summary
+        if: steps.polly.outputs.review_ready == 'true' && inputs.dry_run
+        run: cat /tmp/polly_review.txt >> "$GITHUB_STEP_SUMMARY"
+
       - name: Mint App token
         id: app-token
-        if: steps.polly.outputs.review_ready == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
+        if: steps.polly.outputs.review_ready == 'true' && vars.OMNIGENT_BOT_APP_ID != '' && !inputs.dry_run
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
@@ -1039,7 +1047,7 @@ jobs:
 
       - name: Post review comment
         id: publish
-        if: steps.polly.outputs.review_ready == 'true'
+        if: steps.polly.outputs.review_ready == 'true' && !inputs.dry_run
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           REPO: ${{ github.repository }}
