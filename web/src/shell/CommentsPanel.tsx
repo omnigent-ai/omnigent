@@ -142,8 +142,10 @@ export function CommentsPanel({
   const selectedCardRef = useRef<HTMLDivElement>(null);
   const autoRouteRef = useRef<{ selection: ActiveSelection; tab: Tab } | null>(null);
   const forceReplyOpenRef = useRef(false);
+  const pendingReplyFocusRef = useRef(false);
   const replyTo = (comment: Comment) => {
     forceReplyOpenRef.current = true;
+    pendingReplyFocusRef.current = true;
     projectOptions?.onReply(comment);
   };
   const { width, containerRef, isDesktop, handleProps } = useResizableCommentsPanel();
@@ -255,8 +257,14 @@ export function CommentsPanel({
       return;
     autoRouteRef.current = { selection: navigationSelection, tab: nextTab };
     setTab(forceOpen ? "open" : nextTab);
-    if (forceOpen) requestAnimationFrame(() => addCommentTextareaRef.current?.focus());
   }, [navigationSelection, navigationSelection?.comment_id, addressedComments]);
+
+  useEffect(() => {
+    const textarea = addCommentTextareaRef.current;
+    if (tab !== "open" || !pendingReplyFocusRef.current || !textarea) return;
+    pendingReplyFocusRef.current = false;
+    textarea.focus();
+  }, [tab, navigationSelection]);
 
   // Scroll the active comment's card into view within the panel, so selecting a
   // highlight in the file reveals its card even when the list is long. rAF lets
