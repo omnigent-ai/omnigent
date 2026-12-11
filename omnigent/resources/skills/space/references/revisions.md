@@ -6,8 +6,9 @@ What an uploaded revision declares beside its page. Read it before writing a rev
 
 ## Declarations
 
-- `capabilities`: only what the page uses, from `data.read`, `data.write` and
-  `sessions.read`. Actions need no capability, only an entry in `actions`.
+- `capabilities`: only what the page uses, from `data.read`, `data.write`,
+  `sessions.read` and `tickets.read`. `tickets.read` lets the page read its
+  Factory project's tickets, only while the space is that project's Home tab. Actions need no capability, only an entry in `actions`.
   Your own writes with `sys_space_records` also need the published revision to
   declare `data.write`, even when the page itself only reads.
 - `collections`: collection name (`[a-z0-9][a-z0-9_-]*`, at most 16) to the

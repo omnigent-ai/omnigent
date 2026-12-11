@@ -13,6 +13,8 @@ import {
   promoteSessionDraft,
   setSessionDraft,
 } from "@/lib/sessionDrafts";
+import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
+import { latestActivityErrorState } from "@/lib/sessionError";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import {
   clearUnsentSends,
@@ -22,6 +24,16 @@ import {
   rememberUnsentSend,
 } from "@/lib/unsentSends";
 import { continuePlanMessage, stopPlanMessage } from "@/lib/workflow";
+import {
+  RATE_LIMITED_AFTER_REFUSALS,
+  noteAnswered,
+  noteRateLimited,
+  resetRateLimitWindowForTests,
+} from "@/lib/throttleWindow";
+import { RateLimitBanner } from "@/components/RateLimitBanner";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render } from "@testing-library/react";
+import { createElement } from "react";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import { sentXhrs } from "@/test/fetchBackedXhr";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -30,6 +42,7 @@ import {
   consumePendingInitialPrompt,
   handleSessionEvent,
   holdsInitialDraft,
+  isRateLimitHeld,
   hydrateLocalConversation,
   isTempConvId,
   releaseConversation,
@@ -39,6 +52,7 @@ import {
   showHandedOffPrompt,
   useChatStore,
   type PendingUserMessage,
+  type QueuedMessage,
 } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import { setStreamSlotManagerForTest } from "./streamSlots";
@@ -292,6 +306,41 @@ describe("chatStore — send (first-send ordering)", () => {
     await Promise.all([p1, p2]);
     // Delivery order is submission order.
     expect(eventBodies.map(textOf)).toEqual(["first", "second"]);
+  });
+
+  it("keeps a new chat's second message behind its rate-limited first", async () => {
+    // Both sends start before the new chat's session exists, so neither knows its id yet.
+    const eventBodies: string[] = [];
+    seedSession("conv_new");
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_new/events" && init?.method === "POST") {
+        eventBodies.push(init.body as string);
+        if (eventBodies.length === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+              { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "1" } },
+            ),
+          );
+        }
+        return mockResponse({ queued: true, item_id: "ci_mock" });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const textOf = (body: string): string =>
+      (JSON.parse(body).data.content[0] as { text: string }).text;
+
+    await Promise.all([
+      useChatStore.getState().send("first", "agent_xyz"),
+      useChatStore.getState().send("second", "agent_xyz"),
+    ]);
+
+    expect(eventBodies.map(textOf)).toEqual(["first"]);
+    expect(useChatStore.getState().queuedMessages.map((m) => [m.text, m.conversationId])).toEqual([
+      ["first", "conv_new"],
+      ["second", "conv_new"],
+    ]);
   });
 
   it("keeps three sends ordered across a new chat's id publication", async () => {
@@ -787,6 +836,71 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(gets.metadata).toHaveLength(1);
     });
 
+    it("brings back a rate-limited conversation whose reload is refused again, with no click", async () => {
+      vi.useFakeTimers();
+      onTestFinished(resetRateLimitWindowForTests);
+      seedSession("conv_limited", []);
+      // The session read is refused with 429 until the limit lifts.
+      let limited = true;
+      let refusedReads = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const path = url.split("?")[0];
+        if (path === "/v1/sessions/conv_limited/stream") {
+          const sink = pushableStream();
+          init?.signal?.addEventListener("abort", () =>
+            sink.error(new DOMException("aborted", "AbortError")),
+          );
+          return mockResponse(null, { bodyStream: sink.stream });
+        }
+        if (limited && path === "/v1/sessions/conv_limited" && (init?.method ?? "GET") === "GET") {
+          refusedReads += 1;
+          return mockResponse({}, { ok: false, status: 429 });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      const switched = useChatStore.getState().switchTo("conv_limited");
+      await vi.advanceTimersByTimeAsync(120_000);
+      await switched;
+      const entry = conversationRegistry.peek("conv_limited")!;
+      expect(entry.getState().conversationLoadError).toMatchObject({ status: 429 });
+
+      const view = render(
+        createElement(
+          QueryClientProvider,
+          { client: new QueryClient() },
+          createElement(RateLimitBanner),
+        ),
+      );
+      onTestFinished(() => view.unmount());
+      // Requests on routes the limit spares keep getting through, so the page is
+      // never marked limited again after the first lift.
+      const spareRoutesAnswer = async (seconds: number) => {
+        /* oxlint-disable no-await-in-loop */
+        for (let second = 0; second < seconds; second += 1) {
+          act(() => noteAnswered());
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1_000);
+          });
+        }
+        /* oxlint-enable no-await-in-loop */
+      };
+      act(() => {
+        for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1) {
+          noteRateLimited(null);
+        }
+      });
+      // The lift's reload is refused again, past its own retries, while the limit holds...
+      const refusedBeforeLift = refusedReads;
+      await spareRoutesAnswer(120);
+      expect(refusedReads).toBeGreaterThan(refusedBeforeLift + 2);
+      // ...and once it lifts, a later paced try loads the conversation.
+      limited = false;
+      await spareRoutesAnswer(120);
+      expect(entry.getState().conversationLoadError).toBeNull();
+      expect(entry.getState().loadingConversation).toBe(false);
+    });
+
     it("loads again in place once the retries run out", async () => {
       vi.useFakeTimers();
       seedSession("conv_down", []);
@@ -1181,6 +1295,806 @@ describe("chatStore — send (first-send ordering)", () => {
       type: "error",
       message: "The runner didn't come online in time. Please try again.",
       code: "runner_unavailable",
+    });
+  });
+
+  describe("a rate-limited send (429)", () => {
+    const rateLimited = () =>
+      new Response(
+        JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        },
+      );
+
+    function idleSession(queuedMessages: QueuedMessage[] = []) {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        boundAgentId: "agent_xyz",
+        abortController: new AbortController(),
+        status: "idle",
+        sessionStatus: "idle",
+        blocks: [],
+        pendingUserMessages: [],
+        queuedMessages,
+      });
+    }
+
+    /** Answer the session's message POSTs from *answers* in turn, recording each. */
+    function answerPosts(answers: (() => Response)[]): unknown[] {
+      const posts: unknown[] = [];
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith("/v1/sessions/conv_existing/events")) {
+          posts.push(JSON.parse(String(init?.body)));
+          return Promise.resolve(answers[posts.length - 1]!());
+        }
+        return defaultFetchHandler(input, init);
+      });
+      return posts;
+    }
+
+    it("waits in the queue and resends under the same id on its own", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      const posts = answerPosts([
+        rateLimited,
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: "item_1" }),
+      ]);
+
+      await useChatStore.getState().send("hi", "agent_xyz");
+
+      let state = useChatStore.getState();
+      expect(state.queuedMessages).toEqual([
+        expect.objectContaining({
+          text: "hi",
+          rateLimit: expect.objectContaining({ retries: 1, resendAt: expect.any(Number) }),
+        }),
+      ]);
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([]);
+      expect(state.failedSendDraft).toBeFalsy();
+      // Held: an idle flush sends nothing before the wait is over.
+      useChatStore.getState().maybeFlushQueuedHead();
+      expect(posts).toHaveLength(1);
+
+      // Held until its wait is over; ChatPage's level-triggered flush effect runs on the release.
+      const passWait = async (waitMs: number) => {
+        await vi.advanceTimersByTimeAsync(waitMs - 1);
+        useChatStore.getState().maybeFlushQueuedHead();
+        expect(useChatStore.getState().queuedMessages[0]?.rateLimit?.resendAt).not.toBeNull();
+        await vi.advanceTimersByTimeAsync(1);
+        useChatStore.getState().maybeFlushQueuedHead();
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      // Retry-After 1 s outlasts the first backoff (0.5 s here); the second waits the backoff's 1 s.
+      await passWait(1_000);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      await passWait(1_000);
+      await vi.waitFor(() => expect(posts).toHaveLength(3));
+      state = useChatStore.getState();
+      expect(state.queuedMessages).toEqual([]);
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([]);
+      const ids = posts.map((post) => (post as { data: { stable_id: string } }).data.stable_id);
+      expect(new Set(ids).size).toBe(1);
+    });
+
+    it("resends a refused send held behind a turn only a snapshot reported", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      // A finished turn the page opened on still reads "running"; the server is idle.
+      useChatStore.setState({ sessionStatus: "running" });
+      const posts = answerPosts([
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: "item_1" }),
+      ]);
+
+      await useChatStore.getState().send("hi", "agent_xyz");
+
+      expect(useChatStore.getState().sessionStatus).toBe("idle");
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    });
+
+    it("keeps a refused send behind a turn its stream reported until that turn ends", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_existing",
+        status: "running",
+      });
+      const posts = answerPosts([
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: "item_1" }),
+      ]);
+
+      await useChatStore.getState().send("hi", "agent_xyz");
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+      expect(posts).toHaveLength(1);
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_existing",
+        status: "idle",
+      });
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+    });
+
+    it("queues a rate-limited /compact for its resend instead of retrying the request too", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      const posts = answerPosts([rateLimited, () => mockResponse({ queued: false })]);
+
+      const sending = useChatStore.getState().send("/compact", "agent_xyz");
+      await vi.advanceTimersByTimeAsync(0);
+
+      // One POST so far: the queue owns the retry, so the request isn't sent again under it.
+      expect(posts).toEqual([{ type: "compact", data: {} }]);
+      expect(useChatStore.getState().queuedMessages).toEqual([
+        expect.objectContaining({
+          text: "/compact",
+          rateLimit: expect.objectContaining({ retries: 1, resendAt: expect.any(Number) }),
+        }),
+      ]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      expect(posts[1]).toEqual({ type: "compact", data: {} });
+      await vi.waitFor(() => expect(useChatStore.getState().queuedMessages).toEqual([]));
+      await sending;
+    });
+
+    it("keeps a send that was waiting its turn behind the refused one", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      const posts = answerPosts([
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+        () => mockResponse({ queued: true, item_id: "item_c" }),
+        () => mockResponse({ queued: true, item_id: "item_b" }),
+      ]);
+      const sentText = () =>
+        posts.map(
+          (post) => (post as { data: { content: { text: string }[] } }).data.content[0]!.text,
+        );
+
+      // B is sent while A is still out (steering), so it waits on A's turn in the send chain.
+      const first = useChatStore.getState().send("A", "agent_xyz");
+      const second = useChatStore.getState().send("B", "agent_xyz");
+      await Promise.all([first, second]);
+
+      expect(sentText()).toEqual(["A"]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["A", "B"]);
+
+      // A's wait ends; its resend goes first, and B only after it.
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(sentText()).toEqual(["A", "A"]));
+      // While A's turn runs, B is only an ordinary queued message: it holds back no new send.
+      await useChatStore.getState().send("C", "agent_xyz");
+      expect(sentText()).toEqual(["A", "A", "C"]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["B"]);
+      // The turn A started ends; the queue's flush then sends B.
+      useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(sentText()).toEqual(["A", "A", "C", "B"]));
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    });
+
+    it("releases a send held behind a refused one once that one goes", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      const posts = answerPosts([
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+        () => mockResponse({ queued: true, item_id: "item_b" }),
+      ]);
+      const sentText = () =>
+        posts.map(
+          (post) => (post as { data: { content: { text: string }[] } }).data.content[0]!.text,
+        );
+      await Promise.all([
+        useChatStore.getState().send("A", "agent_xyz"),
+        useChatStore.getState().send("B", "agent_xyz"),
+      ]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(sentText()).toEqual(["A", "A"]));
+
+      // While A's turn runs, B is an ordinary queued message again: in the queue, sendable now.
+      useChatStore.setState({ sessionStatus: "running" });
+      const queue = useChatStore.getState().queuedMessages;
+      expect(queue.map((m) => m.text)).toEqual(["B"]);
+      expect(isRateLimitHeld(queue[0]!, queue)).toBe(false);
+      useChatStore.getState().steerMessage(queue[0]!.queueId);
+      await vi.waitFor(() => expect(sentText()).toEqual(["A", "A", "B"]));
+    });
+
+    it("doesn't resend a waiting message the user removed", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now(), resendAt: Date.now() + 2_000, order: 1 },
+        },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+
+      useChatStore.getState().dequeueMessage("q_a");
+      await vi.advanceTimersByTimeAsync(5_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    });
+
+    it("keeps a send waiting its turn behind a refused message that ran out of retries", async () => {
+      idleSession();
+      const posts = answerPosts([
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "120" },
+          }),
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+      ]);
+
+      await Promise.all([
+        useChatStore.getState().send("A", "agent_xyz"),
+        useChatStore.getState().send("B", "agent_xyz"),
+      ]);
+
+      // A waits for the user's Retry, and B waits behind it instead of going first.
+      expect(posts).toHaveLength(1);
+      let queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => [m.text, m.requiresRetry === true])).toEqual([
+        ["A", true],
+        ["B", false],
+      ]);
+      // The user's Retry of A isn't held back by B.
+      useChatStore.getState().steerMessage(queued[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => m.text)).toEqual(["B"]);
+    });
+
+    it("keeps a refused message's retries when it waited its turn behind another", async () => {
+      idleSession([
+        { queueId: "q_w", text: "W", conversationId: "conv_existing", agentId: "agent_xyz" },
+        released("q_x", "X", 1),
+      ]);
+      useChatStore.setState((s) => ({
+        queuedMessages: s.queuedMessages.map((m) =>
+          m.queueId === "q_x" ? { ...m, rateLimit: { ...m.rateLimit!, retries: 3 } } : m,
+        ),
+      }));
+      answerPosts([rateLimited, rateLimited]);
+
+      // Send now on W, then on X, before W is answered.
+      useChatStore.getState().steerMessage("q_w");
+      useChatStore.getState().steerMessage("q_x");
+
+      await vi.waitFor(() => expect(useChatStore.getState().queuedMessages).toHaveLength(2));
+      const x = useChatStore.getState().queuedMessages.find((m) => m.text === "X");
+      // X keeps its first refusal's place and counts its earlier retries.
+      expect(x?.rateLimit).toMatchObject({ retries: 4, order: 1 });
+    });
+
+    it("keeps a refused message's retries and place when its resend finds the host offline", async () => {
+      idleSession([released("q_a", "A", 1), released("q_b", "B", 2)]);
+      answerPosts([
+        () =>
+          mockResponse(
+            { error: { code: "host_offline", message: "The host for this session is offline." } },
+            { ok: false, status: 503 },
+          ),
+      ]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.waitingForHost).toBe(true),
+      );
+      const queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => m.text)).toEqual(["A", "B"]);
+      expect(queued[0]).toMatchObject({
+        stableId: released("q_a", "A", 1).stableId,
+        rateLimit: { retries: 1, order: 1, resendAt: null },
+      });
+    });
+
+    it("lets a send that owns its failures post past a rate-limit hold instead of queueing it", async () => {
+      idleSession([
+        {
+          ...released("q_held", "held", 1),
+          requiresRetry: true,
+          rateLimit: {
+            retries: 4,
+            since: Date.now(),
+            resendAt: null,
+            order: 1,
+          },
+        },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_side" })]);
+      const onError = vi.fn();
+
+      await useChatStore.getState().send("side question", "agent_xyz", undefined, { onError });
+
+      expect(posts).toHaveLength(1);
+      expect(onError).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["held"]);
+    });
+
+    it("sends a held message whose deadline passed even if its release never ran", async () => {
+      // E.g. the queue was taken out (a side chat closing) when the release timer fired.
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now(), resendAt: Date.now() - 1_000, order: 1 },
+        },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    });
+
+    it("releases a deadline that passed while its queue was taken out", async () => {
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now(), resendAt: Date.now() + 1_000, order: 1 },
+        },
+      ]);
+      useChatStore.setState({ sessionStatus: "running" });
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+      // A side chat closing takes its queue out, and A's release timer fires meanwhile.
+      const taken = useChatStore.getState().clearQueuedMessages("conv_existing");
+      const realNow = Date.now.bind(Date);
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2_000);
+      onTestFinished(() => clock.mockRestore());
+
+      useChatStore.getState().restoreQueuedMessages(taken);
+
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit?.resendAt).toBeNull();
+      // So its Send now works while the turn runs.
+      useChatStore.getState().steerMessage("q_a");
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+    });
+
+    it("bulk-steers a message waiting for its Retry before one dragged above it", async () => {
+      idleSession([
+        { queueId: "q_b", text: "B", conversationId: "conv_existing", agentId: "agent_xyz" },
+        {
+          ...released("q_a", "A", 1),
+          requiresRetry: true,
+          rateLimit: {
+            retries: 4,
+            since: Date.now(),
+            resendAt: null,
+            order: 1,
+          },
+        },
+      ]);
+      const posts = answerPosts([
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+        () => mockResponse({ queued: true, item_id: "item_b" }),
+      ]);
+
+      useChatStore.getState().steerAllQueuedMessages("conv_existing");
+
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      expect(
+        posts.map(
+          (post) => (post as { data: { content: { text: string }[] } }).data.content[0]!.text,
+        ),
+      ).toEqual(["A", "B"]);
+    });
+
+    it("doesn't resend on its own once the wait outlasted the retry budget", async () => {
+      // Released late (a sleeping laptop, a long turn ahead): its first refusal is past 60 s.
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now() - 61_000, resendAt: null, order: 1 },
+        },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      const state = useChatStore.getState();
+      expect(posts).toEqual([]);
+      expect(state.queuedMessages[0]).toMatchObject({
+        text: "A",
+        stableId: released("q_a", "A", 1).stableId,
+        rateLimit: { order: 1, resendAt: null },
+      });
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([
+        expect.objectContaining({
+          level: "info",
+          title: "Rate limited: not sent. Try again shortly.",
+        }),
+      ]);
+      // The user's Retry starts a fresh budget and sends it.
+      useChatStore.getState().steerMessage(state.queuedMessages[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+    });
+
+    it("doesn't resend on its own once its uploads outlasted the retry budget", async () => {
+      const file = new File(["x"], "a.png", { type: "image/png" });
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          files: [file],
+          rateLimit: { retries: 1, since: Date.now() - 59_000, resendAt: null, order: 1 },
+        },
+      ]);
+      let releaseUpload = () => {};
+      const uploadReleased = new Promise<void>((resolve) => {
+        releaseUpload = resolve;
+      });
+      let uploads = 0;
+      const posts: unknown[] = [];
+      fetchMock.mockImplementation((input, init) => {
+        const url = String(input);
+        if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
+          uploads += 1;
+          return uploadReleased.then(() =>
+            mockResponse({
+              id: "file_slow",
+              name: "a.png",
+              metadata: { filename: "a.png", bytes: 1, created_at: 0 },
+            }),
+          );
+        }
+        if (url.endsWith("/v1/sessions/conv_existing/events")) {
+          posts.push(JSON.parse(String(init?.body)));
+          return Promise.resolve(mockResponse({ queued: true, item_id: "item_a" }));
+        }
+        return defaultFetchHandler(input, init);
+      });
+
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(uploads).toBe(1));
+      // The upload finishes once the first refusal is past 60 s old.
+      const realNow = Date.now.bind(Date);
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2_000);
+      onTestFinished(() => clock.mockRestore());
+      releaseUpload();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState().queuedMessages[0]).toMatchObject({
+        text: "A",
+        files: [file],
+        rateLimit: { order: 1, resendAt: null },
+      });
+    });
+
+    it("keeps the session's background work when a spent resend stays queued", async () => {
+      // The turn ahead outlasted the budget and ended with background work still running.
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now() - 61_000, resendAt: null, order: 1 },
+        },
+      ]);
+      useChatStore.setState({
+        sessionStatus: "waiting",
+        backgroundTaskCount: 1,
+        backgroundTasks: [{ description: "Wait for CI" }],
+        backgroundAgents: [{ id: "a1", description: "Audit" }],
+      });
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState()).toMatchObject({
+        status: "idle",
+        sessionStatus: "waiting",
+        backgroundTaskCount: 1,
+        backgroundTasks: [{ description: "Wait for CI" }],
+        backgroundAgents: [{ id: "a1", description: "Audit" }],
+      });
+    });
+
+    it("keeps a send waiting its turn behind a refused message about to resend", async () => {
+      // A's wait is over (released) but its resend hasn't taken its turn yet.
+      idleSession([released("q_a", "A", 1)]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_b" })]);
+
+      await useChatStore.getState().send("B", "agent_xyz");
+
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["A", "B"]);
+    });
+
+    it("doesn't steer a message past one waiting for its Retry", async () => {
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          requiresRetry: true,
+          rateLimit: {
+            retries: 4,
+            since: Date.now(),
+            resendAt: null,
+            order: 1,
+          },
+        },
+        { queueId: "q_b", text: "B", conversationId: "conv_existing", agentId: "agent_xyz" },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_b" })]);
+
+      useChatStore.getState().steerMessage("q_b");
+      await tick();
+
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual(["q_a", "q_b"]);
+    });
+
+    it("keeps sends waiting their turn in order behind a message held for its host", async () => {
+      idleSession();
+      const hostOffline = () =>
+        mockResponse(
+          { error: { code: "host_offline", message: "The host for this session is offline." } },
+          { ok: false, status: 503 },
+        );
+      answerPosts([hostOffline, hostOffline]);
+
+      await Promise.all([
+        useChatStore.getState().send("A", "agent_xyz"),
+        useChatStore.getState().send("B", "agent_xyz"),
+      ]);
+
+      expect(useChatStore.getState().queuedMessages.map((m) => [m.text, m.waitingForHost])).toEqual(
+        [
+          ["A", true],
+          ["B", true],
+        ],
+      );
+    });
+
+    it("gives up at once when the limiter's wait outlasts the budget", async () => {
+      idleSession();
+      answerPosts([
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "120" },
+          }),
+      ]);
+
+      await useChatStore.getState().send("hi", "agent_xyz");
+
+      const state = useChatStore.getState();
+      const message = "Rate limited: not sent. Try again in 2m.";
+      // Kept in the queue for the user's Retry, with nothing handed to the composer.
+      expect(state.queuedMessages).toEqual([
+        expect.objectContaining({
+          text: "hi",
+          requiresRetry: true,
+          rateLimit: expect.objectContaining({ resendAt: null }),
+        }),
+      ]);
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([
+        expect.objectContaining({ level: "info", title: message, message, code: "rate_limited" }),
+      ]);
+      expect(latestActivityErrorState(state.blocks)).toBeNull();
+      expect(state.failedSendDraft).toBeFalsy();
+      expect(state.status).toBe("idle");
+    });
+
+    const released = (queueId: string, text: string, order: number): QueuedMessage => ({
+      queueId,
+      text,
+      conversationId: "conv_existing",
+      agentId: "agent_xyz",
+      stableId: queueId.padEnd(32, "0"),
+      rateLimit: { retries: 1, since: Date.now(), resendAt: null, order },
+    });
+
+    it("keeps refused messages in order when the first is refused again", async () => {
+      idleSession([released("q_a", "first", 1), released("q_b", "second", 2)]);
+      answerPosts([rateLimited]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
+          "first",
+          "second",
+        ]),
+      );
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toMatchObject({
+        retries: 2,
+        resendAt: expect.any(Number),
+      });
+    });
+
+    it("reads as an ordinary failure when a resend fails for another reason", async () => {
+      // B waited behind A, so it carries a later refusal order.
+      idleSession([
+        released("q_a", "hi", 1),
+        {
+          queueId: "q_b",
+          text: "B",
+          conversationId: "conv_existing",
+          agentId: "agent_xyz",
+          rateLimit: { retries: 0, resendAt: null, order: 2 },
+        },
+      ]);
+      const posts = answerPosts([
+        () => mockResponse({}, { ok: false, status: 503 }),
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+      ]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      let queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => m.text)).toEqual(["hi", "B"]);
+      // Reads as an ordinary failure but keeps its place: B can't go first...
+      expect(queued[0]?.rateLimit).toMatchObject({ failed: true, order: 1 });
+      useChatStore.getState().steerMessage("q_b");
+      await tick();
+      expect(posts).toHaveLength(1);
+      // ...and A's own Retry still sends it, under its id.
+      useChatStore.getState().steerMessage(queued[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      expect((posts[1] as { data: { stable_id: string } }).data.stable_id).toBe(
+        released("q_a", "hi", 1).stableId,
+      );
+      queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => m.text)).toEqual(["B"]);
+    });
+
+    it("keeps a queued message for the user's Retry once its retry budget runs out", async () => {
+      const stableId = "a".repeat(32);
+      idleSession([
+        {
+          queueId: "q_held",
+          text: "hi",
+          conversationId: "conv_existing",
+          agentId: "agent_xyz",
+          stableId,
+          rateLimit: {
+            retries: 4,
+            since: Date.now() - RATE_LIMITED_WAIT_MAX_MS + 1_000,
+            resendAt: null,
+            order: 1,
+          },
+        },
+      ]);
+      const posts = answerPosts([rateLimited, rateLimited]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      let state = useChatStore.getState();
+      expect(posts).toHaveLength(1);
+      expect(state.queuedMessages).toEqual([
+        expect.objectContaining({ text: "hi", stableId, requiresRetry: true }),
+      ]);
+      expect(state.failedSendDraft).toBeFalsy();
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([
+        expect.objectContaining({ level: "info", code: "rate_limited" }),
+      ]);
+      expect(latestActivityErrorState(state.blocks)).toBeNull();
+
+      // The user's Retry starts a fresh budget: refused again, it waits for another try.
+      useChatStore.getState().steerMessage(state.queuedMessages[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toMatchObject({
+          retries: 1,
+          resendAt: expect.any(Number),
+        }),
+      );
+      state = useChatStore.getState();
+      expect(state.queuedMessages[0]).toMatchObject({ text: "hi", stableId });
+      expect(state.queuedMessages[0]?.requiresRetry).toBeFalsy();
+    });
+
+    it("takes back a message's not-sent notice once the user's Retry delivers it", async () => {
+      const stableId = "b".repeat(32);
+      idleSession([
+        {
+          queueId: "q_held",
+          text: "hi",
+          conversationId: "conv_existing",
+          agentId: "agent_xyz",
+          stableId,
+          rateLimit: {
+            retries: 4,
+            since: Date.now() - RATE_LIMITED_WAIT_MAX_MS + 1_000,
+            resendAt: null,
+            order: 1,
+          },
+        },
+      ]);
+      const posts = answerPosts([
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: stableId }),
+      ]);
+      const notices = () => useChatStore.getState().blocks.filter((b) => b.type === "error");
+
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      expect(notices()).toEqual([expect.objectContaining({ level: "info", code: "rate_limited" })]);
+
+      useChatStore.getState().steerMessage(useChatStore.getState().queuedMessages[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: stableId,
+        itemType: "message",
+        data: { role: "user", content: [{ type: "input_text", text: "hi" }] },
+      });
+
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+      expect(notices()).toEqual([]);
     });
   });
 
@@ -4114,17 +5028,20 @@ describe("chatStore — sending during a model switch", () => {
     useChatStore.getState().stop();
     await sending;
 
-    expect(useChatStore.getState()).toMatchObject({
-      status: "idle",
-      sessionStatus: "idle",
-      pendingUserMessages: [],
-      activeResponse: { responseId: "response_active", state: "cancelled" },
-      failedSendDraft: {
-        conversationId: sessionId,
-        text: "unfinished steering instructions",
-        files: [],
-      },
-    });
+    // The turn settles once the server takes the interrupt.
+    await vi.waitFor(() =>
+      expect(useChatStore.getState()).toMatchObject({
+        status: "idle",
+        sessionStatus: "idle",
+        pendingUserMessages: [],
+        activeResponse: { responseId: "response_active", state: "cancelled" },
+        failedSendDraft: {
+          conversationId: sessionId,
+          text: "unfinished steering instructions",
+          files: [],
+        },
+      }),
+    );
     await confirmModel();
     await tick();
     expect(eventBodies()).toEqual([expect.objectContaining({ type: "interrupt" })]);

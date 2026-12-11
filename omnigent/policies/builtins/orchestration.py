@@ -15,7 +15,16 @@ import shlex
 from collections.abc import Callable, Collection
 from typing import Any, TypeAlias
 
-from omnigent.policies.builtins._shell import SHELL_TOOLS
+from omnigent.policies.builtins._shell import (
+    MAX_SHELL_NESTING,
+    SHELL_INTERPRETERS,
+    SHELL_TOOLS,
+    UnsupportedShellSyntax,
+    is_unresolved_invocation,
+    real_invocation_tokens,
+    split_command_segments,
+    unwrap_shell_command,
+)
 from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
 
 # Heterogeneous JSON-shaped maps — the V0 policy event + decision payloads.
@@ -137,20 +146,17 @@ _ENV_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _SHELL_TOOLS: frozenset[str] = SHELL_TOOLS
 
 
-def _shell_statements(command: str) -> list[list[str]]:
+def _quote_blind_statements(command: str) -> list[list[str]]:
     """
-    Best-effort split of a shell command line into per-statement token lists.
+    Split a command line on ``;`` ``&&`` ``||`` ``|`` and newlines, ignoring quotes.
 
-    Splits on the common statement / pipe separators (``;`` ``&&`` ``||`` ``|``
-    newline) and tokenizes each piece with :func:`shlex.split` (falling back to
-    a whitespace split on a quoting error). This is a heuristic for catching
-    obvious destructive commands — it deliberately does NOT model subshells,
-    command substitution, or ``eval``, which a determined caller could use to
-    evade it. The policy is a safety net against accidental / obvious damage,
-    not a security boundary (that is sandboxing).
+    Each piece is tokenized with :func:`shlex.split`, falling back to a
+    whitespace split on a quoting error. Unlike the shared parser, this split
+    still reaches text inside command substitutions, here-documents and quoted
+    command strings (``watch "date; git push --force"``).
 
     :param command: A shell command string, e.g. ``"cd repo && rm -rf build"``.
-    :returns: One token list per statement, e.g.
+    :returns: One token list per piece, e.g.
         ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
     """
     statements: list[list[str]] = []
@@ -165,6 +171,136 @@ def _shell_statements(command: str) -> list[list[str]]:
         if argv:
             statements.append(argv)
     return statements
+
+
+def _interpreter_command_string(tokens: list[str]) -> tuple[str | None, bool] | None:
+    """
+    Resolve the ``-c`` command string of a shell interpreter and whether it runs.
+
+    Shells take the command string from the first non-option operand, so
+    ``bash -c -e '...'`` and ``bash -c -- '...'`` hide it after the flag. Options
+    apply in order, so ``+n`` / ``+o noexec`` switch no-execute back off.
+    Interactive shells ignore ``-n``, so ``i`` (or ``-o interactive``) never
+    yields a syntax-only result; anything unclear is treated as executing.
+
+    :param tokens: Resolved invocation tokens, e.g. ``["bash", "-n", "-c", "x"]``.
+    :returns: ``None`` when *tokens* is not a shell interpreter. Otherwise
+        ``(command string, syntax_only)``, where the string is ``None`` when the
+        interpreter runs a script or stdin (``bash ./x.sh -c ...`` passes ``-c``
+        to the script as an argument).
+    """
+    if tokens[0].rsplit("/", 1)[-1] not in SHELL_INTERPRETERS:
+        return None
+    noexec = interactive = has_c = False
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-o", "+o"):
+            name = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if name == "noexec":
+                noexec = tok[0] == "-"
+            interactive = interactive or (tok[0] == "-" and name == "interactive")
+            i += 2  # the option name is not an operand
+            continue
+        if tok in ("-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if re.fullmatch(r"[-+][A-Za-z]+", tok):
+            if "n" in tok:
+                noexec = tok[0] == "-"
+            interactive = interactive or (tok[0] == "-" and "i" in tok)
+            has_c = has_c or (tok[0] == "-" and "c" in tok)
+            i += 1
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        break
+    if not has_c or i >= len(tokens):
+        return None, False
+    return tokens[i], noexec and not interactive
+
+
+def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
+    """
+    Best-effort split of a shell command line into per-statement token lists.
+
+    Reuses the shared shell parser: statements are split on every unquoted
+    separator (``;`` ``&`` ``&&`` ``||`` ``|`` newline, subshell parentheses),
+    env-assignment and wrapper prefixes (``sudo``, ``env``, ``nohup`` ...) are
+    stripped, the command head is reduced to its
+    basename (``/bin/rm`` -> ``rm``), and ``bash -c`` / ``eval`` / ``env -S``
+    bodies are unwrapped recursively up to ``MAX_SHELL_NESTING``. The
+    :func:`_quote_blind_statements` split is always included as well, so syntax
+    the shared parser skips (``$(...)``, here-documents) is classified no more
+    leniently than by that split alone. This is a heuristic safety net against
+    accidental or obvious damage, not a security boundary (that is sandboxing).
+
+    :param command: A shell command string, e.g. ``"cd repo && rm -rf build"``.
+    :param _depth: Internal recursion guard for nested shell wrappers.
+    :returns: One token list per statement, e.g.
+        ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
+    """
+    statements = _quote_blind_statements(command)
+    if _depth > MAX_SHELL_NESTING:
+        return statements
+    try:
+        segments = split_command_segments(command)
+    except UnsupportedShellSyntax as exc:
+        segments = exc.completed_segments
+    for segment in segments:
+        try:
+            argv = shlex.split(segment)
+        except ValueError:
+            argv = segment.split()
+        statements.extend(_argv_statements(argv, _depth))
+    return statements
+
+
+def _argv_statements(argv: list[str], depth: int) -> list[list[str]]:
+    """
+    Classify one already-tokenized invocation, unwrapping what it really runs.
+
+    Shell interpreters (``bash -c BODY``) and ``eval`` run source text, so the
+    body is re-segmented. ``env -S STRING`` only splits STRING into argv, so
+    ``&`` / ``;`` in it are literal words and it stays one invocation.
+
+    :param argv: Tokens of one statement, e.g. ``["env", "-S", "rm -rf /etc"]``.
+    :param depth: Recursion depth of the enclosing :func:`_shell_statements`.
+    :returns: Token lists to classify, e.g. ``[["rm", "-rf", "/etc"]]``.
+    """
+    resolved = real_invocation_tokens(argv)
+    while resolved and resolved[0] == "--":
+        # ``nohup -- rm ...``: ``--`` only ends the wrapper's options.
+        resolved = real_invocation_tokens(resolved[1:])
+    # A leading option means a wrapper's own flags were not modelled; keep
+    # the raw tokens so the sudo-aware prefix parsing below still applies.
+    if not resolved or is_unresolved_invocation(resolved):
+        resolved = argv
+    if not resolved:
+        return []
+    parsed = _interpreter_command_string(resolved)
+    if parsed is None:
+        # Not an interpreter: ``eval`` / ``env -S`` still use the shared parser.
+        inner = unwrap_shell_command(resolved)
+        if inner is not None:
+            if resolved[0].rsplit("/", 1)[-1] == "env":
+                if depth > MAX_SHELL_NESTING:
+                    return [[resolved[0].rsplit("/", 1)[-1], *resolved[1:]]]
+                try:
+                    split_argv = shlex.split(inner)
+                except ValueError:
+                    split_argv = inner.split()
+                return _argv_statements(split_argv, depth + 1)
+            return _shell_statements(inner, depth + 1)
+    else:
+        body, syntax_only = parsed
+        if body is not None and not syntax_only:
+            return _shell_statements(body, depth + 1)
+    return [[resolved[0].rsplit("/", 1)[-1], *resolved[1:]]]
 
 
 def _rm_target_is_catastrophic(target: str) -> bool:

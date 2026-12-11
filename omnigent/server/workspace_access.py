@@ -36,6 +36,9 @@ METHOD_GATES: dict[str, WorkspaceGate] = {
     "ResolveWorkingCopyBase": WorkspaceGate.BROWSE,
     "ListWorkingCopyChanges": WorkspaceGate.BROWSE,
     "ReadBaseFile": WorkspaceGate.BROWSE,
+    "ReadComparisonPatch": WorkspaceGate.BROWSE,
+    # Starts Git work only in the host's private store, as the listings already do.
+    "CaptureWorkingCopy": WorkspaceGate.BROWSE,
     "ReadLinkText": WorkspaceGate.BROWSE,
     "ListRepositoryRefs": WorkspaceGate.BROWSE,
     "ListBranchCommits": WorkspaceGate.BROWSE,

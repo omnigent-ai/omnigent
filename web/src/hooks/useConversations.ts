@@ -31,6 +31,7 @@ import {
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
 import {
@@ -57,6 +58,7 @@ import {
   type SessionListWireItem,
 } from "@/lib/sessionListCache";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import {
   beginMuteSave,
   clearSessionMuteState,
@@ -1027,6 +1029,9 @@ export function useSessionSearch(
 export async function renameConversation(id: string, title: string): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer rename supersedes this one's rate-limited retry, which would undo it.
+    retryRateLimited: true,
+    replaces: `session:${id}:title`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
   });
@@ -1052,6 +1057,10 @@ export async function archiveConversation(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
+    // which would otherwise archive the session again after it.
+    retryRateLimited: true,
+    replaces: `session:${id}:archived`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(
       archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
@@ -1072,6 +1081,7 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
   const query = deleteBranch ? "?delete_branch=true" : "";
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   // Prefer the server's `error.message` (e.g. runner-offline worktree
   // cleanup) over the bare status line so the delete-failed toast is
@@ -1104,6 +1114,40 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
  * polls. Callers (the sidebar row) trigger this on blur / Enter in
  * the inline-edit input.
  */
+/** The title a session's caches held, by source, for a rename to roll back to. */
+interface TitleSnapshot {
+  list: string | null | undefined;
+  session: string | null | undefined;
+  backfill: string | null | undefined;
+}
+
+/**
+ * Per session, the title before its oldest rename still pending, and how many are pending. A
+ * rename that replaced one refused with 429 rolls back past it to this title, since the one it
+ * replaced never reached the server. A rename that lands moves it to the server's title, unless
+ * a newer rename already landed (`confirmedSeq`, from the order renames were made).
+ */
+const renameBaselines = new Map<
+  string,
+  {
+    previous: TitleSnapshot;
+    pending: number;
+    confirmedSeq: number;
+    landedAt: number;
+    landedSeq: number;
+  }
+>();
+let renameSeq = 0;
+
+/** Record that rename *seq* landed with *title*; false when a newer one already had. */
+function confirmRename(id: string, seq: number, title: string | null): boolean {
+  const chain = renameBaselines.get(id);
+  if (chain === undefined || seq <= chain.confirmedSeq) return false;
+  chain.previous = { list: title, session: title, backfill: title };
+  chain.confirmedSeq = seq;
+  return true;
+}
+
 export function useRenameConversation() {
   const queryClient = useQueryClient();
 
@@ -1142,19 +1186,43 @@ export function useRenameConversation() {
         }
         if (listTitle !== undefined) break;
       }
-      const previous = {
+      const previous: TitleSnapshot = {
         list: listTitle,
         session: queryClient.getQueryData<Session>(["session", id])?.title,
         backfill: queryClient.getQueryData<Conversation | null>(["conversation-backfill", id])
           ?.title,
       };
+      const chain = renameBaselines.get(id);
+      renameBaselines.set(id, {
+        previous: chain?.previous ?? previous,
+        pending: (chain?.pending ?? 0) + 1,
+        confirmedSeq: chain?.confirmedSeq ?? 0,
+        landedAt: chain?.landedAt ?? 0,
+        landedSeq: chain?.landedSeq ?? 0,
+      });
       overlayTitle(id, title);
-      return previous;
+      renameSeq += 1;
+      return { snapshot: previous, seq: renameSeq };
     },
-    onError: (err, { id, title }, previous) => {
-      // Restore the first title we managed to snapshot. A snapshotted null
-      // (previously-untitled row) is a real value to restore; only skip
-      // when we never captured a title at all (all sources undefined).
+    onError: (err, { id, title }, context) => {
+      // Superseded by a newer rename, which has painted its title and reports for itself. If
+      // this one landed anyway, the server holds its title, so that's what to roll back to,
+      // and what to show if the newer ones have all failed already.
+      if (isSupersededWrite(err)) {
+        if (
+          context &&
+          supersededWriteLanded(err) &&
+          confirmRename(id, context.seq, title) &&
+          renameBaselines.get(id)?.pending === 1
+        ) {
+          overlayTitle(id, title);
+        }
+        return;
+      }
+      // Restore the first title we managed to snapshot, from before any rename this one
+      // replaced. A snapshotted null (previously-untitled row) is a real value to restore;
+      // only skip when we never captured a title at all (all sources undefined).
+      const previous = renameBaselines.get(id)?.previous ?? context?.snapshot;
       const restored =
         previous?.list !== undefined
           ? previous.list
@@ -1168,14 +1236,34 @@ export function useRenameConversation() {
       // and carry the server's reason so the user knows what to change.
       showToast(renameFailedToast(title, err), { duration: 0 });
     },
-    onSuccess: (updated) => {
+    onSuccess: (updated, _variables, context) => {
       // The PATCH bumps server `updated_at`, which the unseen tracker
       // would otherwise read as new messages even though the user
       // initiated this themselves. Anchor the seen-baseline to the
       // server's new updated_at so the next refetch reports not unseen.
       markConversationSeen(updated.id, updated.updated_at);
+      // An answer the server wrote before one already shown arrived late: its title is stale.
+      // `updated_at` is in seconds, so within one second the order renames were made decides.
+      const chain = renameBaselines.get(updated.id);
+      const seq = context?.seq ?? Number.MAX_SAFE_INTEGER;
+      if (
+        chain !== undefined &&
+        (updated.updated_at < chain.landedAt ||
+          (updated.updated_at === chain.landedAt && seq < chain.landedSeq))
+      ) {
+        return;
+      }
+      if (chain !== undefined) {
+        chain.landedAt = updated.updated_at;
+        chain.landedSeq = seq;
+      }
       // Reconcile with the server-confirmed title + authoritative updated_at.
       overlayTitle(updated.id, updated.title, updated.updated_at);
+      if (context) confirmRename(updated.id, context.seq, updated.title);
+    },
+    onSettled: (_data, _error, { id }) => {
+      const chain = renameBaselines.get(id);
+      if (chain !== undefined && --chain.pending === 0) renameBaselines.delete(id);
     },
   });
 }
@@ -1298,13 +1386,15 @@ export function useArchiveConversation() {
       deleteWorktree?: boolean;
     }) => archiveConversation(id, archived, deleteWorktree),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
-    onError: (_err, { id, archived }, context) => {
+    onError: (err, { id, archived }, context) => {
       if (archived && context?.marked !== undefined) {
         const marked = context.marked.get(id);
         const live = archivingSessions.get(id);
         if (live !== undefined && live !== marked) return;
         unmarkSessionsArchiving([id], context.marked);
       }
+      // Superseded by a newer archive or unarchive (Undo), which has painted its own state.
+      if (isSupersededWrite(err)) return;
       // Roll back to exactly the pre-archive caches, synchronously — so the
       // row (and any dropped pin) returns at once, rather than waiting on a
       // search-indexed refetch that lags the write.
@@ -1656,8 +1746,11 @@ export function useBulkArchiveConversations() {
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
-        else
+        const result = results[i];
+        // A row an Undo superseded didn't fail: the newer write owns it.
+        if (result.status === "rejected") {
+          if (!isSupersededWrite(result.reason)) failed.push(ids[i]);
+        } else
           markConversationSeen(
             ids[i],
             (results[i] as PromiseFulfilledResult<Conversation>).value.updated_at,
@@ -1690,11 +1783,13 @@ export function useBulkArchiveConversations() {
       }
       reapplyLiveSessionTombstones(queryClient);
     },
-    onSuccess: (_data, { ids, archived }, context) => {
+    onSuccess: (data, { ids, archived }, context) => {
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, ids);
       }
-      for (const id of ids) settleOpenSessionRow(queryClient, id, { archived });
+      // A row an Undo superseded is the Undo's to settle; settling it here would undo the Undo.
+      const done = new Set(data.map((row) => row.id));
+      for (const id of ids) if (done.has(id)) settleOpenSessionRow(queryClient, id, { archived });
     },
     onSettled: (_data, _error, _variables, context) => {
       if (context?.snapshot.family) invalidateFamilyLists(queryClient);
@@ -1771,7 +1866,8 @@ export async function undoArchiveConversations(
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
       if (result.status === "fulfilled") markConversationSeen(ids[i], result.value.updated_at);
-      else failed.push(ids[i]);
+      // A newer archive replaced this Undo while it waited out a 429; that archive owns the row.
+      else if (!isSupersededWrite(result.reason)) failed.push(ids[i]);
     }
     if (failed.length > 0) {
       // The ids that stayed archived: drop them from the keep-alive so they stop
@@ -1914,7 +2010,9 @@ export function useBulkMoveToProject() {
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
+        const result = results[i];
+        // A row a newer move superseded didn't fail: the newer write owns it.
+        if (result.status === "rejected" && !isSupersededWrite(result.reason)) failed.push(ids[i]);
       }
       if (failed.length > 0) {
         throw new BulkConversationMutationError("move", { failed, total: ids.length });
@@ -2157,6 +2255,8 @@ export async function setConversationPinned(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    retryRateLimited: true,
+    replaces: `session:${id}:label:${PINNED_LABEL_KEY}`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       labels: { [PINNED_LABEL_KEY]: pinned ? String(pinnedAt) : "" },
@@ -2562,6 +2662,8 @@ export function useSetConversationMuted() {
     mutationFn: async ({ id, muted }: { id: string; muted: boolean }) => {
       const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
         method: "PATCH",
+        retryRateLimited: true,
+        replaces: `session:${id}:label:${MUTED_LABEL_KEY}`,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ labels: { [MUTED_LABEL_KEY]: muted ? "1" : "" } }),
       });
@@ -2809,12 +2911,16 @@ export async function moveConversationToProject(
   const projectId = project === "" ? "" : await resolveOrCreateProjectId(project);
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer move supersedes this one's rate-limited retry, which would undo it.
+    retryRateLimited: true,
+    replaces: `session:${id}:project`,
     headers: { "Content-Type": "application/json" },
     // "" clears membership (unfile); a non-empty id files into that project.
     // Clear the legacy label either way so the two representations don't diverge.
     body: JSON.stringify({ project_id: projectId, labels: { [PROJECT_LABEL_KEY]: "" } }),
   });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  // Typed, so a failure message can tell a rate limit from other refusals.
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Conversation;
 }
 
@@ -3085,7 +3191,17 @@ export function useMoveToProject() {
       markSessionMoving(id, move);
       return { ...previous, move };
     },
-    onError: (_err, { id }, previous) => {
+    onError: (err, { id, project }, previous) => {
+      // Superseded by a newer move, which has painted its own placement.
+      if (isSupersededWrite(err)) {
+        if (previous !== undefined) unmarkSessionMoving(id, previous.move);
+        return;
+      }
+      // No caller shows its own failure, and the session snaps back to where it was.
+      showActionFailed(
+        project === "" ? "remove the session from its project" : `move the session to ${project}`,
+        err,
+      );
       if (previous === undefined) return;
       unmarkSessionMoving(id, previous.move);
       for (const [key, data] of [...previous.conversations, ...previous.projectSessions]) {
@@ -3401,8 +3517,15 @@ export function useDeleteProject() {
 export function useCreateProject() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ name, config }: { name: string; config?: ProjectConfig }) =>
-      apiCreateProject(name, config),
+    mutationFn: ({
+      name,
+      config,
+      factoryEnabled = false,
+    }: {
+      name: string;
+      config?: ProjectConfig;
+      factoryEnabled?: boolean;
+    }) => apiCreateProject(name, config, factoryEnabled, { retryRateLimited: true }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },

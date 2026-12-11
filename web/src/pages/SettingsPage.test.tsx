@@ -2013,8 +2013,25 @@ describe("SettingsPage", () => {
   });
 
   it("surfaces manual update-check failures in Settings", async () => {
+    // electron-updater's HTTP error for a blocked feed request, as older shells forward it.
+    const olderShellHttpError =
+      '429 \n"method: GET url: https://updates.example/latest-mac.yml?noCache=1\\n\\nData:\\n' +
+      "<html><head><title>Security Checkpoint</title></head>" +
+      '<body><noscript>Enable JavaScript to continue</noscript></body></html>\\n"\n' +
+      'Headers: {\n  "content-type": "text/html; charset=utf-8"\n}';
+    const currentShellMessage =
+      "The update server returned HTTP 429 (Too Many Requests). Try again later.";
+    const ipcPrefix = "Error invoking remote method 'omnigent:update-check':";
     const { bridge, emitStatus } = installUpdateBridge();
-    vi.mocked(bridge.check).mockRejectedValueOnce(new Error("Cannot find latest.yml: 404"));
+    vi.mocked(bridge.check)
+      .mockRejectedValueOnce(new Error("Cannot find latest.yml: 404"))
+      .mockRejectedValueOnce(
+        new Error(
+          `${ipcPrefix} HttpError: ${olderShellHttpError.replace("429 ", "403 Forbidden")}`,
+        ),
+      )
+      .mockRejectedValueOnce(new Error(`${ipcPrefix} Error: ${currentShellMessage}`))
+      .mockRejectedValueOnce(new Error(`${ipcPrefix} Error: `));
 
     renderPage("/settings/updates");
     expect(await screen.findByRole("heading", { name: "Updates" })).toBeInTheDocument();
@@ -2031,6 +2048,31 @@ describe("SettingsPage", () => {
 
     emitStatus({ state: "idle", lastError: "Feed provider failed" });
     expect(await screen.findByText("Feed provider failed")).toBeInTheDocument();
+
+    emitStatus({ state: "error-security", lastError: "sha512 checksum mismatch\nexpected: abc" });
+    expect(await screen.findByText("sha512 checksum mismatch")).toBeInTheDocument();
+    expect(screen.queryByText(/expected: abc/)).toBeNull();
+
+    emitStatus({ state: "idle", lastError: "x".repeat(400) });
+    expect(await screen.findByText(`${"x".repeat(299)}…`)).toBeInTheDocument();
+
+    emitStatus({ state: "idle", lastError: olderShellHttpError });
+    expect(
+      await screen.findByText("The update server returned HTTP 429. Try again later."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Security Checkpoint|Headers:/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates now" }));
+    expect(await screen.findByText("The update server returned HTTP 403.")).toBeInTheDocument();
+    expect(screen.queryByText(/Security Checkpoint|Error invoking remote method/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates now" }));
+    expect(await screen.findByText(currentShellMessage)).toBeInTheDocument();
+    expect(screen.queryByText(/Error invoking remote method/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates now" }));
+    expect(await screen.findByText("No details were reported.")).toBeInTheDocument();
+    expect(screen.getByText("Last check failed")).toBeInTheDocument();
   });
 
   it("unsubscribes from update status events when Settings unmounts", async () => {

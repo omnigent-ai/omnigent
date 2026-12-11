@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from PIL import Image
 
 from omnigent.runner import chrome_browser
 from omnigent.runner.chrome_browser import (
@@ -22,6 +24,7 @@ from omnigent.runner.chrome_browser import (
     TabOwnership,
     bridge_chrome_browser_to_websocket,
     browser_websocket_url,
+    clamp_device_scale_factor,
     clamp_viewport,
     configured_cdp_url,
     encode_frame,
@@ -29,6 +32,7 @@ from omnigent.runner.chrome_browser import (
     mouse_event_params,
     navigable_url,
     resolve_browser_websocket_url,
+    screencast_jpeg_quality,
     validate_cdp_url,
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup, ProfileStateReader
@@ -41,6 +45,7 @@ from omnigent.runner.chrome_browser_state import (
     write_state,
 )
 from tests._helpers.chrome_browser import FakeChromeBrowserViewer as _FakeViewer
+from tests._helpers.chrome_browser import decode_viewer_frame
 from tests._helpers.polling import poll_until_async
 
 _PAGE = {"targetId": "page-1", "type": "page", "title": "Home", "url": "https://example.com/"}
@@ -70,6 +75,13 @@ class _FakeChrome:
         self.refused_targets: set[str] = set()
         # Commands that never get a reply, like a navigation to a slow page.
         self.unanswered: set[str] = set()
+        # Tabs Target.closeTarget closed; attaching to one fails as it does in Chrome.
+        self.closed: set[str] = set()
+        # Events Chrome sends just before replying to a command, by method.
+        self.events_before_reply: dict[str, list[dict[str, Any]]] = {}
+        # Commands whose replies wait for release_held().
+        self.held: set[str] = set()
+        self._held_replies: list[str] = []
         self._attached = 0
         self.history: dict[str, Any] = _HISTORY
         self._outbox: asyncio.Queue[str] = asyncio.Queue()
@@ -101,9 +113,31 @@ class _FakeChrome:
             and command["params"]["targetId"] in self.refused_targets
         ):
             reply["error"] = {"message": "Not allowed"}
+        elif (
+            command["method"] == "Target.attachToTarget"
+            and command["params"]["targetId"] in self.closed
+        ):
+            reply["error"] = {"message": "No target with given id found"}
         else:
+            if command["method"] == "Target.closeTarget":
+                self.closed.add(command["params"]["targetId"])
             reply["result"] = self._result(command["method"])
+        for event in self.events_before_reply.pop(command["method"], []):
+            self._outbox.put_nowait(json.dumps(event))
+        if command["method"] in self.held:
+            self._held_replies.append(json.dumps(reply))
+            return
         self._outbox.put_nowait(json.dumps(reply))
+
+    @property
+    def held_reply_count(self) -> int:
+        return len(self._held_replies)
+
+    def release_held(self, *, newest_first: bool = False) -> None:
+        self.held = set()
+        for reply in reversed(self._held_replies) if newest_first else self._held_replies:
+            self._outbox.put_nowait(reply)
+        self._held_replies = []
 
     async def recv(self) -> str:
         message = await self._outbox.get()
@@ -182,11 +216,6 @@ def _screencast_frame(jpeg: bytes = b"jpeg") -> dict[str, Any]:
     }
 
 
-def _decode_frame(frame: bytes) -> tuple[dict[str, Any], bytes]:
-    header_length = int.from_bytes(frame[:4], "big")
-    return json.loads(frame[4 : 4 + header_length]), frame[4 + header_length :]
-
-
 def test_configured_cdp_url_ignores_blank_values() -> None:
     assert configured_cdp_url({}) is None
     assert configured_cdp_url({"OMNIGENT_CHROME_BROWSER_CDP_URL": "  "}) is None
@@ -255,7 +284,7 @@ async def test_resolve_browser_websocket_url_reports_an_unreachable_chrome() -> 
 
 
 def test_encode_frame_round_trips() -> None:
-    header, jpeg = _decode_frame(encode_frame(5, 1280, 800, b"\xff\xd8image"))
+    header, jpeg = decode_viewer_frame(encode_frame(5, 1280, 800, b"\xff\xd8image"))
     assert header == {"seq": 5, "width": 1280, "height": 800}
     assert jpeg == b"\xff\xd8image"
 
@@ -322,6 +351,40 @@ def test_clamp_viewport_bounds_the_size() -> None:
 
 
 @pytest.mark.parametrize(
+    ("value", "viewport", "expected"),
+    [
+        (2, (1000, 700), 2.0),
+        (1.25, (1000, 700), 1.25),
+        (3, (1000, 700), 2.0),
+        (0.5, (1000, 700), 1.0),
+        # Viewers that send no density, or a malformed one, get uncapped frames.
+        (None, (1000, 700), None),
+        ("2", (1000, 700), None),
+        (-2, (1000, 700), None),
+        # A pane this large would exceed a 4K screen's pixels at 2x.
+        (2, (2560, 1440), 1.5),
+        (2, (3840, 2160), 1.0),
+        # Rounded down, so the frame stays within the budget.
+        (2, (2500, 1500), 1.48),
+    ],
+)
+def test_clamp_device_scale_factor_bounds_the_frame_pixels(
+    value: object, viewport: tuple[int, int], expected: float | None
+) -> None:
+    assert clamp_device_scale_factor(value, viewport) == expected
+
+
+def test_denser_frames_are_compressed_harder() -> None:
+    assert [screencast_jpeg_quality(scale) for scale in (0.5, 1, 1.5, 2, 3)] == [
+        70,
+        70,
+        60,
+        50,
+        50,
+    ]
+
+
+@pytest.mark.parametrize(
     ("value", "expected"),
     [
         ("https://example.com/a?b=1", "https://example.com/a?b=1"),
@@ -343,7 +406,7 @@ async def test_session_attaches_to_the_first_page_and_reports_its_state() -> Non
     )
     viewer, task = await _start(chrome)
 
-    assert viewer.of_type("ready") == [{"type": "ready", "read_only": False}]
+    assert viewer.of_type("ready") == [{"type": "ready", "read_only": False, "tab_controls": True}]
     assert chrome.sent("Target.attachToTarget") == [{"targetId": "page-1", "flatten": True}]
     assert chrome.sent("Page.startScreencast")[0]["format"] == "jpeg"
     state = viewer.of_type("state")[-1]
@@ -446,7 +509,12 @@ async def test_selecting_a_tab_chrome_refuses_keeps_the_current_one() -> None:
     assert not task.done()
     assert chrome.sent("Target.detachFromTarget") == []
     assert viewer.of_type("notice") == [
-        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
+        {
+            "type": "notice",
+            "message": "Chrome doesn't allow showing that tab.",
+            "failed_tab_action": "select_tab",
+            "tab_id": "page-2",
+        }
     ]
     state = viewer.of_type("state")[-1]
     assert state["tab_id"] == "page-1"
@@ -485,7 +553,12 @@ async def test_another_attach_failure_is_not_treated_as_a_refusal() -> None:
 
     assert not task.done()
     assert viewer.of_type("notice") == [
-        {"type": "notice", "message": "The browser didn't accept that. Try again."}
+        {
+            "type": "notice",
+            "message": "The browser didn't accept that. Try again.",
+            "failed_tab_action": "select_tab",
+            "tab_id": "page-2",
+        }
     ]
     assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "page-2"]
     await _finish(viewer, task)
@@ -512,6 +585,288 @@ async def test_resizing_restarts_the_screencast_at_the_new_size() -> None:
     await _finish(viewer, task)
 
 
+async def test_a_viewer_caps_frames_at_its_pixel_density() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=2)
+    await _settle()
+    # Only the density changes, which also needs the screencast restarted.
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    await _settle()
+
+    screencasts = chrome.sent("Page.startScreencast")[1:]
+    assert [
+        (screencast["maxWidth"], screencast["maxHeight"], screencast["quality"])
+        for screencast in screencasts
+    ] == [(1800, 1200, 50), (900, 600, 70)]
+    # Chrome keeps its own scale, so viewers of one page don't flip its devicePixelRatio.
+    assert {
+        override["deviceScaleFactor"]
+        for override in chrome.sent("Emulation.setDeviceMetricsOverride")
+    } == {0}
+    await _finish(viewer, task)
+
+
+async def test_jpeg_quality_follows_the_density_chrome_actually_sends() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    assert chrome.sent("Page.startScreencast")[-1]["quality"] == 50
+
+    # A Chrome not launched at 2x sends one pixel per CSS pixel whatever the cap.
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    # A frame of the corrected screencast keeps it.
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    # A resize at the same density starts at the density measured, not the one asked for.
+    viewer.say(type="resize", width=1000, height=700, device_scale_factor=2)
+    await _settle()
+
+    assert [screencast["quality"] for screencast in chrome.sent("Page.startScreencast")] == [
+        70,
+        50,
+        70,
+        70,
+    ]
+    await _finish(viewer, task)
+
+
+async def test_returning_to_the_applied_size_after_a_refused_resize_keeps_it() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.refused = {"Emulation.setDeviceMetricsOverride"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=2)
+    await _settle()
+    chrome.refused = set()
+
+    # Back to the size Chrome already has: nothing to apply, and it stays the size.
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert chrome.sent("Emulation.setDeviceMetricsOverride")[-1]["width"] == 1280
+    screencast = chrome.sent("Page.startScreencast")[-1]
+    assert (screencast["maxWidth"], screencast["maxHeight"]) == (2560, 1600)
+    await _finish(viewer, task)
+
+
+async def test_the_old_tabs_late_screencast_start_doesnt_stop_measuring_the_new_tab() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+
+    # A 1x frame restarts the old tab's screencast; the viewer switches tabs meanwhile.
+    chrome.held = {"Page.startScreencast"}
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    viewer.say(type="select_tab", id="page-2")
+    # Both starts wait: the old tab's restart and the new tab's setup.
+    await poll_until_async(lambda: chrome.held_reply_count == 2, timeout_s=2)
+    # The new tab's start is answered before the old tab's.
+    chrome.release_held(newest_first=True)
+    await _settle()
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-2"
+    starts_before = len(chrome.sent("Page.startScreencast"))
+
+    # The new tab's frames are still measured, so a 2x frame corrects the quality.
+    chrome.emit(
+        "Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)), session_id="session-2"
+    )
+    await _settle()
+
+    new_starts = chrome.sent("Page.startScreencast")[starts_before:]
+    assert [screencast["quality"] for screencast in new_starts] == [50]
+    await _finish(viewer, task)
+
+
+async def test_a_restart_finishing_late_doesnt_hide_a_newer_refused_resize() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+
+    # A 1x frame restarts the screencast for its quality; the reply to its start is held up.
+    chrome.held = {"Page.startScreencast"}
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    # Meanwhile the viewer resizes, and Chrome refuses the new page size.
+    chrome.refused = {"Emulation.setDeviceMetricsOverride"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    await _settle()
+    chrome.refused = set()
+    chrome.release_held()
+    await _settle()
+    assert chrome.sent("Page.startScreencast")[-1]["maxWidth"] == 2560
+
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert chrome.sent("Emulation.setDeviceMetricsOverride")[-1]["width"] == 900
+    screencast = chrome.sent("Page.startScreencast")[-1]
+    assert (screencast["maxWidth"], screencast["maxHeight"]) == (900, 600)
+    await _finish(viewer, task)
+
+
+async def test_a_frame_arriving_while_the_screencast_stops_doesnt_set_the_quality() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+    starts_before = len(chrome.sent("Page.startScreencast"))
+
+    # The viewer moves to a 1x screen; a 2x frame arrives while the old screencast stops.
+    chrome.held = {"Page.stopScreencast"}
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=1)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+    chrome.release_held()
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+
+    # One replacement screencast, at 1x quality from the start, and no correction after.
+    assert [
+        (screencast["maxWidth"], screencast["quality"])
+        for screencast in chrome.sent("Page.startScreencast")[starts_before:]
+    ] == [(1280, 70)]
+    await _finish(viewer, task)
+
+
+async def test_overlapping_restarts_run_one_after_the_other() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    restarts_from = len(chrome.commands)
+
+    # A 1x frame restarts the screencast for its quality; its stop is held up.
+    chrome.held = {"Page.stopScreencast"}
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    # The viewer's resize restarts it too, while the first restart is still waiting.
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=1)
+    await _settle()
+    chrome.release_held()
+    await _settle()
+
+    restarts = [
+        command
+        for command in chrome.commands[restarts_from:]
+        if command["method"] in {"Page.stopScreencast", "Page.startScreencast"}
+    ]
+    # Whole stop/start pairs, never interleaved; restarts may be merged into fewer pairs.
+    methods = [command["method"] for command in restarts]
+    assert methods and len(methods) % 2 == 0
+    assert set(methods[0::2]) == {"Page.stopScreencast"}
+    assert set(methods[1::2]) == {"Page.startScreencast"}
+    last = restarts[-1]["params"]
+    assert (last["maxWidth"], last["maxHeight"], last["quality"]) == (1280, 800, 70)
+    await _finish(viewer, task)
+
+
+async def test_a_screencast_refused_mid_navigation_starts_once_the_page_arrives() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    # Chrome refuses commands while a navigation replaces the page.
+    chrome.refused = {"Page.startScreencast"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=2)
+    await _settle()
+    chrome.refused = set()
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    methods = [command["method"] for command in chrome.commands]
+    assert methods[-4:] == [
+        "Emulation.setDeviceMetricsOverride",
+        "Page.stopScreencast",
+        "Page.startScreencast",
+        "Page.getNavigationHistory",
+    ]
+    assert chrome.sent("Page.startScreencast")[-1]["maxWidth"] == 1800
+    frames_before = len(viewer.frames)
+    chrome.emit("Page.screencastFrame", _screencast_frame())
+    await _settle()
+    assert len(viewer.frames) == frames_before + 1
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize("recovery", ["same resize", "navigation"])
+async def test_a_refused_resize_keeps_its_frame_settings_until_they_apply(recovery: str) -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+
+    chrome.refused = {"Emulation.setDeviceMetricsOverride"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    await _settle()
+    assert chrome.sent("Page.startScreencast")[-1]["maxWidth"] == 2560
+    chrome.refused = set()
+    if recovery == "same resize":
+        viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    else:
+        chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert chrome.sent("Emulation.setDeviceMetricsOverride")[-1]["width"] == 900
+    screencast = chrome.sent("Page.startScreencast")[-1]
+    assert (screencast["maxWidth"], screencast["maxHeight"], screencast["quality"]) == (
+        900,
+        600,
+        70,
+    )
+    # Frames are measured again once the new screencast runs.
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+    assert chrome.sent("Page.startScreencast")[-1]["quality"] == 50
+    await _finish(viewer, task)
+
+
+async def test_frames_of_a_replaced_screencast_dont_set_the_quality() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    # A 1x frame from the screencast being replaced is still on its way.
+    stale_frame = {
+        "method": "Page.screencastFrame",
+        "params": _screencast_frame(_jpeg(1280, 800)),
+        "sessionId": "session-1",
+    }
+    chrome.events_before_reply["Page.startScreencast"] = [stale_frame]
+
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+
+    assert [screencast["quality"] for screencast in chrome.sent("Page.startScreencast")] == [
+        70,
+        50,
+    ]
+    await _finish(viewer, task)
+
+
+def _jpeg(width: int, height: int) -> bytes:
+    image = io.BytesIO()
+    Image.new("RGB", (width, height)).save(image, "JPEG")
+    return image.getvalue()
+
+
 async def test_frames_wait_for_acknowledgement_and_the_newest_replaces_the_backlog() -> None:
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
@@ -522,11 +877,11 @@ async def test_frames_wait_for_acknowledgement_and_the_newest_replaces_the_backl
 
     # Chrome is acknowledged for every frame; the viewer holds two unacknowledged.
     assert len(chrome.sent("Page.screencastFrameAck")) == 4
-    assert [_decode_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two"]
+    assert [decode_viewer_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two"]
 
     viewer.say(type="frame_ack", seq=1)
     await _settle()
-    header, jpeg = _decode_frame(viewer.frames[-1])
+    header, jpeg = decode_viewer_frame(viewer.frames[-1])
     assert (header["seq"], header["width"], header["height"], jpeg) == (4, 1280, 800, b"four")
     assert len(viewer.frames) == 3
     await _finish(viewer, task)
@@ -549,7 +904,7 @@ async def test_a_frame_sent_after_an_ack_timeout_drops_the_older_queued_one(
     viewer.say(type="frame_ack", seq=4)
     await _settle()
 
-    assert [_decode_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two", b"four"]
+    assert [decode_viewer_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two", b"four"]
     await _finish(viewer, task)
 
 
@@ -569,6 +924,7 @@ async def test_viewer_input_and_navigation_reach_chrome() -> None:
     assert chrome.sent("Emulation.setDeviceMetricsOverride") == [
         {"width": 900, "height": 600, "deviceScaleFactor": 0, "mobile": False}
     ]
+    assert "maxWidth" not in chrome.sent("Page.startScreencast")[-1]
     assert chrome.sent("Input.dispatchMouseEvent")[0]["type"] == "mouseMoved"
     assert chrome.sent("Input.dispatchKeyEvent")[0]["type"] == "rawKeyDown"
     assert chrome.sent("Input.insertText") == [{"text": "pasted"}]
@@ -650,17 +1006,26 @@ async def test_read_only_viewer_gets_frames_but_cannot_drive() -> None:
     viewer.say(type="mouse", event="down", x=5, y=6, button="left")
     viewer.say(type="navigate", url="https://example.org/")
     viewer.say(type="resize", width=900, height=600)
+    viewer.say(type="new_tab")
+    viewer.say(type="close_tab", id="page-1")
     chrome.emit("Page.screencastFrame", _screencast_frame())
     await _settle()
+    # Its density caps its own frames, without resizing the page.
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    await _settle()
 
-    assert viewer.of_type("ready") == [{"type": "ready", "read_only": True}]
+    assert viewer.of_type("ready") == [{"type": "ready", "read_only": True, "tab_controls": True}]
     assert len(viewer.frames) == 1
     for method in (
         "Input.dispatchMouseEvent",
         "Page.navigate",
         "Emulation.setDeviceMetricsOverride",
+        "Target.createTarget",
+        "Target.closeTarget",
     ):
         assert chrome.sent(method) == []
+    screencast = chrome.sent("Page.startScreencast")[-1]
+    assert (screencast["maxWidth"], screencast["maxHeight"]) == (900, 600)
     await _finish(viewer, task)
 
 
@@ -679,6 +1044,312 @@ async def test_selecting_another_tab_moves_the_stream_to_it() -> None:
     ]
     assert chrome.sent("Target.activateTarget")[-1] == {"targetId": "page-2"}
     assert viewer.of_type("state")[-1]["tab_id"] == "page-2"
+    await _finish(viewer, task)
+
+
+async def test_a_new_tab_opens_blank_or_at_its_address_and_is_shown() -> None:
+    chrome = _FakeChrome(created_id="page-2")
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="new_tab")
+    await _settle()
+    state = viewer.of_type("state")[-1]
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
+    assert state["tab_id"] == "page-2"
+    assert [tab["id"] for tab in state["tabs"]] == ["page-1", "page-2"]
+
+    chrome.created_id = "page-3"
+    viewer.say(type="new_tab", url="https://example.org/docs")
+    viewer.say(type="new_tab", url="file:///etc/hosts")
+    await _settle()
+    # Opened blank and then navigated, once shown.
+    assert chrome.sent("Target.createTarget")[1:] == [{"url": "about:blank"}]
+    assert chrome.sent("Page.navigate") == [{"url": "https://example.org/docs"}]
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-3"
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": "Only http and https addresses can be opened.",
+            "failed_tab_action": "new_tab",
+        }
+    ]
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize("action", ["new_tab", "close_background", "select_tab", "close_shown"])
+async def test_an_action_that_took_effect_reports_no_failure_when_its_report_is_slow(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.2)
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE, _THIRD_PAGE], created_id="new-1")
+    viewer, task = await _start(chrome)
+    viewer.say(type="select_tab", id="page-2")
+    await poll_until_async(lambda: _attached_targets(chrome)[-1] == "page-2", timeout_s=5)
+    await _settle()
+    # Each action takes effect; only the state report after it never comes back.
+    chrome.unanswered = {"Page.getNavigationHistory"}
+
+    if action == "new_tab":
+        viewer.say(type="new_tab")
+        done = lambda: _attached_targets(chrome)[-1] == "new-1"  # noqa: E731
+    elif action == "close_background":
+        viewer.say(type="close_tab", id="page-3")
+        done = lambda: chrome.sent("Target.closeTarget")  # noqa: E731
+    elif action == "select_tab":
+        viewer.say(type="select_tab", id="page-3")
+        done = lambda: _attached_targets(chrome)[-1] == "page-3"  # noqa: E731
+    else:
+        viewer.say(type="close_tab", id="page-2")
+        done = lambda: chrome.sent("Target.closeTarget")  # noqa: E731
+    await poll_until_async(done, timeout_s=5)
+    await asyncio.sleep(0.5)
+    chrome.emit(
+        "Page.screencastFrame", _screencast_frame(), session_id=f"session-{chrome._attached}"
+    )
+    await poll_until_async(lambda: viewer.frames, timeout_s=5)
+
+    assert not task.done()
+    assert viewer.of_type("notice") == []
+    if action == "new_tab":
+        # Kept open: the stream shows it.
+        assert chrome.sent("Target.closeTarget") == []
+    if action == "close_shown":
+        # The tab before it took the stream, and nothing after it or new was tried.
+        assert _attached_targets(chrome) == ["page-1", "page-2", "page-1"]
+        assert chrome.sent("Target.createTarget") == []
+        assert chrome.sent("Target.closeTarget") == [{"targetId": "page-2"}]
+    await _finish(viewer, task)
+
+
+async def test_a_new_tab_whose_page_fails_to_load_stays_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.2)
+    chrome = _FakeChrome(created_id="page-2")
+    viewer, task = await _start(chrome)
+    chrome.unanswered = {"Page.navigate"}
+
+    viewer.say(type="new_tab", url="https://example.org/slow")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+
+    # Opened and shown: only its page is slow, so the notice doesn't say the tab failed.
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "The browser is taking a while to respond."}
+    ]
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-2"
+    assert chrome.sent("Target.closeTarget") == []
+    await _finish(viewer, task)
+
+
+async def test_a_new_tab_that_fails_to_set_up_is_closed_again() -> None:
+    chrome = _FakeChrome(created_id="broken")
+    viewer, task = await _start(chrome)
+    chrome.refused = {"Page.startScreencast"}
+
+    viewer.say(type="new_tab")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+
+    assert chrome.sent("Target.closeTarget") == [{"targetId": "broken"}]
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": "The browser didn't accept that. Try again.",
+            "failed_tab_action": "new_tab",
+        }
+    ]
+    assert not task.done()
+    await _finish(viewer, task)
+
+
+async def test_a_new_tab_chrome_will_not_show_is_closed_again() -> None:
+    chrome = _FakeChrome(created_id="blocked")
+    chrome.refused_targets = {"blocked"}
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="new_tab", url="https://example.org/")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+
+    assert chrome.sent("Target.closeTarget") == [{"targetId": "blocked"}]
+    assert chrome.sent("Page.navigate") == []
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": "Chrome doesn't allow showing that tab.",
+            "failed_tab_action": "new_tab",
+        }
+    ]
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
+    await _finish(viewer, task)
+
+
+async def test_closing_a_background_tab_leaves_the_shown_one() -> None:
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="close_tab", id="page-2")
+    # A tab being closed can't be picked or closed again, and an unknown one isn't closed.
+    viewer.say(type="select_tab", id="page-2")
+    viewer.say(type="close_tab", id="page-2")
+    viewer.say(type="close_tab", id="unknown")
+    await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
+    await _settle()
+
+    assert chrome.sent("Target.closeTarget") == [{"targetId": "page-2"}]
+    assert _attached_targets(chrome) == ["page-1"]
+    assert _picker(viewer) == ["page-1"]
+    chrome.emit("Target.targetDestroyed", {"targetId": "page-2"}, in_page=False)
+    await _settle()
+    assert not task.done()
+    assert _picker(viewer) == ["page-1"]
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize(
+    ("closing", "shown_next"), [("page-1", "page-2"), ("page-2", "page-1")], ids=["first", "last"]
+)
+async def test_closing_the_first_or_last_shown_tab_shows_its_only_neighbor(
+    closing: str, shown_next: str
+) -> None:
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    viewer, task = await _start(chrome)
+    if closing != "page-1":
+        viewer.say(type="select_tab", id=closing)
+        await _settle()
+
+    viewer.say(type="close_tab", id=closing)
+    await _settle()
+    chrome.emit("Target.targetDestroyed", {"targetId": closing}, in_page=False)
+    await _settle()
+
+    assert chrome.sent("Target.closeTarget") == [{"targetId": closing}]
+    assert _attached_targets(chrome)[-1] == shown_next
+    assert not task.done()
+    assert viewer.of_type("state")[-1]["tab_id"] == shown_next
+    assert _picker(viewer) == [shown_next]
+    await _finish(viewer, task)
+
+
+_THIRD_PAGE = {
+    "targetId": "page-3",
+    "type": "page",
+    "title": "Notes",
+    "url": "https://example.net/",
+}
+
+
+async def test_closing_every_tab_at_once_ends_on_one_new_blank_tab() -> None:
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE, _THIRD_PAGE], created_id="blank")
+    viewer, task = await _start(chrome)
+
+    # Close all tabs: Chrome reports none of them gone before the last close arrives.
+    for tab_id in ("page-1", "page-2", "page-3"):
+        viewer.say(type="close_tab", id=tab_id)
+    await poll_until_async(lambda: len(chrome.sent("Target.closeTarget")) == 3, timeout_s=5)
+    await _settle()
+
+    assert viewer.of_type("notice") == []
+    assert not task.done()
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
+    # Each close moves on to the next tab, and the last to a new one: none to a tab being closed.
+    assert _attached_targets(chrome) == ["page-1", "page-2", "page-3", "blank"]
+    assert viewer.of_type("state")[-1]["tab_id"] == "blank"
+    assert _picker(viewer) == ["blank"]
+    for tab_id in ("page-1", "page-2", "page-3"):
+        chrome.emit("Target.targetDestroyed", {"targetId": tab_id}, in_page=False)
+    await _settle()
+    assert not task.done()
+    assert _picker(viewer) == ["blank"]
+    await _finish(viewer, task)
+
+
+async def test_closing_the_shown_tab_skips_neighbors_chrome_will_not_show() -> None:
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE, _THIRD_PAGE], created_id="blank")
+    viewer, task = await _start(chrome)
+    # page-2 is policy-blocked; page-3 closed elsewhere before Chrome said so.
+    chrome.refused_targets = {"page-2"}
+    chrome.closed.add("page-3")
+
+    viewer.say(type="close_tab", id="page-1")
+    await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
+    await _settle()
+
+    assert _attached_targets(chrome) == ["page-1", "page-2", "page-3", "blank"]
+    assert chrome.sent("Target.closeTarget") == [{"targetId": "page-1"}]
+    assert viewer.of_type("notice") == []
+    assert viewer.of_type("state")[-1]["tab_id"] == "blank"
+    await _finish(viewer, task)
+
+
+async def test_a_close_chrome_cannot_finish_leaves_the_tab_listed() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    # The shown tab is the only one, and Chrome won't open a replacement.
+    chrome.refused = {"Target.createTarget"}
+
+    viewer.say(type="close_tab", id="page-1")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+
+    assert chrome.sent("Target.closeTarget") == []
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": "The browser didn't accept that. Try again.",
+            "failed_tab_action": "close_tab",
+            "tab_id": "page-1",
+        }
+    ]
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
+    assert _picker(viewer) == ["page-1"]
+
+    # A refused close of a background tab puts it back too.
+    chrome.refused = {"Target.closeTarget"}
+    chrome.targets.append(_OTHER_PAGE)
+    chrome.emit("Target.targetCreated", {"targetInfo": _OTHER_PAGE}, in_page=False)
+    await poll_until_async(lambda: _picker(viewer) == ["page-1", "page-2"], timeout_s=5)
+    viewer.say(type="close_tab", id="page-2")
+    await poll_until_async(lambda: len(viewer.of_type("notice")) == 2, timeout_s=5)
+    assert _picker(viewer) == ["page-1", "page-2"]
+    assert not task.done()
+    await _finish(viewer, task)
+
+
+async def test_a_close_chrome_never_answers_leaves_the_tab_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.2)
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    viewer, task = await _start(chrome)
+    chrome.unanswered = {"Target.closeTarget"}
+
+    viewer.say(type="close_tab", id="page-2")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": "The browser is taking a while to respond.",
+            "failed_tab_action": "close_tab",
+            "tab_id": "page-2",
+        }
+    ]
+    assert _picker(viewer) == ["page-1", "page-2"]
+    assert not task.done()
+    await _finish(viewer, task)
+
+
+async def test_closing_the_shown_tab_shows_the_one_before_it_first() -> None:
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE, _THIRD_PAGE])
+    viewer, task = await _start(chrome)
+    viewer.say(type="select_tab", id="page-2")
+    await _settle()
+
+    viewer.say(type="close_tab", id="page-2")
+    await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
+    await _settle()
+
+    # As the workspace's Browser pages do.
+    assert _attached_targets(chrome)[-1] == "page-1"
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
     await _finish(viewer, task)
 
 
@@ -734,6 +1405,30 @@ async def test_bridge_closes_the_viewer_when_nothing_is_configured(
     )
 
 
+async def test_bridge_shows_no_browser_once_the_host_turned_its_chrome_off(
+    tmp_path: Path,
+) -> None:
+    """A runner keeps the address it started with, so the state file decides."""
+    from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
+
+    state_file = tmp_path / "state.json"
+    record_host_chrome_turned_off(state_file, True)
+    viewer = _FakeViewer()
+
+    await bridge_chrome_browser_to_websocket(
+        viewer,
+        read_only=False,
+        cdp_url="http://127.0.0.1:9",
+        session_id="session-a",
+        state_file=state_file,
+    )
+
+    assert viewer.closed == (
+        WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+        "the host's Chrome browser is turned off",
+    )
+
+
 _OTHER_PAGE = {
     "targetId": "page-2",
     "type": "page",
@@ -785,18 +1480,11 @@ async def test_sessions_on_one_chrome_each_get_their_own_tab_and_picker(tmp_path
 
 async def test_a_new_tab_another_session_claims_first_stays_theirs(tmp_path: Path) -> None:
     state_file = tmp_path / "state.json"
-    # Another session's viewer claimed the first new tab before this session recorded it.
-    update_state(state_file, lambda state: state.tabs.update({"session-b": ["created-1"]}))
     chrome = _FakeChrome(targets=[])
-    created_ids = iter(["created-1", "created-2"])
-    answer = chrome._result
-
-    def result(method: str) -> dict[str, Any]:
-        return (
-            {"targetId": next(created_ids)} if method == "Target.createTarget" else answer(method)
-        )
-
-    chrome._result = result  # type: ignore[method-assign]
+    # Another session's viewer claims the first new tab before this session records it.
+    _created_tabs_claimed_by(
+        chrome, state_file, "session-b", ["created-1", "created-2"], {"created-1"}
+    )
     viewer, task = await _start_owned(chrome, state_file, "session-a")
 
     assert _attached_targets(chrome) == ["created-2"]
@@ -900,6 +1588,165 @@ async def test_claim_drops_tabs_an_earlier_chrome_had(tmp_path: Path) -> None:
 
     assert owned == {"page-1"}
     assert read_state(state_file).tabs == {"a": ["page-1"]}
+
+
+async def test_a_session_opens_and_closes_only_its_own_tabs(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-b": ["page-2"]}))
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE], created_id="page-3")
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+
+    viewer.say(type="close_tab", id="page-2")
+    viewer.say(type="new_tab")
+    await poll_until_async(lambda: _picker(viewer) == ["page-1", "page-3"], timeout_s=5)
+
+    assert chrome.sent("Target.closeTarget") == []
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank", "newWindow": True}]
+    assert read_state(state_file).tabs == {
+        "session-b": ["page-2"],
+        "session-a": ["page-1", "page-3"],
+    }
+    viewer.say(type="close_tab", id="page-1")
+    await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
+    assert chrome.sent("Target.closeTarget") == [{"targetId": "page-1"}]
+    chrome.emit("Target.targetDestroyed", {"targetId": "page-1"}, in_page=False)
+    await poll_until_async(
+        lambda: read_state(state_file).tabs.get("session-a") == ["page-3"], timeout_s=5
+    )
+    await _finish(viewer, task)
+
+
+def _created_tabs_claimed_by(
+    chrome: _FakeChrome,
+    state_file: Path,
+    session_id: str,
+    created_ids: list[str],
+    claimed: set[str],
+) -> None:
+    """Hand out *created_ids* as new tabs; another session's viewer claims *claimed* first."""
+    created = iter(created_ids)
+    answer = chrome._result
+
+    def result(method: str) -> dict[str, Any]:
+        if method != "Target.createTarget":
+            return answer(method)
+        target_id = next(created)
+        if target_id in claimed:
+            update_state(
+                state_file, lambda state: state.tabs.setdefault(session_id, []).append(target_id)
+            )
+        return {"targetId": target_id}
+
+    chrome._result = result  # type: ignore[method-assign]
+
+
+async def test_a_new_tab_another_session_claims_never_gets_the_address(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    chrome = _FakeChrome(targets=[_PAGE])
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+    _created_tabs_claimed_by(chrome, state_file, "session-b", ["taken-1", "mine"], {"taken-1"})
+
+    viewer.say(type="new_tab", url="https://example.org/private")
+    await poll_until_async(lambda: chrome.sent("Page.navigate"), timeout_s=5)
+
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank", "newWindow": True}] * 2
+    navigations = [c for c in chrome.commands if c["method"] == "Page.navigate"]
+    # Sent only to the session attached to this session's own new tab.
+    assert [c.get("sessionId") for c in navigations] == ["session-2"]
+    assert _attached_targets(chrome) == ["page-1", "mine"]
+    assert read_state(state_file).tabs == {
+        "session-a": ["page-1", "mine"],
+        "session-b": ["taken-1"],
+    }
+    await _finish(viewer, task)
+
+
+async def test_losing_every_new_tab_while_attaching_ends_before_ready(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    chrome = _FakeChrome(targets=[])
+    taken = [f"taken-{n}" for n in range(1, 4)]
+    _created_tabs_claimed_by(chrome, state_file, "session-b", taken, set(taken))
+    viewer, task = await _start(chrome, ownership=TabOwnership("session-a", state_file))
+
+    with pytest.raises(ChromeBrowserError) as ended:
+        await asyncio.wait_for(task, timeout=2)
+    assert ended.value.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE
+    assert viewer.of_type("ready") == []
+
+
+async def test_losing_every_new_tab_to_other_sessions_keeps_the_stream(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    chrome = _FakeChrome(targets=[_PAGE])
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+    taken = [f"taken-{n}" for n in range(1, 7)]
+    _created_tabs_claimed_by(chrome, state_file, "session-b", taken, set(taken))
+
+    # Closing the only tab needs a new one, as does opening one.
+    viewer.say(type="close_tab", id="page-1")
+    viewer.say(type="new_tab")
+    await poll_until_async(lambda: len(viewer.of_type("notice")) == 2, timeout_s=5)
+    chrome.emit("Page.screencastFrame", _screencast_frame())
+    await poll_until_async(lambda: viewer.frames, timeout_s=5)
+
+    assert not task.done()
+    try_again = "The browser didn't accept that. Try again."
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": try_again,
+            "failed_tab_action": "close_tab",
+            "tab_id": "page-1",
+        },
+        {"type": "notice", "message": try_again, "failed_tab_action": "new_tab"},
+    ]
+    assert chrome.sent("Target.closeTarget") == []
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
+    assert _picker(viewer) == ["page-1"]
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize("first_report", ["answered", "timed_out"])
+async def test_a_tab_recorded_elsewhere_shows_up_while_frames_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_report: str
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.1)
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    chrome = _FakeChrome(targets=[_PAGE])
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+    # A tab with no opener, as an agent opens one, that nothing has recorded yet.
+    chrome.emit("Target.targetCreated", {"targetInfo": _OTHER_PAGE}, in_page=False)
+    await _settle()
+    assert _picker(viewer) == ["page-1"]
+
+    async def stream_frames() -> None:
+        # The event pump never goes quiet while a page streams.
+        while True:
+            chrome.emit("Page.screencastFrame", _screencast_frame())
+            await asyncio.sleep(0.005)
+
+    streaming = asyncio.create_task(stream_frames())
+    if first_report == "timed_out":
+        # The report after the tab is picked up times out; a later one must still send it.
+        chrome.unanswered = {"Page.getNavigationHistory"}
+    asked_before = len(chrome.sent("Page.getNavigationHistory"))
+    update_state(state_file, lambda state: state.tabs["session-a"].append("page-2"))
+    try:
+        if first_report == "timed_out":
+            # A second report is only tried once the first has timed out.
+            await poll_until_async(
+                lambda: len(chrome.sent("Page.getNavigationHistory")) >= asked_before + 2,
+                timeout_s=5,
+            )
+            assert _picker(viewer) == ["page-1"]
+            chrome.unanswered = set()
+        await poll_until_async(lambda: _picker(viewer) == ["page-1", "page-2"], timeout_s=5)
+    finally:
+        streaming.cancel()
+    await _finish(viewer, task)
 
 
 async def test_two_viewers_of_one_session_see_the_same_tabs(

@@ -1194,7 +1194,9 @@ def register_hooks_routes(
         resp_body: dict[str, Any] = {
             "result": _PHASE_TO_PROTO_ACTION.get(result.action, "POLICY_ACTION_UNSPECIFIED"),
         }
-        if result.reason:
+        if result.action == PolicyAction.DENY:
+            resp_body["reason"] = result.denial_reason
+        elif result.reason:
             resp_body["reason"] = result.reason
         if result.data is not None:
             resp_body["data"] = result.data
@@ -1238,7 +1240,7 @@ def register_hooks_routes(
         # (claude/codex already show a clean UserPromptSubmit block). Best-effort.
         if result.action == PolicyAction.DENY and phase == Phase.REQUEST and not is_read_only:
             _spawn_native_blocked_notice_forward(
-                session_id, result.reason or "Blocked by policy.", result.deciding_policy
+                session_id, result.denial_reason, result.deciding_policy
             )
         # A tool-call DENY is decided synchronously here, so nothing else on the
         # stream reflects that the native tool was blocked. Publish a positive
@@ -1246,7 +1248,7 @@ def register_hooks_routes(
         # than infer it from the blocked tool's absence. Observational, so it is
         # not gated on write access.
         if result.action == PolicyAction.DENY and phase == Phase.TOOL_CALL:
-            _publish_policy_denied(session_id, result.reason or "Blocked by policy.", phase.value)
+            _publish_policy_denied(session_id, result.denial_reason, phase.value)
         # An LLM_RESPONSE DENY reaches the harness only after the assistant
         # text already streamed through the runner relay, whose terminal
         # flush would persist it as a normal assistant message. Mark the
@@ -1261,7 +1263,7 @@ def register_hooks_routes(
         if result.action == PolicyAction.DENY and phase == Phase.LLM_RESPONSE and not is_read_only:
             _relay = _runner_relay_tasks.get(session_id)
             if _relay is not None and not _relay.task.done():
-                _llm_response_denied_turns[session_id] = result.reason or "Denied by policy"
+                _llm_response_denied_turns[session_id] = result.denial_reason
         return Response(
             content=json.dumps(resp_body),
             media_type="application/json",

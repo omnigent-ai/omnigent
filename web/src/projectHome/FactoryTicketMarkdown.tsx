@@ -21,6 +21,7 @@ import { getSessionSharePath } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
+import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { ticketMediaDocuments } from "./factoryTicketMediaFormat";
@@ -93,11 +94,15 @@ export function TicketMarkdown({
   sessionId,
   projectId,
   className,
+  personMentions,
+  roleMentions,
 }: {
   children: string;
   sessionId?: string | null;
   projectId?: string;
   className?: string;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
 }) {
   return (
     <TicketMediaProjectContext.Provider value={projectId}>
@@ -109,6 +114,8 @@ export function TicketMarkdown({
               className={cn("text-sm wrap-anywhere", className)}
               components={projectId ? TICKET_MEDIA_COMPONENTS : undefined}
               allowWorkspaceImages={Boolean(projectId)}
+              personMentions={personMentions}
+              roleMentions={roleMentions}
             >
               {document}
             </ProseMarkdown>
@@ -206,11 +213,15 @@ export function FoldedTicketMarkdown({
   sessionId,
   projectId,
   className,
+  personMentions,
+  roleMentions,
 }: {
   children: string;
   sessionId?: string | null;
   projectId?: string;
   className?: string;
+  personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
@@ -226,6 +237,8 @@ export function FoldedTicketMarkdown({
             sessionId={sessionId}
             projectId={projectId}
             className={className}
+            personMentions={personMentions}
+            roleMentions={roleMentions}
           >
             {shown.text}
           </TicketMarkdown>
