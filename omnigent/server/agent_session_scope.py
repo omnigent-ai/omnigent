@@ -172,11 +172,15 @@ class AgentSessionScope:
         if lineage is None:
             return True
         project = next((item.project_id for item in lineage if item.project_id), None)
-        if project is None:
-            return False
         started_by = {item.id for item in lineage} | {
             (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) for item in lineage
         }
+        if project is None:
+            # Filed agents reach an unfiled session only if every filed origin started it.
+            filed_ids = [session_id for session_id, own in source.sessions if own is not None]
+            return bool(filed_ids) and not all(
+                session_id in started_by for session_id in filed_ids
+            )
         return not source.sessions or any(
             own_project is not None and own_project != project and session_id not in started_by
             for session_id, own_project in source.sessions
