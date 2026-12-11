@@ -5039,6 +5039,16 @@ def create_app(
             register_session_archive=lambda handler: setattr(
                 app.state, "session_archive", handler
             ),
+            register_role_session_replace=(
+                lambda handler: setattr(app.state, "role_session_replace", handler)
+            )
+            if plane == "all"
+            else None,
+            register_role_session_stop=(
+                lambda handler: setattr(app.state, "role_session_stop", handler)
+            )
+            if plane == "all"
+            else None,
         ),
         prefix="/v1",
         tags=["sessions"],
@@ -5152,26 +5162,26 @@ def create_app(
         prefix="/v1",
         tags=["terminals"],
     )
+    # Always mounted: its routes check the flag on each request, so a live flag provider
+    # can turn them off, and the web can tell "turned off" from "a server without them".
+    app.include_router(
+        create_chrome_browser_setup_router(
+            host_registry=host_registry,
+            conversation_store=conversation_store,
+            host_store=host_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            deployment_profile_setup=chrome_browser_profile_setup or configured_profile_setup(),
+        ),
+        prefix="/v1",
+        tags=["chrome-browser"],
+    )
     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER):
         app.include_router(
             create_chrome_browser_attach_router(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
                 conversation_store=conversation_store,
-            ),
-            prefix="/v1",
-            tags=["chrome-browser"],
-        )
-        app.include_router(
-            create_chrome_browser_setup_router(
-                host_registry=host_registry,
-                conversation_store=conversation_store,
-                host_store=host_store,
-                auth_provider=auth_provider,
-                permission_store=permission_store,
-                deployment_profile_setup=(
-                    chrome_browser_profile_setup or configured_profile_setup()
-                ),
             ),
             prefix="/v1",
             tags=["chrome-browser"],
@@ -6273,16 +6283,24 @@ def create_app(
             _logger.exception("Failed to classify child recovery for runner %s", runner_id)
             eager_root_ids.update(idle_root_ids)
 
-        async def recover_root(conv: Conversation, client: httpx.AsyncClient) -> None:
+        async def recover_root(
+            conv: Conversation, client: httpx.AsyncClient, *, refresh_binding: bool = False
+        ) -> None:
             with runner_log_scope(conv.id, runner_id):
                 try:
-                    async with store_slots:
-                        fresh = await asyncio.to_thread(
-                            conversation_store.get_conversation, conv.id
-                        )
-                    if fresh is None or fresh.runner_id != runner_id:
-                        return
-                    conv = fresh
+                    # Runtime initialization still needs its last-moment binding check.
+                    if refresh_binding or (
+                        conv.agent_id is not None
+                        and not conv.archived
+                        and (conv.id in eager_root_ids or needs_eager_recovery(conv))
+                    ):
+                        async with store_slots:
+                            fresh = await asyncio.to_thread(
+                                conversation_store.get_conversation, conv.id
+                            )
+                        if fresh is None or fresh.runner_id != runner_id:
+                            return
+                        conv = fresh
                     runner_session_initializer.require_generation(
                         runner_id, client, connection.generation
                     )
@@ -6405,8 +6423,31 @@ def create_app(
         # A hung initialization delays only its own tree. All tasks are joined and
         # cancelled with this connection; no detached recovery or shared deadline.
         async with asyncio.TaskGroup() as recoveries:
-            for conv, client in roots:
-                recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
+            for batch in batched(roots, _RECONNECT_BINDING_BATCH_SIZE):
+                try:
+                    async with store_slots:
+                        current = await asyncio.to_thread(
+                            conversation_store.get_conversations, [conv.id for conv, _ in batch]
+                        )
+                except Exception:
+                    _logger.exception(
+                        "Failed to refresh recovery bindings for runner %s; "
+                        "reading roots separately",
+                        runner_id,
+                    )
+                    for conv, client in batch:
+                        recoveries.create_task(
+                            recover_root(conv, client, refresh_binding=True),
+                            name=f"recover-root-{conv.id}",
+                        )
+                    continue
+                for snapshot, client in batch:
+                    conv = current.get(snapshot.id)
+                    if conv is None or conv.runner_id != runner_id:
+                        continue
+                    recoveries.create_task(
+                        recover_root(conv, client), name=f"recover-root-{conv.id}"
+                    )
 
     def _mint_managed_runner_token(runner_id: str, ttl_seconds: int) -> str | None:
         assert runner_account_store is not None and auth_provider is not None

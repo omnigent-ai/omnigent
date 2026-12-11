@@ -35,6 +35,10 @@ const ws = vi.hoisted(() => ({
 }));
 // Harness ids the server declares ``workspace_file_mentions`` for.
 const declaredMentions = vi.hoisted(() => ({ harnesses: new Set<string>() }));
+const mentionBinding = vi.hoisted(() => ({
+  hostId: null as string | null,
+  harness: null as string | null,
+}));
 const ROOT_ENTRIES: WorkspaceFile[] = [
   { path: "src", name: "src", type: "directory", bytes: null, modified_at: null },
   { path: "readme.md", name: "readme.md", type: "file", bytes: 10, modified_at: null },
@@ -133,7 +137,10 @@ vi.mock("@/hooks/useSessionLiveMcpServers", async (importOriginal) => ({
 // so bare Composer renders don't need a QueryClientProvider.
 vi.mock("@/hooks/useAgents", async (importOriginal) => ({
   ...(await importOriginal<typeof UseAgentsModule>()),
-  useSessionAgent: () => ({ data: undefined, isError: false }),
+  useSessionAgent: (id: string | null) => ({
+    data: id && mentionBinding.harness ? { harness: mentionBinding.harness } : undefined,
+    isError: false,
+  }),
 }));
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   ...(await importOriginal<typeof UseChildSessionsModule>()),
@@ -144,11 +151,13 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 // (no host bound) in the isolated composer scenarios.
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
   ...(await importOriginal<typeof UseSessionModule>()),
-  useSession: () => ({ session: { hostId: null }, isLoading: false, error: null }),
+  useSession: () => ({ session: { hostId: mentionBinding.hostId }, isLoading: false, error: null }),
 }));
 vi.mock("@/hooks/useHosts", async (importOriginal) => ({
   ...(await importOriginal<typeof UseHostsModule>()),
   useHosts: () => ({ data: [] }),
+  useHostFileMentions: (id: string | null) =>
+    id === "host-opted-in" ? { "acp:demo": true } : null,
 }));
 vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
   ...(await importOriginal<typeof RunnerHealthProviderModule>()),
@@ -455,6 +464,23 @@ describe("Composer @-file-mention browser (native sessions)", () => {
     fireEvent.submit(textarea().closest("form")!);
     expect(onSend).toHaveBeenCalledWith("check [Attached: src/server.ts] now", undefined);
   });
+
+  it.each(["host-opted-in", "host-without-metadata"])(
+    "gates restored ACP file mentions on %s",
+    (hostId) => {
+      mentionBinding.hostId = hostId;
+      mentionBinding.harness = "acp:demo";
+      onTestFinished(() => {
+        mentionBinding.hostId = null;
+        mentionBinding.harness = null;
+      });
+      declaredMentions.harnesses = new Set(["acp:demo"]);
+      useChatStore.setState({ sessionHarness: "acp" });
+      renderWithTooltips(<Composer {...composerProps()} />);
+      type("@src");
+      expect(screen.queryByTitle("Open src") !== null).toBe(hostId === "host-opted-in");
+    },
+  );
 
   it("opens the menu on an aliased native harness (native-pi → pi-native)", () => {
     // WHY (H6): the composer's "@" gate and the file viewer's attach gate must

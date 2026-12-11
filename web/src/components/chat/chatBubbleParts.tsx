@@ -845,6 +845,9 @@ function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
  * @param options.answerableInChat - A pending chat card can answer the block.
  * @param options.terminalView - The Chat/Terminal toggle reaches the agent's terminal.
  */
+/** Shown while an Interrupt waits for the server to take it. */
+const STOPPING_LABEL = "Stopping…";
+
 export function workingIndicatorLabel(
   tick = 0,
   blockedOn: string | null = null,
@@ -879,6 +882,7 @@ export function WorkingIndicator() {
   const rootSessionStatus = useChatStore((s) => s.sessionStatus);
   const rootLocalSending = useChatStore((s) => s.status === "streaming");
   const rootBlockedOn = useChatStore((s) => s.blockedOn);
+  const rootStopRequested = useChatStore((s) => s.stopRequested);
   const rootHasOwnPendingElicitation = useChatStore((s) =>
     hasPendingOwnElicitation(s.blocks, s.conversationId),
   );
@@ -886,6 +890,7 @@ export function WorkingIndicator() {
   const terminalFirst = useTerminalFirst();
   const bgCount = scopedConversationId ? scopedState.backgroundTaskCount : rootBgCount;
   const blockedOn = scopedConversationId ? scopedState.blockedOn : rootBlockedOn;
+  const stopRequested = scopedConversationId ? scopedState.stopRequested : rootStopRequested;
   const hasOwnPendingElicitation = scopedConversationId
     ? hasPendingOwnElicitation(scopedState.blocks, scopedConversationId)
     : rootHasOwnPendingElicitation;
@@ -902,7 +907,8 @@ export function WorkingIndicator() {
     blockedOn,
     scopedConversationId ? scopedState.status === "streaming" : rootLocalSending,
   );
-  if (waitsOnBackgroundAgents) {
+  // A stop still waiting for the server outranks what the session waits on.
+  if (waitsOnBackgroundAgents && !stopRequested) {
     // The turn ended and the composer is free, but the session isn't idle:
     // name the agent it still waits on rather than shimmering "Working…".
     const label = backgroundAgentsLabel(backgroundAgents);
@@ -925,7 +931,7 @@ export function WorkingIndicator() {
   // Background shells outliving a finished turn keep the session in progress,
   // but the agent isn't thinking: show the static terminal glyph, not a spinner.
   // The main composer's pill announces the count; side chats have no pill.
-  if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking)) {
+  if (isBackgroundTasksOnly(bgCount, blockedOn, agentWorking) && !stopRequested) {
     const label = `${bgCount} background task${bgCount === 1 ? "" : "s"} running`;
     return (
       <>
@@ -945,17 +951,19 @@ export function WorkingIndicator() {
       </>
     );
   }
-  const label = workingIndicatorLabel(tick, blockedOn, {
-    answerableInChat: hasOwnPendingElicitation,
-    // The toggle switches to the root session's terminal, not a side chat's.
-    terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
-  });
+  const label = stopRequested
+    ? STOPPING_LABEL
+    : workingIndicatorLabel(tick, blockedOn, {
+        answerableInChat: hasOwnPendingElicitation,
+        // The toggle switches to the root session's terminal, not a side chat's.
+        terminalView: !scopedConversationId && (terminalFirst?.isTerminalFirst ?? false),
+      });
   return (
     <>
       {/* Sole aria-live region: a stable "Working…" or block reason, so the rotating
           label isn't re-announced. The visible shimmer below stays aria-hidden. */}
       <span role="status" aria-live="polite" className="sr-only">
-        {blockedOn ? label : "Working…"}
+        {blockedOn || stopRequested ? label : "Working…"}
       </span>
       <Message from="assistant" data-testid="working-indicator" aria-hidden="true">
         <MessageContent>

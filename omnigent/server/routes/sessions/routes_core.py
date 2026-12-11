@@ -262,9 +262,9 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_runner_session_initialized,
     _get_session_snapshot,
     _host_row_offline,
-    _is_native_terminal_session,
     _labels_for_viewer,
     _mark_session_moving,
+    _NativeTerminalCheck,
     _persist_external_conversation_item,
     _persist_model_change_note,
     _publish_runner_recovered_status,
@@ -381,6 +381,17 @@ ClearSessionIntoFreshSession = Callable[
 # level_cap=None, role_session=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
 PersonSessionArchive = Callable[..., Awaitable[bool]]
+RoleSessionReplace = Callable[
+    [
+        Request,
+        Conversation,
+        str,
+        Callable[[], Awaitable[bool]],
+        Callable[[], Awaitable[Conversation]],
+        Callable[[], Awaitable[None]],
+    ],
+    Awaitable[tuple[str, bool]],
+]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -460,6 +471,77 @@ async def _validate_factory_role_edit(
             role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
+
+
+async def _require_role_sessions_stay(
+    factory: Any,
+    project_store: ProjectStore | None,
+    members: list[Conversation],
+    target_project_id: str | None,
+) -> None:
+    """Refuse taking a Factory role session out of its project while its owner has Factory on.
+
+    The role's owner is its project's owner, read by primary key for the projects that
+    role sessions would leave, so the lookup is bounded and runs only when one would.
+
+    :raises OmnigentError: ``CONFLICT`` when a role member would leave its project.
+    """
+    leaving = {
+        member.project_id
+        for member in members
+        if PROJECT_IDENTITY_LABEL_KEY in (member.labels or {})
+        and member.project_id is not None
+        and member.project_id != target_project_id
+    }
+    if not leaving or project_store is None:
+        return
+    projects = await asyncio.to_thread(project_store.get_for_access, sorted(leaving))
+    if any(factory.enabled_for(project.user_id) for project in projects.values()):
+        raise OmnigentError(
+            "A Factory role's session stays in its project. "
+            "Its session family can't be moved to another project or unfiled.",
+            code=ErrorCode.CONFLICT,
+        )
+
+
+async def _refuse_role_project_move(
+    request: Request,
+    session_id: str,
+    body: UpdateSessionRequest,
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    project_store: ProjectStore | None,
+) -> list[Conversation] | None:
+    """Refuse a project move that would take a role session out of its project, before writes.
+
+    A role's session belongs to its Factory project, and filing a family moves every
+    member. Runs no query unless the deployment may enable Factory, and checks the caller
+    owns each member before saying why.
+
+    :returns: The family it read for a project move, so the move doesn't read it again.
+    :raises OmnigentError: ``CONFLICT`` when a role session would leave its project.
+    """
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return None
+    if body.project_id is None:
+        return None
+    members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
+    # The move path's own representative check, first as there, so a member gets that error.
+    active = [member for member in members if not member.archived]
+    if members and (active or members)[0].id != session_id:
+        raise OmnigentError(
+            "Only the family representative can move or pin the family",
+            code=ErrorCode.CONFLICT,
+        )
+    for member in members:
+        await _require_access(
+            user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
+        )
+    await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
+    return members
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -856,6 +938,7 @@ def register_core_routes(
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     register_session_create: Callable[[PersonSessionCreate], None] | None = None,
     register_session_archive: Callable[[PersonSessionArchive], None] | None = None,
+    register_role_session_replace: Callable[[RoleSessionReplace], None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
@@ -863,6 +946,8 @@ def register_core_routes(
         start a session for the person making their request.
     :param register_session_archive: Receives the owner archive operation used by
         internal session-plane callers.
+    :param register_role_session_replace: Receives the in-process role replacement
+        operation. Split planes deliberately leave it unavailable.
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
 
@@ -4535,10 +4620,11 @@ def register_core_routes(
         live_change: _LiveSettingsChange | None = None,
         *,
         suppress_recovery_turn: bool = False,
+        acting_user_id: str | None = None,
     ) -> SessionResponse:
         """Apply the PATCH that :func:`update_session` documents."""
         began = live_change.position() if live_change is not None else 0
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         if body.delete_worktree and body.archived is not True:
             raise OmnigentError(
                 "delete_worktree is only valid with archived=true",
@@ -4948,6 +5034,20 @@ def register_core_routes(
             )
             snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
             return snapshot
+        # Last check before the first write, so the validations above reject first.
+        role_checked_family = (
+            await _refuse_role_project_move(
+                request,
+                session_id,
+                body,
+                user_id=user_id,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                project_store=project_store,
+            )
+            if set_project
+            else None
+        )
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -5291,11 +5391,12 @@ def register_core_routes(
             and not defer_side_settings
             and (model_override is not None or clear_model)
         )
+        native_terminal = _NativeTerminalCheck()
         wake_for_model_change = (
             live_model_change
             and conv is not None
             and conv.host_id is not None
-            and _is_native_terminal_session(conv)
+            and await native_terminal(conv)
         )
         if wake_for_model_change:
             assert conv is not None
@@ -5304,7 +5405,11 @@ def register_core_routes(
             )
 
         if set_project or family_pin_value is not None:
-            members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
+            members = (
+                role_checked_family
+                if role_checked_family is not None
+                else await asyncio.to_thread(conversation_store.get_session_family, session_id)
+            )
             if family_pin_value is not None and (conv is None or conv.family_id is None):
                 raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
             active = [member for member in members if not member.archived]
@@ -5314,7 +5419,8 @@ def register_core_routes(
                     code=ErrorCode.CONFLICT,
                 )
             if set_project:
-                for member in members:
+                # The role check already confirmed the caller owns every member it read.
+                for member in members if role_checked_family is None else []:
                     await _require_access(
                         user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
                     )
@@ -5344,15 +5450,28 @@ def register_core_routes(
                 Feature.SIBLING_SESSIONS
             ):
                 raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
+            nest_rows: dict[str, Conversation] = {}
             for participant_id in dict.fromkeys([session_id, body.nest_source_id]):
                 if participant_id is None:
                     continue
-                await asyncio.to_thread(
+                nest_rows[participant_id] = await asyncio.to_thread(
                     require_owned_session,
                     participant_id,
                     user_id,
                     conversation_store,
                     permission_store,
+                )
+            factory = getattr(request.app.state, "factory", None)
+            nest_source = nest_rows.get(body.nest_source_id) if body.nest_source_id else None
+            if (
+                nest_source is not None
+                and body.nest_source_id != session_id
+                and factory is not None
+                and factory.may_be_enabled()
+            ):
+                # Joining a nest copies the source's project onto the joining session.
+                await _require_role_sessions_stay(
+                    factory, project_store, [nest_rows[session_id]], nest_source.project_id
                 )
             await asyncio.to_thread(
                 conversation_store.set_session_nest,
@@ -5513,7 +5632,7 @@ def register_core_routes(
             # polly/debby also carry) — see _persist_model_change_note for the
             # full rationale. live_forward (== not silent) already excludes
             # bind-time auto-applies, so only an explicit /model lands a note.
-            if _is_native_terminal_session(updated):
+            if await native_terminal(updated):
                 # Neither a lost request nor a refusal confirms a model switch, but an
                 # unconfirmed Codex update may still apply; the next turn re-applies it.
                 unconfirmed = _model_forward is not None and _codex_update_unconfirmed(
@@ -5844,6 +5963,7 @@ def register_core_routes(
         validate_only: bool = False,
         copied_files: dict[str, str] | None = None,
         kept_title: str | None = None,
+        acting_user_id: str | None = None,
     ) -> SessionResponse | None:
         """Fork *source_id* as :func:`fork_session` documents.
 
@@ -5870,7 +5990,7 @@ def register_core_routes(
             place of ``body.title``, which a caller writes and is size-limited;
             ``""`` leaves the fork untitled.
         """
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, source_id, LEVEL_READ, permission_store, conversation_store
         )
@@ -6659,6 +6779,8 @@ def register_core_routes(
                 host_id=new_conv.host_id,
             )
 
+        # The response names the fork's harness, which reads the agent store.
+        fork_harness = await asyncio.to_thread(_resolve_harness, new_conv)
         # Bound the response like the GET-session snapshot: newest item page,
         # chronological. Clients navigate by the fork's id and hydrate the
         # transcript via the paged items endpoint, so returning the whole
@@ -6666,7 +6788,9 @@ def register_core_routes(
         # source size.
         if continue_source:
             # The continuation reads only the new session's metadata.
-            return _build_session_response(new_conv, [], "idle", agent_name=base_agent.name)
+            return _build_session_response(
+                new_conv, [], "idle", agent_name=base_agent.name, harness=fork_harness
+            )
         fork_items = await asyncio.to_thread(
             conversation_store.list_items,
             new_conv.id,
@@ -6681,6 +6805,7 @@ def register_core_routes(
             permission_level=level,
             last_task_error=None,
             agent_name=base_agent.name,
+            harness=fork_harness,
         )
         response.side_chat_allowed = await side_chat_allowed(user_id, new_conv.id, new_conv)
         return response
@@ -6978,6 +7103,8 @@ def register_core_routes(
         prepare: Callable[[], Awaitable[None]] | None = None,
         copy_history: bool = True,
         copied_files: dict[str, str] | None = None,
+        acting_user_id: str | None = None,
+        prepare_stops_source: bool = False,
     ) -> str:
         """
         Continue *source* in a fork on the same placement, superseding it.
@@ -7004,12 +7131,14 @@ def register_core_routes(
             source's items or files; *before_item_id* must then be ``None``.
         :param copied_files: Filled with each source file id and the id of
             the fork's copy.
+        :param prepare_stops_source: Allow an active source only when *prepare*
+            confirms its runner accepted a Stop before the fork is created.
         :returns: The fork's session id.
         :raises OmnigentError: When the caller does not own *source*, it is a
             sub-agent, a side chat or running a turn, or no runner or host can take the fork;
             ``WRONG_REPLICA`` when its runner is live on another replica.
         """
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         await _require_access_and_level(
             user_id, source.id, LEVEL_OWNER, permission_store, conversation_store
         )
@@ -7035,6 +7164,10 @@ def register_core_routes(
                 )
             if identity is None:
                 identity_id = None
+        if reason == "role_restart" and identity_id is None:
+            raise OmnigentError(
+                "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+            )
         if source.kind == "sub_agent":
             raise OmnigentError(
                 f"{command} is only available in a top-level session.",
@@ -7055,7 +7188,9 @@ def register_core_routes(
         # An input still reaching its runner counts as a running turn, whatever
         # status the session shows (a failed one can be recovering).
         status = _session_status_from_cache(source.id, source.live_status)
-        if status == "running" or _session_is_starting(source.id):
+        if _session_is_starting(source.id) or (
+            status == "running" and not (prepare is not None and prepare_stops_source)
+        ):
             raise OmnigentError(
                 f"Stop the current turn before running {command}.",
                 code=ErrorCode.INVALID_INPUT,
@@ -7108,6 +7243,7 @@ def register_core_routes(
                     "copy_history": copy_history,
                     "continue_source": True,
                     "continuation_identity_id": identity_id,
+                    "acting_user_id": acting_user_id,
                 }
                 if prepare is not None:
                     # Refuse before the source's live client is freed, so a clear
@@ -7144,6 +7280,13 @@ def register_core_routes(
                         **fork_options,
                     )
                     assert fork is not None
+                    if reason == "role_restart" and (
+                        fork.project_id != source.project_id
+                        or fork.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
+                    ):
+                        raise OmnigentError(
+                            "Role continuation lost its identity", code=ErrorCode.CONFLICT
+                        )
                     if identity_id is not None:
                         assert factory is not None
                         bound = await asyncio.to_thread(
@@ -7201,6 +7344,7 @@ def register_core_routes(
                                 # Copied history is context, even when its last item
                                 # looks like an interrupted turn to crash recovery.
                                 suppress_recovery_turn=True,
+                                acting_user_id=acting_user_id,
                             )
                         except Exception:
                             if runner_router.runner_is_online(source.runner_id):
@@ -7236,6 +7380,7 @@ def register_core_routes(
                                 source.id,
                                 UpdateSessionRequest(runner_id=""),
                                 include_usage=False,
+                                acting_user_id=acting_user_id,
                             )
                         except OmnigentError as exc:
                             # A source deleted meanwhile has nothing left to detach.
@@ -7244,6 +7389,37 @@ def register_core_routes(
                     if identity_id is not None:
                         assert factory is not None
                         await asyncio.to_thread(factory.finish_identity_session_start, fork.id)
+                        if reason == "role_restart":
+                            current_identity = await asyncio.to_thread(
+                                factory.identities.get_identity, source.project_id, identity_id
+                            )
+                            current_project = await asyncio.to_thread(
+                                factory.project, source.project_id, refresh_gate=False
+                            )
+                            successor = (
+                                await asyncio.to_thread(
+                                    factory.live_identity_session,
+                                    current_project,
+                                    current_identity,
+                                    read_only=True,
+                                )
+                                if current_project is not None and current_identity is not None
+                                else None
+                            )
+                            if (
+                                successor is None
+                                or successor.id != fork.id
+                                or (
+                                    host_bound
+                                    and (successor.host_id, successor.workspace)
+                                    != (source.host_id, source.workspace)
+                                )
+                                or (runner_bound and successor.runner_id != source.runner_id)
+                            ):
+                                raise OmnigentError(
+                                    "Role continuation is no longer active",
+                                    code=ErrorCode.CONFLICT,
+                                )
                 except Exception:
                     if identity_id is not None:
                         assert factory is not None
@@ -7325,6 +7501,70 @@ def register_core_routes(
         # so a cancellation never strands a half-made successor; meanwhile the
         # move guard refuses a retry.
         return await _finish_despite_cancellation(move(), name=f"continue-{source.id}")
+
+    async def replace_role_session(
+        request: Request,
+        source: Conversation,
+        user_id: str,
+        claim: Callable[[], Awaitable[bool]],
+        revalidate: Callable[[], Awaitable[Conversation]],
+        release: Callable[[], Awaitable[None]],
+    ) -> tuple[str, bool]:
+        """Stop a role session, continue it in a fork, then archive the source."""
+
+        async def stop_source() -> None:
+            stop = getattr(request.app.state, "role_session_stop", None)
+            if stop is None:
+                raise OmnigentError(
+                    "Restart isn't available without the in-process session lifecycle",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+            await stop(request, source.id, user_id)
+
+        async def replace() -> tuple[str, bool]:
+            claimed = False
+            try:
+                if not await claim():
+                    raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+                claimed = True
+                source = await revalidate()
+
+                async def stop_and_revalidate() -> None:
+                    await revalidate()
+                    await stop_source()
+                    await revalidate()
+
+                fork_id = await _continue_session_in_fork(
+                    request,
+                    source,
+                    before_item_id=None,
+                    command="restart",
+                    title=source.title or "",
+                    notice=supersession_notice_text,
+                    reason="role_restart",
+                    prepare=stop_and_revalidate,
+                    copy_history=True,
+                    acting_user_id=user_id,
+                    prepare_stops_source=True,
+                )
+                try:
+                    archived = await archive_session_for_person(request, user_id, source.id)
+                except Exception:
+                    archived = False
+                    _logger.warning(
+                        "Replacement role session is ready but its source was not archived",
+                        exc_info=True,
+                        extra={"session_id": source.id, "replacement_session_id": fork_id},
+                    )
+                return fork_id, archived
+            finally:
+                if claimed:
+                    await release()
+
+        return await _finish_despite_cancellation(replace(), name=f"replace-role-{source.id}")
+
+    if register_role_session_replace is not None:
+        register_role_session_replace(replace_role_session)
 
     async def clear_session_into_fresh_session(
         request: Request,

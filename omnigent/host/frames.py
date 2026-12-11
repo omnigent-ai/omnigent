@@ -401,6 +401,8 @@ class HostHelloFrame:
     :param workspace_token_key: Key the server signs direct-access tokens with
         (see :mod:`omnigent.host.workspace_tokens`). Sent with
         ``workspace_socket``; never logged.
+    :param process_age_ms: Age of the host process at its first hello, e.g.
+        ``850``. ``None`` on a reconnect, or from an older host.
     """
 
     version: str
@@ -418,6 +420,8 @@ class HostHelloFrame:
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
     recover_interrupted_sessions: bool = False
+    workspace_file_mentions: dict[str, bool] | None = None
+    process_age_ms: int | None = None
 
 
 @dataclass
@@ -2201,6 +2205,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "interactive_shells": frame.interactive_shells,
+                "workspace_file_mentions": frame.workspace_file_mentions,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
                 "capabilities": list(frame.capabilities),
@@ -2208,6 +2213,12 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
+                # Omitted when unset, as on the runner hello.
+                **(
+                    {"process_age_ms": frame.process_age_ms}
+                    if frame.process_age_ms is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -3717,6 +3728,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
             if msg.get("interactive_shells") is not None
             else None
         ),
+        workspace_file_mentions=optional_str_bool_map(msg, "workspace_file_mentions"),
         telemetry_opt_out=bool(msg.get("telemetry_opt_out", False)),
         installation_id=_optional_nullable_str(msg, "installation_id"),
         capabilities=_optional_str_list(msg, "capabilities"),
@@ -3724,6 +3736,8 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        # Diagnostic only: a malformed value must not refuse the host.
+        process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
     )
 
 

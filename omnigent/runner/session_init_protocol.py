@@ -96,6 +96,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The session's provenance from the server's ancestry walk. Left out by older
     # servers and by the builder; the runner reads its absence as "unknown".
     execution_source: str | None = None
+    # The revision the server stamps on this session's turns, for the spec this init
+    # loads. Left out by older servers; the runner then records none, as before.
+    agent_revision: str | None = None
 
     @field_validator("execution_source", mode="before")
     @classmethod
@@ -116,8 +119,12 @@ def build_runner_session_init_payload(
     recovery_prompt: str | None = None,
     require_recovery_admission: bool = False,
     smart_routing_available: bool | None = None,
+    agent_revision: str | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
+
+    :param agent_revision: The revision the session's turns carry, e.g. the
+        value of ``mcp_selection_revision``. ``None`` leaves the field out.
 
     :param smart_routing_available: The routing answer to stamp. ``None`` stamps
         this process's own answer: the builder runs on the server, the only
@@ -145,6 +152,7 @@ def build_runner_session_init_payload(
         accepts_inferred_status=True,
         accepts_input_only_failures=True,
         smart_routing_available=smart_routing_available,
+        agent_revision=agent_revision,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
@@ -170,7 +178,9 @@ def build_runner_session_init_payload(
         # exactly what it was before the field existed. with_session_instructions adds
         # the field when a provider is registered.
         SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
-            mode="json", exclude={"session_instructions", "execution_source"}
+            mode="json",
+            exclude={"session_instructions", "execution_source"}
+            | ({"agent_revision"} if agent_revision is None else set()),
         ),
     }
 

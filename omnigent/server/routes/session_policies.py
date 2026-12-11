@@ -170,14 +170,16 @@ def create_session_policies_router(
     """
     router = APIRouter()
 
-    def _require_session_exists(session_id: str) -> None:
+    # Store reads run in a worker so a slow database doesn't stall the event loop.
+
+    async def _require_session_exists(session_id: str) -> None:
         """Raise 404 if the session does not exist.
 
         :param session_id: The session to check, e.g.
             ``"conv_abc123"``.
         :raises OmnigentError: 404 if the session is not found.
         """
-        conv = conversation_store.get_conversation(session_id)
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise session_not_found()
 
@@ -207,7 +209,7 @@ def create_session_policies_router(
             await require_access(
                 user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
             )
-        _require_session_exists(session_id)
+        await _require_session_exists(session_id)
         if body.type == "python":
             await require_registered_policy_handler(body.handler, body.factory_params)
         policy_id = _generate_policy_id()
@@ -276,12 +278,12 @@ def create_session_policies_router(
             await require_access(
                 user_id, session_id, LEVEL_READ, permission_store, conversation_store
             )
-        _require_session_exists(session_id)
+        await _require_session_exists(session_id)
         # Admin (server-wide) policies from the --config YAML.
         admin_specs = get_caps().default_policies
         admin_data = [_spec_to_response(s, "admin") for s in admin_specs]
         # Session policies from the store.
-        session_policies = store.list_for_session(session_id)
+        session_policies = await asyncio.to_thread(store.list_for_session, session_id)
         session_data = [_entity_to_response(p) for p in session_policies]
         return {"object": "list", "data": admin_data + session_data}
 
@@ -310,7 +312,7 @@ def create_session_policies_router(
             await require_access(
                 user_id, session_id, LEVEL_READ, permission_store, conversation_store
             )
-        policy = store.get(policy_id, session_id)
+        policy = await asyncio.to_thread(store.get, policy_id, session_id)
         if policy is None:
             raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
         return _entity_to_response(policy)
@@ -348,7 +350,7 @@ def create_session_policies_router(
             )
         # Validate handler against the existing policy's type.
         if body.handler is not None:
-            existing = store.get(policy_id, session_id)
+            existing = await asyncio.to_thread(store.get, policy_id, session_id)
             if existing is None:
                 raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
             if existing.type == "url" and not body.handler.startswith("https://"):

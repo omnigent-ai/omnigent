@@ -1153,8 +1153,9 @@ ${SPACE_KIT_HELPERS}
     ]);
   }
 
+  // A session opens as itself: this space stays where it is instead of following it into its panel.
   function openSession(sessionId) {
-    client.navigation.openSession(sessionId, { display: 'panel' }).catch(function (error) {
+    client.navigation.openSession(sessionId, { display: 'page' }).catch(function (error) {
       notice('Could not open that session: ' + message(error), 'error');
     });
   }
@@ -1813,6 +1814,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load your work: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!radarLoaded && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var current = (snapshot.items || []).filter(function (doc) { return doc.id === 'current'; })[0] || null;
     var key = stamp(current ? [current] : []);
     if (radarLoaded && key === seen.radar) return;

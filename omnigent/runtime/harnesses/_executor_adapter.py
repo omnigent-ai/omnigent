@@ -40,6 +40,7 @@ from omnigent.inner.executor import (
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -1467,6 +1468,15 @@ class ExecutorAdapter(HarnessApp):
                     summary=event.summary,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
+                )
+            )
+        elif isinstance(event, ModelOptionsReported):
+            from omnigent.server.schemas import HarnessModelOptionsEvent, NativeModelOption
+
+            ctx.emit(
+                HarnessModelOptionsEvent(
+                    type="harness.model_options",
+                    models=[NativeModelOption.model_validate(row) for row in event.models],
                 )
             )
         elif isinstance(event, SubAgentStarted):

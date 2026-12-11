@@ -1481,11 +1481,13 @@ def _attach_session_info(
     because that endpoint intentionally reports other users' runners as
     offline, while attach must support cross-user co-drive on shared sessions.
     A missing/unreachable session yields all-empty facts and the caller fails
-    loud.
+    loud. A 429 is waited out first.
 
     :param base_url: Omnigent server base URL, e.g. ``"http://127.0.0.1:6767"``.
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
-    :returns: The session facts; ``runner_online=False`` on any failure.
+    :returns: The session facts; ``runner_online=False`` on any other failure.
+    :raises ServerRejectionError: If the server still rate limits the lookup once
+        the retry budget is spent, or the user is banned.
     """
     empty = _AttachSessionInfo(runner_online=False, agent_name=None, harness=None)
     try:
@@ -1493,10 +1495,14 @@ def _attach_session_info(
             f"{base_url}/v1/sessions/{conversation_id}",
             headers=_remote_headers(server_url=base_url, host_id=None),
             timeout=10.0,
+            wait_out_rate_limits=True,
         )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning("session probe failed for %s on %s: %s", conversation_id, base_url, exc)
         return empty
+    if (rejection := server_rejection(resp)) is not None:
+        # Empty facts would read as an offline host and send the user to reconnect it.
+        raise ServerRejectionError(rejection)
     if resp.status_code != 200:
         return empty
     try:

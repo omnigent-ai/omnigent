@@ -9,6 +9,7 @@ import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import type * as SetupApiModule from "./chromeBrowserSetupApi";
+import { PAGE_AWAY_GRACE_MS } from "./ChromeBrowserDrawTools";
 import {
   cancelChromeBrowserSetup,
   chromeBrowserMenuOptions,
@@ -210,6 +211,26 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** Paint a frame and give Draw the 2D context and stage box it needs; Draw's button. */
+async function drawOnFrame(): Promise<HTMLElement> {
+  await act(async () => socket().receive(frame(1, 1280, 800)));
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(
+    new Proxy({}, { get: () => vi.fn() }) as unknown as CanvasRenderingContext2D,
+  );
+  vi.spyOn(HTMLDivElement.prototype, "getBoundingClientRect").mockReturnValue({
+    left: 10,
+    top: 20,
+    width: 640,
+    height: 400,
+  } as DOMRect);
+  return screen.findByRole("button", { name: "Draw on the page" });
+}
+
+/** Open Draw on a freshly painted frame of the live page. */
+async function openDrawOnFrame(): Promise<void> {
+  fireEvent.click(await drawOnFrame());
+}
+
 describe("ChromeBrowserPane", () => {
   it("attaches to the session's stream and shows the page's address once live", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
@@ -260,10 +281,13 @@ describe("ChromeBrowserPane", () => {
     vi.stubGlobal("matchMedia", (query: string) => ({
       addEventListener: (_type: string, listener: () => void) =>
         densityListeners.set(query, listener),
-      removeEventListener: () => densityListeners.delete(query),
+      removeEventListener: (_type: string, listener: () => void) => {
+        // Only the listener that was added comes off, as with a real MediaQueryList.
+        if (densityListeners.get(query) === listener) densityListeners.delete(query);
+      },
     }));
     vi.stubGlobal("devicePixelRatio", 2);
-    render(<ChromeBrowserPane conversationId="conv_1" />);
+    const { unmount } = render(<ChromeBrowserPane conversationId="conv_1" />);
     act(() => resizeStage(800.4, 600));
     await goLive();
 
@@ -275,6 +299,8 @@ describe("ChromeBrowserPane", () => {
       { type: "resize", width: 800, height: 600, device_scale_factor: 1 },
     ]);
     expect([...densityListeners.keys()]).toEqual(["(resolution: 1dppx)"]);
+    unmount();
+    expect(densityListeners.size).toBe(0);
   });
 
   it("draws and acknowledges a frame only on the socket it came from", async () => {
@@ -416,6 +442,206 @@ describe("ChromeBrowserPane", () => {
       { type: "navigate", url: "https://example.org/docs" },
     ]);
     expect(socket().sentOfType("reload")).toHaveLength(1);
+  });
+
+  /** Live on a painted frame, with the 2D context and stage box Draw needs; its button. */
+  async function liveForDraw(readOnly = false) {
+    render(<ChromeBrowserPane conversationId="conv_1" readOnly={readOnly} />);
+    await goLive(readOnly);
+    return drawOnFrame();
+  }
+
+  const pressPage = (page: HTMLElement) =>
+    fireEvent.mouseDown(page, { clientX: 330, clientY: 220, button: 0, buttons: 1 });
+
+  it("sends no input to the page while Draw holds a still of it", async () => {
+    const draw = await liveForDraw();
+    await act(async () => {
+      socket().receiveJson({
+        ...STATE,
+        can_go_forward: true,
+        tabs: [...STATE.tabs, { id: "t2", title: "Docs", url: "https://docs.example.com/" }],
+      });
+    });
+
+    // A move queued for the next frame, then Draw opens (from the keyboard, say) before it runs.
+    let nextFrame: FrameRequestCallback | null = null;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      nextFrame = callback;
+      return 1;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    fireEvent.mouseMove(screen.getByRole("application"), { clientX: 330, clientY: 220 });
+    expect(nextFrame).not.toBeNull();
+
+    await act(async () => fireEvent.click(draw));
+    expect(screen.getByTestId("draw-layer")).toBeInTheDocument();
+    act(() => nextFrame?.(0));
+    const page = screen.getByRole("img", { name: "Chrome browser: Home" });
+    pressPage(page);
+    fireEvent.keyDown(page, { key: "a", code: "KeyA", keyCode: 65 });
+    fireEvent.wheel(page, { deltaY: 120 });
+    fireEvent.paste(page, { clipboardData: { getData: () => "pasted" } });
+    for (const name of ["Go back", "Go forward", "Reload"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    const address = screen.getByRole("textbox", { name: "Address bar" });
+    expect(address).toHaveAttribute("readonly");
+    fireEvent.keyDown(address, { key: "Enter" });
+    expect(socket().sentOfType("navigate")).toEqual([]);
+    expect(screen.getByRole("combobox", { name: "Browser tab" })).toBeDisabled();
+    expect(socket().sentOfType("mouse")).toEqual([]);
+    expect(socket().sentOfType("key")).toEqual([]);
+    expect(socket().sentOfType("text")).toEqual([]);
+    // Frames still arrive, are painted underneath the still, and are acknowledged.
+    drawImage.mockClear();
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D);
+    await act(async () => socket().receive(frame(2, 1280, 800)));
+    await waitFor(() => expect(drawnImages()).toHaveLength(1));
+    await waitFor(() =>
+      expect(socket().sentOfType("frame_ack")).toContainEqual({ type: "frame_ack", seq: 2 }),
+    );
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Close Draw" })));
+    pressPage(screen.getByRole("application"));
+    expect(socket().sentOfType("mouse")).toHaveLength(1);
+  });
+
+  it("closes Draw, saying so, when the page shown changes under the still", async () => {
+    const draw = await liveForDraw();
+    await act(async () => fireEvent.click(draw));
+    expect(screen.getByTestId("draw-layer")).toBeInTheDocument();
+
+    // An agent navigates the tab.
+    await act(async () => {
+      socket().receiveJson({ ...STATE, url: "https://example.org/elsewhere" });
+    });
+
+    expect(screen.queryByTestId("draw-layer")).toBeNull();
+    expect(screen.getByText("The page changed, so the tool closed.")).toBeInTheDocument();
+  });
+
+  it("lets go of a button and key held when Draw opens, and sends nothing when they're released", async () => {
+    const draw = await liveForDraw();
+    const page = screen.getByRole("application");
+    fireEvent.mouseDown(page, { clientX: 330, clientY: 220, button: 2, buttons: 2 });
+    fireEvent.keyDown(page, { key: "Shift", code: "ShiftLeft", keyCode: 16, shiftKey: true });
+
+    // Draw opens with the right button and Shift still down.
+    await act(async () => fireEvent.click(draw));
+    expect(socket().sentOfType("mouse")).toEqual([
+      expect.objectContaining({ event: "down", button: "right", buttons: 2 }),
+      expect.objectContaining({ event: "up", button: "right", buttons: 0 }),
+    ]);
+    expect(socket().sentOfType("key")).toEqual([
+      expect.objectContaining({ event: "down", key: "Shift" }),
+      expect.objectContaining({ event: "up", key: "Shift" }),
+    ]);
+
+    fireEvent.mouseUp(document.body, { clientX: 400, clientY: 300, button: 2, buttons: 0 });
+    fireEvent.keyUp(page, { key: "Shift", code: "ShiftLeft", keyCode: 16 });
+    fireEvent.blur(page);
+    expect(socket().sentOfType("mouse")).toHaveLength(2);
+    expect(socket().sentOfType("key")).toHaveLength(2);
+  });
+
+  it.each([
+    ["the in-app or system browser takes it", true],
+    ["nothing else can take it, so the tab offers it", false],
+  ])(
+    "opens a chat link elsewhere at once while Draw is open: %s",
+    async (_how, openedElsewhere) => {
+      openElsewhere.mockClear();
+      openElsewhere.mockReturnValue(openedElsewhere);
+      try {
+        const draw = await liveForDraw();
+        await act(async () => fireEvent.click(draw));
+        vi.useFakeTimers();
+        act(() => queueChromeBrowserLink("conv_1", "https://docs.example.com/"));
+
+        expect(openElsewhere.mock.calls).toEqual([["conv_1", "https://docs.example.com/"]]);
+        if (openedElsewhere) {
+          expect(screen.getByRole("status")).toHaveTextContent("opened in another browser");
+        } else {
+          expect(screen.getByRole("link", { name: "Open it in a new tab" })).toHaveAttribute(
+            "href",
+            "https://docs.example.com/",
+          );
+        }
+        // Nothing waits to replay it: not after the link's wait, nor when Draw closes.
+        act(() => {
+          vi.advanceTimersByTime(20_000);
+        });
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: "Close Draw" })));
+        expect(socket().sentOfType("navigate")).toEqual([]);
+        expect(openElsewhere).toHaveBeenCalledTimes(1);
+      } finally {
+        openElsewhere.mockReturnValue(true);
+      }
+    },
+  );
+
+  it("takes input again when Draw fails while open", async () => {
+    // The failure is expected: keep React's and jsdom's reports of it out of the output.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const quiet = (event: ErrorEvent) => event.preventDefault();
+    window.addEventListener("error", quiet);
+    const draw = await liveForDraw();
+    // The still is copied, then its canvas loses its context as Draw renders it.
+    const context = HTMLCanvasElement.prototype.getContext("2d");
+    let contexts = 0;
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(() => {
+      contexts += 1;
+      if (contexts > 1) throw new Error("The canvas lost its context.");
+      return context;
+    });
+    try {
+      await act(async () => fireEvent.click(draw));
+    } finally {
+      window.removeEventListener("error", quiet);
+    }
+
+    expect(contexts).toBeGreaterThan(1);
+    expect(screen.queryByRole("button", { name: "Draw on the page" })).toBeNull();
+    pressPage(screen.getByRole("application"));
+    expect(socket().sentOfType("mouse")).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      "a sign-in card covers the page",
+      async () => {
+        await showProfile({ status: "needs_setup" });
+        expect(screen.getByRole("button", { name: "Set up browser" })).toBeInTheDocument();
+      },
+    ],
+    ["the stream drops and doesn't come back soon", async () => act(() => socket().drop(1006))],
+  ])("closes Draw when %s", async (_how, pageGoes) => {
+    const draw = await liveForDraw();
+    await act(async () => fireEvent.click(draw));
+    vi.useFakeTimers();
+    await pageGoes();
+    expect(screen.getByTestId("draw-layer")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(PAGE_AWAY_GRACE_MS);
+    });
+    expect(screen.queryByTestId("draw-layer")).toBeNull();
+  });
+
+  it("keeps a 2x frame's own pixels in Draw's still", async () => {
+    // A HiDPI frame: the page's 1280x800 CSS pixels, painted at twice the density.
+    vi.mocked(createImageBitmap).mockResolvedValue({
+      width: 2560,
+      height: 1600,
+      close: vi.fn(),
+    } as unknown as ImageBitmap);
+    const draw = await liveForDraw();
+    await act(async () => fireEvent.click(draw));
+
+    const still = screen.getByTestId("frame-still") as HTMLCanvasElement;
+    expect([still.width, still.height]).toEqual([2560, 1600]);
   });
 
   it("lets a view-only viewer watch without sending input", async () => {
@@ -941,13 +1167,23 @@ describe("ChromeBrowserPane", () => {
   it.each([
     [
       "follows a link on the page",
-      () => fireEvent.mouseDown(screen.getByRole("application"), { button: 0, buttons: 1 }),
+      async () => {
+        fireEvent.mouseDown(screen.getByRole("application"), { button: 0, buttons: 1 });
+      },
       [],
     ],
     [
       "opens a chat link in this tab",
-      () => queueChromeBrowserLink("conv_1", "https://news.example.com/"),
+      async () => act(() => queueChromeBrowserLink("conv_1", "https://news.example.com/")),
       [{ type: "navigate", url: "https://news.example.com/" }],
+    ],
+    [
+      "opens Draw",
+      async () => {
+        await openDrawOnFrame();
+        expect(screen.getByTestId("draw-layer")).toBeInTheDocument();
+      },
+      [],
     ],
   ])(
     "keeps the page when the user %s while setup's result is on its way",
@@ -975,9 +1211,7 @@ describe("ChromeBrowserPane", () => {
       await showProfile({ status: "ready" });
 
       // The card is gone, so the user moves on before the host answers.
-      act(() => {
-        moveOn();
-      });
+      await moveOn();
       await act(async () => {
         answerCompletion({ status: "idle", setupCompletedAt: "2026-12-03T10:00:00+00:00" });
       });
@@ -1604,6 +1838,31 @@ describe("ChromeBrowserPane", () => {
     await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
     return screen.findByRole("dialog", { name: "Add sign-ins" });
   }
+
+  it("closes Draw when a copy of sign-ins covers the page", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_ONLY);
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    vi.mocked(copySignIns).mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await openDrawOnFrame();
+    expect(screen.getByTestId("draw-layer")).toBeInTheDocument();
+
+    const dialog = await openAddSignIns(user);
+    await within(dialog).findByText("example.com");
+    vi.useFakeTimers();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Copy from my Chrome" }));
+    });
+
+    expect(screen.getByRole("region", { name: "Copying cookies" })).toBeInTheDocument();
+    expect(screen.getByTestId("draw-layer")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(PAGE_AWAY_GRACE_MS);
+    });
+    expect(screen.queryByTestId("draw-layer")).toBeNull();
+  });
 
   it("offers Copy from my Chrome first and recommended in Add sign-ins…", async () => {
     vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);

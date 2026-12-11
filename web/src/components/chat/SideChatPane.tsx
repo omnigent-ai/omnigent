@@ -109,7 +109,7 @@ import { useSkills } from "@/hooks/useSkills";
 import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { useFileMentionHarnesses } from "@/lib/agentLabels";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import {
   nativeShellHarness,
@@ -141,7 +141,6 @@ import {
 import {
   composerInlineMentions,
   detectMentionAt,
-  harnessSupportsFileMentions,
   mergeTaggedDrafts,
   presentTaggedMentions,
   recallFileMentions,
@@ -1264,7 +1263,6 @@ function SideChatComposer({
   useDismissOnEscape(commandNotice !== null, () => setCommandNotice(null));
   // A grid cell's "@" picker: the full-screen composer's menu over the cell's session.
   // Side chats never open it, so their listing queries stay off.
-  const fileMentionHarnesses = useFileMentionHarnesses(gridCell);
   const [typedMention, setTypedMention] = useState<MentionState | null>(null);
   // A send or an edit can change the text under an open "@", which then closes its menu.
   const mention =
@@ -1273,8 +1271,7 @@ function SideChatComposer({
       ? typedMention
       : null;
   const { children: cellChildren } = useChildSessions(gridCell ? childId : null);
-  const fileMentionsEnabled =
-    gridCell && harnessSupportsFileMentions(harness, fileMentionHarnesses);
+  const fileMentionsEnabled = useSessionFileMentions(childId, harness, session?.hostId, gridCell);
   // A cell's root listing waits on the workspace environment, as the all-files query does.
   const environment = useWorkspaceEnvironment(gridCell ? childId : undefined, {
     enabled: fileMentionsEnabled,

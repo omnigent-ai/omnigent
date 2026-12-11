@@ -50,6 +50,7 @@ class Feature(StrEnum):
     AUTOMATIONS_V2 = "automations_v2"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
+    AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_POLICIES = "automation_policies"
@@ -90,6 +91,7 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -248,6 +250,20 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.27.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_DEFERRED_STARTS,
+        description=(
+            "Defer an automation run whose runner a rate limit kept from connecting while "
+            "its host reported it alive: it starts again after a growing, jittered wait, "
+            "for up to 30 minutes, with or without retries. Safe beside older database "
+            "schedulers: one that claims a deferred run cancels it past max_retries or "
+            "starts it at once, as it does any retry, and never runs it twice"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATION_OVERLAP_MODE,
@@ -652,6 +668,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMPARISON_PATCH_DIFFS,
+        description=(
+            "Show the Changes review's diffs from the host's patch of the comparison, "
+            "reading whole files only to expand them"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
+        default_enabled=True,
     ),
 )
 

@@ -42,11 +42,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
-from omnigent.stores.automatic_updates import (
-    EXPIRED_AUTOMATIC_LABEL,
-    parse_automatic_expiry,
-    record_expired_automatic,
-)
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
@@ -207,6 +203,8 @@ class StartupInputContext:
     user_id: str | None
     input_id: str
     submitted: bool = False
+    #: The input row's created_at, so claims can address it by its full primary key.
+    input_created_at: int | None = None
     factory_level_cap: int | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
@@ -263,6 +261,7 @@ class StartupInputContext:
             self.input_id,
             expected="in_progress",
             status="incomplete",
+            created_at=self.input_created_at,
         )
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
@@ -304,6 +303,7 @@ class StartupInputContext:
             self.input_id,
             expected="incomplete",
             status="in_progress",
+            created_at=self.input_created_at,
         )
 
 
@@ -673,6 +673,7 @@ class ManagedStartupInputs:
                     saved[0].id,
                     expected="in_progress",
                     status="failed",
+                    created_at=saved[0].created_at,
                 ):
                     withdrawn = settled == STARTUP_WITHDRAWN
                     await self._report_failure(
@@ -737,6 +738,7 @@ class ManagedStartupInputs:
                         item.id,
                         expected="in_progress",
                         status="failed",
+                        created_at=item.created_at,
                     )
         reason = await reason() if callable(reason) else reason
         if undelivered:
@@ -779,6 +781,7 @@ class ManagedStartupInputs:
                     item.id,
                     expected="in_progress",
                     status="failed",
+                    created_at=item.created_at,
                 )
         if undelivered:
             await self._report_failure(
@@ -817,6 +820,7 @@ class ManagedStartupInputs:
                 item.id,
                 expected="in_progress",
                 status=None,
+                created_at=item.created_at,
             ):
                 return
             count += 1
@@ -1362,6 +1366,7 @@ class ManagedStartupInputs:
                 item.created_by,
                 item.id,
                 factory_level_cap=options.factory_level_cap if options else None,
+                input_created_at=item.created_at,
             )
             event = SessionEventInput(
                 type=item.type,
@@ -1458,6 +1463,7 @@ class ManagedStartupInputs:
                     item.id,
                     expected="in_progress",
                     status="failed",
+                    created_at=item.created_at,
                 )
             uncertain = bool(context and context.submitted)
             await self._report_failure(
@@ -1511,27 +1517,19 @@ class ManagedStartupInputs:
         """Count an allowlisted input only after winning its pre-submission drop."""
         if automatic_kind(item, session_id) not in EXPIRABLE_AUTOMATIC_KINDS:
             return False
+        counting = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
+        # A failed count rolls the drop back and raises, so the input stays pending.
         dropped = await asyncio.to_thread(
             self.conversations.transition_pending_input,
             session_id,
             item.id,
             expected="in_progress",
             status=None,
+            expired_since=item.created_at if counting else None,
+            created_at=item.created_at,
         )
         if dropped:
             pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
-            if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
-                return dropped
-            try:
-                await asyncio.to_thread(
-                    record_expired_automatic,
-                    self.conversations,
-                    session_id,
-                    trigger=item.id,
-                    since=item.created_at,
-                )
-            except Exception:
-                _logger.exception("Unable to count a dropped input for session %s", session_id)
         return dropped
 
     async def _catch_up(self, app: Any, session_id: str) -> None:
@@ -1698,6 +1696,7 @@ class ManagedStartupInputs:
                     item.id,
                     expected="failed",
                     status="in_progress",
+                    created_at=item.created_at,
                 )
         return changed
 

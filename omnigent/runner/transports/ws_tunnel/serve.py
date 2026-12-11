@@ -1423,6 +1423,10 @@ async def _serve_tunnel_once(
         downtime_s = (
             None if disconnected_monotonic is None else time.monotonic() - disconnected_monotonic
         )
+        from omnigent.inner._proc import process_age_ms
+
+        # Spawn-to-connected time of a fresh runner (fork or exec included).
+        first_connect_age_ms = None if reconnect else process_age_ms()
         await _send_hello(
             send_text,
             runner_version,
@@ -1430,14 +1434,13 @@ async def _serve_tunnel_once(
             direct_attach_token=direct_attach_token,
             connection_id=connection_id,
             event_dispatcher=event_dispatcher,
+            process_age_ms=first_connect_age_ms,
         )
         if event_dispatcher is not None:
             event_dispatcher.connected(send_text)
         # Recovery can await work sent through this tunnel, including when
         # events use HTTP. Keep receiving requests and pings while it runs.
         reconnect_task = asyncio.ensure_future(on_ready()) if on_ready is not None else None
-        from omnigent.inner._proc import process_age_ms
-
         _logger.info(
             "runner %s connected to %s",
             runner_id,
@@ -1451,8 +1454,7 @@ async def _serve_tunnel_once(
                 reconnect=reconnect,
                 attempt=attempt,
                 downtime_s=_round_seconds(downtime_s),
-                # Spawn-to-connected time of a fresh runner (fork or exec included).
-                process_age_ms=None if reconnect else process_age_ms(),
+                process_age_ms=first_connect_age_ms,
                 pid=os.getpid(),
                 **diagnostics.snapshot(),
             ),
@@ -1691,6 +1693,7 @@ async def _send_hello(
     direct_attach_token: str | None = None,
     connection_id: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    process_age_ms: int | None = None,
 ) -> None:
     """Send the runner's opening hello frame.
 
@@ -1705,6 +1708,8 @@ async def _send_hello(
         travels only alongside *direct_attach_port*.
     :param connection_id: Runner-minted id for this connection attempt,
         echoed on both ends' debug-log rows.
+    :param process_age_ms: This process's age on its first connection, e.g.
+        ``850``; ``None`` on a reconnect.
     :returns: None.
     """
     # Signal host-side telemetry opt-out to the server so it can honour
@@ -1744,6 +1749,7 @@ async def _send_hello(
                 direct_attach_port=direct_attach_port,
                 direct_attach_token=direct_attach_token,
                 connection_id=connection_id,
+                process_age_ms=process_age_ms,
                 harnesses=[
                     "claude-native",
                     "claude-sdk",

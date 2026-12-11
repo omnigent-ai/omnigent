@@ -190,6 +190,7 @@ from omnigent.server.routes._sessions.common import (
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
+    _RUN_IN_BACKGROUND_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
@@ -1140,12 +1141,16 @@ def register_events_routes(
         [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
     ]
     | None = None,
+    register_role_session_stop: Callable[[Callable[[Request, str, str], Awaitable[None]]], None]
+    | None = None,
 ) -> None:
     """Register the events, stream, and delete routes on router.
 
     :param clear_session_into_fresh_session: Continues a claude-sdk session in
         a fresh session on ``/clear`` and returns its id; ``None`` leaves
         claude-sdk ``/clear`` unsupported.
+    :param register_role_session_stop: Receives the ordinary owner Stop lifecycle
+        for in-process Factory role replacement.
     """
 
     event_router = APIRouter(route_class=_SessionEventBodyLimitRoute)
@@ -1186,9 +1191,10 @@ def register_events_routes(
         *,
         external_transcript: bool = False,
         label_keys: tuple[str, ...] | None = None,
+        acting_user_id: str | None = None,
     ) -> tuple[str | None, Any]:
         """Authorize event writes, reserving transcripts for owners and bound runners."""
-        user_id = (
+        user_id = acting_user_id or (
             request.user_id
             if isinstance(request, (_RunnerEventContext, StartupInputContext))
             else _get_user_id(request, auth_provider)
@@ -1546,6 +1552,8 @@ def register_events_routes(
         scope_checked: bool = False,
         manager_alias: bool = False,
         delta_authorization: tuple[str | None, Any] | None = None,
+        acting_user_id: str | None = None,
+        require_confirmed_stop: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1615,6 +1623,9 @@ def register_events_routes(
           the normal message-dispatch relaunch path.
         - ``"retry_session"`` reconnects or relaunches the existing runner
           and retries a failed saved startup input, if one is present.
+        - ``"run_in_background"`` asks the bound runner to move the
+          session's running tasks to the background (claude-native types
+          Ctrl+B into its pane); other harnesses answer 204 and get a 400.
         - ``"message"`` on an ``omnigent claude`` terminal session
           is forwarded to the bound runner for tmux injection only;
           the accepted prompt is persisted later when Claude records
@@ -1658,6 +1669,7 @@ def register_events_routes(
                     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
                 ),
                 label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
+                acting_user_id=acting_user_id,
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
@@ -1899,6 +1911,7 @@ def register_events_routes(
             _SLASH_COMMAND_TYPE,
             _STOP_SESSION_TYPE,
             _RETRY_SESSION_TYPE,
+            _RUN_IN_BACKGROUND_TYPE,
             _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             _EXTERNAL_CONVERSATION_ITEM_TYPE,
             _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
@@ -2559,7 +2572,17 @@ def register_events_routes(
             if not stop_delivered:
                 # No runner resolved: nothing else lifts the fence (same as interrupt).
                 _interrupt_fenced_sessions.discard(session_id)
+            stop_confirmed = stop_delivered
             stop_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if (
+                require_confirmed_stop
+                and stop_conv is not None
+                and stop_conv.runner_id not in (None, conv.runner_id)
+            ):
+                raise OmnigentError(
+                    "The session's runner changed while stopping; no replacement was created.",
+                    code=ErrorCode.CONFLICT,
+                )
             owns_runner = stop_conv is not None and await _owns_host_runner(
                 stop_conv, conversation_store
             )
@@ -2606,6 +2629,7 @@ def register_events_routes(
                         request.app.state, "host_session_recoverer", None
                     ),
                 )
+                stop_confirmed = stop_delivered or host_stopped
                 if not host_stopped:
                     host_conn = (
                         stop_host_registry.get(stop_conv.host_id)
@@ -2624,6 +2648,12 @@ def register_events_routes(
                             "Couldn't confirm the session's runner stopped. Please try again.",
                             code=ErrorCode.RUNNER_UNAVAILABLE,
                         )
+                    stop_confirmed = stop_delivered or runner_status == "dead"
+            if require_confirmed_stop and conv.runner_id is not None and not stop_confirmed:
+                raise OmnigentError(
+                    "Couldn't confirm the session's runner stopped; no replacement was created.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
             if not stop_delivered:
                 # False-success backstop. The stop reached NO live runner
                 # (``_stop_session_via_runner`` returned False, so there was
@@ -2915,6 +2945,35 @@ def register_events_routes(
             raise OmnigentError(
                 "/clear is not available for this session type.",
                 code=ErrorCode.INVALID_INPUT,
+            )
+        if body.type == _RUN_IN_BACKGROUND_TYPE:
+            # The runner types the harness's own background key into its pane.
+            # A sleeping runner has nothing running, so this never wakes one.
+            background_result = await _forward_session_change_to_runner(
+                session_id,
+                runner_router,
+                {"type": _RUN_IN_BACKGROUND_TYPE},
+            )
+            if background_result is None:
+                # Unreachable here may mean live on another replica.
+                await _raise_if_runner_on_another_replica(
+                    conv, request.app.state, conversation_store
+                )
+                raise OmnigentError(
+                    "Couldn't reach this session's runner to move its task to the background.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+            if background_result.status_code == 200:
+                return {"queued": False}
+            if background_result.status_code == 204:
+                raise OmnigentError(
+                    "Running a task in the background is not available for this session.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            raise OmnigentError(
+                "Couldn't move the task to the background: "
+                f"runner returned {background_result.status_code}",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
             )
         if body.type == "compaction":
             import uuid as _uuid
@@ -4537,6 +4596,19 @@ def register_events_routes(
 
     if register_startup_dispatch is not None:
         register_startup_dispatch(_post_event_impl)
+
+    if register_role_session_stop is not None:
+
+        async def stop_role_session(request: Request, session_id: str, user_id: str) -> None:
+            await _post_event_impl(
+                request,
+                session_id,
+                SessionEventInput(type=_STOP_SESSION_TYPE, data={}),
+                acting_user_id=user_id,
+                require_confirmed_stop=True,
+            )
+
+        register_role_session_stop(stop_role_session)
 
     # ── GET /sessions/{session_id}/stream ────────────────────────
 

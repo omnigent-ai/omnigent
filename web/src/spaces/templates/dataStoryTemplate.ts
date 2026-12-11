@@ -787,8 +787,9 @@ ${SPACE_KIT_HELPERS}
     var empty = ready && !value && !found && !(build.open || build.undelivered);
     $('empty').hidden = !empty;
     $('content').hidden = !value;
-    // A built story is the whole page; the guide is for choosing and making one.
-    $('guide').hidden = Boolean(value) && !value.example;
+    // A built story is the whole page; the guide is for choosing and making one, so it waits for the
+    // records to say there is no story yet.
+    $('guide').hidden = !ready || (Boolean(value) && !value.example);
     $('guide').open = $('guide').open || empty;
     renderHeader(value, refresh);
     renderFindStatus(found, find, empty, build);
@@ -842,8 +843,9 @@ ${SPACE_KIT_HELPERS}
     $('empty-custom-go').disabled = !canAct || buildBusy;
     // Once a story is built the page is that story: another story is a new space.
     var built = Boolean(story() && !story().example);
-    $('find').hidden = !canAct || !found || built;
-    $('window-label').hidden = !canAct || built;
+    var unread = !(loaded.ideas && loaded.story);
+    $('find').hidden = !canAct || !found || built || unread;
+    $('window-label').hidden = !canAct || built || unread;
     var line = find.text ? find.text + (find.working && find.since ? ' ' + elapsed(find.since) + ' · usually 1 to 3 minutes' : '') : '';
     $('empty-run').textContent = empty ? line : '';
     $('progress').hidden = !(empty && find.working);
@@ -943,7 +945,8 @@ ${SPACE_KIT_HELPERS}
   function renderIdeas(found, value, build) {
     var box = $('ideas');
     var wasHidden = box.hidden;
-    box.hidden = !found || Boolean(value && !value.example);
+    // Until the story record is read, the ideas may belong to a story already built.
+    box.hidden = !(loaded.ideas && loaded.story) || !found || Boolean(value && !value.example);
     if (box.hidden) return;
     if (wasHidden) box.open = !value;
     var list = ideaList();
@@ -1033,6 +1036,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load the story: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!loaded[name] && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var key = stamp(snapshot.items);
     if (loaded[name] && key === seen[name]) return;
     seen[name] = key;
@@ -1154,7 +1159,7 @@ const KIT_BODY = `
       <div class="meta" id="meta" hidden></div>
     </div>
     <div class="toolbar">
-      <label class="window" id="window-label">Look back
+      <label class="window" id="window-label" hidden>Look back
         <select id="window" aria-label="Days of sessions to read">
           <option value="3">3 days</option>
           <option value="7" selected>7 days</option>
@@ -1227,7 +1232,7 @@ const KIT_BODY = `
   </section>
 
   <section>
-    <details id="guide" class="guide">
+    <details id="guide" class="guide" hidden>
       <summary>How this works, and how to make it yours</summary>
       <div class="guide-grid">
         <div>
