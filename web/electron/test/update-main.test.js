@@ -1796,6 +1796,19 @@ describe("auto-update main-process wiring", () => {
     assert.equal(packaged.api.updater.getStatus().currentVersion, "0.3.0");
   });
 
+  it("requests uncompressed downloads so download-progress has a total", (t) => {
+    const harness = loadMainHarness({ settings: { update_mode: "manual" } });
+    t.after(harness.cleanup);
+    harness.autoUpdater.requestHeaders = { authorization: "token" };
+
+    harness.api.updater.init();
+
+    assert.deepEqual(plain(harness.autoUpdater.requestHeaders), {
+      authorization: "token",
+      "Accept-Encoding": "identity",
+    });
+  });
+
   it("supports forceDevUpdateConfig and broadcasts updater events", (t) => {
     const harness = loadMainHarness({
       forceDevUpdateConfig: true,

@@ -244,6 +244,10 @@ function createDesktopUpdater({
     if (forceDevUpdateConfig) {
       autoUpdater.forceDevUpdateConfig = true;
     }
+    // Ask the feed for uncompressed files. Otherwise its CDN compresses the
+    // installer on the fly and drops Content-Length, and electron-updater
+    // only emits download-progress when Content-Length is present.
+    autoUpdater.requestHeaders = { ...autoUpdater.requestHeaders, "Accept-Encoding": "identity" };
     autoUpdater.on("checking-for-update", () => {
       if (
         currentUpdateStatus.state !== "downloading" &&
