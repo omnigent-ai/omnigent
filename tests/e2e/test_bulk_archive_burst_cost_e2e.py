@@ -26,9 +26,14 @@ Server CPU per archive / per control GET (``/proc`` of the server process) is re
 alongside, not asserted. The budgets were set from calibration runs before the proof runs
 and are not retuned per run.
 
+The latency budget runs only in the latency lane (``OMNIGENT_LATENCY_BUDGETS=1``), since wall
+time on a shared runner isn't a stable measure. Outside it, one untimed batch still checks every
+response at 8 in flight, and the SQL budgets, which don't depend on the machine, always run.
+
 No turn runs, so no LLM credentials are needed::
 
-    .venv/bin/python -m pytest tests/e2e/test_bulk_archive_burst_cost_e2e.py -v
+    OMNIGENT_LATENCY_BUDGETS=1 .venv/bin/python -m pytest \\
+        tests/e2e/test_bulk_archive_burst_cost_e2e.py -v
 """
 
 from __future__ import annotations
@@ -59,6 +64,7 @@ HEALTH_PER_BURST = 400
 WARMUP_BATCHES = 2
 BATCHES = 10
 SETTLE_S = 0.3
+_LATENCY_LANE = os.environ.get("OMNIGENT_LATENCY_BUDGETS") == "1"
 ARCHIVE_QUERY = {"include_usage": "false"}
 OPEN_QUERY = {"include_items": "false", "include_usage": "false"}
 SERVER_ENV = {
@@ -172,7 +178,8 @@ def _measure_batches(base_url: str, client: httpx.Client) -> list[dict[str, Any]
         for session_id in warm:  # warm the process on sessions the batches don't use
             bursts.run(_archive_requests([session_id], True))
             bursts.run(_archive_requests([session_id], False))
-        for batch in range(-WARMUP_BATCHES, BATCHES):
+        warmup, timed = (WARMUP_BATCHES, BATCHES) if _LATENCY_LANE else (0, 1)
+        for batch in range(-warmup, timed):
             # Alternate the order so drift and leftover work land on each burst alike.
             order = (
                 ("archive", "control", "health")
@@ -221,6 +228,10 @@ def _archive_sql(tmp_path: Path) -> tuple[float, float]:
             database = [span for span in spans if "db.system" in span["attributes"]]
             connections.append(sum(1 for span in database if span["name"] == "connect"))
             statements.append(len(database) - connections[-1])
+            # A trace without database spans would pass the budgets with nothing measured.
+            assert statements[-1] > 0 and connections[-1] > 0, (
+                f"archive trace has no database spans ({len(spans)} spans)"
+            )
             restored = client.patch(
                 f"/v1/sessions/{session_id}", json={"archived": False}, params=ARCHIVE_QUERY
             )
@@ -258,9 +269,10 @@ def test_bulk_archive_costs_about_what_opening_as_many_sessions_costs(
     for name, value in measured.items():
         record_property(name, value)
     print(f"bulk archive burst cost: {measured}")
-    assert latency_ratio <= ARCHIVE_TO_OPEN_LATENCY_BUDGET, (
-        f"an archive took {latency_ratio:.2f}x the wall time of opening a session in the same "
-        f"bursts (budget {ARCHIVE_TO_OPEN_LATENCY_BUDGET}); {measured}"
-    )
+    if _LATENCY_LANE:
+        assert latency_ratio <= ARCHIVE_TO_OPEN_LATENCY_BUDGET, (
+            f"an archive took {latency_ratio:.2f}x the wall time of opening a session in the same "
+            f"bursts (budget {ARCHIVE_TO_OPEN_LATENCY_BUDGET}); {measured}"
+        )
     assert statements <= SQL_STATEMENTS_PER_ARCHIVE_BUDGET, measured
     assert connections <= SQL_CONNECTIONS_PER_ARCHIVE_BUDGET, measured
