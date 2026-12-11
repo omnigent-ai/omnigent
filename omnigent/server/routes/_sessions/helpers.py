@@ -101,6 +101,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
     created_session_launch_args,
     inherited_permission_mode,
+    without_codex_permission_args,
 )
 from omnigent.native.session_todos import validate_session_todos
 from omnigent.policies.types import EvaluationContext
@@ -3368,43 +3369,7 @@ def _merge_codex_permission_launch_args(
     permission_args: Sequence[str],
 ) -> list[str]:
     """Replace Codex permission arguments while preserving other launch args."""
-    config_keys = {
-        "approval_policy",
-        "approvals_reviewer",
-        "default_permissions",
-        "sandbox_mode",
-    }
-    value_options = {"--ask-for-approval", "-a", "--sandbox", "-s"}
-    merged: list[str] = []
-    args = list(existing_args or ())
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--dangerously-bypass-approvals-and-sandbox":
-            index += 1
-            continue
-        if arg in value_options:
-            index += 2
-            continue
-        if arg.startswith(("--ask-for-approval=", "-a=", "--sandbox=", "-s=")):
-            index += 1
-            continue
-        if arg in {"--config", "-c"} and index + 1 < len(args):
-            key = args[index + 1].partition("=")[0].strip()
-            if key in config_keys:
-                index += 2
-                continue
-            merged.extend(args[index : index + 2])
-            index += 2
-            continue
-        if arg.startswith(("--config=", "-c=")):
-            key = arg.split("=", 1)[1].partition("=")[0].strip()
-            if key in config_keys:
-                index += 1
-                continue
-        merged.append(arg)
-        index += 1
-    return [*merged, *permission_args]
+    return [*without_codex_permission_args(existing_args), *permission_args]
 
 
 def _strip_claude_permission_launch_arg(args: list[str]) -> tuple[list[str], bool]:

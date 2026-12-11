@@ -10,6 +10,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_MODE_CONCEPTS,
     created_session_launch_args,
     inherited_permission_mode,
+    without_codex_permission_args,
 )
 
 _GATED = [
@@ -99,3 +100,36 @@ def test_a_mode_that_skips_approval_is_not_inherited(
     harness: str, mode: str, child_harness: str
 ) -> None:
     assert inherited_permission_mode(harness, mode, child_harness) is None
+
+
+@pytest.mark.parametrize("mode", list(PERMISSION_LAUNCH_ARGS["codex-native"]))
+def test_every_codex_mode_preset_is_dropped(mode: str) -> None:
+    preset = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
+    assert without_codex_permission_args([*preset, "--verbose"]) == ["--verbose"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--sandbox=read-only", "-a=never", "--model", "opus"], ["--model", "opus"]),
+        (["-s", "read-only", "-a", "never"], []),
+        (["--dangerously-bypass-approvals-and-sandbox"], []),
+        (["--config=approval_policy=never", "-c", "sandbox_mode=read-only"], []),
+        (["-c", "model=gpt-5", "--config=model_reasoning_effort=high"], None),
+        (["-c", "--verbose"], None),
+        (["-c"], None),
+        (None, []),
+    ],
+    ids=[
+        "joined-forms",
+        "short-forms",
+        "bypass-flag",
+        "permission-config-keys",
+        "other-config-keys-kept",
+        "claude-continue-flag-kept",
+        "trailing-config-flag-kept",
+        "none",
+    ],
+)
+def test_without_codex_permission_args(args: list[str] | None, expected: list[str] | None) -> None:
+    assert without_codex_permission_args(args) == (args if expected is None else expected)
