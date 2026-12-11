@@ -68,10 +68,11 @@ def _fake_chrome_command(_binary: str, **kwargs: Any) -> Sequence[str]:
     return [sys.executable, str(_FAKE_CHROME), *chrome_command("chrome", **kwargs)[1:]]
 
 
-def _new_host(data_dir: Path) -> ChromeBrowserHost:
+def _new_host(data_dir: Path, *, binary: str | None = "chrome") -> ChromeBrowserHost:
+    """A host Chrome that runs the fake; ``binary=None`` finds one, as a real host does."""
     return ChromeBrowserHost(
         data_dir,
-        binary="chrome",
+        binary=binary,
         command_builder=_fake_chrome_command,
         backoff_s=(0.05,),
         startup_timeout_s=15,

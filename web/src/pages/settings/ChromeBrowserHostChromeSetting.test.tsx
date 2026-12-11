@@ -94,7 +94,8 @@ async function reconnectHost(table: ReturnType<typeof settingsRouteTable>, clien
 
 beforeEach(() => {
   vi.spyOn(hostChromeApi, "getHostChrome");
-  vi.mocked(nextReconnectDelay).mockClear();
+  // Reset, not just cleared: a test that overrides the delay mustn't leak it into the next.
+  vi.mocked(nextReconnectDelay).mockReset();
 });
 
 afterEach(() => {
