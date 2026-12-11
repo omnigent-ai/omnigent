@@ -2013,6 +2013,8 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "harness": harness,
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
+                # The server's live host-Chrome answer (off here).
+                "chrome_browser_agent_tools": False,
                 "pending_id": message_body["pending_id"],
                 "delivery_attempt_id": forwarded_event["delivery_attempt_id"],
                 "input_enqueued_at_ms": forwarded_event["input_enqueued_at_ms"],
@@ -3333,3 +3335,61 @@ async def test_child_sessions_descendants_breaks_timestamp_ties_like_a_walk(
     kept = _limit_children_per_parent(body["data"], session["id"], 1)
     walked = await _walk_levels(client, session["id"], 3, limit=1)
     assert [(row["id"], row["parent_id"]) for row in kept] == walked
+
+
+# ── Empty pagination cursors ─────────────────────────────
+
+
+@pytest.mark.parametrize("empty_cursor", ["after", "before"])
+async def test_child_sessions_empty_cursor_behaves_like_omitted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    empty_cursor: str,
+) -> None:
+    """``?after=`` / ``?before=`` (empty string) is the same as omitting the cursor.
+
+    Clients that build query strings from an unset cursor send an empty
+    value. That must not reach the store as a malformed session id.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param empty_cursor: Which cursor parameter to send empty.
+    """
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    for suffix in ("a", "b", "c"):
+        _seed_child(
+            conv_store=conv_store,
+            parent_id=session["id"],
+            title=f"researcher:{suffix}",
+            agent_id=session["agent_id"],
+        )
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    omitted = await client.get(url, params={"limit": 2})
+    with_empty = await client.get(url, params={"limit": 2, empty_cursor: ""})
+
+    assert with_empty.status_code == 200, with_empty.text
+    assert with_empty.json()["data"] == omitted.json()["data"]
+    assert len(with_empty.json()["data"]) == 2
+    assert with_empty.json()["has_more"] is True
+
+
+async def test_child_sessions_empty_cursor_with_descendants_behaves_like_omitted(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An empty ``after`` on the ``descendants`` walk starts from the first page.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    """
+    session = await _create_parent_session(client)
+    _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])
+    url = f"/v1/sessions/{session['id']}/child_sessions"
+
+    omitted = await client.get(url, params={"descendants": "true"})
+    with_empty = await client.get(url, params={"descendants": "true", "after": ""})
+
+    assert with_empty.status_code == 200, with_empty.text
+    assert with_empty.json()["data"] == omitted.json()["data"]

@@ -113,9 +113,11 @@ export const CHROME_BROWSER_HOST_CHROME_ENTRY = settingsEntry({
   description:
     "The host runs its own headless Chrome, with its own sign-ins, for its sessions' Chrome browser tab. It starts or stops right away and stays that way when the host restarts. Turning it off reaches every session at once; a session already running when it's turned on gets it the next time it starts. Only the host's owner can change it.",
   keywords: ["chrome", "browser", "host", "machine", "headless", "turn on", "enable", "start"],
-  parts: { machine: "Machine" },
+  parts: { machine: "Machine", retry: "Try reading this host's Chrome browser again" },
   // The host picker lists the user's online hosts by name.
   overlays: { machine: { runtimeChoices: {} } },
+  // Shown only while a read failed in a way that may pass.
+  presence: { retry: { states: ["read failed"] } },
 });
 
 export const CHROME_BROWSER_PROFILE_SETUP_ENTRY = settingsEntry({

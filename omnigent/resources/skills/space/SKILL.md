@@ -96,6 +96,10 @@ Do not edit or delete records unless the person asks or an action says so.
 
 ## Building or changing the space
 
+To make a new space, call `sys_space_create` and leave `session_id` out. The space then shows
+beside your session, and its actions and replies reach you. Pass `null` only when the person asks for a
+space that no session shows: its actions and replies then start a new session.
+
 First build, in order:
 
 1. Call `sys_space_describe`. It says whether anything is published yet and, when it is, returns the
