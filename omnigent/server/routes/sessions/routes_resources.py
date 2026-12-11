@@ -115,6 +115,7 @@ from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
     _attachment_disposition,
     _await_settled_managed_launch,
+    _clear_model_options_hold,
     _enforce_filesystem_attachment_policy,
     _file_content_etag,
     _filesystem_attachment_policy,
@@ -1889,6 +1890,9 @@ def register_resources_routes(
             body,
             conv,
         )
+        if is_native_bootstrap and status < 400:
+            # The native pane is up again, so its catalog is asked for at once.
+            _clear_model_options_hold(session_id)
         timings.mark("runner_launch")
         _logger.info(
             "Terminal create finished",

@@ -1811,6 +1811,40 @@ async def test_create_terminal_rejected_for_undeclared_name(
 
 
 @pytest.mark.asyncio
+async def test_a_recreated_native_pane_clears_the_model_options_hold(
+    client: httpx.AsyncClient,
+) -> None:
+    """A native pane re-created on the same runner gets its catalog asked for at once.
+
+    A reaped pane's dead app-server left a failure hold. Without clearing it, the
+    picker would wait out up to 2 min before the next fetch.
+    """
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    _helpers._model_options_failure_hold.clear()
+    _helpers._hold_model_options_after_failure(session_id)
+    assert _helpers._model_options_held(session_id)
+    terminal_resource = {
+        "id": "terminal_codex_main",
+        "object": "session.resource",
+        "type": "terminal",
+        "session_id": session_id,
+        "name": "codex:main",
+        "metadata": {"terminal_name": "codex", "session_key": "main", "running": True},
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=terminal_resource)))  # type: ignore[arg-type]
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
+    )
+
+    assert resp.status_code == 200
+    assert not _helpers._model_options_held(session_id)
+
+
+@pytest.mark.asyncio
 async def test_create_terminal_native_bootstrap_exempt_from_gate(
     client: httpx.AsyncClient,
 ) -> None:
@@ -8934,6 +8968,29 @@ async def test_ensure_native_terminal_ready_host_bound_refuses_unwaitable_tunnel
     assert exc.value.code == ErrorCode.RUNNER_UNAVAILABLE
     assert router.waits == []
     assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_ensure_native_terminal_ready_clears_the_model_options_hold() -> None:
+    """The pre-send ensure that re-creates a reaped pane lets the picker refill at once."""
+    from omnigent.server.routes._sessions import helpers as _helpers
+    from omnigent.server.routes.sessions import _ensure_native_terminal_ready
+
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    _helpers._model_options_failure_hold.clear()
+    _helpers._hold_model_options_after_failure(conv.id)
+    client = _FailingEnsureRunnerClient(f"/v1/sessions/{conv.id}/resources/terminals", [])
+
+    outcome = await _ensure_native_terminal_ready(
+        client,  # type: ignore[arg-type]
+        conv.id,
+        conv,
+        runner_router=_ReconnectWaitRouter(reconnects=True),  # type: ignore[arg-type]
+    )
+
+    assert outcome.error is None
+    assert not _helpers._model_options_held(conv.id)
 
 
 @pytest.mark.asyncio

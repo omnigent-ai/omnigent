@@ -295,6 +295,7 @@ from omnigent.server.routes._sessions.helpers import (
     _build_new_item,
     _build_policy_engine_from_spec,
     _child_session_summary_from_conversation,
+    _clear_model_options_hold,
     _codex_side_chat_resume_supported,
     _codex_subagent_labels_from_body,
     _coerce_cumulative_field,
@@ -7917,6 +7918,8 @@ async def _ensure_native_terminal_ready(
         except (httpx.HTTPError, ConnectionError) as retry_exc:
             return _transport_failure(retry_exc)
     if resp.status_code < 400:
+        # The native pane is up, so its catalog is asked for at once.
+        _clear_model_options_hold(session_id)
         return _NativeTerminalEnsureOutcome(
             error=None,
             policy_notice=_policy_notice_from_ensure_response(resp),

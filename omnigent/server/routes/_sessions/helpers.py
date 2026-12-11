@@ -13676,6 +13676,15 @@ def _hold_model_options_after_failure(session_id: str) -> None:
     _model_options_failure_hold[session_id] = (hold_s, _model_options_hold_clock() + hold_s)
 
 
+def _clear_model_options_hold(session_id: str) -> None:
+    """
+    Let the next snapshot ask for a session's catalog at once: its native pane is up.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    """
+    _model_options_failure_hold.pop(session_id, None)
+
+
 def _model_options_held(session_id: str) -> bool:
     """
     Whether a recent failed catalog fetch still holds off the next one.
@@ -14007,6 +14016,7 @@ __all__ = [
     "_child_session_summary_from_conversation",
     "_claude_native_remember_host",
     "_claude_subagent_display_tool",
+    "_clear_model_options_hold",
     "_client_supplied_hook_elicitation_id",
     "_codex_plan_mode_enabled",
     "_codex_subagent_display_tool",
