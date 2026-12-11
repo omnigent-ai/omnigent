@@ -350,3 +350,38 @@ def test_build_usage_report_reads_through_the_project_planes_guarded_store(db_ur
     guarded = guard_store(store, name="conversation", plane="project", reads=CONVERSATION_READS)
 
     assert _build_usage_report(guarded, None) == _build_usage_report(store, None)
+
+
+class _PartialTreesStore(SqlAlchemyConversationStore):
+    """Leaves every other root out of the batched read and serves one root without itself."""
+
+    def list_spawn_tree_usage_for_roots(self, root_conversation_ids: Any) -> Any:
+        trees = super().list_spawn_tree_usage_for_roots(root_conversation_ids)
+        assert trees is not None
+        served = {root: trees[root] for root in sorted(trees)[::2]}
+        stale = next(iter(served))
+        served[stale] = [member for member in served[stale] if member.id != stale]
+        return served
+
+
+@pytest.mark.parametrize("include_page_details", [False, True])
+def test_build_usage_report_reads_trees_the_store_leaves_out_one_at_a_time(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, include_page_details: bool
+) -> None:
+    _seed_spawn_trees(SqlAlchemyConversationStore(db_uri), 6)
+    monkeypatch.setattr(
+        "omnigent.server.routes.usage._resolve_session_harness",
+        lambda conv: conv.labels.get("harness", "claude-native"),
+    )
+    monkeypatch.setattr("omnigent.server.routes.usage._resolve_llm_model", lambda _conv: "m")
+
+    partial = _build_usage_report(
+        _PartialTreesStore(db_uri), None, include_page_details=include_page_details
+    )
+    one_by_one = _build_usage_report(
+        _OneTreeAtATimeStore(db_uri), None, include_page_details=include_page_details
+    )
+
+    # A left-out root, and a served tree missing its own session, read the tree alone.
+    assert partial == one_by_one
+    assert len(partial.sessions) == 5
