@@ -858,6 +858,8 @@ def create_accounts_auth_router(
         Also revokes the user's existing sessions and CLI logins.
         """
         admin_id = auth_provider.get_user_id(request)
+        if admin_id is None:
+            return JSONResponse(status_code=403, content={"error": "admin only"})
         async with password_lock:
             outcome = await to_thread_joined(_reset_user_password, admin_id, user_id)
             if isinstance(outcome, Response):
@@ -879,8 +881,8 @@ def create_accounts_auth_router(
             _reissue_session_cookie(resp, admin_id, generation)
         return resp
 
-    def _reset_user_password(admin_id: str | None, user_id: str) -> Response | _PasswordUpdated:
-        if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
+    def _reset_user_password(admin_id: str, user_id: str) -> Response | _PasswordUpdated:
+        if not effective_admin(account_store.is_admin(admin_id)):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
         user = account_store.get_user(user_id)
