@@ -481,8 +481,10 @@ async def test_teardown_codex_native_app_server_cancels_forwarder_and_closes_ser
     ("closing_for_good", "bridge_turn", "stops_mcp_servers_first"),
     [
         (True, None, True),
-        # A running turn keeps codex's own shutdown, so its tool calls end interrupted.
+        # A running turn or shell command keeps codex's own shutdown, so it ends interrupted.
         (True, "turn_live", False),
+        (True, "pending_shell", False),
+        (True, "active_shell", False),
         (True, "no-state", False),
         (False, None, False),
     ],
@@ -504,7 +506,9 @@ async def test_teardown_stops_mcp_servers_first_only_without_a_running_turn(
                 socket_path="ws://127.0.0.1:1",
                 thread_id="thread_codex",
                 codex_home=str(tmp_path / "codex-home"),
-                active_turn_id=bridge_turn,
+                active_turn_id=bridge_turn if bridge_turn == "turn_live" else None,
+                pending_shell_command_id="cmd_1" if bridge_turn == "pending_shell" else None,
+                active_shell_turn_id="shell_1" if bridge_turn == "active_shell" else None,
             ),
         )
     seen: list[bool] = []

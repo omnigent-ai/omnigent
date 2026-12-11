@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -234,20 +235,14 @@ def test_codex_native_stop_during_tool_call_records_the_interruption(
             )
             assert stopped.status_code == 202, stopped.text
         else:
-            runner = None
-            tool_process = _find(str(marker))
-            assert tool_process is not None, "precondition: the tool is running"
-            for ancestor in tool_process.parents():
-                cmdline = " ".join(ancestor.cmdline())
-                if "app-server" in cmdline:
-                    continue
-                if "omnigent" in cmdline and "codex" not in ancestor.name():
-                    runner = ancestor
-                    break
-            assert runner is not None, f"precondition: found the runner: {_chain(str(marker))}"
-            observations["runner_cmd"] = " ".join(runner.cmdline())[-120:]
-            observations["runner_cmd"] = runner.name()
-            os.kill(runner.pid, signal.SIGTERM)
+            assert _find(str(marker)) is not None, "precondition: the tool is running"
+            # The host logs each runner it launches with its pid; signal this session's.
+            launched = re.search(
+                rf"Runner started: {re.escape(runner_id)} \(pid=(\d+)\)",
+                stack.log_path("host").read_text(),
+            )
+            assert launched is not None, f"precondition: found the runner: {_chain(str(marker))}"
+            os.kill(int(launched.group(1)), signal.SIGTERM)
         poll_until(
             lambda: not client.get(f"/v1/runners/{runner_id}/status").json()["online"],
             timeout_s=30,

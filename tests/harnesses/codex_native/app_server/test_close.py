@@ -129,17 +129,38 @@ async def test_close_path_skips_cleanly_without_discovery(
     spawn, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     proc, leaders, _same_group = spawn("reaps", 1)
-    if failure == "no-process-groups":
-        monkeypatch.setattr(app_server, "IS_POSIX", False)
-    else:
 
-        def _denied(*_args: object, **_kwargs: object) -> None:
-            raise psutil.AccessDenied(proc.pid)
+    def _denied(*_args: object, **_kwargs: object) -> None:
+        raise psutil.AccessDenied(proc.pid)
 
-        monkeypatch.setattr(app_server, "_codex_child_group_leaders", _denied)
-    started = time.monotonic()
-    await app_server._stop_codex_mcp_servers(proc.pid, _LISTEN)
-    assert time.monotonic() - started < 0.5
+    with monkeypatch.context() as patch:
+        if failure == "no-process-groups":
+            patch.setattr(app_server, "IS_POSIX", False)
+        else:
+            patch.setattr(psutil.Process, "children", _denied)
+        started = time.monotonic()
+        await app_server._stop_codex_mcp_servers(proc.pid, _LISTEN)
+        assert time.monotonic() - started < 0.5
+    assert all(_alive(pid) for pid in leaders)
+
+
+async def test_close_path_keeps_its_bound_when_discovery_is_slow(
+    spawn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc, leaders, _same_group = spawn("reaps", 1)
+    listing = psutil.Process.children
+
+    def _slow_children(self: psutil.Process, *args: object, **kwargs: object) -> object:
+        time.sleep(app_server._MCP_PRESTOP_TIMEOUT_SECONDS + 0.5)
+        return listing(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(psutil.Process, "children", _slow_children)
+        started = time.monotonic()
+        await app_server._stop_codex_mcp_servers(proc.pid, _LISTEN)
+        elapsed = time.monotonic() - started
+    # Gives up at the bound without signalling; codex's own shutdown then runs.
+    assert app_server._MCP_PRESTOP_TIMEOUT_SECONDS <= elapsed < 1.4
     assert all(_alive(pid) for pid in leaders)
 
 
@@ -155,6 +176,40 @@ def test_group_is_not_signalled_once_its_leader_left_codex(
         assert not app_server._signal_codex_child_group(leader, {proc.pid + 100_000})
         assert app_server._signal_codex_child_group(leader, {proc.pid})
     assert sent == [leaders[0]]
+
+
+async def test_close_still_signals_codex_when_the_prestop_is_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    terminated: list[int] = []
+
+    async def _hangs(_pid: int, _listen: str) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(app_server, "_stop_codex_mcp_servers", _hangs)
+    monkeypatch.setattr(
+        app_server, "_terminate_process_tree", lambda proc: terminated.append(proc.pid)
+    )
+    server = CodexNativeAppServer(
+        codex_path="codex",
+        socket_path=tmp_path / "codex.sock",
+        codex_home=tmp_path / "codex-home",
+        env={},
+        config_overrides=[],
+        cwd=tmp_path,
+        bridge_dir=tmp_path / "bridge",
+    )
+    proc = AsyncMock()
+    proc.returncode = None
+    proc.pid = 4242
+    server.proc = proc
+    server.stop_mcp_servers_on_close = True
+    closing = asyncio.create_task(server.close())
+    await asyncio.sleep(0.05)
+    closing.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await closing
+    assert terminated == [4242]
 
 
 @pytest.mark.parametrize("session_close", [True, False])

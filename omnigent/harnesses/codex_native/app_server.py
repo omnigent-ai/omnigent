@@ -16,6 +16,7 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -3335,10 +3336,13 @@ class CodexNativeAppServer:
         :returns: None.
         """
         if self.proc is not None and self.proc.returncode is None:
-            if self.stop_mcp_servers_on_close:
-                listen = self.listen_url or f"unix://{self.socket_path}"
-                await _stop_codex_mcp_servers(self.proc.pid, listen)
-            _terminate_process_tree(self.proc)
+            try:
+                if self.stop_mcp_servers_on_close:
+                    listen = self.listen_url or f"unix://{self.socket_path}"
+                    await _stop_codex_mcp_servers(self.proc.pid, listen)
+            finally:
+                # Even a cancelled or failed pre-stop must not leave codex running.
+                _terminate_process_tree(self.proc)
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=5.0)
             except TimeoutError:
@@ -6148,6 +6152,40 @@ def _signal_codex_child_group(leader: psutil.Process, codex_pids: set[int]) -> b
     return True
 
 
+async def _call_in_daemon_thread[Result](call: Callable[[], Result], *, timeout: float) -> Result:
+    """
+    Run *call* on a daemon thread and await it for at most *timeout* seconds.
+
+    Unlike the default executor, an overrunning daemon thread cannot hold up the
+    runner's shutdown; its late result is dropped.
+
+    :raises TimeoutError: If *call* has not finished in time.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Result] = loop.create_future()
+
+    def _deliver(result: Result | None, error: BaseException | None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(cast("Result", result))
+
+    def _run() -> None:
+        result: Result | None = None
+        error: BaseException | None = None
+        try:
+            result = call()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the awaiting side.
+            error = exc
+        with contextlib.suppress(RuntimeError):  # the loop already closed
+            loop.call_soon_threadsafe(_deliver, result, error)
+
+    threading.Thread(target=_run, name="codex-mcp-prestop", daemon=True).start()
+    return await asyncio.wait_for(future, timeout)
+
+
 async def _stop_codex_mcp_servers(root_pid: int, listen_url: str) -> None:
     """
     Stop codex's stdio MCP servers and wait, bounded, until codex has reaped them.
@@ -6162,11 +6200,21 @@ async def _stop_codex_mcp_servers(root_pid: int, listen_url: str) -> None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _MCP_PRESTOP_TIMEOUT_SECONDS
     try:
-        found = await asyncio.to_thread(_codex_child_group_leaders, root_pid, listen_url)
-    except (psutil.Error, OSError):
+        found = await _call_in_daemon_thread(
+            lambda: _codex_child_group_leaders(root_pid, listen_url),
+            timeout=_MCP_PRESTOP_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        _logger.debug("Codex MCP pre-stop timed out finding process groups")
+        return
+    except Exception:  # discovery is best effort; close() still signals codex
+        _logger.debug("Codex MCP pre-stop could not list process groups", exc_info=True)
         found = None
     if found is None:
         _logger.debug("Codex MCP pre-stop skipped: process groups unavailable")
+        return
+    if loop.time() >= deadline:
+        _logger.debug("Codex MCP pre-stop skipped: discovery used the whole budget")
         return
     codex_pids, leaders = found
     stopped = [leader for leader in leaders if _signal_codex_child_group(leader, codex_pids)]

@@ -311,7 +311,7 @@ async def _cancel_auto_forwarder_task(session_id: str) -> None:
 
 
 def _codex_turn_in_flight(bridge_dir: Path | None) -> bool:
-    """Whether the bridge still records a running Codex turn; unreadable counts as running."""
+    """Whether the bridge records a running turn or shell command; unreadable counts as running."""
     from omnigent.harnesses.codex_native.bridge import read_bridge_state
 
     if bridge_dir is None:
@@ -320,7 +320,9 @@ def _codex_turn_in_flight(bridge_dir: Path | None) -> bool:
         state = read_bridge_state(bridge_dir)
     except Exception:  # noqa: BLE001 - an unreadable state keeps codex's own shutdown.
         return True
-    return state is None or state.active_turn_id is not None
+    if state is None:
+        return True
+    return any((state.active_turn_id, state.pending_shell_command_id, state.active_shell_turn_id))
 
 
 async def teardown_codex_native_app_server(
