@@ -6726,6 +6726,7 @@ async def test_post_external_session_status_idle_forwards_persisted_assistant_ou
                 "model_override": None,
                 "tools": None,
                 "created_by": None,
+                "from_session_id": None,
             },
         }
     ]
