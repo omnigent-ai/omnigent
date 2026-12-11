@@ -1455,6 +1455,14 @@ shrinks it back on close. It moves left or caps at the screen edge, leaves
 maximized and full-screen windows alone (closing there shrinks once restored),
 and does not apply to the grid's shared panel. Covered by
 `web/electron/e2e/desktop_right_sidebar_widens_window.e2e.js`.
+Settings → Appearance → Workspace → **Same Workspace panel width in every
+session** (on by default) makes dragging or arrow-key resizing the session's
+Workspace panel set its width in every session on this device, including other
+open windows. Until a width is chosen with it on, each session keeps its own.
+Turned off, each session uses the width last chosen in it; sharing leaves those
+untouched. The grid's shared panel keeps its own width. Covered by
+`web/src/hooks/useResizableInlinePanel.test.tsx` and
+`web/src/pages/ChatPage.warmSwitch.test.tsx`.
 While a side chat works, typing a follow-up turns Interrupt into Send, which
 queues or steers it as the main composer does; Escape still interrupts. Its queue
 strip offers edit, steer, reorder and delete. Mod+Enter steers them all, or

@@ -1,7 +1,9 @@
 import { useLayoutEffect } from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { readPanelSizePreference, writePanelSizePreference } from "@/lib/panelSizePreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { writeShareWorkspacePanelWidth } from "@/lib/workspacePanelWidthPreferences";
 import { resetWidthStoreForTesting, useResizableInlinePanel } from "./useResizableInlinePanel";
 
 // useResizableInlinePanel keeps its width in a module-level store shared across
@@ -9,6 +11,8 @@ import { resetWidthStoreForTesting, useResizableInlinePanel } from "./useResizab
 // between tests so cases are fully independent. A 2000px viewport gives a
 // 1512px clamp ceiling (2000 - 480 chat minimum - 8 gap); the default width
 // there is 600 (0.36 * 2000 = 720, clamped to the [420, 600] band).
+// Most cases keep a width per session; "shared width" covers the default, where
+// every session uses one.
 
 const SESSION = "conv_test";
 const originalInnerWidth = window.innerWidth;
@@ -31,6 +35,7 @@ function nudgeWiderOnce(result: { current: ReturnType<typeof useResizableInlineP
 
 beforeEach(() => {
   setInnerWidth(2000);
+  writeShareWorkspacePanelWidth(false);
 });
 
 afterEach(() => {
@@ -412,5 +417,75 @@ describe("useResizableInlinePanel drag overlay", () => {
     });
     expect(overlaySelector()).toBeNull();
     expect(readSessionWorkspaceState(SESSION).widthPx).toBe(900);
+  });
+});
+
+describe("useResizableInlinePanel shared width", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("gives every session the width chosen in one, leaving their own widths in place", () => {
+    writeSessionWorkspaceState("conv_other", { widthPx: 420 });
+    const { result, rerender } = renderHook(({ sessionId }) => useResizableInlinePanel(sessionId), {
+      initialProps: { sessionId: "conv_first" },
+    });
+
+    expect(nudgeWiderOnce(result)).toBe(620);
+    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(620);
+    expect(readSessionWorkspaceState("conv_first").widthPx).toBeUndefined();
+
+    rerender({ sessionId: "conv_other" });
+    expect(result.current.panelWidth).toBe(620);
+    rerender({ sessionId: "conv_new" });
+    expect(result.current.panelWidth).toBe(620);
+    expect(readSessionWorkspaceState("conv_other").widthPx).toBe(420);
+  });
+
+  it("keeps each session's own width until a shared width is chosen", () => {
+    writeSessionWorkspaceState("conv_narrow", { widthPx: 320 });
+    const { result, rerender } = renderHook(({ sessionId }) => useResizableInlinePanel(sessionId), {
+      initialProps: { sessionId: "conv_narrow" },
+    });
+    expect(result.current.panelWidth).toBe(320);
+    rerender({ sessionId: "conv_default" });
+    expect(result.current.panelWidth).toBe(600);
+  });
+
+  it("switches between the shared and the session's width when the setting changes", () => {
+    writeSessionWorkspaceState(SESSION, { widthPx: 320 });
+    writePanelSizePreference("inlinePanelWidthPx", 700);
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
+    expect(result.current.panelWidth).toBe(700);
+
+    act(() => {
+      writeShareWorkspacePanelWidth(false);
+    });
+    expect(result.current.panelWidth).toBe(320);
+    expect(nudgeWiderOnce(result)).toBe(340);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(340);
+    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(700);
+
+    act(() => {
+      writeShareWorkspacePanelWidth(true);
+    });
+    expect(result.current.panelWidth).toBe(700);
+  });
+
+  it("follows a width chosen in another window", () => {
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
+    expect(result.current.panelWidth).toBe(600);
+
+    // Another window's write reaches this one only as a storage event.
+    writePanelSizePreference("inlinePanelWidthPx", 900);
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "omnigent:panel-size-preferences",
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(result.current.panelWidth).toBe(900);
   });
 });

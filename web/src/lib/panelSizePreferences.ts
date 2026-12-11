@@ -7,7 +7,7 @@
 export interface PanelSizePreferences {
   /** Shared width for right-side push panels such as file viewer/terminals. */
   pushPanelWidthPx?: number;
-  /** Width for the always-visible desktop right rail. */
+  /** Width for the right Workspace panel while every session shares one width. */
   inlinePanelWidthPx?: number;
   /** Width for the always-visible desktop left sidebar (conversations). */
   sidebarWidthPx?: number;
@@ -54,7 +54,7 @@ export type PanelSizePreferenceKey = (typeof WIDTH_KEYS)[number];
 /** A panel remembered as its share of the container it's in. */
 export type PanelSharePreferenceKey = (typeof SHARE_KEYS)[number];
 
-const STORAGE_KEY = "omnigent:panel-size-preferences";
+export const PANEL_SIZE_PREFERENCES_STORAGE_KEY = "omnigent:panel-size-preferences";
 
 function isValidWidth(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -74,7 +74,7 @@ function isValidShare(value: unknown): value is number {
 export function readPanelSizePreferences(): PanelSizePreferences {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(PANEL_SIZE_PREFERENCES_STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
@@ -107,7 +107,7 @@ export function readPanelSizePreference(key: PanelSizePreferenceKey): number | n
 function writePanelSizePreferences(prefs: PanelSizePreferences): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    window.localStorage.setItem(PANEL_SIZE_PREFERENCES_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // Storage quota/access errors should not break resize interactions.
   }

@@ -23,6 +23,10 @@ import {
   SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
   useSessionRowQuickActions,
 } from "./sessionRowQuickActionsPreferences";
+import {
+  SHARE_WORKSPACE_PANEL_WIDTH_STORAGE_KEY,
+  useShareWorkspacePanelWidth,
+} from "./workspacePanelWidthPreferences";
 import { applyImportedSettings, collectSettings } from "./settingsPortability";
 import {
   type SessionWorkspaceState,
@@ -215,6 +219,23 @@ it("carries hidden session-row quick actions through export and import to a moun
   const exported = collectSettings()!;
   expect(exported.settings[SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY]).toBe("false");
   const { result } = renderHook(() => useSessionRowQuickActions());
+  expect(result.current).toBe(false);
+
+  act(() => {
+    applyImportedSettings({ version: 1, settings: {} });
+  });
+  expect(result.current).toBe(true);
+  act(() => {
+    applyImportedSettings(exported);
+  });
+  expect(result.current).toBe(false);
+});
+
+it("carries per-session Workspace panel widths through export and import to a mounted panel", () => {
+  localStorage.setItem(SHARE_WORKSPACE_PANEL_WIDTH_STORAGE_KEY, "false");
+  const exported = collectSettings()!;
+  expect(exported.settings[SHARE_WORKSPACE_PANEL_WIDTH_STORAGE_KEY]).toBe("false");
+  const { result } = renderHook(() => useShareWorkspacePanelWidth());
   expect(result.current).toBe(false);
 
   act(() => {

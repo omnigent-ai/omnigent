@@ -140,6 +140,7 @@ import {
   DEFAULT_WORKSPACE_TAB_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
+  SHARE_WORKSPACE_PANEL_WIDTH_ENTRY,
   UI_FONT_FAMILY_ENTRY,
   UI_FONT_SIZE_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
@@ -321,6 +322,12 @@ import {
   useSessionRowQuickActions,
   writeSessionRowQuickActions,
 } from "@/lib/sessionRowQuickActionsPreferences";
+import {
+  DEFAULT_SHARE_WORKSPACE_PANEL_WIDTH,
+  SHARE_WORKSPACE_PANEL_WIDTH_STORAGE_KEY,
+  useShareWorkspacePanelWidth,
+  writeShareWorkspacePanelWidth,
+} from "@/lib/workspacePanelWidthPreferences";
 import {
   DEFAULT_WORKSPACE_TAB,
   defaultWorkspaceTabs,
@@ -1280,6 +1287,31 @@ function ProjectFolderPaginationControl() {
 }
 
 /** On by default: sidebar rows show hover Pin and Archive buttons beside the "…" menu. */
+function ShareWorkspacePanelWidthControl() {
+  const shared = useShareWorkspacePanelWidth();
+  const toggle = useCallback((next: boolean) => {
+    if (!writeShareWorkspacePanelWidth(next)) {
+      toast.error("Couldn't save this setting. Check that your browser allows site storage.");
+    }
+  }, []);
+  return (
+    <SettingsItem
+      entry={SHARE_WORKSPACE_PANEL_WIDTH_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={SHARE_WORKSPACE_PANEL_WIDTH_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(SHARE_WORKSPACE_PANEL_WIDTH_ENTRY)}
+        checked={shared}
+        onCheckedChange={toggle}
+        data-testid="share-workspace-panel-width-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.appearance.share_workspace_panel_width"
+      />
+    </SettingsItem>
+  );
+}
+
 function SessionRowQuickActionsControl() {
   const shown = useSessionRowQuickActions();
   return (
@@ -1331,6 +1363,7 @@ function AppearanceSection() {
     writeProjectFolderCollapse(DEFAULT_PROJECT_FOLDER_COLLAPSE);
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
+    writeShareWorkspacePanelWidth(DEFAULT_SHARE_WORKSPACE_PANEL_WIDTH);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1364,6 +1397,7 @@ function AppearanceSection() {
           PROJECT_FOLDER_COLLAPSE_STORAGE_KEY,
           PROJECT_FOLDER_PAGE_SIZE_STORAGE_KEY,
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
+          SHARE_WORKSPACE_PANEL_WIDTH_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
@@ -1448,6 +1482,9 @@ function AppearanceSection() {
             <WorkspacePanelDefaultControl />
             <div className="mt-4 border-t border-border pt-4">
               <WorkspaceTabsControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <ShareWorkspacePanelWidthControl />
             </div>
           </SettingsGroup>
 

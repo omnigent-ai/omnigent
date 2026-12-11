@@ -1626,6 +1626,7 @@ describe("SettingsPage", () => {
     });
     fireEvent.click(screen.getByTestId("project-folder-collapse-toggle"));
     fireEvent.click(screen.getByTestId("session-row-quick-actions-toggle"));
+    fireEvent.click(screen.getByTestId("share-workspace-panel-width-toggle"));
     const folderPagination = renderHook(() => [
       useProjectFolderCollapse(),
       useProjectFolderPageSize(),
@@ -1664,6 +1665,11 @@ describe("SettingsPage", () => {
     );
     expect(localStorage.getItem("omnigent:session-row-quick-actions")).toBe("false");
     expect(screen.getByTestId("session-row-quick-actions-toggle")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(localStorage.getItem("omnigent:share-workspace-panel-width")).toBe("false");
+    expect(screen.getByTestId("share-workspace-panel-width-toggle")).toHaveAttribute(
       "aria-checked",
       "false",
     );
@@ -1726,6 +1732,11 @@ describe("SettingsPage", () => {
     expect(folderPagination.result.current).toEqual([true, 5]);
     expect(localStorage.getItem("omnigent:session-row-quick-actions")).toBeNull();
     expect(screen.getByTestId("session-row-quick-actions-toggle")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(localStorage.getItem("omnigent:share-workspace-panel-width")).toBeNull();
+    expect(screen.getByTestId("share-workspace-panel-width-toggle")).toHaveAttribute(
       "aria-checked",
       "true",
     );
@@ -2328,6 +2339,7 @@ describe("SettingsPage", () => {
       "workspace-panel-default",
       "workspace-tabs",
       "default-workspace-tab",
+      "share-workspace-panel-width",
       "session-row-quick-actions",
       "project-folder-pagination",
     ]) {
