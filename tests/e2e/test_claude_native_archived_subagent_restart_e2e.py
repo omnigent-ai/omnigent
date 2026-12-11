@@ -8,9 +8,8 @@ child someone archived, it used to answer 500 on every attempt, and the forwarde
 5xx as transient, retried it forever.
 
 When a sub-agent's runner is gone, a message to it becomes a turn that failed before any harness
-ran: the server records the message and an error. It then tried to tell the parent through that
-same runner and answered 503 when it couldn't, so a client that resends on a 5xx recorded the
-message and the error again on every attempt.
+ran. The server records the message and an error once and acknowledges the turn as rejected, even
+when the parent can't be told, so a client that resends after a 5xx has nothing to resend.
 
 Drives a real server, a real claude-native parent session, and the forwarder loop runners run
 (``forward_claude_transcript_to_session``) as its own process; the runner-loss case adds a real
