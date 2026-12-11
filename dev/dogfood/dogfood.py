@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import secrets
 import shlex
 import shutil
@@ -202,15 +203,22 @@ def write_env_file(path: Path, values: Mapping[str, str]) -> None:
     os.replace(temp, path)
 
 
+def resolved_settings(environ: Mapping[str, str]) -> dict[str, str]:
+    """Each setting's value: the environment wins over the saved ``config.env``."""
+    saved = read_env_file(default_home(environ) / "config.env")
+    return {
+        name: environ[name] if name in environ else saved.get(name, default)
+        for name, (default, _) in SETTINGS.items()
+    }
+
+
 def load_config(environ: Mapping[str, str]) -> Config:
     """Resolve settings: the environment wins over the saved ``config.env``."""
     home = default_home(environ)
-    saved = read_env_file(home / "config.env")
+    values = resolved_settings(environ)
 
     def get(name: str) -> str:
-        if name in environ:
-            return environ[name]
-        return saved.get(name, SETTINGS[name][0])
+        return values[name]
 
     try:
         keep = int(get("OMNIGENT_DOGFOOD_KEEP"))
@@ -402,6 +410,20 @@ def releases_to_prune(
 # --- process helpers ------------------------------------------------------------------
 
 
+CREDENTIAL_IN_URL = re.compile(r"(://)[^/@\s]+@")
+
+
+def redact(text: str) -> str:
+    """Hide ``user:password@`` in URLs, e.g. a package index passed as an argument."""
+    return CREDENTIAL_IN_URL.sub(r"\1***@", text)
+
+
+def open_private(path: Path) -> TextIO:
+    """Open a log for appending, readable only by the user."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a")
+
+
 class Runner:
     """Run commands, echoing them and their output to a log."""
 
@@ -410,7 +432,7 @@ class Runner:
 
     def say(self, message: str) -> None:
         stamp = datetime.datetime.now(datetime.UTC).strftime("%H:%M:%S")
-        self.log.write(f"[{stamp}] {message}\n")
+        self.log.write(f"[{stamp}] {redact(message)}\n")
         self.log.flush()
 
     def run(
@@ -437,7 +459,7 @@ class Runner:
         if capture and result.stderr:
             self.log.write(result.stderr)
         if check and result.returncode != 0:
-            raise DogfoodError(f"`{shlex.join(argv)}` exited with {result.returncode}")
+            raise DogfoodError(f"`{redact(shlex.join(argv))}` exited with {result.returncode}")
         return result
 
 
@@ -556,17 +578,22 @@ def build_release(config: Config, sha: str, runner: Runner, environ: Mapping[str
 # --- host -----------------------------------------------------------------------------
 
 
-def omnigent_command(config: Config, *args: str) -> list[str]:
-    """Run omnigent from the current release through its stable ``current`` path."""
-    return [str(release_python(config.current)), "-P", "-m", "omnigent", *args]
+def omnigent_command(config: Config, *args: str, release: Path | None = None) -> list[str]:
+    """Run omnigent from *release*, by default through the stable ``current`` path."""
+    python = release_python(release or config.current)
+    return [str(python), "-P", "-m", "omnigent", *args]
 
 
 def host_status(
-    config: Config, runner: Runner, environ: Mapping[str, str]
+    config: Config, runner: Runner, environ: Mapping[str, str], release: Path | None = None
 ) -> list[dict[str, object]]:
-    """Return ``host status --json --sessions`` daemons for this server, or ``[]``."""
+    """Return ``host status`` daemons serving this server's workspace, or ``[]``.
+
+    Scoped with ``--server`` so another workspace's healthy host can't stand in for ours.
+    """
+    args = ("host", "status", "--json", "--sessions", "--server", config.server)
     result = runner.run(
-        omnigent_command(config, "host", "status", "--json", "--sessions"),
+        omnigent_command(config, *args, release=release),
         env=host_enable_environment(config, environ),
         check=False,
         capture=True,
@@ -605,15 +632,17 @@ def host_pid(daemons: Sequence[Mapping[str, object]]) -> object:
     return None
 
 
-def drain(config: Config, runner: Runner, environ: Mapping[str, str]) -> tuple[list[str], bool]:
+def drain(
+    config: Config, runner: Runner, environ: Mapping[str, str], release: Path | None = None
+) -> tuple[list[str], bool]:
     """Wait for running turns; return the ones running at the start and whether it timed out."""
-    started = running_session_ids(host_status(config, runner, environ))
+    started = running_session_ids(host_status(config, runner, environ, release))
     deadline = time.monotonic() + config.drain_timeout
     running = started
     while running and time.monotonic() < deadline:
         runner.say(f"waiting for {len(running)} running session(s) to finish")
         time.sleep(10)
-        running = running_session_ids(host_status(config, runner, environ))
+        running = running_session_ids(host_status(config, runner, environ, release))
     return started, bool(running)
 
 
@@ -653,11 +682,16 @@ def restore_resume(config: Config, runner: Runner, environ: Mapping[str, str]) -
     if prior is None or resolve_link(config.current) is None:
         return
     python = [str(release_python(config.current)), "-P", "-c"]
-    runner.run(
+    restored = runner.run(
         [*python, RESTORE_RESUME_CODE, json.dumps(prior)],
         env=host_enable_environment(config, environ),
         check=False,
     )
+    if restored.returncode != 0:
+        raise DogfoodError(
+            "Could not restore host.recover_interrupted_sessions in your omnigent config; "
+            "its previous value stays recorded in state.json."
+        )
     state = read_state(config)
     state.pop("resume_prior", None)
     config.state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
@@ -724,7 +758,7 @@ def systemd_quote(value: str) -> str:
 
 def ui_systemd_unit(config: Config, environ: Mapping[str, str]) -> str:
     env_lines = [
-        f"Environment={systemd_quote(f'{key}={value}'.replace('$', '$$'))}"
+        f"Environment={systemd_quote(f'{key}={value}')}"
         for key, value in sorted(ui_environment(config, environ).items())
     ]
     command = ui_command(config)
@@ -831,15 +865,23 @@ def restart_services(
     environ: Mapping[str, str],
     *,
     old_pid: object,
-    force_host: bool,
+    regenerate: bool,
+    force_host: bool = False,
 ) -> bool:
-    """Restart the host and UI on ``current`` and report whether a new host came online."""
+    """Restart the host and UI on ``current`` and report whether a new host came online.
+
+    Only setup regenerates the host unit. Updates and rollbacks restart it as installed:
+    its ExecStart goes through ``current``, and its environment is the one setup saw.
+    """
     if config.resume:
         enable_resume(config, runner, environ)
-    enable_host(config, runner, environ, force=force_host)
-    record_host_unit(config, environ)
-    # An unchanged unit isn't restarted by `host enable`; make sure the new code runs.
-    if old_pid is not None and host_pid(host_status(config, runner, environ)) == old_pid:
+    if regenerate:
+        enable_host(config, runner, environ, force=force_host)
+        record_host_unit(config, environ)
+        # An unchanged unit isn't restarted by `host enable`; make sure the new code runs.
+        if old_pid is not None and host_pid(host_status(config, runner, environ)) == old_pid:
+            restart_host(runner)
+    else:
         restart_host(runner)
     if config.ui:
         install_ui(config, runner, environ)
@@ -848,18 +890,33 @@ def restart_services(
     return healthy
 
 
-def try_restart(
+# Expected failures while switching releases; any of these triggers a rollback.
+SWITCH_ERRORS = (DogfoodError, OSError, subprocess.SubprocessError)
+
+
+def try_switch(
     config: Config,
     runner: Runner,
     environ: Mapping[str, str],
+    links: tuple[Path, Path | None],
     *,
     old_pid: object,
+    regenerate: bool,
     force_host: bool,
 ) -> bool:
+    """Point the links at *links* and restart; report failures instead of raising."""
     try:
-        return restart_services(config, runner, environ, old_pid=old_pid, force_host=force_host)
-    except DogfoodError as exc:
-        runner.say(f"restart failed: {exc}")
+        switch_links(config, *links)
+        return restart_services(
+            config,
+            runner,
+            environ,
+            old_pid=old_pid,
+            regenerate=regenerate,
+            force_host=force_host,
+        )
+    except SWITCH_ERRORS as exc:
+        runner.say(f"switching releases failed: {exc}")
         return False
 
 
@@ -869,7 +926,8 @@ def switch_to(
     runner: Runner,
     environ: Mapping[str, str],
     *,
-    force_host: bool,
+    regenerate: bool = False,
+    force_host: bool = False,
 ) -> tuple[bool, bool]:
     """Make *release* current; on any failure put both links back and restart the old one.
 
@@ -880,15 +938,15 @@ def switch_to(
     old_pid = host_pid(host_status(config, runner, environ)) if old_current else None
     release = release.resolve()
     new_previous = old_current if old_current not in (None, release) else old_previous
-    switch_links(config, release, new_previous)
-    if try_restart(config, runner, environ, old_pid=old_pid, force_host=force_host):
+    options = {"regenerate": regenerate, "force_host": force_host}
+    if try_switch(config, runner, environ, (release, new_previous), old_pid=old_pid, **options):
         return True, False
     if old_current is None or old_current == release:
         return False, False
     runner.say(f"rolling back to {old_current.name}")
-    switch_links(config, old_current, old_previous)
     failed_pid = host_pid(host_status(config, runner, environ))
-    try_restart(config, runner, environ, old_pid=failed_pid, force_host=True)
+    options["force_host"] = True
+    try_switch(config, runner, environ, (old_current, old_previous), old_pid=failed_pid, **options)
     return False, True
 
 
@@ -926,12 +984,13 @@ def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, for
                     config, last_update={"finished": now_iso(), "result": "up to date", "sha": sha}
                 )
                 return 0
+            host = existing_host(config, environ)
+            if host is None or not host.ours:
+                raise DogfoodError("The host service isn't the one setup installed; run setup.")
             release = build_release(config, sha, runner, environ)
             started, timed_out = drain(config, runner, environ)
-            healthy, rolled_back = switch_to(
-                config, release, runner, environ, force_host=timed_out
-            )
-        except DogfoodError as exc:
+            healthy, rolled_back = switch_to(config, release, runner, environ)
+        except SWITCH_ERRORS as exc:
             runner.say(f"update failed: {exc}")
             write_state(config, last_update={"finished": now_iso(), "result": f"failed: {exc}"})
             return 1
@@ -1026,44 +1085,66 @@ def check_tools(config: Config) -> list[str]:
     return [tool for tool in tools if shutil.which(tool) is None]
 
 
-def do_setup(
-    config: Config, runner: Runner, environ: Mapping[str, str], args: argparse.Namespace
-) -> int:
+def setup_preflight(
+    config: Config, environ: Mapping[str, str], *, replace_existing: bool
+) -> ExistingHost | None:
+    """Check everything setup needs before it changes anything; return a host to replace."""
     if not config.server:
         raise DogfoodError("Set OMNIGENT_DOGFOOD_SERVER to your Omnigent server URL.")
     if missing := check_tools(config):
         raise DogfoodError(f"Missing tools on PATH: {', '.join(missing)}")
-    if platform.system() == "Linux" and not lingering():
-        print(
-            "dogfood: warning: user services stop when you log out. "
-            "Keep them running with: loginctl enable-linger",
-            file=sys.stderr,
-        )
     host = existing_host(config, environ)
-    if host is not None and not host.ours:
-        if not args.replace_existing:
-            message = (
-                f"A host service you set up yourself exists: {host.path}\n"
-                f"  runs: {shlex.join(host.command)}\n"
-            )
-            if host.wrapper:
-                message += describe_wrapper_drop(host) + "\n"
-            raise DogfoodError(
-                message + "Re-run with --replace-existing to back it up and replace it."
-            )
-        backup = config.home / "backup" / host.path.name
-        if backup.exists():
-            runner.say(f"keeping the existing backup {backup}")
-        else:
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(host.path, backup)
-            runner.say(f"backed up {host.path} to {backup}")
+    if host is None or host.ours:
+        return None
+    if not replace_existing:
+        message = (
+            f"A host service you set up yourself exists: {host.path}\n"
+            f"  runs: {shlex.join(host.command)}\n"
+        )
+        if host.wrapper:
+            message += describe_wrapper_drop(host) + "\n"
+        raise DogfoodError(
+            message + "Re-run with --replace-existing to back it up and replace it."
+        )
+    return host
+
+
+def back_up(config: Config, host: ExistingHost, runner: Runner) -> None:
+    """Keep the user's unit as the one to restore; archive an older, different backup."""
+    backup = config.home / "backup" / host.path.name
+    content = host.path.read_bytes()
+    if backup.exists() and backup.read_bytes() == content:
+        return
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    if backup.exists():
+        archived = backup.with_name(f"{backup.name}.replaced-{secrets.token_hex(4)}")
+        os.replace(backup, archived)
+        runner.say(f"archived the older backup as {archived}")
+    shutil.copy2(host.path, backup)
+    runner.say(f"backed up {host.path} to {backup}")
+
+
+def do_setup(
+    config: Config, runner: Runner, environ: Mapping[str, str], args: argparse.Namespace
+) -> int:
+    host = setup_preflight(config, environ, replace_existing=args.replace_existing)
+    if platform.system() == "Linux" and not lingering():
+        runner.say(
+            "warning: user services stop when you log out. "
+            "Keep them running with: loginctl enable-linger"
+        )
     write_env_file(config.home / "config.env", saved_settings(config, environ))
     install_self(config)
     with update_lock(config):
+        if host is not None:
+            back_up(config, host, runner)
         sha = fetch(config, runner)
         release = build_release(config, sha, runner, environ)
-        healthy, _ = switch_to(config, release, runner, environ, force_host=False)
+        # A host already serving this workspace is replaced; let its running turns finish.
+        _, timed_out = drain(config, runner, environ, release)
+        healthy, _ = switch_to(
+            config, release, runner, environ, regenerate=True, force_host=timed_out
+        )
         current = resolve_link(config.current)
         write_state(
             config,
@@ -1118,15 +1199,22 @@ def detach_command(
 
 
 def detach(config: Config, environ: Mapping[str, str], args: Sequence[str]) -> int:
-    """Start this command in the background, outside the host service."""
+    """Start this command in the background, outside the host service.
+
+    Setup hands `host enable` the caller's environment, which it filters into the unit;
+    everything else gets only the allowlist.
+    """
     script = install_self(config)
     stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"{stamp}-{secrets.token_hex(3)}"
     config.logs.mkdir(parents=True, exist_ok=True)
     log_path = config.logs / f"{args[0]}-{run_id}.log"
-    env = {**detach_environment(config, environ), "OMNIGENT_DOGFOOD_LOG": str(log_path)}
+    inherited = (
+        caller_environment(environ) if args[0] == "setup" else detach_environment(config, environ)
+    )
+    env = {**inherited, "OMNIGENT_DOGFOOD_LOG": str(log_path)}
     if platform.system() == "Darwin" or shutil.which("systemd-run") is None:
-        with log_path.open("a") as log:
+        with open_private(log_path) as log:
             subprocess.Popen(
                 [sys.executable, str(script), *args, "--foreground"],
                 env=env,
@@ -1205,37 +1293,55 @@ def do_logs(config: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def restore_backup(config: Config, runner: Runner, environ: Mapping[str, str]) -> None:
+    """Put the user's own host unit back, then retire the backup so it isn't reused."""
+    target = host_service_path(environ, platform.system())
+    backup = config.home / "backup" / target.name
+    if not backup.exists():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(backup, target)
+    os.replace(backup, backup.with_name(f"{backup.name}.restored-{secrets.token_hex(4)}"))
+    write_state(config, host_unit=None)
+    runner.say(f"restored {target}")
+    if platform.system() == "Darwin":
+        runner.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", target])
+    else:
+        runner.run(["systemctl", "--user", "daemon-reload"])
+        runner.run(["systemctl", "--user", "enable", "--now", HOST_SYSTEMD_UNIT])
+
+
 def do_uninstall(
     config: Config, runner: Runner, environ: Mapping[str, str], args: argparse.Namespace
 ) -> int:
+    failures: list[str] = []
     with update_lock(config):
-        if resolve_link(config.current) is not None:
-            runner.run(
-                omnigent_command(config, "host", "disable"),
-                env=host_enable_environment(config, environ),
-                check=False,
-            )
-        restore_resume(config, runner, environ)
-        remove_ui(runner, environ)
-        backup = config.home / "backup"
-        for saved in backup.glob("*") if backup.exists() else []:
-            target = host_service_path(environ, platform.system())
-            if saved.name != target.name:
-                continue
-            shutil.copy2(saved, target)
-            runner.say(f"restored {target}")
-            write_state(config, host_unit=None)
-            if platform.system() == "Darwin":
-                runner.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", target], check=False)
-            else:
-                runner.run(["systemctl", "--user", "daemon-reload"], check=False)
-                runner.run(
-                    ["systemctl", "--user", "enable", "--now", HOST_SYSTEMD_UNIT], check=False
-                )
+        steps = (
+            ("restore the recovery setting", lambda: restore_resume(config, runner, environ)),
+            ("disable the dogfood host", lambda: disable_host(config, runner, environ)),
+            ("remove the web UI service", lambda: remove_ui(runner, environ)),
+            ("restore your host service", lambda: restore_backup(config, runner, environ)),
+        )
+        for name, step in steps:
+            try:
+                step()
+            except SWITCH_ERRORS as exc:
+                runner.say(f"could not {name}: {exc}")
+                failures.append(f"{name}: {exc}")
+    if failures:
+        raise DogfoodError("Uninstall left work undone:\n- " + "\n- ".join(failures))
     if args.purge:
         shutil.rmtree(config.home)
         print(f"Removed {config.home}")
     return 0
+
+
+def disable_host(config: Config, runner: Runner, environ: Mapping[str, str]) -> None:
+    if resolve_link(config.current) is not None:
+        runner.run(
+            omnigent_command(config, "host", "disable"),
+            env=host_enable_environment(config, environ),
+        )
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1247,6 +1353,7 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Back up and replace your own host service.",
     )
+    setup.add_argument("--foreground", action="store_true", help="Run here instead of detached.")
     for name, text in (
         ("update", "Move to the latest commit."),
         ("rollback", "Go back to the previous release."),
@@ -1273,17 +1380,18 @@ def parser() -> argparse.ArgumentParser:
         "uninstall", help="Remove the dogfood services and restore yours."
     )
     uninstall.add_argument("--purge", action="store_true", help="Also delete the state directory.")
+    uninstall.add_argument(
+        "--foreground", action="store_true", help="Run here instead of detached."
+    )
     return root
 
 
 def open_log(config: Config, command: str, environ: Mapping[str, str]) -> TextIO:
     if path := environ.get("OMNIGENT_DOGFOOD_LOG"):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        return open(path, "a")
+        return open_private(Path(path))
     if command in {"setup", "update", "rollback", "uninstall"}:
-        config.logs.mkdir(parents=True, exist_ok=True)
         stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
-        return _Tee(open(config.logs / f"{command}-{stamp}.log", "a"), sys.stderr)
+        return _Tee(open_private(config.logs / f"{command}-{stamp}.log"), sys.stderr)
     return sys.stderr
 
 
@@ -1306,25 +1414,34 @@ class _Tee:
         return self.streams[0].fileno()
 
 
+# They stop or replace the host, so they run outside it: an agent on that host survives.
+DETACHED_COMMANDS = frozenset({"setup", "update", "rollback", "uninstall"})
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parser().parse_args(argv)
     environ = dict(os.environ)
     try:
         config = load_config(environ)
         if args.command == "settings":
-            for name, (default, text) in SETTINGS.items():
-                print(f"{name}={environ.get(name, default)!s:<28} {text}")
+            for name, value in resolved_settings(environ).items():
+                print(f"{name}={value!s:<28} {SETTINGS[name][1]}")
             return 0
         if args.command in {"setup", "update", "rollback", "login"}:
             check_wrapper_policy(config, environ)
-        if args.command in {"update", "rollback"} and not args.foreground:
-            if not config.server:
+        if args.command in DETACHED_COMMANDS and not args.foreground:
+            if args.command == "setup":
+                setup_preflight(config, environ, replace_existing=args.replace_existing)
+                write_env_file(config.home / "config.env", saved_settings(config, environ))
+            elif not config.server:
                 raise DogfoodError("Run setup first (OMNIGENT_DOGFOOD_SERVER is not set).")
-            return detach(
-                config,
-                environ,
-                [args.command, *(["--force"] if getattr(args, "force", False) else [])],
-            )
+            flags = {
+                "force": "--force",
+                "replace_existing": "--replace-existing",
+                "purge": "--purge",
+            }
+            passed = [flag for name, flag in flags.items() if getattr(args, name, False)]
+            return detach(config, environ, [args.command, *passed])
         if args.command == "login":
             return subprocess.call(
                 omnigent_command(config, "login", "--server", config.server),
@@ -1343,7 +1460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return do_logs(config, args)
         return do_uninstall(config, runner, environ, args)
     except DogfoodError as exc:
-        print(f"dogfood: {exc}", file=sys.stderr)
+        print(f"dogfood: {redact(str(exc))}", file=sys.stderr)
         return 1
 
 

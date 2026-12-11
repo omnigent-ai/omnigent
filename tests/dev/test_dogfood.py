@@ -2,6 +2,7 @@
 
 import argparse
 import importlib.util
+import json
 import os
 import plistlib
 import shlex
@@ -48,13 +49,7 @@ def test_environment_overrides_saved_settings_and_defaults_apply(tmp_path: Path)
     assert config.keep == 2
     assert config.uv_sync_args == ("--frozen", "--extra", "all")
     assert config.current == home / "current"
-
-
-def test_keep_never_drops_below_current_and_previous(tmp_path: Path) -> None:
     assert make_config(tmp_path, OMNIGENT_DOGFOOD_KEEP="1").keep == 2
-
-
-def test_invalid_number_is_reported(tmp_path: Path) -> None:
     with pytest.raises(dogfood.DogfoodError, match="numeric"):
         make_config(tmp_path, OMNIGENT_DOGFOOD_UI_PORT="soon")
 
@@ -97,30 +92,25 @@ ExecStart="/opt/tools/corp" "omni" "host-service-entry" "--server" "https://omni
 """
 
 
-def test_classify_names_the_wrapper_of_a_users_own_host(tmp_path: Path) -> None:
+def test_classify_tells_own_units_from_users_and_names_the_wrapper(tmp_path: Path) -> None:
     host = dogfood.classify_host_service(
         Path("/u/omnigent-host.service"), SYSTEMD_WRAPPED, tmp_path, "Linux"
     )
-
     assert not host.ours
     assert host.wrapper == ("/opt/tools/corp", "omni")
     message = dogfood.describe_wrapper_drop(host)
     assert "`/opt/tools/corp omni`" in message
     assert "without that wrapper" in message
 
-
-def test_classify_recognizes_its_own_unit_and_plists(tmp_path: Path) -> None:
     home = tmp_path / "home"
     python = f"{home}/current/.venv/bin/python"
     ours = f'ExecStart="{python}" "-P" "-m" "omnigent.host.service_entry" "--server" "x"\n'
     assert dogfood.classify_host_service(Path("u"), ours.encode(), home, "Linux").ours
-
     plist = plistlib.dumps(
         {"ProgramArguments": ["/usr/bin/python3", "-m", "omnigent.host.service_entry"]}
     )
     host = dogfood.classify_host_service(Path("p"), plist, home, "Darwin")
-    assert not host.ours
-    assert host.wrapper == ()
+    assert (host.ours, host.wrapper) == (False, ())
 
 
 def test_prune_keeps_current_previous_and_newest(tmp_path: Path) -> None:
@@ -136,19 +126,6 @@ def test_prune_keeps_current_previous_and_newest(tmp_path: Path) -> None:
     )
 
     assert sorted(path.name for path in pruned) == ["r2", "r3"]
-
-
-def test_replace_symlink_swaps_atomically(tmp_path: Path) -> None:
-    first, second = tmp_path / "a", tmp_path / "b"
-    first.mkdir()
-    second.mkdir()
-    link = tmp_path / "current"
-
-    dogfood.replace_symlink(link, first)
-    dogfood.replace_symlink(link, second)
-
-    assert dogfood.resolve_link(link) == second.resolve()
-    assert dogfood.resolve_link(tmp_path / "missing") is None
 
 
 def test_status_helpers_read_host_status_json() -> None:
@@ -179,7 +156,8 @@ def test_ui_unit_serves_the_current_release_against_the_server(tmp_path: Path) -
 
     assert 'Environment="OMNIGENT_URL=https://omnigent.example.com"' in unit
     assert 'Environment="OMNIGENT_DATABRICKS_PROFILE=dev"' in unit
-    assert 'Environment="PATH=/bin:$$HOME/bin"' in unit
+    # Environment= values are literal in systemd; only ExecStart arguments expand `$`.
+    assert 'Environment="PATH=/bin:$HOME/bin"' in unit
     assert f"WorkingDirectory={config.current / 'web'}" in unit.splitlines()
     exec_start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
     argv = shlex.split(exec_start.removeprefix("ExecStart="))
@@ -274,45 +252,149 @@ def test_unwrapped_opt_in_bypasses_the_guard_for_its_own_commands_only(tmp_path:
     )
 
 
-class FakeRunner(dogfood.Runner):
-    """Record commands instead of running them."""
+class FakeSystem:
+    """Stands in for every subprocess the script runs: git, uv, pnpm, omnigent, systemctl."""
 
-    def __init__(self, returncodes: dict[str, list[int]] | None = None) -> None:
-        super().__init__(open(os.devnull, "w"))  # noqa: SIM115
+    def __init__(self, tmp_path: Path, config: "dogfood.Config") -> None:
+        self.config = config
+        self.unit = tmp_path / "xdg" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
+        self.latest = "b" * 40
+        self.host_pid: int | None = None
+        self.broken: set[str] = set()
+        self.global_config: dict[str, object] = {"host": {"name": "box"}}
+        self.returncodes: dict[str, int] = {}
+        self.launchd_loaded = 0
         self.commands: list[list[str]] = []
-        self.returncodes = returncodes or {}
 
-    def run(self, args, **kwargs):
-        argv = [str(arg) for arg in args]
+    def code(self, key: str) -> int:
+        return self.returncodes.get(key, 0)
+
+    def running_release(self) -> str | None:
+        current = dogfood.resolve_link(self.config.current)
+        return current.name if current else None
+
+    def daemons(self, argv: list[str]) -> list[dict[str, object]]:
+        found = []
+        if self.host_pid is not None:
+            healthy = self.running_release() not in self.broken
+            found.append(
+                {
+                    "process": "online",
+                    "host_status": "online" if healthy else "offline",
+                    "pid": self.host_pid,
+                    "server_url": self.config.server,
+                    "sessions": [],
+                }
+            )
+        if "--server" not in argv:
+            # Another workspace's healthy host; only shown when status isn't scoped.
+            found.append({"process": "online", "host_status": "online", "pid": 999})
+        return found
+
+    def omnigent(self, args: list[str], env: dict[str, str]) -> tuple[int, str]:
+        if args[:2] == ["host", "status"]:
+            return 0, json.dumps({"daemons": self.daemons(args)})
+        if args[:2] == ["host", "enable"]:
+            if self.code("enable"):
+                return self.code("enable"), ""
+            kept = [f'Environment="{k}={v}"' for k, v in sorted(env.items()) if k != "PATH"]
+            python = self.config.current / ".venv" / "bin" / "python"
+            self.unit.parent.mkdir(parents=True, exist_ok=True)
+            self.unit.write_text(
+                "[Service]\n" + "\n".join(kept) + f'\nExecStart="{python}" "-P" "-m"\n'
+            )
+            self.host_pid = (self.host_pid or 100) + 1
+            return 0, ""
+        if args[:2] == ["host", "disable"]:
+            self.unit.unlink(missing_ok=True)
+            self.host_pid = None
+            return 0, ""
+        return 0, ""
+
+    def python(self, code: str, argv: list[str]) -> tuple[int, str]:
+        host = self.global_config.setdefault("host", {})
+        assert isinstance(host, dict)
+        if code == dogfood.READ_RESUME_CODE:
+            key = "recover_interrupted_sessions"
+            return 0, json.dumps({"present": key in host, "value": host.get(key)})
+        if code == dogfood.SET_RESUME_CODE:
+            host["recover_interrupted_sessions"] = True
+        if code == dogfood.RESTORE_RESUME_CODE:
+            if self.code("restore"):
+                return self.code("restore"), ""
+            prior = json.loads(argv[-1])
+            host.pop("recover_interrupted_sessions", None)
+            if prior["present"]:
+                host["recover_interrupted_sessions"] = prior["value"]
+        return 0, ""
+
+    def __call__(self, argv, cwd=None, env=None, **kwargs):
+        argv = [str(part) for part in argv]
         self.commands.append(argv)
-        codes = self.returncodes.get(argv[1] if len(argv) > 1 else "", [])
-        code = codes.pop(0) if codes else 0
-        return dogfood.subprocess.CompletedProcess(argv, code, "{}", "")
+        code, out = 0, ""
+        if argv[0] == "git":
+            if "clone" in argv:
+                (Path(argv[-1]) / ".git").mkdir(parents=True)
+            elif "rev-parse" in argv:
+                out = self.latest + "\n"
+            elif argv[3:5] == ["worktree", "add"]:
+                Path(argv[-2]).mkdir(parents=True)
+            elif argv[3:5] == ["worktree", "remove"]:
+                dogfood.shutil.rmtree(argv[-1], ignore_errors=True)
+        elif argv[0] == "uv":
+            code = self.code("uv")
+        elif "-c" in argv:
+            code, out = self.python(argv[argv.index("-c") + 1], argv)
+        elif "-m" in argv and "omnigent" in argv:
+            code, out = self.omnigent(argv[argv.index("omnigent") + 1 :], dict(env or {}))
+        elif argv[0] == "systemctl" and "restart" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
+            code = self.code("restart")
+            if not code:
+                self.host_pid = (self.host_pid or 100) + 1
+        elif argv[0] == "loginctl":
+            out = "Linger=yes\n"
+        elif argv[0] == "launchctl" and argv[1] == "print":
+            code = 0 if self.launchd_loaded else 113
+            self.launchd_loaded = max(0, self.launchd_loaded - 1)
+        return dogfood.subprocess.CompletedProcess(argv, code, out, "")
+
+    def ran(self, *words: str) -> bool:
+        return any(all(word in argv for word in words) for argv in self.commands)
 
 
 @pytest.fixture
-def flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """A dogfood home with releases A (current) and Z (previous), and scripted restarts."""
-    config = make_config(tmp_path, OMNIGENT_DOGFOOD_UI="0")
-    for name in ("a" * 12, "b" * 12, "z" * 12):
-        (config.releases / name).mkdir(parents=True)
-    dogfood.switch_links(config, config.releases / ("a" * 12), config.releases / ("z" * 12))
-    outcomes: list[object] = []
+def system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
+    config = make_config(
+        tmp_path,
+        OMNIGENT_DOGFOOD_UI="0",
+        OMNIGENT_DOGFOOD_HEALTH_TIMEOUT="0.2",
+        OMNIGENT_DOGFOOD_DRAIN_TIMEOUT="0.2",
+    )
+    fake = FakeSystem(tmp_path, config)
+    monkeypatch.setattr(dogfood.subprocess, "run", fake)
+    monkeypatch.setattr(dogfood.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(dogfood.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(dogfood.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(dogfood, "RECOVERY_SETTLE_S", 0)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    return fake
 
-    def restart(*args, **kwargs):
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
 
-    monkeypatch.setattr(dogfood, "fetch", lambda *args: "b" * 40)
-    monkeypatch.setattr(dogfood, "build_release", lambda c, sha, *a: c.releases / sha[:12])
-    monkeypatch.setattr(dogfood, "drain", lambda *args: ([], False))
-    monkeypatch.setattr(dogfood, "host_status", lambda *args: [])
-    monkeypatch.setattr(dogfood, "restart_services", restart)
-    monkeypatch.setattr(dogfood, "prune", lambda *args: None)
-    monkeypatch.setattr(dogfood, "session_summary", lambda *args: {})
-    return config, outcomes
+def runner() -> "dogfood.Runner":
+    return dogfood.Runner(open(os.devnull, "w"))
+
+
+def environ_for(tmp_path: Path, **extra: str) -> dict[str, str]:
+    return {"PATH": "/usr/bin", "XDG_CONFIG_HOME": str(tmp_path / "xdg"), **extra}
+
+
+def setup_args(replace: bool = False) -> argparse.Namespace:
+    return argparse.Namespace(replace_existing=replace, foreground=True)
+
+
+def install(system: FakeSystem, tmp_path: Path, sha: str, **extra: str) -> None:
+    system.latest = sha * 40
+    dogfood.do_setup(system.config, runner(), environ_for(tmp_path, **extra), setup_args(True))
 
 
 def links(config: "dogfood.Config") -> tuple[str | None, str | None]:
@@ -320,140 +402,233 @@ def links(config: "dogfood.Config") -> tuple[str | None, str | None]:
     return (current.name[0] if current else None, previous.name[0] if previous else None)
 
 
-def test_healthy_update_moves_current_and_previous(flow) -> None:
-    config, outcomes = flow
-    outcomes.append(True)
-
-    assert dogfood.do_update(config, FakeRunner(), {}, force=False) == 0
-    assert links(config) == ("b", "a")
-    assert dogfood.read_state(config)["last_update"]["result"] == "ok"
+def update(system: FakeSystem, tmp_path: Path, sha: str, *, force: bool = False) -> int:
+    system.latest = sha * 40
+    environ = dogfood.detach_environment(system.config, environ_for(tmp_path))
+    return dogfood.do_update(system.config, runner(), environ, force=force)
 
 
-@pytest.mark.parametrize("failure", [False, dogfood.DogfoodError("host enable failed")])
-def test_failed_activation_rolls_back_both_links(flow, failure: object) -> None:
-    config, outcomes = flow
-    outcomes.extend([failure, True])
+def test_update_moves_both_links_and_restarts_the_installed_unit(system, tmp_path) -> None:
+    install(system, tmp_path, "a", OMNIGENT_DISABLE_KEYRING="1")
+    installed = system.unit.read_bytes()
+    pid = system.host_pid
 
-    assert dogfood.do_update(config, FakeRunner(), {}, force=False) == 1
-    assert links(config) == ("a", "z")
-    assert dogfood.read_state(config)["last_update"]["result"] == "rolled back"
-    assert outcomes == []
+    assert update(system, tmp_path, "b") == 0
 
-
-def test_failed_build_leaves_the_running_release_alone(flow, monkeypatch) -> None:
-    config, _ = flow
-
-    def broken_build(*args):
-        raise dogfood.DogfoodError("uv sync failed")
-
-    monkeypatch.setattr(dogfood, "build_release", broken_build)
-
-    assert dogfood.do_update(config, FakeRunner(), {}, force=False) == 1
-    assert links(config) == ("a", "z")
-    assert dogfood.read_state(config)["last_update"]["result"] == "failed: uv sync failed"
+    assert links(system.config) == ("b", "a")
+    assert system.host_pid != pid
+    # A detached update sees only an allowlisted environment, so it must not rewrite the unit.
+    assert system.unit.read_bytes() == installed
+    assert b"OMNIGENT_DISABLE_KEYRING=1" in installed
+    assert dogfood.read_state(system.config)["last_update"]["result"] == "ok"
 
 
-def test_forced_update_of_the_current_release_does_not_roll_back_onto_itself(flow, monkeypatch):
-    config, outcomes = flow
-    monkeypatch.setattr(dogfood, "fetch", lambda *args: "a" * 40)
-    outcomes.append(False)
+def test_an_unrelated_healthy_host_does_not_hide_a_failed_update(system, tmp_path) -> None:
+    install(system, tmp_path, "a")
+    system.broken.add("b" * 12)
 
-    assert dogfood.do_update(config, FakeRunner(), {}, force=True) == 1
-    assert links(config) == ("a", "z")
-    assert outcomes == []
+    assert update(system, tmp_path, "b") == 1
 
-
-def test_rollback_swaps_links_and_undoes_itself_when_unhealthy(flow) -> None:
-    config, outcomes = flow
-    outcomes.extend([False, True])
-
-    assert dogfood.do_rollback(config, FakeRunner(), {}) == 1
-    assert links(config) == ("a", "z")
-    assert dogfood.read_state(config)["last_rollback"]["undone"] is True
+    assert links(system.config) == ("a", None)
+    assert all("--server" in argv for argv in system.commands if "status" in argv)
 
 
-@pytest.fixture
-def user_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr(dogfood.platform, "system", lambda: "Linux")
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
-    path = tmp_path / "xdg" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
-    path.parent.mkdir(parents=True)
-    path.write_bytes(SYSTEMD_WRAPPED)
-    return path
+@pytest.mark.parametrize("failure", ["restart", "unit-dir"])
+def test_any_failure_after_the_switch_rolls_both_links_back(system, tmp_path, failure) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    if failure == "restart":
+        system.returncodes["restart"] = 1
+    else:
+        # The UI unit path can't be written: an OSError, not a DogfoodError.
+        object.__setattr__(system.config, "ui", True)
+        dogfood.ui_service_path(environ_for(tmp_path)).mkdir(parents=True)
+
+    assert update(system, tmp_path, "b") == 1
+
+    assert links(system.config) == ("a", "z")
+    assert dogfood.read_state(system.config)["last_update"]["result"] == "rolled back"
 
 
-def test_setup_backs_up_a_users_unit_once_and_uninstall_restores_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user_unit: Path, flow
-) -> None:
-    config, outcomes = flow
-    environ = {"XDG_CONFIG_HOME": str(tmp_path / "xdg")}
-    monkeypatch.setattr(dogfood, "check_tools", lambda config: [])
-    monkeypatch.setattr(dogfood, "lingering", lambda: True)
-    backup = config.home / "backup" / dogfood.HOST_SYSTEMD_UNIT
+def test_failed_build_leaves_the_running_release_alone(system, tmp_path) -> None:
+    install(system, tmp_path, "a")
+    pid = system.host_pid
+    system.returncodes["uv"] = 1
+
+    assert update(system, tmp_path, "b") == 1
+
+    assert links(system.config) == ("a", None)
+    assert system.host_pid == pid
+    assert not (system.config.releases / ("b" * 12)).exists()
+    assert dogfood.read_state(system.config)["last_update"]["result"].startswith("failed")
+
+
+def test_forced_update_of_the_current_release_does_not_roll_onto_itself(system, tmp_path):
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    system.broken.add("a" * 12)
+
+    assert update(system, tmp_path, "a", force=True) == 1
+    assert links(system.config) == ("a", "z")
+
+
+def test_a_failed_rollback_undoes_itself(system, tmp_path) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    system.broken.add("z" * 12)
+
+    assert dogfood.do_rollback(system.config, runner(), environ_for(tmp_path)) == 1
+
+    assert links(system.config) == ("a", "z")
+    assert dogfood.read_state(system.config)["last_rollback"]["undone"] is True
+
+
+def test_each_installation_keeps_its_own_backup(system, tmp_path) -> None:
+    environ = environ_for(tmp_path)
+    system.unit.parent.mkdir(parents=True)
+    system.unit.write_bytes(SYSTEMD_WRAPPED)
 
     with pytest.raises(dogfood.DogfoodError, match="without that wrapper"):
-        dogfood.do_setup(config, FakeRunner(), environ, argparse.Namespace(replace_existing=False))
-    assert not backup.exists()
+        dogfood.do_setup(system.config, runner(), environ, setup_args(False))
+    assert not (system.config.home / "backup").exists()
 
-    outcomes.append(True)
-    dogfood.do_setup(config, FakeRunner(), environ, argparse.Namespace(replace_existing=True))
-    assert backup.read_bytes() == SYSTEMD_WRAPPED
+    install(system, tmp_path, "a")
+    dogfood.do_uninstall(system.config, runner(), environ, argparse.Namespace(purge=False))
+    assert system.unit.read_bytes() == SYSTEMD_WRAPPED
 
-    # A later replace must not clobber the original backup with some other unit.
-    user_unit.write_bytes(b'[Service]\nExecStart="/opt/other" "host-service-entry"\n')
-    outcomes.append(True)
-    dogfood.do_setup(config, FakeRunner(), environ, argparse.Namespace(replace_existing=True))
-    assert backup.read_bytes() == SYSTEMD_WRAPPED
-
-    runner = FakeRunner()
-    dogfood.do_uninstall(config, runner, environ, argparse.Namespace(purge=False))
-    assert user_unit.read_bytes() == SYSTEMD_WRAPPED
-    assert ["systemctl", "--user", "enable", "--now", dogfood.HOST_SYSTEMD_UNIT] in runner.commands
+    # The user installs a different host of their own, then dogfoods again.
+    other = SYSTEMD_WRAPPED.replace(b"/opt/tools/corp", b"/opt/tools/other")
+    system.unit.write_bytes(other)
+    install(system, tmp_path, "a")
+    dogfood.do_uninstall(system.config, runner(), environ, argparse.Namespace(purge=False))
+    assert system.unit.read_bytes() == other
+    assert system.ran("systemctl", "--user", "enable", "--now", dogfood.HOST_SYSTEMD_UNIT)
 
 
-def test_a_unit_dogfood_wrote_through_a_wrapper_is_recognized_as_its_own(
-    tmp_path: Path, user_unit: Path
+def test_a_unit_dogfood_wrote_through_a_wrapper_is_recognized_as_its_own(system, tmp_path) -> None:
+    config, environ = system.config, environ_for(tmp_path)
+    system.unit.parent.mkdir(parents=True)
+    system.unit.write_bytes(SYSTEMD_WRAPPED)
+    assert not dogfood.existing_host(config, environ).ours
+
+    dogfood.record_host_unit(config, environ)
+
+    assert dogfood.existing_host(config, environ).ours
+    system.unit.write_bytes(SYSTEMD_WRAPPED + b"# edited by the user\n")
+    assert not dogfood.existing_host(config, environ).ours
+
+
+@pytest.mark.parametrize("command", ["setup", "uninstall"])
+def test_setup_and_uninstall_detach_before_touching_the_host(
+    system, tmp_path, monkeypatch, command
 ) -> None:
-    config = make_config(tmp_path)
-    assert not dogfood.existing_host(config, {"XDG_CONFIG_HOME": str(tmp_path / "xdg")}).ours
+    for name, value in environ_for(tmp_path).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OMNIGENT_DOGFOOD_HOME", str(system.config.home))
+    monkeypatch.setenv("OMNIGENT_DOGFOOD_SERVER", system.config.server)
+    detached: list[list[str]] = []
+    monkeypatch.setattr(dogfood, "detach", lambda config, environ, args: detached.append(args))
+    system.host_pid = 101
 
-    dogfood.record_host_unit(config, {"XDG_CONFIG_HOME": str(tmp_path / "xdg")})
+    assert dogfood.main([command]) in (0, None)
 
-    assert dogfood.existing_host(config, {"XDG_CONFIG_HOME": str(tmp_path / "xdg")}).ours
-    user_unit.write_bytes(SYSTEMD_WRAPPED + b"# edited by the user\n")
-    assert not dogfood.existing_host(config, {"XDG_CONFIG_HOME": str(tmp_path / "xdg")}).ours
+    assert detached and detached[0][0] == command
+    assert not system.ran("host", "enable") and not system.ran("host", "disable")
+    assert system.host_pid == 101
 
 
-def test_resume_records_the_prior_value_once_and_uninstall_restores_it(tmp_path: Path) -> None:
+def test_resume_setting_is_restored_and_kept_when_restoring_fails(system, tmp_path) -> None:
+    install(system, tmp_path, "a")
+    assert system.global_config["host"] == {"name": "box", "recover_interrupted_sessions": True}
+    system.returncodes["restore"] = 1
+
+    with pytest.raises(dogfood.DogfoodError, match="recover_interrupted_sessions"):
+        dogfood.do_uninstall(
+            system.config, runner(), environ_for(tmp_path), argparse.Namespace(purge=False)
+        )
+    assert dogfood.read_state(system.config)["resume_prior"] == {"present": False, "value": None}
+
+    system.returncodes["restore"] = 0
+    install(system, tmp_path, "a")
+    dogfood.do_uninstall(
+        system.config, runner(), environ_for(tmp_path), argparse.Namespace(purge=False)
+    )
+    assert system.global_config["host"] == {"name": "box"}
+    assert "resume_prior" not in dogfood.read_state(system.config)
+
+
+def test_resume_restore_rewrites_the_real_config_file(tmp_path, monkeypatch) -> None:
+    config_home = tmp_path / "cfg"
+    config_home.mkdir()
+    (config_home / "config.yaml").write_text("host:\n  name: box\n")
     config = make_config(tmp_path)
     (config.releases / "r").mkdir(parents=True)
     dogfood.switch_links(config, config.releases / "r", None)
+    monkeypatch.setattr(dogfood, "release_python", lambda release: Path(sys.executable))
+    environ = {"OMNIGENT_CONFIG_HOME": str(config_home), "HOME": str(tmp_path)}
 
-    class PriorRunner(FakeRunner):
-        def run(self, args, **kwargs):
-            result = super().run(args, **kwargs)
-            if dogfood.READ_RESUME_CODE in result.args:
-                result.stdout = '{"present": false, "value": null}'
-            return result
+    dogfood.enable_resume(config, runner(), environ)
+    assert "recover_interrupted_sessions: true" in (config_home / "config.yaml").read_text()
 
-    runner = PriorRunner()
-    dogfood.enable_resume(config, runner, {})
-    dogfood.enable_resume(config, runner, {})
-    reads = [argv for argv in runner.commands if dogfood.READ_RESUME_CODE in argv]
-    assert len(reads) == 1
-    assert dogfood.read_state(config)["resume_prior"] == {"present": False, "value": None}
+    config_home.chmod(0o500)
+    (config_home / "config.yaml").chmod(0o400)
+    try:
+        with pytest.raises(dogfood.DogfoodError):
+            dogfood.restore_resume(config, runner(), environ)
+        assert "resume_prior" in dogfood.read_state(config)
+    finally:
+        config_home.chmod(0o700)
+        (config_home / "config.yaml").chmod(0o600)
 
-    dogfood.restore_resume(config, runner, {})
-    restore = runner.commands[-1]
-    assert dogfood.RESTORE_RESUME_CODE in restore
-    assert restore[-1] == '{"present": false, "value": null}'
-    assert "resume_prior" not in dogfood.read_state(config)
+    dogfood.restore_resume(config, runner(), environ)
+    text = (config_home / "config.yaml").read_text()
+    assert "recover_interrupted_sessions" not in text and "name: box" in text
 
 
-def test_launchd_unload_wait_polls_until_the_job_is_gone(monkeypatch) -> None:
-    monkeypatch.setattr(dogfood.time, "sleep", lambda seconds: None)
-    runner = FakeRunner({"print": [0, 0, 113]})
+@pytest.mark.parametrize("still_loaded", [0, 10_000])
+def test_launchd_ui_install_waits_for_the_old_job_to_unload(
+    system, tmp_path, monkeypatch, still_loaded
+) -> None:
+    monkeypatch.setattr(dogfood.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(dogfood.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(dogfood, "LAUNCHD_UNLOAD_TIMEOUT_S", 0.05)
+    system.launchd_loaded = still_loaded
+    plist = tmp_path / "Library" / "LaunchAgents" / f"{dogfood.UI_LAUNCHD_LABEL}.plist"
 
-    dogfood.wait_launchd_unloaded(runner, "gui/1/ai.omnigent.dogfood-ui")
+    if still_loaded:
+        with pytest.raises(dogfood.DogfoodError, match="did not unload"):
+            dogfood.install_ui(system.config, runner(), {})
+        assert not plist.exists()
+        assert not system.ran("launchctl", "bootstrap")
+    else:
+        dogfood.install_ui(system.config, runner(), {})
+        payload = plistlib.loads(plist.read_bytes())
+        assert payload["ProgramArguments"][:2] == [
+            str(system.config.current / "web/node_modules/.bin/vite"),
+            "preview",
+        ]
+        assert system.ran("launchctl", "bootstrap")
 
-    assert [argv[1] for argv in runner.commands] == ["print", "print", "print"]
+
+def test_settings_shows_the_saved_values(tmp_path, monkeypatch, capsys) -> None:
+    home = tmp_path / "home"
+    dogfood.write_env_file(
+        home / "config.env", {"OMNIGENT_DOGFOOD_SERVER": "https://saved.example.com"}
+    )
+    monkeypatch.setenv("OMNIGENT_DOGFOOD_HOME", str(home))
+    monkeypatch.delenv("OMNIGENT_DOGFOOD_SERVER", raising=False)
+
+    assert dogfood.main(["settings"]) == 0
+    assert "OMNIGENT_DOGFOOD_SERVER=https://saved.example.com" in capsys.readouterr().out
+
+
+def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
+    config = make_config(tmp_path)
+    log = dogfood.open_log(config, "update", {})
+    dogfood.Runner(log).say("$ uv sync --index-url https://user:hunter2@mirror.example.com/simple")
+    log.flush()
+
+    (path,) = config.logs.glob("update-*.log")
+    assert path.stat().st_mode & 0o777 == 0o600
+    text = path.read_text()
+    assert "hunter2" not in text and "https://***@mirror.example.com" in text

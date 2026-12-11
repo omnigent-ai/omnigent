@@ -42,33 +42,44 @@ setup stops and explains what a host run from source drops. Set
 
 | Command | What it does |
 |---|---|
-| `setup [--replace-existing]` | Clone, build the latest commit, then start the host and UI. |
+| `setup [--replace-existing]` | Check, then (detached) clone, build the latest commit and start the host and UI. |
 | `login` | Sign the release's omnigent in to the server. Interactive, so run it yourself. |
 | `update [--force]` | Move to the latest commit (detached; returns at once). `--force` re-activates the latest release even if it is current. |
 | `rollback` | Go back to the previous release (detached). |
 | `status [--fetch]` | Releases, service states, last update; `--fetch` adds commits behind. |
 | `logs [-n N]` | Tail the latest setup, update or rollback log. |
 | `settings` | List the settings below with their current values. |
-| `uninstall [--purge]` | Remove the dogfood services and restore your own host service. |
+| `uninstall [--purge]` | Remove the dogfood services and restore your own host service (detached). |
 
-`update` and `rollback` start themselves in a transient `systemd-run --user` unit
-(macOS: a new session). That way restarting the host can't stop them, or the
-terminal you ran them from if that terminal belongs to the host. They inherit only
-an allowlist of variables (paths, locale, proxies, CA bundles, package indexes,
-`OMNIGENT_DOGFOOD_*` and the Databricks profile name), never tokens. Credentials
-must come from files the host already reads, such as your Databricks CLI profile or
-`~/.omnigent`. Add other names with `OMNIGENT_DOGFOOD_PASS_ENV`. Each update:
+`setup`, `update`, `rollback` and `uninstall` start themselves in a transient
+`systemd-run --user` unit (macOS: a new session) and return at once; add
+`--foreground` to run one in place. That way stopping or restarting the host can't
+kill them, or the agent and terminal that started them, and the starting agent's
+turn can finish instead of holding up the drain. Setup checks its inputs before it
+detaches, so refusals still show up where you ran it.
+
+Setup passes `omnigent host enable` the environment you ran it in. `host enable`
+keeps the variables it allows in the host unit, as when you run it yourself. Updates
+and rollbacks don't rewrite the unit: its ExecStart goes through `current`, so they
+only restart it and keep the environment setup installed. Run setup again to change
+it. Updates and rollbacks inherit only an allowlist of variable names (paths,
+locale, proxies, CA bundles, package indexes, `OMNIGENT_DOGFOOD_*` and the
+Databricks profile name), never tokens. Add other names with
+`OMNIGENT_DOGFOOD_PASS_ENV`. Logs are readable only by you, and `user:password@` in
+URLs is hidden from them. Each update:
 
 1. Fetches, and stops if the commit is already current.
 2. Builds `releases/<sha>`: `uv sync`, then `pnpm install` and `vite build` for the UI.
    It checks that the new venv imports the host entry point. A failed build leaves
    the running release alone.
 3. Waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for running turns to finish.
-4. Points `current` at the new release and `previous` at the old one, runs
-   `omnigent host enable` from it and restarts the UI.
-5. Waits for a new host process that the server reports online. If none appears,
-   or any step after switching `current` fails, it puts `current` and `previous`
-   back and restarts the old release.
+4. Points `current` at the new release and `previous` at the old one, then
+   restarts the host and the UI.
+5. Waits for a new host process that the server reports online for
+   `OMNIGENT_DOGFOOD_SERVER`; hosts for other servers don't count. If none
+   appears, or any step after switching `current` fails (including file and
+   process errors), it puts `current` and `previous` back and restarts the old
+   release.
 6. Deletes releases beyond `OMNIGENT_DOGFOOD_KEEP`, never `current` or `previous`.
 
 ## Restarts and running sessions
@@ -80,11 +91,14 @@ were cut off are then resumed after the restart, on servers that allow recovery
 (the stock `omnigent server` does). Idle sessions start a new runner on their
 next message. `status` lists the sessions the last update interrupted and their
 state afterwards. The setting also applies to any other host you run, so setup
-records its previous value and `uninstall` puts it back.
+records its previous value and `uninstall` puts it back. If putting it back fails,
+`uninstall` says so and keeps the recorded value for the next try.
 
 `state.json` records the host unit dogfood wrote (path and hash), so setup can tell
-it from one you wrote yourself even when it runs through a wrapper. A backup in
-`backup/` is never overwritten.
+it from one you wrote yourself even when it runs through a wrapper. Setup backs up
+your own unit before replacing it. An older, different backup is archived next to
+it, never overwritten. `uninstall` restores the current backup, then retires it,
+so a later setup backs up whatever you have installed by then.
 
 ## Settings
 
