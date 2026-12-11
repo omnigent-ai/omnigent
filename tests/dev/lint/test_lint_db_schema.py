@@ -6,9 +6,10 @@ import re
 import textwrap
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 import yaml
-from sqlalchemy.dialects.mysql import VARBINARY
+from sqlalchemy.dialects.mysql import LONGTEXT, VARBINARY
 
 import dev.lint.lint_db_schema as lint
 from dev.lint._framework import disabled_rules_by_line
@@ -249,3 +250,91 @@ def test_precommit_hook_runs_when_only_the_baseline_changes() -> None:
         hook for repo in config["repos"] for hook in repo["hooks"] if hook["id"] == "custom-lint"
     )
     assert re.search(hook["files"], lint.BASELINE.relative_to(Path.cwd()).as_posix())
+
+
+def test_baseline_entries_absent_at_the_merge_base_are_reported() -> None:
+    base = {
+        "existing_tables": ["notes"],
+        "existing_migrations": ["a1.py"],
+        "violations": ["db-no-text notes.body", "db-no-json notes.doc"],
+    }
+    shrunk = {**base, "violations": ["db-no-text notes.body"]}
+    assert lint.baseline_growth(shrunk, base) == []
+    grown = {
+        "existing_tables": ["notes", "drafts"],
+        "existing_migrations": ["a1.py", "b2.py"],
+        "violations": [*base["violations"], "db-no-float notes.ratio"],
+    }
+    messages = lint.baseline_growth(grown, base)
+    assert [message.split("`")[1:4] for message in messages] == [
+        ["drafts", " was added to ", "existing_tables"],
+        ["b2.py", " was added to ", "existing_migrations"],
+        ["db-no-float notes.ratio", " was added to ", "violations"],
+    ]
+
+
+def test_edit_to_an_existing_migration_reports_only_what_it_adds() -> None:
+    path = "b2_change.py"
+    base_source = _HISTORY[path]
+    # Unrelated edit: the old findings are not reported again.
+    reworded = {**_HISTORY, path: base_source.replace("pass", "pass  # no-op")}
+    assert lint.edited_migration_violations(reworded, path, base_source) == []
+    # A second drop of an unrenamed column is new, even though the file already had one.
+    added = base_source.replace(
+        '    op.drop_column("notes", "title")\n',
+        '    op.drop_column("notes", "title")\n    op.drop_column("notes", "summary")\n',
+    )
+    found = lint.edited_migration_violations({**_HISTORY, path: added}, path, base_source)
+    assert [(item.rule, item.table, item.item) for item in found] == [
+        ("db-rename-before-drop", "notes", "summary")
+    ]
+    # Absent at the merge base: every finding is new.
+    assert len(lint.edited_migration_violations(_HISTORY, path, None)) == len(
+        lint.migration_violations(_HISTORY, [path])
+    )
+
+
+def test_suppression_without_a_reason_is_reported() -> None:
+    source = (
+        "a = 1  # custom-lint: disable=db-no-float -- ratio of two floats\n"
+        "b = 2  # custom-lint: disable=db-no-float\n"
+        "# custom-lint: disable-next=db-no-json -- reviewed\n"
+        "c = 3\n"
+    )
+    found = [
+        lint.Violation("db-no-float", "t", "a", "", "m.py", 1),
+        lint.Violation("db-no-float", "t", "b", "", "m.py", 2),
+        lint.Violation("db-no-json", "t", "c", "", "m.py", 4),
+    ]
+    messages = lint.unexplained_suppressions(found, {"m.py": source})
+    assert [message.split(":")[:2] for message in messages] == [["m.py", "2"]]
+
+
+def test_missing_merge_base_skips_with_a_notice_unless_required(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(lint, "_merge_base", lambda: None)
+    monkeypatch.delenv(lint.REQUIRE_BASE_ENV, raising=False)
+    assert lint._base_checks({}, {}, set()) == ([], [])
+    assert "not checked" in capsys.readouterr().err
+    monkeypatch.setenv(lint.REQUIRE_BASE_ENV, "1")
+    messages, found = lint._base_checks({}, {}, set())
+    assert found == [] and len(messages) == 1 and "no merge base" in messages[0]
+
+
+def test_column_type_findings_are_keyed_by_mysql_type() -> None:
+    """Changing a grandfathered column's type gives it a new key, so it is reported again."""
+
+    def keys(column_type: sa.types.TypeEngine[object]) -> set[str]:
+        table = sa.Table(
+            "notes",
+            sa.MetaData(),
+            sa.Column("id", Uuid16(), primary_key=True),
+            sa.Column("body", column_type),
+        )
+        return {found.key for found in lint.table_violations(table, new_table=False)}
+
+    assert keys(sa.Text()) == {"db-no-text notes.body TEXT"}
+    assert keys(sa.Text().with_variant(LONGTEXT(), "mysql")) == {"db-no-text notes.body LONGTEXT"}
+    assert keys(sa.String(4096)) == {"db-column-size notes.body VARCHAR(4096)"}
+    assert keys(sa.String(5000)) == {"db-column-size notes.body VARCHAR(5000)"}

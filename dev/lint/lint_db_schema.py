@@ -7,20 +7,27 @@ and the guide section.
 
 Model rules run over ``OmnigentBase.metadata`` and ``ConversationBase.metadata``,
 with column types compiled for MySQL and PostgreSQL. Migration rules run over the
-``upgrade()`` path of every migration not listed in the baseline.
+``upgrade()`` path of every migration not listed in the baseline, and of a listed
+migration that the branch edits, reporting only what the edit adds.
 
 Existing cases are grandfathered in ``db_schema_baseline.json``:
 
 * ``existing_tables``: tables that predate this check. Rules that the guide limits
   to new tables (database defaults) skip them.
-* ``existing_migrations``: migration files that predate this check and are not
-  scanned.
+* ``existing_migrations``: migration files that predate this check. They are not
+  scanned unless edited.
 * ``violations``: grandfathered ``<sub-rule> <table>.<column or index>`` model
-  findings. A fixed one must be removed, so the baseline only shrinks.
+  findings. A fixed one must be removed.
+
+The baseline may only shrink: an entry that the merge base's copy of the baseline
+lacks is reported. The merge base is with ``$DB_SCHEMA_BASE_REF`` (default
+``origin/main``). Without one, as in a shallow clone, the growth and edited-migration
+checks are skipped with a notice, unless ``DB_SCHEMA_REQUIRE_BASE=1`` (set in CI's
+pre-commit job) makes that a failure.
 
 An intentional case carries ``# custom-lint: disable=<sub-rule> -- <reason>`` on
 the first line of the column, index, or migration call (``db-schema`` disables
-every sub-rule there).
+every sub-rule there). A suppression without a ``-- <reason>`` is reported.
 """
 
 from __future__ import annotations
@@ -28,11 +35,13 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -42,11 +51,18 @@ HINT = (
     "docs/DATABASE_BEST_PRACTICES.md. If a case is intentional, add\n"
     "`# custom-lint: disable=<sub-rule> -- <reason>` on the first line of the column,\n"
     "index or migration call, and explain it in the PR. After fixing a grandfathered\n"
-    "case, remove it from dev/lint/db_schema_baseline.json."
+    "case, remove it from dev/lint/db_schema_baseline.json. Never add entries to it."
 )
 BASELINE = Path(__file__).with_name("db_schema_baseline.json")
 MIGRATIONS_DIR = Path("omnigent/db/migrations/versions")
 GUIDE = "docs/DATABASE_BEST_PRACTICES.md"
+BASE_REF_ENV = "DB_SCHEMA_BASE_REF"
+REQUIRE_BASE_ENV = "DB_SCHEMA_REQUIRE_BASE"
+DEFAULT_BASE_REF = "origin/main"
+_BASELINE_SECTIONS = ("existing_tables", "existing_migrations", "violations")
+_SUPPRESSION_REASON = r"custom-lint:\s*disable{}=[a-z0-9,\s-]*?\s--\s*\S"
+_REASON_ON_LINE = re.compile(_SUPPRESSION_REASON.format(""))
+_REASON_ON_NEXT = re.compile(_SUPPRESSION_REASON.format("-next"))
 
 # Most bytes a new column value may take (guide: "Size and layout").
 MAX_VALUE_BYTES = 16_383
@@ -84,6 +100,8 @@ class Violation:
     :param message: Why it violates the guide and how to fix it.
     :param path: Source file, when known.
     :param line: 1-indexed line of the definition or call, when known.
+    :param detail: For a column-type finding, the column's MySQL type, so that a
+        grandfathered column whose type changes is reported again.
     """
 
     rule: str
@@ -92,11 +110,13 @@ class Violation:
     message: str
     path: str = ""
     line: int = 0
+    detail: str = ""
 
     @property
     def key(self) -> str:
-        """The baseline key: ``<rule> <table>.<item>``."""
-        return f"{self.rule} {self.table}.{self.item}"
+        """The baseline key: ``<rule> <table>.<item>``, then `` <detail>`` if any."""
+        key = f"{self.rule} {self.table}.{self.item}"
+        return f"{key} {self.detail}" if self.detail else key
 
     def render(self) -> str:
         where = f"{self.path}:{self.line}" if self.path else self.table
@@ -380,8 +400,17 @@ def _column_violations(
 ) -> Iterator[Violation]:
     from sqlalchemy import Enum
 
+    on_mysql = _compile_type(column, mysql_dialect)
+    on_postgresql = _compile_type(column, postgresql_dialect)
+    if on_mysql is None:
+        mysql_type = "?"
+    elif on_mysql.length is None:
+        mysql_type = on_mysql.name
+    else:
+        mysql_type = f"{on_mysql.name}({on_mysql.length})"
+
     def violation(rule: str, message: str) -> Violation:
-        return Violation(rule, table.name, column.name, message)
+        return Violation(rule, table.name, column.name, message, detail=mysql_type)
 
     if column.computed is not None:
         yield violation(
@@ -389,8 +418,6 @@ def _column_violations(
             "is a generated column. Maintain an ordinary column in application code "
             f"({GUIDE} > Types and constraints).",
         )
-    on_mysql = _compile_type(column, mysql_dialect)
-    on_postgresql = _compile_type(column, postgresql_dialect)
     rendered = [sql_type for sql_type in (on_mysql, on_postgresql) if sql_type is not None]
     names = {sql_type.name for sql_type in rendered}
     if names & _FLOAT_TYPES:
@@ -1007,6 +1034,112 @@ def compare_with_baseline(
     return messages
 
 
+def baseline_growth(baseline: dict[str, Any], base_baseline: dict[str, Any]) -> list[str]:
+    """Report entries of ``baseline`` that the merge base's copy lacks.
+
+    Grandfathering is for what predates the check; a new case is fixed, or suppressed
+    on its line with a reason, never added to the baseline.
+    """
+    messages = []
+    for section in _BASELINE_SECTIONS:
+        added = set(baseline.get(section, [])) - set(base_baseline.get(section, []))
+        messages += [
+            f"{BASELINE.name}: `{entry}` was added to `{section}`. The baseline may only "
+            "shrink: fix the case, or suppress it on its line with "
+            "`# custom-lint: disable=<sub-rule> -- <reason>`"
+            for entry in sorted(added)
+        ]
+    return messages
+
+
+def edited_migration_violations(
+    sources: dict[str, str], path: str, base_source: str | None
+) -> list[Violation]:
+    """Findings that an edit to the existing migration ``path`` adds.
+
+    The migration is checked twice with the rest of history unchanged: as edited and
+    as it was at the merge base. Only findings beyond the base version's are new, so
+    an edit near old drops doesn't report them again. A migration absent at the merge
+    base is new, and all of its findings count.
+    """
+    found = migration_violations(sources, [path])
+    if base_source is None:
+        return found
+    before = Counter(
+        (item.rule, item.table, item.item)
+        for item in migration_violations({**sources, path: base_source}, [path])
+    )
+    added = []
+    for item in found:
+        key = (item.rule, item.table, item.item)
+        if before[key]:
+            before[key] -= 1
+        else:
+            added.append(item)
+    return added
+
+
+def unexplained_suppressions(
+    violations: Iterable[Violation], sources: dict[str, str]
+) -> list[str]:
+    """Suppressed findings whose comment gives no ``-- <reason>``."""
+    messages = []
+    for violation in violations:
+        lines = sources.get(violation.path, "").splitlines()
+        line = violation.line
+        own = lines[line - 1] if 0 < line <= len(lines) else ""
+        previous = lines[line - 2] if 1 < line <= len(lines) + 1 else ""
+        if not (_REASON_ON_LINE.search(own) or _REASON_ON_NEXT.search(previous)):
+            messages.append(
+                f"{violation.path}:{violation.line}: [{violation.rule}] the suppression needs "
+                f"a reason: `# custom-lint: disable={violation.rule} -- <reason>`"
+            )
+    return messages
+
+
+def _git(*args: str) -> str | None:
+    """Output of a git command, or None when it fails (a missing ref or no repository)."""
+    try:
+        return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _merge_base() -> str | None:
+    ref = os.environ.get(BASE_REF_ENV) or DEFAULT_BASE_REF
+    output = _git("merge-base", ref, "HEAD")
+    return output.strip() if output else None
+
+
+def _base_checks(
+    baseline: dict[str, Any], sources: dict[str, str], existing: set[str]
+) -> tuple[list[str], list[Violation]]:
+    """Baseline growth messages and findings that edits to existing migrations add."""
+    base = _merge_base()
+    if base is None:
+        ref = os.environ.get(BASE_REF_ENV) or DEFAULT_BASE_REF
+        notice = (
+            f"no merge base with `{ref}`, so baseline growth and edits to existing "
+            f"migrations were not checked. Fetch it, or set {BASE_REF_ENV}"
+        )
+        if os.environ.get(REQUIRE_BASE_ENV) == "1":
+            return [f"{BASELINE.name}: {notice}."], []
+        print(f"db-schema: notice: {notice}.", file=sys.stderr)
+        return [], []
+    messages = []
+    base_baseline = _git("show", f"{base}:dev/lint/{BASELINE.name}")
+    # A merge base without the baseline predates this check: everything in it is new.
+    if base_baseline is not None:
+        messages = baseline_growth(baseline, json.loads(base_baseline))
+    # Compared with the working tree, so uncommitted edits count as well.
+    changed = _git("diff", "--name-only", base, "--", MIGRATIONS_DIR.as_posix()) or ""
+    found = []
+    for path in sorted(set(changed.split()) & set(sources)):
+        if Path(path).name in existing:
+            found += edited_migration_violations(sources, path, _git("show", f"{base}:{path}"))
+    return messages, found
+
+
 def _in_migrations(violation: Violation) -> bool:
     return violation.path.startswith(f"{MIGRATIONS_DIR.as_posix()}/")
 
@@ -1081,16 +1214,7 @@ def _model_violations(existing_tables: set[str]) -> tuple[list[Violation], list[
             path, lines = _definition_lines(table, classes.get(table.name))
             for violation in table_violations(table, new_table=table.name not in existing_tables):
                 line = lines.get(violation.item) or lines.get("", 0)
-                found.append(
-                    Violation(
-                        violation.rule,
-                        violation.table,
-                        violation.item,
-                        violation.message,
-                        path,
-                        line,
-                    )
-                )
+                found.append(replace(violation, path=path, line=line))
     return found, tables
 
 
@@ -1107,11 +1231,17 @@ def check() -> list[str]:
     existing = set(baseline.get("existing_migrations", []))
     checked = [path for name, path in names.items() if name not in existing]
     found.extend(migration_violations(sources, checked))
-    disabled: dict[str, dict[int, set[str]]] = {}
-    for path in {violation.path for violation in found if violation.path}:
-        disabled[path] = disabled_rules_by_line(Path(path).read_text())
+    growth, edited = _base_checks(baseline, sources, existing)
+    found.extend(edited)
+    files = {path: Path(path).read_text() for path in {item.path for item in found if item.path}}
+    disabled = {path: disabled_rules_by_line(source) for path, source in files.items()}
+    suppressed = [violation for violation in found if _suppressed(violation, disabled)]
     found = [violation for violation in found if not _suppressed(violation, disabled)]
-    return compare_with_baseline(found, baseline, tables, names)
+    return (
+        compare_with_baseline(found, baseline, tables, names)
+        + growth
+        + unexplained_suppressions(suppressed, files)
+    )
 
 
 if __name__ == "__main__":

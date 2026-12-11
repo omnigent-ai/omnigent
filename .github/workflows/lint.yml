@@ -166,6 +166,11 @@ jobs:
         run: uv run --no-sync pytest tests/e2e/test_lockfile_vulnerable_pins.py -q --reruns 0 -p tests._helpers.required_tests
 
       - name: Run formatting, lint, and type checks
+        env:
+          # The db-schema custom-lint rule compares its baseline and any edited existing
+          # migration with the merge base; here a missing base fails instead of skipping.
+          DB_SCHEMA_BASE_REF: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          DB_SCHEMA_REQUIRE_BASE: "1"
         run: uv run pre-commit run --all-files --show-diff-on-failure
 
   # The four packages release in lockstep (identical versions + `==` sibling
