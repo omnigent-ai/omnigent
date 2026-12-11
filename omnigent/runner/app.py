@@ -9297,6 +9297,11 @@ def create_runner_app(
                 return await _handle_claude_native_btw_dismiss(conversation_id)
             return Response(status_code=204)
 
+        if body_type == "run_in_background":
+            if _session_harness_name(conversation_id) == "claude-native":
+                return await _handle_claude_native_run_in_background(conversation_id)
+            return Response(status_code=204)
+
         if body_type == "codex_approval_mode_change":
             harness = _session_harness_name(conversation_id)
             if harness == "codex-native":
@@ -9700,6 +9705,9 @@ def create_runner_app(
     )
     _codex_native_model_options = _native_controls.codex_native_model_options
     _handle_claude_native_btw_dismiss = _native_controls.handle_claude_native_btw_dismiss
+    _handle_claude_native_run_in_background = (
+        _native_controls.handle_claude_native_run_in_background
+    )
     _handle_claude_native_clear = _native_controls.handle_claude_native_clear
     _handle_claude_native_compact = _native_controls.handle_claude_native_compact
     _handle_claude_native_cost_popup = _native_controls.handle_claude_native_cost_popup

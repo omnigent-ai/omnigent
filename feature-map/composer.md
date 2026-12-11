@@ -398,6 +398,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (numbers increment) and ends it after an empty item.
 - `focus-hotkey`: Ctrl+Shift+L focuses the in-session message box from anywhere
   in the session view (not on mobile).
+- `run-in-background-hotkey`: while a Claude Code native turn runs, Ctrl+B in
+  the message box (Control on macOS too) moves the running shell command or
+  agent to the background and keeps the draft. It does nothing for other
+  harnesses, read-only viewers, an idle turn, or servers that don't advertise
+  `run_in_background`; there Ctrl+B behaves as before. In the Windows and Linux
+  desktop app, Ctrl+B toggles the sidebar again once focus leaves the message
+  box, for example on Interrupt (`web/src/pages/ChatPage.composer.test.tsx`,
+  `web/src/hooks/useSidebarToggleHotkeys.test.tsx`).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
   opens and focuses the new-session composer in browsers. Native shells use
   ⌘/Ctrl+N. Embedded apps require focus inside the app. Where that chord is
@@ -481,6 +489,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   flag off the picker mounts none of it
   (`web/src/components/composer/composerSectionSettings.test.tsx`,
   `web/src/components/composer/SessionHarnessPicker.test.tsx`).
+- `palette-run-in-background`: with `quick_pick_palette` on, ⌘K lists **Run in
+  background** (shown with Ctrl B) under **Conversation** under the same
+  conditions as the Ctrl+B shortcut, and hides it otherwise
+  (`tests/e2e_ui/chat/test_native_claude_run_in_background.py`).
 - `custom-agent-placement`: New session and Add nested agent can launch an uploaded
   custom agent on a fresh sandbox with repositories when `session_bundle_workspaces`
   is advertised. Nested custom agents can also use new or existing worktrees on a

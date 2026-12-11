@@ -388,6 +388,13 @@ import {
 import { nextTranscriptBottomPin, type TranscriptBottomPin } from "./transcriptBottomPin";
 import { Transcript } from "@/components/chat/Transcript";
 import { canStopResponse, useStopResponsePaletteCommand } from "@/components/chat/stopResponse";
+import {
+  canRunInBackground,
+  isRunInBackgroundKey,
+  requestRunInBackground,
+  RUN_IN_BACKGROUND_KEY_OWNER,
+  useRunInBackgroundPaletteCommand,
+} from "@/components/chat/runInBackground";
 
 /**
  * Whether the deployment has smart routing at all. `"loading"` (the `/v1/info`
@@ -3307,6 +3314,18 @@ function ComposerImpl(
   );
   const showClear = composerOffersClear(sessionHarness, composerServerInfo);
   const showRewind = composerOffersRewind(sessionHarness, composerServerInfo);
+  const runInBackgroundAvailable =
+    composerSessionId !== null &&
+    canRunInBackground({
+      harness: sessionHarness,
+      working: isWorking,
+      readOnly: isReadOnly,
+      info: composerServerInfo,
+    });
+  useRunInBackgroundPaletteCommand({
+    conversationId: composerSessionId,
+    available: runInBackgroundAvailable,
+  });
   const showLoop =
     composerSessionId !== null &&
     composerOffersLoop(sessionHarness, composerServerInfo, composerSession);
@@ -4774,6 +4793,13 @@ function ComposerImpl(
       shouldSteerAllFromKeyboard,
     }: ComposerKeyIntent,
   ) => {
+    // Ctrl+B backgrounds Claude Code's running task, as it does in the terminal view.
+    if (runInBackgroundAvailable && composerSessionId !== null && isRunInBackgroundKey(e)) {
+      e.preventDefault();
+      // Holding the chord sends it once.
+      if (!e.repeat) void requestRunInBackground(composerSessionId);
+      return;
+    }
     // Mod+Enter inverts Always steer mid-turn: with it on, the draft waits in the
     // queue; otherwise the draft joins the queue tail (or sends when idle) and the
     // whole queue is steered into the running turn.
@@ -5024,6 +5050,7 @@ function ComposerImpl(
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
+      {...(runInBackgroundAvailable ? { [RUN_IN_BACKGROUND_KEY_OWNER]: "" } : {})}
       // Over a full screen space, Escape from any of the composer's own controls closes its
       // popover; the editor and the composer's menus take Escape first.
       onCompositionStart={() => {

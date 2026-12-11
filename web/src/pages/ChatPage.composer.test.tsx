@@ -759,6 +759,94 @@ describe("Composer over a full screen space, with its Open session menu closed",
   });
 });
 
+describe("Composer Ctrl+B run in background", () => {
+  const advertised = { ...FALLBACK_SERVER_INFO, session_event_types: ["run_in_background"] };
+  let renders = 0;
+
+  function renderRunInBackgroundComposer({
+    harness = "claude-native",
+    info = advertised,
+    ...overrides
+  }: Partial<Parameters<typeof Composer>[0]> & {
+    harness?: string;
+    info?: typeof FALLBACK_SERVER_INFO;
+  } = {}) {
+    const previous = useChatStore.getState();
+    onTestFinished(() => {
+      useChatStore.setState(previous, true);
+      usePaletteCommandsStore.setState({ groups: {} });
+    });
+    // A fresh id per test, so no other conversation's saved state is restored over it.
+    const conversationId = `conv_background_${++renders}`;
+    useChatStore.setState({ conversationId, sessionHarness: harness });
+    const runInBackground = vi
+      .spyOn(sessionsApi, "runInBackground")
+      .mockResolvedValue({ queued: false });
+    onTestFinished(() => runInBackground.mockRestore());
+    const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
+    render(
+      <CapabilitiesProvider info={{ ...info, features: { quick_pick_palette: true } }}>
+        <Composer {...props} />
+      </CapabilitiesProvider>,
+    );
+    const paletteCommand = () =>
+      registeredPaletteCommands().find((command) => command.label === "Run in background");
+    return { conversationId, runInBackground, paletteCommand };
+  }
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+  });
+
+  it("backgrounds a running Claude Code task from the keyboard and ⌘K, keeping the draft", async () => {
+    const { conversationId, runInBackground, paletteCommand } = renderRunInBackgroundComposer();
+    fireEvent.change(textarea(), { target: { value: "next idea" } });
+    expect(textarea().closest("form")).toHaveAttribute("data-run-in-background");
+
+    const pressed = fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(pressed).toBe(false);
+    expect(runInBackground).toHaveBeenCalledExactlyOnceWith(conversationId);
+    fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true, repeat: true });
+    expect(runInBackground).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("next idea");
+
+    expect(paletteCommand()?.availability?.available ?? true).toBe(true);
+    await act(async () => paletteCommand()!.run());
+    expect(runInBackground).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["another harness", { harness: "codex-native" }],
+    ["an idle session", { status: "idle" as const, isWorking: false }],
+    ["a read-only viewer", { permissionLevel: 1 }],
+    ["an older server", { info: FALLBACK_SERVER_INFO }],
+  ])("leaves Ctrl+B and ⌘K alone for %s", (_case, overrides) => {
+    const { runInBackground, paletteCommand } = renderRunInBackgroundComposer(overrides);
+    const pressed = fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(pressed).toBe(true);
+    expect(runInBackground).not.toHaveBeenCalled();
+    expect(textarea().closest("form")).not.toHaveAttribute("data-run-in-background");
+    expect(paletteCommand()?.availability?.available).toBe(false);
+  });
+
+  it("toasts the server's reason when the task can't be backgrounded", async () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const { runInBackground } = renderRunInBackgroundComposer();
+    runInBackground.mockRejectedValueOnce(
+      new ApiError("Couldn't reach this session's runner.", 503, "runner_unavailable"),
+    );
+    fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(runInBackground).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Couldn't run in background", {
+        description: "Couldn't reach this session's runner.",
+      }),
+    );
+  });
+});
+
 describe("Composer Escape interrupt", () => {
   beforeEach(() => {
     clearSessionDrafts();
