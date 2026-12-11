@@ -747,6 +747,15 @@ const latestReplacements = new Map<string, number>();
 const waitingReplacements = new Map<string, AbortController>();
 let replacementSeq = 0;
 
+/**
+ * Supersede any earlier write with `key` that is waiting to retry a rate limit (429),
+ * so a newer write queued behind it doesn't wait out a stale retry before sending.
+ */
+export function supersedeRateLimitedWrite(key: string): void {
+  latestReplacements.delete(key);
+  waitingReplacements.get(key)?.abort(supersededWriteError());
+}
+
 /** Send, and while a rate limiter refuses it, send again once the page's window passes. */
 async function sendRetryingRateLimits(
   send: () => Promise<Response>,

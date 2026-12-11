@@ -363,6 +363,25 @@ describe("authenticatedFetch rate-limited writes", () => {
 
       expect(fetchMock.mock.calls[0]![1]).not.toHaveProperty("replaces");
     });
+
+    it("lets supersedeRateLimitedWrite abort a waiting retry before a newer request is sent", async () => {
+      answers(() => refused("30"));
+      const { authenticatedFetch, supersedeRateLimitedWrite } = await import("./identity");
+      const { isSupersededWrite } = await import("./supersededWrite");
+      const waiting = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        retryRateLimited: true,
+        replaces: "session:s1:archived",
+        body: '{"archived":true}',
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      supersedeRateLimitedWrite("session:s1:archived");
+      await vi.runAllTimersAsync();
+
+      expect(isSupersededWrite(await waiting)).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("gives up rather than wait past the minute", async () => {

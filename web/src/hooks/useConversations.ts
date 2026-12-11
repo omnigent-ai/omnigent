@@ -30,7 +30,7 @@ import {
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
-import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId, supersedeRateLimitedWrite } from "@/lib/identity";
 import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
@@ -267,14 +267,24 @@ function limitConcurrency(limit: number): <T>(task: () => Promise<T>) => Promise
 // Callers never read usage from these PATCH responses, so skip the spawn-tree usage roll-up.
 const SKIP_USAGE_QUERY = "?include_usage=false";
 
+const archiveReplacesKey = (id: string) => `session:${id}:archived`;
+const projectReplacesKey = (id: string) => `session:${id}:project`;
+
 // Each session's archive and filing writes, chained in the order they were asked for.
 const sessionWrites = new Map<string, Promise<void>>();
 
 /**
  * Run `write` after every earlier archive or filing write for the same session, even one
  * still waiting in a queue, so a later click (Undo, a single unarchive or move) lands last.
+ * When `replacesKey` is given, any earlier write of the same field currently waiting out a
+ * 429 retry is superseded right away rather than delaying the newer write.
  */
-function inSessionWriteOrder<T>(sessionId: string, write: () => Promise<T>): Promise<T> {
+function inSessionWriteOrder<T>(
+  sessionId: string,
+  write: () => Promise<T>,
+  replacesKey?: string,
+): Promise<T> {
+  if (replacesKey !== undefined) supersedeRateLimitedWrite(replacesKey);
   const previous = sessionWrites.get(sessionId) ?? Promise.resolve();
   const result = previous.then(write);
   const settled = result.then(
@@ -1112,7 +1122,7 @@ export async function archiveConversation(
       // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
       // which would otherwise archive the session again after it.
       retryRateLimited: true,
-      replaces: `session:${id}:archived`,
+      replaces: archiveReplacesKey(id),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(
         archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
@@ -1437,7 +1447,12 @@ export function useArchiveConversation() {
       id: string;
       archived: boolean;
       deleteWorktree?: boolean;
-    }) => inSessionWriteOrder(id, () => archiveConversation(id, archived, deleteWorktree)),
+    }) =>
+      inSessionWriteOrder(
+        id,
+        () => archiveConversation(id, archived, deleteWorktree),
+        archiveReplacesKey(id),
+      ),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
     onError: (err, { id, archived }, context) => {
       if (archived && context?.marked !== undefined) {
@@ -1797,8 +1812,11 @@ export function useBulkArchiveConversations() {
       const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       const results = await Promise.allSettled(
         ids.map((id) =>
-          inSessionWriteOrder(id, () =>
-            limit(() => archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true)),
+          inSessionWriteOrder(
+            id,
+            () =>
+              limit(() => archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true)),
+            archiveReplacesKey(id),
           ),
         ),
       );
@@ -1921,7 +1939,13 @@ export async function undoArchiveConversations(
   try {
     const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
     const results = await Promise.allSettled(
-      ids.map((id) => inSessionWriteOrder(id, () => limit(() => archiveConversation(id, false)))),
+      ids.map((id) =>
+        inSessionWriteOrder(
+          id,
+          () => limit(() => archiveConversation(id, false)),
+          archiveReplacesKey(id),
+        ),
+      ),
     );
     const failed: string[] = [];
     for (let i = 0; i < results.length; i++) {
@@ -2069,7 +2093,11 @@ export function useBulkMoveToProject() {
       const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       const results = await Promise.allSettled(
         ids.map((id) =>
-          inSessionWriteOrder(id, () => limit(() => moveConversationToProject(id, project))),
+          inSessionWriteOrder(
+            id,
+            () => limit(() => moveConversationToProject(id, project)),
+            projectReplacesKey(id),
+          ),
         ),
       );
       const failed: string[] = [];
@@ -2979,7 +3007,7 @@ export async function moveConversationToProject(
       method: "PATCH",
       // A newer move supersedes this one's rate-limited retry, which would undo it.
       retryRateLimited: true,
-      replaces: `session:${id}:project`,
+      replaces: projectReplacesKey(id),
       headers: { "Content-Type": "application/json" },
       // "" clears membership (unfile); a non-empty id files into that project.
       // Clear the legacy label either way so the two representations don't diverge.
@@ -3208,7 +3236,7 @@ export function useMoveToProject() {
 
   return useMutation({
     mutationFn: ({ id, project }: { id: string; project: string }) =>
-      inSessionWriteOrder(id, () => moveConversationToProject(id, project)),
+      inSessionWriteOrder(id, () => moveConversationToProject(id, project), projectReplacesKey(id)),
     onMutate: async ({ id, project }) => {
       // `""` unfiles (no id needed); a file target must exist in the cached
       // projects list for the overlay to be truthful about the outcome — an
@@ -3529,8 +3557,10 @@ export function useDeleteProject() {
           const representative = await unfile;
           return member.id === representativeId
             ? representative
-            : inSessionWriteOrder(member.id, () =>
-                limit(() => archiveConversation(member.id, true)),
+            : inSessionWriteOrder(
+                member.id,
+                () => limit(() => archiveConversation(member.id, true)),
+                archiveReplacesKey(member.id),
               );
         }),
       );
