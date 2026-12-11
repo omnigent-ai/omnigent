@@ -507,9 +507,11 @@ async def test_undelivered_claude_native_message_stores_the_typed_text(
 def test_queued_prompt_never_takes_another_prompts_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from omnigent.harnesses.claude_native import hook
+    from omnigent.harnesses.claude_native import bridge, hook
 
-    pending = [{"prompt": "from bob", "notice": sender_notice(BOB)}]
+    pending = [
+        {"prompt": "from bob", "notice": sender_notice(BOB), "at": bridge._pending_context_now()}
+    ]
     (tmp_path / "pending_framework_context.json").write_text(json.dumps(pending), encoding="utf-8")
     for prompt, expected in [("from alice", None), ("  from   bob ", sender_notice(BOB))]:
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt})))
@@ -634,42 +636,143 @@ async def test_mid_turn_claude_native_text_is_typed_exactly_as_before(
     assert _prompt_hook_context(tmp_path, typed, monkeypatch) == expected_context
 
 
-# Two people send the same short reply while Claude is mid-turn: each prompt is submitted
-# in order and must get its own sender, not the last one queued.
-async def test_same_text_queued_mid_turn_keeps_each_senders_note(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def _queue_mid_turn(executor: Any, author: str | None, text: str) -> None:
+    """Queue *text* from *author* mid-turn, as the executor receives it."""
+    from omnigent.server.message_sender import claude_native_content_with_sender
+
+    content = claude_native_content_with_sender([{"type": "input_text", "text": text}], author)
+    assert await executor.enqueue_session_message("session-key", content)
+
+
+def _native_executor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     from omnigent.inner import claude_native_executor
     from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
-    from omnigent.server.message_sender import claude_native_content_with_sender
 
     monkeypatch.setattr(
         claude_native_executor, "inject_user_message", lambda *_args, **_kwargs: None
     )
-    executor = ClaudeNativeExecutor(tmp_path)
-    for author in (BOB, ALICE):
-        content = claude_native_content_with_sender(
-            [{"type": "input_text", "text": "yes"}], author
-        )
-        assert await executor.enqueue_session_message("session-key", content)
+    return ClaudeNativeExecutor(tmp_path)
+
+
+# Two people send the same text mid-turn, so the note can't be trusted: no submission of that
+# text gets a note, because the copy left behind is withheld too.
+async def test_same_text_from_two_senders_gives_no_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = _native_executor(tmp_path, monkeypatch)
+    await _queue_mid_turn(executor, BOB, "yes")
+    await _queue_mid_turn(executor, ALICE, "yes")
 
     contexts = [_prompt_hook_context(tmp_path, "yes", monkeypatch) for _ in range(3)]
 
-    assert contexts == [sender_notice(BOB), sender_notice(ALICE), None]
+    assert contexts == [None, None, None]
 
 
-# The pending queue is bounded: the oldest unsubmitted prompts drop first.
-def test_pending_context_queue_drops_its_oldest_entries(tmp_path: Path) -> None:
+# The owner's "yes" was queued and then dropped before Claude submitted it. Bob's "yes" is
+# the next submission, so it must get no note, and never the owner's.
+async def test_dropped_entry_gives_the_next_same_text_no_sender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = _native_executor(tmp_path, monkeypatch)
+    await _queue_mid_turn(executor, ALICE, "yes")  # dropped: never submitted
+    await _queue_mid_turn(executor, BOB, "yes")
+
+    assert _prompt_hook_context(tmp_path, "yes", monkeypatch) is None
+
+
+# The same sender's duplicates keep the right note: both copies name the same person.
+async def test_same_sender_duplicates_keep_their_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = _native_executor(tmp_path, monkeypatch)
+    await _queue_mid_turn(executor, ALICE, "yes")
+    await _queue_mid_turn(executor, ALICE, "yes")
+
+    contexts = [_prompt_hook_context(tmp_path, "yes", monkeypatch) for _ in range(3)]
+
+    assert contexts == [sender_notice(ALICE), sender_notice(ALICE), None]
+
+
+# Distinct texts from different people each keep their own note.
+async def test_distinct_texts_keep_their_own_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = _native_executor(tmp_path, monkeypatch)
+    await _queue_mid_turn(executor, ALICE, "a")
+    await _queue_mid_turn(executor, BOB, "b")
+
+    assert _prompt_hook_context(tmp_path, "b", monkeypatch) == sender_notice(BOB)
+    assert _prompt_hook_context(tmp_path, "a", monkeypatch) == sender_notice(ALICE)
+
+
+# An entry past its time-to-live gives no note, and a fresh one still does. Queued and
+# submitted times are controlled by the clock the queue reads, not by sleeping.
+@pytest.mark.parametrize(
+    "submitted_after_s,expected_is_note",
+    [(599, True), (601, False)],
+    ids=["fresh", "expired"],
+)
+async def test_entry_past_its_time_to_live_gives_no_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    submitted_after_s: float,
+    expected_is_note: bool,
+) -> None:
     from omnigent.harnesses.claude_native import bridge
 
-    limit = bridge._MAX_PENDING_FRAMEWORK_CONTEXT
-    for index in range(limit + 2):
-        bridge.add_pending_framework_context(tmp_path, f"prompt {index}", f"notice {index}")
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(bridge, "_pending_context_now", lambda: clock["now"])
+    executor = _native_executor(tmp_path, monkeypatch)
+    await _queue_mid_turn(executor, ALICE, "yes")
+    clock["now"] += submitted_after_s
 
-    entries = json.loads((tmp_path / bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text())
-    assert [entry["prompt"] for entry in entries] == [
-        f"prompt {index}" for index in range(2, limit + 2)
-    ]
+    context = _prompt_hook_context(tmp_path, "yes", monkeypatch)
+
+    assert (context == sender_notice(ALICE)) is expected_is_note
+
+
+# A new Claude process starts with an empty queue, so a stale entry is gone at launch.
+async def test_launching_claude_clears_a_stale_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native import bridge
+
+    bridge_dir = bridge.prepare_bridge_dir("conv_launch", workspace=tmp_path)
+    executor = _native_executor(bridge_dir, monkeypatch)
+    await _queue_mid_turn(executor, ALICE, "yes")  # left behind by a previous process
+
+    bridge.augment_claude_args((), bridge_dir=bridge_dir, python_executable=sys.executable)
+
+    assert _prompt_hook_context(bridge_dir, "yes", monkeypatch) is None
+
+
+# Entries are never evicted, so a copy queued long before a same-text message from someone
+# else still blocks the note, and every other message keeps its own.
+def test_entries_are_never_evicted_and_no_note_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native import bridge
+
+    bridge.add_pending_framework_context(tmp_path, "yes", sender_notice(ALICE))
+    for index in range(40):
+        bridge.add_pending_framework_context(tmp_path, f"m{index}", sender_notice(ALICE))
+    bridge.add_pending_framework_context(tmp_path, "yes", sender_notice(BOB))
+
+    assert _prompt_hook_context(tmp_path, "m0", monkeypatch) == sender_notice(ALICE)
+    assert _prompt_hook_context(tmp_path, "yes", monkeypatch) is None
+
+
+# A copy that was dropped leaves an entry behind. Once the next same-text prompt consumes it,
+# a later "yes" typed straight into the pane must not get that sender's note either.
+async def test_stale_copy_never_gives_a_later_same_text_prompt_a_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor = _native_executor(tmp_path, monkeypatch)
+    await _queue_mid_turn(executor, ALICE, "yes")  # dropped: never submitted
+    await _queue_mid_turn(executor, BOB, "yes")
+
+    assert _prompt_hook_context(tmp_path, "yes", monkeypatch) is None
+    assert _prompt_hook_context(tmp_path, "yes", monkeypatch) is None
 
 
 # Runner provenance: stamped only with sender context on, reserved there, and a retry

@@ -10543,7 +10543,9 @@ async def _auto_create_claude_terminal(
         if offer_claim is not None:
             release_claude_memory_import_offer(*offer_claim)
 
-    claude_args = augment_claude_args(
+    # Off the event loop: the launch also clears the session's pending notes on disk.
+    claude_args = await asyncio.to_thread(
+        augment_claude_args,
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
         # Strict MCP discovery runs once the wrapper's cwd and environment are known.
