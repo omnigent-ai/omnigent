@@ -1,0 +1,373 @@
+{
+  "_comment": "Cases the host-owned Chrome's Python port must answer as the desktop app does; checked by web/electron/test/hostChromeParity.test.js and tests/runner/test_chrome_browser_agent_parity.py. Regenerate from the desktop's functions when its behavior changes on purpose.",
+  "addresses": [
+    {
+      "address": "127.0.0.1",
+      "internal": true
+    },
+    {
+      "address": "10.1.2.3",
+      "internal": true
+    },
+    {
+      "address": "100.64.0.1",
+      "internal": true
+    },
+    {
+      "address": "169.254.169.254",
+      "internal": true
+    },
+    {
+      "address": "172.16.0.1",
+      "internal": true
+    },
+    {
+      "address": "172.32.0.1",
+      "internal": false
+    },
+    {
+      "address": "192.168.1.1",
+      "internal": true
+    },
+    {
+      "address": "192.0.0.9",
+      "internal": true
+    },
+    {
+      "address": "192.0.2.1",
+      "internal": true
+    },
+    {
+      "address": "198.18.0.1",
+      "internal": true
+    },
+    {
+      "address": "198.51.100.7",
+      "internal": true
+    },
+    {
+      "address": "203.0.113.5",
+      "internal": true
+    },
+    {
+      "address": "224.0.0.1",
+      "internal": true
+    },
+    {
+      "address": "255.255.255.255",
+      "internal": true
+    },
+    {
+      "address": "8.8.8.8",
+      "internal": false
+    },
+    {
+      "address": "93.184.216.34",
+      "internal": false
+    },
+    {
+      "address": "::1",
+      "internal": true
+    },
+    {
+      "address": "::",
+      "internal": true
+    },
+    {
+      "address": "fe80::1",
+      "internal": true
+    },
+    {
+      "address": "fc00::1",
+      "internal": true
+    },
+    {
+      "address": "::ffff:127.0.0.1",
+      "internal": true
+    },
+    {
+      "address": "::ffff:8.8.8.8",
+      "internal": false
+    },
+    {
+      "address": "64:ff9b::808:808",
+      "internal": false
+    },
+    {
+      "address": "64:ff9b::a00:1",
+      "internal": true
+    },
+    {
+      "address": "2001:db8::1",
+      "internal": true
+    },
+    {
+      "address": "2001::1",
+      "internal": true
+    },
+    {
+      "address": "2002::1",
+      "internal": true
+    },
+    {
+      "address": "3fff::1",
+      "internal": true
+    },
+    {
+      "address": "2606:4700::1111",
+      "internal": false
+    },
+    {
+      "address": "not-an-ip",
+      "internal": true
+    }
+  ],
+  "urls": [
+    {
+      "url": "https://example.com/",
+      "allow_localhost": false,
+      "error": null
+    },
+    {
+      "url": "http://example.com:8080/a?b#c",
+      "allow_localhost": false,
+      "error": null
+    },
+    {
+      "url": "file:///etc/hosts",
+      "allow_localhost": false,
+      "error": "navigation blocked: scheme \"file:\" is not allowed for agent navigation (only http/https)"
+    },
+    {
+      "url": "javascript:alert(1)",
+      "allow_localhost": false,
+      "error": "navigation blocked: scheme \"javascript:\" is not allowed for agent navigation (only http/https)"
+    },
+    {
+      "url": "",
+      "allow_localhost": false,
+      "error": "navigation blocked: empty url"
+    },
+    {
+      "url": "not a url",
+      "allow_localhost": false,
+      "error": "navigation blocked: not a valid absolute URL: not a url"
+    },
+    {
+      "url": "http://localhost:3000/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"localhost\" is a loopback/internal host"
+    },
+    {
+      "url": "http://localhost:3000/",
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "http://127.0.0.1/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"127.0.0.1\" is a loopback/internal host"
+    },
+    {
+      "url": "http://127.0.0.1/",
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "http://[::1]/",
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "http://[::1]/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"[::1]\" is a loopback/internal host"
+    },
+    {
+      "url": "http://app.localhost/",
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "http://app.localhost/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"app.localhost\" is a loopback/internal host"
+    },
+    {
+      "url": "http://169.254.169.254/latest/meta-data",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"169.254.169.254\" is a loopback/internal host"
+    },
+    {
+      "url": "http://10.0.0.5/",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"10.0.0.5\" is a loopback/internal host"
+    },
+    {
+      "url": "http://192.168.0.1/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"192.168.0.1\" is a loopback/internal host"
+    },
+    {
+      "url": "http://[fe80::1]/",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"[fe80::1]\" is a loopback/internal host"
+    },
+    {
+      "url": "http://8.8.8.8/",
+      "allow_localhost": false,
+      "error": null
+    },
+    {
+      "url": "http://127.0.0.2/",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"127.0.0.2\" is a loopback/internal host"
+    },
+    {
+      "url": "ws://example.com/",
+      "allow_localhost": false,
+      "error": "navigation blocked: scheme \"ws:\" is not allowed for agent navigation (only http/https)"
+    },
+    {
+      "url": "http://LOCALHOST./",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"localhost.\" is a loopback/internal host"
+    },
+    {
+      "url": "http://10.0.0.1\\@8.8.8.8/",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"10.0.0.1\" is a loopback/internal host"
+    },
+    {
+      "url": "https:\\\\169.254.169.254\\latest",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"169.254.169.254\" is a loopback/internal host"
+    },
+    {
+      "url": "http://8.8.8.8\\path",
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "http://2130706433/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"127.0.0.1\" is a loopback/internal host"
+    },
+    {
+      "url": "http://0x7f000001/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"127.0.0.1\" is a loopback/internal host"
+    },
+    {
+      "url": "http://0177.0.0.1/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"127.0.0.1\" is a loopback/internal host"
+    },
+    {
+      "url": "http://127.1/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"127.0.0.1\" is a loopback/internal host"
+    },
+    {
+      "url": "http://0x7f.1/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"127.0.0.1\" is a loopback/internal host"
+    },
+    {
+      "url": "http://3232235777/",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"192.168.1.1\" is a loopback/internal host"
+    },
+    {
+      "url": "http://134744072/",
+      "allow_localhost": false,
+      "error": null
+    }
+  ],
+  "connections": [
+    {
+      "url": "https://example.com/",
+      "ip": "93.184.216.34",
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "https://example.com/",
+      "ip": "10.0.0.5",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"example.com\" connected to a non-public address"
+    },
+    {
+      "url": "https://example.com/",
+      "ip": "169.254.169.254",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"example.com\" connected to a non-public address"
+    },
+    {
+      "url": "https://example.com/",
+      "ip": null,
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"example.com\" reported no connected address"
+    },
+    {
+      "url": "https://example.com/",
+      "ip": "::ffff:192.168.0.1",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"example.com\" connected to a non-public address"
+    },
+    {
+      "url": "http://localhost:3000/",
+      "ip": "127.0.0.1",
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "http://localhost:3000/",
+      "ip": "127.0.0.1",
+      "allow_localhost": false,
+      "error": "navigation blocked: host \"localhost\" connected to a non-public address"
+    },
+    {
+      "url": "http://127.0.0.1/",
+      "ip": null,
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "http://app.localhost/",
+      "ip": "127.0.0.1",
+      "allow_localhost": true,
+      "error": null
+    },
+    {
+      "url": "http://app.localhost/",
+      "ip": "10.0.0.1",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"app.localhost\" did not connect to a loopback address"
+    },
+    {
+      "url": "http://app.localhost/",
+      "ip": null,
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"app.localhost\" did not connect to a loopback address"
+    },
+    {
+      "url": "https://rebind.example/",
+      "ip": "127.0.0.1",
+      "allow_localhost": true,
+      "error": "navigation blocked: host \"rebind.example\" connected to a non-public address"
+    },
+    {
+      "url": "https://example.com/",
+      "ip": "2606:4700::1111",
+      "allow_localhost": false,
+      "error": null
+    },
+    {
+      "url": "http://[::1]/",
+      "ip": "::1",
+      "allow_localhost": true,
+      "error": null
+    }
+  ]
+}

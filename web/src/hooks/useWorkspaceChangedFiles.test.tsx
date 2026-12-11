@@ -17,7 +17,9 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 vi.mock("@/store/chatStore", () => ({
   useChatStore: vi.fn(),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(),
 }));
 

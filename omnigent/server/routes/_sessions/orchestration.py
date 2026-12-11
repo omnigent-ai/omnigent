@@ -8207,6 +8207,10 @@ def _build_native_terminal_message_event(
     }
     if agent_revision is not None:
         event["agent_revision"] = agent_revision
+    from omnigent.tools.browser_agent_tools import host_chrome_turn_flag
+
+    # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
+    event.update(host_chrome_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -9012,7 +9016,10 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
-    from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+    from omnigent.tools.browser_agent_tools import (
+        browser_agent_tools_turn_flag,
+        host_chrome_turn_flag,
+    )
 
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
@@ -9042,6 +9049,8 @@ async def _forward_event_to_runner(
         # — no worse than the pre-hint behavior.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
+        # So a runner hears host Chrome turned on without asking the server.
+        **host_chrome_turn_flag(),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision

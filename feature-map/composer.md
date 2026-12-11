@@ -373,6 +373,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   breakdown refreshes when a turn starts, when it ends, and when the measured
   total or the context window changes. A server without the breakdown route
   still shows the measured header.
+- `session-links`: the link button in the in-session workspace bar opens a menu
+  containing only links the user pinned. Pin or unpin an HTTP(S) link from its
+  message control, or paste an address into the menu. Bare local or IP addresses
+  use HTTP; credentials are rejected. Each row opens its link and can unpin it.
+  Up to eight pins are kept per session in owner-scoped browser storage, for the
+  200 most recently pinned sessions. Pins are not displayed as composer chips.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
   to the session composer. Hover previews the comment, click reveals it in
   Changes, and X deletes the saved comment. Failed deletion retains the chip.
@@ -398,6 +404,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (numbers increment) and ends it after an empty item.
 - `focus-hotkey`: Ctrl+Shift+L focuses the in-session message box from anywhere
   in the session view (not on mobile).
+- `run-in-background-hotkey`: while a Claude Code native turn runs, Ctrl+B in
+  the message box (Control on macOS too) moves the running shell command or
+  agent to the background and keeps the draft. It does nothing for other
+  harnesses, read-only viewers, an idle turn, or servers that don't advertise
+  `run_in_background`; there Ctrl+B behaves as before. In the Windows and Linux
+  desktop app, Ctrl+B toggles the sidebar again once focus leaves the message
+  box, for example on Interrupt (`web/src/pages/ChatPage.composer.test.tsx`,
+  `web/src/hooks/useSidebarToggleHotkeys.test.tsx`).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
   opens and focuses the new-session composer in browsers. Native shells use
   ⌘/Ctrl+N. Embedded apps require focus inside the app. Where that chord is
@@ -481,6 +495,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   flag off the picker mounts none of it
   (`web/src/components/composer/composerSectionSettings.test.tsx`,
   `web/src/components/composer/SessionHarnessPicker.test.tsx`).
+- `palette-run-in-background`: with `quick_pick_palette` on, ⌘K lists **Run in
+  background** (shown with Ctrl B) under **Conversation** under the same
+  conditions as the Ctrl+B shortcut, and hides it otherwise
+  (`tests/e2e_ui/chat/test_native_claude_run_in_background.py`).
 - `custom-agent-placement`: New session and Add nested agent can launch an uploaded
   custom agent on a fresh sandbox with repositories when `session_bundle_workspaces`
   is advertised. Nested custom agents can also use new or existing worktrees on a
@@ -772,6 +790,10 @@ the context ring at the right end of the workspace bar above the composer for
 the measured summary, then click its headline or the ring to open the Context
 usage tray above the composer.
 
+**Session links** (open any session at desktop width): pin a chat message link
+with its pin control, or paste an address into the link menu above the composer.
+Open or unpin a saved link from that menu, or unpin it in the message.
+
 **Fork dialog** (Fork in the session header menu, or Fork from here on a
 message, with a native target): the same model, effort, and permission mode
 pickers, seeded from the source session when its harness family is kept.
@@ -876,6 +898,14 @@ composer with its prompt`).
   rows: `tests/server/test_context_breakdown.py`; instruction delivery:
   `tests/runtime/test_prompt.py`; read access and measured total:
   `tests/server/integration/test_sessions_permissions.py::test_context_breakdown_requires_read_access`.
+
+- **`session-links`:** pin an agent's local link from its message; open it from
+  the menu and reload to check persistence. Pin a typed address and unpin its
+  row, then unpin a message link from the message and verify the menu is empty.
+  E2E: `tests/e2e_ui/composer/test_session_links.py`; components:
+  `web/src/components/composer/ComposerSessionLinks.test.tsx` and
+  `web/src/components/blocks/ChatMarkdown.pinnedLinks.test.tsx`; storage:
+  `web/src/lib/pinnedSessionLinks.test.ts`.
 
 - **`blocked-start`:** on a fresh new-session page with no working directory,
   enter a prompt or attach a file. Hover disabled Start, click it, then move
@@ -1409,6 +1439,8 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
 - The context breakdown needs a finished turn: before one, the ring is hidden.
   Its estimates come from stored content, so they can exceed the measured total
   (Other then reads ~0) and do not track the harness's own trimming.
+- Session link pins live in this browser's storage, so another device or
+  browser shows none. The menu lists only loaded transcript history.
 
 - The launch action banner appears only on deployments whose launch code
   reports it; Omnigent's own sandbox providers never do. Its text comes from the

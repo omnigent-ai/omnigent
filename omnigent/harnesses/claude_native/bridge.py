@@ -5888,6 +5888,32 @@ def inject_interrupt(
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
 
 
+def inject_run_in_background(
+    bridge_dir: Path,
+    *,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+) -> None:
+    """
+    Send Ctrl+B into the Claude terminal so its running tasks move to the background.
+
+    Claude Code binds Ctrl+B to ``task:background`` while a shell command or
+    sub-agent runs in the foreground, and ignores it otherwise. Omnigent's
+    tmux has no prefix key, so the pane receives a single Ctrl+B, the same
+    keystroke a person types in the terminal view.
+
+    :param bridge_dir: Bridge directory path, e.g.
+        ``/tmp/omnigent/claude-native/<digest>``.
+    :param timeout_s: Seconds to wait for ``tmux.json`` to be
+        advertised by the runner, e.g. ``1.0``.
+    :returns: None.
+    :raises RuntimeError: If the tmux target is not advertised in
+        time, or if the ``tmux send-keys`` invocation fails.
+    """
+    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    # No ``-l``: tmux must interpret ``C-b`` as the Ctrl+B key, not literal text.
+    _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "C-b")
+
+
 def kill_session(
     bridge_dir: Path,
     *,
