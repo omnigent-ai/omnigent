@@ -818,7 +818,8 @@ async def test_shared_factory_project_messages_keep_private_boundaries(
             headers=headers,
             json={"type": "session_message", "data": {"message": "Inspect this change"}},
         )
-    assert response.status_code == (404 if restriction == "other-project" else 403), response.text
+    refused_as_missing = restriction in ("other-project", "private-target")
+    assert response.status_code == (404 if refused_as_missing else 403), response.text
     assert any(
         text in response.text
         for text in (

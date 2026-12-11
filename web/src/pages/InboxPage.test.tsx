@@ -1863,9 +1863,10 @@ it("recovers a native request after an empty snapshot without reloading", async 
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false } },
   });
+  // Long enough for at least one re-read at the capped back-off delay.
   const poll = () =>
     act(async () => {
-      await vi.advanceTimersByTimeAsync(1001);
+      await vi.advanceTimersByTimeAsync(15_001);
     });
   try {
     await act(async () => {

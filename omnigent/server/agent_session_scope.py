@@ -19,7 +19,7 @@ from starlette.requests import HTTPConnection, Request
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_READ, AuthProvider
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._agent_origin import (
@@ -172,11 +172,15 @@ class AgentSessionScope:
         if lineage is None:
             return True
         project = next((item.project_id for item in lineage if item.project_id), None)
-        if project is None:
-            return False
         started_by = {item.id for item in lineage} | {
             (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) for item in lineage
         }
+        if project is None:
+            # Filed agents reach an unfiled session only if every filed origin started it.
+            filed_ids = [session_id for session_id, own in source.sessions if own is not None]
+            return bool(filed_ids) and not all(
+                session_id in started_by for session_id in filed_ids
+            )
         return not source.sessions or any(
             own_project is not None and own_project != project and session_id not in started_by
             for session_id, own_project in source.sessions
@@ -270,7 +274,9 @@ class AgentSessionScope:
         if restricted and rrule is not None:
             from omnigent.server.scheduled.rrule import is_one_time_rule
 
-            if not is_one_time_rule(rrule):
+            if not is_one_time_rule(rrule) and not (
+                session_id is not None and self._manages_session_project(connection, session_id)
+            ):
                 raise OmnigentError(
                     "Project-scoped agents can only edit one-time automations "
                     "for an existing session; "
@@ -278,6 +284,49 @@ class AgentSessionScope:
                     code=ErrorCode.FORBIDDEN,
                 )
         return restricted
+
+    def _manages_session_project(self, connection: HTTPConnection, session_id: str) -> bool:
+        """Whether the agent's named source session has Manager level in *session_id*'s project."""
+        from omnigent.factory.access import agent_caller
+        from omnigent.server.factory_turn_cap import effective_level_cap
+        from omnigent.server.factory_turn_cap import enabled as forwarded_caps_enabled
+        from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+        factory = getattr(connection.app.state, "factory", None)
+        # A token-only call may speak for several sessions, so only a named source counts.
+        if factory is None or ORCHESTRATION_SOURCE_HEADER not in connection.headers:
+            return False
+        cache: dict[str, Any] = {}
+        target = self._get(session_id, cache)
+        lineage = self._lineage(target, cache) if target is not None else None
+        project_id = next((item.project_id for item in lineage or [] if item.project_id), None)
+        source = self.source(connection, cache)
+        if project_id is None or source is None or source.unresolved or len(source.sessions) != 1:
+            return False
+        source_session_id, source_project = source.sessions[0]
+        project = factory.project(project_id)
+        if source_project != project_id or project is None or not factory.project_active(project):
+            return False
+        session = self._conversations.get_conversation(
+            source_session_id,
+            label_keys=(*SESSION_SCOPE_LABEL_KEYS, FORWARDED_INPUT_CAP_LABEL),
+        )
+        if session is None:
+            return False
+        forwarded = forwarded_caps_enabled(connection.app, project.user_id)
+        level_cap = effective_level_cap(session.labels, forwarded=forwarded)
+        try:
+            caller = agent_caller(
+                factory,
+                project,
+                source_session_id,
+                self._owner(connection),
+                level_cap,
+                conversation=session,
+            )
+        except OmnigentError:
+            return False
+        return caller.level >= LEVEL_MANAGE
 
     def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
         if not agent_scope_enabled(connection):
