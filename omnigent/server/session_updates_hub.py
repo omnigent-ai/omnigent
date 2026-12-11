@@ -28,6 +28,10 @@ import cachetools
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 
+# The clock and sleep the schedule uses; tests replace them to step time exactly.
+_monotonic = time.monotonic
+_sleep = asyncio.sleep
+
 # Hubs one process keeps at once; past this the least recently joined is
 # dropped from the registry (its sockets keep using it, unshared).
 _MAX_HUBS = 4096
@@ -68,14 +72,17 @@ class SessionUpdatesHub:
         """
         self._interval = interval
         while True:
-            now = time.monotonic()
+            now = _monotonic()
             reading = self._result is not None and not self._result.done()
-            if self._due is None or (not reading and self._due + interval <= now):
-                # No read has moved the schedule for a whole interval: restart it, never replay it.
+            if self._due is None:
                 self._due = now + interval
             due = self._due if last is None else max(self._due, last + interval)
+            if not reading and due + interval <= now:
+                # This member's tick is a whole interval stale (no read moved the
+                # schedule): restart the schedule, never replay missed ticks.
+                self._due = due = now + interval
             if due > now:
-                await asyncio.sleep(due - now)
+                await _sleep(due - now)
             elif reading and self._result is not None and (self._tick or 0.0) < due:
                 # An earlier tick's read is still running: wait for it, then take
                 # the schedule it sets. A read for this tick is shared in tick().
@@ -116,19 +123,19 @@ class SessionUpdatesHub:
                 # The member that started this read went away; read here instead.
             result = asyncio.get_running_loop().create_future()
             self._tick, self._result = tick, result
-            started = time.monotonic()
+            started = _monotonic()
             try:
                 dumps = await read(self.watched())
             except asyncio.CancelledError:
                 result.cancel()
                 raise
             except BaseException as error:
-                self._due = time.monotonic() + self._interval
+                self._due = _monotonic() + self._interval
                 result.set_exception(error)
                 # Members waiting on it re-raise it; don't warn when none are.
                 result.exception()
                 raise
-            self._due = time.monotonic() + self._interval
+            self._due = _monotonic() + self._interval
             result.set_result((started, dumps))
             return started, dumps
 

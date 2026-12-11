@@ -1062,3 +1062,56 @@ async def test_members_waking_for_the_same_tick_all_share_its_read() -> None:
     results = await asyncio.wait_for(asyncio.gather(member(), member(), member()), timeout=5)
     assert len(reads) == ticks, reads
     assert results[0] == results[1] == results[2], results
+
+
+class _SteppedClock:
+    """A clock that moves only when the hub sleeps, so tick times are exact."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += max(0.0, seconds)
+        await asyncio.sleep(0)
+
+
+@pytest.fixture
+def stepped_clock(monkeypatch: pytest.MonkeyPatch) -> _SteppedClock:
+    clock = _SteppedClock()
+    monkeypatch.setattr(session_updates_hub, "_monotonic", clock.monotonic)
+    monkeypatch.setattr(session_updates_hub, "_sleep", clock.sleep)
+    return clock
+
+
+async def test_a_member_watching_nothing_ticks_once_per_interval(
+    stepped_clock: _SteppedClock,
+) -> None:
+    """With no read moving the schedule, a member's ticks are exactly one interval apart."""
+    hub = session_updates_hub.SessionUpdatesHub()
+    last: float | None = None
+    ticks: list[float] = []
+    for _ in range(5):
+        last = await hub.wait_for_tick(1.0, last)
+        ticks.append(last)
+        assert stepped_clock.now == last
+    assert ticks == [101.0, 102.0, 103.0, 104.0, 105.0]
+
+
+async def test_a_member_joining_a_stale_schedule_starts_one_interval_out(
+    stepped_clock: _SteppedClock,
+) -> None:
+    """A member joining after idle intervals waits one interval, then one between ticks."""
+    hub = session_updates_hub.SessionUpdatesHub()
+    assert await hub.wait_for_tick(1.0, None) == 101.0
+    # Six intervals pass with nothing watched, so no read moves the schedule.
+    stepped_clock.now += 6.0
+    last: float | None = None
+    ticks: list[float] = []
+    for _ in range(3):
+        last = await hub.wait_for_tick(1.0, last)
+        ticks.append(last)
+        assert stepped_clock.now == last
+    assert ticks == [108.0, 109.0, 110.0]
