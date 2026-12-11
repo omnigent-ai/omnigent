@@ -67,11 +67,20 @@ class SessionUpdatesHub:
             member waking for the same read.
         """
         self._interval = interval
-        if self._due is None:
-            self._due = time.monotonic() + interval
-        due = self._due if last is None else max(self._due, last + interval)
-        await asyncio.sleep(max(0.0, due - time.monotonic()))
-        return due
+        while True:
+            now = time.monotonic()
+            reading = self._result is not None and not self._result.done()
+            if self._due is None or (not reading and self._due + interval <= now):
+                # No read has moved the schedule for a whole interval: restart it, never replay it.
+                self._due = now + interval
+            due = self._due if last is None else max(self._due, last + interval)
+            if due > now:
+                await asyncio.sleep(due - now)
+            elif reading and self._result is not None:
+                # One read at a time: wait for it, then take the schedule it sets.
+                await asyncio.wait({self._result})
+            else:
+                return due
 
     async def tick(
         self, tick: float, read: Callable[[list[str]], Awaitable[TickDumps]]
@@ -91,8 +100,10 @@ class SessionUpdatesHub:
         """
         while True:
             result = self._result
-            # A read for this tick or a later one serves this tick too.
-            if result is not None and self._tick is not None and self._tick >= tick:
+            # A read in flight, or one for this tick or a later one, serves this tick too.
+            if result is not None and (
+                not result.done() or (self._tick is not None and self._tick >= tick)
+            ):
                 if not result.done():
                     # Our own cancellation still propagates out of wait().
                     await asyncio.wait({result})

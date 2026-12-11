@@ -960,3 +960,63 @@ async def test_a_failed_read_reaches_every_member() -> None:
     for task in (first, second):
         with pytest.raises(RuntimeError, match="store down"):
             await task
+
+
+async def test_a_member_joining_a_stale_schedule_waits_an_interval_between_ticks() -> None:
+    """A member joining after empty intervals, when no read moved the schedule, still paces."""
+    hub = session_updates_hub.SessionUpdatesHub()
+    interval = 0.05
+    await hub.wait_for_tick(interval, None)
+    # Several intervals pass with nothing watched, so no read moves the schedule.
+    await asyncio.sleep(interval * 6)
+    joined = time.monotonic()
+    wakes: list[float] = []
+    last: float | None = None
+    for _ in range(3):
+        last = await hub.wait_for_tick(interval, last)
+        wakes.append(time.monotonic())
+    gaps = [later - earlier for earlier, later in itertools.pairwise([joined, *wakes])]
+    assert min(gaps) >= interval * 0.9, gaps
+
+
+async def test_a_member_that_starts_watching_mid_read_waits_for_that_read() -> None:
+    """Only one read runs at a time, and the next starts one interval after it ends."""
+    hub = session_updates_hub.SessionUpdatesHub()
+    interval, read_s = 0.05, 0.2
+    spans: list[tuple[float, float]] = []
+    active = 0
+    most_active = 0
+
+    async def read(watched: list[str]) -> dict[str, Any]:
+        nonlocal active, most_active
+        active += 1
+        most_active = max(most_active, active)
+        started = time.monotonic()
+        await asyncio.sleep(read_s)
+        active -= 1
+        spans.append((started, time.monotonic()))
+        return {"a": {"id": "a"}}
+
+    async def reads_every_tick() -> None:
+        last: float | None = None
+        for _ in range(3):
+            last = await hub.wait_for_tick(interval, last)
+            await hub.tick(last, read)
+
+    async def watches_from_its_second_tick() -> list[dict[str, Any]]:
+        # Its first tick finds nothing watched, so it skips the read, as an empty socket does.
+        last = await hub.wait_for_tick(interval, None)
+        seen = []
+        for _ in range(2):
+            last = await hub.wait_for_tick(interval, last)
+            seen.append((await hub.tick(last, read))[1])
+        return seen
+
+    _, late_results = await asyncio.gather(reads_every_tick(), watches_from_its_second_tick())
+    assert most_active == 1, spans
+    starts_after_ends = [
+        later_start - earlier_end
+        for (_, earlier_end), (later_start, _) in itertools.pairwise(sorted(spans))
+    ]
+    assert min(starts_after_ends) >= interval * 0.9, spans
+    assert all(result == {"a": {"id": "a"}} for result in late_results), late_results
