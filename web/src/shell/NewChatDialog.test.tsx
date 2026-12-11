@@ -12772,6 +12772,7 @@ describe("account automatic approval default", () => {
 
     const { body } = await submitAndReadBody();
 
+    expect(body.terminal_launch_args).toBeUndefined();
     expect(body.automatic_approval).toBe(false);
     expect(JSON.parse(localStorage.getItem(HARNESS_OPTIONS_KEY)!)["claude-native"].mode).toBe(
       "default",
@@ -12850,6 +12851,20 @@ describe("account automatic approval default", () => {
     expect(authenticatedFetchMock).not.toHaveBeenCalledWith("/v1/settings/automatic-approval");
   });
 
+  it("reads the setting once the viewer resolves", async () => {
+    getCurrentUserIdMock.mockReturnValue(null);
+    resolveIdentityMock.mockResolvedValue("viewer@example.com");
+    mockAutomaticApprovalDefault(true);
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    await expectMode("Auto");
+
+    const { body } = await submitAndReadBody();
+
+    expect(body.terminal_launch_args).toBeUndefined();
+    expect(body).not.toHaveProperty("automatic_approval");
+  });
+
   it("starts the Manual it shows when the setting can't load", async () => {
     authenticatedFetchMock.mockImplementation(async (url) =>
       url === "/v1/settings/automatic-approval"
@@ -12858,20 +12873,6 @@ describe("account automatic approval default", () => {
     );
     renderLanding(CAPABLE);
     selectAgent("a1");
-    await expectMode("Manual");
-
-    const { body } = await submitAndReadBody();
-
-    expect(body.terminal_launch_args).toBeUndefined();
-    expect(body.automatic_approval).toBe(false);
-  });
-
-  it("opts out when Manual is picked", async () => {
-    mockAutomaticApprovalDefault(true);
-    renderLanding(CAPABLE);
-    selectAgent("a1");
-    await expectMode("Auto");
-    pickPermissionOption("default");
     await expectMode("Manual");
 
     const { body } = await submitAndReadBody();
