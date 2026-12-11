@@ -23,7 +23,7 @@ import httpx
 import pytest
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.entities import ErrorData, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import ErrorData, ScheduledTask, ScheduledTaskRun, StoredFile
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -53,6 +53,7 @@ from omnigent.server.scheduled.schedule import (
 from omnigent.server.session_journal import open_store as open_journal_store
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.server.workflows import open_store as open_workflow_store
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -181,6 +182,8 @@ def _deps(store: SqlAlchemyScheduledTaskStore, **overrides: Any) -> FireDeps:
         startup_inputs=overrides.get("startup_inputs"),
         project_store=overrides.get("project_store"),
         app_state=overrides.get("app_state"),
+        file_store=overrides.get("file_store"),
+        artifact_store=overrides.get("artifact_store"),
     )
 
 
@@ -1177,6 +1180,84 @@ async def test_a_throttled_start_is_deferred_only_once_its_session_is_deleted(
     else:
         assert runs == [("scheduled", None), ("failed", "rate_limited")]
         assert conversations.deleted == conversations.ids
+
+
+def _source_session(conversations: SqlAlchemyConversationStore) -> str:
+    """A session with one finished exchange, which an automation's runs copy."""
+    from omnigent.entities import MessageData, NewConversationItem
+
+    source = conversations.create_conversation(agent_id=_AGENT_ID, title="source")
+    exchange = [("user", "input_text", "summarize alerts"), ("assistant", "output_text", "done")]
+    conversations.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_1",
+                data=MessageData(
+                    role=role,
+                    content=[{"type": part, "text": text}],
+                    agent=None if role == "user" else "claude-native",
+                ),
+            )
+            for role, part, text in exchange
+        ],
+    )
+    return source.id
+
+
+class _SourceFileStore:
+    """Holds the source's one attachment; *throttled* makes the copy's file row fail."""
+
+    def __init__(self, *, throttled: bool) -> None:
+        self.throttled = throttled
+
+    def list(self, session_id: str, **kwargs: Any) -> SimpleNamespace:
+        stored = StoredFile(
+            id="f" * 32, created_at=1, filename="notes.txt", bytes=5, session_id=session_id
+        )
+        return SimpleNamespace(data=[stored], has_more=False, last_id=stored.id)
+
+    def create(self, **kwargs: Any) -> None:
+        if self.throttled:
+            raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+
+    def delete_all_for_session(self, session_id: str) -> list[str]:
+        return []
+
+
+@pytest.mark.parametrize("delete_fails", [False, True])
+@pytest.mark.parametrize("throttled", ["host_binding", "file_row"])
+async def test_a_throttled_source_copy_is_deferred_only_once_the_copy_is_deleted(
+    store, db_uri, tmp_path, throttled, delete_fails
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_id = _source_session(conversations)
+    claimed = _claim(store, source_session_id=source_id)
+    if throttled == "host_binding":
+        _throttle_once(conversations, "set_host_id")
+    if delete_fails:
+        # The delete that would discard the throttled try's copy fails too.
+        _throttle_once(conversations, "delete_conversation")
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            file_store=_SourceFileStore(throttled=throttled == "file_row"),
+            artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = [(run.status, run.error_code) for run in _runs(store, claimed.task)]
+    copies = [c.id for c in conversations.list_conversations().data if c.id != source_id]
+    if delete_fails:
+        # A deferred try would leave another copy each time, so it fails as before.
+        assert runs == [("failed", "session_create_failed")] and len(copies) == 1
+    else:
+        assert runs == [("scheduled", None), ("failed", "rate_limited")] and copies == []
 
 
 async def test_a_throttle_after_a_new_session_was_kept_is_not_deferred(store) -> None:
