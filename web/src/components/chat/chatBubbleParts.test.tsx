@@ -231,24 +231,39 @@ async function ticketUpdateJourney(
     });
   }
   const missingTime = { ...userBubble("live-updates", raw), createdAtS: undefined };
-  const view = render(
-    renderMessages(
-      raw,
-      110,
-      true,
-      undefined,
-      mode === "history" ? { ...missingTime, pending: true } : undefined,
-    ),
-  );
+  const initialBubble =
+    mode === "history"
+      ? { ...missingTime, pending: true }
+      : mode === "loading"
+        ? { ...userBubble("updates", raw), pending: true, stillSending: true }
+        : undefined;
+  const view = render(renderMessages(raw, 110, true, undefined, initialBubble));
   if (mode === "loading") {
     // A delayed read must not expose the raw protocol while deciding whether to render cards.
     expect(screen.getByText(/<<<TICKET_EVENT/)).not.toBeVisible();
-    expect(screen.getByRole("status", { name: "Loading ticket activity" })).toBeInTheDocument();
+    const loadingPreview = screen
+      .getByRole("status", { name: "Loading ticket activity" })
+      .closest<HTMLElement>("[data-message-id]");
+    expect(loadingPreview).not.toBeNull();
+    expect(within(loadingPreview!).getByTestId("message-still-sending")).toHaveTextContent(
+      "Still sending",
+    );
+    expect(within(loadingPreview!).getByRole("button", { name: "Copy" })).toBeInTheDocument();
     await act(async () => {
       finishSettings?.();
     });
   }
   expect(await screen.findByText("4 background updates · 3 tickets")).toBeInTheDocument();
+  if (mode === "loading") {
+    const resolvedPreview = screen
+      .getByText("4 background updates · 3 tickets")
+      .closest<HTMLElement>("[data-message-id]");
+    expect(resolvedPreview).not.toBeNull();
+    expect(within(resolvedPreview!).getByTestId("message-still-sending")).toHaveTextContent(
+      "Still sending",
+    );
+    expect(within(resolvedPreview!).getByRole("button", { name: "Copy" })).toBeInTheDocument();
+  }
   if (mode === "history") {
     const receiptQueryKey = ["session", "conv_retry", "ticket-update-time", "live-updates"];
     expect(client.getQueryState(receiptQueryKey)?.fetchStatus).toBe("idle");
