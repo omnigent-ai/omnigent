@@ -65,15 +65,44 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(bodies).toEqual(['{"title":"x"}', '{"title":"x"}', '{"title":"x"}']);
   });
 
-  it("keeps retrying until the minute's budget is spent, then returns the last 429", async () => {
+  it("keeps retrying through the minute, with a last try at its edge, then returns the last 429", async () => {
     answers(refused);
 
     const res = await send({ method: "POST", body: "{}" });
 
     expect(res.status).toBe(429);
     // The window doubles from 1 s, so the retries reach into the minute; the next
-    // wait (30 s more) would end past it.
-    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875, 34_875]);
+    // wait (30 s more) would end past it, so the last try comes at its edge, 59 s.
+    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875, 34_875, 59_000]);
+  });
+
+  it("lands on the last try at the minute's edge when the limit lifts just before it", async () => {
+    answers(refused, refused, refused, refused, refused, refused, ok);
+
+    const res = await send({ method: "PATCH", body: '{"title":"x"}' });
+
+    expect(res.status).toBe(200);
+    expect(sentAt.at(-1)).toBe(59_000);
+    expect(sentAt).toHaveLength(7);
+  });
+
+  it("makes its last try at the edge though other 429s stretch the page's window past it", async () => {
+    answers(refused);
+    const { authenticatedFetch } = await import("./identity");
+    const { noteRateLimited } = await import("./throttleWindow");
+    const pending = authenticatedFetch("/v1/sessions/s1", {
+      method: "PATCH",
+      retryRateLimited: true,
+      body: "{}",
+    });
+    // After the retry at 34.875 s, another panel's 429 asks the page to wait a minute.
+    await vi.advanceTimersByTimeAsync(35_000);
+    noteRateLimited(60_000);
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(429);
+    // The write's own hint is 1 s, so its last try still comes at the edge.
+    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875, 34_875, 59_000]);
   });
 
   it("keeps doubling its own wait when other requests' successes reset the page's window", async () => {
@@ -90,8 +119,9 @@ describe("authenticatedFetch rate-limited writes", () => {
     const res = await send({ method: "POST", body: "{}" });
 
     expect(res.status).toBe(429);
-    // 1, 2, 4, 8 and 16 s apart; the next 30 s would end past the minute.
-    expect(sentAt).toEqual([0, 1_000, 3_000, 7_000, 15_000, 31_000]);
+    // 1, 2, 4, 8 and 16 s apart; the next 30 s would end past the minute, so the last
+    // try comes at its edge.
+    expect(sentAt).toEqual([0, 1_000, 3_000, 7_000, 15_000, 31_000, 59_000]);
   });
 
   it("doesn't shorten its next wait when another request gets through meanwhile", async () => {
