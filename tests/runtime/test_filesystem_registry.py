@@ -1946,7 +1946,7 @@ def test_multi_repo_discovery_bounds_fail_without_partial_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
 ) -> None:
     for index in range(33):
-        (tmp_path / str(index) / ".git").mkdir(parents=True)
+        _init_fake_git_repo(tmp_path / str(index))
     reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(
         lambda *_args: pytest.fail("discovery must finish before running Git")
     )
@@ -2014,13 +2014,57 @@ def test_multi_repo_baseline_failures_are_not_missing_originals(
         reader.get_baseline("repo/file.txt")
 
 
+def _corrupt_repository(repo: Path) -> None:
+    """Create a committed repository at *repo* whose index git can no longer read."""
+    repo.mkdir(parents=True)
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / ".git" / "index").write_bytes(b"not an index")
+
+
 def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Path) -> None:
-    (tmp_path / "broken" / ".git").mkdir(parents=True)
+    _corrupt_repository(tmp_path / "broken")
     registry = MultiRepositoryFilesystemRegistry(tmp_path)
     with pytest.raises(GitStatusUnavailable, match="session runner"):
         registry.list_changed_files("session", limit=100)
     with pytest.raises(GitStatusUnavailable, match="Repository 'broken': git status exited"):
         registry.with_git_runner(_trusted_test_git).list_changed_files("session", limit=100)
+
+
+@pytest.mark.parametrize("entry_kind", ["stray_git_directory", "orphaned_worktree", "unreadable"])
+def test_multi_repo_entries_git_cannot_read_are_plain_folders(
+    tmp_path: Path, entry_kind: str
+) -> None:
+    """A sibling git cannot read as a repository must not fail every repository's listing."""
+    if entry_kind == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root enters every directory")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_with_commit(repo, "file.txt", "original")
+    (repo / "file.txt").write_text("changed")
+    entry = tmp_path / "tooling"
+    if entry_kind == "stray_git_directory":
+        (entry / ".git").mkdir(parents=True)
+    elif entry_kind == "orphaned_worktree":
+        entry.mkdir()
+        (entry / ".git").write_text(
+            f"gitdir: {tmp_path / 'deleted' / '.git' / 'worktrees' / 'x'}\n"
+        )
+    else:
+        entry.mkdir()
+        entry.chmod(0)
+    try:
+        reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+        reader.record_change("tooling/notes.txt", "modified", "session")
+        rows = {
+            r["path"]: r.get("repository_root")
+            for r in reader.list_changed_files("session", limit=100)
+        }
+        assert rows == {"repo/file.txt": "repo", "tooling/notes.txt": None}
+        record = reader.get_changed_file("session", "repo/file.txt")
+        assert record is not None and record["repository_root"] == "repo"
+        assert reader.get_baseline("repo/file.txt") == "original"
+    finally:
+        entry.chmod(0o755)
 
 
 def test_git_line_counts_modified(tmp_path: Path) -> None:

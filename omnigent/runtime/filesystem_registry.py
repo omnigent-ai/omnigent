@@ -401,6 +401,20 @@ def _is_git_repo(git_root: Path) -> bool:
     return (common_dir / "objects").is_dir() and (common_dir / "refs").is_dir()
 
 
+def _is_readable_git_repo(git_root: Path) -> bool:
+    """Return whether git can read *git_root* as a repository, without raising.
+
+    A stray ``.git`` folder, an orphaned worktree link or a directory this user
+    may not enter is an ordinary folder here, as it is to git.
+
+    :param git_root: Directory whose ``.git`` entry to validate.
+    """
+    try:
+        return _is_git_repo(git_root)
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def _untracked_cache_repo_lock(git_root: Path) -> Iterator[None]:
     """Serialize the optional untracked-cache setup across runner processes."""
@@ -1730,7 +1744,7 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
                     if entry.name in _SKIP_DIRS or not entry.is_dir(follow_symlinks=False):
                         continue
                     root = Path(entry.path)
-                    if (root / ".git").exists():
+                    if _is_readable_git_repo(root):
                         roots[entry.name] = root
                         if len(roots) > 32:
                             raise GitStatusUnavailable("Workspace exceeds 32 repositories")
@@ -1748,7 +1762,7 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         if len(parts) < 2 or parts[0] in _SKIP_DIRS:
             return None
         root = self._cwd / parts[0]
-        return (parts[0], root) if not root.is_symlink() and (root / ".git").exists() else None
+        return (parts[0], root) if not root.is_symlink() and _is_readable_git_repo(root) else None
 
     def _reader(self, root: Path) -> GitFilesystemRegistry:
         if self._run_repository_git is None:
@@ -1767,7 +1781,15 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         )
 
     def list_changed_files(self, conversation_id: str, *, limit: int) -> list[dict[str, Any]]:
-        roots = self._repository_roots()
+        try:
+            roots = self._repository_roots()
+        except GitStatusUnavailable as exc:
+            _logger.warning(
+                "MultiRepositoryFilesystemRegistry.list_changed_files: %s in %s",
+                exc.reason,
+                self._cwd,
+            )
+            raise
         records = self._list_observed_files(conversation_id, limit=10_001, excluded_roots=roots)
         untracked: set[str] = set()
         for prefix, root in sorted(roots.items()):
