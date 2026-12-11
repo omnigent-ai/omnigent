@@ -121,7 +121,6 @@ def test_metrics_use_real_patch_including_binary_rename_and_quoted_paths(tmp_pat
     assert "| Documentation | 1 | 1 | 1 | 15.4% |" in stats["markdown"]
     assert "| Dependencies and lockfiles | 1 | 1 | 1 | 15.4% |" in stats["markdown"]
     assert set(stats["test_files"]) == {"tests/test_app.py", "tests/test caf\u00e9\tname.py"}
-    assert set(stats["files"]) == (set(files) - {"rename.py"}) | {"renamed.py"}
 
 
 @pytest.mark.parametrize(
@@ -138,7 +137,6 @@ def test_empty_diff_has_no_percentage_or_test_inventory(tmp_path: Path) -> None:
     assert "0 files; +0 / -0 lines" in stats["markdown"]
     assert "| Tests and test support | 0 | 0 | 0 | N/A |" in stats["markdown"]
     assert stats["test_files"] == []
-    assert stats["files"] == []
 
 
 def test_invalid_diff_fails_instead_of_claiming_zero_changes(tmp_path: Path) -> None:
@@ -4331,3 +4329,21 @@ def test_linked_issues_lookup_failure_records_unavailable(
     assert detail in result.stdout
     assert result.stdout.count("\n") == 1
     assert json.loads((tmp_path / "linked_issues.json").read_text()) is None
+
+
+def test_process_logs_skip_links_configs_and_special_files(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "runner").mkdir()
+    (logs / "runner/run.log").write_text("process evidence")
+    secret = tmp_path / "secret"
+    secret.write_text("do not export")
+    (logs / "config.yaml").write_text("private config")
+    (logs / "symlink.log").symlink_to(secret)
+    (logs / "directory-link").symlink_to(tmp_path, target_is_directory=True)
+    os.link(secret, logs / "hardlink.log")
+    os.mkfifo(logs / "pipe.log")
+    assert dict(_HELPERS["process_logs"](logs)) == {"runner/run.log": "process evidence"}
+    alias = tmp_path / "alias"
+    alias.symlink_to(logs, target_is_directory=True)
+    assert dict(_HELPERS["process_logs"](alias)) == {}

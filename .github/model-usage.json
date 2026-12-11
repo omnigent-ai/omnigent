@@ -39,7 +39,7 @@
     },
     "polly-review.yml": {
       "pipeline": "polly-review",
-      "transport": "Text-only independent reviewers and synthesis -> anthropic/v1/messages and codex/v1/responses; usage-attribution-probe job exercises all three protocols"
+      "transport": "Native coordinator and workers -> anthropic/v1/messages and codex/v1/responses; usage-attribution-probe job exercises all three protocols"
     },
     "publish-changelog.yml": {
       "pipeline": "publish-changelog",

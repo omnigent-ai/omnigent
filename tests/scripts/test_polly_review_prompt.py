@@ -126,11 +126,12 @@ def test_prompt_references_readable_guidance_from_checkout(
     policy = (prompt_workspace / "dev/lint/lint_reference_policy.py").resolve()
     for phrase in (
         "**Reference policy** — treat new violations as blocking contract violations.",
-        f"Read the snapshot of `{policy}` from the trusted checkout",
+        f"Read `{policy}` from the trusted checkout",
         "Do not explain prohibited names",
         "Test fixtures and parametrized values are not exempt: use reserved example domains",
         "tests must not duplicate prohibited literals",
-        "Both independent reviewers receive this policy in full",
+        "Include this absolute path and the policy requirements in every reviewer task",
+        "If the policy cannot be read, report an incomplete review; do not claim a clean review",
     ):
         assert phrase in normalized
     references = _prompt_references(prompt_workspace)
@@ -138,8 +139,6 @@ def test_prompt_references_readable_guidance_from_checkout(
     reference = references.pop()
     assert reference.is_absolute()
     assert reference.read_text(encoding="utf-8") == contents
-    assert contents in prompt
-    assert policy.read_text() in prompt
 
 
 @pytest.mark.parametrize(
