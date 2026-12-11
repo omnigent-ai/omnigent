@@ -53,6 +53,7 @@ import {
   GitCommitHorizontalIcon,
   GitPullRequestIcon,
   KeyRoundIcon,
+  ListChecksIcon,
   ListFilterIcon,
   Loader2Icon,
   type LucideIcon,
@@ -144,6 +145,8 @@ import {
   PullRequestTitle,
 } from "./PullRequestDetails";
 import { PullRequestLabels } from "./PullRequestLabels";
+import { PullRequestBulkUnlinkBar } from "./PullRequestBulkUnlink";
+import { Checkbox } from "@/components/ui/checkbox";
 import { mergeButtonState, PullRequestMerge } from "./PullRequestMerge";
 import { PullRequestReviewers } from "./PullRequestReviewers";
 import { PanelMessage, PullRequestChangesTab } from "./PullRequestChangesTab";
@@ -885,6 +888,7 @@ function PullRequestListRow({
   hostOffline,
   sandboxAsleep,
   fields,
+  bulkSelection,
 }: {
   conversationId: string;
   info: PullRequestInfoQuery;
@@ -895,6 +899,8 @@ function PullRequestListRow({
   hostOffline: boolean;
   sandboxAsleep: boolean;
   fields: PullRequestPanelFields;
+  /** Set while the list is in selection mode: the row toggles instead of opening. */
+  bulkSelection?: { checked: boolean; onToggle: () => void; disabled: boolean };
 }) {
   const sandboxStarting = useSandboxStarting(conversationId);
   const canEdit = useCanEdit(conversationId);
@@ -937,11 +943,21 @@ function PullRequestListRow({
     : undefined;
   return (
     <li className="flex min-w-0 items-center gap-2 rounded-md px-1.5 hover:bg-muted/50">
+      {bulkSelection && (
+        <Checkbox
+          aria-label={`Select ${identity}`}
+          checked={bulkSelection.checked}
+          disabled={bulkSelection.disabled}
+          onCheckedChange={bulkSelection.onToggle}
+        />
+      )}
       <button
         type="button"
-        onClick={onSelect}
+        onClick={bulkSelection ? bulkSelection.onToggle : onSelect}
+        disabled={bulkSelection?.disabled}
         title={label}
         aria-label={label}
+        aria-pressed={bulkSelection ? bulkSelection.checked : undefined}
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 text-left text-ui focus-visible:outline-ring"
       >
         <GitPullRequestIcon
@@ -1297,6 +1313,13 @@ export function PullRequestPanel({
   }, [localReviewTarget, updateView]);
   const [linking, setLinking] = useState(false);
   const [url, setUrl] = useState("");
+  // The PRs picked for a bulk unlink; undefined outside selection mode.
+  const [bulkUnlink, setBulkUnlink] = useState<{
+    conversationId: string;
+    urls: ReadonlySet<string>;
+  }>();
+  const bulkUrls = bulkUnlink?.conversationId === conversationId ? bulkUnlink.urls : undefined;
+  const canEdit = useCanEdit(conversationId);
   const info = usePullRequestInfo(conversationId, {
     poll: active ? (selected && !showingDetails ? "list" : true) : false,
     prUrl: selected,
@@ -1442,6 +1465,13 @@ export function PullRequestPanel({
         if (prUrl === selected) changeSelection(remaining.prs[0]?.url);
       },
     });
+  const unlinkPrs = (prUrls: string[]) =>
+    unlink.mutate(prUrls, {
+      onSuccess: (remaining) => {
+        setBulkUnlink(undefined);
+        if (selected && prUrls.includes(selected)) changeSelection(remaining.prs[0]?.url);
+      },
+    });
   const linkControls = (
     <>
       {linking && (
@@ -1566,6 +1596,8 @@ export function PullRequestPanel({
     : listRows;
   // A host's list, without tracking controls, still needs the panel's title and Refresh.
   const handsOffList = !!onOpenPullRequest && showsList;
+  const canBulkUnlink = canChangeTracking && canFilter && !branchPr && canEdit;
+  const selectingForUnlink = canBulkUnlink && bulkUrls !== undefined;
   const headerActions = (
     <TooltipProvider delayDuration={0}>
       {canFilter && (
@@ -1589,6 +1621,16 @@ export function PullRequestPanel({
           onClick={() => setLinking(!linking)}
         >
           <PlusIcon className="size-3.5" aria-hidden="true" />
+        </IconButton>
+      )}
+      {canBulkUnlink && (
+        <IconButton
+          label={selectingForUnlink ? "Stop selecting PRs" : "Select PRs to unlink"}
+          onClick={() =>
+            setBulkUnlink(selectingForUnlink ? undefined : { conversationId, urls: new Set() })
+          }
+        >
+          <ListChecksIcon className="size-3.5" aria-hidden="true" />
         </IconButton>
       )}
       {canChangeTracking && selectedPr && showingDetails && (
@@ -1649,6 +1691,19 @@ export function PullRequestPanel({
           {linkControls}
         </div>
       )}
+      {selectingForUnlink && (
+        <PullRequestBulkUnlinkBar
+          urls={visibleRows.map((row) => row.association.url)}
+          finishedUrls={visibleRows
+            .filter((row) => row.lifecycle === "merged" || row.lifecycle === "closed")
+            .map((row) => row.association.url)}
+          selectedUrls={bulkUrls}
+          onChange={(urls) => setBulkUnlink({ conversationId, urls })}
+          onUnlink={unlinkPrs}
+          onCancel={() => setBulkUnlink(undefined)}
+          pending={unlink.isPending}
+        />
+      )}
       {unlink.isError && (
         <p role="alert" className="shrink-0 border-b border-border p-2 text-ui text-destructive">
           Couldn’t unlink: {unlink.error.message}
@@ -1697,6 +1752,19 @@ export function PullRequestPanel({
                 sandboxAsleep={sandboxAsleep}
                 fields={rowFields}
                 unlinkPending={unlink.isPending}
+                bulkSelection={
+                  selectingForUnlink
+                    ? {
+                        checked: bulkUrls.has(association.url),
+                        disabled: unlink.isPending,
+                        onToggle: () => {
+                          const next = new Set(bulkUrls);
+                          if (!next.delete(association.url)) next.add(association.url);
+                          setBulkUnlink({ conversationId, urls: next });
+                        },
+                      }
+                    : undefined
+                }
                 onUnlink={
                   associations?.tracking_available && !branchPr && !ownerOnlyChanges
                     ? () => unlinkPr(association.url)

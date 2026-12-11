@@ -3691,6 +3691,60 @@ describe("session PR selection", () => {
     expect(screen.queryByTestId("github-stored-pr")).toBeNull();
   });
 
+  it("selects the merged and closed PRs and unlinks them together", async () => {
+    const user = userEvent.setup();
+    const pr = (number: number, prState: string): PullRequestAssociation => ({
+      url: `https://github.com/example/app/pull/${number}`,
+      host: "github.com",
+      repository: "example/app",
+      number,
+      title: `Change ${number}`,
+      relationship: "created",
+      state: prState,
+    });
+    const [merged, open, closed] = [pr(1, "MERGED"), pr(2, "OPEN"), pr(3, "CLOSED")];
+    state.info = { isLoading: false, error: new RunnerOfflineError(), isFetching: false };
+    state.stored.conv_1 = [merged, open, closed];
+    renderPanel();
+    await screen.findByRole("list", { name: "Pull requests" });
+
+    await user.click(screen.getByRole("button", { name: "Select PRs to unlink" }));
+    const toolbar = screen.getByRole("toolbar", { name: "Unlink pull requests" });
+    expect(within(toolbar).getByRole("button", { name: /Unlink 0/ })).toBeDisabled();
+    await user.click(within(toolbar).getByRole("button", { name: "Merged & closed" }));
+    expect(screen.getByRole("checkbox", { name: "Select example/app #1" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select example/app #2" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select example/app #3" })).toBeChecked();
+    // In selection mode a row click toggles it rather than opening the PR.
+    await user.click(screen.getByRole("button", { name: "example/app #2 — Change 2" }));
+    expect(screen.getByRole("list", { name: "Pull requests" })).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: "Select all pull requests" })).toBeChecked();
+    await user.click(screen.getByRole("checkbox", { name: "Select example/app #2" }));
+    // A status filter limits the bulk unlink to the rows it shows.
+    await user.click(screen.getByRole("button", { name: "Filter pull requests by status" }));
+    await user.click(screen.getByRole("menuitemradio", { name: /^Merged/ }));
+    expect(toolbar).toHaveTextContent("1 selected");
+    expect(within(toolbar).getByRole("button", { name: /Unlink 1/ })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Filter pull requests: Merged" }));
+    await user.click(screen.getByRole("menuitemradio", { name: /^All/ }));
+
+    await user.click(within(toolbar).getByRole("button", { name: /Unlink 2/ }));
+    expect(state.unlink.mutate).toHaveBeenCalledWith([merged.url, closed.url], expect.any(Object));
+    const [, { onSuccess }] = state.unlink.mutate.mock.calls[0];
+    act(() => onSuccess({ prs: [open] }));
+    expect(screen.queryByRole("toolbar", { name: "Unlink pull requests" })).toBeNull();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+  });
+
+  it("offers bulk unlink only to editors", async () => {
+    state.canEdit = false;
+    state.info = { isLoading: false, error: new RunnerOfflineError(), isFetching: false };
+    state.stored.conv_1 = [OTHER_PR, { ...OTHER_PR, url: `${OTHER_PR.url}0`, number: 60010 }];
+    renderPanel();
+    await screen.findByRole("list", { name: "Pull requests" });
+    expect(screen.queryByRole("button", { name: "Select PRs to unlink" })).toBeNull();
+  });
+
   it.each([
     { reason: "error", prCount: 2 },
     { reason: "health", prCount: 2 },
