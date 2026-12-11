@@ -547,7 +547,7 @@ async function approveSshTarget(win, serverUrl, alias) {
       `Server: ${serverUrl}\n\n` +
       `${host} says this session's host runs on the SSH destination "${alias}". ` +
       "Omnigent would connect with your SSH config and keys, check that the host is there, and read files from it directly instead of through the server.\n\n" +
-      "Allow covers every SSH destination this server suggests from now on, so Omnigent won't ask again for it. To undo, remove the server from ssh_file_access_servers in the app's settings.json.\n\n" +
+      "Allow covers every SSH destination this server suggests from now on, so Omnigent won't ask again for it. To be asked again for its new hosts, remove it from ssh_file_access_servers in the app's settings.json.\n\n" +
       "Allow only if you trust this server.",
   });
   return win.isDestroyed() || windows.get(win)?.serverUrl !== serverUrl ? null : response === 1;
