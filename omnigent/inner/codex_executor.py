@@ -893,11 +893,22 @@ def _find_codex_skill_dirs(source: Path) -> list[tuple[str, Path]]:
                 )
                 continue
             for child in children:
-                if not child.is_dir():
+                try:
+                    if not child.is_dir():
+                        continue
+                    if (child / "SKILL.md").is_file():
+                        found.append((child.name, child))
+                        continue
+                    descend = not (
+                        child.name.startswith(".") or child.is_symlink() or child.is_junction()
+                    )
+                except OSError as exc:
+                    # Deeper entries can lack search permission; skip just that entry.
+                    logger.warning(
+                        "could not inspect codex skill entry %s (%s); skipping", child, exc
+                    )
                     continue
-                if (child / "SKILL.md").is_file():
-                    found.append((child.name, child))
-                elif not (child.name.startswith(".") or child.is_symlink() or child.is_junction()):
+                if descend:
                     next_frontier.append(child)
         frontier = next_frontier
     return found
@@ -953,6 +964,24 @@ def _is_linked_skill_dir(skill_dir: Path) -> bool:
     :returns: ``True`` when either entry is a symlink or a Windows junction.
     """
     return any(path.is_symlink() or path.is_junction() for path in (skill_dir, skill_dir.parent))
+
+
+def _is_under_linked_source(skill_dir: Path, sources: list[Path]) -> bool:
+    """
+    Return whether *skill_dir* lies beneath a skill root that is itself a link.
+
+    A nested skill's parent is a grouping directory, so
+    :func:`_is_linked_skill_dir` cannot see a linked root above it. Its
+    contents are still outside the granted tree, so it must stay a link.
+
+    :param skill_dir: A selected skill directory.
+    :param sources: The skill roots that were scanned.
+    :returns: ``True`` when the containing root is a symlink or junction.
+    """
+    return any(
+        skill_dir.is_relative_to(source) and (source.is_symlink() or source.is_junction())
+        for source in sources
+    )
 
 
 def _ignore_codex_skill_junctions(directory: str, names: list[str]) -> list[str]:
@@ -1016,7 +1045,7 @@ def _populate_codex_skills(
         link_path = target_dir / name
         if link_path.exists() or link_path.is_symlink():
             continue
-        keep_link = _is_linked_skill_dir(skill_dir)
+        keep_link = _is_linked_skill_dir(skill_dir) or _is_under_linked_source(skill_dir, sources)
         if not copy_skills or keep_link:
             try:
                 # Resolve to absolute so the symlink doesn't break when

@@ -4127,25 +4127,27 @@ def test_populate_codex_skills_copy_mode_keeps_skill_symlinks_as_links(
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="requires symlink support")
-@pytest.mark.parametrize("linked_entry", ["skill_dir", "skills_root"])
+@pytest.mark.parametrize("linked_entry", ["skill_dir", "skills_root", "nested_under_skills_root"])
 def test_populate_codex_skills_copy_mode_never_materializes_linked_skills(
     tmp_path: Path, linked_entry: str
 ) -> None:
     """A linked skill directory or skills root stays a link in copy mode.
 
     ``copytree`` follows a linked *source*, which would copy an external
-    directory's private files into the tree sandboxes are granted.
+    directory's private files into the tree sandboxes are granted. A skill
+    nested in a grouping directory under a linked root is covered too.
     """
     from omnigent.inner.codex_executor import _populate_codex_skills
 
     external = tmp_path / "external"
-    _make_skill_dir(external, "alpha")
+    skill_parent = external / "group" if linked_entry == "nested_under_skills_root" else external
+    _make_skill_dir(skill_parent, "alpha")
     canary = "external-canary-must-not-be-materialized"
-    (external / "alpha" / "private.txt").write_text(canary)
+    (skill_parent / "alpha" / "private.txt").write_text(canary)
     bundle_skills = tmp_path / "bundle" / "skills"
     if linked_entry == "skill_dir":
         bundle_skills.mkdir(parents=True)
-        (bundle_skills / "alpha").symlink_to(external / "alpha", target_is_directory=True)
+        (bundle_skills / "alpha").symlink_to(skill_parent / "alpha", target_is_directory=True)
     else:
         bundle_skills.parent.mkdir()
         bundle_skills.symlink_to(external, target_is_directory=True)
@@ -4155,7 +4157,7 @@ def test_populate_codex_skills_copy_mode_never_materializes_linked_skills(
 
     staged = target / "alpha"
     assert staged.is_symlink()
-    assert (staged / "SKILL.md").resolve() == (external / "alpha" / "SKILL.md").resolve()
+    assert (staged / "SKILL.md").resolve() == (skill_parent / "alpha" / "SKILL.md").resolve()
     regular_files = [
         Path(parent, name)
         for parent, _, names in os.walk(target)
