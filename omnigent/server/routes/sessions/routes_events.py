@@ -40,7 +40,9 @@ from omnigent.entities import (
     NewConversationItem,
 )
 from omnigent.entities.conversation import (
+    RUNTIME_MESSAGE_ORIGIN,
     parse_item_data,
+    without_runtime_origin,
 )
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.harness_aliases import is_native_harness
@@ -128,6 +130,7 @@ from omnigent.server.failed_status_diagnostics import (
     failed_status_intake_attributes,
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.message_sender import session_sender_context
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -1185,6 +1188,20 @@ def register_events_routes(
             return True
         return _has_bound_runner_authority(request, conv)
 
+    async def _without_claimed_runtime_origin(
+        request: Request | _RunnerEventContext | StartupInputContext, conv: Any, body: Any
+    ) -> Any:
+        """Where sender context is on, only the bound runner's transcript keeps the runtime origin."""
+        item_data = body.data.get("item_data")
+        cleaned = without_runtime_origin(item_data)
+        if (
+            cleaned is item_data
+            or _has_runner_created_by_authority(request, conv)
+            or not await session_sender_context(request.app, conv)
+        ):
+            return body
+        return body.model_copy(update={"data": {**body.data, "item_data": cleaned}})
+
     async def _authorized_conversation(
         request: Request | _RunnerEventContext | StartupInputContext,
         session_id: str,
@@ -1349,10 +1366,17 @@ def register_events_routes(
                                 )
                             )
                         continue
-                    await _authorized_conversation(request, session_id, external_transcript=True)
+                    _, run_conv = await _authorized_conversation(
+                        request, session_id, external_transcript=True
+                    )
                     add_audit_attrs(event_type=_EXTERNAL_CONVERSATION_ITEM_TYPE)
                     item_ids = await _persist_external_conversation_items(
-                        session_id, list(run), conversation_store
+                        session_id,
+                        [
+                            await _without_claimed_runtime_origin(request, run_conv, event)
+                            for event in run
+                        ],
+                        conversation_store,
                     )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
@@ -1868,6 +1892,28 @@ def register_events_routes(
                 pass
             else:
                 created_by = body_created_by
+        if body.type == "message":
+            # The runtime origin is server-set provenance, used only where sender
+            # context is on: stamped on what a runner posts, refused from anyone else.
+            runner_post = _has_runner_created_by_authority(request, conv)
+            origin = body.data.get("origin")
+            # A saved input replays from the server itself, after this check let it be saved.
+            replayed = isinstance(request, StartupInputContext)
+            claims = origin == RUNTIME_MESSAGE_ORIGIN and not runner_post and not replayed
+            stamps = runner_post and origin is None and body.data.get("role", "user") == "user"
+            # The gate is read only for a post that would be stamped or refused.
+            if (claims or stamps) and await session_sender_context(request.app, conv):
+                if claims:
+                    raise OmnigentError(
+                        f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated "
+                        "messages",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                body = body.model_copy(
+                    update={"data": {**body.data, "origin": RUNTIME_MESSAGE_ORIGIN}}
+                )
+        elif body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
+            body = await _without_claimed_runtime_origin(request, conv, body)
         # Validate event type at the route boundary. Anything not in
         # ``_ALLOWED_EVENT_TYPES`` is a client mistake — failing here
         # is far better than silently persisting an item the agent
@@ -4575,6 +4621,9 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
+            # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
+            sender_context=not _has_runner_created_by_authority(request, conv)
+            and await session_sender_context(request.app, conv),
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

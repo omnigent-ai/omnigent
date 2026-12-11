@@ -56,7 +56,7 @@ from omnigent.entities import (
     StoredFile,
     synthesize_conversation_title,
 )
-from omnigent.entities.conversation import MessageData
+from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN, MessageData
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import (
@@ -124,6 +124,7 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
+from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import check_session_access, project_session_levels
 from omnigent.server.proactive_agent import (
@@ -988,6 +989,21 @@ def register_core_routes(
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
             return
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            event.data.get("origin") == RUNTIME_MESSAGE_ORIGIN
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
+            # Only runners carry it where sender context is on, as on the events route.
+            # The cheap deployment gate comes first, so Factory off reads nothing.
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is not None and await session_sender_context(request.app, conv):
+                raise OmnigentError(
+                    f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated "
+                    "messages",
+                    code=ErrorCode.FORBIDDEN,
+                )
         startup = request.app.state.startup_inputs
         form = (
             await request.form()
