@@ -289,6 +289,7 @@ async def test_intake_driver_failure_contract(board: Board, db_uri: str, transpo
         ("source", "patch", True, True),
         ("unfiled", "create", False, True),
         ("target", "create", False, True),
+        ("plain", "create", True, True),
     ],
 )
 async def test_agent_writes_to_another_board_need_the_link(
@@ -301,6 +302,11 @@ async def test_agent_writes_to_another_board_need_the_link(
         conversations.set_conversation_project(board.session_id, None)
     elif home == "target":
         conversations.set_conversation_project(board.session_id, board.target)
+    elif home == "plain":
+        # The agent's own project has Factory off, but the target still lists it as a reader.
+        board.factory.settings.update(
+            board.source, actor_user_id=ALICE, changes={"enabled": False}
+        )
     if not linked:
         board.factory.settings.update(
             board.target, actor_user_id=BOB, changes={"board_readers": []}

@@ -304,9 +304,10 @@ async def require_project(
             if home_project_id is not None and home_project_id != caller.project.id:
                 from omnigent.factory import board_reads
 
-                board_reads.require_reader(
-                    board_reads.core_project(factory, home_project_id), caller.project
-                )
+                home = factory.project(home_project_id, refresh_gate=False)
+                if home is None:
+                    raise not_found()
+                board_reads.require_reader(home, caller.project)
             resolved = agent_caller(
                 factory,
                 caller.project,
