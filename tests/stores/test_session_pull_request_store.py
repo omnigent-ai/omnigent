@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
+from dataclasses import replace
 
 import pytest
 import sqlalchemy as sa
@@ -18,6 +20,7 @@ from omnigent.stores.session_pull_request_store import (
     SessionPullRequestStore,
     UnreadablePullRequestsError,
 )
+from tests._helpers.statements import recorded_statements
 
 SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
 OTHER = "5d29bee4350489d66feafecfebd94a97"
@@ -501,3 +504,195 @@ def test_every_write_clears_the_pull_request_summary(
     # A session that wasn't written keeps its value.
     assert rows[bytes.fromhex(OTHER)] is not None
     engine.dispose()
+
+
+def _stored_summary(db_uri: str, session: str = SESSION) -> bytes | None:
+    with sa.create_engine(db_uri).connect() as conn:
+        return conn.execute(
+            sa.text(
+                "SELECT pull_request_summary FROM omnigent_conversation_metadata WHERE id = :id"
+            ),
+            {"id": bytes.fromhex(session)},
+        ).scalar_one()
+
+
+def _set_column(db_uri: str, column: str, value: bytes | None, session: str = SESSION) -> None:
+    with sa.create_engine(db_uri).begin() as conn:
+        conn.execute(
+            sa.text(f"UPDATE omnigent_conversation_metadata SET {column} = :value WHERE id = :id"),
+            {"value": value, "id": bytes.fromhex(session)},
+        )
+
+
+@pytest.fixture()
+def summarizing_store(
+    db_uri: str, conversation_db_uri: str | None, conversations: SqlAlchemyConversationStore
+) -> SessionPullRequestStore:
+    """A store with summaries on, over the same database as ``store``, which has them off."""
+    return SessionPullRequestStore(db_uri, conversation_db_uri, summaries_enabled=lambda: True)
+
+
+def test_every_write_keeps_the_summary_equal_to_the_document(
+    store: SessionPullRequestStore, summarizing_store: SessionPullRequestStore, db_uri: str
+) -> None:
+    """Reports, fetches, attaches, unlinks and ended run turns all rewrite the summary."""
+    writes = [
+        lambda: summarizing_store.apply_report(SESSION, [_report(A, title="First")]),
+        lambda: summarizing_store.apply_report(
+            SESSION, [_report(B, last_seen_at=400.0)], complete=True
+        ),
+        lambda: summarizing_store.apply_report(
+            SESSION, [], fetched=_fetch(B, "MERGED", title="Merged"), requested_at=1_000.0
+        ),
+        lambda: summarizing_store.attach(SESSION, _report(A, last_seen_at=900.0)),
+        lambda: summarizing_store.end_run_turn(SESSION, "a" * 32, run_finished=True),
+        lambda: summarizing_store.remove(SESSION, A),
+        lambda: summarizing_store.remove(SESSION, B),
+    ]
+    summaries: list[bytes | None] = []
+    for write in writes:
+        write()
+        summaries.append(_stored_summary(db_uri))
+        assert summaries[-1] is not None
+        # ``store`` reads the document, so the two agree only if the summary is current.
+        assert summarizing_store.summaries([SESSION]) == store.summaries([SESSION])
+    # An ended run turn rewrites the document but leaves its summary as it was.
+    assert summaries[4] == summaries[3]
+    final = summarizing_store.summaries([SESSION])[SESSION]
+    assert (final.primary, final.synced) == (None, True)
+
+
+def test_a_write_without_summaries_never_leaves_a_stale_one(
+    store: SessionPullRequestStore, summarizing_store: SessionPullRequestStore, db_uri: str
+) -> None:
+    """A server with summaries off clears them, so turning them on later reads current values.
+
+    It covers servers running before the flag is on, and ones rolled back after it was.
+    """
+    # An unlink by the other server: the PR must not stay listed.
+    summarizing_store.apply_report(SESSION, [_report(A)], complete=True)
+    store.remove(SESSION, A)
+    assert _stored_summary(db_uri) is None
+    # A complete refresh that changes nothing writes nothing and still reads correctly.
+    summarizing_store.apply_report(SESSION, [_report(A)], complete=True)
+    assert summarizing_store.summaries([SESSION]) == store.summaries([SESSION])
+    assert summarizing_store.summaries([SESSION])[SESSION].primary is None
+
+    # An attach by the other server after a synced, empty summary: the PR must be listed.
+    summarizing_store.apply_report(OTHER, [], complete=True)
+    assert _stored_summary(db_uri, OTHER) is not None
+    store.attach(OTHER, _report(B))
+    assert _stored_summary(db_uri, OTHER) is None
+    listed = summarizing_store.summaries([OTHER])[OTHER]
+    assert listed.primary is not None and (listed.primary.url, listed.synced) == (B, True)
+
+
+def test_summaries_follow_the_gate_on_every_call(db_uri: str, conversations: object) -> None:
+    enabled = [False]
+    gated = SessionPullRequestStore(db_uri, summaries_enabled=lambda: enabled[0])
+    gated.apply_report(SESSION, [_report(A)])
+    assert _stored_summary(db_uri) is None
+    enabled[0] = True
+    gated.apply_report(SESSION, [_report(B)])
+    assert _stored_summary(db_uri) is not None
+    with recorded_statements(db_uri) as statements:
+        gated.summaries([SESSION])
+    assert "pull_request_summary" in " ".join(statements)
+    enabled[0] = False
+    with recorded_statements(db_uri) as statements:
+        gated.summaries([SESSION])
+    assert "pull_request_summary" not in " ".join(statements)
+
+
+def test_compact_summaries_read_the_document_without_a_summary(
+    store: SessionPullRequestStore, summarizing_store: SessionPullRequestStore
+) -> None:
+    """Rows written before summaries were on, and rows never written, still summarize."""
+    store.apply_report(SESSION, [_report(A, title="First")], fetched=_fetch(A), requested_at=1.0)
+
+    compact = summarizing_store.summaries([SESSION, OTHER, MISSING])
+
+    assert compact == store.summaries([SESSION, OTHER, MISSING])
+    assert compact[SESSION].primary is not None
+    assert (compact[SESSION].primary.url, compact[SESSION].primary.state) == (A, "OPEN")
+    assert (compact[OTHER].primary, compact[OTHER].synced) == (None, False)
+    assert MISSING not in compact
+
+
+def test_compact_summaries_never_load_a_summarized_document(
+    store: SessionPullRequestStore, summarizing_store: SessionPullRequestStore, db_uri: str
+) -> None:
+    """A summarized session's document isn't read, so even an unreadable one goes unnoticed."""
+    summarizing_store.apply_report(SESSION, [_report(A, title="x" * 200)], complete=True)
+    store.apply_report(OTHER, [_report(B)])
+    _set_column(db_uri, "pull_requests", b"\x00\x01not a zstd frame")
+
+    with recorded_statements(db_uri) as statements:
+        summaries = summarizing_store.summaries([SESSION, OTHER])
+
+    selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+    assert len(selects) == 1
+    # The database returns the document only for a session without a summary.
+    assert re.search(r"CASE\s+WHEN\s+\S*pull_request_summary IS NULL", selects[0])
+    assert summaries[SESSION].primary is not None
+    assert (summaries[SESSION].primary.url, summaries[SESSION].synced) == (A, True)
+    # The unsummarized session still reads its document in the same query.
+    assert summaries[OTHER].primary is not None and summaries[OTHER].primary.url == B
+
+
+def test_an_oversized_summary_drops_the_title_then_defers_to_the_document(
+    store: SessionPullRequestStore,
+    summarizing_store: SessionPullRequestStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    summarizing_store.apply_report(SESSION, [_report(A, title=secrets.token_hex(64))])
+    # Too small for any 128-character random title, whose compressed size varies by
+    # a few bytes, yet large enough for the summary without it.
+    limit = len(_stored_summary(db_uri) or b"") - 32
+    monkeypatch.setattr(session_pull_request_store, "PULL_REQUEST_SUMMARY_MAX_STORED_BYTES", limit)
+
+    summarizing_store.apply_report(SESSION, [_report(A, title=secrets.token_hex(64))])
+    compact = summarizing_store.summaries([SESSION])[SESSION]
+    assert compact.primary is not None and compact.primary.title is None
+    primary = store.summaries([SESSION])[SESSION].primary
+    assert primary is not None and primary.title is not None
+    assert compact.primary == replace(primary, title=None)
+
+    monkeypatch.setattr(session_pull_request_store, "PULL_REQUEST_SUMMARY_MAX_STORED_BYTES", 1)
+    summarizing_store.apply_report(SESSION, [_report(A, title=secrets.token_hex(64))])
+    assert _stored_summary(db_uri) is None
+    assert summarizing_store.summaries([SESSION]) == store.summaries([SESSION])
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["pull_request_summary", "pull_requests"],
+    ids=["summary", "unsummarized-document"],
+)
+@pytest.mark.parametrize(
+    "stored",
+    [
+        # Fails both schemas: neither a summary's ``primary`` nor a document's ``prs``.
+        compression.encode('{"primary": 5, "prs": 5}'),
+        b"\x00",
+        b"\x00\x01not a zstd frame",
+        b"\x00\x00\xff\xfe",
+        b"\x00\x07unknown codec",
+    ],
+    ids=["invalid-summary", "truncated-frame", "invalid-zstd", "invalid-utf8", "unknown-codec"],
+)
+def test_an_unreadable_value_reads_as_not_synced_for_that_session_only(
+    summarizing_store: SessionPullRequestStore, db_uri: str, column: str, stored: bytes
+) -> None:
+    summarizing_store.apply_report(SESSION, [_report(A)], complete=True)
+    summarizing_store.apply_report(OTHER, [_report(B)], complete=True)
+    if column == "pull_requests":
+        _set_column(db_uri, "pull_request_summary", None)
+    _set_column(db_uri, column, stored)
+
+    summaries = summarizing_store.summaries([SESSION, OTHER])
+
+    assert (summaries[SESSION].primary, summaries[SESSION].synced) == (None, False)
+    healthy = summaries[OTHER]
+    assert healthy.primary is not None and (healthy.primary.url, healthy.synced) == (B, True)
