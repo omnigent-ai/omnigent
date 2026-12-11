@@ -1,7 +1,7 @@
 """Validate invocation settings with the selected CLI's read-only startup check.
 
 Requires the public ``--bare doctor`` protocol, verified with Claude Code
-2.1.322 and 2.1.323. Capability controls fail closed for unsupported versions
+2.1.322, 2.1.323 and 2.1.345. Capability controls fail closed for unsupported versions
 or wrappers; the adapter does not infer support from a version number.
 """
 
@@ -59,8 +59,13 @@ _DOCTOR_SUPERVISOR = (
     "sys.stdin.buffer.read()\n"
     "os._exit(0)\n"
 )
-_DOCTOR_COMPLETION = (
-    "For a full setup checkup that can also fix issues, run /doctor in a Claude Code session."
+# The closing line differs by version ("... session." vs "... session on this machine.").
+_DOCTOR_COMPLETIONS = frozenset(
+    {
+        "For a full setup checkup that can also fix issues, run /doctor in a Claude Code session.",
+        "For a full setup checkup that can also fix issues, run /doctor in a Claude Code session"
+        " on this machine.",
+    }
 )
 
 
@@ -219,7 +224,8 @@ async def _run_doctor(
 
 
 def _diagnostics(stdout: str, stderr: str, candidate: Path) -> list[str]:
-    if stdout.rstrip().splitlines()[-1:] != [_DOCTOR_COMPLETION]:
+    lines = stdout.rstrip().splitlines()
+    if not lines or lines[-1] not in _DOCTOR_COMPLETIONS:
         raise _ValidationUnavailable
     prefix = f"- {candidate} › "
     references = [line for line in (stdout + "\n" + stderr).splitlines() if str(candidate) in line]
@@ -492,7 +498,6 @@ async def validate_caller_settings(
                                 for text in (
                                     "Usage: claude doctor",
                                     "Reads settings files",
-                                    "fix issues, run /doctor in a session.",
                                 )
                             ):
                                 raise _ValidationUnavailable
