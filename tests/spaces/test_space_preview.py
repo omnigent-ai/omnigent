@@ -154,7 +154,7 @@ def test_the_driver_module_imports_without_playwright() -> None:
         "assert callable(module.main)\n"
     )
     completed = subprocess.run(
-        [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60
+        [sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True, timeout=60
     )
     assert completed.returncode == 0, completed.stderr
 
