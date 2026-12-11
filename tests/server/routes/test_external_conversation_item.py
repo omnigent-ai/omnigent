@@ -94,9 +94,7 @@ def test_native_image_echo_keeps_other_uploaded_files(has_native_image: bool) ->
     merged = _merge_pending_file_blocks(item, [image, document, text], text_matched=True)
 
     assert isinstance(merged.data, MessageData)
-    assert [block for block in merged.data.content if block["type"] == "input_image"] == (
-        [native_image] if has_native_image else [image]
-    )
+    assert [block for block in merged.data.content if block["type"] == "input_image"] == [image]
     assert [block for block in merged.data.content if block["type"] == "input_file"] == [document]
     assert merged.data.content[-1] == text
 
@@ -106,7 +104,8 @@ def test_native_image_echo_keeps_other_uploaded_files(has_native_image: bool) ->
     [
         (0, True, "pending"),
         (1, True, "pending"),
-        (2, True, "native"),
+        (2, True, "pending"),
+        (3, True, "native"),
         (1, False, "native"),
     ],
 )

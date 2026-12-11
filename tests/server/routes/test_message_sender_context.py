@@ -18,7 +18,7 @@ from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
 from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
-from omnigent.inner.claude_native_executor import _content_to_text
+from omnigent.inner.claude_native_executor import _content_to_input
 from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
 from omnigent.runner.app import _prompt_wait_expired_failure
 from omnigent.runtime import pending_inputs
@@ -139,7 +139,7 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         assert message == with_notice(typed, expected)
     elif harness == "claude-native":
         # Claude Code types exactly what the person wrote; the sender rides beside it.
-        assert _content_to_text(message, tmp_path) == text
+        assert _content_to_input(message, tmp_path).text == text
         assert framework_notices(message) == ([sender_notice(expected)] if expected else [])
     else:
         assert message == typed
@@ -150,7 +150,10 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
                 {
                     "uuid": "native-record",
                     "type": "user",
-                    "message": {"role": "user", "content": _content_to_text(message, tmp_path)},
+                    "message": {
+                        "role": "user",
+                        "content": _content_to_input(message, tmp_path).text,
+                    },
                 }
             )
             + "\n"
@@ -510,6 +513,27 @@ def test_queued_prompt_never_takes_another_prompts_context(
         ) == expected
     assert not (tmp_path / "pending_framework_context.txt").exists()
     assert not (tmp_path / "pending_framework_context.prompt").exists()
+
+
+# Images pasted into Claude Code put their labels before the typed text.
+@pytest.mark.parametrize(
+    ("typed", "submitted"), [("from bob", "[Image #3] [Image #4] from bob"), ("", "[Image #1]")]
+)
+def test_a_prompt_with_pasted_images_takes_its_context(
+    typed: str,
+    submitted: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from omnigent.harnesses.claude_native import hook
+
+    (tmp_path / "pending_framework_context.prompt").write_text(typed, encoding="utf-8")
+    (tmp_path / "pending_framework_context.txt").write_text(sender_notice(BOB), encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": submitted})))
+    assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["hookSpecificOutput"]["additionalContext"] == sender_notice(BOB)
 
 
 # A live message mid-turn is queued by Claude and hooked later, so it must carry no
