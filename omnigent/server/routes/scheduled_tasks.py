@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import time
@@ -124,6 +125,7 @@ from omnigent.server.scheduled.schedule import (
     timer_rule,
 )
 from omnigent.server.scheduled.session_triggers import (
+    EVENT_TRIGGER_RULE,
     SESSION_TRIGGER_PROVIDER,
     SessionTriggerConfig,
 )
@@ -159,6 +161,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.scheduled_task_store import (
+    MAX_TRIGGER_CONFIG_CHARS,
     AutomationFailure,
     ScheduledTaskFirstRunMismatchError,
     ScheduledTaskStore,
@@ -259,15 +262,10 @@ class ScheduledTaskRunStats(BaseModel):
 
 # 9999-12-31T23:59:59Z, the last second ``datetime`` can format.
 _MAX_FIRST_RUN_AT = 253402300799
-_RRULE_OR_TRIGGER_MSG = (
-    "An automation needs exactly one of rrule (a schedule) and trigger_config (events)"
-)
-# Clients loaded before event triggers existed expect every task to have a rule and
-# cannot show one without it, so lists, reads and the Inbox feed omit such tasks
-# unless the client asks for them.
-_EVENT_TRIGGERS_QUERY = Query(
-    default=False,
-    description="Include event-triggered automations, which have no rrule.",
+_RRULE_OR_TRIGGER_MSG = "An automation needs an rrule (a schedule) or a trigger_config (events)"
+_TRIGGER_WITH_RRULE_MSG = (
+    "An event-triggered automation takes no rrule; the server keeps its own rule for "
+    "servers that cannot read the trigger"
 )
 
 
@@ -280,7 +278,8 @@ class CreateScheduledTaskRequest(BaseModel):
     # The message every run sends. Left out with ``workflow_id``, whose run message the
     # server writes.
     prompt: str | None = None
-    # Exactly one of ``rrule`` (a schedule) and ``trigger_config`` (events).
+    # A schedule. Left out with ``trigger_config``, for which the server sets a rule
+    # that servers without event triggers run instead.
     rrule: str | None = None
     # An event trigger, e.g. {"provider": "omnigent", "events": ["turn.completed"]}.
     trigger_config: dict[str, Any] | None = None
@@ -333,7 +332,13 @@ class CreateScheduledTaskRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_create(self) -> CreateScheduledTaskRequest:
-        if (self.rrule is None) == (self.trigger_config is None):
+        if self.trigger_config is not None:
+            if self.rrule is not None and self.rrule != EVENT_TRIGGER_RULE:
+                raise ValueError(_TRIGGER_WITH_RRULE_MSG)
+            if self.first_run_at is not None or self.kind != "automation":
+                raise ValueError("An event-triggered automation has no first run or kind")
+            self.rrule = EVENT_TRIGGER_RULE
+        elif self.rrule is None:
             raise ValueError(_RRULE_OR_TRIGGER_MSG)
         if self.workflow_id is None:
             if self.prompt is None:
@@ -351,7 +356,7 @@ class CreateScheduledTaskRequest(BaseModel):
         if self.source_session_id is not None and self.session_mode != "new":
             raise ValueError(_SOURCE_SESSION_CONTINUE_MSG)
         if self.kind == "reminder" and (
-            self.session_id is None or self.rrule is None or not is_one_time_rule(self.rrule)
+            self.session_id is None or not is_one_time_rule(self.rrule)
         ):
             raise ValueError(
                 "kind 'reminder' needs a one-time (COUNT=1) rule that continues a given session_id"
@@ -377,9 +382,8 @@ class UpdateScheduledTaskRequest(BaseModel):
 
     name: str | None = None
     prompt: str | None = None
-    # A rule on an event-triggered task switches it back to a schedule.
     rrule: str | None = None
-    # Switches the task to events; null switches it back to its ``rrule``.
+    # Switches the task to events; null switches it back to a schedule, given in ``rrule``.
     trigger_config: dict[str, Any] | None = None
     # Rebinding the agent switches the harness the task fires with. The
     # per-agent settings below do not survive the switch — see the PATCH
@@ -426,8 +430,6 @@ class UpdateScheduledTaskRequest(BaseModel):
             raise ValueError(_MANAGED_SANDBOX_WITH_HOST_MSG)
         if "agent_id" in self.model_fields_set and self.agent_id is None:
             raise ValueError("agent_id cannot be null")
-        if self.rrule is not None and self.trigger_config is not None:
-            raise ValueError(_RRULE_OR_TRIGGER_MSG)
         return self
 
 
@@ -656,8 +658,6 @@ def _run_to_response(
         "fired_at": run.fired_at,
         "finished_at": run.finished_at,
         "error_code": run.error_code,
-        # IDs and metadata of the events an event-triggered run was recorded for.
-        "event": run.event,
         # 0 for an occurrence's first try, then 1, 2, ... for its automatic retries.
         "retry_attempt": retry_attempt(run.trigger_key),
         "error_detail": (
@@ -730,7 +730,13 @@ def _validate_trigger_or_400(
         raise OmnigentError(
             f"invalid trigger_config: {details}", code=ErrorCode.INVALID_INPUT
         ) from exc
-    return config.model_dump(exclude_none=True)
+    stored = config.model_dump(exclude_none=True)
+    if len(json.dumps(stored, separators=(",", ":"), sort_keys=True)) > MAX_TRIGGER_CONFIG_CHARS:
+        raise OmnigentError(
+            f"trigger_config is larger than {MAX_TRIGGER_CONFIG_CHARS} characters",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return stored
 
 
 async def _validate_rrule_or_400(rrule: str, *, allow_single_fire: bool) -> None:
@@ -1801,19 +1807,20 @@ def create_scheduled_tasks_router(
             typed_prompt = body.prompt or ""
             _refuse_workflow_reuse(await _workflow_reuse_problem(typed_prompt, body.session_mode))
             await _require_runnable_workflow(request, typed_prompt, owner)
-        trigger_config: dict[str, Any] | None = None
-        if body.rrule is not None:
-            await _validate_rrule_or_400(
-                body.rrule, allow_single_fire=one_time_schedules_supported(request)
-            )
-        else:
-            assert body.trigger_config is not None
-            trigger_config = _validate_trigger_or_400(
+        assert body.rrule is not None  # the request model sets an event trigger's rule
+        await _validate_rrule_or_400(
+            body.rrule, allow_single_fire=one_time_schedules_supported(request)
+        )
+        trigger_config = (
+            None
+            if body.trigger_config is None
+            else _validate_trigger_or_400(
                 request,
                 body.trigger_config,
                 session_mode=body.session_mode,
                 execution_target=body.execution_target,
             )
+        )
         if body.first_run_at is not None and not one_time_schedules_supported(request):
             # Only the database scheduler saves the next run the check compares.
             raise OmnigentError(
@@ -2069,7 +2076,6 @@ def create_scheduled_tasks_router(
     async def list_scheduled_tasks(
         request: Request,
         kind: Literal["automation", "all"] = Query(default="automation"),
-        event_triggers: bool = _EVENT_TRIGGERS_QUERY,
     ) -> dict[str, list[dict[str, Any]]]:
         """List the caller's scheduled tasks.
 
@@ -2099,8 +2105,6 @@ def create_scheduled_tasks_router(
             )
             if owns_scheduled_task(t, owner_id)
         ]
-        if not event_triggers:
-            tasks = [t for t in tasks if t.rrule is not None]
         task_ids = [t.id for t in tasks]
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
@@ -2127,7 +2131,6 @@ def create_scheduled_tasks_router(
         limit: int = Query(default=50, ge=1, le=100),
         # Room for a timestamp and a task ID in any form the store allocates.
         after: str | None = Query(default=None, max_length=256),
-        event_triggers: bool = _EVENT_TRIGGERS_QUERY,
     ) -> AutomationFailurePage:
         """Latest sessionless failures; session-linked failures use the session Inbox."""
         owner = _owner(request)
@@ -2151,7 +2154,6 @@ def create_scheduled_tasks_router(
             check_generation=current_account_user() is not None,
             after=cursor,
             limit=limit,
-            include_event_triggered=event_triggers,
             exclude_agent_ids=PROACTIVE_AGENT_IDS,
         )
         return AutomationFailurePage(
@@ -2241,7 +2243,6 @@ def create_scheduled_tasks_router(
     async def get_scheduled_task(
         request: Request,
         scheduled_task_id: str,
-        event_triggers: bool = _EVENT_TRIGGERS_QUERY,
     ) -> dict[str, Any]:
         """Fetch a scheduled task the caller owns or that is shared with them.
 
@@ -2249,8 +2250,6 @@ def create_scheduled_tasks_router(
         owner's ``owner_display_name``.
         """
         task, role = await _require_readable(request, scheduled_task_id)
-        if task.rrule is None and not event_triggers:
-            raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, [task.id])
         await asyncio.to_thread(force_fail_stale_runs, store, running)
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, [task.id])
@@ -2700,38 +2699,40 @@ def create_scheduled_tasks_router(
             # Moved, it no longer runs on the session's sandbox host.
             fields.setdefault("host_id", None)
         target_execution = fields.get("execution_target") or existing.execution_target
-        if fields.get("trigger_config") is not None or (
-            existing.trigger_config is not None
-            and "trigger_config" not in fields
-            and body.rrule is None
-            and {"session_mode", "execution_target"}.intersection(fields)
-        ):
+        if fields.get("trigger_config") is not None:
+            if body.rrule is not None:
+                raise OmnigentError(_TRIGGER_WITH_RRULE_MSG, code=ErrorCode.INVALID_INPUT)
             fields["trigger_config"] = _validate_trigger_or_400(
                 request,
-                fields.get("trigger_config") or existing.trigger_config or {},
+                fields["trigger_config"],
                 session_mode=target_session_mode,
                 execution_target=target_execution,
             )
-        elif "trigger_config" in fields or (
-            body.rrule is not None and existing.trigger_config is not None
-        ):
-            # A schedule replaces the event trigger, and removing the trigger needs one.
-            if body.rrule is None and existing.rrule is None:
-                raise OmnigentError(_RRULE_OR_TRIGGER_MSG, code=ErrorCode.INVALID_INPUT)
-            fields["trigger_config"] = None
-        target_rrule = (
-            None
-            if fields.get("trigger_config") is not None
-            else body.rrule
-            if body.rrule is not None
-            else existing.rrule
-        )
-        if target_rrule is not None and (
-            body.rrule is not None
-            or {"session_mode", "execution_target", "trigger_config"}.intersection(fields)
-        ):
+            # The scheduled task becomes an event-triggered one, which keeps the server's rule.
+            fields["rrule"] = EVENT_TRIGGER_RULE
+        elif "trigger_config" in fields:
+            if existing.trigger_config is not None and body.rrule is None:
+                raise OmnigentError(
+                    "Removing the event trigger needs the rrule of the schedule that replaces it",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        elif existing.trigger_config is not None:
+            if body.rrule is not None:
+                raise OmnigentError(
+                    "An event-triggered automation has no schedule; set trigger_config to null "
+                    "with an rrule to give it one",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if {"session_mode", "execution_target"}.intersection(fields):
+                _validate_trigger_or_400(
+                    request,
+                    existing.trigger_config,
+                    session_mode=target_session_mode,
+                    execution_target=target_execution,
+                )
+        if body.rrule is not None:
             await _validate_rrule_or_400(
-                target_rrule, allow_single_fire=one_time_schedules_supported(request)
+                body.rrule, allow_single_fire=one_time_schedules_supported(request)
             )
         if target_session_mode == "new":
             if fields.get("session_id") is not None:

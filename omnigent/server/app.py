@@ -2704,8 +2704,8 @@ def create_app(
     )
     automations_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS)
     automations_v2_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS_V2)
-    # Only the database scheduler claims event runs, and an older server would pause
-    # an event-triggered task, so operators turn this on once every server has it.
+    # Only the database scheduler claims event runs. A server without this code runs an
+    # event-triggered task on its placeholder rule instead, and reports no events.
     session_triggers_enabled = (
         automations_enabled
         and automations_v2_enabled
@@ -3066,7 +3066,6 @@ def create_app(
                 ClaimedRunExecutor,
                 FireDeps,
                 build_busy_until,
-                build_event_session_busy,
                 build_on_fire,
                 build_on_missed,
                 build_run_now,
@@ -3124,11 +3123,6 @@ def create_app(
                     # Skipping assumes the built-in executor's continued-session delivery.
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
-                    ),
-                    event_session_busy=(
-                        build_event_session_busy(fire_deps)
-                        if dispatch_hooks.on_fire is None
-                        else None
                     ),
                     session_busy=build_session_busy(fire_deps),
                     poll_seconds=dispatch_config.poll_seconds,

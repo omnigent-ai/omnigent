@@ -22832,18 +22832,6 @@
               "title": "Kind",
               "type": "string"
             }
-          },
-          {
-            "description": "Include event-triggered automations, which have no rrule.",
-            "in": "query",
-            "name": "event_triggers",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Include event-triggered automations, which have no rrule.",
-              "title": "Event Triggers",
-              "type": "boolean"
-            }
           }
         ],
         "responses": {
@@ -23003,18 +22991,6 @@
               ],
               "title": "After"
             }
-          },
-          {
-            "description": "Include event-triggered automations, which have no rrule.",
-            "in": "query",
-            "name": "event_triggers",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Include event-triggered automations, which have no rrule.",
-              "title": "Event Triggers",
-              "type": "boolean"
-            }
           }
         ],
         "responses": {
@@ -23168,18 +23144,6 @@
             "schema": {
               "title": "Scheduled Task Id",
               "type": "string"
-            }
-          },
-          {
-            "description": "Include event-triggered automations, which have no rrule.",
-            "in": "query",
-            "name": "event_triggers",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "Include event-triggered automations, which have no rrule.",
-              "title": "Event Triggers",
-              "type": "boolean"
             }
           }
         ],

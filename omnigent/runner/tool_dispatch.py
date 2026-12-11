@@ -6113,11 +6113,10 @@ async def _execute_scheduled_task_tool(
                     }
                 )
         if tool_name == "sys_scheduled_task_list":
-            # Includes reminders and event-triggered tasks so an agent can inspect them.
+            # Includes reminders, which the list leaves out by default, so an agent
+            # can find one to cancel.
             resp = await server_client.get(
-                "/v1/scheduled-tasks",
-                params={"kind": "all", "event_triggers": "1"},
-                timeout=30.0,
+                "/v1/scheduled-tasks", params={"kind": "all"}, timeout=30.0
             )
         elif tool_name == "sys_scheduled_task_create":
             payload = {k: args[k] for k in _SCHEDULED_TASK_CREATE_FIELDS if k in args}
@@ -6192,10 +6191,7 @@ async def _execute_scheduled_task_tool(
                 resp = None
                 if project_name is not None:
                     # Confirm the task first so a bad id doesn't leave a new project behind.
-                    # Event-triggered tasks are read only by clients that ask for them.
-                    existing = await server_client.get(
-                        f"{task_url}?event_triggers=1", timeout=30.0
-                    )
+                    existing = await server_client.get(task_url, timeout=30.0)
                     if existing.status_code >= 400:
                         resp = existing
                     else:

@@ -37,7 +37,6 @@ from omnigent.db.db_models import (
     SqlHost,
     SqlPreference,
     SqlScheduledTask,
-    SqlScheduledTaskEventReceipt,
     SqlScheduledTaskRun,
     current_workspace_id,
     workspace_scope,
@@ -81,7 +80,6 @@ from omnigent.server.scheduled.run_reconciler import (
 )
 from omnigent.server.scheduled.schedule import (
     DEFERRED_START_DEADLINE_S,
-    EVENT_TRIGGER_KEY_PREFIX,
     RATE_LIMITED_STARTUP_ERROR_CODE,
     continued_sandbox_host_id,
     deferred_start_delay_s,
@@ -101,6 +99,7 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.stores.host_store import delete_unused_host_in_session
 from omnigent.stores.scheduled_task_store import (
+    MAX_TRIGGER_CONFIG_CHARS,
     AdoptOutcome,
     AutomationFailure,
     EventRunOutcome,
@@ -138,25 +137,8 @@ _PENDING_RUN_FILTER = (
 )
 
 
-# A coalesced run lists at most this many events; later ones only raise its count.
-_MAX_COALESCED_EVENTS = 20
 # Runs in this window count toward an event-triggered task's per-minute cap.
 _EVENT_RATE_WINDOW_SECONDS = 60
-# JSON documents stay well below the columns' 16,383 stored bytes before sealing.
-_MAX_JSON_DOCUMENT_CHARS = 12_000
-# Room a coalesced document keeps for its ``"omitted": <count>`` field.
-_OMITTED_FIELD_RESERVE = 32
-# How long an occurrence receipt keeps a repeated delivery from recording again.
-_EVENT_RECEIPT_RETENTION_SECONDS = 7 * 24 * 3600
-# Expired receipts removed per accepted event, so cleanup keeps pace with intake.
-_EVENT_RECEIPT_CLEANUP_BATCH = 20
-# Resumes a deleted task's purge after a page of receipts, before any run cursor.
-_RECEIPTS_PURGED_CURSOR = (-1, "0" * 32)
-
-
-def _dump_json(value: dict[str, Any] | None) -> str | None:
-    """Encode a JSON column value compactly for size checks, keeping ``None`` as NULL."""
-    return None if value is None else json.dumps(value, separators=(",", ":"), sort_keys=True)
 
 
 def _trigger_provider(trigger_config: dict[str, Any] | None) -> str | None:
@@ -169,26 +151,19 @@ def _trigger_provider(trigger_config: dict[str, Any] | None) -> str | None:
     return provider
 
 
-def _dump_bounded_json(value: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Validate a JSON mapping's size bound before EnvelopedJSON seals it."""
-    encoded = _dump_json(value)
-    if encoded is not None and len(encoded) > _MAX_JSON_DOCUMENT_CHARS:
-        raise ValueError(f"JSON document exceeds {_MAX_JSON_DOCUMENT_CHARS} characters")
-    return None if value is None else dict(value)
+def _bounded_trigger_config(trigger_config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Check a trigger config's encoded size before EnvelopedJSON seals it."""
+    if trigger_config is None:
+        return None
+    encoded = json.dumps(trigger_config, separators=(",", ":"), sort_keys=True)
+    if len(encoded) > MAX_TRIGGER_CONFIG_CHARS:
+        raise ValueError(f"An event trigger exceeds {MAX_TRIGGER_CONFIG_CHARS} characters.")
+    return dict(trigger_config)
 
 
-def _load_json(raw: dict[str, Any] | str | None) -> dict[str, Any] | None:
-    """Return a JSON mapping from EnvelopedJSON (or legacy text); unreadable reads as absent."""
-    if raw is None:
-        return None
-    if isinstance(raw, dict):
-        return dict(raw)
-    try:
-        value = json.loads(raw)
-    except ValueError:
-        _logger.warning("Ignoring a scheduled-task JSON column that is not valid JSON")
-        return None
-    return value if isinstance(value, dict) else None
+def _load_trigger_config(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A stored trigger config; anything but a mapping reads as absent."""
+    return dict(raw) if isinstance(raw, dict) else None
 
 
 # A retry or queued occurrence only starts for an automation that can still fire; a
@@ -680,23 +655,8 @@ def _purge_finished_deleted_task(
         .limit(1)
         .with_for_update()
     )
-    if remaining is None and not _has_receipts(session, task.workspace_id, task.id):
+    if remaining is None:
         session.delete(task)
-
-
-def _has_receipts(session: Session, workspace_id: int, task_id: str) -> bool:
-    """Whether a task still has occurrence receipts; the deleted-task sweep removes them."""
-    return (
-        session.scalar(
-            select(SqlScheduledTaskEventReceipt.id)
-            .where(
-                SqlScheduledTaskEventReceipt.workspace_id == workspace_id,
-                SqlScheduledTaskEventReceipt.scheduled_task_id == task_id,
-            )
-            .limit(1)
-        )
-        is not None
-    )
 
 
 def _clear_timer_history(session: Session, task: SqlScheduledTask) -> bool:
@@ -786,7 +746,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         next_run_at=row.next_run_at,
         project_id=row.project_id,
         delegation_ref=row.delegation_ref,
-        trigger_config=_load_json(row.trigger_config),
+        trigger_config=_load_trigger_config(row.trigger_config),
     )
 
 
@@ -830,7 +790,6 @@ def _run_to_entity(row: SqlScheduledTaskRun) -> ScheduledTaskRun:
         trigger_key=row.trigger_key,
         host_id=row.host_id,
         lease_expires_at=row.lease_expires_at,
-        event=_load_json(row.event),
         prompt_dispatch=None
         if row.prompt_dispatch is None
         else decode_scheduled_task_run_prompt_dispatch(row.prompt_dispatch),
@@ -884,7 +843,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         scheduled_task_id: str,
         name: str,
         prompt: str,
-        rrule: str | None,
+        rrule: str,
         user_id: str | None,
         agent_id: str,
         timezone: str,
@@ -908,14 +867,18 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         execution_target: str = "connected_host",
         state: str = "active",
         delegation_ref: str | None = None,
-        trigger_config: dict[str, Any] | None = None,
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
+        trigger_config: dict[str, Any] | None = None,
     ) -> ScheduledTask:
-        """Insert a new task that runs on a recurring ``rrule`` or a ``trigger_config``."""
-        if (rrule is None) == (trigger_config is None):
-            raise ValueError("A scheduled task needs exactly one of rrule and trigger_config.")
+        """Insert a new scheduled task with a required recurring ``rrule``.
+
+        A task with a ``trigger_config`` runs on events; its ``rrule`` is for servers
+        that cannot read the trigger.
+        """
+        trigger_config = _bounded_trigger_config(trigger_config)
+        trigger_provider = _trigger_provider(trigger_config)
         encoded_kind = encode_scheduled_task_kind(kind)
         if kind == "reminder" and not fits_reminder(
             ScheduledTask(
@@ -969,8 +932,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 host_id=host_id,
                 project_id=project_id,
                 delegation_ref=delegation_ref,
-                trigger_config=_dump_bounded_json(trigger_config),
-                trigger_provider=_trigger_provider(trigger_config),
+                trigger_config=trigger_config,
+                trigger_provider=trigger_provider,
                 state=encode_scheduled_task_state(state),
                 last_run_at=None,
                 last_run_conversation_id=None,
@@ -1151,8 +1114,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         state: str | None = None,
         last_run_at: int | None = None,
         last_run_conversation_id: str | None = _UNSET,
-        expected_schedule: ScheduledTask | None = None,
         trigger_config: dict[str, Any] | None = _UNSET,
+        expected_schedule: ScheduledTask | None = None,
         guard: Callable[[ScheduledTask], None] | None = None,
     ) -> ScheduledTask | None:
         """Update mutable fields.
@@ -1169,8 +1132,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         managed-sandbox execution). Passing ``rrule`` updates the recurring
         trigger and ``agent_id`` rebinds the task to a different agent
         (switching the harness future firings run); ``None`` leaves either
-        unchanged. ``guard`` runs on the locked row before any write; see the base class.
+        unchanged. ``trigger_config`` sets or, with ``None``, removes the event trigger.
+        ``guard`` runs on the locked row before any write; see the base class.
         """
+        if trigger_config is not _UNSET:
+            trigger_config = _bounded_trigger_config(trigger_config)
         updated_at = now_epoch()
         checks_owner = state is not None and state != "deleted"
 
@@ -1186,11 +1152,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     # edit to either since the snapshot invalidates the other.
                     for field in (
                         "rrule",
-                        "trigger_config",
                         "session_mode",
                         "execution_target",
                         "agent_id",
                         "mcp_services",
+                        "trigger_config",
                     )
                 ):
                     raise OmnigentError(
@@ -1226,8 +1192,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 or tuple(checked_owner) != (row.user_id, row.account_generation)
             ):
                 require_active_account(session, row.user_id, generation=row.account_generation)
-            schedule_before = (row.rrule, row.trigger_config, row.timezone, row.state)
-            state_before = row.state
+            schedule_before = (row.rrule, row.timezone, row.state)
             overlap_before = row.overlap_mode
             trigger_before = is_trigger_automation(_to_entity(row))
             changed = False
@@ -1240,18 +1205,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if rrule is not None and row.rrule != rrule:
                 row.rrule = rrule
                 changed = True
-            if trigger_config is not _UNSET:
-                encoded_trigger = _dump_bounded_json(trigger_config)
-                if row.trigger_config != encoded_trigger:
-                    row.trigger_config = encoded_trigger
-                    row.trigger_provider = _trigger_provider(trigger_config)
-                    changed = True
-                if trigger_config is not None and row.rrule is not None:
-                    # An event-triggered task has no schedule.
-                    row.rrule = None
-                    changed = True
-            if row.rrule is None and row.trigger_config is None:
-                raise ValueError("Removing a task's event trigger requires an rrule.")
+            if trigger_config is not _UNSET and (
+                _load_trigger_config(row.trigger_config) != trigger_config
+            ):
+                row.trigger_config = trigger_config
+                row.trigger_provider = _trigger_provider(trigger_config)
+                changed = True
             if agent_id is not None and row.agent_id != agent_id:
                 row.agent_id = agent_id
                 changed = True
@@ -1338,8 +1297,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 self._trigger_poll_seconds is not None
                 and is_trigger_automation(_to_entity(row)) != trigger_before
             )
-            schedule_after = (row.rrule, row.trigger_config, row.timezone, row.state)
-            if schedule_after != schedule_before or trigger_changed:
+            if (row.rrule, row.timezone, row.state) != schedule_before or trigger_changed:
                 self._refresh_schedule(row, updated_at)
             if (state is not None or max_retries is not None) and row.state != (
                 encode_scheduled_task_state("deleted")
@@ -1347,7 +1305,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 _drop_ruled_out_retry(session, row, updated_at)
             if state is not None and row.state == encode_scheduled_task_state("paused"):
                 _drop_queued_run(session, row, updated_at, "task_paused")
-                if state_before != row.state and not _skip_waiting_requests(
+                if schedule_before[2] != row.state and not _skip_waiting_requests(
                     session, row, updated_at, self._cleanup_batch_size
                 ):
                     raise _RequestsStillWaiting
@@ -1558,25 +1516,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
             if task is None or task.state != encode_scheduled_task_state("deleted"):
                 return None
-            receipt_ids = list(
-                session.scalars(
-                    select(SqlScheduledTaskEventReceipt.id)
-                    .where(
-                        SqlScheduledTaskEventReceipt.workspace_id == current_workspace_id(),
-                        SqlScheduledTaskEventReceipt.scheduled_task_id == task_id,
-                    )
-                    .limit(self._cleanup_batch_size)
-                )
-            )
-            if receipt_ids:
-                session.execute(
-                    delete(SqlScheduledTaskEventReceipt).where(
-                        SqlScheduledTaskEventReceipt.workspace_id == current_workspace_id(),
-                        SqlScheduledTaskEventReceipt.id.in_(receipt_ids),
-                    )
-                )
-                # Runs follow on later pages, once every receipt is gone.
-                return after if after is not None else _RECEIPTS_PURGED_CURSOR
             columns = (SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
             stmt = (
                 select(SqlScheduledTaskRun)
@@ -1744,7 +1683,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         check_generation: bool = False,
         after: tuple[int, str] | None = None,
         limit: int = 50,
-        include_event_triggered: bool = True,
         exclude_agent_ids: frozenset[str] = frozenset(),
     ) -> tuple[builtins.list[AutomationFailure], tuple[int, str] | None]:
         """Bound discovery by the owner/task index, then read one indexed run/task."""
@@ -1758,7 +1696,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 SqlScheduledTask.state,
                 SqlScheduledTask.account_generation,
                 SqlScheduledTask.user_id,
-                SqlScheduledTask.trigger_provider,
                 SqlScheduledTask.kind,
             ).where(
                 SqlScheduledTask.workspace_id == current_workspace_id(),
@@ -1788,7 +1725,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     or task.kind == _TIMER_KIND
                     or task.state == encode_scheduled_task_state("deleted")
                     or (check_generation and task.account_generation != generation)
-                    or (not include_event_triggered and task.trigger_provider is not None)
                 ):
                     continue
                 run = _latest_run(session, current_workspace_id(), task.id)
@@ -2149,8 +2085,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         if row.state == encode_scheduled_task_state("completed"):
             # A schedule edit or resume re-evaluates a finished schedule.
             row.state = encode_scheduled_task_state("active")
-        if not self._dispatch_enabled or row.trigger_config is not None:
-            # Event-triggered tasks run only when an event records a pending run.
+        if not self._dispatch_enabled:
             row.next_run_at = None
             return
         task = _to_entity(row)
@@ -2268,9 +2203,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 select(SqlScheduledTask)
                 .where(
                     SqlScheduledTask.state == encode_scheduled_task_state("active"),
-                    # Seeks the trigger index past event-triggered tasks, which never
-                    # get a next run time.
-                    SqlScheduledTask.trigger_provider.is_(None),
                     SqlScheduledTask.next_run_at.is_(None),
                 )
                 .order_by(
@@ -2638,8 +2570,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
     ) -> builtins.list[ScheduledTask]:
         """One page of the current workspace's active tasks for *provider*, by id.
 
-        An equality seek on ``ix_scheduled_tasks_trigger``: such tasks never have a
-        next run time.
+        An equality seek on ``ix_scheduled_tasks_trigger``.
         """
         if limit < 1:
             raise ValueError("The event-triggered task page size must be at least 1.")
@@ -2647,10 +2578,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             stmt = (
                 select(SqlScheduledTask)
                 .where(
-                    SqlScheduledTask.state == encode_scheduled_task_state("active"),
-                    SqlScheduledTask.trigger_provider == provider,
-                    SqlScheduledTask.next_run_at.is_(None),
                     SqlScheduledTask.workspace_id == current_workspace_id(),
+                    SqlScheduledTask.trigger_provider == provider,
+                    SqlScheduledTask.state == encode_scheduled_task_state("active"),
                 )
                 .order_by(SqlScheduledTask.id)
                 .limit(limit)
@@ -2666,149 +2596,62 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         now: int,
         trigger_key: str,
         host_id: str | None,
-        event: dict[str, Any],
-        coalesce: bool,
         max_runs_per_minute: int,
     ) -> EventRunOutcome:
-        """Record or coalesce under the task lock, like :meth:`request_manual_run`.
+        """Record a pending run for one event under the task lock, like a Run now request.
 
-        Every accepted occurrence gets a receipt, unique per task, so a repeated
-        delivery records nothing even after its coalesced run was claimed.
+        The run's unique ``trigger_key`` makes a redelivered event a ``"duplicate"``.
         """
         if task.workspace_id != current_workspace_id():
             return "inactive"
-        if not is_event_trigger_key(trigger_key):
-            raise ValueError(
-                f"An event run's trigger key must start with {EVENT_TRIGGER_KEY_PREFIX!r}."
-            )
-        entry = {**event, "key": trigger_key}
-        first_document = {"events": [entry]}
-        if (
-            len(_dump_json(first_document) or "")
-            > _MAX_JSON_DOCUMENT_CHARS - _OMITTED_FIELD_RESERVE
-        ):
-            # An event too large to list is still counted.
-            first_document = {"events": [], "omitted": 1}
+        if not trigger_key.startswith("event:"):
+            raise ValueError("An event run's trigger key must start with 'event:'.")
         workspace_id = task.workspace_id
-
-        def receipt(session: Session, run_id: str) -> None:
-            session.add(
-                SqlScheduledTaskEventReceipt(
-                    workspace_id=workspace_id,
-                    id=uuid.uuid4().hex,
-                    scheduled_task_id=task.id,
-                    trigger_key=trigger_key,
-                    run_id=run_id,
-                    created_at=now,
-                )
-            )
-            # Bounded cleanup with each accepted event keeps receipts to the retention.
-            expired = list(
-                session.scalars(
-                    select(SqlScheduledTaskEventReceipt.id)
-                    .where(
-                        SqlScheduledTaskEventReceipt.workspace_id == workspace_id,
-                        SqlScheduledTaskEventReceipt.scheduled_task_id == task.id,
-                        SqlScheduledTaskEventReceipt.created_at
-                        < now - _EVENT_RECEIPT_RETENTION_SECONDS,
-                    )
-                    .order_by(SqlScheduledTaskEventReceipt.created_at)
-                    .limit(_EVENT_RECEIPT_CLEANUP_BATCH)
-                )
-            )
-            if expired:
-                session.execute(
-                    delete(SqlScheduledTaskEventReceipt).where(
-                        SqlScheduledTaskEventReceipt.workspace_id == workspace_id,
-                        SqlScheduledTaskEventReceipt.id.in_(expired),
-                    )
-                )
 
         def write(session: Session) -> EventRunOutcome:
             row = session.get(SqlScheduledTask, (workspace_id, task.id), with_for_update=True)
             if (
                 row is None
                 or row.state != encode_scheduled_task_state("active")
-                or row.trigger_config is None
                 # The task was matched against a cached copy; a changed trigger or
                 # continued session decides again on the next event.
-                or _load_json(row.trigger_config) != task.trigger_config
+                or _load_trigger_config(row.trigger_config) != task.trigger_config
+                or task.trigger_config is None
                 or row.session_id != task.session_id
             ):
                 return "inactive"
-            receipts = (
-                SqlScheduledTaskEventReceipt.workspace_id == workspace_id,
-                SqlScheduledTaskEventReceipt.scheduled_task_id == task.id,
-            )
-            received = session.scalar(
-                select(SqlScheduledTaskEventReceipt.id).where(
-                    SqlScheduledTaskEventReceipt.workspace_id == workspace_id,
-                    SqlScheduledTaskEventReceipt.scheduled_task_id == task.id,
-                    SqlScheduledTaskEventReceipt.trigger_key == trigger_key,
-                )
-            )
             task_runs = (
                 SqlScheduledTaskRun.workspace_id == workspace_id,
                 SqlScheduledTaskRun.scheduled_task_id == task.id,
             )
-            # A run keyed by the occurrence outlives the occurrence's receipt.
-            if received is not None or session.scalar(
+            if session.scalar(
                 select(SqlScheduledTaskRun.id).where(
                     *task_runs, SqlScheduledTaskRun.trigger_key == trigger_key
                 )
             ):
                 return "duplicate"
-            if coalesce:
-                # The task row names the run its events go to while that run waits
-                # for a claim; the task lock orders every writer of the pointer.
-                pending = (
-                    session.get(
-                        SqlScheduledTaskRun,
-                        (workspace_id, row.pending_event_run_id),
-                        with_for_update=True,
-                    )
-                    if row.pending_event_run_id is not None
-                    else None
-                )
-                if (
-                    pending is not None
-                    and pending.status == encode_scheduled_task_run_status("scheduled")
-                    and pending.lease_expires_at is None
-                ):
-                    document = _load_json(pending.event) or {}
-                    events = document.get("events")
-                    events = events if isinstance(events, list) else []
-                    listed = {**document, "events": [*events, entry]}
-                    if (
-                        len(events) < _MAX_COALESCED_EVENTS
-                        and len(_dump_json(listed) or "")
-                        <= _MAX_JSON_DOCUMENT_CHARS - _OMITTED_FIELD_RESERVE
-                    ):
-                        document = listed
-                    else:
-                        document["omitted"] = int(document.get("omitted") or 0) + 1
-                    pending.event = _dump_bounded_json(document)
-                    receipt(session, pending.id)
-                    return "coalesced"
-            # Every receipt in the window counts, so reading at most the cap's worth
-            # of the age index establishes saturation.
+            # The task's runs from the last minute, by the scheduled-at index; at most the
+            # cap's worth of event runs establishes saturation.
             recent = session.scalars(
-                select(SqlScheduledTaskEventReceipt.id)
+                select(SqlScheduledTaskRun.id)
                 .where(
-                    *receipts,
-                    SqlScheduledTaskEventReceipt.created_at > now - _EVENT_RATE_WINDOW_SECONDS,
+                    *task_runs,
+                    SqlScheduledTaskRun.scheduled_at > now - _EVENT_RATE_WINDOW_SECONDS,
+                    SqlScheduledTaskRun.trigger_key.startswith("event:", autoescape=True),
                 )
                 .limit(max_runs_per_minute)
             ).all()
             if len(recent) >= max_runs_per_minute:
                 # One visible skip per minute, keyed so further drops add no rows.
                 limit_key = f"rate_limited:{now // _EVENT_RATE_WINDOW_SECONDS}"
-                recorded = session.scalar(
-                    select(SqlScheduledTaskRun.id).where(
-                        *task_runs, SqlScheduledTaskRun.trigger_key == limit_key
+                if (
+                    session.scalar(
+                        select(SqlScheduledTaskRun.id).where(
+                            *task_runs, SqlScheduledTaskRun.trigger_key == limit_key
+                        )
                     )
-                )
-                if recorded is None:
+                    is None
+                ):
                     session.add(
                         SqlScheduledTaskRun(
                             workspace_id=workspace_id,
@@ -2819,31 +2662,24 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                             finished_at=now,
                             trigger_key=limit_key,
                             error=(
-                                f"The automation accepted {max_runs_per_minute} events in a "
+                                f"The automation started {max_runs_per_minute} runs in a "
                                 "minute; later events in this minute were dropped."
                             ),
                             error_code="rate_limited",
-                            event=_dump_bounded_json(first_document),
                         )
                     )
                 return "rate_limited"
-            run_id = uuid.uuid4().hex
             session.add(
                 SqlScheduledTaskRun(
                     workspace_id=workspace_id,
-                    id=run_id,
+                    id=uuid.uuid4().hex,
                     scheduled_task_id=task.id,
                     status=encode_scheduled_task_run_status("scheduled"),
                     scheduled_at=now,
                     trigger_key=trigger_key,
                     host_id=host_id,
-                    event=_dump_bounded_json(first_document),
                 )
             )
-            if coalesce:
-                # Bookkeeping, like adopting a session: updated_at is unchanged.
-                row.pending_event_run_id = run_id
-            receipt(session, run_id)
             return "recorded"
 
         return run_write_transaction(self._session_immediate, "record_event_run", write)

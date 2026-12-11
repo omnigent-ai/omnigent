@@ -272,7 +272,7 @@ class ScheduledTaskScheduler:
 
         Event-triggered tasks and agent timers need the database scheduler and are skipped.
         """
-        if task.kind == "timer" or task.rrule is None:
+        if task.kind == "timer" or task.trigger_config is not None:
             self.remove(task.id)
             return
         trigger = validate_rrule(task.rrule)
