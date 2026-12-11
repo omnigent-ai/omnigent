@@ -42,8 +42,10 @@ _REPO = Path(__file__).resolve().parents[2]
 _MODEL = "gpt-4o"
 _REPLY = "CODEX_STOP_MCP_REPLY"
 _ECHO_MCP = _REPO / "tests/tools/fixtures/echo_stdio_mcp_server.py"
-# Codex's own MCP shutdown grace; the stop must finish well inside it.
+# Codex's own MCP shutdown grace: main always waits it out (2.2-2.3 s measured);
+# the fix takes ~0.85 s, so this bound leaves headroom on a loaded machine.
 _CODEX_MCP_GRACE_S = 2.0
+_TEARDOWN_BOUND_S = _CODEX_MCP_GRACE_S - 0.25
 _LOG_LINE = re.compile(r"^\w+\s+(\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) .*\| (.*)$")
 
 
@@ -160,7 +162,6 @@ def test_codex_native_stop_does_not_wait_out_the_mcp_grace(
         native_root = stack.runner_home / ".omnigent" / "codex-native"
         rollouts = sorted(native_root.glob("*/codex-home/sessions/**/rollout-*.jsonl"))
         assert rollouts, "precondition: the turn wrote a codex rollout"
-        rollout_lines = len(rollouts[0].read_text().splitlines())
 
         stopped = client.post(f"/v1/sessions/{session_id}/events", json={"type": "stop_session"})
         assert stopped.status_code == 202, stopped.text
@@ -179,9 +180,9 @@ def test_codex_native_stop_does_not_wait_out_the_mcp_grace(
         assert input_stopped is not None and app_server_closed is not None, runner_logs
         # Codex's teardown (app-server SIGTERM to exit) must not wait out its MCP grace.
         teardown_s = app_server_closed - input_stopped
-        assert teardown_s < _CODEX_MCP_GRACE_S / 2, f"codex teardown took {teardown_s:.2f}s"
-        # Codex still finalized the thread: its rollout is intact and its writer lock gone.
-        assert len(rollouts[0].read_text().splitlines()) >= rollout_lines
+        assert teardown_s < _TEARDOWN_BOUND_S, f"codex teardown took {teardown_s:.2f}s"
+        # Codex still finalized the thread: its rollout ends on a whole record, writer lock gone.
+        json.loads(rollouts[0].read_text().splitlines()[-1])
         locks = [
             lock
             for lock in native_root.glob("*/codex-home/thread-writer-locks/*.lock")

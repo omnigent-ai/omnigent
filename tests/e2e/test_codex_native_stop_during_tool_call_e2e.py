@@ -295,7 +295,7 @@ def test_codex_native_stop_during_tool_call_records_the_interruption(
     assert "task_complete" not in kinds, summary
     assert not any("Process exited with code" in record["output"] for record in records), summary
     if stop_via == "stop_session":
-        # The stop's interrupt aborts the call, as today.
+        # The stop's interrupt aborts the call before the runner tears down.
         assert any("aborted by user" in record["output"] for record in records), summary
         assert {"payload_type": "turn_aborted", "reason": "interrupted"} in [
             {"payload_type": record["payload_type"], "reason": record["reason"]}
