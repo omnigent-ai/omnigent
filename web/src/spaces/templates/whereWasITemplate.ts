@@ -1153,8 +1153,9 @@ ${SPACE_KIT_HELPERS}
     ]);
   }
 
+  // A session opens as itself: this space stays where it is instead of following it into its panel.
   function openSession(sessionId) {
-    client.navigation.openSession(sessionId, { display: 'panel' }).catch(function (error) {
+    client.navigation.openSession(sessionId, { display: 'page' }).catch(function (error) {
       notice('Could not open that session: ' + message(error), 'error');
     });
   }
