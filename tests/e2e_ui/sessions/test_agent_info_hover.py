@@ -36,17 +36,16 @@ _GAP_DWELL_MS = 60
 
 
 def _open_trigger(page: Page) -> Page:
-    """Navigate to the seeded chat and wait for the info trigger to mount.
+    """Wait for the seeded chat's info trigger to mount and become available.
 
-    The header info button only renders once the session binds and hydrates, so
-    it can lag behind ``goto``; callers hover/click it, which flakes if done
-    mid-hydration.
+    The header info button renders once the session binds, and opens only once
+    the conversation has loaded; callers hover/click it right after ``goto``.
 
     :param page: Playwright page to drive.
-    :returns: The same page, with the trigger visible.
+    :returns: The same page, with the trigger available.
     """
     trigger = page.get_by_test_id("agent-info-trigger")
-    expect(trigger).to_be_visible(timeout=30_000)
+    expect(trigger).to_be_enabled(timeout=30_000)
     return page
 
 

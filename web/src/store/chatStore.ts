@@ -572,6 +572,23 @@ export function holdsInitialDraft(state: Pick<ConversationState, "pendingUserMes
   return state.pendingUserMessages.some((message) => message.initialDraft !== undefined);
 }
 
+/** Whether the chat shows "Loading conversation…" in place of `conversationId`'s transcript. */
+export function isConversationLoading(
+  state: Pick<ChatState, "conversationId" | "loadingConversation" | "pendingUserMessages">,
+  conversationId: string,
+): boolean {
+  // A new session's temporary id gives way to its real one without leaving the chat.
+  const promotingTempConversation =
+    isTempConvId(conversationId) &&
+    state.conversationId !== null &&
+    !isTempConvId(state.conversationId);
+  // A first message held on screen, such as a handed-off launch's, stays up through the load.
+  return (
+    (state.loadingConversation && !holdsInitialDraft(state)) ||
+    (state.conversationId !== conversationId && !promotingTempConversation)
+  );
+}
+
 /** Keep a conversation's queued messages from sending until the user retries each one. */
 function suspendQueuedMessages(conversationId: string): void {
   setActive((s) => ({
