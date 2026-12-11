@@ -126,7 +126,11 @@ def _role_permission(
     agent runs on this harness, then the harness default.
     """
     agent, spec = _role_agent_and_spec(factory, project, identity_agent_id, cache)
-    if agent is not None and spec is None and factory.agent_cache is not None:
+    if agent is None:
+        # Launch falls back to a default agent here, which this view can't pick, so the role's
+        # harness and modes are unknown.
+        return _RolePermission(None, None, None)
+    if spec is None and factory.agent_cache is not None:
         # The agent exists but its spec failed to load, so none of the role's modes are known.
         return _RolePermission(None, None, None)
     native = native_coding_agent_for_agent_name(agent.name) if agent is not None else None
@@ -159,6 +163,12 @@ def _require_offered_mode(
     mode = overrides["permission_mode"]
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         return  # The store refuses these with its own message.
+    if _role_agent_and_spec(factory, project, agent_id, {})[0] is None:
+        raise OmnigentError(
+            "Choose an agent for this role before setting its permission mode, "
+            "or leave it inherited.",
+            code=ErrorCode.INVALID_INPUT,
+        )
     permission = _role_permission(factory, project, overrides, agent_id, {})
     if permission.harness is None:
         return  # Without a harness there is nothing to check the mode against; launch refuses it.

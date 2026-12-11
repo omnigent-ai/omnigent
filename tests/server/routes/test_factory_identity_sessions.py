@@ -3701,6 +3701,69 @@ async def test_codex_default_saves_as_default_and_launches_as_approve_for_me(
     )
 
 
+async def _project_without_agents(client: Any, db_uri: str) -> tuple[str, str]:
+    """A project and role neither of which names an agent, so launch would pick a default."""
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    patched = await client.patch(
+        f"/v1/projects/{project_id}",
+        json={"config": {"workspace": "/work/p"}},
+        headers=HEADERS,
+    )
+    assert patched.status_code == 200, patched.text
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=None,
+        session_overrides={"workspace": "/work/reviewer"},
+    )
+    return project_id, identity_id
+
+
+async def test_a_role_with_no_agent_shows_unknown_permission_fields(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_without_agents(client, db_uri)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "permission_mode": "read-only"},
+    )
+    read = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert read.status_code == 200, read.text
+    body = read.json()
+    assert body["saved_permission_mode"] is None
+    assert body["effective_permission_mode"] is None
+    assert body["effective_harness"] is None
+    assert body["available_permission_modes"] == []
+
+
+async def test_a_role_with_no_agent_refuses_a_mode_and_takes_inherit(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_without_agents(client, db_uri)
+    url = f"/v1/projects/{project_id}/identities/{identity_id}"
+    refused = await client.patch(
+        url,
+        json={
+            "session_overrides": {"workspace": "/work/reviewer", "permission_mode": "read-only"}
+        },
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "Choose an agent for this role" in refused.text, refused.text
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert stored is not None and stored.session_overrides == {"workspace": "/work/reviewer"}
+
+    inherited = await client.patch(
+        url, json={"session_overrides": {"workspace": "/work/reviewer"}}, headers=HEADERS
+    )
+    assert inherited.status_code == 200, inherited.text
+
+
 async def test_a_cursor_role_reports_the_mode_its_spec_launches_with(
     client_for: Any, db_uri: str
 ) -> None:
