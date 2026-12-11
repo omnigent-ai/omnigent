@@ -34,6 +34,7 @@ from omnigent.server.scheduled.fire import (
     _session_labels,
 )
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
 from tests.server.helpers import (
@@ -370,6 +371,15 @@ async def test_default_profile_is_authorized_like_an_explicit_selection(env):
 
 async def _first_continue_fire(env: _Env, db_uri: str) -> tuple[FireDeps, Any, str, str]:
     """Fire a new continue automation once; return its deps, task, session, and host."""
+    deps, task, session_id, host_id = await _new_continue_automation(env, db_uri)
+    launch = await _fire_session(env, deps, task, session_id, host_id)
+    assert launch.error is None, launch.error
+    return deps, task, session_id, host_id
+
+
+async def _new_continue_automation(env: _Env, db_uri: str) -> tuple[FireDeps, Any, str, str]:
+    """Create a continue automation and its first session; return its deps, task, session,
+    and the host its runs continue on."""
     response = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
     assert response.status_code == 201, response.text
     session_id = response.json()["id"]
@@ -397,10 +407,7 @@ async def _first_continue_fire(env: _Env, db_uri: str) -> tuple[FireDeps, Any, s
         session_mode="continue",
     )
     env.conversations.set_labels(session_id, _session_labels(task))
-    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
-    launch = await _fire_session(env, deps, task, session_id, host_id)
-    assert launch.error is None, launch.error
-    return deps, task, session_id, host_id
+    return deps, task, session_id, continued_sandbox_host_id(task.id, task.workspace_id)
 
 
 async def _fire_session(env: _Env, deps: FireDeps, task: Any, session_id: str, host_id: str):
@@ -489,6 +496,52 @@ async def test_scheduled_reset_after_its_sessions_are_deleted_takes_the_default(
     assert env.conversations.get_conversation(replacement_id).host_id == host_id
     assert env.catalog.get_host_snapshot(host_id) == snapshot
     assert env.recording.allocations == [_PROVIDER_CONFIG, _PROVIDER_CONFIG]
+
+
+@pytest.mark.parametrize("source", ["create", "scheduled"])
+async def test_shutdown_hands_a_profiled_launch_to_the_host_it_started(
+    env, monkeypatch, db_uri, source
+):
+    """A launch shutdown cancels after its host started binds the session with its profile."""
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    # The host starts but doesn't connect before the server shuts down.
+    monkeypatch.setattr(_Launcher, "_register", lambda self, invocation: None)
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    profiled_binds: list[str] = []
+    bind_profiled_host = env.conversations.bind_profiled_host
+
+    def record_profiled_bind(session_id: str, host_id: str, *args: Any, **kwargs: Any) -> Any:
+        profiled_binds.append(host_id)
+        return bind_profiled_host(session_id, host_id, *args, **kwargs)
+
+    monkeypatch.setattr(env.conversations, "bind_profiled_host", record_profiled_bind)
+    _with_default_profile(env, "build")
+    if source == "create":
+        response = await env.create("json")
+        assert response.status_code == 201, response.text
+        session_id = response.json()["id"]
+    else:
+        deps, task, session_id, host_id = await _new_continue_automation(env, db_uri)
+        deps = dataclasses.replace(deps, startup_inputs=env.app.state.startup_inputs)
+        conversation = env.conversations.get_conversation(session_id)
+        assert conversation is not None
+        _make_managed_sandbox_start(deps)(conversation, task, host_id, _STAGED_LAUNCH_ERRORS)
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    await poll_until_async(lambda: launch.handoff_host is not None)
+
+    await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=10)
+
+    assert launch.handoff_host is not None
+    host_id, _ = launch.handoff_host
+    conversation = env.conversations.get_conversation(session_id)
+    assert conversation is not None and conversation.host_id == host_id
+    assert conversation.labels.get(STARTUP_LABEL) != "failed"
+    assert profiled_binds == [host_id]
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None and snapshot["id"] == "build"
+    assert env.catalog.get_host_snapshot(host_id) == snapshot
 
 
 @pytest.mark.parametrize("mode", ["profile", "ordinary", "flag-off", "legacy-managed"])

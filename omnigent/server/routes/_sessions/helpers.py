@@ -7537,6 +7537,7 @@ def _start_managed_launch_task(
     tracker: ManagedLaunchTracker,
     startup: ManagedStartupInputs | None,
     held_runner_id: str | None = None,
+    sandbox_profiles: Any = None,
 ) -> asyncio.Task[None]:
     """
     Run a managed launch in the background, failing saved inputs it can't deliver.
@@ -7554,6 +7555,9 @@ def _start_managed_launch_task(
         server has none.
     :param held_runner_id: The claim a move holds on the session's runner
         while this launch provisions, released if shutdown abandons it.
+    :param sandbox_profiles: The server's sandbox-profile catalog. A session
+        that shutdown hands to its started host is bound with its profile, as
+        the launch's own bind does. ``None`` when profiles are off.
     :returns: The launch task.
     """
     # Read before the launch settles, which forgets a superseded entry.
@@ -7655,13 +7659,65 @@ def _start_managed_launch_task(
             return None
         return lambda: startup.record_launch_failure(session_id, reason, **move_kwargs)
 
+    async def hand_off_to_sandbox_host(conv: Conversation) -> bool:
+        """
+        Bind the session to the host its launch started; return whether it did.
+
+        That host can still connect once this server is gone, and the replica it
+        connects to starts the runner of a bound session whose startup is pending,
+        so a launch only shutdown stopped needn't fail. A move keeps its own
+        settlement: its claim and its earlier binding are the move's to settle.
+        """
+        if entry is None or entry.handoff_host is None:
+            return False
+        if held_runner_id is not None or conv.archived:
+            return False
+        host_id, workspace = entry.handoff_host
+
+        def bind() -> None:
+            snapshot = (
+                sandbox_profiles.get_session_snapshot(session_id)
+                if sandbox_profiles is not None
+                else None
+            )
+            if snapshot is None:
+                bound = conversation_store.set_host_id(session_id, host_id, workspace)
+            else:
+                conversation_store.bind_profiled_host(session_id, host_id, workspace, snapshot)
+                bound = conversation_store.get_conversation(session_id)
+            if bound is not None:
+                _drop_claude_launch_args_from_another_host(conversation_store, bound)
+
+        try:
+            await asyncio.to_thread(bind)
+        except Exception:  # noqa: BLE001 — failing the launch is still the fallback.
+            _logger.warning(
+                "Shutdown could not hand session %s's managed launch to host %s",
+                session_id,
+                host_id,
+                exc_info=True,
+            )
+            return False
+        entry.host_id = host_id
+        entry.bound.set()
+        _logger.info(
+            "Shutdown handed session %s's managed launch to host %s; the replica the host "
+            "connects to starts its runner",
+            session_id,
+            host_id,
+        )
+        return True
+
     async def record_unbound_launch_failure() -> None:
         # Shutdown gave up on the launch. Bound, the host's replica finishes
-        # it; unbound, no replica can, so fail the saved inputs rather than
-        # leave them pending with nothing to deliver them.
+        # it. Unbound, a host the launch already started takes the session;
+        # otherwise no replica can finish it, so fail the saved inputs rather
+        # than leave them pending with nothing to deliver them.
         assert startup is not None
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is not None and conv.host_id is None:
+            if await hand_off_to_sandbox_host(conv):
+                return
             await startup.record_launch_failure(
                 session_id,
                 "the server shut down before the sandbox finished launching",
@@ -7716,8 +7772,9 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     belongs to, so its sandbox never serves it and its saved messages are
     never delivered. Once bound, whichever replica the host tunnels to
     starts the runner and delivers them, so only the bind is waited for.
-    A launch still unbound after *drain_s* is cancelled and records itself
-    failed. Cancellation stops the TASK only — an already-provisioned
+    A launch still unbound after *drain_s* is cancelled: one whose host has
+    already started binds the session to that host, and any other records
+    itself failed. Cancellation stops the TASK only — an already-provisioned
     sandbox is reaped by the provider lifetime cap.
 
     :param drain_s: Longest wait for unbound launches, in seconds — the
