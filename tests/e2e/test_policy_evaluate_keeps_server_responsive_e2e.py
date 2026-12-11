@@ -38,7 +38,6 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 
 import httpx
-import pytest
 import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
@@ -326,7 +325,6 @@ def test_a_hook_arriving_during_another_hooks_slow_write_still_counts_both(
     assert "Exceeded 2 tool calls" in third.json().get("reason", ""), third.json()
 
 
-@pytest.mark.min_server_version("0.26.0")
 def test_a_slow_deployment_connection_factory_keeps_other_requests_fast(
     tmp_path: Path,
 ) -> None:
