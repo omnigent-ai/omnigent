@@ -50,6 +50,7 @@ it("lists the server's shared projects only in the selected owner scope and remo
   let shared = true;
   let sharedListFails = false;
   let sharedListFailures = 0;
+  let sharedTwin = false;
   const own = { id: "b".repeat(32), name: "Personal roadmap" };
   const other = {
     id: "a".repeat(32),
@@ -116,7 +117,12 @@ it("lists the server's shared projects only in the selected owner scope and remo
           sharedListFailures += 1;
           return new Response("{}", { status: 500 });
         }
-        body = { object: "list", data: shared ? [other] : [], next_cursor: null };
+        const twin = { ...other, id: "e".repeat(32) };
+        body = {
+          object: "list",
+          data: shared ? (sharedTwin ? [other, twin] : [other]) : [],
+          next_cursor: null,
+        };
       } else if (url.pathname === `/v1/projects/${other.id}/factory`) {
         status = shared ? 200 : 404;
         body = shared
@@ -248,6 +254,25 @@ it("lists the server's shared projects only in the selected owner scope and remo
   expect(screen.getByTestId("opened-location")).toHaveTextContent(
     `/projects/Shared%20launch%20plan?projectId=${other.id}`,
   );
+  await waitFor(() =>
+    expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`),
+  );
+  // Back on the name alone, a second shared project with that name makes it ambiguous: the
+  // board drops its last answer and says so, and no shared row stays active.
+  fireEvent.click(screen.getByRole("link", { name: "Name-only project link" }));
+  await waitFor(() => expect(sharedLink).toHaveAttribute("aria-current", "page"));
+  sharedTwin = true;
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: FACTORY_SHARED_PROJECT_KEY });
+  });
+  await waitFor(() =>
+    expect(screen.getByTestId("opened-project")).toHaveTextContent("null:false:false"),
+  );
+  expect(await screen.findByText(/More than one shared project has this name/)).toBeVisible();
+  expect(sharedLink).not.toHaveAttribute("aria-current");
+  expect(sharedLink).not.toHaveClass(activeHighlight[0]);
+  sharedTwin = false;
+  fireEvent.click(sharedLink);
   await waitFor(() =>
     expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`),
   );
