@@ -387,6 +387,75 @@ def test_pending_session_ids_tracks_publish_and_resolve() -> None:
     assert pending_elicitations.pending_session_ids() == ["conv_b"]
 
 
+@pytest.mark.parametrize("resolution", ["resolve", "resolved_event"])
+def test_recorded_root_lasts_as_long_as_the_pending_entry(resolution: str) -> None:
+    """
+    A session's recorded root is dropped with its last outstanding prompt.
+
+    Snapshots skip pending sessions recorded under another root without
+    reading them, so a root must not outlive the entry it describes: a later
+    prompt on the session starts unrecorded until its mirror records again.
+    """
+
+    def resolve(elicitation_id: str) -> None:
+        if resolution == "resolve":
+            pending_elicitations.resolve("conv_a", elicitation_id)
+        else:
+            pending_elicitations.record_publish(
+                "conv_a",
+                {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
+            )
+
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_2"))
+    pending_elicitations.record_root("conv_a", "conv_root")
+    assert pending_elicitations.roots_for(["conv_a", "conv_untracked"]) == {"conv_a": "conv_root"}
+
+    resolve("elicit_1")
+    assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root"}
+
+    resolve("elicit_2")
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_3"))
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
+def test_record_root_without_a_pending_entry_leaves_nothing() -> None:
+    """
+    Recording a root for a session with nothing pending is a no-op.
+
+    The ancestor mirror records after the publish, on a worker thread, so the
+    prompt may already be resolved by then. A later prompt on the session must
+    not inherit what that late mirror recorded.
+    """
+    pending_elicitations.record_root("conv_a", "conv_root")
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+    assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
+def test_recorded_roots_are_workspace_scoped() -> None:
+    """Session ids collide across workspaces, so each workspace keeps its own roots."""
+    from omnigent.db.db_models import workspace_scope
+
+    with workspace_scope(1):
+        pending_elicitations.record_publish("conv_a", _elicit_event("elicit_1"))
+        pending_elicitations.record_root("conv_a", "conv_root_1")
+    with workspace_scope(2):
+        # Nothing is pending for conv_a in this workspace, so nothing records.
+        pending_elicitations.record_root("conv_a", "conv_root_2")
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+        pending_elicitations.record_publish("conv_a", _elicit_event("elicit_2"))
+        pending_elicitations.record_root("conv_a", "conv_root_2")
+    with workspace_scope(1):
+        assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root_1"}
+        pending_elicitations.resolve("conv_a", "elicit_1")
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+    with workspace_scope(2):
+        assert pending_elicitations.roots_for(["conv_a"]) == {"conv_a": "conv_root_2"}
+        pending_elicitations.reset_for_tests()
+        assert pending_elicitations.roots_for(["conv_a"]) == {}
+
+
 def test_record_publish_ignores_tool_observations_for_pending_prompt() -> None:
     """
     Forwarded tool transcript events do not resolve pending prompts.
@@ -754,3 +823,59 @@ def test_native_resolution_evidence_is_bounded_and_eviction_is_unknown(
         )
     assert pending_elicitations.native_resolution_for("session", "old") is None
     assert pending_elicitations.native_resolution_for("session", "new") == "confirmed"
+
+
+def test_revision_changes_on_park_and_resolve_even_when_count_reads_the_same() -> None:
+    """
+    A prompt answered and re-asked with no read in between keeps the count at 1,
+    but the revision moves on each park and each resolve, so a client keyed on it
+    refetches the re-asked prompt instead of keeping the answered one.
+    """
+    pending_elicitations.record_publish("conv_r", _elicit_event("elicit_q1"))
+    first = pending_elicitations.revision_for("conv_r")
+    pending_elicitations.record_publish(
+        "conv_r", {"type": "response.elicitation_resolved", "elicitation_id": "elicit_q1"}
+    )
+    drained = pending_elicitations.revision_for("conv_r")
+    pending_elicitations.record_publish("conv_r", _elicit_event("elicit_q2"))
+    reasked = pending_elicitations.revision_for("conv_r")
+
+    assert pending_elicitations.count_for("conv_r") == 1
+    assert 0 < first < drained < reasked
+
+
+def test_revision_is_kept_after_the_last_prompt_resolves() -> None:
+    """
+    A drop to zero is itself a change, so the revision survives the count reaching zero.
+    """
+    pending_elicitations.record_publish("conv_k", _elicit_event("elicit_k"))
+    parked = pending_elicitations.revision_for("conv_k")
+    pending_elicitations.resolve("conv_k", "elicit_k")
+
+    assert pending_elicitations.count_for("conv_k") == 0
+    assert pending_elicitations.revision_for("conv_k") > parked
+    assert pending_elicitations.revisions_for(["conv_k", "conv_untracked"]) == {
+        "conv_k": pending_elicitations.revision_for("conv_k"),
+        "conv_untracked": 0,
+    }
+
+
+def test_revision_does_not_move_for_an_unknown_resolve() -> None:
+    """
+    Resolving an id the index never tracked changes nothing a client could see.
+    """
+    pending_elicitations.record_publish("conv_u", _elicit_event("elicit_u"))
+    before = pending_elicitations.revision_for("conv_u")
+    pending_elicitations.resolve("conv_u", "elicit_other")
+    assert pending_elicitations.revision_for("conv_u") == before
+
+
+def test_counts_and_revisions_come_from_one_read() -> None:
+    pending_elicitations.record_publish("conv_x", _elicit_event("elicit_x1"))
+    pending_elicitations.record_publish("conv_x", _elicit_event("elicit_x2"))
+    counts, revisions = pending_elicitations.counts_and_revisions_for(["conv_x", "conv_none"])
+    assert counts == {"conv_x": 2, "conv_none": 0}
+    assert revisions == {
+        "conv_x": pending_elicitations.revision_for("conv_x"),
+        "conv_none": 0,
+    }

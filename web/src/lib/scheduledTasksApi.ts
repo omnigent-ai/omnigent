@@ -190,6 +190,7 @@ export const AUTOMATION_TEMPLATE_IDS = [
   "github",
   "linear",
   "pagerduty",
+  "google_calendar",
   "follow-up-monitor",
   "pr-sweep",
   "news-digest",
@@ -523,6 +524,80 @@ export async function listScheduledTaskRuns(id: string): Promise<ScheduledTaskRu
   return (body.runs ?? []).map(runFromWire);
 }
 
+/** The outcomes a task's run counts are split by, in the order its chart stacks them. */
+export const RUN_OUTCOMES = ["succeeded", "failed", "skipped", "inProgress"] as const;
+
+/** How a run ended; `inProgress` covers a run that is queued, starting or running. */
+export type ScheduledTaskRunOutcome = (typeof RUN_OUTCOMES)[number];
+
+/** How many of a task's runs were scheduled on one day, by outcome. */
+export type ScheduledTaskRunStatsDay = Record<ScheduledTaskRunOutcome, number> & {
+  /** The day as an ISO date, e.g. `2026-11-04`, in the stats' timezone. */
+  date: string;
+};
+
+/** A task's runs per day over a range of days ending today, oldest day first. */
+export interface ScheduledTaskRunStats {
+  /** The IANA timezone the days are in. */
+  timezone: string;
+  /** One entry per day in the range, including days without runs. */
+  days: ScheduledTaskRunStatsDay[];
+  /**
+   * The range holds more runs than the server counts in one read. `days` then
+   * starts at the oldest run counted, and that day is counted in part.
+   */
+  truncated: boolean;
+}
+
+interface ScheduledTaskRunStatsWire {
+  timezone: string;
+  days: {
+    date: string;
+    succeeded: number;
+    failed: number;
+    skipped: number;
+    in_progress: number;
+  }[];
+  truncated?: boolean;
+}
+
+/**
+ * Count a task's runs per day and outcome (404 unless owned or shared).
+ *
+ * @param days - How many calendar days to cover, today included.
+ * @param timezone - The IANA timezone whose calendar days to count in.
+ */
+export async function getScheduledTaskRunStats(
+  id: string,
+  { days, timezone }: { days: number; timezone: string },
+): Promise<ScheduledTaskRunStats> {
+  const params = new URLSearchParams({ days: String(days), timezone });
+  const res = await authenticatedFetch(
+    `/v1/scheduled-tasks/${encodeURIComponent(id)}/run-stats?${params}`,
+  );
+  const body = await readJsonOrThrow<ScheduledTaskRunStatsWire>(res);
+  return {
+    timezone: body.timezone,
+    days: (body.days ?? []).map((day) => ({
+      date: day.date,
+      succeeded: day.succeeded,
+      failed: day.failed,
+      skipped: day.skipped,
+      inProgress: day.in_progress,
+    })),
+    truncated: body.truncated === true,
+  };
+}
+
+/**
+ * Whether a failed {@link getScheduledTaskRunStats} means the server doesn't
+ * count runs: a server from before the route answers 404, and one whose store
+ * can't count them answers 501.
+ */
+export function isRunStatsUnsupported(error: unknown): boolean {
+  return error instanceof ScheduledTaskApiError && (error.status === 404 || error.status === 501);
+}
+
 /** The latest plan within a run: its steps and each step's newest status. */
 export interface ScheduledTaskRunSteps {
   runId: string;
@@ -675,6 +750,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   try {
     const res = await authenticatedFetch("/v1/scheduled-tasks", {
       method: "POST",
+      retryRateLimited: true,
       headers: {
         "Content-Type": "application/json",
         "x-omnigent-automation-source": "ui",
@@ -709,6 +785,27 @@ export async function reportLocalTimezone(): Promise<void> {
     });
   } catch {
     // The next app load retries.
+  }
+}
+
+/** Read the stored Factory marker even if the editable template body has changed. */
+export function factoryWatcherTarget(
+  prompt: string | undefined,
+): { projectId: string; bindingId: string } | null {
+  const header = /^<!-- omnigent-trigger v1 ([^\n]*) -->\n/.exec(prompt ?? "");
+  if (!header) return null;
+  try {
+    const config = JSON.parse(header[1]);
+    const target = config?.factoryTarget;
+    return config?.source === "slack" &&
+      typeof target?.projectId === "string" &&
+      /^[0-9a-f]{32}$/.test(target.projectId) &&
+      typeof target?.bindingId === "string" &&
+      /^[0-9a-f]{32}$/.test(target.bindingId)
+      ? { projectId: target.projectId, bindingId: target.bindingId }
+      : null;
+  } catch {
+    return null;
   }
 }
 
@@ -747,6 +844,11 @@ export async function updateScheduledTask(
   if (input.projectId !== undefined) body.project_id = input.projectId;
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // Pause and resume replace one state: they retry, and a newer one supersedes a refused one
+    // still retrying. An edit sets many fields with no one key, so it fails visibly, as before.
+    ...(Object.keys(body).length === 1 && "state" in body
+      ? { retryRateLimited: true, replaces: `scheduled-task:${id}:state` }
+      : {}),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -794,6 +896,7 @@ export function cloneFailedMessage(err: unknown): string {
 export async function deleteScheduledTask(id: string): Promise<void> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   if (!res.ok) throw await errorFromResponse(res);
 }
@@ -808,6 +911,7 @@ export async function deleteScheduledTask(id: string): Promise<void> {
 export async function runScheduledTaskNow(id: string): Promise<string | null> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}/run`, {
     method: "POST",
+    retryRateLimited: true,
   });
   if (!res.ok) throw await errorFromResponse(res);
   const body = (await res.json()) as { run_id?: string };

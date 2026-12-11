@@ -46,7 +46,7 @@ describe("useStableReviewThreadContext", () => {
     expect(showInChanges).toHaveBeenCalledWith(thread);
   });
 
-  it("changes when a value changes, and offers Show in Changes only when the parent does", () => {
+  it("changes when a value changes, and offers Show in changes only when the parent does", () => {
     const { result, rerender } = renderHook((context) => useStableReviewThreadContext(context), {
       initialProps: contextWith(),
     });

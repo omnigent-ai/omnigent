@@ -14,11 +14,21 @@ to customize.
 - `preview`: empty and populated lists show suggested automations in the All
   filter with no search; searches and Active/Paused filters hide the preview.
 - `create`: New automation opens with Trigger type set to Schedule. Choose
-  Jira, Slack, GitHub, Linear, or PagerDuty in the same form to configure matching
+  Jira, Slack, GitHub, Linear, PagerDuty, or Google Calendar in the same form to configure matching
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
-- `scope`: **equals** matches one project, channel, repository, team, or service.
+- `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
+  GitHub and PagerDuty intake presets with the project and initial stage filled in.
+  A generated title follows the provider; a custom title carries into new provider
+  drafts, and a revisited provider restores its draft's title. Instructions
+  ask for a bounded, best-effort search by source key/title and matching output
+  links before commenting on an existing ticket or creating one with `external_ref`.
+  They forbid source-status changes and source comments from the task session.
+  The automation posts its session link only after explicit opt-in; presets save
+  an explicit off in their trigger header on Factory servers, which support those
+  headers. Ordinary template defaults are unchanged.
+- `scope`: **equals** matches one project, channel, repository, team, service, or calendar.
   Choose **in** for a comma-separated list. Equals rejects lists without losing
   the entered values. PagerDuty also offers **contains**, matching every service
   whose name contains one piece of text; it rejects lists the same way. Slack can watch a channel, direct messages from listed
@@ -33,18 +43,33 @@ to customize.
   help text, and hide the Assignee condition; review requests start with link-back off.
   Pull request opened gains an optional Reviewer filter with a hint that it only sees
   reviewers requested before the first check after opening.
+- `google-calendar`: Google Calendar reads "Invite received on calendar primary", with no
+  operator and the first condition row opening "where". **Meeting ended** fires once per
+  occurrence and skips all-day, declined and earlier meetings. Calendars are typed by name
+  or ID. Conditions: Title, Organizer, Attendees, External attendees (no value) and Event
+  is about. Link-back starts off. The logo is in Google Calendar's brand colors.
 - `jira-custom-field`: Jira's **Add condition → Custom field** row shows a field-name
   input (a Jira field name or a `cf[10010]` ID) before the operator, which is equals,
   doesn't equal, is empty, or is set. Create stays disabled and the incomplete-condition
   hint shows until the row has a name, even for is empty and is set.
 - `link-posting`: a checkbox below the trigger controls posting the session link
-  back to Jira, Slack, GitHub, Linear, or PagerDuty (as an incident note). Sessions
-  start whether it is checked or not.
+  back to Jira, Slack, GitHub, Linear, PagerDuty (as an incident note), or Google
+  Calendar (in the event description). Sessions start whether it is checked or not.
 - `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
-  later replies in a handled message's thread to the session that handled it, which
-  posts in the thread only when a reply needs it; no reply starts a session. The form
-  has no control for it. Threads are followed for 24 hours after their latest reply,
-  at most 10 at a time; DM triggers don't follow threads.
+  later replies in a handled message's thread to the session that handled it. The
+  session must reply to each reply marked as mentioning the Omnigent bot; for other
+  replies it may respond when asked or needed, not for acknowledgements or
+  conversation between people. The manager recognizes the bot by name: it checks
+  mentioned users with `users.info` and treats a bot named `omni` or `Omnigent`
+  (ignoring case) as the Omnigent bot, saving the verified IDs for later runs, and
+  plain `@omni` or `@Omnigent` text also counts; it marks replies before truncating
+  text. A mention whose lookup fails is marked unknown, and the reply is still
+  forwarded for the non-mention judgment. Factory followed threads use the same rule,
+  while Factory's top-level messages still need the exact canonical bot mention. No
+  reply starts a session, and the form has no control
+  for it. Saving an existing form-based trigger again picks up the rule. Threads are
+  followed for 24 hours after their latest reply, at most 10 at a time; DM and group
+  DM triggers don't follow threads.
 - `task-session`: when creating a trigger, Advanced shows **Start a new session for
   each match**, on by default. Turning it off sends every match to one task session,
   titled after the automation and started on the first match; later matches arrive
@@ -94,9 +119,12 @@ to customize.
   read shows Trigger type with the five integrations (not Schedule). Picking another one opens that integration's
   form with the instructions, Harness for matching sessions, worker placement, and
   the task-session choice carried over and empty conditions; a default name follows the source, a custom
-  name is kept. Each integration's draft
-  comes back unchanged when switching back and forth, and switching back to the
-  saved source restores its prompt. A note warns that saving replaces the old trigger, and the
+  name is kept. Each integration's scope, conditions and instructions draft comes
+  back when switching back and forth, and switching back to the saved source
+  restores its prompt. With a valid trigger header, an explicit source-comment off
+  carries across sources; an explicit on carries only to a source whose default is
+  on. Untouched settings and older unmarked offs take the destination default.
+  Headerless tasks retain their existing default behavior. A note warns that saving replaces the old trigger, and the
   save always starts a new polling session (the reset checkbox is locked on); a
   task-session trigger's first match after that starts a new task session.
 - `default-project`: new automations select Omnigent Automation. Saving reuses or
@@ -177,7 +205,7 @@ to customize.
   such as hourly 9 AM to 5 PM on weekdays, opens on RRULE, and an edit that leaves it alone
   saves it unchanged. Summaries show such rules as written. Rules with `COUNT=1` stay
   unsupported in the form.
-- `capabilities`: Jira, Slack, GitHub, Linear, and PagerDuty templates require session continuity
+- `capabilities`: Jira, Slack, GitHub, Linear, PagerDuty, and Google Calendar templates require session continuity
   and orchestration. Unsupported servers still allow creation from scratch.
 - `tools-note`: the form says which tools the agent needs where the task runs,
   except on an Arclet sandbox, which already has them. Neither the template form
@@ -241,6 +269,28 @@ to customize.
   while another was queued with "Another run was already queued behind the
   previous run." Run now always starts. A trigger has no such row. The detail
   page's Configuration lists the setting when it isn't the default.
+- **Run history chart:** with the `automation_run_history_chart` release
+  feature, the detail page of an automation that has run shows a chart above
+  its Runs list: one column per day stacked by outcome (Succeeded, Failed,
+  Skipped, In progress), over "N runs · X% success rate" for the range, or
+  the count alone until a run in it has succeeded or failed. The
+  range menu offers Last 7 days, Last 4 weeks (the default) and Last 3 months;
+  while another range loads, the last counts that loaded stay, dimmed, unless
+  they were of a range without runs. Days are the
+  browser's calendar days. Hovering a day, or focusing the chart and moving
+  through its days with the arrow keys, lists its counts, and a range
+  without runs says "No runs in the last 4 weeks." in place of the chart. A
+  range with more than 10,000 runs charts the most recent 10,000 under "Only
+  the most recent 10,000 runs in this range are counted." The
+  chart follows the Runs list, so a run that starts or finishes while the page
+  is open updates it, and a page left open into the browser's next day keeps
+  asking for the counts until they end on that day. Someone the automation is
+  shared with sees it too. On a
+  server that doesn't serve the counts, such as an older one, the page shows
+  the Runs list alone, even if counts were on screen. Any other failure says
+  "Couldn’t load the run chart.", or keeps the counts already on screen,
+  dimmed, under "Couldn’t refresh the run chart. These counts may be out of
+  date."
 - **MCP services:** when the server's MCP registry is on and `/v1/info` reports
   `scheduled_task_mcp_services`, Advanced has an MCP services row that opens
   the new-chat service list and its sign-in. A new automation starts with none,
@@ -310,6 +360,12 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   Prompt coverage includes reopening a trigger from its header, saving edited
   conditions and worker settings into it, and preserving an older trigger's hidden
   template text on instruction-only edits.
+- `web/src/components/scheduled/RunHistoryChart.test.tsx` covers the run history
+  chart: its summary, the stacked columns, a day's counts on hover and with the
+  arrow keys (`moves through the days' counts with the arrow keys`), and the note
+  on a range with more than 10,000 runs. `web/src/pages/TaskDetailPage.test.tsx`
+  (`run history chart`) covers when the page shows it, including a server that
+  doesn't serve the counts.
 - `tests/browser_ui/test_automation_sandbox_repository.py::test_automation_sandbox_repository`
   uses its own built-SPA browser contract, with a synthetic provider catalog,
   to cover repository creation, replacement, clearing, and reopening on desktop

@@ -4,7 +4,8 @@
 // follows what it shows.
 
 import { SearchIcon } from "lucide-react";
-import { lazy, Suspense, useCallback, useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { CompactShortcutKeys } from "@/components/ui/kbd";
@@ -21,12 +22,20 @@ import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import {
+  fetchSessionPullRequests,
+  sessionPullRequestsKey,
+  storesSessionPullRequests,
+} from "@/hooks/useSessionPullRequests";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { onlyLinkedPullRequest } from "./pullRequestListBeside";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
 import type { TabLanding } from "../workspaceTabsStore";
 import {
   WORKSPACE_SIDEBAR_LAYOUT,
-  WORKSPACE_TOOLBAR_CLASS,
   WorkspaceSidebarLayout,
   WorkspaceSidebarToggle,
   useWorkspaceSidebarWidth,
@@ -81,12 +90,14 @@ export interface PlaceViewFileSettings {
 
 export interface WorkspacePlaceViewProps {
   conversationId: string;
+  /** The tab showing this place. */
+  tabId: string;
   place: FilesPlace | ChangesPlace | PullRequestPlace;
   /** How the tab last landed on `place`, by a step, a link or an open. */
   landing?: TabLanding;
   /**
-   * This is the session's Files tab, which browses with its tree. Other file tabs
-   * show just their file, so a tree click can't land in a different tab.
+   * This is a Files tab, which browses with its tree; a session can have several. Other file
+   * tabs show just their file, so a tree click can't land in a different tab.
    */
   filesTab: boolean;
   /** The tab is selected and the sidebar is open. */
@@ -131,6 +142,8 @@ function useRunAction(
 
 /** Remembers, per device, whether the Files tab docks its tree. */
 const FILES_TREE_VISIBLE_STORAGE_KEY = "omnigent:files-tree-visible";
+/** The same for a file tab, opened on one file, which starts without the tree. */
+const FILE_TAB_TREE_VISIBLE_STORAGE_KEY = "omnigent:file-tab-tree-visible";
 
 /** One position object per line range, so the viewer reveals a citation once. */
 function usePosition(line: LineRange | undefined): FilePosition | undefined {
@@ -151,6 +164,18 @@ function usePosition(line: LineRange | undefined): FilePosition | undefined {
 }
 
 export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
+  // With Pull Requests v2, each tab's reviews keep their filters as the tab moves away and back.
+  const filterMemoryScope = usePullRequestsV2()
+    ? `${props.conversationId}\u0000${props.tabId}`
+    : null;
+  return (
+    <ReviewFilterMemoryScope.Provider value={filterMemoryScope}>
+      <PlaceView {...props} />
+    </ReviewFilterMemoryScope.Provider>
+  );
+}
+
+function PlaceView(props: WorkspacePlaceViewProps) {
   switch (props.place.kind) {
     case "files":
       return <FilesPlaceView {...props} place={props.place} />;
@@ -166,10 +191,20 @@ export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
  * else the classic one. Neither shows while the route is asked, so nothing flashes.
  */
 function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
-  if (!usePullRequestsV2()) return <ClassicPullRequestPlaceView {...props} />;
+  const pullRequestsV2 = usePullRequestsV2();
+  const holding = useOnlyPullRequestOpens(
+    props.conversationId,
+    props.place,
+    pullRequestsV2,
+    props.active,
+    props.onNavigate,
+  );
   const pending = (
     <div className="flex min-h-0 flex-1" data-testid="workspace-pull-request-place" />
   );
+  // The list waits for the session's PRs, so it never shows before its only PR replaces it.
+  if (holding) return pending;
+  if (!pullRequestsV2) return <ClassicPullRequestPlaceView {...props} />;
   return (
     <Suspense fallback={pending}>
       <RoutedPullRequestPlaceView
@@ -181,8 +216,63 @@ function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequ
   );
 }
 
+/**
+ * The list a person didn't ask for moves to the session's only pull request, as the classic
+ * panel opens one PR's details: in place, so Back leaves the app as from any first page. It's
+ * decided once a visit, on the list's first answer, so a list on screen never moves away. A tab
+ * in the background decides once it shows, and keeps what it decided while it's hidden.
+ *
+ * @returns Whether the list waits: for that answer, or for the move to its only PR.
+ */
+function useOnlyPullRequestOpens(
+  conversationId: string,
+  place: PullRequestPlace,
+  enabled: boolean,
+  active: boolean,
+  onNavigate: WorkspacePlaceViewProps["onNavigate"],
+): boolean {
+  // A visit to a list nobody asked for; leaving it, not hiding it, forgets what it decided.
+  const listing = enabled && place.kind === "pulls" && place.chosen !== true;
+  // undefined: not decided yet; null: the list; a URL: its only PR.
+  const decided = useRef<string | null | undefined>(undefined);
+  if (!listing) decided.current = undefined;
+  const deciding = listing && active && decided.current === undefined;
+  const sessionId = isTempConvId(conversationId) ? undefined : conversationId;
+  const serverStores = storesSessionPullRequests(useServerInfo());
+  const reads = deciding && !!sessionId && serverStores;
+  // The server's list, branch-inferred PRs included, under the key the list itself reads.
+  const query = useQuery({
+    queryKey: sessionPullRequestsKey(sessionId),
+    queryFn: () => fetchSessionPullRequests(sessionId!),
+    enabled: reads,
+    staleTime: 30_000,
+  });
+  if (deciding) {
+    if (!reads || query.isError) decided.current = null;
+    // A list the server hasn't imported in full may hold more: it stays the list.
+    else if (query.data) {
+      decided.current = query.data.synced
+        ? onlyLinkedPullRequest(query.data.prs.map((pr) => pr.url))
+        : null;
+    }
+  }
+  const only = listing ? decided.current : undefined;
+  const latestNavigate = useRef(onNavigate);
+  latestNavigate.current = onNavigate;
+  useEffect(() => {
+    if (!only) return;
+    latestNavigate.current(
+      { kind: "pull", url: only, view: "summary", list: true, app: true },
+      { replace: true },
+    );
+  }, [only]);
+  // A hidden tab that hasn't decided shows its list until it shows and decides.
+  return listing && (typeof only === "string" || (active && only === undefined));
+}
+
 function FilesPlaceView({
   conversationId,
+  tabId,
   place,
   active,
   onNavigate,
@@ -198,12 +288,13 @@ function FilesPlaceView({
   const run = useRunAction(onNavigate, onOpen);
   const placePosition = usePosition(place.line);
   const shownPosition = position ?? placePosition;
-  // With no file open, a narrow Files tab is the tree itself rather than an empty page.
-  const tree = useWorkspaceSidebar(FILES_TREE_VISIBLE_STORAGE_KEY, {
-    fillWhenNarrow: place.path === undefined,
-  });
+  // With no file open, the tree always shows, and a narrow Files tab is the tree itself.
+  const tree = useWorkspaceSidebar(
+    filesTab ? FILES_TREE_VISIBLE_STORAGE_KEY : FILE_TAB_TREE_VISIBLE_STORAGE_KEY,
+    { alwaysShown: place.path === undefined, hiddenByDefault: !filesTab },
+  );
   const treeWidth = useWorkspaceSidebarWidth(tree, FILES_TREE_WIDTH);
-  useFilesTreeToggleCommand(tree, commandsActive);
+  useFilesTreeToggleCommand(tree, commandsActive && !tree.alwaysShown);
   const goToFileKeys = shortcutKeys("palette.files");
   const fileFinderAvailable = useFileFinderAvailable(conversationId);
   // ⌘K reveals the file and roots the tree from here, so both stay while it is hidden.
@@ -231,7 +322,7 @@ function FilesPlaceView({
   const openPickedFile = (path: string, options?: { newTab?: boolean }) =>
     run(
       filesTab || options?.newTab
-        ? treeFileChosen(path, { newTab: options?.newTab })
+        ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
   return (
@@ -260,35 +351,34 @@ function FilesPlaceView({
       }
     >
       {place.path === undefined ? (
+        // The tree's own header is the page's toolbar; a tree across the page leaves no room
+        // for anything beside it.
         <div className={cn("flex flex-col bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)}>
-          <div
-            className={cn(WORKSPACE_TOOLBAR_CLASS, "justify-end", WORKSPACE_SIDEBAR_LAYOUT.toolbar)}
-          >
-            {treeToggle}
-          </div>
-          <div
-            className={cn(
-              "flex flex-col items-center justify-center gap-1 px-6 text-center",
-              WORKSPACE_SIDEBAR_LAYOUT.content,
-            )}
-          >
-            <p className="text-ui font-medium text-foreground">Open a file</p>
-            <p className="text-ui text-muted-foreground">
-              Pick a file in the tree, or search for one.
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-2"
-              disabled={!fileFinderAvailable}
-              onClick={() => requestFileFinder(conversationId)}
+          {!tree.fills && (
+            <div
+              className={cn(
+                "flex flex-col items-center justify-center gap-1 px-6 text-center",
+                WORKSPACE_SIDEBAR_LAYOUT.content,
+              )}
             >
-              <SearchIcon />
-              Go to file
-              {goToFileKeys.length > 0 ? <CompactShortcutKeys keys={goToFileKeys} /> : null}
-            </Button>
-          </div>
+              <p className="text-ui font-medium text-foreground">Open a file</p>
+              <p className="text-ui text-muted-foreground">
+                Pick a file in the tree, or search for one.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                disabled={!fileFinderAvailable}
+                onClick={() => requestFileFinder(conversationId)}
+              >
+                <SearchIcon />
+                Go to file
+                {goToFileKeys.length > 0 ? <CompactShortcutKeys keys={goToFileKeys} /> : null}
+              </Button>
+            </div>
+          )}
         </div>
       ) : (
         <FilesPageViewer
@@ -305,7 +395,8 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
-          // The Files tab closes its file back to the tree; another file tab goes to the Files tab.
+          // A Files tab closes its file back to the tree; another file tab goes to the Files tab
+          // used last.
           onClose={() =>
             filesTab
               ? onNavigate({ kind: "files" }, { replace: false })

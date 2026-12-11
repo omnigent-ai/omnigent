@@ -1,0 +1,280 @@
+// A ticket's linked pull requests: each stays a link, and shows its live provider state
+// and CI once the server reads them.
+
+import { useId, useRef, useState } from "react";
+import { GitPullRequestIcon } from "lucide-react";
+import {
+  type InfiniteData,
+  keepPreviousData,
+  type QueryClient,
+  useInfiniteQuery,
+  useQuery,
+} from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import {
+  factoryKeys,
+  getTicketPullRequestStatuses,
+  listTicketPullRequests,
+  type Page,
+} from "@/lib/factoryApi";
+import { parseHttpUrl } from "@/lib/openLinkInApp";
+import { ApiError } from "@/lib/sessionsApi";
+import { TicketPullRequestLink } from "./TicketPullRequestLink";
+import { FactoryTicketPullRequestInput } from "./FactoryTicketPullRequestInput";
+import { useFactoryDraft } from "./factoryTicketDrafts";
+
+// A glance, not a feed: nothing polls it, and reopening within a minute reuses the last read.
+const PULL_REQUEST_STATUS_STALE_MS = 60_000;
+const NO_LINKS: Page<{ url: string }> & { unavailable: true } = {
+  data: [],
+  next_cursor: null,
+  unavailable: true,
+};
+
+type Listing = InfiniteData<Page<{ url: string }>>;
+
+/** A server without the listing (or a ticket that's gone) answers 404: show no section. */
+function isMissing(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404;
+}
+
+/** Each listing page's cursor and links, which key that page's statuses. */
+function listingPages(listing: Listing | undefined) {
+  return (listing?.pages ?? []).map((page, index) => {
+    const cursor = listing?.pageParams[index];
+    return {
+      after: typeof cursor === "string" ? cursor : null,
+      urls: page.data.map(({ url }) => url),
+    };
+  });
+}
+
+function statusKey(projectId: string, ticketId: string, after: string | null, urls: string[]) {
+  return [...factoryKeys.ticketPullRequestStatuses(projectId, ticketId), after, urls] as const;
+}
+
+/**
+ * Reads a ticket's pull requests again, then the statuses of the pages it now shows. A page whose
+ * links changed has a new key that reads by itself, so no status is read twice.
+ */
+export async function refreshTicketPullRequests(
+  client: QueryClient,
+  projectId: string,
+  ticketId: string,
+): Promise<void> {
+  const listingKey = factoryKeys.ticketPullRequests(projectId, ticketId);
+  await client.invalidateQueries({ queryKey: listingKey, exact: true });
+  for (const { after, urls } of listingPages(client.getQueryData<Listing>(listingKey))) {
+    void client.invalidateQueries(
+      { queryKey: statusKey(projectId, ticketId, after, urls), exact: true },
+      { cancelRefetch: false },
+    );
+  }
+}
+
+export function FactoryTicketPullRequests({
+  projectId,
+  ticketId,
+  attachment,
+}: {
+  projectId: string;
+  ticketId: string;
+  attachment?: {
+    pending: boolean;
+    error?: unknown;
+    failedUrl?: string;
+    submit: (url: string) => Promise<boolean>;
+  };
+}) {
+  const [pullRequestUrl, setPullRequestUrl] = useFactoryDraft(
+    projectId,
+    ticketId,
+    "pullRequestUrl",
+  );
+  const [editing, setEditing] = useState(false);
+  const formId = useId();
+  const attachButton = useRef<HTMLButtonElement>(null);
+  const linked = useInfiniteQuery({
+    queryKey: factoryKeys.ticketPullRequests(projectId, ticketId),
+    queryFn: ({ pageParam }) =>
+      listTicketPullRequests(projectId, ticketId, pageParam).catch((error: unknown) => {
+        if (isMissing(error)) return NO_LINKS;
+        throw error;
+      }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_cursor,
+  });
+  const pages = linked.data?.pages ?? [];
+  const canAttach =
+    attachment !== undefined &&
+    pages.length > 0 &&
+    !pages.some((page) => "unavailable" in page && page.unavailable === true);
+  const showForm = canAttach && (editing || pullRequestUrl.length > 0);
+  async function attach(value: string) {
+    if (!attachment) return;
+    try {
+      if (await attachment.submit(value)) {
+        setEditing(false);
+        if (
+          document.activeElement === document.body ||
+          document.getElementById(formId)?.contains(document.activeElement)
+        ) {
+          attachButton.current?.focus();
+        }
+      }
+    } catch {
+      // The mutation keeps the refusal for the URL form to display.
+    }
+  }
+  function cancel() {
+    setPullRequestUrl("");
+    setEditing(false);
+    attachButton.current?.focus();
+  }
+  // Newest first; a link repeated on an older page shows once. Only HTTP links render.
+  const seen = new Set<string>();
+  const shown = listingPages(linked.data).map((keys, index) => ({
+    ...keys,
+    links: pages[index].data.flatMap(({ url }) => {
+      const parsed = parseHttpUrl(url);
+      if (!parsed || seen.has(url)) return [];
+      seen.add(url);
+      return [{ url, parsed }];
+    }),
+  }));
+  const linkCount = shown.reduce((count, page) => count + page.links.length, 0);
+  // A failed refresh keeps the links already shown, like the linked sessions beside it.
+  if (linked.isError && pages.length === 0) {
+    return (
+      <div role="alert" className="text-sm text-muted-foreground">
+        Couldn’t load pull requests.
+        <Button variant="ghost" size="xs" onClick={() => void linked.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+  if (linkCount === 0 && !linked.hasNextPage && !canAttach) return null;
+  return (
+    <section
+      aria-label="Pull requests"
+      className="flex flex-col gap-1.5 group-data-[columns=2]/ticket:gap-3"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <h3 className="min-w-0 flex-1 text-sm font-medium text-muted-foreground group-data-[columns=2]/ticket:text-base group-data-[columns=2]/ticket:font-semibold group-data-[columns=2]/ticket:text-foreground">
+          Pull requests
+        </h3>
+        {canAttach && (
+          <Button
+            ref={attachButton}
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-expanded={showForm}
+            aria-controls={showForm ? formId : undefined}
+            onClick={() => {
+              setEditing(true);
+              requestAnimationFrame(() => document.getElementById(`${formId}-url`)?.focus());
+            }}
+          >
+            <GitPullRequestIcon aria-hidden className="size-3.5" /> Attach PR
+          </Button>
+        )}
+      </div>
+      {showForm && (
+        <FactoryTicketPullRequestInput
+          id={formId}
+          value={pullRequestUrl}
+          onChange={setPullRequestUrl}
+          pending={attachment?.pending}
+          onAttach={(value) => void attach(value)}
+          onCancel={cancel}
+          error={attachment?.failedUrl === pullRequestUrl.trim() ? attachment.error : undefined}
+        />
+      )}
+      {canAttach && linkCount === 0 && !showForm && (
+        <p className="text-sm text-muted-foreground">No pull requests attached.</p>
+      )}
+      {linkCount > 0 && (
+        <ul className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/60">
+          {shown.map((page) => (
+            <PullRequestRows
+              key={page.after ?? ""}
+              projectId={projectId}
+              ticketId={ticketId}
+              {...page}
+            />
+          ))}
+        </ul>
+      )}
+      {linked.isFetchNextPageError && (
+        <div role="alert" className="text-sm text-muted-foreground">
+          Couldn’t load older pull requests.
+          <Button variant="ghost" size="xs" onClick={() => void linked.fetchNextPage()}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {linked.hasNextPage && !linked.isFetchNextPageError && (
+        <Button
+          variant="ghost"
+          size="xs"
+          className="self-start text-muted-foreground"
+          disabled={linked.isFetchingNextPage}
+          onClick={() => void linked.fetchNextPage()}
+        >
+          {linked.isFetchingNextPage ? "Loading…" : "Show older pull requests"}
+        </Button>
+      )}
+    </section>
+  );
+}
+
+/** One listing page's rows, with the statuses the server read for that page. */
+function PullRequestRows({
+  projectId,
+  ticketId,
+  after,
+  urls,
+  links,
+}: {
+  projectId: string;
+  ticketId: string;
+  after: string | null;
+  urls: string[];
+  links: { url: string; parsed: URL }[];
+}) {
+  const statuses = useQuery({
+    // A newly linked pull request changes the page's links, which reads its status at once.
+    queryKey: statusKey(projectId, ticketId, after, urls),
+    queryFn: () => getTicketPullRequestStatuses(projectId, ticketId, after),
+    enabled: links.length > 0,
+    // Earlier statuses stay while it reads; a new link shows plain until its own arrives.
+    placeholderData: keepPreviousData,
+    staleTime: PULL_REQUEST_STATUS_STALE_MS,
+    retry: false,
+  });
+  const byUrl = new Map((statuses.data?.data ?? []).map((status) => [status.url, status]));
+  return links.map(({ url, parsed }) => {
+    const status = byUrl.get(url);
+    const retryable =
+      status?.availability === "unavailable" &&
+      ["rate_limited", "timeout", "provider_error"].includes(status.reason);
+    return (
+      <li key={url}>
+        <TicketPullRequestLink url={url} parsed={parsed} status={status} />
+        {retryable && (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={statuses.isFetching}
+            aria-label={`Retry status for ${url}`}
+            onClick={() => void statuses.refetch()}
+          >
+            Retry status
+          </Button>
+        )}
+      </li>
+    );
+  });
+}

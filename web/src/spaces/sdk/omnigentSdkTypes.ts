@@ -3,7 +3,15 @@
 // test suite runs that source and checks it against these interfaces. No React or
 // app dependencies, so app authors can copy this file into their own project.
 
-import type { SpaceCapability, SpaceNavigationDisplay, SpaceWireErrorCode } from "./spaceProtocol";
+import type {
+  SpaceCapability,
+  SpaceNavigationDisplay,
+  SpacePendingInputItem,
+  SpaceTicket,
+  SpaceTicketStage,
+  SpaceViewerSession,
+  SpaceWireErrorCode,
+} from "./spaceProtocol";
 
 export type {
   SpaceCapability,
@@ -96,7 +104,11 @@ export interface OmnigentCollection<T extends JsonValue = JsonValue> {
   readonly name: string;
   get: (id: string, options?: OmnigentCallOptions) => Promise<OmnigentDocument<T> | null>;
   list: (
-    page?: { limit?: number; cursor?: string },
+    page?: {
+      limit?: number;
+      /** Opaque page cursor; `null` (or omitted) loads the first page, so `nextCursor` can be passed back directly. */
+      cursor?: string | null;
+    },
     options?: OmnigentCallOptions,
   ) => Promise<OmnigentListPage<T>>;
   create: (value: T, options?: OmnigentCreateOptions) => Promise<OmnigentDocument<T>>;
@@ -141,10 +153,127 @@ export interface OmnigentClientContext {
   preview: boolean;
 }
 
+/**
+ * One of the viewer's sessions waiting for their answer: a question or a permission approval.
+ * Only which session and what kind; the question, its options and the answer stay in Omnigent.
+ */
+export type OmnigentPendingInput = Readonly<SpacePendingInputItem>;
+
+/** One of the viewer's own sessions, newest first in `list`. */
+export type OmnigentSessionItem = Readonly<SpaceViewerSession>;
+
+export interface OmnigentSessionListPage {
+  items: OmnigentSessionItem[];
+  /** Pass as `after` to read the next page, or null at the end. */
+  nextCursor: string | null;
+}
+
+/**
+ * One of a Factory project's tickets, with the overview's fields only. `ownerKey` equals another
+ * ticket's of the same project only when both have the same owner; keys from two projects say
+ * nothing about each other. It lasts until the space reloads, so do not store it in records.
+ */
+export type OmnigentTicketItem = Readonly<SpaceTicket>;
+
+/** One stage of the bound project's board. */
+export type OmnigentTicketStage = Readonly<SpaceTicketStage>;
+
+export interface OmnigentTicketSummary {
+  stages: OmnigentTicketStage[];
+}
+
+export interface OmnigentTicketListPage {
+  items: OmnigentTicketItem[];
+  /** Pass as `cursor` to read the next page, or null at the end. */
+  nextCursor: string | null;
+}
+
+export interface OmnigentPendingInputChipOptions {
+  /** Label shown when live pending state has not reported a kind for this session. Default: "Needs response". */
+  label?: string;
+  /**
+   * Keep the chip visible without subscribing to live pending state (clicking asks Omnigent for
+   * access and opens the answer popover; the chip keeps `label` unless a live listener is active).
+   * Default: false.
+   */
+  alwaysShow?: boolean;
+  /** Called when clicking the chip fails to open the answer UI (for example permission denied). */
+  onError?: (error: OmnigentError) => void;
+  /** Called when the answer UI opened from the chip closes. */
+  onClose?: (result: { answered: boolean }) => void;
+}
+
+export interface OmnigentProjectTickets {
+  /** The project's stages with how many tickets each holds. A count the server capped has `more` set. */
+  summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
+  /** Newest first. `limit` is 1–50 (default 20); pass `nextCursor` as `cursor` for the next page. */
+  list: (
+    params?: { stageId?: string; limit?: number; cursor?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTicketListPage>;
+}
+
+export interface OmnigentTickets {
+  /** False unless the space is the Home of a Factory project and the viewer's revision has `tickets.read`. */
+  readonly canRead: boolean;
+  /** False unless the viewer's revision has `tickets.read` and the host can read a project the space names. */
+  readonly canReadProjects: boolean;
+  /** The project's stages with how many tickets each holds. A count the server capped has `more` set. */
+  summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
+  /** Newest first. `limit` is 1–50 (default 20); pass `nextCursor` as `cursor` for the next page. */
+  list: (
+    params?: { stageId?: string; limit?: number; cursor?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTicketListPage>;
+  /** Reads the tickets of the project with this ID. Throws synchronously for an invalid ID. */
+  forProject: (projectId: string) => OmnigentProjectTickets;
+}
+
 export interface OmnigentSessions {
   /** False until the host grants `sessions.read` for this revision; calls then fail with `UNSUPPORTED`. */
   readonly canList: boolean;
-  list: (params?: Record<string, JsonValue>, options?: OmnigentCallOptions) => Promise<JsonValue>;
+  /** Newest first. `limit` is 1–100 (default 50); pass `nextCursor` as `after` for the next page. */
+  list: (
+    params?: { limit?: number; after?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentSessionListPage>;
+  /** The viewer's sessions waiting for their answer, the same ones the Inbox lists. */
+  pendingInput: (options?: OmnigentCallOptions) => Promise<{ items: OmnigentPendingInput[] }>;
+  /**
+   * Calls `listener` with the sessions waiting for the viewer's answer, now and whenever that
+   * changes, including answers given in the session or the Inbox. `onError` hears a failed start
+   * (for example `PERMISSION_DENIED` when the viewer did not let the space see their sessions, or
+   * `DEADLINE_EXCEEDED` when they took longer to decide); nothing retries it, so call
+   * `onPendingInputChange` again to try again. Returns a function that stops the calls.
+   * `change.answeredSessionIds` names the sessions, among those the previous call listed, that the
+   * viewer answered (the sidebar confirmed it). A session that stopped waiting for another reason,
+   * such as scrolling out of the loaded window, is not named: its request may still be open.
+   */
+  onPendingInputChange: (
+    listener: (
+      items: readonly OmnigentPendingInput[],
+      change: { readonly answeredSessionIds: readonly string[] },
+    ) => void,
+    onError?: (error: OmnigentError) => void,
+  ) => () => void;
+  /**
+   * Shows the session's own answer UI beside `anchor`, after a click in the space. Omnigent draws
+   * it and takes the answer; the space never sees what was asked or answered. Resolves when it
+   * closes: `answered` is true once the session no longer waits for the viewer.
+   */
+  showPendingInput: (
+    sessionId: string,
+    options: { anchor: Element } & OmnigentCallOptions,
+  ) => Promise<{ answered: boolean }>;
+  /**
+   * Returns a host-styled clickable chip for a session waiting on the viewer. Clicking it opens
+   * Omnigent's answer UI beside the chip. When `alwaysShow` is false (default), it follows live
+   * pending state and hides itself whenever the session is not waiting.
+   */
+  pendingInputChip: (
+    sessionId: string,
+    options?: OmnigentPendingInputChipOptions,
+  ) => HTMLButtonElement;
 }
 
 /** Opens Omnigent pages in a new tab. Each call must follow a click inside the app. */
@@ -182,6 +311,11 @@ export interface OmnigentNavigation {
     params: { name: string; prompt: string; schedule?: string; display?: "tab" | "page" },
     options?: OmnigentCallOptions,
   ) => Promise<{ opened: true }>;
+  /**
+   * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
+   * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
+   */
+  openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
 }
 
 /**
@@ -216,6 +350,8 @@ export interface OmnigentActionReceipt {
  * - `finished_unreported`: its sessions stopped without the agent reporting how it went.
  * - `interrupted`: a session failed, went offline or never started it; `reason` says which.
  * - `not_found`. Handle unknown statuses as finished.
+ * A sent or merged receipt makes an older `pending` read appear `queued` for a bounded time
+ * after the receipt.
  */
 export interface OmnigentActionProgress {
   id: string;
@@ -238,7 +374,7 @@ export interface OmnigentActionProgress {
  * action's status from `items` (or `action`).
  */
 export interface OmnigentActionWatchSnapshot {
-  /** `loading` before the first read, then `live`; `reconnecting` or `stale` after failed reads. */
+  /** `loading` before the first read or a post-creation refresh, then `live`; `reconnecting` or `stale` after failed reads. */
   status: OmnigentWatchStatus;
   /** One entry per watched action (or the viewer's recent actions when none were given). */
   items: OmnigentActionProgress[];
@@ -275,7 +411,10 @@ export interface OmnigentAgent {
     options?: OmnigentCallOptions,
   ) => Promise<{ items: OmnigentActionProgress[] }>;
   /**
-   * Polls progress every `intervalMs` (default 3000) and calls `listener` with each snapshot,
+   * Polls progress every `intervalMs` (default 3000) while an action is open. While none is, it
+   * waits at least 30 seconds between polls, or `intervalMs` if that is longer. A request this page
+   * queues makes each watch without `actionIds` poll at once, then at `intervalMs` for a minute; an
+   * action started elsewhere shows at the next idle poll. Calls `listener` with each snapshot,
    * starting with `loading`. It is not an async iterator. Without `actionIds` it follows the
    * viewer's recent actions, so a reloaded space shows them again. Example:
    *
@@ -296,7 +435,8 @@ export interface OmnigentAgent {
    * that session has the requests made before it. Meanwhile requests are refused with
    * `UNAVAILABLE`, and the SDK holds clicks on controls marked `data-omnigent-requires="action"`
    * and marks the page root `data-omnigent-session-starting`. Show those controls as waiting,
-   * for example "Starting session…".
+   * for example "Starting session…". Once creation ends, active action watches refresh before
+   * this becomes false; a failed refresh also releases it.
    */
   starting: () => boolean;
   /** Calls `listener` with `starting()` each time it changes. Returns an unsubscribe. */
@@ -335,6 +475,7 @@ export interface OmnigentClient {
   data: {
     collection: <T extends JsonValue = JsonValue>(name: string) => OmnigentCollection<T>;
   };
+  tickets: OmnigentTickets;
   sessions: OmnigentSessions;
   navigation: OmnigentNavigation;
   agent: OmnigentAgent;

@@ -1,7 +1,7 @@
 {
   "name": "omnigent-desktop-electron",
   "productName": "Omnigent",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "Omnigent desktop shell (Electron edition) \u2014 a thin native wrapper around the server-served web UI.",
   "private": true,
   "main": "src/main.js",
@@ -23,7 +23,7 @@
     "build:mac:release": "OMNIGENT_NOTARIZE_DMG=true electron-builder --mac -c.mac.notarize=true -c.dmg.sign=true",
     "build:linux": "electron-builder --linux -c.appId=ai.omnigent.desktop-dev -c.productName='Omnigent Dev' -c.directories.output=dist-dev -c.extraMetadata.omnigentBuild=dev -c.electronFuses.enableNodeCliInspectArguments=true",
     "build:win": "electron-builder --win -c.appId=ai.omnigent.desktop-dev -c.productName='Omnigent Dev' -c.directories.output=dist-dev -c.extraMetadata.omnigentBuild=dev -c.electronFuses.enableNodeCliInspectArguments=true",
-    "build:overlay": "pnpm --filter web run build:overlay && pnpm --filter web run build:server-selector-v2",
+    "build:overlay": "pnpm --filter web run build:overlay && pnpm --filter web run build:server-selector-v2 && pnpm --filter web run build:browser-react-desktop",
     "predev": "pnpm run build:overlay",
     "prestart": "pnpm run build:overlay",
     "prebuild": "pnpm run build:overlay",
@@ -71,6 +71,7 @@
     "files": [
       "src/**/*",
       "about/**/*",
+      "custom-headers/**/*",
       "browser-permission/**/*",
       "workspace-picker/**/*",
       "setup/**/*",
@@ -82,7 +83,8 @@
       "connection-loading/**/*",
       "reconnect-overlay/**/*",
       "icons/**/*",
-      "overlay/**/*"
+      "overlay/**/*",
+      "browser-react/**/*"
     ],
     "extraResources": [
       {

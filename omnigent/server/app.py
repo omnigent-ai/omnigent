@@ -1,18 +1,21 @@
 """FastAPI application — main entry point for the omnigent server."""
 
 import asyncio
+import gc
 import hashlib
 import json
 import logging
 import mimetypes
 import os
+import posixpath
 import re
 import tarfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from importlib import import_module
 from itertools import batched, groupby
 from pathlib import Path
@@ -20,13 +23,15 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
 import yaml
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
+from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
@@ -35,7 +40,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -66,6 +74,15 @@ from omnigent.extensions.assets import (
     parse_dev_bundle_overrides,
 )
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
+from omnigent.factory import module as factory_module
+from omnigent.factory.access import FactoryAccess
+from omnigent.factory.instructions import FactoryInstructionsProvider
+from omnigent.factory.notifications import FactoryNotifications, TurnActor
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.session_ids import UUID_SESSION_IDS
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.sharing_policy import SharingPolicyProvider
+from omnigent.factory.tools import FactoryTools
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
@@ -73,6 +90,10 @@ from omnigent.harness_plugins import (
 from omnigent.host.launch_audit import request_client_audit_attributes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
+from omnigent.runner.chrome_browser_profile import (
+    ChromeBrowserProfileSetup,
+    configured_profile_setup,
+)
 from omnigent.runtime import (
     get_terminal_registry,
     pending_elicitations,
@@ -84,6 +105,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server import (
+    github_pr_status,
     managed_host_keepalive,
     session_journal,
     session_live_state,
@@ -99,6 +121,7 @@ from omnigent.server.auth import (
     SharingMode,
     auth_mode,
     authentication_requires_identity,
+    env_var_is_truthy,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -116,7 +139,9 @@ from omnigent.server.feature_flags import (
     factory_enabled,
     harness_install_enabled,
     resolve_feature_flags,
+    serve_feature_flags,
 )
+from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
@@ -135,10 +160,13 @@ from omnigent.server.performance_metrics import (
     set_request_session_id_for_access_log,
     set_request_user_agent_for_access_log,
 )
+from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
+from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
+from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
 from omnigent.server.routes.dictation import create_dictation_router
@@ -164,6 +192,7 @@ from omnigent.server.routes.sessions import (
     CLIENT_SESSION_EVENT_TYPES,
     SessionLiveness,
     announce_hosts_changed,
+    announce_projects_changed,
     create_sessions_router,
     set_relay_host_offline_probe,
     set_server_host_registry,
@@ -196,6 +225,7 @@ from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
 )
+from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -235,9 +265,11 @@ from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.event_loop_watchdog import monitor_event_loop
 
 if TYPE_CHECKING:
+    from omnigent.db.utils import SchemaOptions
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
+    from omnigent.planes.api import RoleSessions, SessionEvents, TurnDelivery
 
 _logger = logging.getLogger(__name__)
 
@@ -296,13 +328,17 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 
 class ServerInfoResponse(BaseModel):
+    factory_available: bool = False
+    factory_ticket_cleanup: bool = True
     accounts_enabled: bool
     single_user: bool
     login_url: str | None
     needs_setup: bool
     databricks_features: bool
     managed_sandboxes_enabled: bool
+    factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
+    ticket_activity_push: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -354,6 +390,8 @@ class ServerInfoResponse(BaseModel):
     # GET /v1/sessions/projects reports ``config.muted``; older servers drop it,
     # so a saved project mute would never read back.
     project_mute: bool = True
+    # Project create accepts Factory intent and validates its runtime target.
+    factory_project_runtime_validation: bool = True
     # GET /v1/sessions applies ``include_archived`` to ``visibility=mine`` and
     # ``shared``; older servers drop archived rows there.
     session_list_scoped_archives: bool = True
@@ -454,22 +492,31 @@ class ServerInfoResponse(BaseModel):
     # /v1/spaces, with the ``spaces`` feature and a space store; absent on older
     # servers, which clients treat as unsupported.
     spaces: bool = False
-    # Spaces can be shared through ``/v1/spaces/{id}/permissions``: needs
-    # ``spaces`` and a store that keeps space grants.
+    # Spaces can be shared through ``/v1/spaces/{id}/permissions``: needs ``spaces``, the
+    # ``space_sharing`` feature and a store that keeps space grants.
     space_sharing: bool = False
     # POST /v1/spaces/{id}/copy makes a copy; needs ``spaces``. Absent on older servers,
     # which clients treat as unsupported.
     space_copy: bool = False
-    # Spaces can be shared "Can use as template" and made from under New space
-    # (/v1/spaces/templates, /v1/spaces/{id}/from-template): needs ``space_sharing``.
+    # The caller's templates and templates shared with them, under New space
+    # (/v1/spaces/templates). Needs ``spaces``; sharing a template needs ``space_sharing``.
     # Absent on older servers, which clients treat as unsupported.
     space_templates: bool = False
-    # Share modes and template links; absent on older servers, which offer neither.
+    # Template pages and their use (/v1/spaces/templates/{id}, .../use). Needs the
+    # ``space_sharing`` feature; with it off the routes still serve existing grants and the
+    # owner's own templates, but clients offer no template links. Absent on older servers,
+    # which offer neither.
     space_template_links: bool = False
+    # ``sample_data`` on template use (/v1/spaces/templates/{id}/use). Absent on older
+    # servers, which always start a space from a template's sample data.
+    space_template_sample_data: bool = False
     # The server can list the spaces shared with a viewer; without it, "Shared with you"
     # holds the spaces the viewer has opened. Absent on older servers (clients treat it as
     # listing).
     space_shared_listing: bool = True
+    # The server keeps a space's build description and reports unbuilt spaces as drafts
+    # (``draft`` on a space). Absent on older servers, where a client keeps its old cleanup.
+    space_drafts: bool = False
     # The server can have spaces shared with the caller at all (Shared with you); absent on
     # older servers, where space_sharing says it.
     space_shared_list: bool = False
@@ -496,6 +543,9 @@ class ServerInfoResponse(BaseModel):
     # ``GET /v1/scheduled-tasks/{id}/run-pull-requests``, the PRs of each run, served
     # beside ``session_pull_requests``. Older servers that store session PRs lack it.
     scheduled_task_run_pull_requests: bool = False
+    # The Chrome browser tab's profile setup and reset routes, served with the
+    # ``chrome_browser`` flag. Older servers lack them.
+    chrome_browser_profile_setup: bool = False
     # ``POST /v1/scheduled-tasks/{id}/clone`` copies an automation under a new ID, on
     # the database scheduler (``automations_v2``) only; absent on older servers.
     scheduled_task_clone: bool = False
@@ -772,6 +822,59 @@ def _rewrite_web_ui_index(html: str, base_path: str) -> str:
     return rewritten
 
 
+def _scope_with_base_path(scope: Scope, base_path: str) -> Scope:
+    """Apply the public deployment prefix before Starlette resolves its route path."""
+    if base_path and scope["type"] in ("http", "websocket"):
+        path = scope.get("path", "")
+        if path == base_path or path.startswith(f"{base_path}/"):
+            scope = dict(scope)
+            scope["path"] = path[len(base_path) :] or "/"
+            raw_path = scope.get("raw_path")
+            if isinstance(raw_path, (bytes, bytearray)):
+                prefix = base_path.encode()
+                if raw_path.startswith(prefix):
+                    scope["raw_path"] = raw_path[len(prefix) :] or b"/"
+            scope["root_path"] = base_path
+    return scope
+
+
+class _RejectInternalPathsMiddleware:
+    """Keep the separate service API out of public routing and static fallback."""
+
+    def __init__(self, app: ASGIApp, base_path: str) -> None:
+        self.app = app
+        self.base_path = base_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        canonical = posixpath.normpath("/" + path.lstrip("/"))
+        private = False
+        # Match the base middleware and router in order, without rewriting their scope.
+        # Also check normalized input so dot segments cannot hide the private namespace.
+        for candidate in (path, canonical):
+            candidate_scope = dict(scope, path=candidate)
+            routed = _scope_with_base_path(candidate_scope, self.base_path)
+            route_paths = [get_route_path(routed)]
+            if routed is not candidate_scope:
+                # Inner middleware also sees the base-stripped path before routing.
+                route_paths.append(routed["path"])
+            for route_path in route_paths:
+                route_path = posixpath.normpath("/" + route_path.lstrip("/"))
+                private |= route_path == "/internal" or route_path.startswith("/internal/")
+        if private:
+            if scope["type"] == "http":
+                response = JSONResponse({"detail": "Not Found"}, status_code=404)
+                await response(scope, receive, send)
+                return
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+        await self.app(scope, receive, send)
+
+
 class BasePathMiddleware:
     """Strip a configured public base path prefix from incoming request paths.
 
@@ -792,17 +895,7 @@ class BasePathMiddleware:
         self.base_path = base_path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self.base_path and scope["type"] in ("http", "websocket"):
-            path = scope.get("path", "")
-            if path == self.base_path or path.startswith(f"{self.base_path}/"):
-                scope = dict(scope)
-                scope["path"] = path[len(self.base_path) :] or "/"
-                raw_path = scope.get("raw_path")
-                if isinstance(raw_path, (bytes, bytearray)):
-                    prefix = self.base_path.encode()
-                    if raw_path.startswith(prefix):
-                        scope["raw_path"] = raw_path[len(prefix) :] or b"/"
-                scope["root_path"] = self.base_path
+        scope = _scope_with_base_path(scope, self.base_path)
         await self.app(scope, receive, send)
 
 
@@ -820,6 +913,10 @@ _DEBBY_AGENT_NAME = "debby"
 _POLLY_AGENT_NAME = "polly"
 _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
 _SESSION_PATH_RE = re.compile(r"/v1/sessions/([^/]+)")
+# Start rows are skipped for Space RPC calls and action progress polls; failures still log.
+_POLLED_ROUTE_TEMPLATES = frozenset(
+    {"/v1/spaces/{app_id}/rpc", "/v1/spaces/{app_id}/actions/progress"}
+)
 
 # The exact message Starlette's BaseHTTPMiddleware.call_next raises when the
 # downstream app sent nothing and raised no Exception — which only a bare
@@ -903,6 +1000,7 @@ def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[
         "message": f"{exc.message}; {remedy}",
         "slice_key_header": OMNIGENT_SLICE_KEY_HEADER,
         "slice_key": resend_slice_key,
+        **({"replay_safe": True} if exc.replay_safe else {}),
     }
 
 
@@ -1953,6 +2051,29 @@ def _ensure_default_polly_agent(
     return owned
 
 
+_SERVER_GC_FREEZE_ENV = "OMNIGENT_SERVER_GC_FREEZE"
+
+
+def _freeze_startup_heap() -> bool:
+    """Collect and freeze the startup heap so later full collections skip it.
+
+    Imports, routes, schemas, stores and caches built at startup live as long as the
+    server, yet every full (generation-2) collection would walk them again. The runner
+    freezes its own startup heap the same way. Runtime garbage is collected as before;
+    frozen objects are still freed by reference counting.
+
+    ``OMNIGENT_SERVER_GC_FREEZE=0`` skips both this and shutdown's process-wide
+    ``gc.unfreeze()``, for a deployment that manages GC freezing itself.
+
+    :returns: Whether it froze, and so whether shutdown calls ``gc.unfreeze()``.
+    """
+    if not env_var_is_truthy(_SERVER_GC_FREEZE_ENV, default=True):
+        return False
+    gc.collect()
+    gc.freeze()
+    return True
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -1995,6 +2116,7 @@ def create_app(
     base_path: str | None = None,
     host_sharded: bool = False,
     *,
+    plane: str = "all",
     automations: bool | Callable[[], bool] | None = None,
     default_agents_seeded: bool = False,
     suppressed_agent_names: frozenset[str] = frozenset(),
@@ -2011,6 +2133,10 @@ def create_app(
     space_store: SpaceStore | None = None,
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
+    turn_delivery: "TurnDelivery | None" = None,
+    session_events: "SessionEvents | None" = None,
+    role_sessions: "RoleSessions | None" = None,
+    chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2060,12 +2186,30 @@ def create_app(
         everything and everyone else their space grants in ``permission_store``.
     :param project_access_provider: Project access beyond ownership (levels, shares and
         project-derived session access), consulted only while ``factory`` is on for the
-        caller. ``None`` uses the default, which gives the owner MANAGE and shares nothing.
+        caller. ``None`` uses the ``project_shares`` table with a ``project_store``,
+        and otherwise the default, which gives the owner MANAGE and shares nothing.
+        Either is capped by the sharing mode (``factory_sharing_mode`` on
+        ``app.state`` when set, else ``sharing_mode``). Read-only modes cap project
+        levels too, unless a deployment sets ``factory_cap_project_levels`` on
+        ``app.state`` to ``False``, read on each call. Project deletion also uses
+        the provider's grant cleanup, even while Factory access is off.
+    :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
+        needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
+        feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
+        (JSON); unset or invalid sends nothing, so hosts use their own variable.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
-        reports ``automations_enabled`` false. Scheduling of existing tasks is not
-        affected.
+        reports ``automations_enabled`` false. The gate changes no task's state, but
+        while it is off for a task's owner, the built-in executors record a run that
+        gets as far as the check as ``skipped`` (``automations_disabled``). A
+        one-time task's claim still completes it, and the skipped occurrence is not
+        replayed. The database scheduler calls a callable as the owner, inside
+        ``fire_identity`` when one is given; the legacy scheduler calls it in the
+        owner's account and host scope, with at most a copy of the request that set
+        up the run. It must work there too. Timers, proactive tasks and Factory
+        managers are not checked, and a custom ``on_fire`` must check the gate
+        itself.
     :param user_inbox: Whether agents can post items to this request's caller's
         Inbox. A static bool or a zero-arg callable resolved per request;
         ``None`` follows the ``user_inbox`` release feature (on by default).
@@ -2200,6 +2344,8 @@ def create_app(
         reverse proxy, e.g. ``"/proxy/6767"`` (code-server port proxy).
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal
         root deployment.
+    :param plane: Route and worker ownership: all (default), session or project.
+    :param session_events: Optional receiver for batches sent by the session plane.
     :param host_sharded: Whether replicas sit behind a router that keys host
         and runner tunnels by host_id. When ``True``, a host-scoped request
         for a live host whose tunnel is on another replica returns 400
@@ -2210,6 +2356,14 @@ def create_app(
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
     """
+    if plane not in ("all", "session", "project"):
+        raise ValueError("plane must be session, project or all")
+    from omnigent.planes.guards import CONVERSATION_READS, guard_store
+
+    conversation_store = guard_store(
+        conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
+    )
+    schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
     if permission_store is not None and auth_provider is None:
         raise ValueError("auth_provider is required when permission_store is provided")
 
@@ -2262,9 +2416,12 @@ def create_app(
     scheduler_settings = resolved_server_config.get("scheduled_task_scheduler")
     if not automations_v2_enabled:
         scheduler_settings = (
-            {"startup_retry_seconds": scheduler_settings["startup_retry_seconds"]}
+            {
+                key: value
+                for key, value in scheduler_settings.items()
+                if key in {"startup_retry_seconds", "host_reconnect_grace_seconds"}
+            }
             if isinstance(scheduler_settings, dict)
-            and "startup_retry_seconds" in scheduler_settings
             else {}
         )
     dispatch_config = (
@@ -2294,7 +2451,7 @@ def create_app(
     # an AccountStore, defeating the whole "accounts is opt-in"
     # framing.
     _bootstrap_result = None  # populated below for the lifespan hook
-    if auth_provider is not None and account_store is not None:
+    if plane != "project" and auth_provider is not None and account_store is not None:
         from omnigent.server.auth import UnifiedAuthProvider
 
         if isinstance(auth_provider, UnifiedAuthProvider) and auth_provider._source == "accounts":
@@ -2400,11 +2557,13 @@ def create_app(
         :param app_inst: The FastAPI app, used to attach
             per-AP state via ``app_inst.state.*``.
         """
-        # Bump AnyIO default thread limiter from 40 → 200; every
-        # ``asyncio.to_thread`` and FastAPI sync route grabs one.
+        # Limit FastAPI sync work independently of asyncio's default executor.
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+
+        if plane != "all":
+            logging.getLogger(__name__).info("Starting server plane: %s", plane)
 
         # Initialise usage telemetry (fire-and-forget; no-op when disabled).
         from omnigent.telemetry import init_client as _init_telemetry
@@ -2418,6 +2577,31 @@ def create_app(
 
         _log_level_name = _os.environ.get("OMNIGENT_LOG_LEVEL", "INFO").upper()
         logging.getLogger("omnigent").setLevel(getattr(logging, _log_level_name, logging.INFO))
+
+        if plane == "project":
+            # This read-only plane shares a database with the process owning workers.
+            metrics_publish_task = asyncio.create_task(
+                publish_server_metrics_periodically(
+                    server_metrics, otel_publisher=server_metrics_otel
+                )
+            )
+            try:
+                with monitor_event_loop():
+                    yield
+            finally:
+                metrics_publish_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await metrics_publish_task
+                if app_inst.state.factory is not None:
+                    await app_inst.state.factory.stop_role_starts()
+                await app_inst.state.role_session_create.aclose()
+                if app_inst.state.factory is not None:
+                    app_inst.state.factory.close()
+                await pull_request_refresher.aclose()
+                await background_title_coordinator.shutdown()
+                await runner_router.aclose()
+                await _mcp_pool.shutdown_all()
+            return
 
         harness_pm = HarnessProcessManager()
         await harness_pm.start()
@@ -2533,6 +2717,25 @@ def create_app(
                 await asyncio.to_thread(deleted_account_spaces.resume)
             except Exception:
                 _logger.exception("Space cleanup of deleted accounts deferred at startup")
+
+        # Beta hooks always join; each event passes its own scoped gate. The retention
+        # loop always starts; each ten-minute tick does nothing unless its gate is open.
+        def factory_background_open() -> bool:
+            return deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
+            )
+
+        if app.state.factory is not None:
+            if plane == "session" and session_events is not None:
+                app.state.factory.start_session_events(session_events)
+            app.state.factory.start_beta_hooks()
+            if factory_inputs is not None:
+                factory_inputs.start_factory_idle_drain(app_inst)
+        app.state.factory_retention_task = (
+            app.state.factory.start_beta_retention(enabled=factory_background_open)
+            if app.state.factory is not None
+            else None
+        )
         # Runner ``runner_last_seen`` is refreshed per-tunnel from each
         # runner tunnel's ping loop (``runner_tunnel._ping_loop``), inside
         # that handler's ``workspace_scope`` — not from a lifespan sweep,
@@ -2548,6 +2751,7 @@ def create_app(
                 FireDeps,
                 build_busy_until,
                 build_on_fire,
+                build_on_missed,
                 build_run_now,
                 build_session_busy,
             )
@@ -2574,6 +2778,7 @@ def create_app(
                 app_state=app_inst.state,
                 project_store=project_store,
                 single_user_owner=RESERVED_USER_LOCAL if auth_provider is not None else None,
+                host_reconnect_grace_s=dispatch_config.host_reconnect_grace_seconds,
             )
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.
@@ -2582,6 +2787,7 @@ def create_app(
                 scheduled_task_scheduler = ScheduledTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=build_on_fire(fire_deps),
+                    on_missed=build_on_missed(fire_deps),
                 )
             else:
                 assert isinstance(scheduled_task_store, ScheduledTaskDispatchStore)
@@ -2597,6 +2803,7 @@ def create_app(
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
+                    fire_stagger=dispatch_hooks.fire_stagger,
                     # Skipping assumes the built-in executor's continued-session delivery.
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
@@ -2681,13 +2888,107 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        # Reads only for forks, so other sessions' inits need no worker thread.
+        unregister_fork_environment_instructions = register_session_instructions_provider(
+            ForkEnvironmentInstructionsProvider(conversation_store)
+        )
+        # Gated per project inside the provider; it reads nothing with the flag off.
+        unregister_factory_instructions = (
+            register_session_instructions_provider(
+                FactoryInstructionsProvider(
+                    app.state.factory, spaces_on=lambda: app.state.spaces_available()
+                )
+            )
+            if app.state.factory is not None
+            else None
+        )
+        # Offered only to Factory sessions; the gateway asks the gate on every call.
+        unregister_factory_tools = (
+            app.state.factory.register_tool_provider(FactoryTools(app.state.factory))
+            if app.state.factory is not None
+            else None
+        )
+        # Recover pending events across replicas, with every scan gated on Factory.
+        factory_notifications = (
+            FactoryNotifications(
+                app.state.factory,
+                deliver_factory_turn,
+                owner_scope=factory_owner_scope,
+                elect_scanner=lambda: (
+                    host_sharded
+                    and deployment_gate_enabled(
+                        lambda: app.state.feature_flags.enabled(Feature.FACTORY_OUTBOX_ELECTION),
+                        "factory_outbox_election",
+                    )
+                ),
+                batch_writes_enabled=lambda: deployment_gate_enabled(
+                    lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+                    "factory_digest_writes",
+                ),
+                # Merge checks read GitHub as the project owner's connected account.
+                github_credential=lambda user_id: github_pr_status.viewer_credential(
+                    app.state, user_id
+                ),
+            )
+            if app.state.factory is not None
+            else None
+        )
+        if factory_notifications is not None:
+            factory_notifications.start(turn_end_enabled=factory_background_open)
+        from omnigent.factory.stuck_tool_calls import StuckToolCallCheck
+        from omnigent.server.routes._sessions.common import running_session_ids
+
+        stuck_tool_calls = (
+            StuckToolCallCheck(
+                app.state.factory,
+                conversation_store,
+                app.state.turn_delivery,
+                owner_scope=factory_owner_scope,
+                running_sessions=running_session_ids,
+            )
+            if (
+                app.state.factory is not None
+                and conversation_store is not None
+                and app.state.factory.may_be_enabled()
+            )
+            else None
+        )
+        if stuck_tool_calls is not None and conversation_store is not None:
+            conversation_store.stuck_tool_call_cleanup_enabled = factory_background_open
+            stuck_tool_calls.start()
+        # Startup is done; uvicorn starts serving once this lifespan yields.
+        froze_startup_heap = _freeze_startup_heap()
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if froze_startup_heap:
+                # Lets a process that outlives this server (tests, embedders) collect it.
+                gc.unfreeze()
+            if stuck_tool_calls is not None:
+                if conversation_store is not None:
+                    conversation_store.stuck_tool_call_cleanup_enabled = None
+                await stuck_tool_calls.stop()
+            if factory_notifications is not None:
+                await factory_notifications.stop()
+            if unregister_factory_instructions is not None:
+                unregister_factory_instructions()
+            unregister_fork_environment_instructions()
+            if unregister_factory_tools is not None:
+                unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
             await pull_request_refresher.aclose()
+            if app.state.factory_retention_task is not None:
+                app.state.factory_retention_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await app.state.factory_retention_task
+            if app.state.factory is not None:
+                await app.state.factory.stop_role_starts()
+            await app.state.role_session_create.aclose()
+            if app.state.factory is not None:
+                await app.state.factory.stop_session_events()
+                app.state.factory.close()
             if scheduler_start_retry is not None:
                 scheduler_start_retry.cancel()
                 with suppress(asyncio.CancelledError):
@@ -2713,6 +3014,8 @@ def create_app(
             )
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
+            if factory_inputs is not None and factory_inputs is not startup_inputs:
+                await factory_inputs.shutdown()
             if host_session_recoverer is not None:
                 await host_session_recoverer.shutdown()
             await background_title_coordinator.shutdown()
@@ -2739,7 +3042,21 @@ def create_app(
         else None
     )
 
-    app = FastAPI(title="Omnigent Server", lifespan=_lifespan)
+    from omnigent.server.agent_session_scope import AgentSessionScope
+
+    agent_scope = AgentSessionScope(
+        conversation_store,
+        permission_store=permission_store,
+        auth_provider=auth_provider,
+    )
+    # This runs on every route that names a session: while Factory is on, an agent can't
+    # reach sessions in another project.
+    app = FastAPI(
+        title="Omnigent Server",
+        lifespan=_lifespan,
+        dependencies=[Depends(agent_scope.dependency())],
+    )
+    app.state.agent_session_scope = agent_scope
     from omnigent.runtime import telemetry
 
     telemetry.instrument_fastapi_app(app)
@@ -2751,6 +3068,10 @@ def create_app(
     app.state.runner_session_initializer = runner_session_initializer
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
+    app.state.host_sharded = host_sharded
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
+    from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
     from omnigent.server.startup_inputs import ManagedStartupInputs
 
     # Only managed creates accept a durable first input, and only managed hosts
@@ -2761,7 +3082,60 @@ def create_app(
         else None
     )
     app.state.startup_inputs = startup_inputs
+    # Factory hands ticket activity to sessions through the same saved inputs; without
+    # managed launches it gets a queue of its own, which only Factory deliveries fill.
+    factory_inputs = (
+        startup_inputs
+        if startup_inputs is not None or project_store is None
+        else ManagedStartupInputs(conversation_store, host_registry)
+    )
+
+    app.state.session_inputs = factory_inputs
+    # Deployments can replace this session-side boundary before workers start.
+    app.state.turn_delivery = (
+        turn_delivery if turn_delivery is not None else InProcessTurnDelivery(app, factory_inputs)
+    )
+
+    async def deliver_factory_turn(
+        session: "Conversation",
+        text: str,
+        *,
+        actor: TurnActor,
+        stable_id: str,
+        automatic: str | None,
+    ) -> bool | None:
+        """Save a Factory turn that acts as *actor*; the tools read their level at each call."""
+        if factory_inputs is None or session.project_id is None:
+            return False
+        if actor.level_cap is not None:
+            # A saved turn records only its user, whose own level the tools then use.
+            _logger.warning("Not delivering a capped Factory turn to session %s", session.id)
+            return False
+        delivery: TurnDelivery = app.state.turn_delivery
+        return await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+                project_id=session.project_id,
+            ),
+        )
+
+    def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
+        """A project owner's account scope, at their account's current generation."""
+        account = (
+            permission_store.get_user(owner_id)
+            if permission_store is not None and owner_id
+            else None
+        )
+        generation = account.account_generation if account is not None else None
+        return account_authority_scope(owner_id, generation)
+
     app.state.permission_store = permission_store
+    app.state.factory_owner_scope = factory_owner_scope
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
     app.state.mcp_gateway_backend = mcp_gateway_backend
@@ -2808,11 +3182,24 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
-    app.state.project_access_provider = (
-        project_access_provider
-        if project_access_provider is not None
-        else DefaultProjectAccessProvider()
+    serve_feature_flags(lambda: app.state.feature_flags)
+    if project_access_provider is None:
+        # Only consulted under the Factory gate, which also needs a project store.
+        project_access_provider = (
+            SqlProjectShareProvider(project_store.storage_location)
+            if project_store is not None
+            else DefaultProjectAccessProvider()
+        )
+    # The one place the sharing mode caps project access, for every caller.
+    app.state.project_access_provider = SharingPolicyProvider(
+        project_access_provider,
+        state=app.state,
+        conversations=conversation_store,
+        # A deployment setting, read on each call so it can be set after create_app.
+        cap_project_levels=lambda: getattr(app.state, "factory_cap_project_levels", True),
     )
+    if project_store is not None:
+        project_store.set_access_provider(app.state.project_access_provider)
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -2871,23 +3258,91 @@ def create_app(
             return False
         return all(proactive_agent_settings_store.read(user_id))
 
-    def factory_enabled_for(_owner_id: str | None) -> bool:
-        """Whether Factory is on for the user *_owner_id*.
-
-        Embedded deployments may turn flags on per user, so call this as that user:
-        in their request, or in their identity scope for background work.
-        *_owner_id* is unused here.
-        """
-        return factory_enabled(app.state.feature_flags)
+    def factory_enabled_for(owner_id: str | None) -> bool:
+        """Resolve the owner's Factory flag without inheriting the caller's identity."""
+        return deployment_gate_enabled(
+            lambda: app.state.feature_flags.enabled_for(Feature.FACTORY, owner_id), "factory"
+        )
 
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
+    # The forwarded cap switch is read with no user, neither a named owner nor the current
+    # request's, so saving, enforcing and clearing a cap all get the same switch answer.
+    # Factory's own opt-in is still checked per owner. A failed read raises: requests are
+    # refused and a clear keeps the cap, since reading it as off would drop a saved cap.
+    app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
+        Feature.FACTORY_FORWARDED_TURN_CAPS, None
+    )
+    # Factory's stores open lazily, only once a gated path asks for them.
+    app.state.factory = (
+        FactoryRuntime(
+            project_store.storage_location,
+            enabled_for=factory_enabled_for,
+            may_be_enabled=lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY),
+            background_enabled=lambda: deployment_gate_enabled(
+                app.state.factory_background_gate, "factory_background_gate"
+            ),
+            access_provider=app.state.project_access_provider,
+            conversation_store=conversation_store,
+            session_owner=partial(session_owner_id, conversation_store, permission_store),
+            register_session_delete_hook=plane != "project",
+            authenticated=auth_provider is not None,
+            project_store=project_store,
+            session_ids=lambda: (
+                getattr(app.state, "factory_session_ids", None) or UUID_SESSION_IDS
+            ),
+            factory_tables_ready=project_store.factory_tables_ready,
+            sql_grants_ready=project_store.sql_grants_ready,
+            ticket_numbers_ready=project_store.ticket_numbers_ready,
+            owner_handoffs_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_OWNER_HANDOFFS),
+                "factory_owner_handoffs",
+            ),
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            artifact_store=artifact_store,
+            file_store=file_store,
+            comment_store=comment_store,
+            beta_ready=lambda: deployment_gate_enabled(
+                app.state.factory_beta_ready, "factory_beta_ready"
+            ),
+        )
+        if project_store is not None
+        else None
+    )
+    if app.state.factory is not None:
+        app.state.factory.configure_slack_managers(app.state)
+    app.state.session_events = (
+        session_events
+        if session_events is not None
+        else InProcessSessionEvents(app.state.factory)
+        if app.state.factory is not None
+        else None
+    )
+    # Saved inputs are delivered with the session access projects confer, as requests are.
+    from omnigent.planes.inprocess import InProcessRoleSessions
+
+    app.state.role_session_create = InProcessRoleSessions(app, conversation_store)
+    app.state.role_sessions = (
+        role_sessions
+        if role_sessions is not None
+        else None
+        if plane == "project"
+        else app.state.role_session_create
+    )
+    queues = (startup_inputs, factory_inputs)
+    for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
+        inputs.session_access = app.state.factory
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
     app.state.spaces_available = lambda: (
         space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
+    )
+    # Off refuses new grants and template links; existing grants keep working.
+    app.state.space_sharing_available = lambda: (
+        app.state.spaces_available() and app.state.feature_flags.enabled(Feature.SPACE_SHARING)
     )
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
@@ -2991,7 +3446,14 @@ def create_app(
         }
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
-            app.state.sandbox_config = sandbox_config
+        if "daytona" in sandbox_config.launchable_providers():
+            sandbox_config = _dc_replace(
+                sandbox_config,
+                daytona_snapshot_reactivation=lambda: app.state.feature_flags.enabled(
+                    Feature.DAYTONA_SNAPSHOT_REACTIVATION
+                ),
+            )
+        app.state.sandbox_config = sandbox_config
     from omnigent.server.host_session_recovery import HostSessionRecoverer
 
     host_session_recoverer = (
@@ -3205,6 +3667,14 @@ def create_app(
     app.state.managed_launches = ManagedLaunchTracker()
     app.state.server_metrics = server_metrics
     app.state.server_metrics_otel = server_metrics_otel
+    from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
+
+    app.add_middleware(
+        PollSingleFlightMiddleware,
+        enabled=lambda: (
+            app.state.feature_flags.enabled(Feature.SERVING_CAPACITY) and single_flight_enabled()
+        ),
+    )
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the
@@ -3300,8 +3770,9 @@ def create_app(
         # ``post_event`` is hit per streamed chunk (the harness echoes its own
         # output back), so a per-call ``start`` row is pure noise — emit only the
         # end row for it (and the handler suppresses even that for transient
-        # types). Every other operation keeps its real-time ``start``.
-        if operation != "post_event":
+        # types). The Space routes in ``_POLLED_ROUTE_TEMPLATES`` skip it too. Every
+        # other operation keeps its real-time ``start``.
+        if operation != "post_event" and audit_route not in _POLLED_ROUTE_TEMPLATES:
             _emit_audit_event(
                 operation,
                 "start",
@@ -3587,6 +4058,25 @@ def create_app(
             content={"error": {"code": ErrorCode.NOT_FOUND, "message": "Not found."}},
         )
 
+    @app.exception_handler(EnvelopeCipherUnavailableError)
+    @app.exception_handler(EnvelopeDecodeError)
+    async def _handle_envelope_error(
+        request: Request, exc: EnvelopeCipherUnavailableError | EnvelopeDecodeError
+    ) -> JSONResponse:
+        unavailable = isinstance(exc, EnvelopeCipherUnavailableError)
+        code = (
+            ErrorCode.STORAGE_UNAVAILABLE if unavailable else ErrorCode.STORED_CONTENT_UNREADABLE
+        )
+        message = (
+            "Stored content is temporarily unavailable."
+            if unavailable
+            else "Stored content could not be read."
+        )
+        response = await _handle_omnigent_error(request, OmnigentError(message, code=code))
+        if unavailable:
+            response.headers["Retry-After"] = "1"
+        return response
+
     @app.exception_handler(StatementError)
     async def _handle_statement_error(
         request: Request,
@@ -3607,6 +4097,8 @@ def create_app(
         :param exc: The SQLAlchemy statement error.
         :returns: 404 for a malformed id, otherwise a 500 JSON response.
         """
+        if isinstance(exc.orig, EnvelopeCipherUnavailableError | EnvelopeDecodeError):
+            return await _handle_envelope_error(request, exc.orig)
         if isinstance(exc.orig, InvalidUuidError):
             # A malformed id is caller-side input (a value no row can ever
             # address), not a human referencing a real-but-gone one.
@@ -3836,6 +4328,7 @@ def create_app(
             sid, SessionLiveness(runner_online=True, host_online=None)
         )
 
+    @shared_read_scope()
     def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
@@ -4278,13 +4771,22 @@ def create_app(
         )
         return ServerInfoResponse.model_validate(
             {
+                "factory_available": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,
                 "needs_setup": needs_setup,
                 "databricks_features": databricks_features,
                 "managed_sandboxes_enabled": managed_sandboxes_enabled,
+                # Implementation support also applies to shared-project grantees.
+                "factory_ticket_events_newest_first": app.state.factory is not None
+                and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
+                "ticket_activity_push": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -4308,6 +4810,7 @@ def create_app(
                 "session_mute": True,
                 "session_create_mute": True,
                 "project_mute": True,
+                "factory_project_runtime_validation": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
                 "sibling_sessions": frontend_features[Feature.SIBLING_SESSIONS.value],
@@ -4324,6 +4827,7 @@ def create_app(
                 "session_claude_sdk_clear": True,
                 "codex_nonblocking_decline": True,
                 "session_rewind": True,
+                "chrome_browser_profile_setup": frontend_features[Feature.CHROME_BROWSER.value],
                 "session_pull_requests": session_pull_requests.open_store(conversation_store)
                 is not None,
                 "scheduled_task_run_pull_requests": session_pull_requests.open_store(
@@ -4336,22 +4840,18 @@ def create_app(
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
                 "spaces": app.state.spaces_available(),
-                "space_sharing": app.state.spaces_available()
+                "space_sharing": app.state.space_sharing_available()
                 and stores_space_grants(permission_store),
                 "space_copy": app.state.spaces_available(),
-                "space_templates": app.state.spaces_available()
-                and stores_space_grants(permission_store),
-                # Share modes, template links and collection defaults (/v1/spaces/templates/
-                # {id}, .../use, /v1/spaces/{id}/share-mode).
-                "space_template_links": app.state.spaces_available()
-                and (
-                    stores_space_grants(permission_store)
-                    or not isinstance(
-                        getattr(app.state, "space_access", None), PermissionStoreSpaceAccess
-                    )
-                ),
+                # Templates are the owner's without sharing, so they need only spaces.
+                "space_templates": app.state.spaces_available(),
+                # Template pages and their use (/v1/spaces/templates/{id}, .../use). Off with
+                # space sharing, so clients offer no template links.
+                "space_template_links": app.state.space_sharing_available(),
+                "space_template_sample_data": app.state.spaces_available(),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
+                "space_drafts": bool(app.state.spaces_available()),
                 # Something can reach the viewer as shared: grants in the permission store, or
                 # a deployment's own access rules.
                 "space_shared_list": app.state.spaces_available()
@@ -4524,8 +5024,8 @@ def create_app(
             background_title_coordinator=background_title_coordinator,
             pull_request_refresher=pull_request_refresher,
             register_startup_dispatch=lambda handler: (
-                setattr(startup_inputs, "dispatch", handler)
-                if startup_inputs is not None
+                setattr(factory_inputs, "dispatch", handler)
+                if factory_inputs is not None
                 else None
             ),
             register_initial_file_upload=lambda handler: setattr(
@@ -4534,6 +5034,20 @@ def create_app(
             register_runner_ingest=lambda handler: setattr(
                 app.state, "runner_event_ingest", handler
             ),
+            register_session_create=lambda handler: setattr(app.state, "session_create", handler),
+            register_session_archive=lambda handler: setattr(
+                app.state, "session_archive", handler
+            ),
+            register_role_session_replace=(
+                lambda handler: setattr(app.state, "role_session_replace", handler)
+            )
+            if plane == "all"
+            else None,
+            register_role_session_stop=(
+                lambda handler: setattr(app.state, "role_session_stop", handler)
+            )
+            if plane == "all"
+            else None,
         ),
         prefix="/v1",
         tags=["sessions"],
@@ -4543,7 +5057,8 @@ def create_app(
 
     app.include_router(
         create_mcp_gateway_router(
-            McpPolicyAdapter(conversation_store, agent_store, auth_provider, permission_store)
+            McpPolicyAdapter(conversation_store, agent_store, auth_provider, permission_store),
+            factory_enabled=app.state.factory is not None and app.state.factory.may_be_enabled(),
         ),
         prefix="/v1",
         tags=["mcp_gateway"],
@@ -4646,6 +5161,30 @@ def create_app(
         prefix="/v1",
         tags=["terminals"],
     )
+    # Always mounted: its routes check the flag on each request, so a live flag provider
+    # can turn them off, and the web can tell "turned off" from "a server without them".
+    app.include_router(
+        create_chrome_browser_setup_router(
+            host_registry=host_registry,
+            conversation_store=conversation_store,
+            host_store=host_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            deployment_profile_setup=chrome_browser_profile_setup or configured_profile_setup(),
+        ),
+        prefix="/v1",
+        tags=["chrome-browser"],
+    )
+    if resolved_feature_flags.enabled(Feature.CHROME_BROWSER):
+        app.include_router(
+            create_chrome_browser_attach_router(
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            ),
+            prefix="/v1",
+            tags=["chrome-browser"],
+        )
     app.include_router(
         create_session_mcp_servers_router(
             conversation_store,
@@ -4825,6 +5364,27 @@ def create_app(
             prefix="/v1",
             tags=["projects"],
         )
+    # Mounted on every server; each Factory route answers 404 while Factory is gated off.
+    factory_module.register(
+        app,
+        FactoryAccess(
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            announce_projects_changed=announce_projects_changed,
+        ),
+    )
+    # Each beta route answers 404 while Factory is off for the caller or the project.
+    if app.state.factory is not None:
+        app.state.factory.mount_beta(app, auth_provider=auth_provider)
+    # Beta retention (the purge and the deleted-project sweep) has no caller to scope a
+    # flag read to, so it asks this zero-argument gate instead. It defaults to the
+    # deployment-wide factory setting; deployments can replace it.
+    app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
+    # Whether beta storage is ready, asked by every beta path on top of the caller's flag
+    # and the project's opt-in. Always, by default; deployments can replace it, for
+    # example while their beta tables roll out.
+    app.state.factory_beta_ready = lambda: True
 
     if user_settings_store is not None:
         app.include_router(
@@ -5310,6 +5870,47 @@ def create_app(
 
     set_relay_host_offline_probe(_relay_turn_held_for_host)
 
+    from omnigent.server.routes._sessions.orchestration import set_relay_input_terminal_hook
+
+    async def finish_forwarded_input(
+        session_id: str, event: Mapping[str, Any], store: ConversationStore, runner_id: str | None
+    ) -> None:
+        from omnigent.server.factory_turn_cap import enabled, terminal_input
+
+        if app.state.factory is None or not app.state.factory.may_be_enabled():
+            return
+        owner = runner_router.runner_owner(runner_id) if runner_router and runner_id else None
+        if enabled(app, owner):
+            from omnigent.server.routes._sessions.helpers import _resolve_harness
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            labels = await asyncio.to_thread(
+                store.get_labels, session_id, (FORWARDED_INPUT_CAP_LABEL,)
+            )
+            if FORWARDED_INPUT_CAP_LABEL not in labels:
+                return
+            conv = await asyncio.to_thread(store.get_conversation, session_id, label_keys=())
+            harness = await asyncio.to_thread(
+                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+            )
+            native_end = event.get("type") in {
+                "input.native_turn_ended",
+                "input.native_turn_candidate",
+            }
+            # Native response completion acknowledges injection, not the real end.
+            if native_end and harness not in {"codex-native", "claude-native"}:
+                return
+            if not native_end and harness not in {
+                "omnigent",
+                "claude-sdk",
+                "codex",
+                "openai-agents",
+            }:
+                return
+            await terminal_input(app, store, session_id, event, owner)
+
+    set_relay_input_terminal_hook(finish_forwarded_input)
+
     async def _on_runner_disconnect(runner_id: str, connection: RunnerSession) -> None:
         """Schedule offline-marking for the turns *this* runner interrupted.
 
@@ -5487,6 +6088,10 @@ def create_app(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
         )
+        from omnigent.server.startup_inputs import session_inputs
+
+        if inputs := session_inputs(app):
+            inputs.runner_changed(app, runner_id)
         # A runner back on this replica is this replica's to reconcile again.
         shutdown_state.clear_runner_handoff(runner_id)
         # Other replicas must see the runner online before the first liveness sweep.
@@ -5676,16 +6281,24 @@ def create_app(
             _logger.exception("Failed to classify child recovery for runner %s", runner_id)
             eager_root_ids.update(idle_root_ids)
 
-        async def recover_root(conv: Conversation, client: httpx.AsyncClient) -> None:
+        async def recover_root(
+            conv: Conversation, client: httpx.AsyncClient, *, refresh_binding: bool = False
+        ) -> None:
             with runner_log_scope(conv.id, runner_id):
                 try:
-                    async with store_slots:
-                        fresh = await asyncio.to_thread(
-                            conversation_store.get_conversation, conv.id
-                        )
-                    if fresh is None or fresh.runner_id != runner_id:
-                        return
-                    conv = fresh
+                    # Runtime initialization still needs its last-moment binding check.
+                    if refresh_binding or (
+                        conv.agent_id is not None
+                        and not conv.archived
+                        and (conv.id in eager_root_ids or needs_eager_recovery(conv))
+                    ):
+                        async with store_slots:
+                            fresh = await asyncio.to_thread(
+                                conversation_store.get_conversation, conv.id
+                            )
+                        if fresh is None or fresh.runner_id != runner_id:
+                            return
+                        conv = fresh
                     runner_session_initializer.require_generation(
                         runner_id, client, connection.generation
                     )
@@ -5808,8 +6421,31 @@ def create_app(
         # A hung initialization delays only its own tree. All tasks are joined and
         # cancelled with this connection; no detached recovery or shared deadline.
         async with asyncio.TaskGroup() as recoveries:
-            for conv, client in roots:
-                recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
+            for batch in batched(roots, _RECONNECT_BINDING_BATCH_SIZE):
+                try:
+                    async with store_slots:
+                        current = await asyncio.to_thread(
+                            conversation_store.get_conversations, [conv.id for conv, _ in batch]
+                        )
+                except Exception:
+                    _logger.exception(
+                        "Failed to refresh recovery bindings for runner %s; "
+                        "reading roots separately",
+                        runner_id,
+                    )
+                    for conv, client in batch:
+                        recoveries.create_task(
+                            recover_root(conv, client, refresh_binding=True),
+                            name=f"recover-root-{conv.id}",
+                        )
+                    continue
+                for snapshot, client in batch:
+                    conv = current.get(snapshot.id)
+                    if conv is None or conv.runner_id != runner_id:
+                        continue
+                    recoveries.create_task(
+                        recover_root(conv, client), name=f"recover-root-{conv.id}"
+                    )
 
     def _mint_managed_runner_token(runner_id: str, ttl_seconds: int) -> str | None:
         assert runner_account_store is not None and auth_provider is not None
@@ -5879,8 +6515,8 @@ def create_app(
 
         async def _on_hosts_changed(_host_id: str, owner: str | None) -> None:
             announce_hosts_changed(owner)
-            if startup_inputs is not None:
-                startup_inputs.host_changed(app, _host_id)
+            if factory_inputs is not None:
+                factory_inputs.host_changed(app, _host_id)
 
         async def _on_host_connected(host_id: str, owner: str | None) -> None:
             await _on_hosts_changed(host_id, owner)
@@ -5903,6 +6539,11 @@ def create_app(
                 on_host_update=_on_hosts_changed,
                 harness_install=app.state.harness_install,
                 sandbox_config=sandbox_config,
+                chrome_profile_setup=(
+                    (chrome_browser_profile_setup or configured_profile_setup())
+                    if resolved_feature_flags.enabled(Feature.CHROME_BROWSER)
+                    else None
+                ),
             ),
             prefix="/v1",
             tags=["hosts"],
@@ -6041,7 +6682,9 @@ def create_app(
         ):
             from omnigent.server.device_grant_store import DeviceGrantStore
 
-            device_grant_store = DeviceGrantStore(permission_store.storage_location)
+            device_grant_store = DeviceGrantStore(
+                permission_store.storage_location, **schema_kwargs
+            )
             auth_provider.set_grant_revocation_check(device_grant_store.is_revoked)
 
         if (
@@ -6087,7 +6730,9 @@ def create_app(
             ):
                 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 
-                oidc_account_store = SqlAlchemyAccountStore(permission_store.storage_location)
+                oidc_account_store = SqlAlchemyAccountStore(
+                    permission_store.storage_location, **schema_kwargs
+                )
 
             app.include_router(
                 create_auth_router(
@@ -6269,12 +6914,57 @@ def create_app(
 
     app.add_middleware(AccountAuthorityMiddleware, auth_provider=auth_provider)
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
+    if app.state.factory is not None:
+        app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.
         # Only wired when a base path is configured: a root deployment pays
         # no per-request cost.
         app.add_middleware(BasePathMiddleware, base_path=resolved_base_path)
+
+    app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
+
+    if plane != "all":
+        from omnigent.planes.routes import PROJECT_SERVED_NOW, SHARED_ROUTES, route_identity
+
+        app.state.project_served_routes = tuple(
+            route for route in app.routes if route_identity(route) in PROJECT_SERVED_NOW
+        )
+        # Retain the existing endpoints and dependencies; only their ownership changes.
+        # FastAPI GET routes do not implicitly add HEAD, so match GET exactly.
+        project_route = "/v1/projects/{project_id}/factory"
+        app.router.routes[:] = [
+            route
+            for route in app.routes
+            if (
+                (
+                    route_identity(route) in PROJECT_SERVED_NOW
+                    or route_identity(route) in SHARED_ROUTES
+                )
+                if plane == "project"
+                else not (
+                    getattr(route, "path", None) == project_route
+                    and getattr(route, "methods", None) == {"GET"}
+                )
+            )
+        ]
+
+    if plane == "session":
+
+        async def project_plane_only() -> None:
+            raise StarletteHTTPException(status_code=404, detail="Not Found")
+
+        # Keep this ahead of PUT and the optional SPA fallback on the same path.
+        app.router.routes.insert(
+            0,
+            APIRoute(
+                "/v1/projects/{project_id}/factory",
+                project_plane_only,
+                methods=["GET"],
+                include_in_schema=False,
+            ),
+        )
 
     install_stream_event_schemas(app)
     register_component_models(app, SESSION_CREATE_BODY_MODELS)
@@ -6310,7 +7000,7 @@ class _SPAStaticFiles(StaticFiles):
         if index_file.is_file():
             html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
             self._index_html = html.encode("utf-8")
-            self._index_etag = f'"{hashlib.md5(self._index_html).hexdigest()}"'
+            self._index_etag = f'"{hashlib.sha256(self._index_html).hexdigest()}"'
 
     def _shell_response(self, scope: Scope) -> Response:
         """Serve the rebased HTML shell from memory, honoring ``If-None-Match``."""

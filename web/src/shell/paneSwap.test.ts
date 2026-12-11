@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import type { TerminalLayout, TerminalSplitState } from "@/lib/paneSplitLayout";
@@ -29,10 +30,10 @@ function memoryTarget(initial: TerminalSplitState | undefined): SplitTarget & {
 
 describe("paneSwapLabel", () => {
   it("names each direction as the panes' shared table does", () => {
-    expect(paneSwapLabel("left")).toBe("Swap with Pane Left");
-    expect(paneSwapLabel("right")).toBe("Swap with Pane Right");
-    expect(paneSwapLabel("up")).toBe("Swap with Pane Above");
-    expect(paneSwapLabel("down")).toBe("Swap with Pane Below");
+    expect(paneSwapLabel("left")).toBe("Swap with pane left");
+    expect(paneSwapLabel("right")).toBe("Swap with pane right");
+    expect(paneSwapLabel("up")).toBe("Swap with pane above");
+    expect(paneSwapLabel("down")).toBe("Swap with pane below");
   });
 });
 

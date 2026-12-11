@@ -109,7 +109,7 @@ export function setStateChainState(key: string, next: StateChainState): void {
 }
 
 // A close or reopen GitHub may have made holds the PR's merge, auto-merge and queue changes
-// too, until Check Again's fresh read clears its notice.
+// too, until Check again's fresh read clears its notice.
 registerUnconfirmedStateChanges(function* unknownStateChains() {
   for (const [key, state] of chains) {
     if (state.notice?.outcome.kind !== "unknown") continue;
@@ -186,13 +186,13 @@ export function stateNoticeActionLabel(
   const closing = notice.operation === "pull_request_close";
   switch (action) {
     case "retry":
-      return palette ? (closing ? "Try Closing Again" : "Try Reopening Again") : "Try Again";
+      return palette ? (closing ? "Try closing again" : "Try reopening again") : "Try again";
     case "check":
-      return palette ? "Check Pull Request Again" : "Check Again";
+      return palette ? "Check pull request again" : "Check again";
     case "open":
-      return palette ? "Open Pull Request on GitHub" : "Open on GitHub";
+      return palette ? "Open pull request on GitHub" : "Open on GitHub";
     case "dismiss":
-      return palette ? (closing ? "Dismiss Close Notice" : "Dismiss Reopen Notice") : "Dismiss";
+      return palette ? (closing ? "Dismiss close notice" : "Dismiss reopen notice") : "Dismiss";
   }
 }
 

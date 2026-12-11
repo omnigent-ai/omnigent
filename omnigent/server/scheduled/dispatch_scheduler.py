@@ -21,12 +21,14 @@ from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, Scheduled
 from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.schedule import (
+    fire_offset_seconds,
     host_ownership_key,
     is_queued_trigger_key,
     is_trigger_automation,
     manual_trigger_key,
     next_scheduled_time,
     occurrence_host_id,
+    retry_attempt,
     scheduled_trigger_key,
     timer_interval,
 )
@@ -406,10 +408,13 @@ ReconcileStartup = Callable[[ScheduledTaskRun], Awaitable[RecoveryResult | None]
 OwnedHosts = Callable[[Sequence[str]], Awaitable[Collection[str]]]
 # Acts as the task's owner for the calls one startup or recovery makes.
 FireIdentity = Callable[[ScheduledTask], AbstractAsyncContextManager[object]]
-# Checked at the start of each poll and before Run now starts a run here.
+# Checked at the start of each poll; raising counts as off.
 DispatchEnabled = Callable[[], bool]
 # Read before each wait between polls.
 PollInterval = Callable[[], float]
+# Read at each poll: the seconds past its scheduled time over which a task's fire is
+# spread; 0 or less claims every due occurrence at the first poll.
+FireStagger = Callable[[], float]
 # Given the current time, when a trigger automation's busy session should next be checked,
 # skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
 BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
@@ -425,6 +430,7 @@ TRIGGER_POLL_SECONDS = 2 * 60
 class FireIdentityRevoked(Exception):
     """Raised by a ``fire_identity`` when the owner can no longer be acted for.
 
+    Retrying can't fix it, so the startup fails and an active task is paused.
     Other errors are treated as temporary: a startup fails with
     ``owner_identity_unavailable``, and recovery checks the run again later.
     """
@@ -455,6 +461,7 @@ class ScheduledTaskDispatchHooks:
     fire_identity: FireIdentity | None = None
     dispatch_enabled: DispatchEnabled = _always_enabled
     poll_interval: PollInterval | None = None
+    fire_stagger: FireStagger | None = None
 
     def __post_init__(self) -> None:
         if (self.on_fire is None) != (self.on_expired is None):
@@ -481,6 +488,7 @@ class PersistentTaskScheduler:
         owned_hosts: OwnedHosts = _owns_every_host,
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
+        fire_stagger: FireStagger | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
         now: Callable[[], float] = time.time,
@@ -508,6 +516,7 @@ class PersistentTaskScheduler:
         self._owned_hosts = owned_hosts
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
+        self._fire_stagger = fire_stagger
         self._busy_until = busy_until
         self._session_busy = session_busy
         self._now = now
@@ -521,6 +530,10 @@ class PersistentTaskScheduler:
         self._recovery: asyncio.Task[None] | None = None
         self._startups: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._last_observed_due: LRUCache[tuple[int, str], int] = LRUCache(maxsize=4096)
+        # (occurrence, window, claimable at) of occurrences waiting out their stagger offset.
+        self._stagger_deferred: LRUCache[tuple[int, str], tuple[int, float, int]] = LRUCache(
+            maxsize=4096
+        )
         self._poll_lock = asyncio.Lock()
         self._stopped = False
         self._initialization_cursor: TaskCursor | None = None
@@ -592,12 +605,15 @@ class PersistentTaskScheduler:
         return delay
 
     def _dispatching(self) -> bool:
-        """Whether polls may read and start work; a failing check keeps dispatch on."""
+        """Whether polls may read and start work; a failing check turns dispatch off."""
         try:
             return bool(self._dispatch_enabled())
         except Exception:
-            _logger.exception("Could not check whether dispatch is enabled; dispatching anyway")
-            return True
+            _logger.exception(
+                "Could not check whether dispatch is enabled; skipping this poll",
+                extra=debug_event("scheduled_task_operation_failed", operation="dispatch_check"),
+            )
+            return False
 
     async def poll_once(self) -> None:
         """Serialize due-task polling and start recovery in the background if idle."""
@@ -618,14 +634,16 @@ class PersistentTaskScheduler:
             await self._claim_due()
             await self._claim_pending()
 
-    async def run_now(self, task: ScheduledTask) -> ScheduledTaskRun | None:
+    async def run_now(
+        self, task: ScheduledTask, *, authorized_session_id: str | None = None
+    ) -> ScheduledTaskRun | None:
         """Record a Run now request for the host's owner to start on its next poll.
 
         Starting it inside the request would tie the startup to the request's
         context, which request cancellation tears down when the response ends.
         Returns the recorded run, or None if the task was deleted.
         """
-        trigger_key = manual_trigger_key()
+        trigger_key = manual_trigger_key(authorized_session_id)
         host_id = occurrence_host_id(task, trigger_key)
         with workspace_scope(task.workspace_id):
             return await asyncio.to_thread(
@@ -659,6 +677,10 @@ class PersistentTaskScheduler:
             self._pending_cursor = (run.workspace_id, run.id)
             try:
                 if host_ownership_key(run.workspace_id, run.host_id) not in owned:
+                    continue
+                # A retry is saved up to a second after it's due: an ordinary one after the run
+                # it retries, a deferred one after its backoff. So it starts once due, not early.
+                if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
                     continue
                 waits, queued_task = False, None
                 if is_queued_trigger_key(run.trigger_key):
@@ -1063,8 +1085,68 @@ class PersistentTaskScheduler:
             lambda done: _log_safely(lambda: _log_late_recovery_failure(run, done))
         )
 
+    def _fire_stagger_seconds(self) -> float:
+        """Return the live fire-stagger window, or 0 if there is none or it is unusable."""
+        if self._fire_stagger is None:
+            return 0
+        try:
+            window = float(self._fire_stagger())
+        except Exception:
+            _logger.exception("Could not read the fire stagger; claiming without one")
+            return 0
+        return window if math.isfinite(window) and window > 0 else 0
+
+    @staticmethod
+    def _staggered(task: ScheduledTask) -> bool:
+        """Whether a task's starts are staggered: only a scheduled automation's are.
+
+        A reminder or session timer was asked for at one moment, and a trigger
+        automation's next check is a poll the scheduler sets itself, so none of
+        them is aligned to a shared minute.
+        """
+        return task.kind == "automation" and not is_trigger_automation(task)
+
+    @staticmethod
+    def _stagger_ready_at(
+        task: ScheduledTask, *, next_run: int | None, stagger_seconds: float
+    ) -> int:
+        """When a due occurrence may be claimed: its time plus a deterministic stagger offset.
+
+        Only a task ``_staggered`` accepts is delayed. The window is clamped to
+        half the gap to the following occurrence, so a short-interval task is
+        never staggered past its next run. The offset moves only the claim,
+        never the occurrence's recorded time.
+        """
+        assert task.next_run_at is not None
+        if stagger_seconds <= 0 or not PersistentTaskScheduler._staggered(task):
+            return task.next_run_at
+        window = stagger_seconds
+        if next_run is not None:
+            window = min(window, (next_run - task.next_run_at) // 2)
+        return task.next_run_at + fire_offset_seconds(task.id, window)
+
+    def _deferred_by_stagger(
+        self, task: ScheduledTask, *, now: int, stagger_seconds: float
+    ) -> bool:
+        """Whether an earlier poll already found this occurrence's stagger offset still ahead.
+
+        A deferred occurrence stays due for its whole window, so this keeps later
+        polls from validating it, checking its ownership and searching its
+        schedule again before it can be claimed. An edit can make the task one
+        that is never staggered without moving its occurrence, so the task as it
+        is read now decides, not the deferral remembered for it.
+        """
+        deferred = self._stagger_deferred.get((task.workspace_id, task.id))
+        return (
+            deferred is not None
+            and deferred[:2] == (task.next_run_at, stagger_seconds)
+            and now < deferred[2]
+            and self._staggered(task)
+        )
+
     async def _claim_due(self) -> None:
         cutoff = int(self._now())
+        stagger_seconds = self._fire_stagger_seconds()
         cursor: DispatchCursor | None = None
         while not self._stopped and len(self._startups) < self._max_startups:
             tasks = await asyncio.to_thread(
@@ -1100,6 +1182,8 @@ class PersistentTaskScheduler:
                             schedule_anchor=task.created_at,
                         ),
                     )
+                if self._deferred_by_stagger(task, now=cutoff, stagger_seconds=stagger_seconds):
+                    continue
                 try:
                     if await self._validate_schedule(task):
                         host_id = occurrence_host_id(task, scheduled_trigger_key(task.next_run_at))
@@ -1120,6 +1204,20 @@ class PersistentTaskScheduler:
                 assert task.next_run_at is not None
                 try:
                     now = int(self._now())
+                    next_run = await self._next_occurrence(task, now)
+                    if self._stopped:
+                        return
+                    ready_at = self._stagger_ready_at(
+                        task, next_run=next_run, stagger_seconds=stagger_seconds
+                    )
+                    if now < ready_at:
+                        # Its stagger offset has not elapsed; a later poll claims it.
+                        self._stagger_deferred[(task.workspace_id, task.id)] = (
+                            task.next_run_at,
+                            stagger_seconds,
+                            ready_at,
+                        )
+                        continue
                     _log_event(
                         _logger.info,
                         "Attempting occurrence %s of task %s",
@@ -1134,9 +1232,6 @@ class PersistentTaskScheduler:
                             target=task.execution_target,
                         ),
                     )
-                    next_run = await self._next_occurrence(task, now)
-                    if self._stopped:
-                        return
                     # A skip only defers a poll, so the last occurrence of a schedule that ends
                     # is always sent.
                     if next_run is not None and await self._skip_busy_occurrence(

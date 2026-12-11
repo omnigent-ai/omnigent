@@ -40,6 +40,7 @@ from omnigent.inner.executor import (
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -50,6 +51,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
 )
+from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
     INPUT_FIELDS,
@@ -331,6 +333,11 @@ class ExecutorAdapter(HarnessApp):
             )
         if getattr(executor, "_policy_evaluator", None) is None:
             executor._policy_evaluator = self._stable_policy_evaluator  # type: ignore[attr-defined]
+        # The claude-sdk executor reports retries it waits out inside the harness.
+        if (
+            hasattr(executor, "_tool_retry_notifier") and executor._tool_retry_notifier is None  # type: ignore[attr-defined]
+        ):
+            executor._tool_retry_notifier = self._stable_tool_retry_notifier  # type: ignore[attr-defined]
         self._current_ctx = ctx
         self._current_agent = request.model
         # Clear per-turn state so stale entries from an errored prior turn don't bleed through.
@@ -1167,6 +1174,36 @@ class ExecutorAdapter(HarnessApp):
         # Dismissing a question is an answer, not a cancel: the turn continues.
         return "The user dismissed the question without answering."
 
+    def _stable_tool_retry_notifier(
+        self,
+        tool_name: str,
+        attempt: int,
+        max_attempts: int,
+        delay_seconds: float,
+        code: str,
+        message: str,
+    ) -> None:
+        """Stable bridge that shows a harness-internal tool retry as ``response.retry``.
+
+        Reads ``_current_ctx`` at call time; a retry with no active turn is not shown.
+        """
+        ctx = self._current_ctx
+        if ctx is None:
+            return
+        from omnigent.server.schemas import RetryErrorDetail, RetryEvent
+
+        ctx.emit(
+            RetryEvent(
+                type="response.retry",
+                source="tool",
+                tool_name=tool_name,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                delay_seconds=delay_seconds,
+                error=RetryErrorDetail(code=code, message=message),
+            )
+        )
+
     async def _stable_policy_evaluator(
         self,
         phase: str,
@@ -1271,6 +1308,7 @@ class ExecutorAdapter(HarnessApp):
     def _translate_event(self, event: ExecutorEvent, ctx: TurnContext) -> None:
         """Translate one inner ExecutorEvent into Omnigent SSE events via ``ctx.emit``."""
         if isinstance(event, ExecutorWait):
+            ctx._input_held = True
             if ctx._hold_idle_watchdog is not None:
                 ctx._hold_idle_watchdog()
         elif isinstance(event, TextChunk):
@@ -1431,6 +1469,15 @@ class ExecutorAdapter(HarnessApp):
                     summary=event.summary,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
+                )
+            )
+        elif isinstance(event, ModelOptionsReported):
+            from omnigent.server.schemas import HarnessModelOptionsEvent, NativeModelOption
+
+            ctx.emit(
+                HarnessModelOptionsEvent(
+                    type="harness.model_options",
+                    models=[NativeModelOption.model_validate(row) for row in event.models],
                 )
             )
         elif isinstance(event, SubAgentStarted):
@@ -1961,7 +2008,8 @@ def _normalize_message_content(
         return content
 
     has_multimodal = any(
-        isinstance(block, dict) and block.get("type") in _MULTIMODAL_BLOCK_TYPES
+        isinstance(block, dict)
+        and block.get("type") in {*_MULTIMODAL_BLOCK_TYPES, FRAMEWORK_NOTICE_BLOCK_TYPE}
         for block in content
     )
     if has_multimodal:

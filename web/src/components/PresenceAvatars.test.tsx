@@ -3,7 +3,7 @@ import type * as IdentityModule from "@/lib/identity";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { PresenceAvatars } from "./PresenceAvatars";
+import { AvatarStack, PresenceAvatars } from "./PresenceAvatars";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useChatStore } from "@/store/chatStore";
 
@@ -87,5 +87,19 @@ describe("PresenceAvatars", () => {
     expect(screen.getByTestId("presence-overflow").textContent).toBe("+2");
     expect(screen.getByTestId("presence-avatar-c@example.com")).toBeTruthy();
     expect(screen.queryByTestId("presence-avatar-d@example.com")).toBeNull();
+  });
+
+  it("caps the overflow chip at 99+", () => {
+    const item = { id: "a", name: "A", avatar: <span data-slot="avatar" /> };
+    const stack = (more: number) => (
+      <TooltipProvider>
+        <AvatarStack items={[item]} more={more} overflowTestId="more" />
+      </TooltipProvider>
+    );
+    const { rerender } = render(stack(99));
+    expect(screen.getByTestId("more").textContent).toBe("+99");
+    rerender(stack(100));
+    // The chip never grows past three characters.
+    expect(screen.getByTestId("more").textContent).toBe("99+");
   });
 });

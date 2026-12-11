@@ -18,10 +18,14 @@
 
 import { withBasePath } from "./basePath";
 import { withRoutingKey } from "./host";
+import { observeServerResponse } from "./serverRestart";
 
 // Standalone accounts endpoints skip the embed transport, so they add the routing key here.
 function accountsFetch(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(withBasePath(path), withRoutingKey(init, { hostless: true }));
+  return observeServerResponse(
+    () => fetch(withBasePath(path), withRoutingKey(init, { hostless: true })),
+    init?.signal,
+  );
 }
 
 /** Body of POST /auth/login. */

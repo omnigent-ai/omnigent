@@ -51,21 +51,21 @@ def test_go_to_file_opens_a_match_from_every_entry_point_and_lists_it_next_time(
     _open_app(page, sidebar, "Files")
     expect(sidebar.get_by_role("treeitem", name="README.md")).to_be_visible(timeout=30_000)
     header_button = sidebar.get_by_test_id("files-page-tree-header").get_by_role(
-        "button", name="Go to File in Workspace…"
+        "button", name="Go to file in workspace…"
     )
     expect(header_button).not_to_have_attribute("aria-disabled", "true", timeout=30_000)
     header_button.hover()
-    expect(page.get_by_role("tooltip")).to_contain_text("Go to File in Workspace…")
+    expect(page.get_by_role("tooltip")).to_contain_text("Go to file in workspace…")
     header_button.click()
     expect(query).to_be_focused()
     expect(query).to_have_value("")
     query.press("Escape")
     expect(query).to_be_hidden()
 
-    # Hidden, the page offers Go to file, which opens the finder on its query.
-    sidebar.get_by_role("button", name="Hide Files Tree").click()
+    # With room beside the tree, the page offers Go to file, which opens the finder on its query.
+    page.get_by_role("button", name="Full screen", exact=True).click()
     expect(sidebar.get_by_text("Open a file")).to_be_visible()
-    button = sidebar.get_by_role("button", name=re.compile(r"^Go to file"))
+    button = sidebar.get_by_role("button", name=re.compile(r"^Go to file(?! in workspace)"))
     expect(button).to_be_enabled(timeout=30_000)
     button.click()
     expect(query).to_be_focused()
@@ -96,8 +96,8 @@ def test_go_to_file_opens_a_match_from_every_entry_point_and_lists_it_next_time(
     page.keyboard.press("ControlOrMeta+k")
     palette = page.get_by_test_id("command-palette-input")
     expect(palette).to_be_focused(timeout=10_000)
-    palette.fill("Go to File in Workspace")
-    page.get_by_role("option", name=re.compile("Go to File in Workspace")).click()
+    palette.fill("Go to file in workspace")
+    page.get_by_role("option", name=re.compile("Go to file in workspace")).click()
     expect(palette).to_have_count(0)
     expect(query).to_be_focused()
     query.fill("gizmo")
@@ -121,6 +121,10 @@ def test_text_search_finds_a_line_opens_it_there_and_hands_off_to_the_search_pag
     page.keyboard.press(_go_to_file_chord(page))
     files_query = page.get_by_role("combobox", name="Go to a file")
     expect(files_query).to_be_focused(timeout=15_000)
+    # The finder searches this session's files only: no tab for other sessions.
+    expect(page.get_by_role("tablist", name="Find files or text").get_by_role("tab")).to_have_text(
+        [re.compile("^Files"), re.compile("^Text")]
+    )
     files_query.fill("space")
     expect(page.get_by_role("option", name=re.compile(r"space\.py"))).to_be_visible(timeout=15_000)
     page.get_by_role("tab", name=re.compile("Text")).click()

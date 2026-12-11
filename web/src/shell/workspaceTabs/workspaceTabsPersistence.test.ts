@@ -34,6 +34,15 @@ const state: WorkspaceTabsSessionState = {
       openedBy: "user",
     },
     { id: "k", place: { kind: "tasks" }, openedBy: "user" },
+    // A list the person asked for stays the list after a reload, even with one PR.
+    { id: "l", place: { kind: "pulls", chosen: true }, openedBy: "user" },
+    {
+      id: "s",
+      place: { kind: "space", id: "board" },
+      binding: { kind: "space", id: "board" },
+      openedBy: "restore",
+    },
+    { id: "n", place: { kind: "space" }, binding: { kind: "space" }, openedBy: "user" },
   ],
   selectedTabId: "a",
   timeline: [
@@ -71,6 +80,19 @@ describe("workspace tab storage", () => {
     };
     expect(saveWorkspaceTabsSession("s1", withRoots)).toBe("saved");
     expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state: withRoots });
+  });
+
+  it("restores every Files tab as a Files tab", () => {
+    const second = { id: "f2", place: { kind: "files", path: "b.ts" }, role: "files" } as const;
+    const withTwo: WorkspaceTabsSessionState = {
+      ...state,
+      tabs: [...state.tabs, { ...second, openedBy: "user" }],
+    };
+    expect(saveWorkspaceTabsSession("s1", withTwo)).toBe("saved");
+    const restored = readWorkspaceTabsSession("s1");
+    expect(restored.status).toBe("saved");
+    const tabs = restored.status === "saved" ? restored.state.tabs : [];
+    expect(tabs.filter((tab) => "role" in tab && tab.role === "files")).toHaveLength(2);
   });
 
   it("restores the Workspace settings a strip took, and drops a malformed record", () => {
@@ -251,6 +273,41 @@ describe("workspace tab storage", () => {
     if (read.status !== "saved") throw new Error(read.status);
     expect(read.state.timeline.map((visit) => visit.tabId)).toEqual(["f", "k"]);
     expect(read.state.timeline[read.state.cursor]?.tabId).toBe("f");
+  });
+
+  it("drops a space tab that isn't bound to its own space", () => {
+    const saved = (tab: Record<string, unknown>) =>
+      window.localStorage.setItem(
+        WORKSPACE_TABS_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          sessions: [
+            {
+              id: "s1",
+              tabs: [{ id: "f", place: { kind: "files" }, role: "files", openedBy: "user" }, tab],
+              selectedTabId: "f",
+              timeline: [],
+              cursor: -1,
+              closed: [],
+            },
+          ],
+        }),
+      );
+    const tabIds = () => {
+      const read = readWorkspaceTabsSession("s1");
+      return read.status === "saved" ? read.state.tabs.map((tab) => tab.id) : [];
+    };
+    saved({ id: "x", place: { kind: "space", id: "board" }, openedBy: "user" });
+    expect(tabIds()).toEqual(["f"]);
+    saved({
+      id: "x",
+      place: { kind: "space", id: "board" },
+      binding: { kind: "space", id: "other" },
+      openedBy: "user",
+    });
+    expect(tabIds()).toEqual(["f"]);
+    saved({ id: "x", place: { kind: "files" }, binding: { kind: "space" }, openedBy: "user" });
+    expect(tabIds()).toEqual(["f"]);
   });
 
   it("keeps the most recently saved sessions", () => {

@@ -1,7 +1,7 @@
 // The Pull Requests list's filters beside its search: a Filter button opening the shared
 // "Add filter…" menu, and its filters as chips after the state tabs. Each field the list can
 // filter by is a submenu of the values its rows hold, with counts; Exclude Label leaves labels
-// out, and Exclude Repository is the owner's lasting hide.
+// out, and Exclude repository is the owner's lasting hide.
 
 import { forwardRef, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import {
@@ -127,7 +127,7 @@ function categoryOf(menu: FilterFieldMenu): FilterMenuCategory {
   };
 }
 
-/** Exclude Repository: what's hidden first, checked, then what the rows name. */
+/** Exclude repository: what's hidden first, checked, then what the rows name. */
 function exclusionCategory(
   exclusion: RepositoryExclusion,
   choices: readonly RepositoryChoice[],
@@ -135,7 +135,7 @@ function exclusionCategory(
   const hidden = new Set(exclusion.hidden);
   return {
     id: EXCLUDE_REPOSITORY_CATEGORY,
-    label: "Exclude Repository",
+    label: "Exclude repository",
     icon: <EyeOffIcon aria-hidden />,
     emptyLabel: "No repositories listed yet",
     options: [
@@ -161,7 +161,7 @@ function exclusionCategory(
 
 /**
  * The menu's categories: each field the list filters by, Exclude Label beside Label, then the
- * owner's Exclude Repository where it keeps one.
+ * owner's Exclude repository where it keeps one.
  */
 export function filterMenuCategories({
   menus,
@@ -171,7 +171,7 @@ export function filterMenuCategories({
   /** The fields' submenus; none where the list filters by none. */
   menus: readonly FilterFieldMenu[];
   exclusion: RepositoryExclusion | undefined;
-  /** The rows' repositories, as Exclude Repository keys them. */
+  /** The rows' repositories, as Exclude repository keys them. */
   repositoryChoices: readonly RepositoryChoice[];
 }): FilterMenuCategory[] {
   return [
@@ -189,8 +189,8 @@ const FilterTrigger = forwardRef<
     <button
       ref={ref}
       type="button"
-      aria-label="Add Filter"
-      title="Add Filter (F)"
+      aria-label="Add filter"
+      title="Add filter (F)"
       className={`pr-list-display-trigger${active ? " modified" : ""}${className ? ` ${className}` : ""}`}
       {...props}
     >
@@ -257,7 +257,7 @@ export function PullRequestListFilterChips({
   onOperatorChange: (chip: FilterChipModel, operator: string) => void;
   onRemove: (chip: FilterChipModel) => void;
   exclusion: RepositoryExclusion | undefined;
-  /** Exclude Repository's values, which its chip changes in place. */
+  /** Exclude repository's values, which its chip changes in place. */
   exclusionCategory: FilterMenuCategory | undefined;
   onToggle: FilterMenuToggle;
   excludedMenuOpen: boolean;
@@ -301,7 +301,7 @@ export function PullRequestListFilterChips({
             category={category}
             onToggle={(_category, key) => onToggleChip(model, key)}
             onRemove={() => onRemove(model)}
-            removeLabel={`Remove ${field.label} Filter`}
+            removeLabel={`Remove ${field.label} filter`}
           />
         );
       })}
@@ -314,7 +314,7 @@ export function PullRequestListFilterChips({
           category={excluded}
           onToggle={onToggle}
           onRemove={exclusion.clear}
-          removeLabel="Show All Hidden Repositories"
+          removeLabel="Show all hidden repositories"
           open={excludedMenuOpen}
           onOpenChange={onExcludedMenuOpenChange}
         />

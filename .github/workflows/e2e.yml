@@ -156,6 +156,26 @@ jobs:
           parallelism: ${{ github.event.inputs.parallelism || vars.E2E_PARALLELISM || '3' }}
           nightly_full: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
+  two-process:
+    name: E2E two-process server
+    needs: setup
+    if: needs.setup.outputs.e2e == 'true' && github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version-file: ".python-version"
+      - name: Install uv
+        uses: ./.github/actions/setup-uv
+      - name: Install project and test dependencies
+        run: uv sync --locked --extra all --group test
+      - name: Exercise the existing end-to-end fixture with two planes
+        run: uv run pytest tests/e2e/test_agents_sdk_basic.py --two-process-server --reruns 0 --timeout=180 -q
+
   harness-e2e:
     # Journeys for native harnesses whose CLI the sharded lane does not install.
     # Each matrix entry installs one pinned CLI and runs its e2e files against
@@ -229,6 +249,7 @@ jobs:
 
       - name: Upload logs on failure
         if: ${{ failure() || cancelled() }}
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: e2e-harness-logs-${{ github.run_id }}-${{ matrix.harness }}

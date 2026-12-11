@@ -211,7 +211,9 @@ def derive_progress(
     ids = _attributed(value, delivery, next_delivered_at, sessions)
     states = [sessions[session_id] for session_id in ids]
     workers = [state for state in states if state.id != space.id]
-    if any(state.pending_inputs > 0 and _busy(state, now) for state in states):
+    # A question still open in a session of the action is for the person to answer, whatever
+    # status the session reports: one whose runner stopped reporting still holds it.
+    if any(state.pending_inputs > 0 for state in states):
         return ActionProgress("needs_input", None, tuple(ids))
     if any(_busy(state, now) for state in workers):
         return ActionProgress("running", None, tuple(ids))

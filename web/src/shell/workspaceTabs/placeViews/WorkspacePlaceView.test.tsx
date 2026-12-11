@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState, type ComponentProps } from "react";
+import { useContext, useState, type ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 import { isMacPlatform } from "@/lib/hotkeys";
 import type { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import type * as ReviewLayout from "@/components/diff-review/reviewLayout";
@@ -18,6 +19,7 @@ import {
 } from "@/shell/fileTree/revealActiveFile";
 import { showTreeRoot } from "@/shell/fileTree/treeRoot";
 import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
+import type * as SessionPullRequestsModule from "@/hooks/useSessionPullRequests";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
@@ -32,6 +34,8 @@ const captured = vi.hoisted(() => ({
   list: null as ComponentProps<typeof PullRequestPanel> | null,
   page: null as ComponentProps<typeof PullRequestPageBody> | null,
   review: null as ComponentProps<typeof ChangesReview> | null,
+  /** Whose filters the review remembers, as the review reads it. */
+  filterMemoryScope: undefined as string | null | undefined,
 }));
 
 // Unmeasured counts as wide; a test sets a width to see the narrow page's popover tree.
@@ -72,6 +76,28 @@ vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
 // Pull Requests v2: off unless a test turns it on.
 const pullRequestsV2 = vi.hoisted(() => ({ on: false }));
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestsV2.on }));
+// The session's PRs as the server lists them: each read answers `urls`, or waits while unset.
+const sessionPrs = vi.hoisted(() => ({
+  urls: undefined as string[] | undefined,
+  synced: true,
+  reads: 0,
+  answer: null as ((urls: string[]) => void) | null,
+}));
+vi.mock("@/hooks/useSessionPullRequests", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionPullRequestsModule>()),
+  storesSessionPullRequests: () => true,
+  fetchSessionPullRequests: () => {
+    sessionPrs.reads += 1;
+    const toList = (urls: string[]) => ({
+      prs: urls.map((url) => ({ url })),
+      synced: sessionPrs.synced,
+    });
+    if (sessionPrs.urls) return Promise.resolve(toList(sessionPrs.urls));
+    return new Promise((resolve) => {
+      sessionPrs.answer = (urls) => resolve(toList(urls));
+    });
+  },
+}));
 const newPage = vi.hoisted(() => ({ props: null as Record<string, unknown> | null, loads: 0 }));
 // The factory runs when the page's module is first imported, which `loads` counts.
 vi.mock("./PullRequestPlaceView", () => {
@@ -98,6 +124,7 @@ vi.mock("@/pullRequestPage/PullRequestPageBody", () => ({
 vi.mock("@/shell/ChangesReview", () => ({
   ChangesReview: (props: ComponentProps<typeof ChangesReview>) => {
     captured.review = props;
+    captured.filterMemoryScope = useContext(ReviewFilterMemoryScope);
     return <div data-testid="changes-review" />;
   },
 }));
@@ -142,6 +169,8 @@ function renderView(
   const onNavigate = vi.fn();
   const onOpen = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // Whether the tab shows, which `rerender` can change.
+  const shown = { active };
   // The settings follow each change, as the sidebar's preferences do.
   function View() {
     const [sort, setSort] = useState<FileSettings["sort"]>(files.sort ?? "recent");
@@ -149,9 +178,10 @@ function renderView(
     return (
       <WorkspacePlaceView
         conversationId="conv_1"
+        tabId="tab_1"
         place={place}
         filesTab={filesTab}
-        active={active}
+        active={shown.active}
         onNavigate={onNavigate}
         onOpen={onOpen}
         onCommentOnFile={onCommentOnFile}
@@ -175,14 +205,19 @@ function renderView(
       />
     );
   }
-  render(
+  const tree = () => (
     <QueryClientProvider client={client}>
       <TooltipProvider>
         <View />
       </TooltipProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { onNavigate, onOpen, fileSettings };
+  const rendered = render(tree());
+  const rerender = (next: { active?: boolean } = {}) => {
+    if (next.active !== undefined) shown.active = next.active;
+    rendered.rerender(tree());
+  };
+  return { onNavigate, onOpen, fileSettings, client, rerender };
 }
 
 const toggleCommands = () =>
@@ -202,6 +237,10 @@ beforeEach(() => {
   pageRoute.value = null;
   pageRoute.asked = 0;
   pullRequestsV2.on = false;
+  sessionPrs.urls = undefined;
+  sessionPrs.reads = 0;
+  sessionPrs.synced = true;
+  sessionPrs.answer = null;
   newPage.props = null;
   window.localStorage.clear();
   for (const key of Object.keys(captured) as (keyof typeof captured)[]) captured[key] = null;
@@ -227,18 +266,22 @@ describe("Files tab", () => {
     expect(captured.tree?.activePath).toBeUndefined();
   });
 
-  it("opens tree clicks in this tab and ⌘-clicks in a new one", () => {
+  it("opens tree clicks in this tab, by its id, and ⌘-clicks in a new one", () => {
     const { onOpen } = renderView({ kind: "files" });
     captured.tree!.onFileSelect("src/a.ts");
     captured.tree!.onFileSelect("src/b.ts", { newTab: true });
     expect(onOpen.mock.calls).toEqual([
-      [{ place: { kind: "files", path: "src/a.ts" } }, { opener: "user", origin: "files-tree" }],
+      [
+        { place: { kind: "files", path: "src/a.ts" }, tab: "tab_1" },
+        { opener: "user", origin: "files-tree" },
+      ],
       [{ place: { kind: "files", path: "src/b.ts" } }, { opener: "user", disposition: "new" }],
     ]);
   });
 
-  it("gives a file tab the same tree, whose picks step that tab", () => {
+  it("gives a file tab the same tree, whose picks step that tab", async () => {
     const { onNavigate, onOpen } = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
     expect(captured.tree?.activePath).toBe("b.ts");
     captured.tree!.onFileSelect("src/a.ts");
     expect(onNavigate).toHaveBeenCalledWith(
@@ -322,7 +365,7 @@ describe("Files tab", () => {
   it("hides and shows the tree from the viewer's toolbar, and remembers it on this device", async () => {
     renderView({ kind: "files", path: "a.ts" });
     const toggle = within(screen.getByTestId("file-viewer")).getByRole("button", {
-      name: "Hide Files Tree",
+      name: "Hide Files tree",
     });
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     await userEvent.click(toggle);
@@ -330,20 +373,50 @@ describe("Files tab", () => {
     cleanup();
     renderView({ kind: "files", path: "a.ts" });
     expect(screen.queryByTestId("file-tree")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Show Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
     expect(screen.getByTestId("file-tree")).toBeInTheDocument();
   });
 
-  it("keeps the toggle when no file is open", async () => {
-    renderView({ kind: "files" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
+  it("opens a file tab without the tree, and remembers its choice apart from the Files tab", async () => {
+    // The Files tab docks its tree; a file opened on its own, e.g. by the agent, shows alone.
+    renderView({ kind: "files", path: "a.ts" }, { filesTab: false });
     expect(screen.queryByTestId("file-tree")).toBeNull();
-    expect(screen.getByText("Open a file")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+    cleanup();
+    renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
+    cleanup();
+    // Hiding it in a file tab leaves the Files tab's tree where it was.
+    renderView({ kind: "files", path: "a.ts" });
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
   });
 
-  it("keeps Reveal Active File in ⌘K while the tree is hidden, and shows the tree for it", async () => {
+  it("always shows the tree with no file open, with no toggle in the toolbar or ⌘K", () => {
+    // Hidden beside a file on this device; with no file it shows anyway.
+    window.localStorage.setItem("omnigent:files-tree-visible", "false");
+    renderView({ kind: "files" });
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+    expect(screen.getByText("Open a file")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(Show|Hide) Files tree$/ })).toBeNull();
+    expect(toggleCommands().filter((command) => command.availability?.available)).toEqual([]);
+    pressToggleChord();
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+  });
+
+  it("is only the tree on a narrow page with no file open", () => {
+    pageWidth.value = 400;
+    renderView({ kind: "files" });
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Workspace files" })).toBeNull();
+    expect(screen.queryByText("Open a file")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Go to file/ })).toBeNull();
+  });
+
+  it("keeps Reveal active file in ⌘K while the tree is hidden, and shows the tree for it", async () => {
     renderView({ kind: "files", path: "a.ts" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
     const reveal = registeredPaletteCommands().find(
       (command) => command.label === REVEAL_ACTIVE_FILE_PALETTE_LABEL,
     );
@@ -362,7 +435,7 @@ describe("Files tab", () => {
 
   it("shows a hidden tree when a breadcrumb roots it at a folder", async () => {
     renderView({ kind: "files", path: "src/a.ts" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
     act(() => showTreeRoot("conv_1", "/workspace/src"));
     expect(screen.getByTestId("file-tree")).toBeInTheDocument();
     rememberBrowseLocation("conv_1", null);
@@ -371,10 +444,10 @@ describe("Files tab", () => {
   it("hides and shows the tree from ⌘K and ⇧⌘E, with the toolbar's wording", () => {
     renderView({ kind: "files", path: "a.ts" });
     expect(toggleCommands()).toHaveLength(1);
-    expect(toggleCommands()[0]).toMatchObject({ label: "Hide Files Tree", movesFocus: true });
+    expect(toggleCommands()[0]).toMatchObject({ label: "Hide Files tree", movesFocus: true });
     act(() => toggleCommands()[0]!.run());
     expect(screen.queryByTestId("file-tree")).toBeNull();
-    expect(toggleCommands()[0]).toMatchObject({ label: "Show Files Tree" });
+    expect(toggleCommands()[0]).toMatchObject({ label: "Show Files tree" });
 
     // The chord works from an editor holding the keyboard too.
     const editor = document.createElement("textarea");
@@ -390,8 +463,8 @@ describe("Files tab", () => {
     renderView({ kind: "files", path: "b.ts" });
     expect(toggleCommands().filter((command) => command.availability?.available)).toHaveLength(1);
     pressToggleChord();
-    expect(screen.getAllByRole("button", { name: "Show Files Tree" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "Hide Files Tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Show Files tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Hide Files tree" })).toHaveLength(1);
   });
 
   it("keeps the tree's options in the tree's own header, not the toolbar", () => {
@@ -416,14 +489,14 @@ describe("Files tab", () => {
 
   it("leaves the options to ⌘K while the tree is hidden", async () => {
     renderView({ kind: "files", path: "a.ts" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
     expect(registeredPaletteCommands().some((row) => row.id === "files-tree-hidden")).toBe(true);
   });
 
   it("leaves the options to ⌘K on a narrow page, whose tree opens as a popover", async () => {
     pageWidth.value = 400;
     renderView({ kind: "files", path: "a.ts" });
-    await userEvent.click(screen.getByRole("button", { name: "Show Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
     expect(screen.getByRole("dialog", { name: "Workspace files" })).toBeInTheDocument();
     expect(registeredPaletteCommands().some((row) => row.id === "files-tree-hidden")).toBe(true);
   });
@@ -439,15 +512,15 @@ describe("Files tab", () => {
     );
     // The current order isn't offered again.
     expect(listed.map((row) => row.label)).toEqual([
-      "Sort Files Tree by Filename",
-      "Sort Files Tree by Size",
-      "Sort Files Tree by Type",
-      "Hide Hidden Files",
-      "Show Git-Ignored Files",
+      "Sort Files tree by filename",
+      "Sort Files tree by size",
+      "Sort Files tree by type",
+      "Hide hidden files",
+      "Show git-ignored files",
     ]);
-    act(() => listed.find((row) => row.label === "Sort Files Tree by Type")!.run());
+    act(() => listed.find((row) => row.label === "Sort Files tree by type")!.run());
     expect(fileSettings.onSortChange).toHaveBeenCalledWith("type");
-    act(() => listed.find((row) => row.label === "Hide Hidden Files")!.run());
+    act(() => listed.find((row) => row.label === "Hide hidden files")!.run());
     expect(fileSettings.onShowHiddenChange).toHaveBeenCalledWith(false);
     // The rows follow: the new order isn't offered, and hidden files can be shown again.
     expect(
@@ -455,11 +528,11 @@ describe("Files tab", () => {
         .filter((row) => row.id.startsWith("files-tree-") && row.availability?.available !== false)
         .map((row) => row.label),
     ).toEqual([
-      "Sort Files Tree by Filename",
-      "Sort Files Tree by Last edited",
-      "Sort Files Tree by Size",
-      "Show Hidden Files",
-      "Show Git-Ignored Files",
+      "Sort Files tree by filename",
+      "Sort Files tree by last edited",
+      "Sort Files tree by size",
+      "Show hidden files",
+      "Show git-ignored files",
     ]);
   });
 
@@ -471,7 +544,7 @@ describe("Files tab", () => {
     expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).toBe("true");
 
     const hide = registeredPaletteCommands().find((row) => row.id === "files-tree-ignored")!;
-    expect(hide.label).toBe("Hide Git-Ignored Files");
+    expect(hide.label).toBe("Hide git-ignored files");
     act(() => hide.run());
     expect(captured.tree!.showIgnored).toBe(false);
     expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).not.toBe("true");
@@ -489,8 +562,8 @@ describe("Files tab", () => {
     renderView({ kind: "files", path: "b.ts" }, { keyboardTarget: true });
     expect(toggleCommands().filter((command) => command.availability?.available)).toHaveLength(1);
     pressToggleChord();
-    expect(screen.getAllByRole("button", { name: "Show Files Tree" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "Hide Files Tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Show Files tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Hide Files tree" })).toHaveLength(1);
   });
 });
 
@@ -503,6 +576,8 @@ describe("which pull request page a tab shows", () => {
 
   beforeEach(() => {
     pullRequestsV2.on = true;
+    // No PRs yet, so the list shows as the list.
+    sessionPrs.urls = [];
   });
 
   it.each([
@@ -558,6 +633,96 @@ describe("which pull request page a tab shows", () => {
   });
 });
 
+describe("the Pull Requests app with the session's only pull request", () => {
+  const ONLY = "https://github.com/acme/app/pull/7";
+  // Still the app, so opening the app again finds this tab.
+  const opened = { kind: "pull", url: ONLY, view: "summary", list: true, app: true };
+
+  beforeEach(() => {
+    pullRequestsV2.on = true;
+  });
+
+  it.each([
+    ["the classic panel, without a route", null],
+    ["the new page, where the route serves it", { route: "server", key: "server:conv_1" } as const],
+  ])("opens its details in place, as the classic panel does, in %s", async (_label, route) => {
+    pageRoute.value = route;
+    sessionPrs.urls = [ONLY];
+    const { onNavigate } = renderView({ kind: "pulls" });
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    // The list never showed before the move.
+    expect(screen.queryByTestId("pull-request-list")).toBeNull();
+  });
+
+  it("holds the list until the session's PRs answer, then shows it for two", async () => {
+    const { onNavigate } = renderView({ kind: "pulls" });
+    await waitFor(() => expect(sessionPrs.answer).not.toBeNull());
+    expect(screen.queryByTestId("pull-request-list")).toBeNull();
+    act(() => sessionPrs.answer!([ONLY, PR]));
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("decides once: a list that showed none stays the list when a PR is linked later", async () => {
+    sessionPrs.urls = [];
+    const { onNavigate, rerender, client } = renderView({ kind: "pulls" });
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    const settle = () =>
+      act(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 50);
+          }),
+      );
+    sessionPrs.urls = [ONLY];
+    await act(() => client.invalidateQueries());
+    rerender();
+    await settle();
+    expect(onNavigate).not.toHaveBeenCalled();
+    // Another tab or a folded sidebar, then back: still the same visit, still the list.
+    rerender({ active: false });
+    rerender({ active: true });
+    await settle();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+  });
+
+  it("decides in a background tab only once it shows", async () => {
+    sessionPrs.urls = [ONLY];
+    const { onNavigate, rerender } = renderView({ kind: "pulls" }, { active: false });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(sessionPrs.reads).toBe(0);
+    rerender({ active: true });
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
+  });
+
+  it("keeps the list while the server's list isn't imported in full", async () => {
+    sessionPrs.urls = [ONLY];
+    sessionPrs.synced = false;
+    const { onNavigate } = renderView({ kind: "pulls" });
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("keeps a list the person asked for, without reading the session's PRs", () => {
+    sessionPrs.urls = [ONLY];
+    const { onNavigate } = renderView({ kind: "pulls", chosen: true });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(sessionPrs.reads).toBe(0);
+  });
+
+  it("keeps the list with Pull Requests v2 off, without reading the session's PRs", () => {
+    pullRequestsV2.on = false;
+    sessionPrs.urls = [ONLY];
+    const { onNavigate } = renderView({ kind: "pulls" });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(sessionPrs.reads).toBe(0);
+  });
+});
+
 describe("pull request tab", () => {
   it("shows the session's pull requests in upstream's panel", () => {
     renderView({ kind: "pulls" }, { active: false });
@@ -602,7 +767,7 @@ describe("pull request tab", () => {
     const { onNavigate, onOpen } = renderView({ kind: "pull", url: PR, view: "summary" });
     captured.page!.onShowAllPullRequests();
     expect(onOpen).toHaveBeenCalledWith(
-      { place: { kind: "pulls" } },
+      { place: { kind: "pulls", chosen: true } },
       { opener: "user", disposition: "focus" },
     );
     expect(onNavigate).not.toHaveBeenCalled();
@@ -709,5 +874,18 @@ describe("Changes tab", () => {
     renderView({ kind: "changes" }, { onCommentOnFile });
     await screen.findByTestId("changes-review");
     expect(captured.review?.onCommentOnFile).toBe(onCommentOnFile);
+  });
+});
+
+describe("review filter memory", () => {
+  it("keeps each tab's review filters apart with Pull Requests v2, and none without it", async () => {
+    renderView({ kind: "changes" });
+    await screen.findByTestId("changes-review");
+    expect(captured.filterMemoryScope).toBeNull();
+    cleanup();
+    captured.filterMemoryScope = undefined;
+    pullRequestsV2.on = true;
+    renderView({ kind: "changes" });
+    await waitFor(() => expect(captured.filterMemoryScope).toBe("conv_1\u0000tab_1"));
   });
 });

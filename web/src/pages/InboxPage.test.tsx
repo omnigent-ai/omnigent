@@ -16,10 +16,11 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { InboxPage } from "./InboxPage";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import type * as approvalCard from "@/components/blocks/ApprovalCard";
 import type * as InboxPaletteCommandsModule from "./inboxPaletteCommands";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -55,13 +56,14 @@ import {
   seedReadState,
 } from "@/hooks/useUnseenConversations";
 import { getSeenCommentIds } from "@/hooks/useSeenComments";
+import { RESUME_INTERRUPTED_RUN_PROMPT } from "@/lib/inbox";
 
 // Keep real controls for native delivery and directory grants.
 vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
   const actual = await importActual<typeof approvalCard>();
   return {
     ApprovalCard: (props: ComponentProps<typeof actual.ApprovalCard>) => {
-      if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion)
+      if (props.nativeDelivery || props.permissionDirectories || props.askUserQuestion || props.cwd)
         return <actual.ApprovalCard {...props} />;
       const { elicitationId, message, status, allowAutoMode, onSubmit, requester } = props;
       return (
@@ -283,6 +285,28 @@ beforeEach(() => {
   vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
 });
 
+it("refreshes suggestions when the Inbox page opens", async () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = ["proactive-inbox", "server", "viewer", ["unread", "read"]];
+  queryClient.setQueryData(key, { data: [] });
+  const fetchItems = vi.fn().mockResolvedValue({ data: [{ id: "new" }] });
+  const observer = new QueryObserver(queryClient, {
+    queryKey: key,
+    queryFn: fetchItems,
+    staleTime: Infinity,
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    expect(fetchItems).not.toHaveBeenCalled();
+    renderPage(queryClient);
+    await waitFor(() => expect(fetchItems).toHaveBeenCalledOnce());
+    expect(queryClient.getQueryData(key)).toEqual({ data: [{ id: "new" }] });
+  } finally {
+    unsubscribe();
+    queryClient.clear();
+  }
+});
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -415,9 +439,22 @@ describe("InboxPage approval items", () => {
     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
     expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument();
     // The collapsed row previews the same gating message with its bold tool
-    // name, not the raw `**Bash**` markers.
+    // name, not the raw `**Bash**` markers, and keeps preview and time in its accessible name.
     expect(within(toggle).getByText("Bash", { selector: "strong" })).toBeInTheDocument();
     expect(toggle.textContent).not.toContain("**");
+    expect(toggle).toHaveAccessibleName(expect.stringContaining("wants to call Bash"));
+    const timeText = toggle.querySelector(".min-w-8")?.textContent ?? "";
+    expect(timeText).not.toBe("");
+    expect(toggle).toHaveAccessibleName(expect.stringContaining(timeText));
+  });
+
+  it("does not point the filter tabs at panels that are not rendered", async () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([]));
+    renderPage();
+
+    const tabs = await screen.findAllByRole("tab");
+    expect(tabs.length).toBeGreaterThan(1);
+    for (const tab of tabs) expect(tab).not.toHaveAttribute("aria-controls");
   });
 
   it("keeps a question card's answers when its row is collapsed and reopened", async () => {
@@ -461,6 +498,29 @@ describe("InboxPage approval items", () => {
     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
     expect(toggle.textContent).toContain(message);
     expect(toggle.querySelector("strong")).toBeNull();
+  });
+
+  it("names the Bash command in the collapsed row instead of only the tool", async () => {
+    // WHY: a collapsed row must say what would run; "wants to call Bash" alone does not.
+    const row = conversation({ id: "sess_1" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("eli_1", "Claude wants to call **Bash**", {
+          content_preview: 'Bash({"command": "git push origin release\\n# later"})',
+          cwd: "/work/project",
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-item");
+    expect(within(item).getByTestId("approval-card-cwd")).toHaveTextContent("/work/project");
+    const toggle = within(item).getByRole("button", { name: /My Session/ });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
+    expect(toggle.textContent).toContain("Bash · git push origin release");
+    expect(toggle.textContent).not.toContain("wants to call");
   });
 
   it("submits an approve verdict via approve() and flips the card to responded", async () => {
@@ -630,6 +690,95 @@ describe("InboxPage approval items", () => {
     );
   });
 
+  it("shows a session's new prompt, not the one it answered before, when its count comes back", async () => {
+    // WHY: a prompt answered elsewhere drops its row to zero, and the session's next prompt brings
+    // the count back to one with the same `updated_at`. That repeats the snapshot query key, and
+    // the query still holds the answered prompt. Inside the app's stale time it is served as-is.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const page = (count: number) => {
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([conversation({ id: "sess_1", pending_elicitations_count: count })]),
+      );
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataProvider>
+            <MemoryRouter>
+              <InboxPage />
+            </MemoryRouter>
+          </SidebarDataProvider>
+        </QueryClientProvider>
+      );
+    };
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const { rerender } = render(page(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
+    );
+
+    // Answered elsewhere: the row drops out of the Inbox.
+    rerender(page(0));
+    await waitFor(() => expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument());
+
+    // The session asks again, with the same `updated_at`.
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    rerender(page(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
+    );
+    expect(screen.getByTestId("approval-card")).not.toHaveTextContent("Which format?");
+  });
+
+  it("refetches a re-asked prompt when only the pending revision changes", async () => {
+    // WHY: the count and `updated_at` stay the same across the re-ask (a count of one before and
+    // after an answer inside one stream tick). Only the pending revision tells the Inbox to read
+    // the snapshot again, so the new prompt replaces the answered one.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const page = (revision: number) => {
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([
+          conversation({
+            id: "sess_1",
+            pending_elicitations_count: 1,
+            pending_elicitations_revision: revision,
+          }),
+        ]),
+      );
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SidebarDataProvider>
+            <MemoryRouter>
+              <InboxPage />
+            </MemoryRouter>
+          </SidebarDataProvider>
+        </QueryClientProvider>
+      );
+    };
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q1", "Which format?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const { rerender } = render(page(10));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Which format?"),
+    );
+
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_q2", "Ship it behind a flag?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    rerender(page(11));
+    await waitFor(() =>
+      expect(screen.getByTestId("approval-card")).toHaveTextContent("Ship it behind a flag?"),
+    );
+    expect(screen.getByTestId("approval-card")).not.toHaveTextContent("Which format?");
+  });
+
   it("routes the verdict to the child session when the prompt is mirrored", async () => {
     // WHY: a mirrored child prompt carries target_session_id; the resolve POST
     // must target that session, not the row it surfaced under.
@@ -696,7 +845,7 @@ describe("InboxPage comments and errors", () => {
     expect(within(item).getByRole("img", { name: "Unread" })).toBeInTheDocument();
     expect(screen.getByText("1 comment")).toBeInTheDocument();
 
-    fireEvent.click(within(item).getByRole("button", { name: /Comment: My Session/ }));
+    fireEvent.click(within(item).getByRole("button", { name: /Comment.*My Session/ }));
     expect(item).toHaveAttribute("data-expanded", "true");
     expect(within(item).getByText("src/app.ts")).toBeInTheDocument();
     expect(within(item).getByText("Please reconsider this line.")).toBeInTheDocument();
@@ -1740,6 +1889,196 @@ it("recovers a native request after an empty snapshot without reloading", async 
   }
 });
 
+describe("interrupted runs", () => {
+  // The in-memory dismissal store outlives a test, so each test uses its own session.
+  function interruptedConversation(id: string, overrides: Partial<Conversation> = {}) {
+    return conversation({
+      id,
+      title: "Migrate tables",
+      status: "idle",
+      pending_elicitations_count: 0,
+      permission_level: null,
+      labels: { "omnigent.run_interrupted_at": "1700000200" },
+      ...overrides,
+    });
+  }
+
+  it("asks to resume a run a host disconnect interrupted, in place of its unread card", async () => {
+    const row = unreadConversation({
+      ...interruptedConversation("sess_interrupted_shown"),
+      updated_at: 1_700_000_100,
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+    expect(within(item).getByText("Run interrupted")).toBeInTheDocument();
+    expect(screen.getByText("1 interrupted run")).toBeInTheDocument();
+    // The newest interruption opens expanded, with Resume one click away.
+    expect(item).toHaveAttribute("data-expanded", "true");
+    expect(within(item).getByText(/host disconnected while the agent was working/)).toBeVisible();
+    expect(within(item).getByRole("link", { name: /Open session/ })).toHaveAttribute(
+      "href",
+      "/c/sess_interrupted_shown",
+    );
+    expect(within(item).getByRole("button", { name: "Resume" })).toBeEnabled();
+    selectTab("Awaiting response");
+    expect(screen.queryByTestId("inbox-interrupted")).toBeNull();
+  });
+
+  it("opens the interrupted card on the Unread tab, which hides a waiting approval", async () => {
+    const approvalRow = conversation({ id: "sess_interrupted_tab_approval", title: "Deploy" });
+    const row = interruptedConversation("sess_interrupted_unread_tab");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([approvalRow, row]),
+    );
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [rawElicitation("eli_1", "Approve this?")],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    expect(await screen.findByText("Approve this?")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-interrupted")).toHaveAttribute("data-expanded", "false");
+    selectTab("Unread");
+    expect(screen.getByTestId("inbox-interrupted")).toHaveAttribute("data-expanded", "true");
+  });
+
+  it("leaves out sub-agents, running sessions, and sessions without an interruption", () => {
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([
+        interruptedConversation("sess_interrupted_child", { parent_session_id: "sess_parent" }),
+        interruptedConversation("sess_interrupted_running", { status: "running" }),
+        interruptedConversation("sess_interrupted_cleared", {
+          labels: { "omnigent.run_interrupted_at": "" },
+        }),
+      ]),
+    );
+    renderPage();
+    expect(screen.queryByTestId("inbox-interrupted")).toBeNull();
+    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
+  });
+
+  it("resumes the run with the recovery prompt and drops the card", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const row = interruptedConversation("sess_interrupted_resume");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    expect(sessionsApi.postEvent).toHaveBeenCalledWith(
+      "sess_interrupted_resume",
+      {
+        type: "message",
+        data: {
+          role: "user",
+          content: [{ type: "input_text", text: RESUME_INTERRUPTED_RUN_PROMPT }],
+          stable_id: expect.any(String),
+        },
+      },
+      { holdWhenHostOffline: true },
+    );
+    expect(toasts).toContain("Resumed Migrate tables");
+  });
+
+  it("keeps the card and explains when the host is still offline, retrying under the same id", async () => {
+    const row = interruptedConversation("sess_interrupted_offline", { host_online: false });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
+      new sessionsApi.ApiError("The host is offline.", 503, sessionsApi.HOST_OFFLINE_CODE),
+    );
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(within(item).getByText(/The host is still offline/)).toBeInTheDocument();
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    expect(await within(item).findByRole("alert")).toHaveTextContent(
+      "The host for this session is still offline, so the run can’t resume yet.",
+    );
+    expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
+
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
+    expect(second![1]).toEqual(first![1]);
+  });
+
+  it("reports a policy-denied resume, and drops that failure once a new interruption arrives", async () => {
+    const row = interruptedConversation("sess_interrupted_denied");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockResolvedValueOnce({ queued: false, denied: true });
+    const { rerenderPage } = renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+    expect(await within(item).findByRole("alert")).toHaveTextContent(
+      "A policy blocked this message.",
+    );
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([{ ...row, labels: { "omnigent.run_interrupted_at": "1700000900" } }]),
+    );
+    rerenderPage();
+    const later = await screen.findByTestId("inbox-interrupted");
+    expect(within(later).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(later).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    // The new interruption's Resume is a new message, not a retry of the denied one.
+    const [denied, fresh] = vi.mocked(sessionsApi.postEvent).mock.calls;
+    expect(fresh![1].data).not.toEqual(denied![1].data);
+  });
+
+  it("dismisses one interruption, and shows a later one again", async () => {
+    const row = interruptedConversation("sess_interrupted_dismiss");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    const { rerenderPage } = renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: /Dismiss/ }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+    expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
+
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([
+        {
+          ...row,
+          labels: { "omnigent.run_interrupted_at": "1700000900" },
+          updated_at: 1_700_000_900,
+        },
+      ]),
+    );
+    rerenderPage();
+    expect(await screen.findByTestId("inbox-interrupted")).toBeInTheDocument();
+  });
+
+  it("dismisses interruptions with Mark all as read", async () => {
+    const row = interruptedConversation("sess_interrupted_mark_all");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(screen.getByRole("button", { name: /Mark all as read/ }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-interrupted")).toBeNull());
+  });
+
+  it("offers no Resume on a session shared read-only", async () => {
+    const row = interruptedConversation("sess_interrupted_viewer", { permission_level: 1 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    expect(within(item).queryByRole("button", { name: "Resume" })).toBeNull();
+    expect(within(item).getByRole("link", { name: /Open session/ })).toBeInTheDocument();
+  });
+});
+
 describe("automation failures", () => {
   it.each([false, true])(
     "renders and dismisses failures with task details enabled=%s",
@@ -1761,7 +2100,7 @@ describe("automation failures", () => {
         }),
       );
       renderPage(undefined, taskDetailsEnabled);
-      fireEvent.click(screen.getByRole("button", { name: "Automation failed: Daily report" }));
+      fireEvent.click(screen.getByRole("button", { name: /Automation failed.*Daily report/ }));
       expect(screen.getByText("Host · The host was offline.")).toBeInTheDocument();
       expect(screen.getByRole("link", { name: /Open automation/ })).toHaveAttribute(
         "href",
@@ -1853,7 +2192,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
 
     expect(update).toHaveBeenCalledWith("sug_1", { status: "read" });
@@ -1872,7 +2211,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
 
     const source = screen.getByRole("region", { name: "Source" });
@@ -1886,7 +2225,7 @@ describe("agent suggestions", () => {
     selectTab("Omni Advisor");
 
     expect(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     ).toBeInTheDocument();
     expect(vi.mocked(proactiveInboxHook.useProactiveInbox).mock.lastCall?.[1]).toEqual([
       "unread",
@@ -1911,9 +2250,9 @@ describe("agent suggestions", () => {
     renderPage();
 
     expect(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Suggested follow-up: Check the deploy" }));
+    fireEvent.click(screen.getByRole("button", { name: /Suggested follow-up.*Check the deploy/ }));
     const origin = screen.getByTestId("inbox-suggestion-origin");
     expect(within(origin).getByRole("link", { name: "its session" })).toHaveAttribute(
       "href",
@@ -1923,7 +2262,7 @@ describe("agent suggestions", () => {
     selectTab("Omni Advisor");
     expect(screen.queryByRole("button", { name: /Check the deploy/ })).toBeNull();
     expect(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     ).toBeInTheDocument();
   });
 
@@ -1933,7 +2272,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     expect(screen.queryByRole("tab", { name: "Omni Advisor" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Suggested follow-up: Ramp up the flag" }));
+    fireEvent.click(screen.getByRole("button", { name: /Suggested follow-up.*Ramp up the flag/ }));
     expect(screen.getByTestId("inbox-suggestion-origin")).toHaveTextContent("Posted from");
   });
 
@@ -1950,7 +2289,7 @@ describe("agent suggestions", () => {
     stub({ items: [suggestion()], unreadCount: 1 });
     renderPage();
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     expect(screen.getByRole("region", { name: "Source" })).toBeInTheDocument();
 
@@ -1972,7 +2311,7 @@ describe("agent suggestions", () => {
     expect(vi.mocked(proactiveInboxHook.useProactiveInbox).mock.lastCall?.[1]).toEqual(["unread"]);
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     // The hook drops the read item from the unread-only list.
     stub({ items: [], unreadCount: 0, update });
@@ -1984,7 +2323,7 @@ describe("agent suggestions", () => {
 
     // Collapsing lets it go while the unread-only list is still reloading.
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
   });
@@ -2054,7 +2393,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Check metrics" }));
 
@@ -2074,7 +2413,7 @@ describe("agent suggestions", () => {
     const page = renderPage();
     // Expanding marks it read; the Unread list no longer lists it, so the pin shows it.
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     stub({ items: [], unreadCount: 0, update });
     page.rerenderPage();
@@ -2107,7 +2446,7 @@ describe("agent suggestions", () => {
     stub({ items: [suggestion()], unreadCount: 1, update });
     const page = renderPage();
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
       button: 0,
@@ -2127,7 +2466,7 @@ describe("agent suggestions", () => {
     renderPage();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Omni Advisor · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
     );
     fireEvent.pointerDown(screen.getByRole("button", { name: /Dismiss/ }), {
       button: 0,

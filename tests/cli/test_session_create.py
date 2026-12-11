@@ -20,6 +20,7 @@ from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 _BASE = "http://localhost:6767"
 _LOCAL_HOST = "host_local"
 _SESSION = "conv_worker"
+_BAN_DETAIL = "Execution is temporarily disabled by an administrator."
 
 
 @dataclass
@@ -187,6 +188,30 @@ def test_a_project_without_a_saved_workspace_works_in_the_current_directory(
     assert body["project_id"] == "proj_1"
 
 
+@pytest.mark.parametrize(
+    ("response", "exit_code"),
+    [
+        (httpx.Response(403, json={"detail": _BAN_DETAIL}), 77),
+        (httpx.Response(429, headers={"retry-after": "120"}, json={}), 75),
+    ],
+    ids=["banned", "rate-limited-past-budget"],
+)
+def test_a_rejected_project_read_keeps_the_rejection(
+    server: _FakeServer, response: httpx.Response, exit_code: int
+) -> None:
+    """A ban, or a limit too long to wait out, on the project read ends the create."""
+    from omnigent.server_rejection import ServerRejectionError
+
+    server.router.get(f"{_BASE}/v1/projects/proj_1").mock(return_value=response)
+    create = server.create()
+
+    result = _invoke(["--agent", "codex", "--project-id", "proj_1"], standalone_mode=False)
+
+    assert isinstance(result.exception, ServerRejectionError), result.output
+    assert result.exception.rejection.exit_code == exit_code
+    assert not create.called
+
+
 def test_another_host_takes_the_workspace_as_given(
     server: _FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -248,6 +273,7 @@ def test_a_refused_create_reports_the_server_reason_and_sends_nothing(
         (202, {"queued": False, "denied": True}, "a policy denied its message"),
         (202, {"queued": False}, "did not queue its message"),
         (409, {"error": {"message": "Session is archived"}}, "Session is archived"),
+        (403, {"detail": _BAN_DETAIL}, _BAN_DETAIL),
     ],
 )
 def test_a_session_whose_task_was_not_queued_is_still_named(

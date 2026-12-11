@@ -389,13 +389,22 @@ class ScheduledTaskStore(ABC):
         revalidate before retrying.
 
         ``guard`` is called with the task as locked for this update, before any
-        change. Whatever it raises aborts the update with nothing saved. It runs
-        while the task row is locked, so it should do bounded work.
+        change. Whatever it raises aborts the update with nothing saved, except what
+        a pause's separate writes below skipped. It runs while the task row is
+        locked, so it should do bounded work.
 
         Pausing the task, or setting ``max_retries`` below the attempt of a retry
         that is waiting to start, records that retry as ``skipped`` in the same write.
         Pausing also skips an occurrence queued behind the task's previous run, and
-        so does changing ``overlap_mode`` from ``queue`` to ``skip``.
+        so does changing ``overlap_mode`` from ``queue`` to ``skip``. Pausing an
+        unpaused task also skips all its waiting Run now requests by the time it
+        commits; later ones still start. With more than a bounded page waiting, the
+        pause is retried after separate writes skip them a page at a time. Each of
+        those writes checks ``guard``, ``expected_schedule`` and the accounts too,
+        so a rejected pause usually skips nothing, but one rejected after some of
+        them committed keeps their skips. A pause that keeps finding new requests
+        raises a ``CONFLICT`` :class:`OmnigentError` without pausing, also keeping
+        those skips; pausing again carries on.
 
         Returns ``None`` if the task does not exist.
 
@@ -449,7 +458,13 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
-    def delete(self, scheduled_task_id: str) -> bool:
+    def delete(
+        self,
+        scheduled_task_id: str,
+        *,
+        guard: Callable[[ScheduledTask], None] | None = None,
+        drain_history: bool = True,
+    ) -> bool:
         """
         Delete a scheduled task. Idempotent.
 
@@ -457,6 +472,10 @@ class ScheduledTaskStore(ABC):
         cleanup or completion finishes. Such tasks cannot be edited or fired.
 
         :param scheduled_task_id: Opaque task identifier.
+        :param guard: Validate the current task under its row lock before deletion.
+            Raising leaves the task and history unchanged.
+        :param drain_history: When false, purge at most one history page. Call again
+            until the tombstone is gone, even without the persistent scheduler.
         :returns: ``True`` if newly deleted; ``False`` if missing or already deleted.
         """
         ...
@@ -526,6 +545,7 @@ class ScheduledTaskStore(ABC):
         *,
         limit: int = 100,
         after_id: str | None = None,
+        scheduled_through: int | None = None,
     ) -> tuple[builtins.list[ScheduledTaskRun], str | None]:
         """
         List one page of a task's runs ordered by ``scheduled_at DESC, id DESC``
@@ -538,10 +558,36 @@ class ScheduledTaskStore(ABC):
 
         :param scheduled_task_id: The task whose runs to return.
         :param limit: Maximum number of runs per page. Defaults to 100.
+        :param scheduled_through: Include only occurrences scheduled at or before
+            this epoch. Uses the task/time index without scanning newer history.
         :param after_id: Return runs ordered after this run id (exclusive).
         :returns: ``(runs, next_cursor)``.
         """
         ...
+
+    def list_run_statuses(
+        self,
+        scheduled_task_id: str,
+        *,
+        since: int,
+        until: int,
+        limit: int,
+    ) -> builtins.list[tuple[int, str]]:
+        """
+        Return the time and status of a task's newest runs scheduled in ``[since, until)``.
+
+        Powers the run history chart. The read must stop at *limit* runs,
+        however many the range or the task's history holds.
+
+        :param scheduled_task_id: The task whose runs to read.
+        :param since: Epoch seconds the range starts at (inclusive).
+        :param until: Epoch seconds the range ends at (exclusive).
+        :param limit: The most runs to return.
+        :returns: ``(scheduled_at, status)`` of up to *limit* runs, the ones
+            scheduled latest in the range, newest first.
+        :raises NotImplementedError: If this store does not serve the chart.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def clear_project_id(self, scheduled_task_id: str, project_id: str) -> bool:

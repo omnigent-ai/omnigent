@@ -40,6 +40,8 @@ export interface CommandPaletteProps {
   rightSidebarShortcutEnabled?: boolean;
   /** Switches ⌘K to searching sessions only, as its session chord opens it; QuickPick offers it. */
   onGoToSession?: () => void;
+  /** Hide a transient left sidebar (phone drawer or peek card) on jumping to Inbox or Automations. */
+  onDismissTransientSidebar?: () => void;
 }
 
 /** Split `text` on case-insensitive occurrences of `query`, bolding the matches
@@ -96,6 +98,7 @@ export function CommandPalette({
   onToggleLeftSidebar,
   onToggleRightSidebar,
   rightSidebarShortcutEnabled = true,
+  onDismissTransientSidebar,
 }: CommandPaletteProps) {
   const navigate = useNavigate();
   const isMobile = useIsMobileViewport();
@@ -126,6 +129,7 @@ export function CommandPalette({
     onToggleLeftSidebar,
     onToggleRightSidebar,
     rightSidebarShortcutEnabled,
+    onDismissTransientSidebar,
   });
 
   const filteredActions = useMemo(

@@ -66,6 +66,11 @@ vi.mock("@/hooks/useScheduledTasks", () => ({
   useScheduledTaskRuns: vi.fn(),
   useScheduledTaskRunSteps: vi.fn(() => new Map()),
   useScheduledTaskRunPullRequests: vi.fn(() => new Map()),
+  useScheduledTaskRunStats: vi.fn(() => ({
+    data: undefined,
+    isError: false,
+    isPlaceholderData: false,
+  })),
   useUpdateScheduledTask: vi.fn(),
   useDeleteScheduledTask: vi.fn(),
   useRunScheduledTaskNow: vi.fn(),
@@ -102,7 +107,9 @@ vi.mock("@/components/ui/toast", () => ({ showToast: (...args: unknown[]) => sho
 const defaultSessionSnapshot = (sessionId: string | null | undefined) =>
   sessionId ? { title: "Weekly rubric copy" } : null;
 const sessionSnapshot = vi.fn(defaultSessionSnapshot);
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (sessionId: string | null | undefined) => ({
     session: sessionSnapshot(sessionId),
     isLoading: false,
@@ -913,14 +920,46 @@ describe("header actions", () => {
     renderPage();
     // Clicking the Switch fires onCheckedChange → handlePauseToggle.
     fireEvent.click(screen.getByTestId("task-detail-pause-toggle"));
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
   });
 
   it("toggling the Switch on resumes a paused task (update to active)", () => {
     setTask(task({ state: "paused" }));
     renderPage();
     fireEvent.click(screen.getByTestId("task-detail-pause-toggle"));
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "active" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "active" } },
+      expect.anything(),
+    );
+  });
+
+  it.each([
+    [
+      "pause",
+      "active",
+      "update",
+      "Couldn't pause the automation: rate limited. Try again shortly.",
+    ],
+    [
+      "delete",
+      "active",
+      "delete",
+      "Couldn't delete the automation: rate limited. Try again shortly.",
+    ],
+  ])("a %s the server refuses says so", (_action, state, mutation, message) => {
+    setTask(task({ state: state as "active" }));
+    const mutate = mutation === "update" ? updateMutate : deleteMutate;
+    mutate.mockImplementation((_vars: unknown, opts?: { onError?: (err: unknown) => void }) =>
+      opts?.onError?.(new ScheduledTaskApiError("Too many requests", 429, "rate_limited")),
+    );
+    renderPage();
+    fireEvent.click(
+      screen.getByTestId(mutation === "update" ? "task-detail-pause-toggle" : "task-detail-delete"),
+    );
+    expect(showToast).toHaveBeenCalledWith(message, expect.anything());
   });
 
   // An automation that starts from a session deletes right away, like any other.
@@ -954,7 +993,10 @@ describe("header actions", () => {
         .flatMap((group) => group.commands)
         .find((candidate) => candidate.label === label)!;
     act(() => command("Pause automation").run());
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
     act(() => command("Edit automation…").run());
     expect(screen.getByTestId("edit-dialog-open")).toHaveAttribute("data-editing-id", "st_1");
     usePaletteCommandsStore.setState({ groups: {} });
@@ -2441,5 +2483,134 @@ describe("run pull requests", () => {
       false,
     );
     expect(screen.queryByTestId("run-pull-requests")).toBeNull();
+  });
+});
+
+describe("run history chart", () => {
+  const renderWithChart = (enabled = true) =>
+    render(
+      <CapabilitiesProvider
+        info={{
+          ...SERVER_INFO_OFFLINE_FALLBACK,
+          features: { automation_run_history_chart: enabled },
+        }}
+      >
+        {pageTree()}
+      </CapabilitiesProvider>,
+    );
+
+  beforeEach(() => {
+    vi.mocked(hooks.useScheduledTaskRunStats).mockReturnValue({
+      data: {
+        timezone: "UTC",
+        days: [
+          { date: "2026-11-03", succeeded: 2, failed: 0, skipped: 1, inProgress: 0 },
+          { date: "2026-11-04", succeeded: 1, failed: 1, skipped: 0, inProgress: 0 },
+        ],
+        truncated: false,
+      },
+      isError: false,
+      isPlaceholderData: false,
+    } as unknown as ReturnType<typeof hooks.useScheduledTaskRunStats>);
+  });
+
+  it("charts the runs above the run list, for the range the viewer picks", () => {
+    setTask(task());
+    setRuns([run()]);
+    renderWithChart();
+
+    expect(screen.getByTestId("run-history-summary")).toHaveTextContent(
+      "5 runs · 75% success rate",
+    );
+    const chart = screen.getByTestId("run-history-chart");
+    expect(
+      chart.compareDocumentPosition(screen.getByTestId("task-detail-runs")) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith(
+      "st_1",
+      28,
+      [expect.objectContaining({ id: "run_1" })],
+      true,
+    );
+
+    fireEvent.click(screen.getByTestId("run-history-range"));
+    fireEvent.click(screen.getByRole("option", { name: "Last 7 days" }));
+    expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith(
+      "st_1",
+      7,
+      expect.anything(),
+      true,
+    );
+  });
+
+  it("shows the chart to someone the automation is shared with", () => {
+    setTask(task({ viewerRole: "viewer", ownerDisplayName: "Alice" }));
+    setRuns([run()]);
+    renderWithChart();
+
+    expect(screen.getByTestId("run-history-chart")).toBeInTheDocument();
+  });
+
+  it("leaves the chart out where the server doesn't enable it", () => {
+    setTask(task());
+    setRuns([run()]);
+    renderWithChart(false);
+
+    expect(screen.queryByTestId("run-history-chart")).not.toBeInTheDocument();
+    expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith(
+      "st_1",
+      28,
+      expect.anything(),
+      false,
+    );
+  });
+
+  it.each([404, 501])(
+    "shows the run list alone when the server answers the counts with %i",
+    (status) => {
+      // The previous counts are still held when a later request finds no route.
+      vi.mocked(hooks.useScheduledTaskRunStats).mockReturnValue({
+        data: { timezone: "UTC", days: [], truncated: false },
+        isError: true,
+        error: new ScheduledTaskApiError("unsupported", status, null),
+        isPlaceholderData: false,
+      } as unknown as ReturnType<typeof hooks.useScheduledTaskRunStats>);
+      setTask(task());
+      setRuns([run()]);
+      renderWithChart();
+
+      expect(screen.queryByTestId("run-history-chart")).not.toBeInTheDocument();
+      expect(
+        within(screen.getByTestId("task-detail-runs")).getAllByTestId("task-detail-run"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("says the counts couldn't load when the server fails", () => {
+    vi.mocked(hooks.useScheduledTaskRunStats).mockReturnValue({
+      data: undefined,
+      isError: true,
+      error: new ScheduledTaskApiError("boom", 500, null),
+      isPlaceholderData: false,
+    } as unknown as ReturnType<typeof hooks.useScheduledTaskRunStats>);
+    setTask(task());
+    setRuns([run()]);
+    renderWithChart();
+
+    expect(screen.getByTestId("run-history-summary")).toHaveTextContent(
+      "Couldn’t load the run chart.",
+    );
+    expect(screen.getAllByTestId("task-detail-run")).toHaveLength(1);
+  });
+
+  it("leaves the chart out for an automation that has never run", () => {
+    setTask(task());
+    setRuns([]);
+    renderWithChart();
+
+    expect(screen.getByTestId("task-detail-runs-empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("run-history-chart")).not.toBeInTheDocument();
+    expect(hooks.useScheduledTaskRunStats).toHaveBeenLastCalledWith("st_1", 28, [], false);
   });
 });

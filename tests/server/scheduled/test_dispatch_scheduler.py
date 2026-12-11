@@ -1101,7 +1101,7 @@ async def test_expired_cleanup_failure_is_retried_without_another_fire(
 async def test_recovery_retries_discovery_and_resumes_deleted_task_purge(
     store, monkeypatch, caplog
 ):
-    monkeypatch.setattr(store, "_cleanup_batch_size", 1)
+    monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 1)
     deleted = [_task(store, f"deleted-{index}") for index in range(2)]
     for task in deleted:
         for index in range(2):
@@ -2132,8 +2132,11 @@ def test_dispatch_hooks_replace_the_built_in_executor_only_as_a_whole() -> None:
         ScheduledTaskDispatchHooks(AsyncMock(), AsyncMock(), fire_identity=AsyncMock())
 
 
-async def test_run_now_records_a_manual_run_that_the_next_poll_starts(store) -> None:
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_run_now_records_a_manual_run_that_the_next_poll_starts(store, scoped) -> None:
     task = store.update(_task(store).id, state="paused")
+    if scoped:
+        task = store.update(task.id, session_mode="continue", session_id=uuid.uuid4().hex)
     clock = FakeClock(task.created_at + 60)
     fired = []
 
@@ -2146,7 +2149,9 @@ async def test_run_now_records_a_manual_run_that_the_next_poll_starts(store) -> 
     try:
         # Keep the background poll from consuming the run before these assertions.
         async with scheduler._poll_lock:
-            run = await scheduler.run_now(task)
+            run = await scheduler.run_now(
+                task, authorized_session_id=task.session_id if scoped else None
+            )
             assert run.status == "scheduled"
             assert scheduler._startups == {}
             assert fired == []
@@ -2160,6 +2165,9 @@ async def test_run_now_records_a_manual_run_that_the_next_poll_starts(store) -> 
     assert state == "paused"
     assert (started.id, started.status) == (run.id, "starting")
     assert started.trigger_key.startswith("manual:")
+    from omnigent.server.scheduled.schedule import manual_session_id
+
+    assert manual_session_id(started.trigger_key) == (task.session_id if scoped else None)
     assert started.host_id == occurrence_host_id(task, started.trigger_key)
     assert store.list_runs(task.id)[0][0].status == "running"
     assert store.get(task.id).next_run_at is None
@@ -2200,6 +2208,40 @@ async def test_a_failed_startup_retries_on_the_next_poll(store, monkeypatch, ove
     # The retry started without the check, whatever the mode.
     checks = int(overlap_mode == "skip")
     assert (unfinished.call_count, session_busy.await_count) == (checks, checks)
+
+
+async def test_a_rate_limited_startup_starts_again_only_once_it_is_due(store, monkeypatch) -> None:
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "deferred_start_delay_s", lambda attempt: 30)
+    _create_tasks_half_past_the_hour(monkeypatch)
+    task = _task(store)
+    assert task.max_retries == 0
+    clock = FakeClock(task.next_run_at)
+    fired = []
+    poll_over = asyncio.Event()
+
+    async def fire(snapshot, lease):
+        fired.append(lease.run.trigger_key)
+        await poll_over.wait()
+        if len(fired) == 1:
+            await lease.finish("failed", error_code="rate_limited", retryable=True)
+        else:
+            await lease.finish("succeeded", conversation_id=uuid.uuid4().hex)
+
+    scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now)
+    await scheduler.poll_once()
+    poll_over.set()
+    await _drain(scheduler)
+    # Deferred outside max_retries, and due 30 s later: still waiting a second before that.
+    clock.advance(29)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert fired == [f"schedule:{task.next_run_at}"]
+    clock.advance(1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert fired == [f"schedule:{task.next_run_at}", f"retry:1:schedule:{task.next_run_at}"]
 
 
 @pytest.mark.parametrize(("found", "retried"), [("unsent", True), ("failed", False)])
@@ -2921,8 +2963,9 @@ _DISPATCH_READS = (
 )
 
 
+@pytest.mark.parametrize("check", ["returns_false", "raises"])
 async def test_paused_dispatch_reads_nothing_and_resumes_without_catching_up(
-    store, monkeypatch
+    store, monkeypatch, caplog, check
 ) -> None:
     task = _task(store)
     clock = FakeClock(task.next_run_at + 7200)
@@ -2933,20 +2976,33 @@ async def test_paused_dispatch_reads_nothing_and_resumes_without_catching_up(
         fired.append(lease.run)
         await lease.finish("running")
 
+    def dispatch_enabled() -> bool:
+        if not enabled and check == "raises":
+            # A flag lookup that fails counts as off.
+            raise RuntimeError("flag service unavailable")
+        return enabled
+
     scheduler = PersistentTaskScheduler(
         store,
         fire,
         AsyncMock(),
-        dispatch_enabled=lambda: enabled,
+        dispatch_enabled=dispatch_enabled,
         now=clock.now,
         poll_seconds=3600,
     )
     await scheduler.start()
     try:
-        with monkeypatch.context() as paused:
+        with (
+            monkeypatch.context() as paused,
+            caplog.at_level(logging.ERROR, logger=_SCHEDULER_LOGGER),
+        ):
             for name in _DISPATCH_READS:
                 paused.setattr(store, name, Mock(side_effect=AssertionError(name)))
             await scheduler.poll_once()
+        failures = _events(caplog, "scheduled_task_operation_failed")
+        assert [event["operation"] for event in failures] == (
+            ["dispatch_check"] if check == "raises" else []
+        )
         # Run now records the request but leaves it for a later poll.
         requested = await scheduler.run_now(task)
         assert requested.status == "scheduled"
@@ -2965,29 +3021,6 @@ async def test_paused_dispatch_reads_nothing_and_resumes_without_catching_up(
     assert [run.scheduled_at for run in scheduled] == [task.next_run_at]
     assert [run.id for run in fired if run.trigger_key.startswith("manual:")] == [requested.id]
     assert store.get(task.id).next_run_at > clock.now()
-
-
-async def test_failing_dispatch_check_keeps_dispatching(store, caplog) -> None:
-    task = _task(store)
-    clock = FakeClock(task.next_run_at + 60)
-    fired = []
-
-    async def fire(snapshot, lease):
-        fired.append(snapshot.id)
-        await lease.finish("running")
-
-    def broken_check() -> bool:
-        raise RuntimeError("flag service unavailable")
-
-    scheduler = PersistentTaskScheduler(
-        store, fire, AsyncMock(), dispatch_enabled=broken_check, now=clock.now
-    )
-    with caplog.at_level(logging.ERROR, logger=_SCHEDULER_LOGGER):
-        await scheduler.poll_once()
-        await _drain(scheduler)
-
-    assert fired == [task.id]
-    assert "Could not check whether dispatch is enabled" in caplog.text
 
 
 async def test_live_poll_interval_overrides_poll_seconds(store, monkeypatch) -> None:

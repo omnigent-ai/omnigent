@@ -69,6 +69,7 @@ from omnigent.models.codex_model_vocabulary import (
     EXTENDED_MODEL_DEFAULT_EFFORT,
     EXTENDED_MODEL_EFFORTS,
     EXTENDED_MODEL_INPUT_MODALITIES,
+    comparable_model_id,
 )
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
 from omnigent.models.model_override import is_databricks_model_id
@@ -857,6 +858,62 @@ def codex_skill_sources(
     return CodexSkillSources(linked=linked, native=native)
 
 
+# Codex scans skill roots this deep (a skill directory at depth 6 is found, depth 7 is not).
+_CODEX_SKILL_MAX_DEPTH = 6
+
+
+def _find_codex_skill_dirs(source: Path) -> list[tuple[str, Path]]:
+    """
+    List ``(name, dir)`` for every skill directory under one skill root.
+
+    A directory holding ``SKILL.md`` is a skill and is not descended into.
+    Any other directory is a grouping directory and is scanned one level
+    deeper, up to :data:`_CODEX_SKILL_MAX_DEPTH`. Shallower skills come
+    first, so a top-level skill shadows a nested skill of the same name.
+    Hidden grouping directories such as Codex's own ``.system`` are not
+    descended into, and neither are symlinked or junctioned ones, which
+    stops cycles and keeps the scan inside the source tree. A skill
+    directory that is itself a link is still returned, as before.
+
+    :param source: One skill root, such as ``~/.codex/skills``.
+    :returns: Skill names with their directories, shallowest first.
+    """
+    found: list[tuple[str, Path]] = []
+    frontier = [source]
+    for _depth in range(_CODEX_SKILL_MAX_DEPTH):
+        next_frontier: list[Path] = []
+        for directory in frontier:
+            try:
+                children = sorted(directory.iterdir())
+            except OSError as exc:
+                # An unreadable directory (permission denied, races) must not
+                # abort skill discovery / session startup — skip it and continue.
+                logger.warning(
+                    "could not list codex skill directory %s (%s); skipping", directory, exc
+                )
+                continue
+            for child in children:
+                try:
+                    if not child.is_dir():
+                        continue
+                    if (child / "SKILL.md").is_file():
+                        found.append((child.name, child))
+                        continue
+                    descend = not (
+                        child.name.startswith(".") or child.is_symlink() or child.is_junction()
+                    )
+                except OSError as exc:
+                    # Deeper entries can lack search permission; skip just that entry.
+                    logger.warning(
+                        "could not inspect codex skill entry %s (%s); skipping", child, exc
+                    )
+                    continue
+                if descend:
+                    next_frontier.append(child)
+        frontier = next_frontier
+    return found
+
+
 def select_codex_skill_dirs(
     skills_filter: str | list[str],
     sources: list[Path],
@@ -874,9 +931,10 @@ def select_codex_skill_dirs(
         *sources*; ``"none"`` selects nothing; a ``list[str]`` selects
         only the named skills present in some source. Names not present
         are silently skipped.
-    :param sources: Ordered skill-dir roots (each containing
-        ``<name>/SKILL.md`` subdirs). The first source that contains a
-        given skill name wins.
+    :param sources: Ordered skill-dir roots. Skills sit at
+        ``<name>/SKILL.md`` or under grouping directories (see
+        :func:`_find_codex_skill_dirs`). The first source that contains a
+        given skill name wins, and within a source the shallowest skill wins.
     :returns: Ordered mapping of selected skill name → absolute dir.
     """
     if skills_filter == "none":
@@ -885,19 +943,8 @@ def select_codex_skill_dirs(
     for source in sources:
         if not source.is_dir():
             continue
-        try:
-            children = sorted(source.iterdir())
-        except OSError as exc:
-            # An unreadable source (permission denied, races) must not abort
-            # skill discovery / session startup — skip it and continue.
-            logger.warning("could not list codex skill source %s (%s); skipping", source, exc)
-            continue
-        for child in children:
-            if not child.is_dir():
-                continue
-            if not (child / "SKILL.md").is_file():
-                continue
-            available.setdefault(child.name, child)
+        for name, skill_dir in _find_codex_skill_dirs(source):
+            available.setdefault(name, skill_dir)
 
     if skills_filter == "all":
         names = list(available.keys())
@@ -917,6 +964,24 @@ def _is_linked_skill_dir(skill_dir: Path) -> bool:
     :returns: ``True`` when either entry is a symlink or a Windows junction.
     """
     return any(path.is_symlink() or path.is_junction() for path in (skill_dir, skill_dir.parent))
+
+
+def _is_under_linked_source(skill_dir: Path, sources: list[Path]) -> bool:
+    """
+    Return whether *skill_dir* lies beneath a skill root that is itself a link.
+
+    A nested skill's parent is a grouping directory, so
+    :func:`_is_linked_skill_dir` cannot see a linked root above it. Its
+    contents are still outside the granted tree, so it must stay a link.
+
+    :param skill_dir: A selected skill directory.
+    :param sources: The skill roots that were scanned.
+    :returns: ``True`` when the containing root is a symlink or junction.
+    """
+    return any(
+        skill_dir.is_relative_to(source) and (source.is_symlink() or source.is_junction())
+        for source in sources
+    )
 
 
 def _ignore_codex_skill_junctions(directory: str, names: list[str]) -> list[str]:
@@ -980,7 +1045,7 @@ def _populate_codex_skills(
         link_path = target_dir / name
         if link_path.exists() or link_path.is_symlink():
             continue
-        keep_link = _is_linked_skill_dir(skill_dir)
+        keep_link = _is_linked_skill_dir(skill_dir) or _is_under_linked_source(skill_dir, sources)
         if not copy_skills or keep_link:
             try:
                 # Resolve to absolute so the symlink doesn't break when
@@ -1919,6 +1984,7 @@ _CODEX_OMNIGENT_LAUNCH_ENV_VARS: tuple[str, ...] = (
 # Catalog file written into the private codex-home, naming the models the
 # session's ``spawn_agent`` may target. See :func:`extended_model_catalog`.
 _CODEX_MODEL_CATALOG_FILENAME = "model_catalog.json"
+_CODEX_LAUNCH_MODEL_CATALOG_FILENAME = "launch_model_catalog.json"
 _BROKERED_MODEL_CATALOG_MAX_BYTES = 4 * 1024 * 1024
 _BROKERED_MODEL_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
 _BROKERED_DISABLED_FEATURES = (
@@ -1996,6 +2062,49 @@ def extended_model_catalog(
     if not added:
         return None
     return {**catalog, "models": [*models, *added]}
+
+
+_UNITY_CATALOG_MODEL_RE = re.compile(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.([^.\s]+)")
+
+
+def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, Any] | None:
+    """
+    Give a Unity Catalog model id the entry codex lists for that model under another name.
+
+    Codex matches catalog slugs literally, so ``system.ai.gpt-6-1-sol`` gets its
+    generic fallback metadata (a 272k window) when the catalog lists the model
+    only as ``<catalog>.<schema>.gpt-6-1-sol``. The copy is hidden, so the
+    picker still shows one row for the model.
+
+    :param catalog: ``codex debug models`` output.
+    :param model: The model the session launches with.
+    :returns: A new catalog including the alias, or ``None`` when *model* is
+        not a Unity Catalog id, is already listed, or matches no listed entry.
+    """
+    match = _UNITY_CATALOG_MODEL_RE.fullmatch(model)
+    models = catalog.get("models")
+    if match is None or not isinstance(models, list):
+        return None
+    wanted = comparable_model_id(match.group(1))
+    source: dict[str, Any] | None = None
+    for entry in models:
+        slug = entry.get("slug") if isinstance(entry, dict) else None
+        if not isinstance(slug, str):
+            continue
+        if slug == model:
+            return None
+        listed = _UNITY_CATALOG_MODEL_RE.fullmatch(slug)
+        if (
+            source is None
+            and listed is not None
+            and comparable_model_id(listed.group(1)) == wanted
+        ):
+            source = entry
+    if source is None:
+        return None
+    alias = copy.deepcopy(source)
+    alias.update({"slug": model, "visibility": "hide", "availability_nux": None, "upgrade": None})
+    return {**catalog, "models": [*models, alias]}
 
 
 # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
@@ -2123,14 +2232,29 @@ def _probe_codex_model_catalog(
     timeout: float,
 ) -> dict[str, Any] | None:
     """Run ``codex debug models``, returning ``None`` on any failure."""
+    return _run_codex_debug_models(
+        [codex_path, "debug", "models"],
+        env={**os.environ, "CODEX_HOME": str(source_home)},
+        timeout=timeout,
+    )
+
+
+def _run_codex_debug_models(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout: float,
+    cwd: Path | None = None,
+) -> dict[str, Any] | None:
+    """Run a ``codex debug models`` command, returning a valid catalog or ``None``."""
     try:
-        completed = subprocess.run(
-            [codex_path, "debug", "models"],
+        completed = _proc.run_isolated(
+            list(argv),
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={**os.environ, "CODEX_HOME": str(source_home)},
-            check=False,
+            env=dict(env),
+            cwd=cwd,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("could not read the codex model catalog (%s)", exc)
@@ -2187,6 +2311,51 @@ def write_codex_model_catalog(
     path = target_dir / _CODEX_MODEL_CATALOG_FILENAME
     try:
         path.write_text(json.dumps(extended), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not write %s (%s)", path, exc)
+        return None
+    return path
+
+
+def write_launch_model_catalog(
+    codex_home: Path,
+    model: str,
+    *,
+    command: Sequence[str],
+    env: Mapping[str, str],
+    cwd: Path,
+    timeout: float = 10.0,
+) -> Path | None:
+    """
+    Write a catalog for one launch in which *model* has the metadata codex lists for it.
+
+    Reads the catalog codex would use for this launch, provider-listed models
+    included, then adds the alias from :func:`model_catalog_with_alias`. Every
+    failure returns ``None`` and leaves codex on its own catalog.
+
+    :param codex_home: The session's private ``CODEX_HOME``.
+    :param model: The model the session launches with.
+    :param command: The codex invocation before its subcommand: the binary or
+        wrapper, its arguments and the launch's ``-c`` overrides.
+    :param env: The launch environment.
+    :param cwd: The launch working directory.
+    :param timeout: Seconds to wait for codex.
+    :returns: The written catalog path, or ``None`` when nothing was written.
+    """
+    if _UNITY_CATALOG_MODEL_RE.fullmatch(model) is None:
+        return None
+    catalog = _run_codex_debug_models(
+        [*command, "debug", "models"],
+        env={**env, "CODEX_HOME": str(codex_home)},
+        timeout=timeout,
+        cwd=cwd,
+    )
+    aliased = model_catalog_with_alias(catalog, model) if catalog is not None else None
+    if aliased is None:
+        return None
+    path = codex_home / _CODEX_LAUNCH_MODEL_CATALOG_FILENAME
+    try:
+        path.write_text(json.dumps(aliased), encoding="utf-8")
     except OSError as exc:
         logger.warning("could not write %s (%s)", path, exc)
         return None
@@ -2482,7 +2651,6 @@ def _databricks_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Databricks",'
@@ -2568,7 +2736,6 @@ def _brokered_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Brokered",'
@@ -3220,7 +3387,11 @@ class _CodexAppServerSession:
         self._codex_home_identity = (home_stat.st_dev, home_stat.st_ino)
         os.chmod(self._codex_home_dir, 0o700)
         home_stat = self._codex_home_dir.lstat()
-        if not stat.S_ISDIR(home_stat.st_mode) or stat.S_IMODE(home_stat.st_mode) != 0o700:
+        # Windows chmod cannot set POSIX modes; unsigned homes rely on per-user temp ACLs.
+        require_private_mode = hasattr(os, "getuid") or self._signer is not None
+        if not stat.S_ISDIR(home_stat.st_mode) or (
+            require_private_mode and stat.S_IMODE(home_stat.st_mode) != 0o700
+        ):
             raise OSError("unsafe signer CODEX_HOME")
         # The runner grants only this session's skills directory to its tools.
         # Keep its inode stable so cached sandbox mounts survive worker restarts.

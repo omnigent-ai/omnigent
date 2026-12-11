@@ -37,7 +37,7 @@ import {
 
 export const FILE_ACTIONS_LABEL = "File actions";
 export const FIND_IN_FILE_LABEL = "Find in file";
-export const GO_TO_FILE_LABEL = "Go to File in Workspace…";
+export const GO_TO_FILE_LABEL = "Go to file in workspace…";
 export const STICKY_SCROLL_LABEL = "Sticky scroll";
 
 const PLACE_COMMANDS = ["open-in-vscode", "open-in-cursor", "reveal"] as const;

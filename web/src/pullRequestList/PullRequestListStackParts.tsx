@@ -118,7 +118,7 @@ export function StackTreeLead({
           tabIndex={-1}
           className={`pr-list-stack-toggle${collapsed ? "" : " expanded"}`}
           aria-label={`${collapsed ? "Expand" : "Collapse"} the stack under ${reference}`}
-          title={collapsed ? "Expand Stack" : "Collapse Stack"}
+          title={collapsed ? "Expand stack" : "Collapse stack"}
           // Focus stays where it was, so the list keeps its keys and its active row.
           onMouseDown={(event) => event.preventDefault()}
           onClick={(event) => {
