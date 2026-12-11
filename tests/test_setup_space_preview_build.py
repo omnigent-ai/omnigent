@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -36,7 +37,16 @@ def test_a_wheel_built_from_the_sdist_carries_every_preview_file(tmp_path: Path)
         pytest.skip("web/src/spaces is not in this checkout")
     env = {**os.environ, "OMNIGENT_SKIP_WEB_UI": "true"}
     subprocess.run(
-        [UV, "build", "--sdist", "--out-dir", str(tmp_path / "sdist")],
+        [
+            UV,
+            "build",
+            "--no-build-isolation",
+            "--python",
+            sys.executable,
+            "--sdist",
+            "--out-dir",
+            str(tmp_path / "sdist"),
+        ],
         cwd=REPO_ROOT,
         env=env,
         check=True,
@@ -49,7 +59,17 @@ def test_a_wheel_built_from_the_sdist_carries_every_preview_file(tmp_path: Path)
     for name in GENERATED:
         assert any(item.endswith(f"{SCRIPTS}/{name}") for item in sdist_names), name
     subprocess.run(
-        [UV, "build", "--wheel", "--out-dir", str(tmp_path / "wheel"), str(sdist)],
+        [
+            UV,
+            "build",
+            "--no-build-isolation",
+            "--python",
+            sys.executable,
+            "--wheel",
+            "--out-dir",
+            str(tmp_path / "wheel"),
+            str(sdist),
+        ],
         cwd=tmp_path,
         env=env,
         check=True,
