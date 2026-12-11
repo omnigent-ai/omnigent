@@ -816,6 +816,8 @@ class ChromeBrowserSession:
         self._tabs: dict[str, dict[str, Any]] = {}
         # Tabs Chrome refused to attach to, with the URL they showed then.
         self._refused: dict[str, str] = {}
+        # Tabs open in Chrome that no viewer is shown, such as DevTools or an extension's page.
+        self._hidden: set[str] = set()
         # Tabs this viewer asked Chrome to close; gone from the viewer's list at once.
         self._closing: set[str] = set()
         self._target_id: str | None = None
@@ -904,8 +906,11 @@ class ChromeBrowserSession:
                 "title": str(target.get("title", "")),
                 "url": str(target.get("url", "")),
             }
+            self._hidden.discard(target_id)
         else:
             self._tabs.pop(target_id, None)
+            if target_id not in self._refused:
+                self._hidden.add(target_id)
 
     async def _sync_owned(self) -> bool:
         """Take in tabs other viewers of this session recorded; True if one is shown."""
@@ -1187,6 +1192,7 @@ class ChromeBrowserSession:
                 if answer.tab_id is None
                 or answer.tab_id in self._tabs
                 or answer.tab_id in self._refused
+                or answer.tab_id in self._hidden
             ]
         )
 
@@ -1260,7 +1266,8 @@ class ChromeBrowserSession:
                 unpublished = await self._sync_owned() or unpublished
                 # Another viewer of the session may have answered a request this one made.
                 answers = await self._read_answers()
-                if answers != self._request_answers:
+                # By the answers alone: an answer kept unrecorded is stamped afresh on each read.
+                if answers.answers != self._request_answers.answers:
                     self._request_answers = answers
                     unpublished = True
                 if unpublished or self._state_unsent:
@@ -1300,6 +1307,7 @@ class ChromeBrowserSession:
             order = self._shown_tab_ids()
             self._tabs.pop(target_id, None)
             self._refused.pop(target_id, None)
+            self._hidden.discard(target_id)
             self._closing.discard(target_id)
             if self._ownership is not None and target_id in self._owned:
                 self._owned.discard(target_id)
@@ -1525,21 +1533,32 @@ class ChromeBrowserSession:
         """The session's answers: those recorded, and any not recorded yet, tried again now."""
         scope = self._tab_requests.scope
         answers = await self._tab_requests.read()
-        unrecorded = _unrecorded_tab_requests.pop(scope, None)
+        unrecorded = _unrecorded_tab_requests.get(scope)
         if unrecorded is None:
             return answers
-        still = ChromeTabRequests()
+        # Left in place while recording, so another connection reading meanwhile still has them.
+        recorded: set[str] = set()
         for answer in unrecorded.answers:
             if answers.answered(answer.request_id):
+                recorded.add(answer.request_id)
                 continue
             try:
                 answers = await self._tab_requests.record(answer.request_id, answer.tab_id)
             except Exception:  # noqa: BLE001 - tried again on the next read
-                still = still.with_answer(answer.request_id, answer.tab_id)
-        if still.answers:
-            _unrecorded_tab_requests[scope] = still
-        for answer in still.answers:
-            answers = answers.with_answer(answer.request_id, answer.tab_id)
+                continue
+            recorded.add(answer.request_id)
+        # Answers kept while this read recorded others stay too.
+        current = _unrecorded_tab_requests.get(scope, ChromeTabRequests())
+        still = [answer for answer in current.answers if answer.request_id not in recorded]
+        if still:
+            _unrecorded_tab_requests[scope] = ChromeTabRequests(
+                answers=still, answered_at=current.answered_at
+            )
+        else:
+            _unrecorded_tab_requests.pop(scope, None)
+        for answer in still:
+            if not answers.answered(answer.request_id):
+                answers = answers.with_answer(answer.request_id, answer.tab_id)
         return answers
 
     async def _still_answered(self, request_id: str) -> bool:
@@ -1551,7 +1570,12 @@ class ChromeBrowserSession:
         if not self._request_answers.answered(request_id):
             return False
         tab_id = self._request_answers.opened.get(request_id)
-        if tab_id is None or tab_id in self._tabs or tab_id in self._refused:
+        if (
+            tab_id is None
+            or tab_id in self._tabs
+            or tab_id in self._refused
+            or tab_id in self._hidden
+        ):
             return True
         targets = (await self._cdp.command("Target.getTargets")).get("targetInfos", [])
         found = next((t for t in targets if str(t.get("targetId", "")) == tab_id), None)

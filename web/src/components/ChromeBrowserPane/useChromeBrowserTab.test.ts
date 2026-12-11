@@ -137,6 +137,66 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
   );
 });
 
+describe("useChromeBrowserTab closing a new tab taken off the rail", () => {
+  it.each([
+    ["still blank", undefined, blank("n1"), true],
+    [
+      "still at the page asked for",
+      "https://example.net/a",
+      { id: "n1", title: "A", url: "https://example.net/a#top" },
+      true,
+    ],
+    [
+      "at another page since",
+      "https://example.net/a",
+      { id: "n1", title: "B", url: "https://example.net/b" },
+      false,
+    ],
+    [
+      "used since, though asked for blank",
+      undefined,
+      { id: "n1", title: "B", url: "https://example.net/b" },
+      false,
+    ],
+  ])("closes its tab only while unused: %s", (_case, url, tabNow, closes) => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, TABS, "t1", { firstOfConnection: true });
+    act(() => result.current.openTab(url === undefined ? {} : { url }));
+    const [sent] = sendQueued(() => result.current);
+    act(() => result.current.cancelOpening(result.current.opening[0].key));
+
+    report(result.current, [...TABS, tabNow], "t1", {
+      requests: { opened: { [sent.requestId]: "n1" }, failed: [] },
+    });
+
+    expect(takeChromeBrowserCloses("conv_h")).toEqual(closes ? ["n1"] : []);
+  });
+
+  it("closes a tab known only by its request after a reload only while blank", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, TABS, "t1", { firstOfConnection: true });
+    act(() => result.current.openTab({ url: "https://example.net/a" }));
+    const [sent] = sendQueued(() => result.current);
+    act(() => result.current.cancelOpening(result.current.opening[0].key));
+    resetChromeBrowserTabsForTests();
+    const reloaded = renderHook(() => useChromeBrowserTab("conv_h")).result;
+
+    // Its address wasn't kept, so a page there can't be told from one the user went to.
+    report(
+      reloaded.current,
+      [...TABS, { id: "n1", title: "A", url: "https://example.net/a" }],
+      "t1",
+      {
+        firstOfConnection: true,
+        requests: { opened: { [sent.requestId]: "n1" }, failed: [] },
+      },
+    );
+
+    expect(takeChromeBrowserCloses("conv_h")).toEqual([]);
+    expect(reloaded.current.tabs?.map((tab) => tab.id)).toEqual(["t1", "t2", "n1"]);
+  });
+});
+
 describe("useChromeBrowserTab with an older host", () => {
   it("leaves the rail one Chrome browser tab, turning down its new tabs", () => {
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));

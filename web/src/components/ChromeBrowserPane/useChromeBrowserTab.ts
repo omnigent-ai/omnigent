@@ -146,6 +146,19 @@ function nextRestoreRequestId(tab: RestoringChromeBrowserTab): string {
   return restoreRequestId(tab.id, tried + 1);
 }
 
+/** Whether two addresses name the same page, ignoring the part after `#`. */
+function sameAddress(a: string, b: string): boolean {
+  try {
+    const left = new URL(a);
+    const right = new URL(b);
+    left.hash = "";
+    right.hash = "";
+    return left.href === right.href;
+  } catch {
+    return a === b;
+  }
+}
+
 /** A tab showing nothing yet, as the host opens one. */
 function isBlankTab(tab: ChromeBrowserTab): boolean {
   return tab.url === "about:blank" || tab.url === "";
@@ -444,8 +457,16 @@ export function useChromeBrowserTab(conversationId: string) {
         // How a new tab ends once the host says which tab it opened as.
         const finish = (tab: OpeningChromeTab, id: string) => {
           if (tab.cancelled) {
-            closing = [...closing, id];
-            wake = true;
+            // Only while unused: blank, or still at the page asked for. One known only by its
+            // request, after a reload, closes only while blank. A tab in use since stays.
+            const now = report.tabs.find((each) => each.id === id);
+            const unused =
+              now !== undefined &&
+              (isBlankTab(now) || (tab.url !== undefined && sameAddress(now.url, tab.url)));
+            if (unused) {
+              closing = [...closing, id];
+              wake = true;
+            }
             return;
           }
           if (tab.show) pick = id;

@@ -1513,6 +1513,53 @@ class _LeavingViewer(_FakeViewer):
         await super().send_text(data)
 
 
+class _SlowTabRequests(MemoryTabRequests):
+    """A ledger whose records fail while *failing* is set, then wait for *released*."""
+
+    failing = True
+
+    def __init__(self, scope: str) -> None:
+        super().__init__(scope)
+        self.released = asyncio.Event()
+
+    async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
+        if self.failing:
+            raise TimeoutError("the request file stayed locked")
+        await self.released.wait()
+        return await super().record(request_id, tab_id)
+
+
+async def test_an_unrecorded_answer_still_holds_while_another_connection_records_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    requests = _SlowTabRequests("session-slow")
+    first_chrome = _FakeChrome(created_id="page-2")
+    first, first_task = await _start(first_chrome, tab_requests=requests)
+    first.say(type="new_tab", request_id="r1")
+    await poll_until_async(lambda: first_chrome.sent("Target.createTarget"), timeout_s=5)
+    await _settle()
+    # Writes work again, slowly: the first connection's clock is recording the kept answer.
+    requests.failing = False
+    await asyncio.sleep(0.2)
+
+    second_chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    second, second_task = await _start(second_chrome, tab_requests=requests)
+    second.say(type="new_tab", request_id="r1")
+    await _settle()
+    requests.released.set()
+
+    await poll_until_async(
+        lambda: any(
+            state.get("opened_requests") == {"r1": "page-2"} for state in second.of_type("state")
+        ),
+        timeout_s=5,
+    )
+    assert second_chrome.sent("Target.createTarget") == []
+    await _finish(first, first_task)
+    await _finish(second, second_task)
+
+
 async def test_a_request_answered_on_one_connection_is_known_on_the_next() -> None:
     requests = MemoryTabRequests("session-a")
     chrome = _FakeChrome(created_id="page-2")
@@ -1592,12 +1639,32 @@ async def test_a_request_answered_elsewhere_isnt_reopened_before_its_tab_is_seen
     await _finish(viewer, task)
 
 
+async def test_a_request_whose_tab_shows_a_hidden_page_counts_as_answered() -> None:
+    requests = MemoryTabRequests("session-a")
+    # It opened, then went to a page no viewer is shown.
+    await requests.record("r1", "tools")
+    hidden = {"targetId": "tools", "type": "page", "url": "devtools://devtools/x"}
+    chrome = _FakeChrome(targets=[_PAGE, hidden])
+    viewer, task = await _start(chrome, tab_requests=requests)
+    assert viewer.of_type("ready")[0]["opened_requests"] == {"r1": "tools"}
+
+    viewer.say(type="new_tab", request_id="r1")
+    await _settle()
+
+    assert chrome.sent("Target.createTarget") == []
+    assert viewer.of_type("state")[-1]["opened_requests"] == {"r1": "tools"}
+    await _finish(viewer, task)
+
+
 class _FlakyTabRequests(MemoryTabRequests):
     """A ledger whose records fail while *failing* is set, as a busy request file's do."""
 
     failing = True
+    # Each try to record, which the ownership clock makes once a tick while one is kept.
+    record_tries = 0
 
     async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
+        self.record_tries += 1
         if self.failing:
             raise TimeoutError("the request file stayed locked")
         return await super().record(request_id, tab_id)
@@ -1619,6 +1686,12 @@ async def test_an_answer_that_couldnt_be_recorded_is_kept_and_recorded_later(
     await _settle()
     assert len(chrome.sent("Target.createTarget")) == 1
     assert viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-2"}
+
+    # Kept answers don't make the clock send a state on every tick while writes still fail.
+    states = len(viewer.of_type("state"))
+    tries = requests.record_tries
+    await poll_until_async(lambda: requests.record_tries >= tries + 3, timeout_s=5)
+    assert len(viewer.of_type("state")) == states
 
     # Once the ledger takes writes again, the answer is recorded for other connections too.
     requests.failing = False
