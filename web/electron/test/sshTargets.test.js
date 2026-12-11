@@ -54,8 +54,9 @@ describe("createSshTargetChecks", () => {
     assert.equal(steps.probes, 1);
   });
 
-  it("asks a server nothing more after Not now, whatever the alias", async () => {
-    const checks = checksWith();
+  it("asks a server nothing more after Not now, whatever the alias, until a later run", async () => {
+    const setting = { servers: [], saves: 0 };
+    const checks = checksWith(setting);
     const declined = counted(() => false);
     const other = counted(() => true);
 
@@ -64,6 +65,11 @@ describe("createSshTargetChecks", () => {
     assert.equal(await checks.verify(OTHER_SERVER, "host-1", "a1", other), true);
     assert.equal(declined.asked, 1);
     assert.equal(other.asked, 1, "only the other server is asked");
+    assert.deepEqual(setting.servers, [OTHER_SERVER], "Not now saves nothing");
+
+    const nextRun = counted(() => true);
+    assert.equal(await checksWith(setting).verify(SERVER, "host-1", "a1", nextRun), true);
+    assert.equal(nextRun.asked, 1, "a later run asks again");
   });
 
   it("leaves a server's other suggestions to a later read while its question is open", async () => {
@@ -196,19 +202,6 @@ describe("createSshTargetChecks", () => {
     const later = counted(() => false);
     assert.equal(await checks.verify(SERVER, "host-2", "devbox_alpha.ssh", later), false);
     assert.equal(later.asked, 1);
-  });
-
-  it("saves nothing after Not now, and asks again in a later run", async () => {
-    const setting = { servers: [], saves: 0 };
-    const declined = counted(() => false);
-
-    assert.equal(await checksWith(setting).verify(SERVER, "host-1", "my-box", declined), false);
-    assert.equal(setting.saves, 0);
-
-    const nextRun = counted(() => true);
-    assert.equal(await checksWith(setting).verify(SERVER, "host-1", "my-box", nextRun), true);
-    assert.equal(nextRun.asked, 1);
-    assert.deepEqual(setting.servers, [SERVER]);
   });
 
   it("still allows the server for the rest of this run when its Allow can't be saved", async (t) => {
