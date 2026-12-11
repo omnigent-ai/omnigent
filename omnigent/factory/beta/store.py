@@ -176,6 +176,18 @@ class BetaRevisionConflictError(BetaStoreError):
     """A revision changed since the caller read it."""
 
 
+class BetaNotCalculatedError(BetaRevisionConflictError):
+    """The merged-PR list has no finished snapshot; ``building`` says a build is underway."""
+
+    def __init__(self, message: str, *, building: bool) -> None:
+        super().__init__(message)
+        self.building = building
+
+
+class BetaRefreshBusyError(BetaRevisionConflictError):
+    """Another refresh holds the project's merged-PR build lease."""
+
+
 class _KpiHeadAdvanced(BetaRevisionConflictError):
     """A missing KPI head appeared; replay the transaction before choosing a revision."""
 
