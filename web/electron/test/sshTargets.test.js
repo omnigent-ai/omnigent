@@ -64,6 +64,11 @@ describe("createSshTargetChecks", () => {
     assert.equal(await checks.verify(OTHER_SERVER, "host-1", "a1", other), true);
     assert.equal(declined.asked, 1);
     assert.equal(other.asked, 1, "only the other server is asked");
+
+    const afterAllow = counted(() => false);
+    assert.equal(await checks.verify(SERVER, "host-3", "a3", afterAllow), true);
+    assert.equal(afterAllow.asked, 0, "the other server's Allow covers it too");
+    assert.equal(afterAllow.probes, 1);
   });
 
   it("leaves every other suggestion to a later read while a question is open", async () => {

@@ -537,7 +537,7 @@ async function approveSshTarget(win, serverUrl, alias) {
     buttons: ["Not now", "Allow"],
     defaultId: 0,
     cancelId: 0,
-    message: `Read this session's files over SSH from "${alias}"?`,
+    message: "Let Omnigent read session files over SSH on this computer?",
     detail:
       `${new URL(serverUrl).host} says this session's host runs on the SSH destination "${alias}". ` +
       "Omnigent would connect with your SSH config and keys, check that the host is there, and read files from it directly instead of through the server.\n\n" +

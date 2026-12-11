@@ -30,8 +30,8 @@ function suggestedAlias(alias) {
  */
 function createSshTargetChecks(deps) {
   const now = deps.now ?? Date.now;
-  // Set only when Allow couldn't be saved. Otherwise settings.json alone decides,
-  // so removing the setting there applies at once.
+  // Set only when Allow couldn't be saved. Otherwise settings.json alone decides, so
+  // removing the setting there asks again for the next destination not yet proven.
   let allowedForRun = false;
   // Read on each check, so the saved setting takes effect without a restart.
   const isAllowed = () => allowedForRun || deps.isAllowedEverywhere();
@@ -111,7 +111,7 @@ function createSshTargetChecks(deps) {
       if (proven.has(key)) return Promise.resolve(true);
       const inFlight = pending.get(key);
       if (inFlight) return inFlight;
-      if (declined.has(serverUrl)) return Promise.resolve(false);
+      if (declined.has(serverUrl) && !isAllowed()) return Promise.resolve(false);
       if ((failedUntil.get(key) ?? 0) > now()) return Promise.resolve(false);
       failedUntil.delete(key);
       if (asking && !isAllowed()) return Promise.resolve("busy");
