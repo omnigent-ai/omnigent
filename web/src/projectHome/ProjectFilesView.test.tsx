@@ -13,6 +13,7 @@ import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FileViewerContext } from "@/shell/FileViewerContext";
+import { PROJECT_COMMENT_LINK_MAX_PAGES } from "@/shell/FileViewer";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import {
@@ -817,12 +818,13 @@ describe("Factory files", () => {
   });
 
   it.each([
-    ["", ""],
-    ["/mount", ""],
-    ["", "/proxy/6767"],
-  ])(
-    "routes same-project links in Markdown Preview before the session-file fallback: %s / base %s",
-    async (prefix, deploymentBase) => {
+    ["", "", false],
+    ["/mount", "", false],
+    ["", "/proxy/6767", false],
+    ["", "", true],
+  ] as const)(
+    "routes same-project links in Markdown Preview before the session-file fallback: %s / base %s / bounded %s",
+    async (prefix, deploymentBase, bounded) => {
       const state = await serve();
       vi.stubGlobal("__OMNIGENT_BASE_PATH__", deploymentBase);
       userEvent.setup();
@@ -836,7 +838,34 @@ describe("Factory files", () => {
       state.comments = [
         comment,
         { ...comment, id: "target", body: "Target review", status: "addressed" },
+        { ...comment, id: "linked", body: "Linked review", status: "addressed" },
       ];
+      let failContinuation = bounded;
+      state.onRequest = (request) => {
+        if (request.method !== "GET" || !request.url.pathname.endsWith("/files/file/comments"))
+          return undefined;
+        const cursor = request.url.searchParams.get("after");
+        if (cursor === "empty" && failContinuation) {
+          failContinuation = false;
+          return json({ error: { code: "unavailable", message: "Comments offline" } }, 500);
+        }
+        if (cursor?.startsWith("page-")) {
+          const number = Number(cursor.slice(5));
+          return json(
+            page(
+              number > PROJECT_COMMENT_LINK_MAX_PAGES ? [state.comments[2]] : [],
+              `page-${number + 1}`,
+            ),
+          );
+        }
+        return json(
+          cursor === "linked"
+            ? page(bounded ? [] : [state.comments[2]], "page-4")
+            : cursor === "empty"
+              ? page([], "linked")
+              : page(state.comments.slice(0, 2), "empty"),
+        );
+      };
       paths.length = 0;
       mount(
         <RoutingProvider value={basenamedRouting(prefix)}>
@@ -846,8 +875,37 @@ describe("Factory files", () => {
           </FileViewerContext.Provider>
         </RoutingProvider>,
         undefined,
-        [`${prefix}/?artifact=file&comment=comment`],
+        [`${prefix}/?artifact=file&comment=linked`],
       );
+      const unresolved = "Linked comment could not be resolved.";
+      if (bounded) {
+        expect(await screen.findByText(unresolved)).toBeVisible();
+        click("Retry comments");
+        await waitFor(() =>
+          expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(
+            PROJECT_COMMENT_LINK_MAX_PAGES + 1,
+          ),
+        );
+        expect(await screen.findByText(unresolved)).toBeVisible();
+        click("Load more comments");
+      }
+      expect(await screen.findByText("Linked review")).toBeVisible();
+      const commentReads = state.requests.filter((r) => r.url.pathname.endsWith("/comments"));
+      expect(commentReads.map((r) => r.url.searchParams.get("after"))).toEqual(
+        bounded
+          ? [
+              null,
+              "empty",
+              "empty",
+              "linked",
+              ...Array.from(
+                { length: PROJECT_COMMENT_LINK_MAX_PAGES - 2 },
+                (_, i) => `page-${i + 4}`,
+              ),
+            ]
+          : [null, "empty", "linked"],
+      );
+      expect(commentReads.every((r) => r.url.searchParams.get("limit") === "50")).toBe(true);
       await mode("Preview");
       const contentPath = `${deploymentBase}/v1/projects/project/files/other/content`;
       const related = await screen.findByRole("link", { name: "Related notes" });
@@ -871,7 +929,7 @@ describe("Factory files", () => {
       expect(openedViewer.searchParams.get("full")).toBe("1");
       fireEvent.click(await screen.findByText("Relative notes"));
       expect(paths).toEqual([]);
-      expect(screen.getByTestId("url")).toHaveTextContent("comment=comment");
+      expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
       await select(1, 9);
       fill("File comment", "Keep the original link excerpt");
       await mode("Preview");

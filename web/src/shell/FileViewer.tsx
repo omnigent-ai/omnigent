@@ -272,6 +272,7 @@ export function classifyAndRemapComments(
   return { open, addressed };
 }
 
+export const PROJECT_COMMENT_LINK_MAX_PAGES = 10;
 /** Floor (px) always reserved for the file-path label, so even a 1-char name
  * keeps a little breathing room before the toolbar collapses. */
 const TOOLBAR_MIN_TITLE_PX = 48;
@@ -640,6 +641,7 @@ function FileViewerBody({
       ? navigableFiles[currentNavIdx + 1]
       : null;
   const commentsQuery = useComments(conversationId, path);
+  const projectPaging = commentsQuery.projectPaging;
   const sessionCommentsQuery = useComments(conversationId);
   const addComment = useAddComment(conversationId);
   const updateComment = useUpdateComment(conversationId);
@@ -676,10 +678,12 @@ function FileViewerBody({
   ]);
   const commentsInitializedRef = useRef(false);
   const linkedCommentAppliedRef = useRef(false);
+  const [linkedCommentStatus, setLinkedCommentStatus] = useState<string | null>(null);
   useEffect(() => {
     if (!projectDocument) return;
     initialCommentIdRef.current = linkedCommentId ?? null;
     linkedCommentAppliedRef.current = false;
+    setLinkedCommentStatus(null);
   }, [projectDocument, linkedCommentId]);
   const viewModeInitializedRef = useRef(false);
   const prevOpenRef = useRef(open);
@@ -1232,7 +1236,20 @@ function FileViewerBody({
     const comment = (project ? [...openComments, ...addressedComments] : openComments).find(
       (c) => c.id === commentId,
     );
-    if (!comment) return;
+    if (!comment) {
+      if (!project || !open || !projectPaging) return;
+      setLinkedCommentStatus("Finding linked comment…");
+      if (projectPaging.loading) return;
+      if (
+        projectPaging.error ||
+        !projectPaging.hasMore ||
+        projectPaging.pageCount >= PROJECT_COMMENT_LINK_MAX_PAGES
+      )
+        setLinkedCommentStatus("Linked comment could not be resolved.");
+      else projectPaging.load();
+      return;
+    }
+    setLinkedCommentStatus(null);
     linkedCommentAppliedRef.current = true;
     commentsInitializedRef.current = true;
     setCommentsOpen(true);
@@ -1242,7 +1259,17 @@ function FileViewerBody({
       anchor_content: comment.anchor_content ?? "",
       comment_id: comment.id,
     });
-  }, [openComments, addressedComments, linkedCommentId]); // eslint-disable-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    openComments,
+    addressedComments,
+    linkedCommentId,
+    open,
+    projectPaging?.loading,
+    projectPaging?.error,
+    projectPaging?.hasMore,
+    projectPaging?.pageCount,
+  ]);
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -2722,6 +2749,9 @@ function FileViewerBody({
               Draft is unanchored: the selected text is no longer available. Your comment text is
               kept.
             </p>
+          )}
+          {project && linkedCommentStatus && !projectReadDenied && (
+            <p role="status">{linkedCommentStatus}</p>
           )}
           {(commentsOpen || projectDocument) && !projectReadDenied && (
             <CommentsPanel
