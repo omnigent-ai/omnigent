@@ -111,6 +111,7 @@ from omnigent.session_recovery import (
     SessionRecovery,
     reject_recovery_labels,
 )
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
@@ -134,6 +135,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -149,6 +151,7 @@ from omnigent.stores.conversation_store import (
     ConversationStore,
     ConversationUpdateResult,
     CreatedSession,
+    DailyCostDelta,
     DailyCostState,
     DeletedConversation,
     DeliveryClaim,
@@ -316,6 +319,8 @@ _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
 )
+# Labels an agent-output append reads under the row lock it already takes.
+_AGENT_OUTPUT_LABEL_KEYS = (*_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS, RUN_INTERRUPTED_AT_LABEL_KEY)
 
 
 def _is_agent_output(item: NewConversationItem) -> bool:
@@ -943,7 +948,10 @@ def _fetch_labels_bulk(
     rows = session.execute(statement).all()
     out: dict[str, dict[str, str]] = {}
     for conv_id, key, value in rows:
-        if not key.startswith(RECOVERY_LABEL_PREFIX):
+        # Recovery pages opt into the expiry count; ordinary reads keep it private.
+        if not key.startswith(RECOVERY_LABEL_PREFIX) or (
+            key == EXPIRED_AUTOMATIC_LABEL and keys is not None and key in keys
+        ):
             out.setdefault(conv_id, {})[key] = value
     return out
 
@@ -2344,6 +2352,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         usage: dict[str, Any],
+        *,
+        daily_cost: DailyCostDelta | None = None,
     ) -> None:
         """
         Persist the cumulative LLM token usage for a conversation.
@@ -2357,12 +2367,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``{"input_tokens": 1500, "output_tokens": 350,
             "total_tokens": 1850}``. May carry a nested ``"by_model"``
             sub-dict (per-model token/cost buckets), hence ``Any``.
+        :param daily_cost: When set, also adds this increment to the
+            user's daily rollup (as :meth:`add_daily_cost` does) in the
+            same transaction, so a priced usage report costs one commit.
         """
         import json
 
         encoded_usage = json.dumps(usage)
 
+        now = now_epoch()
+
         def write(session: Session) -> None:
+            if daily_cost is not None:
+                # Account rows lock first, as in add_daily_cost and other owned-resource writes.
+                require_active_account(session, daily_cost.user_id)
             session.execute(
                 update(SqlConversationMetadata)
                 .where(
@@ -2371,6 +2389,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(session_usage=encoded_usage)
             )
+            if daily_cost is not None and daily_cost.delta_usd > 0:
+                self._add_daily_cost_rows(
+                    session, daily_cost.user_id, daily_cost.day_utc, daily_cost.delta_usd, now
+                )
 
         run_write_transaction(self._session_immediate, "set_session_usage", write)
 
@@ -2977,35 +2999,46 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             require_active_account(session, user_id)
-            dialect = session.bind.dialect.name if session.bind is not None else ""
-            if dialect in ("sqlite", "mysql", "mariadb") or is_postgresql_family(dialect):
-                self._upsert_daily_cost_dialect(session, dialect, user_id, day_utc, delta_usd, now)
-                return
-            # Generic dialect fallback — SELECT-then-INSERT/UPDATE in one
-            # transaction (race-safe under SERIALIZABLE / SQLite's
-            # single-writer semantics).
-            existing = session.get(
-                SqlUserDailyCost,
-                (current_workspace_id(), user_id, day_utc),
-            )
-            if existing is None:
-                session.add(
-                    SqlUserDailyCost(
-                        user_id=user_id,
-                        day_utc=day_utc,
-                        cost_usd=delta_usd,
-                        updated_at=now,
-                    )
-                )
-            else:
-                existing.cost_usd = existing.cost_usd + delta_usd
-                existing.updated_at = now
+            self._add_daily_cost_rows(session, user_id, day_utc, delta_usd, now)
 
         run_write_transaction(
             self._session_immediate,
             "add_daily_cost",
             write,
         )
+
+    def _add_daily_cost_rows(
+        self,
+        session: Session,
+        user_id: str,
+        day_utc: str,
+        delta_usd: float,
+        now: int,
+    ) -> None:
+        """Add *delta_usd* to the user's day row in the caller's transaction (account checked)."""
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+        if dialect in ("sqlite", "mysql", "mariadb") or is_postgresql_family(dialect):
+            self._upsert_daily_cost_dialect(session, dialect, user_id, day_utc, delta_usd, now)
+            return
+        # Generic dialect fallback — SELECT-then-INSERT/UPDATE in one
+        # transaction (race-safe under SERIALIZABLE / SQLite's
+        # single-writer semantics).
+        existing = session.get(
+            SqlUserDailyCost,
+            (current_workspace_id(), user_id, day_utc),
+        )
+        if existing is None:
+            session.add(
+                SqlUserDailyCost(
+                    user_id=user_id,
+                    day_utc=day_utc,
+                    cost_usd=delta_usd,
+                    updated_at=now,
+                )
+            )
+        else:
+            existing.cost_usd = existing.cost_usd + delta_usd
+            existing.updated_at = now
 
     def _upsert_daily_cost_dialect(
         self,
@@ -3617,7 +3650,104 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
+    # The host listing list_host_startup_work_page filters; an override or a replacement
+    # of the method no longer matches it.
+    _startup_work_listing = list_host_conversation_ids
+
+    def list_host_startup_work_page(
+        self,
+        host_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 500,
+    ) -> tuple[list[str], str | None]:
+        """
+        Read a window of the host's sessions, then which of them have startup work.
+
+        The window is up to *limit* sessions from the host index in id order, read with
+        their runner ids, where a move's claim shows. The window's ids then bound one
+        read of their saved inputs still waiting (``in_progress`` or ``incomplete``) and
+        one of their startup and catch-up labels.
+
+        A store whose host listing isn't the one defined here (a subclass that
+        translates ids, say, or a wrapper set on the class or the instance) gets the
+        unfiltered default through that listing, unless it overrides this method too;
+        such an override may call this one.
+        """
+        if (
+            getattr(self.list_host_conversation_ids, "__func__", None)
+            is not SqlAlchemyConversationStore._startup_work_listing
+            and getattr(self.list_host_startup_work_page, "__func__", None)
+            is SqlAlchemyConversationStore._startup_work_page
+        ):
+            return super().list_host_startup_work_page(host_id, after=after, limit=limit)
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        from omnigent.server.managed_hosts import is_move_claim
+        from omnigent.stores.automatic_updates import (
+            EXPIRED_AUTOMATIC_LABEL,
+            parse_automatic_expiry,
+        )
+
+        query = select(SqlConversationMetadata.id, SqlConversationMetadata.runner_id).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.host_id == host_id,
+        )
+        if after is not None:
+            query = query.where(SqlConversationMetadata.id > after)
+        with self._session("list_host_startup_work") as session:
+            window = session.execute(query.order_by(SqlConversationMetadata.id).limit(limit)).all()
+        next_after = window[-1].id if len(window) == limit else None
+        if not window:
+            return [], next_after
+        ids = [row.id for row in window]
+        with self._conv_session("list_host_startup_work_flags") as session:
+            waiting = set(
+                session.scalars(
+                    select(SqlConversationItem.conversation_id)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id.in_(ids),
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status.in_(
+                            [encode_item_status("in_progress"), encode_item_status("incomplete")]
+                        ),
+                    )
+                    .distinct()
+                )
+            )
+            labels = session.execute(
+                select(
+                    SqlConversationLabel.conversation_id,
+                    SqlConversationLabel.key,
+                    SqlConversationLabel.value,
+                ).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(ids),
+                    SqlConversationLabel.key.in_([STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL]),
+                )
+            ).all()
+        startup = {row.conversation_id: row.value for row in labels if row.key == STARTUP_LABEL}
+        unreported = {
+            row.conversation_id
+            for row in labels
+            if row.key == EXPIRED_AUTOMATIC_LABEL and parse_automatic_expiry(row.value).count
+        }
+        # Recovery's own order: a move's claim first, then a failed startup ends it.
+        return [
+            row.id
+            for row in window
+            if is_move_claim(row.runner_id)
+            or (
+                startup.get(row.id) != "failed"
+                and (row.id in startup or row.id in waiting or row.id in unreported)
+            )
+        ], next_after
+
+    _startup_work_page = list_host_startup_work_page
+
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        """Find pending work for at most 200 session IDs with one indexed, unordered read."""
         if not session_ids:
             return []
         if len(session_ids) > 200:
@@ -3724,6 +3854,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected: str,
         status: str | None,
         expired_since: int | None = None,
+        created_at: int | None = None,
     ) -> bool:
         from omnigent.stores.automatic_updates import (
             EXPIRED_AUTOMATIC_LABEL,
@@ -3739,6 +3870,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
             SqlConversationItem.status == encode_item_status(expected),
         )
+        if created_at is not None:
+            # The full primary key lets a created_at-partitioned table touch one partition.
+            match = (*match, SqlConversationItem.created_at == created_at)
         statement = (
             delete(SqlConversationItem).where(*match)
             if status is None
@@ -4209,13 +4343,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
-        # Only agent output can latch scheduled-run activity, so other appends
-        # skip loading those labels. Output racing a run's start predates its
-        # prompt, so the snapshot read need not see that run's label.
+        # Only agent output latches scheduled-run activity or ends a run interruption,
+        # so other appends skip these labels; output racing a run's start predates
+        # its prompt, so the snapshot read need not see that run's label.
         activity_label_keys = (
-            _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS
-            if any(_is_agent_output(item) for item in items)
-            else ()
+            _AGENT_OUTPUT_LABEL_KEYS if any(_is_agent_output(item) for item in items) else ()
         )
 
         def write(session: Session) -> list[ConversationItem]:
@@ -4480,6 +4612,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._record_scheduled_run_activity(
                 session, conversation_id, fresh_items, scheduled_run_labels, now
             )
+            self._clear_run_interruption(
+                session, conversation_id, fresh_items, scheduled_run_labels, now
+            )
 
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
@@ -4519,6 +4654,36 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stamp,
                 known_changed=True,
             )
+
+    @staticmethod
+    def _clear_run_interruption(
+        session: Session,
+        conversation_id: str,
+        fresh_items: list[tuple[int, NewConversationItem]],
+        labels: Mapping[str, str],
+        stamp: int,
+    ) -> None:
+        """New agent output means an interrupted run continued, so its marker ends.
+
+        ``labels`` holds the conversation's agent-output labels, read under its lock.
+        """
+        interrupted_at = labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+        if not interrupted_at:
+            return
+        if not any(_is_agent_output(item) for _, item in fresh_items):
+            return
+        # Clear only the marker read above; the read doesn't lock the label row,
+        # so a newer interruption committed since then must survive.
+        session.execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key == RUN_INTERRUPTED_AT_LABEL_KEY,
+                SqlConversationLabel.value == interrupted_at,
+            )
+            .values(value="", updated_at=stamp)
+        )
 
     def _fold_latest_activity_error(
         self,

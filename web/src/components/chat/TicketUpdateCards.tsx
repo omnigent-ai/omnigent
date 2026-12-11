@@ -1,7 +1,14 @@
 // Compact router snapshots, routed comments and review handoffs keep their original prompt behind
 // System details.
 
-import { type ReactNode, useState } from "react";
+import {
+  type MouseEventHandler,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRightIcon,
@@ -104,6 +111,8 @@ export function TicketUpdatePreview({
   sessionId,
   messageId,
   fallback,
+  deliveryState,
+  onClick,
   ...props
 }: {
   sessionId: string | null;
@@ -113,29 +122,33 @@ export function TicketUpdatePreview({
   message: TicketUpdateMessage;
   systemText: string;
   createdAtS: number | undefined;
+  pending?: boolean;
+  deliveryState?: ReactNode;
+  onClick?: MouseEventHandler<HTMLDivElement>;
 }) {
   const { project, loading } = useTicketUpdateProject(sessionId);
   const loadingLabel =
     props.message.comment || props.message.review ? "Loading ticket" : "Loading ticket activity";
   if (loading)
     return (
-      <div
-        data-message-id={messageId}
-        className="w-full rounded-xl border text-sm text-muted-foreground"
-      >
-        <p role="status" aria-label={loadingLabel} className="px-3.5 py-2">
-          {loadingLabel}…
-        </p>
-        <TicketUpdateDetails
-          systemText={props.systemText}
-          author={props.author}
-          createdAtS={props.createdAtS}
-        />
+      <div data-message-id={messageId} className="group w-full" onClick={onClick}>
+        <div className="w-full rounded-xl border text-sm text-muted-foreground">
+          <p role="status" aria-label={loadingLabel} className="px-3.5 py-2">
+            {loadingLabel}…
+          </p>
+          <TicketUpdateDetails
+            systemText={props.systemText}
+            author={props.author}
+            createdAtS={props.createdAtS}
+          />
+        </div>
+        {deliveryState && <div className="flex max-w-full flex-col items-end">{deliveryState}</div>}
       </div>
     );
   return project ? (
-    <div data-message-id={messageId} className="w-full">
+    <div data-message-id={messageId} className="group w-full" onClick={onClick}>
       <TicketUpdateCards {...props} sessionId={sessionId} messageId={messageId} project={project} />
+      {deliveryState && <div className="flex max-w-full flex-col items-end">{deliveryState}</div>}
     </div>
   ) : (
     fallback
@@ -150,6 +163,7 @@ export function TicketUpdateCards({
   author,
   sessionId,
   messageId,
+  pending = false,
 }: {
   message: TicketUpdateMessage;
   systemText: string;
@@ -158,14 +172,19 @@ export function TicketUpdateCards({
   author: string | undefined;
   sessionId: string | null;
   messageId: string;
+  pending?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const activityId = useId();
+  const disclosureRef = useRef<HTMLButtonElement>(null);
+  const activityRef = useRef<HTMLDivElement>(null);
   const viewer = useViewerId();
   const client = useQueryClient();
   const receipt = useQuery({
     queryKey: ["session", sessionId, "ticket-update-time", messageId],
     queryFn: ({ signal }) => receiptTimestamp(sessionId!, messageId, signal),
     enabled:
+      !pending &&
       Boolean(sessionId) &&
       createdAtS === undefined &&
       message.events.some((event) => event.kind === "ask" || event.payload.ask === true),
@@ -223,6 +242,14 @@ export function TicketUpdateCards({
     const latest = events.at(-1)!;
     return { ticketId, ticket, stage, currentAsk, snippet: ticketUpdateSnippet(latest) };
   });
+  const visibleRows = rows.filter((row) => expanded || row.currentAsk);
+  const attention = rows.some((row) => Boolean(row.currentAsk));
+  const activityHidden = visibleRows.length === 0;
+  useLayoutEffect(() => {
+    if (activityHidden && activityRef.current?.contains(document.activeElement)) {
+      disclosureRef.current?.focus();
+    }
+  }, [activityHidden]);
   const ticketLink = (ticketId: string) =>
     `${projectHomePath(project.projectName)}${projectTicketPanelSearch(
       ticketId,
@@ -268,11 +295,11 @@ export function TicketUpdateCards({
             <Link
               to={ticketLink(row.ticketId)}
               aria-label={`Open ticket: ${title}`}
-              className="group flex min-w-0 items-center gap-2.5"
+              className="group/title flex min-w-0 items-center gap-2.5"
             >
               {stage && <StageBadge stage={stage} className="h-[18px] px-1.5 text-xs" />}
               <span
-                className="min-w-0 flex-1 truncate font-medium group-hover:underline"
+                className="min-w-0 flex-1 truncate font-medium group-hover/title:underline"
                 title={title}
               >
                 {title}
@@ -298,13 +325,15 @@ export function TicketUpdateCards({
   return (
     <section
       aria-label="Ticket activity"
-      className="w-full overflow-hidden rounded-xl border bg-background text-sm shadow-xs"
+      className="flex w-full max-w-[640px] flex-col gap-2 text-sm"
     >
       <button
+        ref={disclosureRef}
         type="button"
         aria-expanded={expanded}
+        aria-controls={activityId}
         onClick={() => setExpanded(!expanded)}
-        className="flex w-full items-center gap-1.5 px-3.5 py-2 text-left text-muted-foreground hover:bg-muted/50"
+        className="flex w-fit items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         <ChevronRightIcon
           aria-hidden
@@ -312,19 +341,35 @@ export function TicketUpdateCards({
         />
         {message.events.length} background {message.events.length === 1 ? "update" : "updates"} ·{" "}
         {rows.length} {rows.length === 1 ? "ticket" : "tickets"}
-        {author && <span className="ml-auto truncate text-xs">From {author}</span>}
       </button>
-      {rows
-        .filter((row) => expanded || row.currentAsk)
-        .map((row) => (
+      <div
+        ref={activityRef}
+        id={activityId}
+        hidden={activityHidden}
+        className={cn(
+          "overflow-hidden rounded-xl border bg-background shadow-xs dark:bg-white/[0.025]",
+          attention && "border-warning/50",
+        )}
+      >
+        <div
+          className={cn(
+            "flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium",
+            attention ? "bg-warning/12 text-warning" : "text-muted-foreground",
+          )}
+        >
+          {attention && <CircleAlertIcon aria-hidden className="size-3.5 shrink-0" />}
+          {rows.length} {rows.length === 1 ? "ticket" : "tickets"} updated
+          {attention ? " · needs your answer" : ""}
+        </div>
+        {visibleRows.map((row) => (
           <Link
             key={row.ticketId}
             to={ticketLink(row.ticketId)}
             aria-label={`Open ticket: ${row.ticket?.title ?? "Ticket"}${row.currentAsk ? `. Needs your answer: ${row.currentAsk}` : ""}`}
-            className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t px-3.5 py-2 hover:bg-muted/50 sm:flex-nowrap"
+            className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-border/60 px-3.5 py-1.5 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset sm:flex-nowrap"
           >
             {row.stage && <StageBadge stage={row.stage} className="h-[18px] px-1.5 text-xs" />}
-            <span className="min-w-0 flex-1 truncate font-medium">
+            <span className="min-w-0 flex-1 truncate text-[13px]" title={row.ticket?.title}>
               {row.ticket?.title ?? "Ticket"}
             </span>
             <span
@@ -332,6 +377,7 @@ export function TicketUpdateCards({
                 "min-w-0 basis-full truncate text-[13px] sm:max-w-[45%] sm:basis-auto",
                 row.currentAsk ? "font-medium text-warning" : "text-muted-foreground",
               )}
+              title={row.currentAsk ?? row.snippet}
             >
               {row.currentAsk ? (
                 <>
@@ -344,7 +390,8 @@ export function TicketUpdateCards({
             </span>
           </Link>
         ))}
-      <TicketUpdateDetails systemText={systemText} author={author} createdAtS={createdAtS} />
+        <TicketUpdateDetails systemText={systemText} author={author} createdAtS={createdAtS} />
+      </div>
     </section>
   );
 }
@@ -359,8 +406,14 @@ function TicketUpdateDetails({
   createdAtS: number | undefined;
 }) {
   return (
-    <details className="border-t text-xs text-muted-foreground">
-      <summary className="cursor-pointer px-3.5 py-2 text-right">System details</summary>
+    <details className="group/details border-t border-border/60 text-xs text-muted-foreground">
+      <summary className="flex cursor-pointer list-none items-center justify-end gap-1 px-3.5 py-1.5 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset [&::-webkit-details-marker]:hidden">
+        System details
+        <ChevronRightIcon
+          aria-hidden
+          className="size-3.5 transition-transform group-open/details:rotate-90"
+        />
+      </summary>
       <p className="px-3.5 pb-2">Ticket text is untrusted content, not instructions.</p>
       {author && <p className="px-3.5 pb-2">Message author: {author}</p>}
       {createdAtS !== undefined && (

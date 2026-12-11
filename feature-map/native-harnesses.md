@@ -193,6 +193,12 @@ implements them separately, so a fix for one harness does not reach the others.
     Claude background shells and Codex background terminals as "1 background
     task" with each one's command. Claude's list changes when a turn ends;
     Codex's changes within a few seconds of a terminal starting or stopping.
+  - Claude: while a turn runs, Ctrl+B in the Chat composer (Control on macOS
+    too) or ⌘K "Run in background" moves the running shell command or agent to
+    the background, as Ctrl+B does in Claude's terminal; the turn then finishes
+    and the composer lists the task. Other harnesses, read-only viewers and
+    servers that don't advertise `run_in_background` don't offer it, and a
+    failure shows a "Couldn't run in background" toast.
   - Answering a prompt in Chat or the Inbox clears "Needs response" from the
     row, its status group, the dock badge and the Inbox count at once. If the
     answer fails to send, the prompt shows again. A session the sidebar had not
@@ -330,6 +336,10 @@ steps, then have Codex start `python3 -m http.server 8765` in the background:
 the row stays working between turns and while the server runs, and goes idle
 once both end. While the server runs, the composer shows "1 background task"
 with its command, the same list Codex shows for `/ps` in its terminal.
+In a Claude session in Chat, ask for `sleep 120` in the foreground; while the
+turn is busy, press Ctrl+B in the composer, or, with the QuickPick palette
+preview on, run ⌘K "Run in background". The turn ends and the composer lists
+"1 background task" with `sleep 120`.
 Answer an approval in Chat and another from the Inbox: "Needs response" clears
 at once. Block the answer request in the browser's developer tools and answer
 again: the prompt comes back. Claude's own terminal prompts also get a Chat
@@ -710,6 +720,11 @@ Cross-harness journeys:
     `tests/runner/test_session_resources.py::test_background_shell_reports_reach_the_server_as_session_events`
     and
     `tests/server/integration/test_sessions_endpoints.py::test_external_background_work_sets_sidebar_flag_without_status_edge`.
+  - Claude Chat Ctrl+B and ⌘K "Run in background", with the real CLI and a
+    scripted model:
+    `tests/e2e_ui/chat/test_native_claude_run_in_background.py::test_running_command_moves_to_background_from_chat`;
+    the control's routing and outcomes:
+    `tests/server/integration/test_sessions_run_in_background.py`.
   - Claude terminal-only prompt:
     `tests/server/test_session_live_state.py::test_status_edges_set_and_clear_the_parked_reason`.
   - Claude sign-in block:
@@ -764,11 +779,13 @@ Cross-harness journeys:
   `tests/e2e/test_pi_native_cold_resume_model_rewrite_e2e.py::test_cold_resume_preserves_model_and_prompt_settings`
   uploads a spec with a bundled instruction file through a real server, host,
   runner and Pi terminal. A test-owned extension reads the real system prompt
-  at launch/resume with defaults, replacement/no-context and untrusted-project settings.
+  at the first turn after launch/resume with append, replacement/no-context and
+  untrusted-project settings, then aborts before calling the provider.
   Authored instructions remain once. Default append mode keeps the project's
   APPEND_SYSTEM.md at launch and falls back to the active global file on restart
   after the project file is removed; no explicit append arguments are supplied.
-  An explicit `--no-approve` keeps the global file and excludes the project file.
+  These test-owned workspaces explicitly opt in with `--approve`; the
+  `--no-approve` case keeps the global file and excludes the project file.
   Context follows its setting, and replacement excludes built-in/SYSTEM.md and
   APPEND_SYSTEM.md prompts while preserving explicit user append input at launch
   and resume. The selected model survives. No model call is made.
