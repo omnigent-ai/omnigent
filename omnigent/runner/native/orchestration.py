@@ -3014,6 +3014,7 @@ async def _auto_create_pi_terminal(
     pi_tools: list[_JsonObject] = []
     try:
         from omnigent.runner.journal_tools import server_workflows_enabled
+        from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
             filter_workflow_tool_schemas,
@@ -3028,6 +3029,23 @@ async def _auto_create_pi_terminal(
         pi_tools = await filter_native_relay_browser_tools(
             relay_tools, session_id=session_id, server_client=server_client
         )
+        # Pi registers tools only at startup, so the session's MCP tools must be
+        # discovered now; the comment relay's later discovery never reaches Pi.
+        if spec_for_tools is not None and spec_for_tools.mcp_servers and server_client is not None:
+            mcp = await ProxyMcpManager(session_id, server_client).schemas_for(spec_for_tools)
+            registered = {tool["name"] for tool in pi_tools}
+            pi_tools.extend(
+                {key: schema[key] for key in ("name", "description", "parameters")}
+                for schema in mcp.schemas
+                if schema["name"] not in registered
+            )
+            for service, error in mcp.failures.items():
+                _logger.warning(
+                    "Pi-native MCP %r unavailable: %s",
+                    service,
+                    error,
+                    extra={"session_id": session_id},
+                )
     except Exception:  # tool registration is additive
         _logger.warning(
             "Failed to build pi-native tool schemas for session %s; "
