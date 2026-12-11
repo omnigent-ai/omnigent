@@ -23,12 +23,12 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from tests._helpers.statements import recorded_statements
 
 
-def _input(message="saved prompt", **kwargs):
+def _input(message="saved prompt", stable_id=None, **kwargs):
     return NewConversationItem(
         type="message",
         response_id=PENDING_INPUT_RESPONSE_ID,
         status="in_progress",
-        stable_id=uuid4().hex,
+        stable_id=stable_id or uuid4().hex,
         data=MessageData(role="user", content=[{"type": "input_text", "text": message}]),
         **kwargs,
     )
@@ -111,6 +111,18 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
     assert first.list_pending_inputs(session.id) == [fresh]
     first.settle_pending_inputs(session.id, cancel=True)
     assert first.get_labels(session.id, (STARTUP_LABEL,)) == {}
+
+
+def test_settlement_returns_submitted_inputs_in_send_order(db_uri):
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    # Ids that sort opposite to send order show the result follows position.
+    saved = store.append(session.id, [_input(stable_id=f"{index:032x}") for index in (3, 2, 1)])
+    for item in saved:
+        assert store.transition_pending_input(
+            session.id, item.id, expected="in_progress", status="incomplete"
+        )
+    assert store.settle_pending_inputs(session.id) == [item.id for item in saved]
 
 
 def test_pending_input_cleanup_rolls_back_labels_and_deletions_together(db_uri, monkeypatch):

@@ -145,8 +145,8 @@ def test_oldest_index_retries_unstamped_ddl_without_losing_documents(
         assert [dict(item._mapping) for item in connection.execute(sa.select(docs))] == [row]
 
 
-def _pending_page_statement(db_uri: str, conversation_id: str) -> tuple[str, Any]:
-    """Return the driver statement and parameters of a production pending-input page."""
+def _pending_statement(db_uri: str, conversation_id: str, workload: str) -> tuple[str, Any]:
+    """Return the driver statement and parameters of a production pending-input read."""
     store = SqlAlchemyConversationStore(db_uri)
     executed: list[tuple[str, Any]] = []
 
@@ -155,15 +155,19 @@ def _pending_page_statement(db_uri: str, conversation_id: str) -> tuple[str, Any
 
     sa.event.listen(store._conv_engine, "before_cursor_execute", record)
     try:
-        store.list_pending_inputs_page(conversation_id, after=0, limit=20)
+        if workload == "pending-settle":
+            store.settle_pending_inputs(conversation_id)
+        else:
+            store.list_pending_inputs_page(conversation_id, after=0, limit=20)
     finally:
         sa.event.remove(store._conv_engine, "before_cursor_execute", record)
-    [page] = [entry for entry in executed if "conversation_items" in entry[0]]
-    return page
+    [read] = [entry for entry in executed if "FROM conversation_items" in entry[0]]
+    return read
 
 
 @pytest.mark.parametrize(
-    "workload", ["attention", "stream", "all-streams", "ticket-sessions", "pending-inputs"]
+    "workload",
+    ["attention", "stream", "all-streams", "ticket-sessions", "pending-inputs", "pending-settle"],
 )
 def test_retention_and_eviction_plans_use_ordered_indexes(
     db_uri: str, engine: Engine, workload: str
@@ -171,8 +175,8 @@ def test_retention_and_eviction_plans_use_ordered_indexes(
     docs, events = SqlBetaFactoryDoc, SqlBetaFactoryEvent
     conversation_id = "a" * 32
     statement: tuple[str, Any] | None = None
-    if workload == "pending-inputs":
-        statement = _pending_page_statement(db_uri, conversation_id)
+    if workload.startswith("pending-"):
+        statement = _pending_statement(db_uri, conversation_id, workload)
         with engine.begin() as connection:
             connection.execute(
                 sa.insert(SqlConversationItem),
@@ -201,7 +205,7 @@ def test_retention_and_eviction_plans_use_ordered_indexes(
             with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
                 connection.exec_driver_sql("ANALYZE conversation_items")
     with engine.begin() as connection:
-        if workload == "pending-inputs":
+        if workload.startswith("pending-"):
             expected, table = "ix_conversation_items_response_position", "conversation_items"
         elif workload == "ticket-sessions":
             links = SqlProjectTicketSession
@@ -303,6 +307,7 @@ def test_retention_and_eviction_plans_use_ordered_indexes(
             "pending-inputs": (
                 "workspace_id=? AND conversation_id=? AND response_id=? AND position>?"
             ),
+            "pending-settle": "workspace_id=? AND conversation_id=? AND response_id=?",
         }[workload]
         assert re.search(rf"\bSEARCH {table}\b", plan), plan
         assert f"({filters})" in plan, plan
@@ -310,4 +315,8 @@ def test_retention_and_eviction_plans_use_ordered_indexes(
         assert expected in {row._mapping["key"] for row in rows}, plan
     else:
         assert re.search(rf"\b{re.escape(expected)}\b", plan), plan
+    if workload == "pending-settle" and dialect == "postgresql":
+        # Settlement reads every pending row, so its limit never stops the scan early;
+        # PostgreSQL may then sort those rows instead of reading them in index order.
+        return
     assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan
