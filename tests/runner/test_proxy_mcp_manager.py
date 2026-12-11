@@ -34,6 +34,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.spec.types import AgentSpec, MCPServerConfig
+from omnigent.util import http_retry
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -125,6 +126,81 @@ def _make_manager(transport: _StubTransport) -> ProxyMcpManager:
     """
     client = httpx.AsyncClient(transport=transport, base_url="http://ap-server")
     return ProxyMcpManager(session_id="conv_test", ap_client=client)
+
+
+def _virtual_clock(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, float], list[float]]:
+    """Make rate-limit waits instant; return the clock and the pauses taken."""
+    clock = {"now": 0.0}
+    pauses: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock["now"])
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+    return clock, pauses
+
+
+def _rate_limited() -> httpx.Response:
+    return httpx.Response(429, headers={"Retry-After": "2"})
+
+
+@pytest.mark.asyncio
+async def test_call_tool_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429 means the server didn't take the call: send it again once the limit allows."""
+    _, pauses = _virtual_clock(monkeypatch)
+    ok = _json_resp(
+        {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "done"}]}}
+    )
+    transport = _StubTransport([_rate_limited(), ok])
+
+    output = await _make_manager(transport).call_tool(None, "sys_timer_cancel", {"timer_id": "t"})
+
+    assert output == "done"
+    assert len(transport.calls) == 2
+    assert transport.calls[0].body == transport.calls[1].body
+    assert pauses and pauses[0] >= 2
+
+
+@pytest.mark.asyncio
+async def test_call_tool_rate_limited_past_the_budget_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A limit that outlasts the wait fails with a clear rate-limited error."""
+    clock, pauses = _virtual_clock(monkeypatch)
+    transport = _StubTransport([_rate_limited() for _ in range(100)])
+
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="rate limiting"):
+        await _make_manager(transport).call_tool(None, "sys_timer_cancel", {"timer_id": "t"})
+
+    assert len(transport.calls) == len(pauses) + 1
+    assert clock["now"] <= 60
+    [record] = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "mcp_proxy_call_failed"
+    ]
+    assert record.attributes["http_status"] == 429
+    assert record.attributes["failure_phase"] == "http_status"
+
+
+@pytest.mark.asyncio
+async def test_schemas_for_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429 on tools/list is waited out, so the session keeps its tools."""
+    _, pauses = _virtual_clock(monkeypatch)
+    listed = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tools": [{"name": "github__search", "inputSchema": {"type": "object"}}]},
+        }
+    )
+    transport = _StubTransport([_rate_limited(), listed])
+
+    result = await _make_manager(transport).schemas_for(_make_spec("github"))
+
+    assert result.failures == {}
+    assert "github__search" in result.tool_names
+    assert pauses and pauses[0] >= 2
 
 
 # ── schemas_for ────────────────────────────────────────────────────────────

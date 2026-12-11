@@ -43,6 +43,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
 from omnigent.spec.types import AgentSpec
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -139,6 +140,10 @@ def _json_object_list(value: object) -> list[_JsonObject]:
     return [item for raw in value if (item := _json_object(raw)) is not None]
 
 
+# How long a proxied call waits out a 429 before failing; an interactive turn is waiting.
+_PROXY_RATE_LIMIT_BUDGET_S = 60.0
+
+
 class ProxyMcpManager:
     """Routes runner-side MCP calls through the Omnigent server MCP proxy endpoint.
 
@@ -232,11 +237,15 @@ class ProxyMcpManager:
             "params": {} if service else {"_omnigent_skip_registry": True},
         }
         try:
-            resp = await self._omnigent_client.post(
-                mcp_service_path(service) if service else self._mcp_url,
-                json=payload,
-                headers={"X-Omnigent-Session-Id": self._session_id} if service else {},
-                timeout=30.0,
+            # A rate limiter refuses before the server reads the request, so wait it out.
+            resp = await wait_out_rate_limits(
+                lambda: self._omnigent_client.post(
+                    mcp_service_path(service) if service else self._mcp_url,
+                    json=payload,
+                    headers={"X-Omnigent-Session-Id": self._session_id} if service else {},
+                    timeout=30.0,
+                ),
+                budget_s=_PROXY_RATE_LIMIT_BUDGET_S,
             )
             resp.raise_for_status()
             data = _response_json_object(resp)
@@ -495,20 +504,25 @@ class ProxyMcpManager:
                     else nullcontext(self._omnigent_client)
                 )
                 async with client_context as request_client:
-                    resp = await request_client.post(
-                        url,
-                        json=payload,
-                        headers={"X-Omnigent-Session-Id": self._session_id} if managed else {},
-                        # Short connect timeout still fails fast on an unreachable
-                        # server; the read timeout covers ordinary proxy request
-                        # hangs. Sub-agent dispatch returns an async handle
-                        # immediately and no longer holds this call for a child turn.
-                        timeout=httpx.Timeout(
-                            connect=10.0,
-                            read=MCP_PROXY_CALL_TIMEOUT_S,
-                            write=10.0,
-                            pool=10.0,
+                    # A rate limiter refuses before the server takes the call, so waiting
+                    # it out can't run the tool twice.
+                    resp = await wait_out_rate_limits(
+                        lambda client=request_client, body=payload: client.post(
+                            url,
+                            json=body,
+                            headers={"X-Omnigent-Session-Id": self._session_id} if managed else {},
+                            # Short connect timeout still fails fast on an unreachable
+                            # server; the read timeout covers ordinary proxy request
+                            # hangs. Sub-agent dispatch returns an async handle
+                            # immediately and no longer holds this call for a child turn.
+                            timeout=httpx.Timeout(
+                                connect=10.0,
+                                read=MCP_PROXY_CALL_TIMEOUT_S,
+                                write=10.0,
+                                pool=10.0,
+                            ),
                         ),
+                        budget_s=_PROXY_RATE_LIMIT_BUDGET_S,
                     )
                 failure_phase = "http_status"
                 resp.raise_for_status()
@@ -541,6 +555,11 @@ class ProxyMcpManager:
                     started=started,
                     response=resp,
                 )
+                if resp is not None and resp.status_code == 429:
+                    raise RuntimeError(
+                        f"Tool {tool_name!r} wasn't run: the server is rate limiting this "
+                        "session. Try again shortly."
+                    ) from exc
                 raise RuntimeError(
                     f"MCP proxy call failed for tool {tool_name!r} in session "
                     f"{self._session_id!r}: {exc}"
