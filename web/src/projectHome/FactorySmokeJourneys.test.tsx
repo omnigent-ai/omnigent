@@ -1478,6 +1478,33 @@ it("centers a linked activity entry in its own scroller and leaves the page wher
   windowScroll.mockRestore();
 });
 
+it("shows an automatic board check as System, not as the project owner who authorizes it", async () => {
+  // The entry keeps the owner's user id for authorization; the feed only changes its display.
+  const server = serve();
+  server.events.push(
+    { ...comment(1, "Board check: this ticket has stalled."), system: true },
+    comment(2, "Looking into it"),
+  );
+  server.ticket.last_position = 2;
+  await resolveIdentity();
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={null}
+      viewerId={PERSON}
+    />,
+  );
+  await screen.findByText("Looking into it");
+  const entry = (position: string) =>
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .find((item) => item.dataset.ticketEventPosition === position)!;
+  expect(within(entry("1")).getByText("System")).toBeVisible();
+  expect(within(entry("1")).queryByTestId("factory-avatar")).toBeNull();
+  expect(within(entry("2")).getByTestId("factory-avatar")).toBeVisible();
+});
+
 it("folds a long ask on its card, then jumps to and expands the whole comment", async () => {
   // The card's question is capped at 500 characters, so the rest exists only in the ask's
   // comment, which may not be on the loaded activity page yet.

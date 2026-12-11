@@ -452,9 +452,12 @@ def create_session_mcp_servers_router(
                 "Named sub-agents use their authored MCP services",
                 code=ErrorCode.INVALID_INPUT,
             )
-        require_runtime_support(
+        routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+        # The wrong-replica check reads the host store; keep it off the event loop.
+        await asyncio.to_thread(
+            require_runtime_support,
             [service],
-            host_id=await asyncio.to_thread(routing_host_id, conv, conversation_store),
+            host_id=routed_host_id,
             runner_id=conv.runner_id,
             host_registry=getattr(request.app.state, "host_registry", None),
             tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
