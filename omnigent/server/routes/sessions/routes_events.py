@@ -4697,6 +4697,29 @@ def register_events_routes(
                     f"Session {session_id!r} has no agent; cannot run slash command",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            from omnigent.server.server_config import (
+                require_harness_in_allowlist,
+                require_wrapper_label_allowed,
+                resolve_allowed_harnesses,
+            )
+
+            allowed = resolve_allowed_harnesses(request)
+            if allowed is not None:
+                import dataclasses
+
+                require_wrapper_label_allowed(allowed, conv.labels)
+                target_conv = (
+                    dataclasses.replace(conv, harness_override=None)
+                    if conv.harness_override == "auto"
+                    else conv
+                )
+                effective_harness = await asyncio.to_thread(
+                    _resolve_harness,
+                    target_conv,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+                require_harness_in_allowlist(allowed, effective_harness)
             if runner_router is not None:
                 await asyncio.to_thread(runner_router.require_runtime_support, conv)
             item_id = await _dispatch_skill_slash_command_to_runner(
@@ -4733,6 +4756,12 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        from omnigent.server.server_config import resolve_allowed_harnesses
+
+        event_allowed = resolve_allowed_harnesses(request)
+        event_policy_kwargs: dict[str, Any] = (
+            {"allowed_harnesses": event_allowed} if event_allowed is not None else {}
+        )
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -4763,6 +4792,7 @@ def register_events_routes(
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
             sender_context=not _has_runner_created_by_authority(request, conv)
             and await session_sender_context(request.app, conv),
+            **event_policy_kwargs,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
