@@ -144,6 +144,14 @@ def _next_changed(ws: Any, session_id: str, timeout: float = 5.0) -> dict[str, A
                     return item
 
 
+def _next_removed(ws: Any, timeout: float = 5.0) -> list[str]:
+    deadline = time.monotonic() + timeout
+    while True:
+        frame = receive_json_before(ws, deadline)
+        if frame["type"] == "removed":
+            return list(frame["ids"])
+
+
 def _watch(ws: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
     ws.send_text(json.dumps({"type": "watch", "session_ids": ids}))
     deadline = time.monotonic() + 10
@@ -643,9 +651,19 @@ def test_one_users_sockets_share_each_ticks_read(
         ticks = len(reads)
         # One read of the union per tick, however many sockets wait on it.
         assert ticks and all(sorted(read) == sorted(ids) for read in reads)
+        # A change reaches every socket watching it from the same tick's read:
+        # no socket waits a further read for it.
         conversation_store.update_conversation(ids[1], title="renamed")
         assert _next_changed(a, ids[1])["title"] == "renamed"
+        reads_when_a_saw_it = len(reads)
         assert _next_changed(b, ids[1])["title"] == "renamed"
+        assert len(reads) == reads_when_a_saw_it, reads
+        # So does a removal: a row the user can no longer read.
+        stores[2].revoke(ALICE, ids[1])
+        assert ids[1] in _next_removed(a)
+        reads_when_a_saw_it = len(reads)
+        assert ids[1] in _next_removed(b)
+        assert len(reads) == reads_when_a_saw_it, reads
     assert _hubs_for(ALICE) == []
 
 
