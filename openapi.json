@@ -11552,6 +11552,54 @@
         ],
         "title": "SessionItem"
       },
+      "SessionItemCatchUpRequest": {
+        "description": "A batch of session cursors for the runner's catch-up read, at most 500 sessions.",
+        "properties": {
+          "limit": {
+            "default": 100,
+            "format": "int64",
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/SessionItemCursor"
+            },
+            "maxItems": 500,
+            "title": "Sessions",
+            "type": "array"
+          }
+        },
+        "title": "SessionItemCatchUpRequest",
+        "type": "object"
+      },
+      "SessionItemCursor": {
+        "description": "One session and the item id to read after; `None` reads from its start.",
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionItemCursor",
+        "type": "object"
+      },
       "SessionItemList": {
         "description": "Paginated list of session items; `data` is a page of `SessionItem`.",
         "properties": {
@@ -23766,6 +23814,56 @@
         "summary": "List Scheduled Task Runs",
         "tags": [
           "scheduled_tasks"
+        ]
+      }
+    },
+    "/v1/session-items/catch-up": {
+      "post": {
+        "description": "Return new items for many sessions bound to the calling runner.\n\nThe caller proves its runner identity with the tunnel binding token. Items\nare returned only for sessions bound to that runner; sessions that are\nunknown or bound elsewhere are skipped. Sessions without new items are\nabsent from `sessions`. A page with `has_more` continues from its last\nitem id.\n\n**Parameters**\n\n- `body` \u2014 Session cursors and the per-session page limit.\n\n**Returns:** `{\"sessions\": [{\"session_id\", \"data\", \"has_more\"}, ...]}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the binding token is missing.",
+        "operationId": "catch_up_session_items_v1_session_items_catch_up_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionItemCatchUpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The `after`/`before` cursor names an item that no longer exists (it was deleted, or archived out of the filtered set) so the keyset bound cannot be resolved. The `error.code` is `stale_cursor`. Enumeration cannot continue from this cursor: restart from the first page, without a cursor."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Catch Up Session Items",
+        "tags": [
+          "sessions"
         ]
       }
     },
