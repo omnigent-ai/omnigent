@@ -141,8 +141,10 @@ describe("ComposerSessionLinksMenu", () => {
     expect(chip).toHaveAttribute("href", "http://localhost:3004/");
     expect(chip).toHaveAttribute("target", "_blank");
     expect(menuButton()).toHaveTextContent("1");
-    const pinned = within(menu()).getByRole("region", { name: "Pinned" });
-    await user.click(within(pinned).getByRole("button", { name: "Unpin dashboard" }));
+    const links = within(menu()).getByRole("region", { name: "Links" });
+    const unpin = within(links).getByRole("button", { name: "Unpin dashboard" });
+    expect(unpin).toHaveAttribute("aria-pressed", "true");
+    await user.click(unpin);
     expect(chips()).toBeNull();
   });
 
@@ -217,14 +219,19 @@ describe("ComposerSessionLinksMenu", () => {
     );
     expect(input).toHaveValue("");
     expect(within(menu()).queryByRole("status")).toBeNull();
+    // The typed address isn't listed, so it leads Links as a pin row.
+    const links = within(menu()).getByRole("region", { name: "Links" });
+    expect(within(links).getAllByRole("listitem")[0]).toHaveAttribute(
+      "data-testid",
+      "session-links-pinned-row",
+    );
 
     await user.type(input, "example.com/status{Enter}");
     expect(within(chips()!).getByRole("link", { name: "example.com/status" })).toHaveAttribute(
       "href",
       "https://example.com/status",
     );
-    const pinned = within(menu()).getByRole("region", { name: "Pinned" });
-    await user.click(within(pinned).getByRole("button", { name: "Unpin localhost:5173/admin" }));
+    await user.click(within(menu()).getByRole("button", { name: "Unpin localhost:5173/admin" }));
     expect(within(chips()!).queryByRole("link", { name: "localhost:5173/admin" })).toBeNull();
   });
 
@@ -293,8 +300,20 @@ describe("ComposerSessionLinksMenu", () => {
     const user = userEvent.setup();
     renderBar();
     await user.click(menuButton());
-    expect(within(menu()).getByRole("region", { name: "Pinned" })).toBeInTheDocument();
+    expect(within(menu()).getByRole("region", { name: "Links" })).toBeInTheDocument();
     expect(menu()).not.toHaveTextContent("Links and files the agent shares");
+  });
+
+  it("keeps a pin whose message scrolled out listed so it can be unpinned", async () => {
+    useChatStore.setState({ blocks: [] });
+    pinSessionLink("conv-1", { kind: "file", target: "/ws/docs/plan.md", label: "plan.md" });
+    const user = userEvent.setup();
+    renderBar();
+    await user.click(menuButton());
+    const files = within(menu()).getByRole("region", { name: "Files" });
+    expect(within(files).getByTestId("session-links-pinned-row")).toHaveTextContent("plan.md");
+    await user.click(within(files).getByRole("button", { name: "Unpin plan.md" }));
+    expect(within(menu()).queryByRole("region", { name: "Files" })).toBeNull();
   });
 
   it("says when older messages aren't loaded and when there is nothing yet", async () => {

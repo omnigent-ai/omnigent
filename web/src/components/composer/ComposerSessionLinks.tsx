@@ -333,11 +333,24 @@ export function ComposerSessionLinksMenu({
     />
   );
   const linkOpener = (href: string) => (parseHttpUrl(href) ? { href, conversationId } : null);
+  // Pins whose source isn't listed (a typed address, or one whose message scrolled out) still
+  // need a row to unpin from, so they lead their category, newest pin first.
+  const pinRecency = [...pins].reverse();
+  const unlistedUrlPins = pinRecency.filter(
+    (pin) => pin.kind === "url" && !artifacts.links.some((link) => link.url === pin.target),
+  );
+  const unlistedFilePins = pinRecency.filter(
+    (pin) =>
+      pin.kind === "file" &&
+      !artifacts.files.some((file) => fileIdentity(file.path) === fileIdentity(pin.target)),
+  );
   const hasEntries =
-    pins.length > 0 ||
-    artifacts.links.length > 0 ||
-    artifacts.files.length > 0 ||
-    openPullRequests.length > 0;
+    unlistedUrlPins.length +
+      unlistedFilePins.length +
+      artifacts.links.length +
+      artifacts.files.length +
+      openPullRequests.length >
+    0;
 
   return (
     <Popover modal={false} open={open} onOpenChange={setOpen}>
@@ -384,23 +397,19 @@ export function ComposerSessionLinksMenu({
             {message}
           </p>
         ) : null}
-        {pins.length > 0 ? (
-          <Section title="Pinned">
-            {pins.map((pin) => (
+        {artifacts.links.length > 0 || unlistedUrlPins.length > 0 ? (
+          <Section title="Links">
+            {unlistedUrlPins.map((pin) => (
               <Row
-                key={`${pin.kind}:${pin.target}`}
+                key={`pin:${pin.target}`}
                 testId="session-links-pinned-row"
                 icon={<PinIconFor link={pin} className="size-4" />}
                 title={pin.label}
                 detail={pin.target}
-                open={pin.kind === "url" ? linkOpener(pin.target) : fileOpener(pin.target)}
+                open={linkOpener(pin.target)}
                 trailing={toggle(pin)}
               />
             ))}
-          </Section>
-        ) : null}
-        {artifacts.links.length > 0 ? (
-          <Section title="Links">
             {artifacts.links.map((link) => (
               <Row
                 key={link.url}
@@ -420,8 +429,19 @@ export function ComposerSessionLinksMenu({
             ))}
           </Section>
         ) : null}
-        {artifacts.files.length > 0 ? (
+        {artifacts.files.length > 0 || unlistedFilePins.length > 0 ? (
           <Section title="Files">
+            {unlistedFilePins.map((pin) => (
+              <Row
+                key={`pin:${pin.target}`}
+                testId="session-links-pinned-row"
+                icon={<PinIconFor link={pin} className="size-4" />}
+                title={pin.label}
+                detail={pin.target}
+                open={fileOpener(pin.target)}
+                trailing={toggle(pin)}
+              />
+            ))}
             {artifacts.files.map((file) => (
               <Row
                 key={file.path}

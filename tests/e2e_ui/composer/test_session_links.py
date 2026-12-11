@@ -167,7 +167,7 @@ def test_pin_shared_local_link_opens_and_survives_reload(
     links = menu.get_by_role("region", name="Links")
     expect(links.get_by_test_id("session-links-link-row")).to_contain_text("preview dashboard")
     links.get_by_role("button", name="Pin preview dashboard").click()
-    expect(menu.get_by_role("region", name="Pinned")).to_contain_text("preview dashboard")
+    expect(links.get_by_role("button", name="Unpin preview dashboard")).to_be_visible()
     page.keyboard.press("Escape")
     expect(menu).to_be_hidden()
 
