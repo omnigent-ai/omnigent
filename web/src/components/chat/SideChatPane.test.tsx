@@ -79,7 +79,9 @@ const loadingSession = vi.hoisted(() => ({ id: null as string | null }));
 const failedSession = vi.hoisted(() => ({ id: null as string | null }));
 // A conversation id whose snapshot hasn't arrived: like the real hook, it reports no session yet.
 const unfetchedSession = vi.hoisted(() => ({ id: null as string | null }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (id?: string | null) => ({
     session:
       id && (id === failedSession.id || id === unfetchedSession.id)
