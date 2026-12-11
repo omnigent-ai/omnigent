@@ -226,6 +226,7 @@ def _evidence(tmp_path: Path, name: str, payload: dict) -> None:
     print(f"EVIDENCE {name} {json.dumps(payload, default=str)[:4000]}", flush=True)
 
 
+@pytest.mark.min_runner_version("0.26.0")
 def test_goal_reads_before_codex_starts_report_the_goal_unavailable(
     tmp_path: Path, isolated_mock_llm_server_url: str
 ) -> None:
