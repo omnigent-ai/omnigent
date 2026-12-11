@@ -247,6 +247,9 @@ _CLAUDE_RESUME_ITEMS_PAGE_LIMIT = 1000
 _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR = 100
 # Configured launchers may bootstrap credentials and settings before Claude starts.
 _CLAUDE_MODEL_PROBE_TIMEOUT_S = 60.0
+#: How this process's latest model probe failed — ``"timeout"``, ``"exited"``
+#: or ``"launch_failed"`` — and when (monotonic); ``None`` once one answers.
+_last_model_probe_failure: tuple[str, float] | None = None
 #: Wall-clock cap for the per-alias resolution fan-out as a whole; aliases
 #: still unresolved when it expires keep their bare rows (the cache's
 #: revalidation retries them later). Allow one full probe wave, including
@@ -1345,6 +1348,7 @@ async def _run_claude_model_probe(
         )
     except OSError:
         _logger.warning("Claude model probe could not launch the claude CLI", exc_info=True)
+        _record_model_probe_failure("launch_failed")
         return None
     _proc.remember_process_group(process)
     try:
@@ -1357,6 +1361,7 @@ async def _run_claude_model_probe(
         if isinstance(exc, asyncio.CancelledError):
             raise
         _logger.warning("Claude model probe timed out")
+        _record_model_probe_failure("timeout")
         return None
     finally:
         close_subprocess_transport(process)
@@ -1368,8 +1373,33 @@ async def _run_claude_model_probe(
             stderr.decode(errors="replace").strip()[-500:],
         )
         if not stream_input or _parse_claude_picker_models(text) is None:
+            _record_model_probe_failure("exited")
             return None
+    _record_model_probe_failure(None)
     return text
+
+
+def _record_model_probe_failure(failure: str | None) -> None:
+    global _last_model_probe_failure
+    _last_model_probe_failure = None if failure is None else (failure, time.monotonic())
+
+
+def last_claude_model_probe_failure(*, since: float) -> str | None:
+    """How this process's latest Claude model probe failed, for the picker's reason.
+
+    :param since: A ``time.monotonic()`` reading; older failures are ignored.
+    :returns: ``"timeout"``, ``"exited"`` or ``"launch_failed"``, or ``None``
+        when no probe has failed since then. The host log has the details.
+    """
+    failure = _last_model_probe_failure
+    if failure is None or failure[1] < since:
+        return None
+    return failure[0]
+
+
+def claude_model_probe_timeout_s() -> float:
+    """Seconds one Claude model probe may run before it is stopped, e.g. ``60.0``."""
+    return _CLAUDE_MODEL_PROBE_TIMEOUT_S
 
 
 def _parse_claude_legacy_models(stdout: str) -> list[dict[str, Any]]:

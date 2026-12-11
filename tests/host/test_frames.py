@@ -814,6 +814,38 @@ def test_model_options_frames_round_trip() -> None:
     ]
 
 
+def test_model_options_frames_carry_refresh_and_why_there_is_no_catalog() -> None:
+    """A forced re-check and a failed lookup's reason cross the tunnel; older peers omit both."""
+    forced = decode_host_frame(
+        encode_host_frame(
+            HostModelOptionsFrame(request_id="req_models", harness="claude-native", refresh=True)
+        )
+    )
+    assert forced == HostModelOptionsFrame(
+        request_id="req_models", harness="claude-native", refresh=True
+    )
+    plain_wire = encode_host_frame(
+        HostModelOptionsFrame(request_id="req_models", harness="claude-native")
+    )
+    assert "refresh" not in json.loads(plain_wire)
+
+    pending = HostModelOptionsResultFrame(
+        request_id="req_models",
+        status="failed",
+        error="Still checking which Claude models this host can use.",
+        reason="probe_pending",
+        retry_after_s=5.0,
+    )
+    assert decode_host_frame(encode_host_frame(pending)) == pending
+    older_host = decode_host_frame(
+        encode_host_frame(
+            HostModelOptionsResultFrame(request_id="req_models", status="failed", error="x")
+        )
+    )
+    assert isinstance(older_host, HostModelOptionsResultFrame)
+    assert (older_host.reason, older_host.retry_after_s) == (None, None)
+
+
 def test_encode_injects_traceparent_under_active_span() -> None:
     """
     Encoding a host frame inside an active span stamps a W3C

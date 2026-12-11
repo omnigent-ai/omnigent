@@ -193,6 +193,9 @@ async def fs_setup(
                 continue
             if isinstance(frame, HostModelOptionsFrame):
                 reply = replies.get(f"model:{frame.harness}", {})
+                replies.setdefault(f"model-refresh:{frame.harness}", {}).setdefault(
+                    "seen", []
+                ).append(frame.refresh)
                 await comm.send_input(
                     {
                         "type": "websocket.receive",
@@ -203,6 +206,8 @@ async def fs_setup(
                                 models=reply.get("models", []),
                                 routable_models=reply.get("routable_models", []),
                                 error=reply.get("error"),
+                                reason=reply.get("reason"),
+                                retry_after_s=reply.get("retry_after_s"),
                             )
                         ),
                     }
@@ -431,10 +436,95 @@ async def test_host_model_options_returns_prelaunch_catalog(
         "routable_models": ["system.ai.claude-sonnet-4-6[1m]"],
         # A healthy catalog has no reason to report.
         "error": None,
+        "status": "ready",
+        "reason": None,
+        "retry_after_s": None,
     }
 
 
-async def test_host_model_options_probe_failure_returns_bad_gateway(
+@pytest.mark.parametrize(
+    ("harness", "host_answer", "expected"),
+    [
+        pytest.param(
+            "codex-native",
+            {"error": "the codex model probe failed — see the host log"},
+            {
+                "status": "unavailable",
+                "reason": "probe_failed",
+                "error": "the codex model probe failed — see the host log",
+                "retry_after_s": None,
+            },
+            id="older-host-probe-failure",
+        ),
+        pytest.param(
+            "codex",
+            {"error": "model options are unsupported for harness 'codex'"},
+            {
+                "status": "unsupported",
+                "reason": "unsupported_harness",
+                "error": (
+                    "codex doesn't list its models before launch, so new sessions use its default."
+                ),
+                "retry_after_s": None,
+            },
+            id="older-host-unsupported-harness",
+        ),
+        pytest.param(
+            "claude-native",
+            {
+                "error": "Still checking which Claude models this host can use.",
+                "reason": "probe_pending",
+                "retry_after_s": 5.0,
+            },
+            {
+                "status": "pending",
+                "reason": "probe_pending",
+                "error": "Still checking which Claude models this host can use.",
+                "retry_after_s": 5.0,
+            },
+            id="check-still-running",
+        ),
+        pytest.param(
+            "claude-native",
+            {
+                "error": "Claude didn't answer the model check within 60 s on this host.",
+                "reason": "probe_timeout",
+                "retry_after_s": 58.5,
+            },
+            {
+                "status": "unavailable",
+                "reason": "probe_timeout",
+                "error": "Claude didn't answer the model check within 60 s on this host.",
+                "retry_after_s": 58.5,
+            },
+            id="check-timed-out",
+        ),
+    ],
+)
+async def test_host_model_options_without_a_catalog_answers_why(
+    fs_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+    harness: str,
+    host_answer: dict[str, Any],
+    expected: dict[str, Any],
+) -> None:
+    """A host that answered without a catalog is a 200 saying why, from old hosts too."""
+    app, _reg, _comm, replies, _drain = fs_setup
+    replies[f"model:{harness}"] = {"status": "failed", **host_answer}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/{harness}/model-options")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"models": [], "routable_models": [], **expected}
+
+
+async def test_host_model_options_unrecognized_host_answer_is_bad_gateway(
     fs_setup: tuple[
         FastAPI,
         HostRegistry,
@@ -443,20 +533,38 @@ async def test_host_model_options_probe_failure_returns_bad_gateway(
         asyncio.Task[None],
     ],
 ) -> None:
-    """A failed host probe is a structured non-OK HTTP response."""
+    """An answer the server can't read stays a gateway error."""
     app, _reg, _comm, replies, _drain = fs_setup
-    replies["model:codex-native"] = {
-        "status": "failed",
-        "error": "the codex model probe failed — see the host log",
-    }
+    replies["model:codex-native"] = {"status": "exploded", "error": "?"}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.get(
-            f"/v1/hosts/{_HOST_ID}/harnesses/codex-native/model-options",
-        )
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/codex-native/model-options")
 
     assert resp.status_code == 502
-    assert resp.json() == {"detail": "the codex model probe failed — see the host log"}
+    assert resp.json() == {"detail": "host model-options answer not understood"}
+
+
+async def test_host_model_options_refresh_asks_the_host_to_check_again(
+    fs_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    """``?refresh=true`` reaches the host; a plain lookup doesn't force a check."""
+    app, _reg, _comm, replies, _drain = fs_setup
+    replies["model:claude-native"] = {"models": [{"id": "sonnet"}]}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        plain = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options")
+        forced = await client.get(
+            f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options?refresh=true"
+        )
+
+    assert (plain.status_code, forced.status_code) == (200, 200)
+    assert replies["model-refresh:claude-native"]["seen"] == [False, True]
 
 
 async def test_host_model_options_reports_probe_error_without_500(
@@ -494,6 +602,9 @@ async def test_host_model_options_reports_probe_error_without_500(
         "models": [],
         "routable_models": [],
         "error": "the codex model probe failed — see the host log",
+        "status": "empty",
+        "reason": None,
+        "retry_after_s": None,
     }
 
 

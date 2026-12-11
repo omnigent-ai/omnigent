@@ -7,6 +7,8 @@ import {
   cancelHarnessLogin,
   fetchHarnessLogin,
   fetchHostsNow,
+  HostModelCatalogUnavailable,
+  hostModelCheckRecheckMs,
   installHarnessOnHost,
   logoutHarnessOnHost,
   refreshHarnessAccountsOnHost,
@@ -16,6 +18,7 @@ import {
   useHostModelOptions,
   useHosts,
   useRefreshHarnessAccounts,
+  useRetryHostModelCheck,
   useInstallHarness,
   useInstallingHarnesses,
   useStoreCredential,
@@ -24,6 +27,7 @@ import {
 import * as host from "@/lib/host";
 import { applyHarnessFixResult } from "@/lib/harnessFix";
 import { ApiError } from "@/lib/sessionsApi";
+import { noteRateLimited, resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 
 const fetchMock = vi.fn();
 
@@ -1225,5 +1229,167 @@ describe("useDetectedCredentials", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     disabled.unmount();
     noHost.unmount();
+  });
+});
+
+describe("host model check answers", () => {
+  const CATALOG_URL = "/v1/hosts/host_1/harnesses/claude-native/model-options";
+  const noCatalog = (fields: Record<string, unknown>) =>
+    mockResponse({ models: [], routable_models: [], ...fields });
+  const checking = (retryAfterS: number) =>
+    noCatalog({
+      status: "pending",
+      reason: "probe_pending",
+      retry_after_s: retryAfterS,
+      error: "Still checking which Claude models this host can use.",
+    });
+  const failed = (retryAfterS: number) =>
+    noCatalog({
+      status: "unavailable",
+      reason: "probe_timeout",
+      retry_after_s: retryAfterS,
+      error: "Claude didn't answer the model check within 60 s on this host — see the host log.",
+    });
+  const ready = () =>
+    mockResponse({ models: [{ id: "sonnet" }], routable_models: [], status: "ready" });
+
+  afterEach(() => {
+    resetRateLimitWindowForTests();
+    focusManager.setFocused(undefined);
+    vi.useRealTimers();
+  });
+
+  it("re-asks within ±20% of the host's wait, never later than its 10 min backoff cap", () => {
+    const pending = new HostModelCatalogUnavailable("", "pending", "probe_pending", 5_000);
+    expect(hostModelCheckRecheckMs(pending, () => 0)).toBeCloseTo(4_000);
+    expect(hostModelCheckRecheckMs(pending, () => 1)).toBeCloseTo(6_000);
+    const longFailure = new HostModelCatalogUnavailable("", "unavailable", "probe_failed", 900_000);
+    expect(hostModelCheckRecheckMs(longFailure, () => 1)).toBe(600_000);
+    const unstated = new HostModelCatalogUnavailable("", "unavailable", "probe_failed", null);
+    expect(hostModelCheckRecheckMs(unstated, () => 0.5)).toBeCloseTo(60_000);
+    const unsupported = new HostModelCatalogUnavailable("", "unsupported", null, null);
+    expect(hostModelCheckRecheckMs(unsupported)).toBe(false);
+    expect(hostModelCheckRecheckMs(new Error("502 Bad Gateway"))).toBeNull();
+  });
+
+  it("shows the host's reason and re-asks on the host's schedule instead of every 15 s", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock
+      .mockResolvedValueOnce(checking(5))
+      .mockResolvedValueOnce(failed(60))
+      .mockResolvedValue(ready());
+    const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(HostModelCatalogUnavailable));
+    expect(result.current.error?.message).toBe(
+      "Still checking which Claude models this host can use.",
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(4_000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(2_500));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect((result.current.error as HostModelCatalogUnavailable).status).toBe("unavailable"),
+    );
+    expect(result.current.error?.message).toContain("didn't answer the model check");
+    // The failed check waits out the host's backoff, not the 15 s poll.
+    await act(async () => vi.advanceTimersByTimeAsync(55_000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(6_000));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops asking once the host says the harness lists no models before launch", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockResolvedValue(
+      noCatalog({
+        status: "unsupported",
+        reason: "unsupported_harness",
+        error: "codex doesn't list its models before launch, so new sessions use its default.",
+      }),
+    );
+    const { result } = renderHook(() => useHostModelOptions("host_1", "codex"), { wrapper });
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(HostModelCatalogUnavailable));
+    await act(async () => vi.advanceTimersByTimeAsync(15 * 60_000));
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks once per re-ask while a session picker and the host picker are both open", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockResolvedValue(failed(60));
+    const { result } = renderHook(
+      () => ({
+        hostPicker: useHostModelOptions("host_1", "claude-native"),
+        sessionPicker: useHostModelOptions("host_1", "claude-native", true),
+      }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(result.current.sessionPicker.error).toBeInstanceOf(HostModelCatalogUnavailable),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Re-asks at 60, 120, … 540 s: nine more requests between both surfaces.
+    await act(async () => vi.advanceTimersByTimeAsync(599_000));
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+  });
+
+  it("defers a re-ask that falls inside the page's rate-limit window", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockResolvedValueOnce(checking(5)).mockResolvedValue(ready());
+    const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(HostModelCatalogUnavailable));
+    noteRateLimited(30_000);
+    await act(async () => vi.advanceTimersByTimeAsync(25_000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a failed check once at a time and asks the host to check again until it settles", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock
+      .mockResolvedValueOnce(failed(60))
+      .mockResolvedValueOnce(checking(5))
+      .mockResolvedValue(failed(120));
+    const { result } = renderHook(
+      () => ({
+        options: useHostModelOptions("host_1", "claude-native"),
+        retry: useRetryHostModelCheck("host_1", "claude-native"),
+      }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(result.current.options.error).toBeInstanceOf(HostModelCatalogUnavailable),
+    );
+    act(() => {
+      result.current.retry();
+      result.current.retry();
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(fetchMock.mock.calls[1][0]).toBe(`${CATALOG_URL}?refresh=true`);
+    // Still checking: the follow-up keeps asking for the retried check.
+    await act(async () => vi.advanceTimersByTimeAsync(6_000));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(fetchMock.mock.calls[2][0]).toBe(`${CATALOG_URL}?refresh=true`);
+    // It failed again: later re-asks follow the host's backoff without forcing a check.
+    await act(async () => vi.advanceTimersByTimeAsync(100_000));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await act(async () => vi.advanceTimersByTimeAsync(50_000));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    expect(fetchMock.mock.calls[3][0]).toBe(CATALOG_URL);
   });
 });

@@ -148,6 +148,15 @@ _CREATE_DIR_TIMEOUT_S = 5.0
 # A clone runs git for up to the host's CLONE_TIMEOUT_S; wait a margin longer.
 _CLONE_REPOSITORY_TIMEOUT_S = 420.0
 _MODEL_OPTIONS_TIMEOUT_S = 15.0
+# How hosts too old to send a reason word an unsupported harness.
+_LEGACY_UNSUPPORTED_HARNESS_ERROR = "model options are unsupported for harness"
+# Reasons a host may give for a lookup without a catalog, mapped to the answer's status.
+_MODEL_OPTIONS_STATUS_BY_REASON: dict[str, Literal["pending", "unavailable", "unsupported"]] = {
+    "probe_pending": "pending",
+    "probe_timeout": "unavailable",
+    "probe_failed": "unavailable",
+    "unsupported_harness": "unsupported",
+}
 # Per-call timeout for host.install_harness round-trips. The host runs
 # `npm install -g <pkg>` — install_harness_cli caps that subprocess at 300s —
 # then recomputes readiness and sends the result back over the tunnel. The
@@ -251,6 +260,7 @@ async def _proxy_model_options(
     host_registry: HostRegistry,
     host_conn: HostConnection,
     harness: str,
+    refresh: bool = False,
 ) -> dict[str, Any]:
     """Ask a host for the model catalog it would use for a new session."""
     from omnigent.server.routes._host_model_options import request_host_model_options
@@ -261,6 +271,7 @@ async def _proxy_model_options(
             host_conn=host_conn,
             harness=harness,
             timeout_s=_MODEL_OPTIONS_TIMEOUT_S,
+            refresh=refresh,
         )
     except ConnectionError as exc:
         raise HTTPException(
@@ -275,6 +286,48 @@ async def _proxy_model_options(
                 f"{_MODEL_OPTIONS_TIMEOUT_S:.0f}s"
             ),
         ) from exc
+
+
+def _model_options_without_catalog(
+    result: dict[str, Any], host_id: str, harness: str
+) -> HostModelOptionsResponse:
+    """Answer a host's failed lookup with why it has no catalog.
+
+    Hosts too old to send a reason are classified by their message: an
+    unsupported harness says so, and anything else is a failed model check.
+
+    :param result: The host's ``failed`` answer.
+    :param host_id: The host that answered, for the log line.
+    :param harness: Canonical harness id, e.g. ``"claude-native"``.
+    :returns: The picker's 200 answer.
+    """
+    error = result.get("error")
+    error = error if isinstance(error, str) and error else "the host's model check failed"
+    reason = result.get("reason")
+    if not isinstance(reason, str) or reason not in _MODEL_OPTIONS_STATUS_BY_REASON:
+        legacy_unsupported = error.startswith(_LEGACY_UNSUPPORTED_HARNESS_ERROR)
+        reason = "unsupported_harness" if legacy_unsupported else "probe_failed"
+    status = _MODEL_OPTIONS_STATUS_BY_REASON[reason]
+    if status == "unsupported":
+        error = (
+            f"{harness} doesn't list its models before launch, so new sessions use its default."
+        )
+    retry_after = result.get("retry_after_s")
+    _logger.info(
+        "Host model options without a catalog: host=%s harness=%s status=%s reason=%s",
+        host_id,
+        harness,
+        status,
+        reason,
+    )
+    return HostModelOptionsResponse(
+        models=[],
+        routable_models=[],
+        error=error,
+        status=status,
+        reason=reason,
+        retry_after_s=retry_after if isinstance(retry_after, (int, float)) else None,
+    )
 
 
 async def _proxy_list_dir(
@@ -865,15 +918,26 @@ def _disk_status(host_registry: HostRegistry, host_id: str) -> dict[str, Any] | 
 class HostModelOptionsResponse(BaseModel):
     """Pre-launch model choices resolved by a host harness.
 
-    ``error`` carries the host's reason for an empty catalog — a probe that
-    failed on the host is not a transport failure, so the request still
-    succeeds and the picker can say WHY it is empty instead of a generic
-    "Models unavailable".
+    A host that answers without a catalog is not a gateway failure: ``status``
+    says why there are no rows and ``error`` says it in words for the picker.
+
+    :param status: ``"ready"`` with rows; ``"empty"`` when the harness lists
+        none; ``"pending"`` while the host's model check still runs;
+        ``"unavailable"`` when the check failed; ``"unsupported"`` when the
+        harness has no catalog to list before launch.
+    :param reason: Machine-readable cause when there are no rows, e.g.
+        ``"probe_timeout"``, ``"probe_failed"``, ``"probe_pending"`` or
+        ``"unsupported_harness"``.
+    :param retry_after_s: When asking again could get a different answer,
+        e.g. ``5.0`` while the check runs or the host's failure backoff.
     """
 
     models: list[dict[str, Any]]
     routable_models: list[str]
     error: str | None = None
+    status: Literal["ready", "empty", "pending", "unavailable", "unsupported"] = "ready"
+    reason: str | None = None
+    retry_after_s: float | None = None
 
 
 class LaunchRunnerRequest(BaseModel):
@@ -1204,16 +1268,20 @@ def create_hosts_router(
         request: Request,
         host_id: str,
         harness: str,
+        refresh: bool = Query(default=False),
     ) -> HostModelOptionsResponse:
         """Return pre-launch model choices resolved by the selected host.
 
         A preview of the host's ambient default catalog, not a binding
         snapshot: launch re-resolves with the session's agent spec, and the
         in-session picker reflects that launch snapshot once the runner is up.
+        A host that answers without a catalog gets a 200 whose ``status`` and
+        ``error`` say why; ``refresh`` asks the host to run its check again now.
 
         :raises HTTPException: 404 when the host is unknown, 403 when not the
             owner, 409 when offline or the host daemon is too old to list model
-            options, 502 on host-side failure, 504 on timeout.
+            options, 502 when the host connection drops or its answer is not
+            understood, 504 when the host does not answer in time.
         """
         user_id = require_user(request, auth_provider)
         host = await asyncio.to_thread(host_store.get_host, host_id)
@@ -1226,31 +1294,34 @@ def create_hosts_router(
             raise _host_absent_error(host)
         _require_harness_setup_support(conn, "pre-launch model listing")
 
+        canonical_harness = canonicalize_harness(harness) or harness
         result = await _proxy_model_options(
             host_registry=host_registry,
             host_conn=conn,
-            harness=canonicalize_harness(harness) or harness,
+            harness=canonical_harness,
+            refresh=refresh,
         )
+        if result.get("status") == "failed":
+            return _model_options_without_catalog(result, host.host_id, canonical_harness)
         if result.get("status") != "ok":
-            raise HTTPException(
-                status_code=502,
-                detail=str(result.get("error") or "host model-options lookup failed"),
-            )
+            raise HTTPException(status_code=502, detail="host model-options answer not understood")
         models = result.get("models")
         routable = result.get("routable_models")
         error = result.get("error")
+        rows = (
+            [model for model in models if isinstance(model, dict)]
+            if isinstance(models, list)
+            else []
+        )
         return HostModelOptionsResponse(
-            models=(
-                [model for model in models if isinstance(model, dict)]
-                if isinstance(models, list)
-                else []
-            ),
+            models=rows,
             # Every id the harness's endpoint routes: the picker names one
             # row per model, while a launch takes an exact id.
             routable_models=(
                 [m for m in routable if isinstance(m, str)] if isinstance(routable, list) else []
             ),
             error=error if isinstance(error, str) and error else None,
+            status="ready" if rows else "empty",
         )
 
     @router.post("/hosts/{host_id}/runners")

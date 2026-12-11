@@ -643,10 +643,13 @@ async def test_handle_model_options_claude_probe_failure_is_failed(
         HostModelOptionsFrame(request_id="req_models", harness="claude-native"),
     )
 
+    # The failed check backs off for 60 s before it runs again.
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
         error="the claude model probe failed — see the host log",
+        reason="probe_failed",
+        retry_after_s=60.0,
     )
     _cleanup_host(host)
 
@@ -876,6 +879,8 @@ async def test_handle_model_options_codex_probe_failure_is_failed(
         request_id="req_models",
         status="failed",
         error="the codex model probe failed — see the host log",
+        reason="probe_failed",
+        retry_after_s=60.0,
     )
     _cleanup_host(host)
 
@@ -892,6 +897,7 @@ async def test_handle_model_options_rejects_unsupported_harness() -> None:
         request_id="req_models",
         status="failed",
         error="model options are unsupported for harness 'cursor-native'",
+        reason="unsupported_harness",
     )
 
 

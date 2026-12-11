@@ -185,6 +185,14 @@ from omnigent.host.git_worktree import (
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
+from omnigent.host.model_checks import (
+    PROBE_FAILED,
+    PROBE_PENDING,
+    PROBE_TIMEOUT,
+    UNSUPPORTED_HARNESS,
+    ModelCheckAnswer,
+    ModelChecks,
+)
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
@@ -1306,6 +1314,16 @@ class ModelOptionsResult:
     routable_models: list[str]
 
 
+#: A picker request waits this long on a running model check, then hears
+#: "pending"; it stays inside the server's 15 s wait for the host.
+_MODEL_OPTIONS_ANSWER_WITHIN_S = 10.0
+#: When a picker told "pending" should ask again.
+_MODEL_OPTIONS_PENDING_RETRY_S = 5.0
+#: After a failed model check, wait 60 s before running it again, doubling to 10 min.
+_MODEL_CHECK_BACKOFF_INITIAL_S = 60.0
+_MODEL_CHECK_BACKOFF_MAX_S = 600.0
+
+
 def _model_configuration_source_for_harness(harness: str) -> dict[str, str] | None:
     """Resolve the host's ambient model provider without exposing credentials."""
     from omnigent.models.model_catalog import model_configuration_source, resolve_model_provider
@@ -1655,6 +1673,14 @@ class HostProcess:
         # lifetime. A tunnel reconnect retains successful or in-flight work;
         # a completed failed attempt may be retried.
         self._model_options_prewarm_task: asyncio.Task[bool] | None = None
+        # One model check per harness; a failed one backs off instead of
+        # running the CLI again for every picker poll.
+        self._model_checks: ModelChecks[ModelOptionsResult] = ModelChecks(
+            answer_within_s=_MODEL_OPTIONS_ANSWER_WITHIN_S,
+            pending_retry_s=_MODEL_OPTIONS_PENDING_RETRY_S,
+            backoff_initial_s=_MODEL_CHECK_BACKOFF_INITIAL_S,
+            backoff_max_s=_MODEL_CHECK_BACKOFF_MAX_S,
+        )
         # Discovery belongs to the daemon so connection retries share one
         # in-flight probe and registration waits for bounded discovery.
         self._capability_init_task: asyncio.Task[None] | None = None
@@ -4950,15 +4976,15 @@ class HostProcess:
         Runs both harness probes CONCURRENTLY, as detached background work —
         nothing (the tunnel, registration, readiness reporting, launches)
         ever waits on this. A picker request racing the boot probe joins the
-        same single-flight probe through the shared store instead of
-        starting a second one.
+        same model check instead of starting a second one, and a check that
+        failed recently is not run again until its backoff ends.
 
         :returns: Whether both catalogs were available. Probe failures are
             absorbed by the probe wrappers.
         """
         results = await asyncio.gather(
-            self._probed_codex_model_options(),
-            self._probed_claude_model_options(),
+            self._model_checks.settle("codex-native", self._codex_model_check),
+            self._model_checks.settle("claude-native", self._claude_model_check),
             return_exceptions=True,
         )
         return all(
@@ -5034,6 +5060,46 @@ class HostProcess:
         routable = list(config.routable_models) if config is not None else []
         return ModelOptionsResult(models=rows, routable_models=routable)
 
+    async def _codex_model_check(self) -> tuple[ModelOptionsResult | None, str]:
+        """Run the Codex model check, with the reason a failure gives the picker."""
+        return await self._probed_codex_model_options(), PROBE_FAILED
+
+    async def _claude_model_check(self) -> tuple[ModelOptionsResult | None, str]:
+        """Run the Claude model check, with the reason a failure gives the picker."""
+        from omnigent.harnesses.claude_native.main import last_claude_model_probe_failure
+
+        started = time.monotonic()
+        probed = await self._probed_claude_model_options()
+        timed_out = last_claude_model_probe_failure(since=started) == "timeout"
+        return probed, PROBE_TIMEOUT if timed_out else PROBE_FAILED
+
+    @staticmethod
+    def _model_check_failed(
+        frame: HostModelOptionsFrame,
+        answer: ModelCheckAnswer[ModelOptionsResult],
+        harness_label: str,
+    ) -> HostModelOptionsResultFrame:
+        """The picker's answer while a model check runs or after it failed."""
+        from omnigent.harnesses.claude_native.main import claude_model_probe_timeout_s
+
+        if answer.reason == PROBE_PENDING:
+            error = f"Still checking which {harness_label} models this host can use."
+        elif answer.reason == PROBE_TIMEOUT:
+            error = (
+                f"{harness_label} didn't answer the model check within "
+                f"{claude_model_probe_timeout_s():.0f} s on this host — see the host log."
+            )
+        else:
+            error = f"the {harness_label.lower()} model probe failed — see the host log"
+        retry_after = answer.retry_after_s
+        return HostModelOptionsResultFrame(
+            request_id=frame.request_id,
+            status="failed",
+            error=error,
+            reason=answer.reason,
+            retry_after_s=None if retry_after is None else max(1.0, round(retry_after, 1)),
+        )
+
     async def _handle_model_options(
         self,
         frame: HostModelOptionsFrame,
@@ -5053,7 +5119,10 @@ class HostProcess:
             # shared catalog, probed from the configured Codex binary itself.
             # No curated fallback and no serving-endpoints listing — a probe
             # that cannot run is a failed lookup, not a successful empty catalog.
-            probed = await self._probed_codex_model_options()
+            answer = await self._model_checks.answer(
+                "codex-native", self._codex_model_check, refresh=frame.refresh
+            )
+            probed = answer.value
             if probed is not None:
                 return HostModelOptionsResultFrame(
                     request_id=frame.request_id,
@@ -5061,11 +5130,7 @@ class HostProcess:
                     models=with_source(probed.models),
                     routable_models=probed.routable_models,
                 )
-            return HostModelOptionsResultFrame(
-                request_id=frame.request_id,
-                status="failed",
-                error="the codex model probe failed — see the host log",
-            )
+            return self._model_check_failed(frame, answer, "Codex")
 
         if harness in ("pi-native", "pi"):
             # ``pi`` is a canonical harness id (the gateway-wrapped headless
@@ -5081,6 +5146,7 @@ class HostProcess:
                     request_id=frame.request_id,
                     status="failed",
                     error="failed to resolve Pi model options",
+                    reason=PROBE_FAILED,
                 )
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,
@@ -5104,6 +5170,7 @@ class HostProcess:
                     request_id=frame.request_id,
                     status="failed",
                     error=str(exc),
+                    reason=PROBE_FAILED,
                 )
             except Exception:  # no catalog, never a crash
                 _logger.warning("Devin model catalog unavailable", exc_info=True)
@@ -5111,6 +5178,7 @@ class HostProcess:
                     request_id=frame.request_id,
                     status="failed",
                     error="failed to resolve Devin model options",
+                    reason=PROBE_FAILED,
                 )
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,
@@ -5181,8 +5249,12 @@ class HostProcess:
                 request_id=frame.request_id,
                 status="failed",
                 error=f"model options are unsupported for harness {frame.harness!r}",
+                reason=UNSUPPORTED_HARNESS,
             )
-        probed = await self._probed_claude_model_options()
+        answer = await self._model_checks.answer(
+            "claude-native", self._claude_model_check, refresh=frame.refresh
+        )
+        probed = answer.value
         if probed is not None:
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,
@@ -5190,11 +5262,7 @@ class HostProcess:
                 models=with_source(probed.models),
                 routable_models=probed.routable_models,
             )
-        return HostModelOptionsResultFrame(
-            request_id=frame.request_id,
-            status="failed",
-            error="the claude model probe failed — see the host log",
-        )
+        return self._model_check_failed(frame, answer, "Claude")
 
     @staticmethod
     def _dispatch_fs_op(
@@ -6184,6 +6252,7 @@ class HostProcess:
                 self._model_options_prewarm_task = None
                 from omnigent.models.model_catalog_store import shutdown_catalog_probes
 
+                await self._model_checks.shutdown()
                 await shutdown_catalog_probes()
             if self._reaper_task is not None:
                 self._reaper_task.cancel()

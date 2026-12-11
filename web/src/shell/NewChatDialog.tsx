@@ -342,7 +342,9 @@ import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
   useHostFileMentions,
+  HostModelCatalogUnavailable,
   useHostModelOptions,
+  useRetryHostModelCheck,
   useHosts,
   withoutSandboxHosts,
   type Host,
@@ -3849,6 +3851,7 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "codex-native", canLoadHostModels("codex-native"), {
     poll: selectedNativeHarness === "codex-native",
   });
+  const retryHostModelCheck = useRetryHostModelCheck(selectedHostId, selectedNativeHarness ?? "");
   const { data: hostPiModelOptions, isLoading: hostPiModelsLoading } = useHostModelOptions(
     selectedHostId,
     "pi-native",
@@ -4565,8 +4568,22 @@ function NewChatLandingContent({
               {!pickerModelsLoading &&
                 pickerModelOptions.length === 0 &&
                 !sandboxOffersHarnessDefault && (
-                  <div className="whitespace-normal px-2 py-1 text-xs text-muted-foreground">
+                  <div
+                    className="whitespace-normal px-2 py-1 text-xs text-muted-foreground"
+                    data-testid="new-chat-model-catalog-reason"
+                  >
                     {pickerModelsError?.message ?? "Models unavailable"}
+                    {pickerModelsError instanceof HostModelCatalogUnavailable &&
+                      pickerModelsError.status === "unavailable" && (
+                        <button
+                          type="button"
+                          className="ml-1 underline"
+                          data-testid="new-chat-model-check-retry"
+                          onClick={retryHostModelCheck}
+                        >
+                          Try again
+                        </button>
+                      )}
                   </div>
                 )}
             </>

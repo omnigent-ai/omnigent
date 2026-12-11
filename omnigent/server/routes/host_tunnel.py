@@ -1393,6 +1393,8 @@ async def _receive_loop(
                         "models": frame.models,
                         "routable_models": frame.routable_models,
                         "error": frame.error,
+                        "reason": frame.reason,
+                        "retry_after_s": frame.retry_after_s,
                     }
                 )
             continue

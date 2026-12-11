@@ -6,10 +6,11 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, waitUnlessAborted } from "@/lib/identity";
 import { getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
+import { rateLimitWaitMs } from "@/lib/throttleWindow";
 import type { NativeModelOption } from "@/lib/types";
 
 export interface HostDiskStatus {
@@ -201,12 +202,78 @@ export function useHosts(options: UseHostsOptions = {}) {
   });
 }
 
+/** Why a host answered the model picker without a catalog. */
+export type HostModelCatalogStatus = "pending" | "unavailable" | "unsupported";
+
+/**
+ * The host answered but has no catalog for the harness: its model check is
+ * still running, it failed, or the harness lists none before launch. The
+ * message is the host's reason, written for the picker.
+ */
+export class HostModelCatalogUnavailable extends Error {
+  readonly status: HostModelCatalogStatus;
+  readonly reason: string | null;
+  readonly retryAfterMs: number | null;
+
+  constructor(
+    message: string,
+    status: HostModelCatalogStatus,
+    reason: string | null,
+    retryAfterMs: number | null,
+  ) {
+    super(message);
+    this.name = "HostModelCatalogUnavailable";
+    this.status = status;
+    this.reason = reason;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+/** Re-ask after "still checking" when the host names no time. */
+export const HOST_MODEL_CHECK_PENDING_RECHECK_MS = 5_000;
+/** Re-ask after a failed check when the host names no backoff. */
+export const HOST_MODEL_CHECK_FAILED_RECHECK_MS = 60_000;
+/** The host's longest backoff after failed checks; re-asks never wait longer. */
+export const HOST_MODEL_CHECK_RECHECK_MAX_MS = 600_000;
+/** Re-asks are spread ±20% so pickers that heard the same answer don't return together. */
+export const HOST_MODEL_CHECK_RECHECK_JITTER = 0.2;
+
+const HOST_MODEL_CATALOG_STATUSES = new Set<string>(["pending", "unavailable", "unsupported"]);
+
+/**
+ * When to ask a host again after it answered without a catalog.
+ *
+ * @param error - The lookup's error.
+ * @param random - Jitter source, for tests.
+ * @returns `false` to stop asking (the harness lists no models before launch),
+ *   a jittered delay in ms, or `null` when *error* is not such an answer.
+ */
+export function hostModelCheckRecheckMs(
+  error: unknown,
+  random: () => number = Math.random,
+): number | false | null {
+  if (!(error instanceof HostModelCatalogUnavailable)) return null;
+  if (error.status === "unsupported") return false;
+  const wait =
+    error.retryAfterMs ??
+    (error.status === "pending"
+      ? HOST_MODEL_CHECK_PENDING_RECHECK_MS
+      : HOST_MODEL_CHECK_FAILED_RECHECK_MS);
+  const spread =
+    1 - HOST_MODEL_CHECK_RECHECK_JITTER + 2 * HOST_MODEL_CHECK_RECHECK_JITTER * random();
+  return Math.min(wait * spread, HOST_MODEL_CHECK_RECHECK_MAX_MS);
+}
+
 async function fetchHostModelOptions(
   hostId: string,
   harness: string,
+  { refresh = false }: { refresh?: boolean } = {},
 ): Promise<NativeModelOption[]> {
+  // Never ask inside the page's rate-limit window; wait it out instead.
+  const throttledMs = rateLimitWaitMs();
+  if (throttledMs > 0) await waitUnlessAborted(throttledMs, []);
   const res = await authenticatedFetch(
-    `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/model-options`,
+    `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/model-options${refresh ? "?refresh=true" : ""}`,
   );
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
@@ -218,11 +285,63 @@ async function fetchHostModelOptions(
     }
     throw new Error(detail);
   }
-  const body = (await res.json()) as { models?: NativeModelOption[]; error?: string };
+  const body = (await res.json()) as {
+    models?: NativeModelOption[];
+    error?: string;
+    status?: string;
+    reason?: string | null;
+    retry_after_s?: number | null;
+  };
   const models = body.models ?? [];
+  if (body.status !== undefined && HOST_MODEL_CATALOG_STATUSES.has(body.status)) {
+    throw new HostModelCatalogUnavailable(
+      body.error || "Models unavailable",
+      body.status as HostModelCatalogStatus,
+      body.reason ?? null,
+      typeof body.retry_after_s === "number" ? body.retry_after_s * 1_000 : null,
+    );
+  }
   // Backward compatibility with servers that encoded probe failure in a 200.
   if (models.length === 0 && body.error) throw new Error(body.error);
   return models;
+}
+
+function hostModelOptionsKey(hostId: string | null, harness: string, server: string | null) {
+  return ["host-model-options", hostId, harness, server] as const;
+}
+
+// Lookups whose next requests ask the host to run its check again, until it settles.
+const forcedModelChecks = new WeakMap<QueryClient, Set<string>>();
+
+function forcedModelChecksFor(queryClient: QueryClient): Set<string> {
+  let forced = forcedModelChecks.get(queryClient);
+  if (!forced) {
+    forced = new Set();
+    forcedModelChecks.set(queryClient, forced);
+  }
+  return forced;
+}
+
+/**
+ * Ask the host to run a harness's failed model check again now.
+ *
+ * One retry at a time per host and harness. Its requests carry `refresh` until
+ * the check settles; the host's backoff for other pickers ends only if it succeeds.
+ *
+ * @returns A callback that starts the retry; a no-op while one is running.
+ */
+export function useRetryHostModelCheck(hostId: string | null, harness: string): () => void {
+  const queryClient = useQueryClient();
+  const server = getOmnigentServerIdentity();
+  return useCallback(() => {
+    if (hostId === null) return;
+    const queryKey = hostModelOptionsKey(hostId, harness, server);
+    const forced = forcedModelChecksFor(queryClient);
+    const forcedKey = JSON.stringify(queryKey);
+    if (forced.has(forcedKey)) return;
+    forced.add(forcedKey);
+    void queryClient.refetchQueries({ queryKey, exact: true }, { cancelRefetch: true });
+  }, [queryClient, hostId, harness, server]);
 }
 
 // A shared request may start from an inactive observer while another needs retries.
@@ -255,19 +374,46 @@ export function useHostModelOptions(
       if (pollers.size === 0) modelCatalogPollers.delete(queryClient);
     };
   }, [queryClient, pollerKey, canRefresh]);
-  const query = useQuery({
-    queryKey: ["host-model-options", hostId, harness, server],
-    queryFn: () => fetchHostModelOptions(hostId as string, harness),
+  const queryKey = hostModelOptionsKey(hostId, harness, server);
+  const forcedKey = JSON.stringify(queryKey);
+  const stillListable = (query: { state: { error: unknown } }) =>
+    hostModelCheckRecheckMs(query.state.error, () => 0.5) !== false;
+  const query = useQuery<NativeModelOption[], Error>({
+    queryKey,
+    queryFn: async () => {
+      const forced = forcedModelChecksFor(queryClient);
+      const refresh = forced.has(forcedKey);
+      let settled = true;
+      try {
+        return await fetchHostModelOptions(hostId as string, harness, { refresh });
+      } catch (error) {
+        // A retried check keeps asking with refresh until the host settles it.
+        settled = !(error instanceof HostModelCatalogUnavailable && error.status === "pending");
+        throw error;
+      } finally {
+        if (refresh && settled) forced.delete(forcedKey);
+      }
+    },
     enabled: enabled && hostId !== null,
     // Poll the active picker for provider changes; inactive harnesses can
     // fetch eagerly without periodic refreshes or background retries.
     staleTime: 15_000,
-    refetchInterval: canRefresh ? 15_000 : false,
-    ...(!poll && { refetchOnWindowFocus: false, refetchOnReconnect: false }),
+    // One schedule per host and harness: every observer's timer restarts on
+    // each query update, so open surfaces share one request per re-ask.
+    refetchInterval: (catalogQuery) => {
+      if (!canRefresh) return false;
+      return hostModelCheckRecheckMs(catalogQuery.state.error) ?? 15_000;
+    },
+    ...(poll
+      ? { refetchOnWindowFocus: stillListable, refetchOnReconnect: stillListable }
+      : { refetchOnWindowFocus: false, refetchOnReconnect: false }),
     // Retry boot-probe races while any picker uses this catalog. Persistent
-    // failures surface after bounded backoff (~22 s).
-    retry: (failureCount) =>
-      (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 && failureCount < 6,
+    // failures surface after bounded backoff (~22 s). A host that answered
+    // without a catalog is re-asked on its own schedule instead.
+    retry: (failureCount, error) =>
+      !(error instanceof HostModelCatalogUnavailable) &&
+      (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 &&
+      failureCount < 6,
     retryDelay: (attempt) => Math.min(5_000, 1_000 * 2 ** attempt),
   });
   const previouslyRefreshing = useRef(canRefresh);
