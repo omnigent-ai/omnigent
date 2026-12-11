@@ -159,7 +159,7 @@ class SessionDriver:
     def send(self, turn: Turn) -> httpx.Response:
         """Send the turn's user message through the client link."""
         response = self.send_raw(turn)
-        assert response.status_code < 400, response.text
+        assert response.status_code < 400, f"HTTP {response.status_code}: {response.text}"
         return response
 
     def send_raw(self, turn: Turn, *, timeout: float = 90.0) -> httpx.Response:

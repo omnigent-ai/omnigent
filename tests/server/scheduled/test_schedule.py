@@ -281,6 +281,31 @@ def test_retries_of_an_occurrence_count_up_from_its_original_key() -> None:
     ]
 
 
+def test_earlier_trigger_keys_list_an_occurrences_tries_before_a_retry() -> None:
+    from omnigent.server.scheduled.schedule import earlier_trigger_keys, retry_trigger_key
+
+    first = retry_trigger_key("schedule:1700000000")
+    third = retry_trigger_key(retry_trigger_key(first))
+    assert earlier_trigger_keys("schedule:1700000000") == []
+    assert earlier_trigger_keys(first) == ["schedule:1700000000"]
+    assert earlier_trigger_keys(third) == [
+        "schedule:1700000000",
+        "retry:1:schedule:1700000000",
+        "retry:2:schedule:1700000000",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("attempt", "step"), [(1, 30), (2, 60), (3, 120), (4, 240), (5, 300), (9, 300)]
+)
+def test_a_deferred_start_waits_half_to_all_of_its_capped_step(attempt: int, step: int) -> None:
+    from omnigent.server.scheduled.schedule import deferred_start_delay_s
+
+    assert deferred_start_delay_s(attempt, jitter=lambda: 0.0) == step / 2
+    assert deferred_start_delay_s(attempt, jitter=lambda: 1.0) == step
+    assert step / 2 <= deferred_start_delay_s(attempt) <= step
+
+
 @pytest.mark.parametrize("session_id", [None, "a" * 32])
 def test_manual_requests_keep_their_authorized_session_through_retries(session_id) -> None:
     from omnigent.server.scheduled.schedule import (

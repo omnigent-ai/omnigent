@@ -120,12 +120,14 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "sidebar_saved_views": False,
         "chrome_browser": False,
         "shared_session_updates_socket": False,
+        "reduced_ui_polling": True,
         "pull_requests_v2": False,
         # Off: it follows pull_requests_v2 while no deployment names it.
         "pull_request_open_in_omnigent": False,
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
+        "comparison_patch_diffs": True,
     }
     assert data["sibling_sessions"] is True
     # The Chrome browser's setup routes follow its flag.

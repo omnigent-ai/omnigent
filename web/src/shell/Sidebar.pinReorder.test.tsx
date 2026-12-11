@@ -211,60 +211,96 @@ it("joins at a nest's center and detaches into the session list", async () => {
   expect(mocks.moveNest).toHaveBeenLastCalledWith({ id: "conv_member", destination: null });
 }, 15_000);
 
-it("detaches a project nest into the footer", async () => {
-  const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
-  stubNestDropZoneRects();
-  mocks.projects = [{ id: "project", name: "Demo" }];
-  mocks.projectRows = [
-    conv("conv_d", { family, project_id: "project" }),
-    conv("conv_member", { family, project_id: "project" }),
-  ];
-  vi.mocked(useConversations).mockReturnValue(conversationPage([]));
-  renderSidebar({
-    info: { ...FALLBACK_SERVER_INFO, sibling_sessions: true, session_nest_moves: true },
-  });
-  fireEvent.click(screen.getByRole("button", { name: "Demo" }));
-  await waitFor(() =>
-    expect(document.querySelector('li[data-sidebar-session-id="conv_d"]')).not.toBeNull(),
-  );
-  const head = document.querySelector('li[data-sidebar-session-id="conv_d"]')!;
-  const headStart = rowCenter("conv_d");
-  fireEvent.mouseDown(head, { button: 0, ...headStart });
-  fireEvent.mouseMove(document, { clientX: headStart.clientX, clientY: headStart.clientY - 10 });
-  expect(await screen.findByTestId("detach-nest-target")).toBeInTheDocument();
-  expect(screen.getByTestId("sidebar-ungroup-drop-zone")).toBeInTheDocument();
-  await act(async () => {
-    fireEvent.mouseMove(document, { clientX: 150, clientY: 515 });
-  });
-  await act(async () => {
-    fireEvent.mouseUp(document, { clientX: 150, clientY: 515 });
-  });
-  expect(mocks.moveProject).toHaveBeenLastCalledWith({ id: "conv_d", project: "" });
-}, 15_000);
+it.each([
+  { factoryRole: false, factoryAvailable: true },
+  { factoryRole: true, factoryAvailable: true },
+  { factoryRole: true, factoryAvailable: false },
+])(
+  "gates project-nest filing on Factory availability: %j",
+  async ({ factoryRole, factoryAvailable }) => {
+    const projectFixed = factoryRole && factoryAvailable;
+    const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
+    stubNestDropZoneRects();
+    mocks.projects = [{ id: "project", name: "Demo" }];
+    mocks.projectRows = [
+      conv("conv_d", {
+        family,
+        project_id: "project",
+        ...(factoryRole ? { labels: { "omnigent.project_identity_id": "reviewer-role" } } : {}),
+      }),
+      conv("conv_member", { family, project_id: "project" }),
+    ];
+    vi.mocked(useConversations).mockReturnValue(conversationPage([]));
+    renderSidebar({
+      info: {
+        ...FALLBACK_SERVER_INFO,
+        factory_available: factoryAvailable,
+        sibling_sessions: true,
+        session_nest_moves: true,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Demo" }));
+    await waitFor(() =>
+      expect(document.querySelector('li[data-sidebar-session-id="conv_d"]')).not.toBeNull(),
+    );
+    const head = document.querySelector('li[data-sidebar-session-id="conv_d"]')!;
+    const headStart = rowCenter("conv_d");
+    fireEvent.mouseDown(head, { button: 0, ...headStart });
+    fireEvent.mouseMove(document, { clientX: headStart.clientX, clientY: headStart.clientY - 10 });
+    if (projectFixed) {
+      expect(screen.queryByTestId("detach-nest-target")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("sidebar-ungroup-drop-zone")).not.toBeInTheDocument();
+    } else {
+      expect(await screen.findByTestId("detach-nest-target")).toBeInTheDocument();
+      expect(screen.getByTestId("sidebar-ungroup-drop-zone")).toBeInTheDocument();
+    }
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 150, clientY: 515 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 150, clientY: 515 });
+    });
+    if (projectFixed) expect(mocks.moveProject).not.toHaveBeenCalled();
+    else expect(mocks.moveProject).toHaveBeenLastCalledWith({ id: "conv_d", project: "" });
+  },
+  15_000,
+);
 
 describe("dropping an unpinned session onto a pinned row", () => {
-  it("pins it into that slot and renumbers the existing pins", async () => {
-    const family = { id: "family", representative_id: "conv_b", pinned: true, pinned_at: "1000" };
-    mocks.pinned[1].family = family;
-    mocks.pinned.push(conv("conv_peer", { family }));
-    mocks.pinFn.mockResolvedValue({});
-    renderSidebar();
+  it.each([false, true])(
+    "pins it into that slot and renumbers the existing pins (Factory role=%s)",
+    async (factoryRole) => {
+      if (factoryRole)
+        vi.mocked(useConversations).mockReturnValue(
+          conversationPage([
+            conv("conv_c", { labels: { "omnigent.project_identity_id": "reviewer-role" } }),
+            conv("conv_d"),
+          ]),
+        );
+      const family = { id: "family", representative_id: "conv_b", pinned: true, pinned_at: "1000" };
+      mocks.pinned[1].family = family;
+      mocks.pinned.push(conv("conv_peer", { family }));
+      mocks.pinFn.mockResolvedValue({});
+      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: true } });
 
-    await dropOnto("conv_c", "conv_b");
+      await dropOnto("conv_c", "conv_b");
 
-    expect(mocks.pinFn).toHaveBeenCalledExactlyOnceWith({
-      id: "conv_c",
-      pinned: true,
-      pinnedAt: 1001,
-    });
-    await waitFor(() =>
-      expect(mocks.reorderPins).toHaveBeenCalledExactlyOnceWith([{ id: "conv_b", pinnedAt: 1002 }]),
-    );
-    await dropOnto("conv_a", "conv_peer", { expectTarget: false });
-    await dropOnto("conv_peer", "conv_a", { expectTarget: false });
-    expect(mocks.pinFn).toHaveBeenCalledOnce();
-    expect(mocks.reorderPins).toHaveBeenCalledOnce();
-  });
+      expect(mocks.pinFn).toHaveBeenCalledExactlyOnceWith({
+        id: "conv_c",
+        pinned: true,
+        pinnedAt: 1001,
+      });
+      await waitFor(() =>
+        expect(mocks.reorderPins).toHaveBeenCalledExactlyOnceWith([
+          { id: "conv_b", pinnedAt: 1002 },
+        ]),
+      );
+      await dropOnto("conv_a", "conv_peer", { expectTarget: false });
+      await dropOnto("conv_peer", "conv_a", { expectTarget: false });
+      expect(mocks.pinFn).toHaveBeenCalledOnce();
+      expect(mocks.reorderPins).toHaveBeenCalledOnce();
+    },
+  );
 
   it("pins it below the last pinned row when dropped on that row's lower half", async () => {
     mocks.pinned[1].labels = { "omnigent.pinned": "2000" };

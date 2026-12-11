@@ -7,6 +7,7 @@ import {
   listStatsReaderKey,
   usePullRequestListStats,
   withKnownStats,
+  withReportedStats,
 } from "@/hooks/usePullRequestListStats";
 import { githubCooldownKey, githubCooldowns } from "@/lib/githubCooldown";
 import { githubReadBudgets } from "@/lib/githubReadBudget";
@@ -156,6 +157,55 @@ describe("usePullRequestListStats gaps", () => {
     );
     expect(result.current.status).toBe("unsupported");
     expect(githubQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe("withReportedStats", () => {
+  const stats = (additions: number) => ({
+    additions,
+    deletions: 1,
+    changedFiles: undefined,
+    updatedAt: 1_000,
+    headSha: undefined,
+    dispatchedAt: 0,
+    extended: false,
+  });
+  const read = (
+    status: "loading" | "ready" | "failed" | "unsupported",
+    byUrl = new Map<string, ReturnType<typeof stats>>(),
+  ) => ({ status, byUrl, gaps: new Map() });
+
+  it("shows the rows that answered, but sorts only once every row has stats", () => {
+    const one = withReportedStats(read("loading"), new Map([["a", stats(120)]]), ["a", "b"]);
+    expect(one.byUrl.get("a")?.additions).toBe(120);
+    // Sorting a mostly empty list would move rows as each one answers.
+    expect(one.status).toBe("loading");
+    const all = withReportedStats(
+      read("loading"),
+      new Map([
+        ["a", stats(120)],
+        ["b", stats(3)],
+      ]),
+      ["a", "b"],
+    );
+    expect(all.status).toBe("ready");
+  });
+
+  it("keeps a failed read failed, and the stats read's answer over a row's own", () => {
+    const reported = new Map([["a", stats(120)]]);
+    expect(withReportedStats(read("failed"), reported, ["a"]).status).toBe("failed");
+    const answered = withReportedStats(read("ready", new Map([["a", stats(121)]])), reported, [
+      "a",
+    ]);
+    expect(answered.byUrl.get("a")?.additions).toBe(121);
+  });
+
+  it("lets a row's own fresh read win over the caller's earlier stats", () => {
+    const merged = withKnownStats(
+      withReportedStats(read("unsupported"), new Map([["a", stats(120)]]), ["a"]),
+      new Map([["a", stats(5)]]),
+    );
+    expect(merged.byUrl.get("a")?.additions).toBe(120);
   });
 });
 

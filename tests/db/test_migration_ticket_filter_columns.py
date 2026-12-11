@@ -166,13 +166,27 @@ def _checks_and_indexes(engine: sa.Engine) -> dict[str, Any]:
 
 def _store(engine: sa.Engine, monkeypatch: pytest.MonkeyPatch) -> SqlAlchemyProjectTicketStore:
     monkeypatch.setattr(ticket_store, "get_or_create_engine", lambda _: engine)
-    return SqlAlchemyProjectTicketStore(engine.url.render_as_string(hide_password=False))
+    return SqlAlchemyProjectTicketStore(
+        engine.url.render_as_string(hide_password=False),
+        ticket_numbers_ready=lambda: False,
+    )
 
 
 def _insert_legacy_ticket(engine: sa.Engine, project: str) -> str:
     """Seed a pre-projection row without invoking a writer that requires the new DDL."""
     ticket_id = uuid4().hex
     with engine.begin() as conn:
+        conn.execute(
+            SqlProject.__table__.insert().values(
+                workspace_id=0,
+                id=project,
+                name="Legacy project",
+                user_id="owner@example.com",
+                created_at=1,
+                updated_at=1,
+                config=None,
+            )
+        )
         conn.execute(
             SqlProjectTicket.__table__.insert().values(
                 workspace_id=0,
@@ -452,9 +466,22 @@ def test_ticket_store_requires_owner_column_and_defers_other_filters(
     for verb in ("SELECT", "INSERT", "UPDATE", "DELETE"):
         assert any(statement.lstrip().upper().startswith(verb) for statement in statements)
 
+    explicit_project = uuid4().hex
+    with engine.begin() as conn:
+        conn.execute(
+            SqlProject.__table__.insert().values(
+                workspace_id=0,
+                id=explicit_project,
+                name="Explicit project",
+                user_id="owner@example.com",
+                created_at=1,
+                updated_at=1,
+                config=None,
+            )
+        )
     with workspace_scope(0):
         ticket = store.create_ticket(
-            uuid4().hex,
+            explicit_project,
             title="Explicit",
             description="",
             stage_id="open",

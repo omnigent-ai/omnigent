@@ -53,7 +53,10 @@ PULL_REQUEST_FINDERS: frozenset[str] = frozenset(
 
 # Streaming reads the server may stop on the host when their caller leaves; anything that
 # changes something runs on to its end. Every entry streams and isn't a pull request method.
-CANCELLABLE_STREAMS: frozenset[str] = frozenset({"ReadFile", "SearchText", "ReadBaseFile"})
+# CaptureWorkingCopy only follows a capture, which runs on for everyone else when stopped.
+CANCELLABLE_STREAMS: frozenset[str] = frozenset(
+    {"ReadFile", "SearchText", "ReadBaseFile", "ReadComparisonPatch", "CaptureWorkingCopy"}
+)
 
 
 def _snake_case(name: str) -> str:
@@ -83,6 +86,8 @@ NON_PULL_REQUEST_METHODS: frozenset[str] = frozenset(
         "ResolveWorkingCopyBase",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
+        "CaptureWorkingCopy",
         "ReadLinkText",
         "ListRepositoryRefs",
         "ListBranchCommits",

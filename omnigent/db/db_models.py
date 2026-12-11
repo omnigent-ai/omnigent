@@ -925,6 +925,13 @@ class SqlConversationMetadata(OmnigentBase):
             "id",
         ),
         Index("ix_conversation_metadata_family_id", "workspace_id", "family_id", "id"),
+        # Session import dedupes against a prior import or native run of one session.
+        Index(
+            "ix_conversation_metadata_external_session_id",
+            "workspace_id",
+            "external_session_id",
+            "id",
+        ),
     )
 
 
@@ -1661,11 +1668,10 @@ class SqlConversationLabel(ConversationBase):
         regardless of what the YAML author wrote — the parser
         coerces scalar / list values during spec load
         (POLICIES.md §14).
-    :param updated_at: Unix epoch seconds of the last write.
-        Single timestamp for each row; on UPSERT the row's
-        timestamp is refreshed even when the value is
-        unchanged (matches omnigent parity and keeps
-        debugging timelines accurate).
+    :param updated_at: Unix epoch seconds of the last value change.
+        A label set to its current value is not rewritten, except keys
+        whose timestamp readers treat as an event time (see
+        ``_label_stamp_is_read`` in the conversation store).
     """
 
     __tablename__ = "conversation_labels"

@@ -144,6 +144,7 @@ if TYPE_CHECKING:
     from omnigent.install_ledger import InstallLedger
     from omnigent.onboarding.acp_auth import AcpAgentEntry
     from omnigent.server.smart_routing import LLMRoutingClient
+    from omnigent.server_rejection import ServerRejection
     from omnigent.smart_routing_cli import ArmedSession
     from omnigent.spec.types import LLMConfig
     from omnigent.update_check import _InstalledWheelInfo
@@ -1881,44 +1882,12 @@ def _validate_agent_policy_functions(  # type: ignore[explicit-any]  # spec type
                 ) from exc
 
 
-def _format_version() -> str:
-    """Render the version line shown by ``--version`` and ``version``.
-
-    Always includes the package version. When the build hook in
-    ``setup.py`` wrote ``omnigent/_build_info.py``, the line is
-    additionally annotated with the short commit SHA and the build
-    time in ISO-8601 UTC. For source checkouts that have never
-    been built, only the bare version prints — matching the
-    behavior before this feature shipped.
-
-    :returns: Either ``"omnigent 0.1.0"`` (no build info), or
-        ``"omnigent 0.1.0 (010cf77c, built 2026-05-21T14:34:45Z)"``.
-    """
-    import datetime
-
-    from omnigent.update_check import _read_build_info
-    from omnigent.version import VERSION
-
-    version_str = VERSION
-    info = _read_build_info()
-    if info is None:
-        return f"omnigent {version_str}"
-    epoch, sha = info
-    when = datetime.datetime.fromtimestamp(epoch, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if sha:
-        # Short SHA (first 8 chars) — enough to disambiguate in bug
-        # reports without making the line unwieldy.
-        return f"omnigent {version_str} ({sha[:8]}, built {when})"
-    # _build_info exists but has no SHA (built without git available).
-    return f"omnigent {version_str} (built {when})"
-
-
 def _print_version_callback(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
     """Click callback that lazily renders the version line and exits.
 
     We deliberately do NOT use ``@click.version_option(version=...)``
     here: that decorator evaluates its ``version`` argument at module
-    import time, which would call ``_format_version()`` — and through
+    import time, which would call ``format_version()`` — and through
     it ``_read_build_info()`` — during ``omnigent.cli`` import. The
     successful sub-import would then set ``omnigent._build_info`` as
     an attribute on the ``omnigent`` package object. Once that
@@ -1928,12 +1897,14 @@ def _print_version_callback(ctx: click.Context, _param: click.Parameter, value: 
     update_check tests pick up live values from disk.
 
     Doing the work in a callback keeps the import side-effect-free:
-    ``_format_version`` runs only when the user actually passes
+    ``format_version`` runs only when the user actually passes
     ``--version`` on the command line.
     """
     if not value or ctx.resilient_parsing:
         return
-    click.echo(_format_version())
+    from omnigent.update_check import format_version
+
+    click.echo(format_version())
     ctx.exit()
 
 
@@ -2281,7 +2252,13 @@ def _extract_global_logging_flags(argv: list[str]) -> tuple[list[str], bool, boo
     help="Show the version and exit.",
 )
 def cli() -> None:
-    """Omnigent CLI."""
+    """Omnigent CLI.
+
+    \b
+    Exit codes, besides 0 for success and 1 for an error:
+      75  Rate limited for longer than the command waits; retry later.
+      77  An administrator has disabled execution for this account; don't retry.
+    """
 
 
 # Names of every subcommand the click group owns. Used by
@@ -2583,20 +2560,32 @@ def main() -> None:
     try:
         cli(args=argv, standalone_mode=False)
     except click.ClickException as exc:
+        from omnigent.server_rejection import rejection_of
+
         log_cli_exception(exc, prefix="Click CLI error")
         exc.show()
+        # A rate limit or ban is the server's answer, not a stale host.
+        rejection = rejection_of(exc)
         # Withhold the stale-host hint for failures `omnigent stop` cannot
         # fix — a crashed background server (LocalServerStartupError) or a
         # missing dependency — whose real cause is already surfaced above.
-        if suggest_stale_host_recovery and not suppresses_recovery_hint(exc):
+        if suggest_stale_host_recovery and rejection is None and not suppresses_recovery_hint(exc):
             print_stale_host_hint()
-        raise SystemExit(exc.exit_code) from exc
+        raise SystemExit(exc.exit_code if rejection is None else rejection.exit_code) from exc
     except click.Abort as exc:
         # Ctrl+C / user cancel — no hint, the user knows what they did.
         log_cli_exception(exc, prefix="Aborted CLI")
         click.echo("Aborted!", err=True)
         raise SystemExit(1) from exc
     except Exception as exc:
+        from omnigent.server_rejection import rejection_of
+
+        rejection = rejection_of(exc)
+        if rejection is not None:
+            # The server rate-limited or banned this caller: report it, not a crash.
+            log_cli_exception(exc, prefix="Server rejected the CLI request")
+            click.echo(f"Error: {rejection.message}", err=True)
+            raise SystemExit(rejection.exit_code) from exc
         # Keep the diagnostics log line ("Details logged to …") — the
         # always-on CLI log has more context than this single crash — then
         # hand off to the friendly crash handler for the calm screen,
@@ -2755,11 +2744,14 @@ class _HostHttpResult:
         answered at a loopback address (connection refused against the local
         server), as opposed to a slow or erroring server or a transient
         failure against a remote one.
+    :param rejection: The server's rate limit or administrator ban, if it
+        answered with one.
     """
 
     status_code: int
     body: _HostJsonObject | str
     unreachable: bool = False
+    rejection: ServerRejection | None = None
 
 
 @dataclass(frozen=True)
@@ -7528,6 +7520,24 @@ def _import_rejected_as_too_large(response: httpx.Response) -> bool:
     help="Don't bind the imported chat to this machine; use for transcripts copied "
     "from another machine.",
 )
+@click.option(
+    "--title",
+    default=None,
+    help="Title for the imported chat instead of the harness's own. Requires --session.",
+)
+@click.option(
+    "--project",
+    "project_id",
+    default=None,
+    metavar="PROJECT_ID",
+    help="File the imported chats into this project, which you must own.",
+)
+@click.option(
+    "--full-history",
+    is_flag=True,
+    help="Import a large Claude Code chat whole instead of from its last compaction. "
+    "Its compactions are kept, so a resume still starts from the latest summary.",
+)
 def import_session_command(
     harness: str,
     source_session_id: str | None,
@@ -7535,6 +7545,9 @@ def import_session_command(
     server: str | None,
     force: bool,
     no_host: bool,
+    title: str | None,
+    project_id: str | None,
+    full_history: bool,
 ) -> None:
     """Import chats from supported local coding harnesses.
 
@@ -7553,6 +7566,8 @@ def import_session_command(
       omnigent import --harness qwen --session <session-id>
       omnigent import --harness claude --last 10
       omnigent import --harness claude --session <session-id> --force
+      omnigent import --harness claude --session <session-id> --title "Fix login" --project <id>
+      omnigent import --harness claude --session <session-id> --full-history
     """
     import httpx
 
@@ -7573,6 +7588,8 @@ def import_session_command(
 
     if (source_session_id is None) == (recent_session_count is None):
         raise click.UsageError("Provide exactly one of --session or --last.")
+    if title is not None and source_session_id is None:
+        raise click.UsageError("--title requires --session (one title can't name a batch).")
 
     harness = harness.lower()
     all_harnesses = harness == "all"
@@ -7628,7 +7645,7 @@ def import_session_command(
         # Each target carries its own harness so an "all" batch can span them.
         current_source, sid = target
         try:
-            imported = load_local_session(current_source, sid)
+            imported = load_local_session(current_source, sid, full_history=full_history)
         except SessionImportNotFoundError as exc:
             return _SessionImportResult(sid, "load_error", message=str(exc), raw_exc=exc)
         except (OSError, TypeError, ValueError) as exc:
@@ -7638,12 +7655,14 @@ def import_session_command(
             "source": imported.source,
             "external_session_id": imported.external_session_id,
             "workspace": imported.workspace,
-            "title": imported.native_title,
+            "title": imported.native_title if title is None else title,
             "archived": imported.archived,
             "force": force,
         }
         if host_identity is not None:
             payload["host_id"] = host_identity.host_id
+        if project_id is not None:
+            payload["project_id"] = project_id
 
         def _post(items: Sequence[NewConversationItem]) -> httpx.Response:
             return httpx.post(
@@ -7653,7 +7672,7 @@ def import_session_command(
                 timeout=120.0,
             )
 
-        trimmed = False
+        trimmed = imported.trimmed
         try:
             response = _post(imported.items)
             # A deployment's request-size cap can sit below the server's own limits.
@@ -7896,9 +7915,9 @@ def usage(limit: int, server: str | None, as_json: bool) -> None:
       omnigent usage --limit 25
       omnigent usage --json
     """
-    import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
 
     cfg = _load_effective_config()
     base_url = _resolve_attach_server(server, cfg.get("server"))
@@ -7907,7 +7926,7 @@ def usage(limit: int, server: str | None, as_json: bool) -> None:
         base_url = startup.url
     base_url = base_url.rstrip("/")
 
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         headers=_remote_headers(server_url=base_url, host_id=None),
         timeout=60.0,
@@ -7979,9 +7998,9 @@ def session_export(session_id: str, output: str | None, server: str | None) -> N
       omnigent session export --id conv_abc123 --output my_session.jsonl
       omnigent session export --id conv_abc123 --server https://myserver.com
     """
-    import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
 
     cfg = _load_effective_config()
     resolved_server = _resolve_attach_server_url(server, cfg.get("server"))
@@ -7992,7 +8011,7 @@ def session_export(session_id: str, output: str | None, server: str | None) -> N
     base_url = resolved_server.api_base
     out_path = Path(output) if output else Path(f"{session_id}.jsonl")
 
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         headers=_remote_headers(
             server_url=base_url,
@@ -8152,13 +8171,17 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
       omnigent session import -i my_session.jsonl --title "Repro of ES-2065116"
       omnigent session import -i my_session.jsonl --server https://myserver.com
     """
-    import httpx
 
     from omnigent.chat import _remote_headers
     from omnigent.db.utils import builtin_agent_id
     from omnigent.harness_capabilities import ForkHistory
     from omnigent.harness_plugins import harness_capabilities
     from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+    from omnigent.server_rejection import (
+        RateLimitRetryingClient,
+        ServerRejectionError,
+        server_rejection,
+    )
     from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY, ImportSource
     from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
 
@@ -8259,7 +8282,7 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
                 body[key] = value
         return client.post("/v1/sessions", json=body)
 
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         headers=_remote_headers(server_url=base_url, host_id=None),
         timeout=120.0,
@@ -8280,6 +8303,8 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
                 continue
             break
         assert resp is not None
+        if (rejection := server_rejection(resp)) is not None:
+            raise ServerRejectionError(rejection)
         if resp.status_code == 404:
             raise click.ClickException(
                 f"Agent not found on server for import (tried {candidates}). "
@@ -8386,9 +8411,9 @@ def session_create(
       omnigent session create --agent codex --project-id proj_123 --message-file task.md
       id=$(omnigent session create --agent claude --permission-mode auto --message-file -)
     """
-    import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
     from omnigent.session_create_cli import (
         ScriptedSession,
         create_session,
@@ -8433,7 +8458,7 @@ def session_create(
         base_url = attach_url
     base_url = base_url.rstrip("/")
 
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         # Session requests must reach the replica holding the host's tunnel.
         headers=_remote_headers(server_url=base_url, host_id=host_id),
@@ -9507,20 +9532,23 @@ def _require_live_conversation(
 
     ``attach`` is an attach-only client; if the session is not live there
     is nothing to join, so we surface a clear error rather than letting the
-    REPL connect to a phantom conversation. Issues a single
-    ``GET /v1/sessions/{id}`` and raises on a transport failure or any
-    non-200 status.
+    REPL connect to a phantom conversation. Issues a
+    ``GET /v1/sessions/{id}``, waiting out a 429, and raises on a transport
+    failure or any other non-200 status.
 
     :param base_url: Omnigent server base URL, e.g. ``"http://127.0.0.1:6767"``.
     :param conversation_id: Conversation id to attach to, e.g.
         ``"conv_abc123"``.
     :raises click.ClickException: When the server is unreachable or the
         conversation does not exist.
+    :raises ServerRejectionError: If the server still rate limits the lookup once
+        the retry budget is spent, or the user is banned.
     """
     result = _host_http_json(
         base_url=base_url,
         method="GET",
         path=f"/v1/sessions/{conversation_id}",
+        wait_out_rate_limits=True,
     )
     # ``_host_http_json`` reports transport failures as status 0 (never
     # raises), so the server-down and missing-session cases both land here.
@@ -9533,6 +9561,10 @@ def _require_live_conversation(
             "`attach` never starts a server — check the URL, or start one with "
             f"`{cli_invocation()} run`."
         )
+    if result.rejection is not None:
+        from omnigent.server_rejection import ServerRejectionError
+
+        raise ServerRejectionError(result.rejection)
     if result.status_code != 200:
         raise click.ClickException(
             f"No live session '{conversation_id}' on {display_server_url(base_url)} "
@@ -10854,6 +10886,7 @@ def _host_http_json(
     json_body: _HostJsonObject | None = None,
     timeout_s: float = 10.0,
     host_id: str | None = None,
+    wait_out_rate_limits: bool = False,
 ) -> _HostHttpResult:
     """
     Send one management request to an Omnigent server.
@@ -10872,11 +10905,14 @@ def _host_http_json(
         host-backed session event like stop_session), so it reaches the replica
         holding that host's tunnel. ``None`` for non-host-scoped calls; the
         builder emits the routing header only on the workspace-hosted server.
+    :param wait_out_rate_limits: Wait out a 429 and send again, as the CLI's other
+        clients do, until the retry budget is spent.
     :returns: Decoded HTTP result.
     """
     import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient, server_rejection
 
     try:
         # Cache the resolved headers per (base_url, host_id): the auth resolution
@@ -10890,7 +10926,8 @@ def _host_http_json(
                         server_url=base_url, host_id=host_id
                     )
         headers = _host_http_headers_cache[cache_key]
-        with httpx.Client(
+        client_type = RateLimitRetryingClient if wait_out_rate_limits else httpx.Client
+        with client_type(
             base_url=base_url,
             headers=headers,
             timeout=timeout_s,
@@ -10921,7 +10958,9 @@ def _host_http_json(
         body = resp.text
     else:
         body = cast(_HostJsonObject, decoded) if isinstance(decoded, dict) else str(decoded)
-    return _HostHttpResult(status_code=resp.status_code, body=body)
+    return _HostHttpResult(
+        status_code=resp.status_code, body=body, rejection=server_rejection(resp)
+    )
 
 
 def _host_error_text(body: _HostJsonObject | str) -> str:
@@ -12403,7 +12442,9 @@ def host_reset_id(yes: bool) -> None:
 @cli.command(hidden=True)
 def version() -> None:
     """Print the installed Omnigent version."""
-    print(_format_version())
+    from omnigent.update_check import format_version
+
+    print(format_version())
 
 
 def _parse_config_settings(
@@ -13180,9 +13221,13 @@ def _agent_cli_error(message: str) -> click.ClickException:
 @contextlib.contextmanager
 def _agent_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[explicit-any]  # httpx imported lazily
     """Yield an authenticated client for ``/v1/agents`` on the resolved server."""
-    import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import (
+        RateLimitRetryingClient,
+        ServerRejectionError,
+        server_rejection,
+    )
 
     configured = _load_effective_config().get("server")
     chosen = server if server is not None else configured
@@ -13194,7 +13239,7 @@ def _agent_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[expl
     if resolved is None:
         resolved = ServerUrl(ensure_local_omnigent_server().url)
     base_url = resolved.api_base
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         headers=_remote_headers(server_url=base_url, host_id=None, org_id=resolved.org_id),
         timeout=60.0,
@@ -13203,6 +13248,8 @@ def _agent_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[expl
         # Older servers lack user agents; say so rather than failing with a
         # 405 or reporting an empty list.
         info = client.get("/v1/info")
+        if (rejection := server_rejection(info)) is not None:
+            raise ServerRejectionError(rejection)
         if not (info.is_success and info.json().get("agent_install") is True):
             raise _agent_cli_error(
                 f"{base_url} does not support installing agents; upgrade the server "
@@ -13215,6 +13262,10 @@ def _raise_for_agent_api(resp: Any) -> None:  # type: ignore[explicit-any]  # ht
     """Turn a failed ``/v1/agents`` response into a clean CLI error."""
     if resp.is_success:
         return
+    from omnigent.server_rejection import ServerRejectionError, server_rejection
+
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(rejection)
     try:
         body = resp.json()
         detail = body.get("error", {}).get("message") or body.get("detail") or resp.text
@@ -13387,6 +13438,8 @@ def agent_add(source: str, yes: bool, list_only: bool, server: str | None) -> No
       omnigent agent add acme/agents@orion
       omnigent agent add https://github.com/acme/agents/tree/main/orion
     """
+    from omnigent.server_rejection import ServerRejectionError
+
     path = Path(source)
     github = None if path.exists() else _parse_github_source(source)
     if github is None:
@@ -13454,6 +13507,8 @@ def agent_add(source: str, yes: bool, list_only: bool, server: str | None) -> No
                 # One conflict (e.g. a built-in's name) shouldn't skip the rest.
                 try:
                     _upload_agent(client, bundle_bytes)
+                except ServerRejectionError:
+                    raise
                 except click.ClickException as exc:
                     click.echo(f"Skipped {_printable(n)}: {_printable(exc.message)}", err=True)
                     failed.append(n)

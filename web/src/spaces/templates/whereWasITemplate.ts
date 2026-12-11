@@ -531,6 +531,7 @@ ${SPACE_KIT_HELPERS}
   var runDocs = dict();
   var dismissedDocs = dict();
   var actionItems = [];
+  var actionsKnown = true;
   var seen = {};
   // Next steps that finished while this page watched, by step ID: they show as done for a moment
   // in Next up, then stay under Done recently.
@@ -834,9 +835,11 @@ ${SPACE_KIT_HELPERS}
 
   function onActions(snapshot) {
     if (snapshot.status === 'loading') return;
+    var wasUnknown = !actionsKnown;
+    actionsKnown = true;
     var items = snapshot.items || [];
     var key = items.map(function (item) { return [item.id, item.status, item.summary || ''].join(':'); }).join('|');
-    if (key === seen.actions) return;
+    if (key === seen.actions && !wasUnknown) return;
     seen.actions = key;
     actionItems = items;
     actionItems.forEach(function (item) {
@@ -895,15 +898,23 @@ ${SPACE_KIT_HELPERS}
     });
   }
 
+  function recordedStep(record) {
+    return { run: record.state, text: (record.state === 'done' ? 'Done' : 'Did not work') + (record.outcome ? ': ' + record.outcome : ''), session: record.session_id, again: true };
+  }
+
   // One state for a next step: sending, running, done, failed or idle, with its text.
   function stepState(step) {
     var pending = pendingSteps[step.id];
     var action = latestAction('do_next_step', step.id);
+    var record = runDocs[step.id] ? runDocs[step.id].value : null;
+    if (!actionsKnown) {
+      if (!pending && record && (record.state === 'done' || record.state === 'failed')) return recordedStep(record);
+      return { run: 'sending', text: 'Checking…', spin: true };
+    }
     // The ledger can report the action before request() resolves, so match either way round.
     if (pending && (Date.now() - pending.at > PENDING_MS || (action && pending.actionId === action.id))) { delete pendingSteps[step.id]; pending = null; }
     if (pending && !pending.error && pending.starting && sessionStarting()) return { run: 'sending', text: STARTING_TEXT, spin: true };
     if (pending) return pending.error ? { run: 'failed', text: pending.error, retry: true } : { run: 'sending', text: pending.text, spin: !pending.starting, retry: pending.starting };
-    var record = runDocs[step.id] ? runDocs[step.id].value : null;
     if (isOpen(action)) {
       if (action.status === 'pending') return sessionStarting() ? { run: 'sending', text: STARTING_TEXT, spin: true } : { run: 'sending', text: STEP_TEXT.pending, retry: true };
       return { run: 'running', text: STEP_TEXT[action.status], spin: action.status !== 'needs_input', session: action.sessionId };
@@ -925,7 +936,7 @@ ${SPACE_KIT_HELPERS}
       return { run: 'running', text: 'Working on it…', spin: true, session: record.session_id };
     }
     if (record && (record.state === 'done' || record.state === 'failed')) {
-      return { run: record.state, text: (record.state === 'done' ? 'Done' : 'Did not work') + (record.outcome ? ': ' + record.outcome : ''), session: record.session_id, again: true };
+      return recordedStep(record);
     }
     if (action) {
       var ok = action.status === 'done';
@@ -1142,8 +1153,9 @@ ${SPACE_KIT_HELPERS}
     ]);
   }
 
+  // A session opens as itself: this space stays where it is instead of following it into its panel.
   function openSession(sessionId) {
-    client.navigation.openSession(sessionId, { display: 'panel' }).catch(function (error) {
+    client.navigation.openSession(sessionId, { display: 'page' }).catch(function (error) {
       notice('Could not open that session: ' + message(error), 'error');
     });
   }
@@ -1239,7 +1251,7 @@ ${SPACE_KIT_HELPERS}
     var busy = isBusy(state);
     var failed = state.run === 'failed';
     return el('button', {
-      type: 'button', class: 'next-chip', 'data-omnigent-requires': 'action', 'data-run': state.run, disabled: !canAct || busy,
+      type: 'button', class: 'next-chip', 'data-omnigent-requires': 'action', 'data-run': state.run, disabled: !canAct || !actionsKnown || busy,
       title: state.run === 'idle' ? (step.kind === 'monitor' ? 'Ask your space session to check on this' : 'Ask your space session to do this') : state.text,
       'data-omnigent-ref': ref('steps/' + step.id), 'data-omnigent-label': step.label,
       on: { click: function () { requestStep(task, step); } },
@@ -1255,7 +1267,7 @@ ${SPACE_KIT_HELPERS}
     var state = stepState(step);
     var busy = isBusy(state);
     var main = el('button', {
-      type: 'button', class: 'step-main', 'data-omnigent-requires': 'action', disabled: !canAct || busy || state.run === 'failed',
+      type: 'button', class: 'step-main', 'data-omnigent-requires': 'action', disabled: !canAct || !actionsKnown || busy || state.run === 'failed',
       title: step.kind === 'monitor' ? 'Ask your space session to check on this' : 'Ask your space session to do this',
       on: { click: function () { requestStep(task, step); } },
     }, [kindIcon(step.kind), el('span', { class: 'step-label', text: step.label })]);
@@ -1272,7 +1284,7 @@ ${SPACE_KIT_HELPERS}
     if (state.run !== 'idle') {
       var line = [state.spin ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : null, el('span', { text: state.text })];
       if (state.session) line.push(el('button', { type: 'button', class: 'link-button', text: 'Open session', on: { click: function () { openSession(state.session); } } }));
-      if ((state.again || state.retry) && canAct) line.push(el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'action', text: state.retry ? 'Send again' : state.run === 'failed' ? 'Try again' : 'Do it again', on: { click: function () { requestStep(task, step); } } }));
+      if ((state.again || state.retry) && canAct) line.push(el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'action', disabled: !actionsKnown, text: state.retry ? 'Send again' : state.run === 'failed' ? 'Try again' : 'Do it again', on: { click: function () { requestStep(task, step); } } }));
       children.push(el('div', { class: 'step-run', 'aria-live': 'polite' }, line));
     }
     if (canWrite) {
@@ -1316,7 +1328,7 @@ ${SPACE_KIT_HELPERS}
   function answerButton(sessionId) {
     // Only for a session Omnigent reports waiting: it shows the answer UI of those alone.
     if (preview || !live.pending || !owns(live.pending, sessionId) || !client.sessions.showPendingInput) return document.createDocumentFragment();
-    return el('button', { type: 'button', class: 'link-button answer', text: 'Answer', on: { click: function (event) {
+    return el('button', { type: 'button', class: 'link-button answer', 'data-answer-session': sessionId, text: 'Answer', on: { click: function (event) {
       client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function (result) {
         if (result && result.answered) pollSoon();
         schedule();
@@ -1486,6 +1498,10 @@ ${SPACE_KIT_HELPERS}
     $('guide').open = $('guide').open || empty;
     if (!viewDirty) return;
     viewDirty = false;
+    var focused = document.activeElement;
+    var focusSession = document.hasFocus() && focused && focused.getAttribute('data-answer-session');
+    var focusScope = focusSession && focused.closest('[id]');
+    var focusScopeId = focusScope && focusScope.id;
     renderLook(value);
     if (!value) { drawView(); return; }
     $('nothing').hidden = openTasks().length > 0;
@@ -1495,6 +1511,13 @@ ${SPACE_KIT_HELPERS}
     renderShipped();
     renderOthers();
     renderLearned();
+    if (focusScopeId && !focused.isConnected && document.activeElement === document.body) {
+      var scope = $(focusScopeId);
+      var replacement = scope && Array.prototype.find.call(scope.querySelectorAll('[data-answer-session]'), function (button) {
+        return button.getAttribute('data-answer-session') === focusSession;
+      });
+      if (replacement) replacement.focus({ preventScroll: true });
+    }
   }
 
   // Shipped work, kept by the kit so a design can't drop it: the viewer sees that a change they
@@ -1562,9 +1585,9 @@ ${SPACE_KIT_HELPERS}
     var written = working && value && !value.example && !isNaN(requested) && Date.parse(value.scanned_at) >= requested;
     [$('scan'), $('scan-empty')].forEach(function (button) {
       var scanStarting = undelivered && sessionStarting();
-      button.disabled = !canAct || (open && !undelivered) || scanStarting;
-      button.toggleAttribute('aria-busy', scanStarting);
-      button.textContent = open ? 'Scanning…' : scanStarting ? STARTING_TEXT : undelivered ? 'Create my space session' : button.id === 'scan' ? 'Rescan' : 'Scan my recent work';
+      button.disabled = !canAct || !actionsKnown || (open && !undelivered) || scanStarting;
+      button.toggleAttribute('aria-busy', !actionsKnown || scanStarting);
+      button.textContent = !actionsKnown ? 'Checking…' : open ? 'Scanning…' : scanStarting ? STARTING_TEXT : undelivered ? 'Create my space session' : button.id === 'scan' ? 'Rescan' : 'Scan my recent work';
     });
     // The first scan also designs the page: once its records are written and until a layout
     // exists, a running scan is designing.
@@ -1791,6 +1814,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load your work: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!radarLoaded && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var current = (snapshot.items || []).filter(function (doc) { return doc.id === 'current'; })[0] || null;
     var key = stamp(current ? [current] : []);
     if (radarLoaded && key === seen.radar) return;
@@ -1894,7 +1919,10 @@ ${SPACE_KIT_HELPERS}
       watchEveryPage(stepRuns, onRuns, { intervalMs: 4000, limit: 100, walkEveryMs: RADAR_WALK_EVERY_MS });
       watchEveryPage(dismissed, onDismissed, { intervalMs: 8000, limit: 100, walkEveryMs: RADAR_WALK_EVERY_MS, walkDelayMs: RADAR_WALK_EVERY_MS / 2 });
       patternsCollection.watch(onPatterns, { intervalMs: 8000, limit: 5 });
-      if (canAct && typeof client.agent.watch === 'function') client.agent.watch(onActions, { intervalMs: 3000 });
+      if (canAct && typeof client.agent.watch === 'function') {
+        actionsKnown = false;
+        client.agent.watch(onActions, { intervalMs: 3000 });
+      }
       schedule();
     }, function (error) {
       $('loading').hidden = true;

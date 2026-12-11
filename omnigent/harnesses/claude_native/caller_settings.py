@@ -77,6 +77,7 @@ async def prepare_claude_caller_settings(
     args_start: int,
     active_harnesses: Collection[str] | None = None,
     selected_command: str | None = None,
+    shell_launch_env: Mapping[str, str] | None = None,
 ) -> None:
     """Compose into the new terminal's private directory without changing its baseline."""
     from omnigent.harnesses.claude_native.bridge import (
@@ -211,7 +212,31 @@ async def prepare_claude_caller_settings(
         baseline = json.loads(_read_caller_settings(baseline_path, nofollow=True))
         if not isinstance(baseline, dict):
             raise ValueError("Claude bridge settings are unavailable")
+        if shell_launch_env is not None:
+            from omnigent.harnesses.claude_native.shell_stdin import REAL_SHELL_ENV
+
+            if REAL_SHELL_ENV in baseline.get("env", {}):
+                # A framework selection must not mask the caller's own shell.
+                baseline["env"] = {
+                    key: value
+                    for key, value in baseline.get("env", {}).items()
+                    if key not in {"CLAUDE_CODE_SHELL", REAL_SHELL_ENV}
+                }
         merged = _merge_caller_settings(baseline, callers, bridge_dir)
+        if shell_launch_env is not None:
+            from omnigent.harnesses.claude_native.shell_stdin import (
+                claude_empty_stdin_env,
+                claude_shell_launch_env,
+            )
+
+            settings_env = merged.get("env", {})
+            shell_env = claude_empty_stdin_env(
+                claude_shell_launch_env(
+                    shell_launch_env, cwd=workspace, claude_args=args, flag_env=settings_env
+                ),
+                cwd=workspace,
+            )
+            merged["env"] = {**settings_env, **shell_env}
         # Inherited discovery already ran for this baseline; reapply saved denials
         # after caller composition so neither source can replace the other.
         merged = apply_claude_settings(

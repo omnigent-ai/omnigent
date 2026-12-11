@@ -210,6 +210,7 @@ async def test_delivery_acceptance_grid(
         "/internal/v1/sessions/missing/turns",
         "/internal/v1/turns/withdraw-forwards",
         "/internal/v1/role-sessions",
+        "/internal/v1/role-sessions/delegated",
     ],
 )
 async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, path: str) -> None:
@@ -250,7 +251,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                 json={"workspace_id": 41},
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
-        disabled_status = 503 if path == "/internal/v1/role-sessions" else 404
+        disabled_status = 503 if path.startswith("/internal/v1/role-sessions") else 404
         assert response.status_code == disabled_status
         assert response.json()["code"] == ("retry" if disabled_status == 503 else "gone")
         assert statements == []
@@ -577,6 +578,10 @@ def test_v1_wire_fixtures_are_immutable() -> None:
         ("future-minor-422", 1),
         ("request-error", 2),
         ("discard", 0),
+        ("delegation-probe-503", 0),
+        ("delegation-malformed", 0),
+        ("delegation-recovery", 3),
+        ("delegation-gone", 1),
     ],
 )
 async def test_role_transport_failure_grid_preserves_the_claim(
@@ -586,9 +591,48 @@ async def test_role_transport_failure_grid_preserves_the_claim(
     from omnigent.planes.http_client import HttpRoleSessions
 
     attempts: list[str] = []
+    probes = 0
 
     def server(request: httpx.Request) -> httpx.Response:
+        nonlocal probes
+        if request.method == "OPTIONS":
+            probes += 1
+            if failure == "delegation-probe-503" or (
+                failure == "delegation-recovery" and probes == 2
+            ):
+                return httpx.Response(503)
+            if failure == "delegation-recovery" and probes == 3:
+                return httpx.Response(
+                    404,
+                    json={"code": "not_found", "message": "Old receiver"},
+                    headers={PLANE_API_HEADER: PLANE_API_VERSION},
+                )
+            return httpx.Response(
+                200,
+                json=[] if failure == "delegation-malformed" else {"starter_authority": True},
+                headers={PLANE_API_HEADER: PLANE_API_VERSION},
+            )
         attempts.append(json.loads(request.content)["start_key"])
+        if failure == "delegation-recovery":
+            assert request.url.path == "/internal/v1/role-sessions/delegated"
+            if len(attempts) == 1:
+                raise httpx.ReadTimeout("Acknowledgement lost", request=request)
+            if len(attempts) == 2:
+                return httpx.Response(
+                    404,
+                    json={"code": "gone", "message": "Factory delivery is disabled"},
+                    headers={PLANE_API_HEADER: PLANE_API_VERSION},
+                )
+            return httpx.Response(200, json={"session_id": "c" * 32, "joined": True})
+        if failure == "delegation-gone":
+            return httpx.Response(
+                404,
+                json={"code": "gone", "message": "Role no longer exists"},
+                headers={
+                    PLANE_API_HEADER: PLANE_API_VERSION,
+                    "X-Omnigent-Role-Delegation": "1",
+                },
+            )
         if failure == "timeout":
             raise httpx.ReadTimeout("Acknowledgement lost", request=request)
         if failure == "invalid-reply":
@@ -619,6 +663,7 @@ async def test_role_transport_failure_grid_preserves_the_claim(
         start_key="b" * 32 + ":none",
         user_id="owner@example.com",
         title="Role",
+        started_by="manager@example.com" if str(failure).startswith("delegation-") else None,
     )
     async with HttpRoleSessions(token=TOKEN, transport=httpx.MockTransport(server)) as client:
         if failure == "discard":
@@ -657,12 +702,25 @@ async def test_role_transport_failure_grid_preserves_the_claim(
             "future-minor-422": ErrorCode.INVALID_INPUT,
             "unknown-route-404": ErrorCode.INVALID_INPUT,
             "unknown-route-405": ErrorCode.INVALID_INPUT,
+            "delegation-malformed": ErrorCode.INVALID_INPUT,
+            "delegation-gone": ErrorCode.NOT_FOUND,
         }.get(failure, ErrorCode.RUNNER_UNAVAILABLE)
         if failure in {"unknown-route-404", "unknown-route-405"}:
             assert "too old to start role sessions" in str(error.value)
         if failure in (401, 403):
             with pytest.raises(OmnigentError):
                 await client.create(request)
+        if failure == "delegation-recovery":
+            with pytest.raises(OmnigentError) as recovering:
+                await client.create(request, recovering=True)
+            assert recovering.value.code == ErrorCode.RUNNER_UNAVAILABLE
+            reply = await client.create(request, recovering=True)
+            assert reply.session_id == "c" * 32 and reply.joined
+            assert probes == 5
+        elif failure == "delegation-probe-503":
+            assert probes == 2
+        elif failure == "delegation-malformed":
+            assert probes == 1
     assert attempts == [request.start_key] * budget
 
 

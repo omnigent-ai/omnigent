@@ -229,10 +229,9 @@ it("saves the description verbatim and closes the editor", async () => {
   expect(edits[0].body).toEqual({ pr_url: PR_URL, body: "## Summary\n<!-- kept -->\n" });
   await act(async () => edits[0].respond(details("Old title", "New body")));
 
-  // The cache feeds the rendered body (Streamdown only re-renders new text in a browser).
-  await waitFor(() =>
-    expect(client.getQueryData<PullRequestInfo>(INFO_KEY)?.pr?.body).toBe("New body"),
-  );
+  expect(await screen.findByText("New body")).toBeInTheDocument();
+  expect(screen.queryByText("Old body")).not.toBeInTheDocument();
+  expect(client.getQueryData<PullRequestInfo>(INFO_KEY)?.pr?.body).toBe("New body");
   expect(
     screen.queryByRole("textbox", { name: "Pull request description" }),
   ).not.toBeInTheDocument();

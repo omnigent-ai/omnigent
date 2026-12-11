@@ -429,9 +429,12 @@ def _forget_space_grants() -> Generator[None, None, None]:
         grant_store.reset_space_grants()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def restore_recursion_limit() -> Generator[None, None, None]:
-    """Undo CEL's process-wide recursion-limit change for tests that opt in."""
+    """Restore the recursion limit after every test, so CEL's process-wide raise cannot leak.
+
+    It runs for every test; tests that request it by name get this same fixture once.
+    """
     limit = sys.getrecursionlimit()
     yield
     sys.setrecursionlimit(limit)

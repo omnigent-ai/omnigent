@@ -12856,8 +12856,16 @@ _CANT_INSPECT = (
     ids=["runner error", "older runner", "unreachable"],
 )
 async def test_terminal_shell_turns_runner_failures_into_fixed_messages(
-    client: httpx.AsyncClient, runner: _FakeRunnerClient, status: int, body: str
+    client: httpx.AsyncClient,
+    runner: _FakeRunnerClient,
+    status: int,
+    body: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from omnigent.server.routes.sessions import routes_resources
+
+    # A CI pause must not turn a mapped error into a timeout 502; that path has its own test.
+    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 30.0)
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
 
     resp = await client.get(_SHELL_PATH)

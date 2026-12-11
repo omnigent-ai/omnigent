@@ -5,13 +5,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { copyText } from "@/lib/clipboard";
 import { factoryKeys, listRelatedTickets, type FactoryStage } from "@/lib/factoryApi";
-import { Link, useLocation, useRebasePath, useSearchParams } from "@/lib/routing";
-import { getShareableAppLink } from "@/lib/shareLink";
-import {
-  PROJECT_ID_PARAM,
-  PROJECT_PANEL_TICKET_PARAM,
-  projectTicketPanelSearch,
-} from "./projectHomeNavigation";
+import { Link, useSearchParams } from "@/lib/routing";
+import { projectTicketPanelSearch } from "./projectHomeNavigation";
+import { FactoryTicketNumberLabel, factoryTicketNumberWithFallback } from "./FactoryTicketNumber";
+import { useFactoryTicketLink } from "./useFactoryTicketLink";
 
 export function FactoryRelatedTickets({
   projectId,
@@ -54,9 +51,10 @@ export function FactoryRelatedTickets({
               to={projectTicketPanelSearch(ticket.id, search)}
               className="flex min-w-0 items-center gap-2 rounded-md py-0.5 underline-offset-2 hover:underline group-data-[columns=2]/ticket:p-3"
             >
+              <FactoryTicketNumberLabel number={ticket.number} className="shrink-0" />
               <span
                 className="min-w-0 flex-1 truncate group-data-[columns=2]/ticket:whitespace-normal"
-                title={ticket.title}
+                title={factoryTicketNumberWithFallback(ticket.number, ticket.title)}
               >
                 {ticket.title}
               </span>
@@ -98,13 +96,8 @@ export function FactoryRelatedTickets({
 
 /** Copies the absolute link that opens this ticket on its project's board. */
 export function CopyTicketLinkButton({ ticketId }: { ticketId: string }) {
-  const { pathname, search } = useLocation();
-  const rebasePath = useRebasePath();
+  const url = useFactoryTicketLink(ticketId);
   function copy() {
-    const params = new URLSearchParams({ [PROJECT_PANEL_TICKET_PARAM]: ticketId });
-    const projectId = new URLSearchParams(search).get(PROJECT_ID_PARAM);
-    if (projectId !== null) params.set(PROJECT_ID_PARAM, projectId);
-    const url = getShareableAppLink(pathname, rebasePath, params);
     void copyText(url).then(
       () => toast.success("Link copied"),
       () => toast.error("Couldn’t copy the link", { description: url }),

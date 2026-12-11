@@ -10,9 +10,11 @@ and nothing else: the capture runs on for the background loop and any other call
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import time
-from collections.abc import AsyncIterator, Callable
+from collections import Counter
+from collections.abc import AsyncGenerator, Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -26,6 +28,8 @@ STREAM_LIMIT_S = 300.0
 # Subscriptions open at once on one checkout, and on the host.
 MAX_SUBSCRIPTIONS_PER_CHECKOUT = 16
 MAX_SUBSCRIPTIONS_PER_HOST = 64
+# Capture streams one session may hold open on a route, so it can't fill the shared limits.
+MAX_STREAMS_PER_SESSION = 4
 # Messages a subscription holds for a slow reader; past this the oldest progress goes.
 _QUEUE_SIZE = 8
 
@@ -112,6 +116,33 @@ class Subscription:
         self.last = update
 
 
+class SessionStreams:
+    """The capture streams each session holds open on one route."""
+
+    def __init__(self) -> None:
+        self._open: Counter[str] = Counter()
+
+    @contextlib.contextmanager
+    def hold(self, session_id: str | None) -> Iterator[bool]:
+        """Count a stream for ``session_id`` while it's open; ``False`` when it's at its limit.
+
+        A call with no session, e.g. one a route already counted, is never refused here.
+        """
+        if session_id is None:
+            yield True
+            return
+        if self._open[session_id] >= MAX_STREAMS_PER_SESSION:
+            yield False
+            return
+        self._open[session_id] += 1
+        try:
+            yield True
+        finally:
+            self._open[session_id] -= 1
+            if not self._open[session_id]:
+                del self._open[session_id]
+
+
 class CaptureHandle:
     """A caller's view of a capture, from :meth:`WorkingCopySnapshots.request_capture`.
 
@@ -129,7 +160,7 @@ class CaptureHandle:
         self._release = release
         self._immediate = immediate
 
-    async def updates(self) -> AsyncIterator[CaptureUpdate]:
+    async def updates(self) -> AsyncGenerator[CaptureUpdate, None]:
         """The capture's messages until DONE or FAILED, ending within :data:`STREAM_LIMIT_S`.
 
         The first comes at once, then one per phase and a heartbeat every

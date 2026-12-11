@@ -15,7 +15,8 @@ import {
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
-import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
+import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { hasReviewWorkflow } from "./useFactoryProject";
 
 const ENABLE_RUNTIME_GUIDANCE: Record<FactoryRuntimeConfigIssue["code"], string> = {
   host: "Choose and save a host in project settings before turning on Factory.",

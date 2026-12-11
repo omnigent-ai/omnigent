@@ -155,14 +155,28 @@ def test_list_conversations_kind_filter_crosses_dbs(store: SqlAlchemyConversatio
     assert all(c.kind == "sub_agent" for c in subs.data)
 
 
-def test_list_conversations_archived_filter(store: SqlAlchemyConversationStore) -> None:
-    conv = store.create_conversation(title="to-archive")
-    store.update_conversation(conv.id, archived=True)
+@pytest.mark.parametrize("conditional", [False, True])
+def test_list_conversations_archived_filter(
+    store: SqlAlchemyConversationStore, conditional: bool
+) -> None:
+    # Both archive paths preserve visibility and clear the same monitor labels.
+    store.stuck_tool_call_cleanup_enabled = lambda: True
+    conv = store.create_conversation(
+        title="to-archive", labels={"omnigent.stuck": "waiting", "omnigent.stuck.notified": "sent"}
+    )
+    if conditional:
+        assert store.archive_conversation_if_runner(conv.id, expected_runner=conv) is not None
+    else:
+        store.update_conversation(conv.id, archived=True)
 
     active = store.list_conversations(include_archived=False)
     all_ = store.list_conversations(include_archived=True)
     assert all(not c.archived for c in active.data)
     assert any(c.archived for c in all_.data)
+    assert (
+        not {"omnigent.stuck", "omnigent.stuck.notified"}
+        & store.get_conversation(conv.id).labels.keys()
+    )
 
 
 def test_kind_derived_from_parent_nullness_not_metadata(
@@ -587,6 +601,7 @@ def test_runner_session_status_pages_do_not_read_conversation_db(
         ("intentional", False),
         ("orphan", False),
         ("archive", False),
+        ("conditional", False),
         ("status", True),
     ],
 )
@@ -607,9 +622,11 @@ def test_factory_off_stop_paths_skip_monitor_cleanup(
             assert store.settle_intentionally_stopped_session(conv.id, "stopped-runner")
         elif operation == "orphan":
             assert store.settle_orphaned_live_status(conv.id, 2**31)
+        elif operation == "conditional":
+            assert store.archive_conversation_if_runner(conv.id, expected_runner=conv) is not None
         else:
             store.update_conversation(conv.id, archived=True)
-    if operation == "archive":
+    if operation in {"archive", "conditional"}:
         # Archive owns AP rows; only the additional monitor delete/savepoint is forbidden.
         assert not any("SAVEPOINT" in sql.upper() for sql in statements)
         assert not any(

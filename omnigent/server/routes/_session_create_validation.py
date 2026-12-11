@@ -31,6 +31,7 @@ from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.spec import AgentSpec
 
 _logger = logging.getLogger(__name__)
 
@@ -322,6 +323,30 @@ def _saved_managed_repository(config: dict[str, Any]) -> str | None:
     except ValueError:
         return None
     return parsed.url if parsed.branch is None else f"{parsed.url}#{parsed.branch}"
+
+
+def validate_acp_spec_models(
+    spec: AgentSpec, model_override: str | None = None, harness_override: str | None = None
+) -> None:
+    """Validate portable model choices; the runner validates its local ACP default."""
+    from dataclasses import replace
+
+    from omnigent.models.model_catalog import validate_acp_model
+
+    if harness_override:
+        spec = replace(
+            spec,
+            executor=replace(
+                spec.executor, config={**spec.executor.config, "harness": harness_override}
+            ),
+        )
+    default_model = spec.executor.model
+    if not default_model:
+        embedded = spec.executor.config.get("acp_agent")
+        if isinstance(embedded, dict):
+            default_model = embedded.get("model")
+    validate_acp_model(spec, default_model)
+    validate_acp_model(spec, model_override)
 
 
 def validate_session_model_metadata(

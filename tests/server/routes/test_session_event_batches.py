@@ -99,7 +99,9 @@ class _RecordingStore:
         self.get_calls: list[str] = []
         self.append_calls: list[list[NewConversationItem]] = []
 
-    def get_conversation(self, session_id: str) -> Conversation | None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         with self._lock:
             self.get_calls.append(session_id)
         return self._conv

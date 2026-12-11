@@ -699,6 +699,36 @@ def test_copilot_ready_via_gh_cli_login_without_stored_token(
     assert configured_harness_map()["copilot"] is True
 
 
+def test_copilot_ready_via_default_databricks_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A default Databricks provider makes copilot ready without a GitHub token."""
+    _all_clis_installed(monkeypatch)
+    assert configured_harness_map()["copilot"] is False
+
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"providers": {"dbx": {"kind": "databricks", "profile": "ws", "default": True}}}
+        )
+    )
+    assert configured_harness_map()["copilot"] is True
+
+
+def test_copilot_ready_via_databricks_workspace_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A credentialed Databricks profile lets a spec route copilot through the gateway."""
+    import omnigent.onboarding.databricks_config as _dbc
+
+    _all_clis_installed(monkeypatch)
+    assert configured_harness_map()["copilot"] is False
+
+    databrickscfg = tmp_path / "databrickscfg"
+    databrickscfg.write_text("[ws]\nhost = https://workspace.example.com\ntoken = fixture\n")
+    monkeypatch.setattr(_dbc, "_DATABRICKSCFG_PATH", databrickscfg)
+    assert configured_harness_map()["copilot"] is True
+
+
 def test_configured_harness_map_all_true_with_clis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

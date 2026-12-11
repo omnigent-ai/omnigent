@@ -28,6 +28,7 @@ from omnigent.server.scheduled.schedule import (
     manual_trigger_key,
     next_scheduled_time,
     occurrence_host_id,
+    retry_attempt,
     scheduled_trigger_key,
     timer_interval,
 )
@@ -407,7 +408,7 @@ ReconcileStartup = Callable[[ScheduledTaskRun], Awaitable[RecoveryResult | None]
 OwnedHosts = Callable[[Sequence[str]], Awaitable[Collection[str]]]
 # Acts as the task's owner for the calls one startup or recovery makes.
 FireIdentity = Callable[[ScheduledTask], AbstractAsyncContextManager[object]]
-# Checked at the start of each poll and before Run now starts a run here.
+# Checked at the start of each poll; raising counts as off.
 DispatchEnabled = Callable[[], bool]
 # Read before each wait between polls.
 PollInterval = Callable[[], float]
@@ -429,6 +430,7 @@ TRIGGER_POLL_SECONDS = 2 * 60
 class FireIdentityRevoked(Exception):
     """Raised by a ``fire_identity`` when the owner can no longer be acted for.
 
+    Retrying can't fix it, so the startup fails and an active task is paused.
     Other errors are treated as temporary: a startup fails with
     ``owner_identity_unavailable``, and recovery checks the run again later.
     """
@@ -603,12 +605,15 @@ class PersistentTaskScheduler:
         return delay
 
     def _dispatching(self) -> bool:
-        """Whether polls may read and start work; a failing check keeps dispatch on."""
+        """Whether polls may read and start work; a failing check turns dispatch off."""
         try:
             return bool(self._dispatch_enabled())
         except Exception:
-            _logger.exception("Could not check whether dispatch is enabled; dispatching anyway")
-            return True
+            _logger.exception(
+                "Could not check whether dispatch is enabled; skipping this poll",
+                extra=debug_event("scheduled_task_operation_failed", operation="dispatch_check"),
+            )
+            return False
 
     async def poll_once(self) -> None:
         """Serialize due-task polling and start recovery in the background if idle."""
@@ -672,6 +677,10 @@ class PersistentTaskScheduler:
             self._pending_cursor = (run.workspace_id, run.id)
             try:
                 if host_ownership_key(run.workspace_id, run.host_id) not in owned:
+                    continue
+                # A retry is saved up to a second after it's due: an ordinary one after the run
+                # it retries, a deferred one after its backoff. So it starts once due, not early.
+                if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
                     continue
                 waits, queued_task = False, None
                 if is_queued_trigger_key(run.trigger_key):

@@ -9,7 +9,9 @@ agent must enable the ``user_inbox`` tool group. ``GET``, ``PATCH`` and
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -19,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.db.db_models import INBOX_MAX_STORED_BYTES
+from omnigent.debug_logging import debug_event
 from omnigent.entities import InboxItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.workflow import _find_spec_by_name
@@ -44,6 +47,8 @@ from omnigent.stores.inbox_item_store import (
     InboxSessionCapError,
     NewInboxItem,
 )
+
+_logger = logging.getLogger(__name__)
 
 MAX_ITEMS_PER_SESSION = INBOX_ITEMS_PER_SESSION
 MAX_ACTIONS_PER_ITEM = 3
@@ -291,7 +296,10 @@ def create_inbox_items_router(
         )
         retire = match.expired.id if match.expired is not None else None
         try:
-            item = await asyncio.to_thread(lambda: store.create(new_item, retire_item_id=retire))
+            created = await asyncio.to_thread(
+                lambda: store.create_with_result(new_item, retire_item_id=retire)
+            )
+            item = created.item
         except DuplicateInboxItemError:
             # A concurrent post with the same key won the insert.
             existing = await asyncio.to_thread(store.get_by_dedupe_key, owner, new_item.dedupe_key)
@@ -309,6 +317,18 @@ def create_inbox_items_router(
                 f"({_STORED_SIZE_LIMIT})",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        with contextlib.suppress(Exception):
+            _logger.info(
+                "Inbox item posted",
+                extra=debug_event(
+                    "inbox_item_posted",
+                    user_id=owner,
+                    session_id=source_session_id,
+                    item_id=item.id,
+                    kind=item.kind,
+                    replaced_expired=created.replaced_expired,
+                ),
+            )
         return {"item": _item_json(item), "duplicate": False}
 
     @router.get("/inbox/items")
@@ -351,6 +371,20 @@ def create_inbox_items_router(
                 owner, agent_id=body.agent_id, after=cursor, limit=MARK_READ_BATCH_LIMIT
             )
         )
+        if marked:
+            with contextlib.suppress(Exception):
+                _logger.info(
+                    "Inbox response recorded",
+                    extra=debug_event(
+                        "inbox_item_updated",
+                        user_id=owner,
+                        operation="mark_read_batch",
+                        resolution="mark_read",
+                        action_index="none",
+                        status="read",
+                        item_count=len(marked),
+                    ),
+                )
         unread = await asyncio.to_thread(
             lambda: store.count_unread(owner, limit=UNREAD_COUNT_LIMIT)
         )
@@ -395,6 +429,27 @@ def create_inbox_items_router(
             ) from exc
         if item is None:
             raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+        # A late read/unread PATCH cannot reopen a resolved item.
+        if body.resolution is not None or (body.status is not None and item.status == body.status):
+            with contextlib.suppress(Exception):
+                _logger.info(
+                    "Inbox response recorded",
+                    extra=debug_event(
+                        "inbox_item_updated",
+                        user_id=owner,
+                        session_id=item.source_session_id,
+                        item_id=item.id,
+                        operation="patch",
+                        resolution=body.resolution
+                        if body.resolution is not None
+                        else f"mark_{body.status}",
+                        action_index=body.resolution_action
+                        if body.resolution_action is not None
+                        else "none",
+                        status=item.status,
+                        item_count=1,
+                    ),
+                )
         # The caller's unread total after this change, so a client can set its
         # badge from the server's count instead of inferring the move from a
         # page it fetched at some unknown point during the request.

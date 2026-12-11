@@ -15,7 +15,17 @@ from playwright.sync_api import Page, expect
 from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
 from tests._helpers.live_server import isolated_local_server
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
-from tests.e2e_ui.spaces.space_setup import STORY, shown_in, space_with_session, story
+from tests.e2e_ui.spaces.space_setup import (
+    STORY,
+    kept_page_space,
+    parked_space_frames,
+    published_space,
+    show_in_session,
+    shown_in,
+    space_frame,
+    space_with_session,
+    story,
+)
 
 _UI_MS = 20_000
 _DESKTOP = {"width": 1440, "height": 900}
@@ -107,6 +117,41 @@ def test_a_space_is_a_tab_of_the_tabs_sidebar_and_fills_the_window(
     assert shown_in(base, session_id) == []
 
 
+def test_a_link_to_a_sessions_second_space_keeps_that_space_full_screen(
+    page: Page, tabs_spaces_server: str
+) -> None:
+    """A ``?space=`` link to the session's second space opens that one, not the first."""
+    base = tabs_spaces_server
+    first_name = f"Board {secrets.token_hex(3)}"
+    second_name = f"Report {secrets.token_hex(3)}"
+    _first_id, session_id = space_with_session(base, first_name)
+    second_id = published_space(base, second_name)
+    show_in_session(base, second_id, session_id)
+    shown = shown_in(base, session_id)
+    assert len(shown) == 2 and second_id in shown
+    # The link names whichever of the two the session lists second.
+    linked_id = shown[1]
+    linked_name = second_name if linked_id == second_id else first_name
+    page.set_viewport_size(_DESKTOP)
+
+    page.goto(f"{base}/c/{session_id}?space={linked_id}")
+    # Full screen shows the space alone, with its controls and Open session in the strip.
+    expect(page.get_by_test_id("space-toolbar-slot")).to_be_visible(timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    # Once both space tabs have opened, the link's space is still the one shown.
+    page.wait_for_timeout(1_000)
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={linked_id}")
+    expect(page.get_by_test_id("space-toolbar-slot")).to_be_visible()
+    _shot(page, "second-space-link")
+
+    # Open session shows both tabs, with the link's space selected.
+    page.get_by_role("button", name="Open session").click()
+    expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
+    expect(_space_tab(page, linked_name)).to_have_attribute(
+        "aria-selected", "true", timeout=_UI_MS
+    )
+
+
 def test_a_new_space_starts_from_the_new_tab_page_and_cancel_closes_it(
     page: Page, tabs_spaces_server: str
 ) -> None:
@@ -130,3 +175,49 @@ def test_a_new_space_starts_from_the_new_tab_page_and_cancel_closes_it(
     page.get_by_role("button", name="Cancel", exact=True).click()
     expect(draft).to_have_count(0, timeout=_UI_MS)
     expect(page.get_by_role("textbox", name="Describe the space")).to_have_count(0)
+
+
+def test_a_space_tab_left_for_another_tab_comes_back_as_it_was(
+    page: Page, tabs_spaces_server: str
+) -> None:
+    base = tabs_spaces_server
+    name = f"Kept board {secrets.token_hex(3)}"
+    space_id, session_id = kept_page_space(base, name)
+    page.set_viewport_size(_DESKTOP)
+
+    page.goto(f"{base}/c/{session_id}")
+    tab = _space_tab(page, name)
+    expect(tab).to_be_visible(timeout=_UI_MS)
+    tab.click()
+    loaded = space_frame(page).locator("#loaded")
+    expect(loaded).not_to_be_empty(timeout=_UI_MS)
+    first_load = loaded.inner_text()
+    space_frame(page).get_by_label("Draft").fill("half written thought")
+
+    # Another tab takes the sidebar: the space's frame leaves the screen, still loaded.
+    _strip(page).get_by_role("button", name="New tab").click()
+    expect(tab).to_have_attribute("aria-selected", "false", timeout=_UI_MS)
+    expect(parked_space_frames(page)).to_have_count(1, timeout=_UI_MS)
+
+    tab.click()
+    expect(space_frame(page).get_by_label("Draft")).to_have_value(
+        "half written thought", timeout=_UI_MS
+    )
+    expect(space_frame(page).locator("#loaded")).to_have_text(first_load)
+    expect(parked_space_frames(page)).to_have_count(0)
+
+    # Another page takes the whole sidebar away, and the frame is kept the same way.
+    page.get_by_test_id("spaces-nav").click()
+    expect(page.get_by_test_id("spaces-list")).to_be_visible(timeout=_UI_MS)
+    expect(parked_space_frames(page)).to_have_count(1, timeout=_UI_MS)
+
+    # Back from the Spaces list, where it opens full screen: the same page, with the draft.
+    page.get_by_test_id("spaces-list").get_by_test_id("space-row").filter(
+        has_text=name
+    ).get_by_role("button", name=f"Open {name}").click()
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(space_frame(page).get_by_label("Draft")).to_have_value(
+        "half written thought", timeout=_UI_MS
+    )
+    expect(space_frame(page).locator("#loaded")).to_have_text(first_load)
+    expect(parked_space_frames(page)).to_have_count(0)

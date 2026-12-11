@@ -152,10 +152,11 @@ MAX_SESSION_CHOICES = MAX_SESSION_SPACES + MAX_HIDDEN_SESSION_SPACES
 MAX_DRAFT_DESCRIPTION_BYTES = 16 * 1024
 COMMENT_STATUSES = frozenset({"draft", "addressed"})
 MAX_COMMENT_CHARS = 4000
-_KNOWN_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read"})
+_KNOWN_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read", "tickets.read"})
 # The web app answers session reads with the viewer's own session list after asking
 # them; publishing a revision that requests new ones still needs manage permission.
-_SUPPORTED_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read"})
+# Ticket reads come from the Factory project whose Home tab shows the space.
+_SUPPORTED_CAPABILITIES = frozenset({"data.read", "data.write", "sessions.read", "tickets.read"})
 _SCHEMA_KEYS = frozenset(
     {
         "$schema",
@@ -433,7 +434,8 @@ def _frontend_input(
         raise InvalidInput("Invalid capabilities")
     if any(not isinstance(item, str) or item not in _KNOWN_CAPABILITIES for item in capabilities):
         raise InvalidInput(
-            "Unknown capability: use data.read, data.write or sessions.read; actions need "
+            "Unknown capability: use data.read, data.write, sessions.read or tickets.read; "
+            "actions need "
             "none, only an entry in actions"
         )
     collections = body.get("collections", {})
