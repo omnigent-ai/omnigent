@@ -48,7 +48,7 @@ import logging
 import time
 from typing import TypedDict, cast
 
-from omnigent.debug_logging import debug_event
+from omnigent.debug_logging import debug_event, end_debug_log_linger
 
 _logger = logging.getLogger(__name__)
 
@@ -68,6 +68,7 @@ def mark_server_shutting_down() -> None:
     Record that this server process is shutting down now.
     """
     global _marked_at
+    end_debug_log_linger()
     # Log the first mark of each window so the disconnects it suppresses can
     # be tied to this replica's shutdown.
     if not server_shutting_down():
