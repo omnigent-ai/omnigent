@@ -592,10 +592,8 @@ def policy_unavailable_action() -> Literal["ask", "deny"]:
     empty. Returns ``"deny"`` when set to ``"deny"`` or any unrecognized non-empty
     value so a misconfigured override never weakens enforcement.
 
-    Note: when runners are launched through host-to-runner environment filtering,
-    include ``OMNIGENT_POLICY_UNAVAILABLE_ACTION`` in
-    ``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` before starting the host so the runner
-    relay sees the override.
+    Note: the host forwards this variable to spawned runners by default
+    (it is on ``_RUNNER_ENV_ALLOWLIST`` in ``omnigent/host/connect.py``).
     """
     raw = os.environ.get(POLICY_UNAVAILABLE_ACTION_ENV, "").strip().lower()
     if raw in ("", "ask"):
