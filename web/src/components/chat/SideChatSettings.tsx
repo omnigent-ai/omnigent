@@ -24,7 +24,7 @@ import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
 import { useHostModelOptions } from "@/hooks/useHosts";
-import { useHarnessEffortFamilies } from "@/lib/agentLabels";
+import { useAcpHarnessIds, useHarnessEffortFamilies } from "@/lib/agentLabels";
 import {
   effortAfterModelChange,
   effortLevelsForConv,
@@ -76,6 +76,7 @@ export function SideChatSettings({
   const { session: parent } = useSession(sourceId);
   const parentState = useConversationEntryState(nativeSide ? sourceId : null);
   const families = useHarnessEffortFamilies();
+  const acpHarnessIds = useAcpHarnessIds();
   const isMobile = useIsMobileViewport();
   const [menuOpen, setMenuOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
@@ -104,7 +105,7 @@ export function SideChatSettings({
     ? { ...session, labels: { ...session.labels, "omnigent.wrapper": "codex-native-ui" } }
     : session;
   const sessionOptions = catalogs.find((catalog) => catalog?.length) ?? [];
-  const kind = modelPickerKindForConv(capabilities, sessionOptions);
+  const kind = modelPickerKindForConv(capabilities, sessionOptions, acpHarnessIds);
   const probeHarness =
     kind === "codex" || kind === "claude" || kind === "devin" ? `${kind}-native` : null;
   const { data: hostOptions } = useHostModelOptions(

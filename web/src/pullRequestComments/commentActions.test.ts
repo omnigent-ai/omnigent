@@ -6,6 +6,7 @@ import {
   commentActionRowsKey,
   commentReactionActions,
   commentPermalink,
+  opensCommentLink,
 } from "./commentActions";
 
 const PR_URL = "https://github.com/acme/app/pull/7";
@@ -251,5 +252,31 @@ describe("a change GitHub didn't confirm, among the rows", () => {
     expect(rows({})).not.toContain("Check comment again");
     expect(rows({ canCheck: true })).toContain("Check comment again");
     expect(rows({ hasKeptText: false })).not.toContain("Copy unsaved comment text");
+  });
+});
+
+describe("opensCommentLink", () => {
+  const click = {
+    defaultPrevented: false,
+    button: 0,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    ctrlKey: false,
+  };
+
+  it("opens on a plain primary click and the platform's command-click", () => {
+    expect(opensCommentLink(click, true)).toBe(true);
+    expect(opensCommentLink({ ...click, metaKey: true }, true)).toBe(true);
+    expect(opensCommentLink({ ...click, ctrlKey: true }, false)).toBe(true);
+  });
+
+  it("leaves other clicks to the browser's own link handling", () => {
+    expect(opensCommentLink({ ...click, ctrlKey: true }, true)).toBe(false);
+    expect(opensCommentLink({ ...click, metaKey: true }, false)).toBe(false);
+    expect(opensCommentLink({ ...click, shiftKey: true }, true)).toBe(false);
+    expect(opensCommentLink({ ...click, altKey: true }, true)).toBe(false);
+    expect(opensCommentLink({ ...click, button: 1 }, true)).toBe(false);
+    expect(opensCommentLink({ ...click, defaultPrevented: true }, true)).toBe(false);
   });
 });

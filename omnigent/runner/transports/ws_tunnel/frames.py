@@ -78,6 +78,8 @@ class HelloFrame:
     :param connection_id: Runner-minted identifier for this connection
         attempt, stamped on both ends' tunnel debug-log rows. ``None``
         from runners that predate it.
+    :param process_age_ms: Age of the runner process at its first hello, e.g.
+        ``850``. ``None`` on a reconnect, or from an older runner.
     """
 
     runner_version: str
@@ -89,6 +91,7 @@ class HelloFrame:
     direct_attach_token: str | None = None
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
+    process_age_ms: int | None = None
 
 
 @dataclass
@@ -281,6 +284,8 @@ def encode_frame(frame: Frame) -> str:
             payload["capabilities"] = list(frame.capabilities)
         if frame.connection_id:
             payload["connection_id"] = frame.connection_id
+        if frame.process_age_ms is not None:
+            payload["process_age_ms"] = frame.process_age_ms
         # Emitted only when the listener is actually up, so old servers
         # (which ignore unknown keys) and advert-less runners share one
         # wire shape.
@@ -535,6 +540,8 @@ def _decode_hello(msg: _JsonObject) -> HelloFrame:
         direct_attach_token=direct_token,
         capabilities=_optional_str_list(msg, "capabilities"),
         connection_id=_optional_str(msg, "connection_id", "") or None,
+        # Diagnostic only: a malformed value must not refuse the runner.
+        process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
     )
 
 

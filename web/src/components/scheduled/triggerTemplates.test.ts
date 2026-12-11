@@ -966,14 +966,26 @@ describe("Slack thread replies", () => {
       expect(prompt).toContain(
         "a manager-assigned mentions Omnigent marker separate from the reply text",
       );
+      // The bot is recognized by name: a mentioned user checked with users.info is the Omnigent
+      // bot when it is a bot whose name, display name or real name is omni or Omnigent.
       expect(prompt).toContain(
-        "Before shortening text, mark yes only when the original text contains the exact canonical <@BOT_ID> mention of the verified Omnigent bot, no when it does not, and unknown when the bot ID or text cannot be verified.",
+        "check that user with users.info (if your Slack tool takes an analysis_prompt, ask only for is_bot, name, display name and real name): it is the Omnigent bot when is_bot is true and any of those names is omni or Omnigent, ignoring case.",
+      );
+      // Verified bot IDs are cached on the Slack IDs line so later runs skip the lookup.
+      expect(prompt).toContain(
+        'Save each ID you verified as the bot in bot_user_ids on the "Slack IDs:" line, so later runs skip the lookup.',
+      );
+      // Plain @omni or @Omnigent text counts as a bot mention; the owner's own mention does not.
+      expect(prompt).toContain(
+        "yes when it mentions a verified bot ID as <@BOT_ID> (with or without a |label) or contains @omni or @Omnigent as its own word, ignoring case and not as part of a longer word or an email address",
+      );
+      expect(prompt).toContain("Mentions of your own account are not bot mentions.");
+      // A failed users.info check leaves the mention unknown, but the reply is still forwarded.
+      expect(prompt).toContain(
+        "A check that fails leaves that mention unknown; still forward the reply.",
       );
       expect(prompt).toContain(
-        "Plain @omni text and mentions of your own account are not bot mentions.",
-      );
-      expect(prompt).toContain(
-        "For unknown, use the same judgment as for non-mentions; never drop or delay replies because identity or text cannot be verified.",
+        "For unknown, use the same judgment as for non-mentions; never drop or delay a reply because a mention could not be checked.",
       );
       expect(prompt).toContain(
         "The conditions above apply only to the message that starts a thread, so every other reply counts.",
@@ -981,19 +993,22 @@ describe("Slack thread replies", () => {
       expect(prompt).toContain(
         "Shorten the replies' text to fit, never the instructions or markers.",
       );
-      expect(prompt).toContain("auth.test identifies your account, not the bot");
-      expect(prompt).toContain("bot_user_id");
+      expect(prompt).not.toContain("through the Slack directory");
+      expect(prompt).toContain("bot_user_ids");
       if (mode === "factory") {
-        expect(prompt).toContain("reuse the verified bot ID from step 3, if available");
+        // Roots still need the exact canonical mention, verified by name in step 3 itself so a
+        // new manager with no followed threads can still start one.
         expect(prompt).toContain(
-          "forward no top-level messages and keep the watermark, but still do the thread-replies step below",
+          "Only top-level messages with the exact canonical bot mention <@BOT_ID> start tracked threads. Use the bot IDs in bot_user_ids on your latest Slack IDs: line, and check any other <@U...> mention in a top-level message with users.info as the thread-replies step below describes.",
         );
+        expect(prompt).toContain(
+          "If a check fails, keep the watermark before that message, but still do the thread-replies step below.",
+        );
+        expect(prompt).toContain("Plain @omni text is not a mention for top-level messages.");
       } else {
+        // The channel trigger saves verified bot IDs on the Slack IDs state line.
         expect(prompt).toContain(
-          "resolve the Omnigent bot's canonical user ID through the Slack directory and save it there when verified",
-        );
-        expect(prompt).toContain(
-          "If identity cannot be verified, still forward the replies as below and try again next run.",
+          "bot_user_ids (Slack user IDs verified as the Omnigent bot by name)",
         );
       }
     },
@@ -1040,7 +1055,7 @@ describe("Slack thread replies", () => {
       );
       expect(prompt).not.toContain("Slack threads:");
       expect(prompt).not.toContain("replies in their threads");
-      expect(prompt).not.toContain("bot_user_id");
+      expect(prompt).not.toContain("bot_user_ids");
       expect(prompt).not.toContain("mentions Omnigent");
       expect(prompt).toContain("still write your reply.");
     }
