@@ -131,7 +131,7 @@ from omnigent.server.failed_status_diagnostics import (
 )
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
-from omnigent.server.message_sender import session_sender_context
+from omnigent.server.message_sender import RUNNER_SENDER, session_sender_context
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -4668,6 +4668,12 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        # The agent is already loaded above, so only a message needs its harness read.
+        notice_harness = (
+            await asyncio.to_thread(_resolve_harness, conv, agent=_agent, agent_cache=agent_cache)
+            if body.type == "message"
+            else None
+        )
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -4695,9 +4701,13 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
-            # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
-            sender_context=not _has_runner_created_by_authority(request, conv)
-            and await session_sender_context(request.app, conv),
+            sender_context=True,
+            # Runner posts (timers, sub-agent wakes, async results) name no person; a
+            # session message is named for its principal even when a runner forwards it.
+            notice_sender=RUNNER_SENDER
+            if _has_runner_created_by_authority(request, conv) and not peer_message
+            else None,
+            notice_harness=notice_harness,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

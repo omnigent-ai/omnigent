@@ -26,7 +26,7 @@ from omnigent.runtime.prompt import (
     sender_notice,
 )
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.message_sender import runner_message_content, session_sender_context
+from omnigent.server.message_sender import runner_message_content
 from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner_impl,
     _forward_event_to_runner,
@@ -81,9 +81,9 @@ async def sender_session(
     [
         (ALICE, "factory", True, ALICE),
         (BOB, "factory", True, BOB),
-        (None, "factory", True, "unknown sender"),
-        (BOB, "-factory", True, None),
-        (BOB, "factory", False, None),
+        (None, "factory", True, None),
+        (BOB, "-factory", True, BOB),
+        (BOB, "factory", False, BOB),
     ],
     ids=["owner", "collaborator", "missing", "off", "non-factory"],
 )
@@ -115,11 +115,6 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
     store.update_conversation(conv.id, harness_override=harness)
     typed = [{"type": "input_text", "text": text}]
     body = SessionEventInput(type="message", data={"role": "user", "content": typed})
-    with recorded_statements(db_uri) as statements:
-        enabled = await session_sender_context(app, conv)
-    if features == "-factory":
-        assert statements == []
-    assert enabled is (expected is not None)
     await _dispatch_session_event_to_runner_impl(
         conv.id,
         conv,
@@ -131,7 +126,7 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         artifact_store=None,
         created_by=author,
         native_terminal_ready=True,
-        sender_context=enabled,
+        sender_context=True,
     )
     message = sent[-1]["content"]
     if harness == "openai-agents" and expected is not None:
@@ -812,3 +807,95 @@ def test_claude_sdk_notices_stop_at_compact() -> None:
         {"type": "text", "text": "after"}
     ]
     assert _current_turn_notices(replayed) == sender_notice(BOB)
+
+
+# One shared session, three kinds of sender: the agent must name each one, with Factory off.
+# Fails on main, where the note needed Factory on and runner posts named no one.
+async def test_each_sender_reaches_the_agent_input_in_one_shared_session(
+    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.helpers import create_test_session
+
+    app, store, conv, runner, sent = sender_session
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+
+    async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    async def relay_ready(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", runner_client)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+        headers={"X-Forwarded-Email": ALICE},
+    ) as alice:
+        session = (await create_test_session(alice))["id"]
+        store.set_conversation_project(session, conv.project_id)
+        store.update_conversation(session, harness_override="openai-agents")
+        SqlAlchemyPermissionStore(db_uri).grant(BOB, session, LEVEL_EDIT)
+        assert store.set_runner_id(session, token_bound_runner_id("runner-token"))
+        posts = f"/v1/sessions/{session}/events"
+        as_runner = {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"}
+        person = {
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "ship the fix"}]},
+        }
+        other_session = SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": "[Message from session s-2]\nstatus?"}],
+            },
+        )
+        board = {
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "[System: ticket T-240 moved]"}],
+                "stable_id": "b" * 32,
+            },
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://server",
+            headers={"X-Forwarded-Email": BOB},
+        ) as bob:
+            bob_response = await bob.post(posts, json=person)
+        assert bob_response.is_success, bob_response.text
+        # A session message is dispatched with its principal as created_by, as the peer route does.
+        await _dispatch_session_event_to_runner_impl(
+            session,
+            store.get_conversation(session),
+            other_session,
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by=ALICE,
+            native_terminal_ready=True,
+            sender_context=True,
+        )
+        assert (await alice.post(posts, json=board, headers=as_runner)).is_success
+    typed = [
+        [block["text"] for block in event["content"] if block.get("type") == "input_text"]
+        for event in sent
+    ]
+    assert typed == [
+        ["ship the fix"],
+        ["[Message from session s-2]\nstatus?"],
+        ["[System: ticket T-240 moved]"],
+    ]
+    assert [framework_notices(event["content"]) for event in sent] == [
+        [sender_notice(BOB)],
+        [sender_notice(ALICE)],
+        [sender_notice("system")],
+    ]

@@ -36,7 +36,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.message_sender import runner_message_content, session_sender_context
+from omnigent.server.message_sender import runner_message_content
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -240,22 +240,21 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
-        if await session_sender_context(request.app, conv):
-            harness = canonicalize_harness(
-                await asyncio.to_thread(
-                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-                )
+        harness = canonicalize_harness(
+            await asyncio.to_thread(
+                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
             )
-            # Only SDK replay reads this; native transcripts replay what was typed.
-            if harness not in {None, "auto"} and not is_native_harness(harness):
-                for item in data:
-                    content = item.get("content", [])
-                    if item.get("type") != "message" or item.get("role") != "user":
-                        continue
-                    # The same rendering as live delivery: the sender beside the text.
-                    rendered = runner_message_content(content, item.get("created_by"), harness)
-                    if rendered != content:
-                        item["agent_content"] = rendered
+        )
+        # Only SDK replay reads this; native transcripts replay what was typed.
+        if harness not in {None, "auto"} and not is_native_harness(harness):
+            for item in data:
+                content = item.get("content", [])
+                if item.get("type") != "message" or item.get("role") != "user":
+                    continue
+                # The same rendering as live delivery: the sender beside the text.
+                rendered = runner_message_content(content, item.get("created_by"), harness)
+                if rendered != content:
+                    item["agent_content"] = rendered
         return PaginatedList(
             data=data,
             first_id=page.first_id,

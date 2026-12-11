@@ -89,6 +89,11 @@ def scheduled_run_context() -> ScheduledRunLogContext:
     )
 
 
+def _typed_text(content: list[dict[str, Any]]) -> str:
+    """The typed text of a forwarded message; the sender note rides as a trailing block."""
+    return next(block["text"] for block in content if block.get("type") == "input_text")
+
+
 @pytest.fixture
 def startup_permissions(db_uri: str) -> SqlAlchemyPermissionStore:
     return SqlAlchemyPermissionStore(db_uri)
@@ -1547,7 +1552,7 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
     assert pending[-1].data.startup_options.automatic == "ticket_update"
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["host_id"] is None and snapshot["runner_id"] is None
-    assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == texts
+    assert [_typed_text(item["content"]) for item in snapshot["pending_inputs"]] == texts
     _bind(env, session_id)
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
@@ -1557,7 +1562,7 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
     finally:
         await runner.aclose()
     turns = [event for event in forwarded if event.get("type") == "message"]
-    assert [turn["content"][-1]["text"] for turn in turns] == texts
+    assert [_typed_text(turn["content"]) for turn in turns] == texts
     assert env.conv_store.list_pending_inputs(session_id) == []
 
 
@@ -2290,7 +2295,7 @@ async def test_refused_input_does_not_hold_back_the_next_one(
 
     def sent() -> list[str]:
         return [
-            event["content"][-1]["text"] for event in forwarded if event.get("type") == "message"
+            _typed_text(event["content"]) for event in forwarded if event.get("type") == "message"
         ]
 
     async def recover_until_idle() -> None:

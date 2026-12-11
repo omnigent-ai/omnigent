@@ -6,12 +6,14 @@ from typing import Any
 
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.inner.native_attachments import framework_text_notice_block
-from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
+from omnigent.runtime.prompt import sender_context_enabled, sender_notice
 
 # Harnesses whose executors read framework notices: OpenAI Agents as system
 # context, the Claude SDK and Claude Code through their prompt-hook context.
 # Others would drop the block or reject it, so they get the message as typed.
 _NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native"})
+# Sender named for runner-posted turns, which no person typed.
+RUNNER_SENDER = "system"
 
 
 def _notice_harness(harness: str | None) -> str | None:
@@ -62,11 +64,8 @@ def runner_message_content(
     and harness commands get the message exactly as typed.
     """
     harness = _notice_harness(harness)
-    if (
-        harness not in _NOTICE_HARNESSES
-        or not names_sender(content, sender)
-        or _is_harness_command(content, harness)
-    ):
+    # A message with no recorded sender, e.g. single-user, gets no note.
+    if harness not in _NOTICE_HARNESSES or sender is None or _is_harness_command(content, harness):
         return content
     return [*content, framework_text_notice_block(sender_notice(sender))]
 
