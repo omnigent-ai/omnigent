@@ -1182,11 +1182,10 @@ async def _run_fire_for_task(
             task.id,
             conv.id,
         )
-        await _discard_session(deps, conv)
-        failure = await _throttled_start(deps, exc) or {
-            "error": "owner grant failed",
-            "error_code": "owner_grant_failed",
-        }
+        failure = {"error": "owner grant failed", "error_code": "owner_grant_failed"}
+        # Deferred only once the session is gone, so a retry never leaves another behind.
+        if await _discard_session(deps, conv):
+            failure = await _throttled_start(deps, exc) or failure
         await recorder.finish("failed", **failure)
         return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
@@ -1213,9 +1212,8 @@ async def _run_fire_for_task(
             "error": "could not record the session this automation continues",
             "error_code": "session_record_failed",
         }
-        if exc.certain:
-            await _discard_session(deps, conv)
-            # Nothing of this run is left, so a throttled write is deferred like a start.
+        # Once nothing of this run is left, a throttled write is deferred like a start.
+        if exc.certain and await _discard_session(deps, conv):
             failure = await _throttled_start(deps, exc) or failure
         await recorder.finish("failed", **failure)
         return
@@ -3184,14 +3182,17 @@ def _is_dependency_throttle(
     A throttle has ``dependency_throttled = True``, or *classify* accepts it.
     """
     seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
+    pending: list[BaseException] = [exc]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
         if getattr(current, "dependency_throttled", False) is True or (
             classify is not None and classify(current)
         ):
             return True
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
+        pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
     return False
 
 

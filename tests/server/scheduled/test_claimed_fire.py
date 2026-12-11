@@ -1137,6 +1137,48 @@ async def test_a_throttle_while_the_sandbox_relaunch_backs_off_is_not_deferred(s
     assert (run.status, run.error_code) == ("failed", "launch_failed")
 
 
+@pytest.mark.parametrize("throttled", ["grant", "adopt_session"])
+async def test_a_throttled_start_whose_session_cannot_be_deleted_is_not_deferred(
+    store, throttled
+) -> None:
+    claimed = _claim(store, session_mode="continue")
+    conversations = _ConversationStore()
+    permissions = FakePermissionStore()
+    _throttle_once(permissions if throttled == "grant" else store, throttled)
+    # The delete that would discard the session the throttled try made fails too.
+    _throttle_once(conversations, "delete_conversation")
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            permission_store=permissions,
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # A deferred try would leave another session each time, so it fails as before.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == (
+        "failed",
+        "owner_grant_failed" if throttled == "grant" else "session_record_failed",
+    )
+    assert len(conversations.ids) == 1 and conversations.deleted == []
+
+
+def test_a_throttle_on_either_exception_link_is_found() -> None:
+    marked = _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+    wrapper = RuntimeError("launch step failed")
+    wrapper.__cause__ = ValueError("an unmarked cause")
+    wrapper.__context__ = marked
+    looped = RuntimeError("a cycle")
+    looped.__context__ = RuntimeError("its context")
+    looped.__context__.__context__ = looped
+    assert fire_mod._is_dependency_throttle(wrapper, None) is True
+    assert fire_mod._is_dependency_throttle(looped, None) is False
+
+
 class _ForeignThrottle(Exception):
     """A client's throttle error that the deployment can't mark."""
 
