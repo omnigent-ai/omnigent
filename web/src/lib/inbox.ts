@@ -7,7 +7,7 @@ import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
 import type { ElicitationRequest } from "./events";
 import { parseEvent } from "./sse";
-import { showsUnreadFor } from "./sessionMute";
+import { isConversationMuted, showsUnreadFor } from "./sessionMute";
 
 /** One pending approval prompt, paired with the session that owns it. */
 export interface InboxItem {
@@ -79,20 +79,73 @@ export interface UnreadInboxItem {
  * Rows with pending approvals are skipped — they're already listed as
  * approval items, and one session shouldn't appear twice. Muted sessions are
  * skipped too, matching their hidden sidebar dot; their approvals still list.
+ * `skipSessionIds` names sessions another card already lists, such as an
+ * interrupted run.
  */
 export function collectUnreadInboxItems(
   rows: Conversation[],
   isUnseen: (id: string, updatedAt: number, status: string | undefined) => boolean,
+  skipSessionIds: ReadonlySet<string> = new Set(),
 ): UnreadInboxItem[] {
   return rows
     .filter(
       (row) =>
         !row.archived &&
+        !skipSessionIds.has(row.id) &&
         (row.pending_elicitations_count ?? 0) === 0 &&
         showsUnreadFor(row, isUnseen(row.id, row.updated_at, row.status)),
     )
     .sort((a, b) => b.updated_at - a.updated_at)
     .map((row) => ({ row, kind: row.status === "failed" ? "error" : "done" }));
+}
+
+/** Server-owned label: epoch seconds when a host or runner disconnect interrupted the run. */
+export const RUN_INTERRUPTED_AT_LABEL_KEY = "omnigent.run_interrupted_at";
+
+/**
+ * What Resume sends. Mirrors the server's automatic-recovery prompt
+ * (`omnigent/session_recovery.py`), so the chat hides it as it does an automatic resume.
+ */
+export const RESUME_INTERRUPTED_RUN_PROMPT =
+  "[System: session resumed]\n" +
+  "Your runner was interrupted while this task was active. " +
+  "Continue the existing task from its current state. " +
+  "Check any interrupted operation's outcome before repeating it.";
+
+/** A session whose run a host or runner disconnect stopped before it finished. */
+export interface InterruptedRunItem {
+  row: Conversation;
+  /** Epoch seconds of the interruption, from {@link RUN_INTERRUPTED_AT_LABEL_KEY}. */
+  interruptedAt: number;
+}
+
+/** The dismissal key for one interruption, so a later one shows again. */
+export function interruptedRunKey(item: InterruptedRunItem): string {
+  return `${item.row.id}:${item.interruptedAt}`;
+}
+
+/**
+ * Collect interrupted runs the viewer hasn't dismissed, newest first.
+ *
+ * Only top-level sessions qualify: a sub-agent's run resumes through its parent.
+ * A running session is already continuing, and a session with pending approvals
+ * is listed as an approval, so both are skipped. Muted sessions are skipped like
+ * their unread cards.
+ */
+export function collectInterruptedRunItems(
+  rows: Conversation[],
+  dismissed: ReadonlySet<string>,
+): InterruptedRunItem[] {
+  const items: InterruptedRunItem[] = [];
+  for (const row of rows) {
+    const interruptedAt = Number(row.labels?.[RUN_INTERRUPTED_AT_LABEL_KEY]);
+    if (!Number.isFinite(interruptedAt) || interruptedAt <= 0) continue;
+    if (row.archived || row.parent_session_id || row.status === "running") continue;
+    if ((row.pending_elicitations_count ?? 0) > 0 || isConversationMuted(row)) continue;
+    const item = { row, interruptedAt };
+    if (!dismissed.has(interruptedRunKey(item))) items.push(item);
+  }
+  return items.sort((a, b) => b.interruptedAt - a.interruptedAt);
 }
 
 /** One unseen file comment, paired with the session that owns it. */

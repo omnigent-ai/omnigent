@@ -6,7 +6,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { type ReactNode, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   beginSpaceOpening,
@@ -109,6 +109,48 @@ function applyLink(spaceId: string, show: boolean): SpaceApiModule.Space[] {
   return shown;
 }
 
+/**
+ * Puts back the real read of the session's spaces and the real show and hide, answered over
+ * fetch as the server answers them, so their paging and parsing run. Any other request about a
+ * session's spaces is refused and kept in `unexpected`; requests about anything else go on out.
+ */
+async function serveSessionSpacesOverFetch() {
+  const actual = await vi.importActual<typeof SpaceApiModule>("@/spaces/api/spaceApi");
+  vi.mocked(getSessionSpaces).mockImplementation(actual.getSessionSpaces);
+  vi.mocked(linkSpaceToSession).mockImplementation(actual.linkSpaceToSession);
+  const sendOnward = globalThis.fetch;
+  const linkBodies: unknown[] = [];
+  const unexpected: string[] = [];
+  const answer = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request =
+      input instanceof Request
+        ? new Request(input, init)
+        : new Request(new URL(String(input), "http://localhost"), init);
+    const { pathname } = new URL(request.url);
+    if (request.method === "GET" && pathname === `/v1/spaces/sessions/${SESSION}`)
+      return answer({ items: shown });
+    const link = /^\/v1\/spaces\/([^/]+)\/sessions\/([^/]+)$/.exec(pathname);
+    if (request.method === "PUT" && link !== null && link[2] === SESSION) {
+      const body = (await request.json()) as { linked: boolean };
+      linkBodies.push(body);
+      return answer({ items: applyLink(decodeURIComponent(link[1]!), body.linked) });
+    }
+    // A caller may swallow a failed request, so the test checks `unexpected` itself.
+    if (pathname.startsWith("/v1/spaces/sessions/") || link !== null) {
+      unexpected.push(`${request.method} ${pathname}`);
+      return answer({ detail: "unexpected request" }, 500);
+    }
+    return sendOnward(input, init);
+  });
+  onTestFinished(() => fetchSpy.mockRestore());
+  return { linkBodies, unexpected };
+}
+
 /** Holds each show or hide until the test answers it, in the order they reach the server. */
 function holdLinks() {
   const held: { show: boolean; answer: () => void; refuse: () => void }[] = [];
@@ -208,6 +250,14 @@ const settle = () =>
         setTimeout(resolve, 100);
       }),
   );
+
+/**
+ * A tab that fills the strip. Web tabs keep a 200-tab strip cheap to render: file tabs
+ * compare each file's name with every other file tab's on each render.
+ */
+const fillerTab = (index: number) => ({
+  place: { kind: "web" as const, url: `https://example.com/page-${index}` },
+});
 
 const workspaceTabs = () => screen.getByRole("tablist", { name: "Workspace tabs" });
 const spaceTabsInStore = () =>
@@ -455,10 +505,11 @@ describe("space tabs in the tabs sidebar", () => {
     const { store } = workspaceTabsSession(SESSION);
     for (let index = 0; index < MAX_WORKSPACE_TABS; index += 1) {
       // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
-      await store.open(
-        { place: { kind: "files", path: `f${index}.ts` } },
-        { opener: "user", disposition: "background", position: "end" },
-      );
+      await store.open(fillerTab(index), {
+        opener: "user",
+        disposition: "background",
+        position: "end",
+      });
     }
     beginSpaceOpening("board", "Board");
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -479,10 +530,11 @@ describe("space tabs in the tabs sidebar", () => {
     const { store } = workspaceTabsSession(SESSION);
     for (let index = 0; index < MAX_WORKSPACE_TABS - 1; index += 1) {
       // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
-      await store.open(
-        { place: { kind: "files", path: `f${index}.ts` } },
-        { opener: "user", disposition: "background", position: "end" },
-      );
+      await store.open(fillerTab(index), {
+        opener: "user",
+        disposition: "background",
+        position: "end",
+      });
     }
     const { queryClient, rerender } = renderPanel();
     // Read the store: a role query over the full strip of 200 tabs is slow enough to time out.
@@ -529,9 +581,10 @@ describe("space tabs in the tabs sidebar", () => {
   });
 
   it("doesn't show a space again that the session stops showing as it fills the screen", async () => {
+    const { linkBodies, unexpected } = await serveSessionSpacesOverFetch();
     const { queryClient } = renderFullScreen();
-    // Board fills the screen and the panel writes the URL naming it; the list drops Board before
-    // that URL lands, so both reach the panel in the same render.
+    // Board fills the screen and the panel asks for the URL naming it; the list drops Board before
+    // that URL lands.
     let locationWhenDropped: string | null = null;
     const unsubscribe = useSpaceRailRequest.subscribe((state) => {
       if (state.fullScreenSpaceId !== "board") return;
@@ -548,7 +601,8 @@ describe("space tabs in the tabs sidebar", () => {
       unsubscribe();
     }
     expect(locationWhenDropped).toBe(`/c/${SESSION}`);
-    expect(linkSpaceToSession).not.toHaveBeenCalled();
+    expect(linkBodies).toEqual([]);
+    expect(unexpected).toEqual([]);
     expect(spaceTabsInStore()).toHaveLength(0);
     // The URL no longer names the gone space, so a reload or Back doesn't show it again.
     expect(screen.getByLabelText("location").textContent).toBe(`/c/${SESSION}`);
@@ -560,6 +614,7 @@ describe("space tabs in the tabs sidebar", () => {
       navigate = useNavigate();
       return null;
     }
+    const { linkBodies, unexpected } = await serveSessionSpacesOverFetch();
     const { queryClient } = renderWithSpaces(
       <>
         <FullScreenPanel {...panelProps()} />
@@ -577,15 +632,14 @@ describe("space tabs in the tabs sidebar", () => {
     await waitFor(() =>
       expect(screen.getByLabelText("location").textContent).toBe(`/c/${SESSION}`),
     );
-    expect(linkSpaceToSession).not.toHaveBeenCalled();
+    expect(linkBodies).toEqual([]);
     // A link to the URL the panel wrote before is still a link, and shows the space again.
     act(() => navigate!(`/c/${SESSION}?space=board`));
-    await waitFor(() =>
-      expect(linkSpaceToSession).toHaveBeenCalledWith("board", SESSION, true, {
-        handlesActions: false,
-      }),
-    );
+    await waitFor(() => expect(linkBodies).toEqual([{ linked: true, handles_actions: false }]));
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
+    await waitFor(() => expect(fullScreenShown()).toHaveTextContent("true"));
+    expect(screen.getByLabelText("location").textContent).toBe(`/c/${SESSION}?space=board`);
+    expect(unexpected).toEqual([]);
   });
 
   it("keeps full screen when another space's tab takes a closed one's place", async () => {
@@ -618,10 +672,11 @@ describe("space tabs in the tabs sidebar", () => {
     const { store } = workspaceTabsSession(SESSION);
     for (let index = 0; index < MAX_WORKSPACE_TABS; index += 1) {
       // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
-      const result = await store.open(
-        { place: { kind: "files", path: `f${index}.ts` } },
-        { opener: "user", disposition: "background", position: "end" },
-      );
+      const result = await store.open(fillerTab(index), {
+        opener: "user",
+        disposition: "background",
+        position: "end",
+      });
       if (!result.ok) break;
     }
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);

@@ -23,7 +23,11 @@ import {
 } from "./useTerminalTabConnection";
 
 // The session's own facts have their suites; these tests cover the Resume request's lifecycle.
-vi.mock("@/hooks/useSession", () => ({ useSession: () => ({ session: null }) }));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
+  useSession: () => ({ session: null }),
+}));
 vi.mock("@/shell/commandContext", () => ({ useCommandSession: () => null }));
 vi.mock("@/hooks/useSandboxResume", () => ({
   useSandboxResume: () => ({

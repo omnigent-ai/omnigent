@@ -104,6 +104,8 @@ export interface FactorySessionDefaults {
   base_branch: string | null;
   agent_id: string | null;
   agent_name: string | null;
+  /** The agent's harness, so its model and effort choices show without listing it. */
+  harness?: string | null;
   model: string | null;
   effort: string | null;
   can_edit: ("model" | "effort")[];
@@ -441,7 +443,7 @@ export interface Ticket {
 
 /** Where the search matched, with server-truncated context for description hits. */
 export interface TicketSearchMatch {
-  field: "title" | "description";
+  field: "title" | "description" | "number";
   snippet: string;
 }
 
@@ -455,6 +457,8 @@ export interface TicketEvent {
   kind: string;
   user_id: string | null;
   session_id: string | null;
+  /** Set only for automatic entries the board writes; their user id is the owner's. */
+  system?: boolean;
   payload: Record<string, unknown>;
   created_at: number;
 }
@@ -609,8 +613,6 @@ export const factoryKeys = {
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
-  ticketSpend: (projectId: string, ticketId: string, days: number) =>
-    ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
   /** A project's values, or one role's when *identityId* names it. */
@@ -818,35 +820,6 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
-}
-
-/** One ticket's allocated share of a completed snapshot, never linked-session lifetime spend. */
-export interface FactoryTicketSpendSnapshot {
-  generation: string;
-  ticket_id: string;
-  micros: number | null;
-  first_day: number;
-  last_day: number;
-  as_of: number;
-  partial: boolean;
-  skipped: number;
-  page_skipped: number;
-  approximate: true;
-  approximation_reasons: string[];
-  limitations: string;
-}
-
-export function getFactoryTicketSpend(
-  projectId: string,
-  ticketId: string,
-  days: number,
-): Promise<FactoryTicketSpendSnapshot> {
-  return request(
-    projectPath(
-      projectId,
-      `/factory/beta/spend/attribution/tickets/${encodeURIComponent(ticketId)}${query({ days })}`,
-    ),
-  );
 }
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
@@ -1167,6 +1140,16 @@ export function searchTickets(
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
   return request(ticketPath(projectId, ticketId));
+}
+
+export function getTicketByNumber(
+  projectId: string,
+  ticketRef: string,
+  signal?: AbortSignal,
+): Promise<{ id: string; project_id: string; number: number }> {
+  return request(projectPath(projectId, `/tickets/numbers/${encodeURIComponent(ticketRef)}`), {
+    signal,
+  });
 }
 
 /** One page of activity in the requested direction; after continues that direction. */
