@@ -89,7 +89,7 @@ SysSpaceDescribeTool = _space_tool(
 SysSpaceCreateTool = _space_tool(
     "sys_space_create",
     "Create a private space, a small web app such as a board or a tracker, shown beside your "
-    "session (session_id null: not shown)." + _SKILL,
+    "session (omit session_id; null: not shown)." + _SKILL,
     {
         "name": {"type": "string", "minLength": 1, "maxLength": 120},
         "session_id": {"type": ["string", "null"]},

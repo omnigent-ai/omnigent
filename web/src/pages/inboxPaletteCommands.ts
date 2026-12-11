@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useMemo, useRef } from "react";
 
+import type { InterruptedRunItem } from "@/lib/inbox";
 import type { InboxFilter } from "@/lib/inboxFilterPreferences";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { useQuickPickPaletteCommands } from "@/shell/screenCommands/useQuickPickPaletteCommands";
@@ -27,6 +28,7 @@ import type { InboxEntry } from "./InboxPage";
 export const INBOX_FILTER_SETTING_LABEL = "Inbox filter";
 /** Why an unread card's actions wait, as its buttons do while a reply sends. */
 export const REPLY_SENDING_REASON = "Wait for the reply to send.";
+export const RESUME_SENDING_REASON = "Wait for the resume to send.";
 
 export type InboxCardActionKind = "open" | "mark-read" | "reply";
 
@@ -52,6 +54,8 @@ export interface InboxCardContext {
   replySending: (sessionId: string) => boolean;
   /** The card shows its reply field: the viewer can edit the session and no answer is pending. */
   canReply: (sessionId: string) => boolean;
+  /** This interruption's Resume is on its way. */
+  resumeSending: (item: InterruptedRunItem) => boolean;
 }
 
 const ICONS: Record<InboxCardActionKind, LucideIcon> = {
@@ -93,6 +97,32 @@ export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): 
           label: `Mark failed ${name} as read`,
           keywords: ["inbox", "automation", "failed", "read", item.taskName],
           availability: AVAILABLE,
+          entry,
+        },
+      ];
+    }
+    case "interrupted": {
+      const sessionId = entry.item.row.id;
+      const title = conversationDisplayLabel(entry.item.row);
+      return [
+        {
+          id: actionId("open", entry, sessionId, entry.item.interruptedAt),
+          kind: "open",
+          label: `Open interrupted “${title}”`,
+          keywords: ["inbox", "interrupted", "disconnected", "resume", "session", title],
+          availability: AVAILABLE,
+          href: `/c/${sessionId}`,
+          entry,
+        },
+        {
+          id: actionId("mark-read", entry, sessionId, entry.item.interruptedAt),
+          kind: "mark-read",
+          label: `Dismiss interrupted “${title}”`,
+          keywords: ["inbox", "interrupted", "disconnected", "dismiss", "read", title],
+          // As on the card: a failed send hands the run back.
+          availability: context.resumeSending(entry.item)
+            ? unavailableBecause(RESUME_SENDING_REASON)
+            : AVAILABLE,
           entry,
         },
       ];
@@ -179,6 +209,8 @@ export interface InboxPaletteHandlers {
   /** The unread card's Mark as read, which also drops its toggle and reply state. */
   markUnreadRead: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
   markAutomationRead: (runId: string) => void;
+  /** The interrupted run's Dismiss. */
+  dismissInterruptedRun: (item: InterruptedRunItem) => void;
   /** Expands the unread card and focuses its reply field. */
   replyTo: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
 }
@@ -198,6 +230,7 @@ export function runInboxCardAction(action: InboxCardAction, handlers: InboxPalet
   }
   if (entry.kind === "unread") handlers.markUnreadRead(entry);
   else if (entry.kind === "automation") handlers.markAutomationRead(entry.item.runId);
+  else if (entry.kind === "interrupted") handlers.dismissInterruptedRun(entry.item);
 }
 
 export interface InboxPaletteState extends InboxCardContext {

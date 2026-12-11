@@ -251,6 +251,14 @@ const settle = () =>
       }),
   );
 
+/**
+ * A tab that fills the strip. Web tabs keep a 200-tab strip cheap to render: file tabs
+ * compare each file's name with every other file tab's on each render.
+ */
+const fillerTab = (index: number) => ({
+  place: { kind: "web" as const, url: `https://example.com/page-${index}` },
+});
+
 const workspaceTabs = () => screen.getByRole("tablist", { name: "Workspace tabs" });
 const spaceTabsInStore = () =>
   workspaceTabsSession(SESSION)
@@ -497,10 +505,11 @@ describe("space tabs in the tabs sidebar", () => {
     const { store } = workspaceTabsSession(SESSION);
     for (let index = 0; index < MAX_WORKSPACE_TABS; index += 1) {
       // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
-      await store.open(
-        { place: { kind: "files", path: `f${index}.ts` } },
-        { opener: "user", disposition: "background", position: "end" },
-      );
+      await store.open(fillerTab(index), {
+        opener: "user",
+        disposition: "background",
+        position: "end",
+      });
     }
     beginSpaceOpening("board", "Board");
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -521,10 +530,11 @@ describe("space tabs in the tabs sidebar", () => {
     const { store } = workspaceTabsSession(SESSION);
     for (let index = 0; index < MAX_WORKSPACE_TABS - 1; index += 1) {
       // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
-      await store.open(
-        { place: { kind: "files", path: `f${index}.ts` } },
-        { opener: "user", disposition: "background", position: "end" },
-      );
+      await store.open(fillerTab(index), {
+        opener: "user",
+        disposition: "background",
+        position: "end",
+      });
     }
     const { queryClient, rerender } = renderPanel();
     // Read the store: a role query over the full strip of 200 tabs is slow enough to time out.
@@ -662,10 +672,11 @@ describe("space tabs in the tabs sidebar", () => {
     const { store } = workspaceTabsSession(SESSION);
     for (let index = 0; index < MAX_WORKSPACE_TABS; index += 1) {
       // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
-      const result = await store.open(
-        { place: { kind: "files", path: `f${index}.ts` } },
-        { opener: "user", disposition: "background", position: "end" },
-      );
+      const result = await store.open(fillerTab(index), {
+        opener: "user",
+        disposition: "background",
+        position: "end",
+      });
       if (!result.ok) break;
     }
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
