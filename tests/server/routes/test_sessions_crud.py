@@ -342,10 +342,11 @@ def _seed_sessions_behind_side_chats(
 
 
 @pytest.mark.parametrize(
-    ("project", "limit", "visible_count", "side_chat_count"),
+    ("project", "limit", "visible_count", "side_chat_count", "before"),
     [
-        pytest.param(None, 30, 14, 17, id="sidebar"),
-        pytest.param("X", 20, 2, 20, id="project-folder"),
+        pytest.param(None, 30, 14, 17, None, id="sidebar"),
+        pytest.param(None, 30, 14, 17, "", id="sidebar-empty-before"),
+        pytest.param("X", 20, 2, 20, None, id="project-folder"),
     ],
 )
 @pytest.mark.usefixtures("distinct_store_clock")
@@ -356,8 +357,13 @@ async def test_list_sessions_side_chats_do_not_take_page_slots(
     limit: int,
     visible_count: int,
     side_chat_count: int,
+    before: str | None,
 ) -> None:
-    """Newer hidden side chats leave a full page of visible sessions and accurate has_more."""
+    """Newer hidden side chats leave a full page of visible sessions and accurate has_more.
+
+    An empty ``before`` (``?before=``) behaves like omitting the cursor,
+    including the page refill that a real ``before`` cursor disables.
+    """
     visible = _seed_sessions_behind_side_chats(
         db_uri,
         visible_count=visible_count,
@@ -370,6 +376,8 @@ async def test_list_sessions_side_chats_do_not_take_page_slots(
     params: dict[str, str | int] = {**_SIDEBAR_LIST_PARAMS, "limit": limit}
     if project:
         params["project"] = project
+    if before is not None:
+        params["before"] = before
 
     resp = await client.get("/v1/sessions", params=params)
     assert resp.status_code == 200, resp.text
