@@ -749,3 +749,51 @@ def test_claude_sdk_names_only_this_turns_sender() -> None:
         {"role": "user", "content": bob},
     ]
     assert _current_turn_notices(messages) == sender_notice(BOB)
+
+
+# Harnesses that don't read notices get the message as typed; Pi rejects unknown
+# blocks, so a notice there would fail the whole turn.
+@pytest.mark.parametrize("harness", ["pi", "codex", "copilot", "cursor", "antigravity"])
+def test_harnesses_without_notice_support_get_the_message_as_typed(harness: str) -> None:
+    from omnigent.inner.pi_executor import _split_pi_prompt
+    from omnigent.runtime.harnesses._executor_adapter import _normalize_message_content
+
+    typed = [{"type": "input_text", "text": "ship it"}]
+    delivered = runner_message_content(typed, BOB, harness)
+    assert delivered == typed
+    if harness == "pi":
+        assert _split_pi_prompt(
+            _normalize_message_content(delivered, preserve_content_blocks=True)
+        ) == (
+            "ship it",
+            [],
+        )
+
+
+def test_claude_sdk_spelling_with_underscore_still_names_the_sender() -> None:
+    typed = [{"type": "input_text", "text": "ship it"}]
+    assert framework_notices(runner_message_content(typed, BOB, "claude_sdk")) == [
+        sender_notice(BOB)
+    ]
+
+
+# A /compact control ends the Claude SDK prompt window; a notice from before it
+# must not reach the turn after it.
+def test_claude_sdk_notices_stop_at_compact() -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _current_turn_notices
+
+    alice = runner_message_content([{"type": "input_text", "text": "before"}], ALICE, "claude-sdk")
+    compact = runner_message_content(
+        [{"type": "input_text", "text": "/compact"}], BOB, "claude-sdk"
+    )
+    bob = runner_message_content([{"type": "input_text", "text": "after"}], BOB, "claude-sdk")
+    replayed = [{"role": "user", "content": alice}, {"role": "user", "content": compact}]
+    executor = ClaudeSDKExecutor()
+    assert executor._build_prompt(replayed, resume_session=True) == "/compact"
+    assert _current_turn_notices(replayed) == ""
+    replayed.append({"role": "user", "content": bob})
+    # The prompt holds the typed text only; the notice travels as hook context.
+    assert executor._build_prompt(replayed, resume_session=True) == [
+        {"type": "text", "text": "after"}
+    ]
+    assert _current_turn_notices(replayed) == sender_notice(BOB)

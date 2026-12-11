@@ -4,10 +4,21 @@ from __future__ import annotations
 
 from typing import Any
 
-from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.inner.codex_goal_command import goal_objective_from_content
 from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
+
+# Harnesses whose executors read framework notices: OpenAI Agents as system
+# context, the Claude SDK and Claude Code through their prompt-hook context.
+# Others would drop the block or reject it, so they get the message as typed.
+_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native"})
+
+
+def _notice_harness(harness: str | None) -> str | None:
+    """The harness name in the spelling the sets here use, e.g. ``claude_sdk`` → ``claude-sdk``."""
+    canonical = canonicalize_harness(harness)
+    return canonical.replace("_", "-") if canonical else None
 
 
 def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> bool:
@@ -50,14 +61,15 @@ def runner_message_content(
     """Name the sender beside the message for the harness that runs it.
 
     The sender travels as a framework notice block, which clients can never author.
-    SDK harnesses read it as system context and Claude Code through its prompt hook,
-    so typed text can't pose as a sender. Other native terminals and an unresolved
-    harness get nothing, and harness commands arrive exactly as typed.
+    Only harnesses that read notices get it; every other harness, an unresolved one
+    and harness commands get the message exactly as typed.
     """
-    harness = canonicalize_harness(harness)
-    if not names_sender(content, sender) or _is_harness_command(content, harness):
-        return content
-    if harness in {None, "auto"} or (harness != "claude-native" and is_native_harness(harness)):
+    harness = _notice_harness(harness)
+    if (
+        harness not in _NOTICE_HARNESSES
+        or not names_sender(content, sender)
+        or _is_harness_command(content, harness)
+    ):
         return content
     return [*content, framework_text_notice_block(sender_notice(sender))]
 

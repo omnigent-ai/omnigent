@@ -5669,14 +5669,7 @@ class ClaudeSDKExecutor(Executor):
         trailing: list[Message] = []
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                content = msg.get("content")
-                if content == "/compact" or (
-                    isinstance(content, list)
-                    and len(content) == 1
-                    and isinstance(content[0], dict)
-                    and content[0].get("type") in {"text", "input_text"}
-                    and content[0].get("text") == "/compact"
-                ):
+                if _is_compact_message(msg):
                     # The runner dispatches earlier input before a compact control.
                     # Compaction may emit no assistant text; keep it out of later prompts.
                     if not trailing:
@@ -5738,11 +5731,24 @@ def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
     """
     turn: list[dict[str, Any]] = []
     for message in reversed(without_tool_history(messages)):
-        if message.get("role") != "user":
+        # The prompt stops at a /compact control too, so its notices stay with it.
+        if message.get("role") != "user" or _is_compact_message(message):
             break
         turn.insert(0, message)
         if is_interruption_marker(message):
             break
     return "\n\n".join(
         notice for message in turn for notice in framework_notices(message.get("content"))
+    )
+
+
+def _is_compact_message(message: Message) -> bool:
+    """Whether a user message is the bare ``/compact`` control, which ends a prompt window."""
+    content = message.get("content")
+    return content == "/compact" or (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("type") in {"text", "input_text"}
+        and content[0].get("text") == "/compact"
     )
