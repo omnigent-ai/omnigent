@@ -928,7 +928,7 @@ def _fetch_labels_bulk(
         Conversations with no label rows are absent from the
         outer map (callers should default to ``{}``).
     """
-    if not conversation_ids or keys == ():
+    if not conversation_ids:
         return {}
     statement = select(
         SqlConversationLabel.conversation_id,
