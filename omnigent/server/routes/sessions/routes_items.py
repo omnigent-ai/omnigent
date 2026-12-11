@@ -13,12 +13,12 @@ from fastapi import (
 )
 
 from omnigent.entities import Conversation
-from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
+from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS, RUNTIME_MESSAGE_ORIGIN
 from omnigent.errors import StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.runtime.prompt import names_sender
+from omnigent.runtime.prompt import has_sender_line, names_sender, unattributed_message_content
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -248,15 +248,17 @@ def register_items_routes(
             if harness not in {None, "auto"} and not is_native_harness(harness):
                 for item in data:
                     content = item.get("content", [])
-                    if (
-                        item.get("type") == "message"
-                        and item.get("role") == "user"
-                        and names_sender(content, item.get("created_by"), item.get("origin"))
-                    ):
+                    if item.get("type") != "message" or item.get("role") != "user":
+                        continue
+                    if names_sender(content, item.get("created_by"), item.get("origin")):
                         # The live renderer, so commands like /compact keep their shape.
                         rendered = model_message_content(content, item.get("created_by"), harness)
                         if rendered != content:
                             item["agent_content"] = rendered
+                    elif item.get("origin") == RUNTIME_MESSAGE_ORIGIN or has_sender_line(content):
+                        # A stored origin or unauthored text may come from a client, so
+                        # replay it quoted; plain runtime markers keep their shape.
+                        item["agent_content"] = unattributed_message_content(content)
         return PaginatedList(
             data=data,
             first_id=page.first_id,

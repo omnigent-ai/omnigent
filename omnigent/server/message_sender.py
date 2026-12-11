@@ -25,7 +25,12 @@ def model_message_content(
     if text_only:
         if harness in {None, "auto", "claude-sdk"} and text == "/compact":
             return content
-        if harness in {None, "auto", "codex"} and goal_objective_from_content(content) is not None:
+        # A one-line goal stays a command; more lines are quoted like any message.
+        if (
+            harness in {None, "auto", "codex"}
+            and "\n" not in text
+            and goal_objective_from_content(content) is not None
+        ):
             return content
     return message_with_sender(content, sender)
 

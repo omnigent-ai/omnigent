@@ -901,8 +901,14 @@ def register_core_routes(
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
             return
-        if event.data.get("origin") == RUNTIME_MESSAGE_ORIGIN:
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            event.data.get("origin") == RUNTIME_MESSAGE_ORIGIN
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
             # Only runners carry it where sender context is on, as on the events route.
+            # The cheap deployment gate comes first, so Factory off reads nothing.
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is not None and await session_sender_context(request.app, conv):
                 raise OmnigentError(
