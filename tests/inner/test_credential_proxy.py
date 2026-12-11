@@ -10,30 +10,24 @@ injection through a real sandbox + proxy is covered in
 
 from __future__ import annotations
 
+import base64
 import json
 import os
-import re
-import subprocess
 import sys
-import traceback
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+import time
 from pathlib import Path
-from threading import Barrier
-from unittest.mock import Mock
 
 import pytest
 
 from omnigent.errors import OmnigentError
 from omnigent.inner.credential_proxy import (
-    _DATABRICKS_AMBIENT_AUTH_ENV,
     CODEX_GATEWAY_TOKEN_ENV,
     SYNTHETIC_CREDENTIAL_PREFIX,
     CredentialProxyRuntime,
     CredentialSourceUnavailable,
     DatabricksProfileTokenProvider,
+    _CachedProfileToken,
     _prepare_databricks_runtime,
-    _run_bounded_cli_token_command,
     prepare_credential_proxy_runtime,
 )
 from omnigent.inner.datamodel import (
@@ -43,6 +37,7 @@ from omnigent.inner.datamodel import (
     DatabricksProfileBinding,
     DatabricksProxySpec,
 )
+from omnigent.inner.model_auth import ProviderAuthRequired
 from omnigent.inner.sandbox import SandboxPolicy
 
 
@@ -285,26 +280,15 @@ def test_gh_basic_shape_injects_env_for_api_host_only() -> None:
 class _FakeConfig:
     """Stand-in for ``databricks.sdk.config.Config`` in provider tests."""
 
-    def __init__(
-        self, host: str, tokens: list[str | Exception], *, auth_type: str = "pat"
-    ) -> None:
+    def __init__(self, host: str, tokens: list[str]) -> None:
         self.host = host
-        self.auth_type = auth_type
         self._tokens = tokens
         self.authenticate_calls = 0
 
     def authenticate(self) -> dict[str, str]:
         idx = min(self.authenticate_calls, len(self._tokens) - 1)
         self.authenticate_calls += 1
-        outcome = self._tokens[idx]
-        if isinstance(outcome, Exception):
-            raise outcome
-        return {"Authorization": f"Bearer {outcome}"}
-
-
-def _clear_databricks_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in _DATABRICKS_AMBIENT_AUTH_ENV:
-        monkeypatch.delenv(name, raising=False)
+        return {"Authorization": f"Bearer {self._tokens[idx]}"}
 
 
 def test_databricks_provider_resolves_host_and_refreshes() -> None:
@@ -423,12 +407,10 @@ def test_databricks_runtime_rejects_same_host_profiles() -> None:
 
 def _managed_gateway_spec(
     workspace_host: str = "https://workspace.example.com",
-    *,
-    profile: str = "security-profile",
 ) -> CredentialProxySpec:
     source = CredentialSourceSpec(
         kind="databricks_profile",
-        databricks_profile=profile,
+        databricks_profile="security-profile",
         workspace_host=workspace_host,
     )
     return CredentialProxySpec(
@@ -438,363 +420,111 @@ def _managed_gateway_spec(
     )
 
 
-def _write_profile(
-    monkeypatch: pytest.MonkeyPatch, home: Path, body: str, *, profile: str = "security-profile"
-) -> Path:
-    monkeypatch.setenv("HOME", str(home))
-    config_file = home / ".databrickscfg"
-    config_file.write_text(f"[{profile}]\n{body}")
-    return config_file
-
-
 def _worker_policy(tmp_path: Path) -> SandboxPolicy:
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     return SandboxPolicy("linux_bwrap", True, [], [workspace], [], False)
 
 
-def _fake_cli(directory: Path, content: bytes = b"\x7fELF\x02\x01\x01") -> Path:
-    # Never executed: tests fake the SDK subprocess boundary.
-    directory.mkdir(parents=True, exist_ok=True)
-    cli = directory / "databricks"
-    cli.write_bytes(content)
-    cli.chmod(0o755)
-    return cli
+def _jwt(expires_at: float) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": expires_at}).encode()).rstrip(b"=")
+    return f"header.{payload.decode()}.signature"
 
 
-def _use_managed_provider(
-    monkeypatch: pytest.MonkeyPatch, home: Path, fake: _FakeConfig
-) -> list[tuple[str, str | None]]:
-    """Fake only the SDK config boundary; managed construction stays production.
+def _trust_profile_auth_helper(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[str | Exception]
+) -> tuple[list[dict[str, object]], list[SandboxPolicy]]:
+    """Stand in for the trusted profile auth helper, covered in test_model_auth."""
+    executable = object()
+    mints: list[dict[str, object]] = []
+    validated: list[SandboxPolicy] = []
 
-    The profile file mirrors the fake host and strategy so pre-SDK validation
-    passes. Returns the ``(profile, auth_type)`` pairs the SDK was asked for.
-    """
-    _write_profile(monkeypatch, home, f"host = {fake.host}\nauth_type = {fake.auth_type}\n")
-    requests: list[tuple[str, str | None]] = []
+    async def mint_profile_token(**kwargs: object) -> str:
+        mints.append(kwargs)
+        outcome = outcomes[min(len(mints), len(outcomes)) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-    def sdk_config(profile: str, *, auth_type: str | None = None) -> _FakeConfig:
-        requests.append((profile, auth_type))
-        return fake
-
-    monkeypatch.setattr("omnigent.inner.credential_proxy._databricks_config", sdk_config)
-    return requests
-
-
-@pytest.mark.parametrize("auth_type", ["pat", "oauth-m2m"])
-def test_gateway_databricks_source_delegates_every_request_to_the_sdk(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auth_type: str
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    # Each SDK call stands in for a token that expired inside a former cache window.
-    fake = _FakeConfig(
-        "https://workspace.example.com", ["token-1", "token-2"], auth_type=auth_type
+    monkeypatch.setattr("omnigent.inner.model_auth._resolve_auth_executable", lambda: executable)
+    monkeypatch.setattr("omnigent.inner.model_auth._pin_auth_python_runtime", lambda found: found)
+    monkeypatch.setattr(
+        "omnigent.inner.model_auth._validate_auth_runtime",
+        lambda found, policy: validated.append(policy),
     )
-    sdk_requests = _use_managed_provider(monkeypatch, tmp_path, fake)
+    monkeypatch.setattr("omnigent.inner.model_auth.mint_profile_token", mint_profile_token)
+    return mints, validated
+
+
+def test_managed_gateway_source_mints_through_the_trusted_helper(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Host-injected workspace selectors must not block managed auth; the
+    # helper runs with a scrubbed environment instead.
+    monkeypatch.setenv("DATABRICKS_WORKSPACE_ID", "1234567890")
+    monkeypatch.setenv("DATABRICKS_TOKEN", "ambient-token")
+    mints, validated = _trust_profile_auth_helper(monkeypatch, ["opaque-token"])
+    policy = _worker_policy(tmp_path)
     spec = _managed_gateway_spec()
 
     with pytest.raises(ValueError, match="reserved for the managed Codex gateway"):
-        prepare_credential_proxy_runtime(spec, parent_env={})
+        prepare_credential_proxy_runtime(spec, parent_env={}, sandbox=policy)
     rule = prepare_credential_proxy_runtime(
-        spec, parent_env={}, allow_managed_codex_gateway=True
+        spec, parent_env={}, sandbox=policy, allow_managed_codex_gateway=True
     ).rewrites[0]
 
+    # Minting is lazy; the helper is validated against the worker policy up front.
+    assert mints == []
+    assert validated == [policy]
     assert rule.real_secret is None
-    assert rule.resolve_secret() == "token-1"
-    assert rule.resolve_secret() == "token-2"
-    assert fake.authenticate_calls == 2
-    assert sdk_requests == [("security-profile", auth_type)]
+    assert rule.resolve_secret() == "opaque-token"
+    assert rule.resolve_secret() == "opaque-token"
+    assert len(mints) == 1
+    assert mints[0]["host"] == "https://workspace.example.com"
+    assert mints[0]["profile"] == "security-profile"
 
 
 @pytest.mark.parametrize(
-    "profile_body",
+    "case,diagnostic",
     [
-        "host = https://other.example.com\n",
-        "host = https://workspace.example.com:0\n",
-        # Browser login caches credentials outside the protected profile files.
-        "host = https://workspace.example.com\nauth_type = external-browser\n",
-        "host = https://workspace.example.com\nauth_type = azure-cli\n",
-        # Like the SDK, a named profile does not inherit [DEFAULT] fields.
-        "\n[DEFAULT]\nhost = https://workspace.example.com\ntoken = default-token\n",
-    ],
-    ids=["other-workspace", "port-zero", "external-browser", "azure-cli", "no-default-inherit"],
-)
-def test_gateway_databricks_source_rejects_profile_before_sdk_authentication(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, profile_body: str
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    _write_profile(monkeypatch, tmp_path, profile_body)
-    # SDK config construction authenticates, so neither it nor a CLI may run.
-    monkeypatch.setattr(
-        "omnigent.inner.credential_proxy._databricks_config",
-        Mock(side_effect=AssertionError("SDK config must not be built")),
-    )
-    monkeypatch.setattr(
-        "omnigent.inner.credential_proxy.DatabricksProfileTokenProvider",
-        Mock(side_effect=AssertionError("provider must not be built")),
-    )
-
-    with pytest.raises(OmnigentError, match=r"configured workspace|supports only"):
-        prepare_credential_proxy_runtime(
-            _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-        )
-
-
-@pytest.mark.parametrize("profile", ["security-profile", "DEFAULT"])
-def test_gateway_databricks_pat_profile_authenticates_through_sdk(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, profile: str
-) -> None:
-    sdk_config = pytest.importorskip("databricks.sdk.config")
-    _clear_databricks_auth_env(monkeypatch)
-    # Host metadata discovery is network I/O unrelated to strategy selection.
-    monkeypatch.setattr(sdk_config.Config, "_resolve_host_metadata", lambda _self: None)
-    _write_profile(
-        monkeypatch,
-        tmp_path,
-        "host = https://workspace.example.com\ntoken = profile-token\n",
-        profile=profile,
-    )
-
-    rule = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(profile=profile), parent_env={}, allow_managed_codex_gateway=True
-    ).rewrites[0]
-
-    assert rule.resolve_secret() == "profile-token"
-
-
-def test_gateway_databricks_sdk_config_failure_hides_sdk_detail(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    sdk_config = pytest.importorskip("databricks.sdk.config")
-    _clear_databricks_auth_env(monkeypatch)
-    monkeypatch.setattr(sdk_config.Config, "_resolve_host_metadata", lambda _self: None)
-    # An explicit PAT strategy without a token fails inside SDK config construction.
-    _write_profile(
-        monkeypatch, tmp_path, "host = https://workspace.example.com\nauth_type = pat\n"
-    )
-
-    with pytest.raises(OmnigentError, match="Cannot load Databricks profile") as failure:
-        prepare_credential_proxy_runtime(
-            _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-        )
-    # The SDK message echoes the resolved config; only generic guidance remains.
-    assert "cannot configure default credentials" not in "".join(
-        traceback.format_exception(failure.value)
-    )
-    assert "databricks auth login --profile security-profile" in str(failure.value)
-
-
-_SUPPORTED_CLI = {"Major": 0, "Minor": 250, "Patch": 0}
-_FUTURE = "2999-01-01T00:00:00"
-
-
-@pytest.mark.parametrize(
-    "cli_version,expiry,token_type",
-    [
-        (_SUPPORTED_CLI, _FUTURE, "Bearer"),
-        ({"Major": 0, "Minor": 200, "Patch": 0}, _FUTURE, "Bearer"),
-        (None, _FUTURE, "Bearer"),
-        # Older CLIs can hand back a stale cached token.
-        (_SUPPORTED_CLI, "2000-01-01T00:00:00", "Bearer"),
-        (_SUPPORTED_CLI, _FUTURE, "MAC"),
-    ],
-    ids=[
-        "profile-supported",
-        "profile-unsupported",
-        "detection-failed",
-        "expired-token",
-        "non-bearer",
-    ],
-)
-def test_gateway_databricks_cli_auth_stays_pinned_to_profile(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    cli_version: dict[str, int] | None,
-    expiry: str,
-    token_type: str,
-) -> None:
-    credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
-    _clear_databricks_auth_env(monkeypatch)
-    commands: list[list[str]] = []
-
-    def run_cli(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        commands.append(list(argv))
-        if argv[1] == "version":
-            if cli_version is None:
-                raise subprocess.TimeoutExpired(argv, 5)
-            return subprocess.CompletedProcess(argv, 0, json.dumps(cli_version).encode(), b"")
-        payload = {"access_token": "cli-token", "token_type": token_type, "expiry": expiry}
-        return subprocess.CompletedProcess(argv, 0, json.dumps(payload).encode(), b"")
-
-    monkeypatch.setattr(credentials_provider, "_run_subprocess", run_cli)
-    # The SDK's own CLI strategy may fall back to --host, so it must never run.
-    monkeypatch.setattr(
-        "omnigent.inner.credential_proxy._databricks_config",
-        Mock(side_effect=AssertionError("SDK config must not be built")),
-    )
-    # The SDK caches version probes per CLI path; tmp_path is unique per case.
-    cli_path = str(_fake_cli(tmp_path / "bin").resolve())
-    _write_profile(
-        monkeypatch,
-        tmp_path,
-        "host = https://workspace.example.com\nauth_type = databricks-cli\n"
-        f"databricks_cli_path = {cli_path}\n",
-    )
-    rule = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(),
-        parent_env={},
-        sandbox=_worker_policy(tmp_path),
-        allow_managed_codex_gateway=True,
-    ).rewrites[0]
-    assert commands == []
-
-    supported = cli_version == _SUPPORTED_CLI
-    if supported and expiry == _FUTURE and token_type == "Bearer":
-        assert rule.resolve_secret() == "cli-token"
-    else:
-        # Without --profile support the CLI could pick another same-host profile.
-        with pytest.raises(CredentialSourceUnavailable):
-            rule.resolve_secret()
-    token_commands = [argv for argv in commands if argv[1] == "auth"]
-    expected = [[cli_path, "auth", "token", "--profile", "security-profile"]]
-    assert token_commands == (expected if supported else [])
-
-
-def test_gateway_databricks_cli_token_command_is_bounded_and_recovers(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
-    _clear_databricks_auth_env(monkeypatch)
-    token_timeouts: list[object] = []
-    hang_next_token_command = True
-
-    def run_cli(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        nonlocal hang_next_token_command
-        if argv[1] == "version":
-            return subprocess.CompletedProcess(argv, 0, json.dumps(_SUPPORTED_CLI).encode(), b"")
-        token_timeouts.append(kwargs.get("timeout"))
-        if hang_next_token_command:
-            hang_next_token_command = False
-            raise subprocess.TimeoutExpired(argv, float(kwargs["timeout"]))  # type: ignore[arg-type]
-        payload = {"access_token": "cli-token", "token_type": "Bearer", "expiry": _FUTURE}
-        return subprocess.CompletedProcess(argv, 0, json.dumps(payload).encode(), b"")
-
-    monkeypatch.setattr(credentials_provider, "_run_subprocess", run_cli)
-    cli = _fake_cli(tmp_path / "bin")
-    _write_profile(
-        monkeypatch,
-        tmp_path,
-        "host = https://workspace.example.com\nauth_type = databricks-cli\n"
-        f"databricks_cli_path = {cli}\n",
-    )
-    rule = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(),
-        parent_env={},
-        sandbox=_worker_policy(tmp_path),
-        allow_managed_codex_gateway=True,
-    ).rewrites[0]
-
-    # A hung CLI fails this request instead of holding the provider lock forever.
-    with pytest.raises(CredentialSourceUnavailable) as failure:
-        rule.resolve_secret()
-    assert "timed out" not in str(failure.value)
-    assert rule.resolve_secret() == "cli-token"
-    assert token_timeouts == [30, 30]
-
-
-def test_bounded_cli_token_command_kills_and_reaps_on_timeout(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    pytest.importorskip("databricks.sdk.credentials_provider")
-    monkeypatch.setattr("omnigent.inner.credential_proxy._COMMAND_SOURCE_TIMEOUT_SECONDS", 0.5)
-    pid_file = tmp_path / "pid"
-    script = (
-        "import os, pathlib, time; "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)"
-    )
-
-    with pytest.raises(OSError, match="timed out"):
-        _run_bounded_cli_token_command([sys.executable, "-c", script])
-
-    # The child is killed and reaped, so its pid no longer exists.
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid_file.read_text()), 0)
-
-
-@pytest.mark.parametrize(
-    "cli_location,diagnostic",
-    [
-        ("workspace", "trusted executable outside sandbox-writable"),
-        # A trusted wrapper whose interpreter (or PATH lookup) the agent controls.
-        ("wrapper-writable-interpreter", "native `databricks` executable"),
-        ("wrapper-env-lookup", "native `databricks` executable"),
+        ("untrusted-helper", "trusted profile authentication helper"),
         ("inactive-sandbox", "active sandbox policy"),
+        ("http-workspace", "HTTPS origin"),
     ],
 )
-def test_gateway_databricks_cli_in_sandbox_writable_path_is_rejected_before_running(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli_location: str, diagnostic: str
+def test_managed_gateway_source_rejects_untrusted_setup_before_minting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str, diagnostic: str
 ) -> None:
-    credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
-    _clear_databricks_auth_env(monkeypatch)
-    run_cli = Mock(side_effect=AssertionError("CLI must not run"))
-    monkeypatch.setattr(credentials_provider, "_run_subprocess", run_cli)
+    mints, _validated = _trust_profile_auth_helper(monkeypatch, ["token"])
     policy = _worker_policy(tmp_path)
-    writable_bin = policy.write_roots[0] / ".venv" / "bin"
-    if cli_location == "workspace":
-        # The agent could replace a workspace-installed CLI that the parent then runs.
-        cli = _fake_cli(writable_bin)
-    elif cli_location == "wrapper-writable-interpreter":
-        interpreter = _fake_cli(writable_bin)
-        cli = _fake_cli(tmp_path / "bin", f"#!{interpreter}\n".encode())
-    elif cli_location == "wrapper-env-lookup":
-        monkeypatch.setenv("PATH", f"{writable_bin}{os.pathsep}{os.environ['PATH']}")
-        cli = _fake_cli(tmp_path / "bin", b"#!/usr/bin/env python3\n")
+    spec = _managed_gateway_spec()
+    if case == "untrusted-helper":
+        # A helper reachable through a sandbox write grant could run as the parent.
+        def reject(_found: object, _policy: SandboxPolicy) -> None:
+            raise ValueError("model auth executable must stay outside sandbox-writable paths")
+
+        monkeypatch.setattr("omnigent.inner.model_auth._validate_auth_runtime", reject)
+    elif case == "inactive-sandbox":
+        policy = SandboxPolicy("none", False, None, [], [], True)
     else:
-        cli = _fake_cli(tmp_path / "bin")
-        policy = replace(policy, active=False)
-    _write_profile(
-        monkeypatch,
-        tmp_path,
-        "host = https://workspace.example.com\nauth_type = databricks-cli\n"
-        f"databricks_cli_path = {cli}\n",
-    )
+        spec = _managed_gateway_spec("http://workspace.example.com")
 
-    with pytest.raises(OmnigentError, match=re.escape(diagnostic)):
+    with pytest.raises(OmnigentError, match=diagnostic):
         prepare_credential_proxy_runtime(
-            _managed_gateway_spec(),
-            parent_env={},
-            sandbox=policy,
-            allow_managed_codex_gateway=True,
+            spec, parent_env={}, sandbox=policy, allow_managed_codex_gateway=True
         )
-    run_cli.assert_not_called()
+    assert mints == []
 
 
-def test_gateway_databricks_cli_replaced_after_preparation_is_refused(
+def test_managed_gateway_helper_failure_refuses_without_replaying_a_token(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
-    _clear_databricks_auth_env(monkeypatch)
-    commands: list[list[str]] = []
-
-    def run_cli(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        commands.append(list(argv))
-        if argv[1] == "version":
-            version = {"Major": 0, "Minor": 250, "Patch": 0}
-            return subprocess.CompletedProcess(argv, 0, json.dumps(version).encode(), b"")
-        payload = {
-            "access_token": "cli-token",
-            "token_type": "Bearer",
-            "expiry": "2999-01-01T00:00:00",
-        }
-        return subprocess.CompletedProcess(argv, 0, json.dumps(payload).encode(), b"")
-
-    monkeypatch.setattr(credentials_provider, "_run_subprocess", run_cli)
-    cli = _fake_cli(tmp_path / "bin")
-    _write_profile(
-        monkeypatch,
-        tmp_path,
-        "host = https://workspace.example.com\nauth_type = databricks-cli\n"
-        f"databricks_cli_path = {cli}\n",
+    auth_required = ProviderAuthRequired.for_authority(
+        "https://workspace.example.com", "security-profile"
+    )
+    # A token inside its refresh margin forces the next request to mint again.
+    mints, _validated = _trust_profile_auth_helper(
+        monkeypatch, [_jwt(time.time() + 10), auth_required]
     )
     rule = prepare_credential_proxy_runtime(
         _managed_gateway_spec(),
@@ -802,259 +532,34 @@ def test_gateway_databricks_cli_replaced_after_preparation_is_refused(
         sandbox=_worker_policy(tmp_path),
         allow_managed_codex_gateway=True,
     ).rewrites[0]
-    assert rule.resolve_secret() == "cli-token"
-    calls_before_swap = len(commands)
+    assert rule.resolve_secret().startswith("header.")
 
-    # A replacement at the validated path, even one reusing the freed inode
-    # number, must not run with the real credentials.
-    cli.unlink()
-    _fake_cli(tmp_path / "bin", b"\x7fELF\x02\x01\x01\x00replacement")
-    with pytest.raises(CredentialSourceUnavailable):
-        rule.resolve_secret()
-    assert len(commands) == calls_before_swap
-
-
-# Independent representatives of each selector family; the SDK drift tests
-# below guard completeness against the installed SDK.
-@pytest.mark.parametrize(
-    "ambient_name",
-    [
-        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-        "ARM_CLIENT_SECRET",
-        "AZURE_CONFIG_DIR",
-        "CLOUDSDK_CONFIG",
-        "DATABRICKS_AUTH_TYPE",
-        "DATABRICKS_CLIENT_SECRET",
-        "DATABRICKS_CONFIG_FILE",
-        "DATABRICKS_GROUP_ID",
-        "DATABRICKS_HOST",
-        "DATABRICKS_OIDC_TOKEN",
-        "DATABRICKS_TOKEN",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_CREDENTIALS",
-        "SERVING_CREDENTIALS_DIR",
-        "SYSTEM_ACCESSTOKEN",
-    ],
-)
-def test_gateway_databricks_source_rejects_ambient_credentials(
-    monkeypatch: pytest.MonkeyPatch, ambient_name: str
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    monkeypatch.setenv(ambient_name, "ambient-value")
-    factory = Mock()
-    monkeypatch.setattr("omnigent.inner.credential_proxy.DatabricksProfileTokenProvider", factory)
-
-    with pytest.raises(OmnigentError, match=ambient_name):
-        prepare_credential_proxy_runtime(
-            _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-        )
-    factory.assert_not_called()
-
-
-def test_gateway_databricks_ambient_blocklist_tracks_sdk_auth_fields() -> None:
-    sdk_config = pytest.importorskip("databricks.sdk.config")
-    Config, ConfigAttribute = sdk_config.Config, sdk_config.ConfigAttribute
-
-    # Every other environment-backed SDK field must be classified as ambient
-    # auth, so a new SDK selector fails here until it is reviewed.
-    non_auth_fields = {
-        "cluster_id",
-        "warehouse_id",
-        "serverless_compute_id",
-        "debug_truncate_bytes",
-        "rate_limit",
-        "disable_async_token_refresh",
-        "disable_experimental_files_api_client",
-        "disable_oauth_refresh_token",
-    }
-    sdk_auth_env = {
-        env_name
-        for name, attribute in vars(Config).items()
-        if isinstance(attribute, ConfigAttribute) and name not in non_auth_fields
-        # The SDK reads aliases as well as the primary variable.
-        for env_name in (attribute.env, *(getattr(attribute, "env_aliases", None) or ()))
-        if env_name is not None
-    }
-
-    assert {"DATABRICKS_GROUP_ID", "DATABRICKS_OIDC_TOKEN_FILE"} <= sdk_auth_env
-    assert sdk_auth_env <= _DATABRICKS_AMBIENT_AUTH_ENV
-
-
-def test_gateway_databricks_ambient_blocklist_tracks_sdk_strategy_environment() -> None:
-    credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
-    import inspect
-    import re
-
-    from databricks.sdk import oidc_token_supplier
-
-    # Strategies also read environment directly; only these names are not
-    # authority selectors (search path, or Azure DevOps metadata that is
-    # ignored without SYSTEM_ACCESSTOKEN).
-    non_selectors = {
-        "PATH",
-        "SYSTEM_HOSTTYPE",
-        "SYSTEM_JOBID",
-        "SYSTEM_PLANID",
-        "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",
-        "SYSTEM_TEAMPROJECTID",
-    }
-    source = inspect.getsource(credentials_provider) + inspect.getsource(oidc_token_supplier)
-    strategy_env = set(re.findall(r"(?:environ(?:\.get\(|\[)|getenv\()[\"']([A-Z0-9_]+)", source))
-
-    assert "SERVING_CREDENTIALS_DIR" in strategy_env
-    assert strategy_env - non_selectors <= _DATABRICKS_AMBIENT_AUTH_ENV
-
-
-def test_gateway_databricks_source_allows_matching_selected_profile(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "security-profile")
-    _use_managed_provider(
-        monkeypatch, tmp_path, _FakeConfig("https://workspace.example.com", ["token"])
-    )
-
-    runtime = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-    )
-    assert runtime.rewrites[0].resolve_secret() == "token"
-
-
-def test_databricks_provider_keeps_supported_ambient_config_selectors(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    sdk_config = pytest.importorskip("databricks.sdk.config")
-    _clear_databricks_auth_env(monkeypatch)
-    # Host metadata discovery is network I/O unrelated to profile selection.
-    monkeypatch.setattr(sdk_config.Config, "_resolve_host_metadata", lambda _self: None)
-    config_file = tmp_path / "databrickscfg"
-    config_file.write_text(
-        "[security-profile]\nhost = https://workspace.example.com\ntoken = security-token\n"
-        "[other-profile]\nhost = https://other.example.com\ntoken = other-token\n"
-    )
-    # Shared consumers (databricks_cli bindings, native Antigravity) select a
-    # config file and an explicit profile independently of the ambient profile.
-    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_file))
-    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "other-profile")
-
-    provider = DatabricksProfileTokenProvider("security-profile")
-
-    assert provider.workspace_url == "https://workspace.example.com"
-    assert provider.resolve() == "security-token"
-
-
-def test_databricks_provider_coalesces_concurrent_refresh() -> None:
-    fake = _FakeConfig("https://workspace.example.com", ["token-1", "token-2"])
-    clock = {"now": 0.0}
-    provider = DatabricksProfileTokenProvider(
-        "security-profile",
-        refresh_interval=10.0,
-        config_factory=lambda _profile: fake,
-        clock=lambda: clock["now"],
-    )
-    assert provider.resolve() == "token-1"
-    clock["now"] = 11.0
-    ready = Barrier(8)
-
-    def resolve_together(_index: int) -> str:
-        ready.wait()
-        return provider.resolve()
-
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        tokens = list(executor.map(resolve_together, range(8)))
-
-    assert tokens == ["token-2"] * 8
-    assert fake.authenticate_calls == 2
-
-
-def test_gateway_databricks_source_rejects_ambient_override_after_successful_token(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    fake = _FakeConfig("https://workspace.example.com", ["token"])
-    _use_managed_provider(monkeypatch, tmp_path, fake)
-    rule = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-    ).rewrites[0]
-    assert rule.resolve_secret() == "token"
-
-    # The SDK may still hold that token, but it must not be used once an
-    # ambient selector appears.
-    monkeypatch.setenv("DATABRICKS_GROUP_ID", "ambient-group")
     with pytest.raises(CredentialSourceUnavailable) as failure:
         rule.resolve_secret()
+    assert str(failure.value) == "Credential source unavailable"
     assert failure.value.operator_hint is not None
-    assert "DATABRICKS_GROUP_ID" in failure.value.operator_hint
-    assert fake.authenticate_calls == 1
+    assert failure.value.operator_hint == str(auth_required)
+    assert len(mints) == 2
 
 
-def test_gateway_databricks_source_rejects_profile_rebound_to_another_workspace(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    fake = _FakeConfig("https://workspace.example.com", ["workspace-token", "other-token"])
-    _use_managed_provider(monkeypatch, tmp_path, fake)
-    config_file = tmp_path / ".databrickscfg"
-    rule = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-    ).rewrites[0]
-    assert rule.resolve_secret() == "workspace-token"
+def test_cached_profile_token_reuses_until_its_bounded_expiry() -> None:
+    clock = {"now": 1_000.0}
+    tokens = iter([_jwt(1_120.0), "opaque-token"])
+    minted: list[str] = []
 
-    # CLI-backed refresh selects by profile name, so the next mint targets the
-    # rebound workspace even though the SDK config still holds the old host.
-    config_file.write_text("[security-profile]\nhost = https://other.example.com\n")
-    with pytest.raises(CredentialSourceUnavailable) as failure:
-        rule.resolve_secret()
-    assert failure.value.operator_hint is not None
-    assert "no longer targets configured workspace" in failure.value.operator_hint
-    assert fake.authenticate_calls == 2
+    def mint() -> str:
+        minted.append(next(tokens))
+        return minted[-1]
 
+    cached = _CachedProfileToken(mint, clock=lambda: clock["now"])
 
-def test_gateway_databricks_profile_load_failure_hides_credential_file_contents(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    # configparser reports the whole malformed line, which here holds a secret.
-    (tmp_path / ".databrickscfg").write_text(
-        "[security-profile]\nhost = https://workspace.example.com\nsynthetic-secret-line\n"
-    )
-
-    with pytest.raises(OmnigentError, match="Cannot load Databricks profile") as failure:
-        prepare_credential_proxy_runtime(
-            _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-        )
-    diagnostics = "".join(traceback.format_exception(failure.value))
-    assert "synthetic-secret-line" not in diagnostics
-    assert "databricks auth login --profile security-profile" in str(failure.value)
-
-
-@pytest.mark.parametrize(
-    "outcomes",
-    [
-        [RuntimeError("login required: sdk-detail")],
-        ["initial-token", RuntimeError("login required: sdk-detail")],
-    ],
-    ids=["initial-failure", "failure-after-success"],
-)
-def test_gateway_databricks_auth_failure_refuses_without_sdk_detail(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcomes: list[str | Exception]
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    # Failures come from the SDK config boundary through the production wrapper.
-    fake = _FakeConfig("https://workspace.example.com", outcomes)
-    _use_managed_provider(monkeypatch, tmp_path, fake)
-    rule = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-    ).rewrites[0]
-
-    if len(outcomes) == 2:
-        assert rule.resolve_secret() == "initial-token"
-    # A failed refresh never replays the earlier bearer.
-    with pytest.raises(CredentialSourceUnavailable) as failure:
-        rule.resolve_secret()
-    assert failure.value.operator_hint is not None
-    assert "databricks auth login --profile security-profile" in failure.value.operator_hint
-    assert "sdk-detail" not in str(failure.value)
-    assert "sdk-detail" not in failure.value.operator_hint
-    assert fake.authenticate_calls == len(outcomes)
+    assert cached() == _jwt(1_120.0)
+    # Reused until 30 seconds before the token's own expiry.
+    clock["now"] = 1_089.0
+    assert cached() == _jwt(1_120.0)
+    clock["now"] = 1_091.0
+    assert cached() == "opaque-token"
+    # An opaque token is reused for at most five minutes minus the margin.
+    clock["now"] = 1_091.0 + 269.0
+    assert cached() == "opaque-token"
+    assert len(minted) == 2
