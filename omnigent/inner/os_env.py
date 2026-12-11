@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, TextIO, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse, urlunparse
 
 from omnigent._platform import IS_WINDOWS, WINDOWS_ENV_PASSTHROUGH
+from omnigent.inner.os_env_office import document_format, read_document
 from omnigent.runner.identity import (
     EXECUTION_SOURCE_ENV_VAR,
     OMNIGENT_SESSION_ENV_VAR,
@@ -359,6 +360,8 @@ class OSEnvironment(ABC):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        documents: bool = False,
+        sheet: str | None = None,
     ) -> OpResult:
         raise NotImplementedError
 
@@ -1378,6 +1381,8 @@ class CallerProcessOSEnvironment(OSEnvironment):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        documents: bool = False,
+        sheet: str | None = None,
     ) -> OpResult:
         if offset < 1:
             return {"error": "offset must be >= 1"}
@@ -1392,6 +1397,8 @@ class CallerProcessOSEnvironment(OSEnvironment):
                 "limit": limit,
                 "max_bytes": max_bytes,
                 "regular_only": regular_only,
+                "documents": documents,
+                "sheet": sheet,
             },
         )
         return cast(OpResult, result)
@@ -1729,11 +1736,14 @@ def _handle_helper_request(
                 return {"content": content.decode("utf-8"), "encoding": "utf-8"}
             except (OSError, UnicodeError) as exc:
                 return {"error": str(exc)}
+        sheet_raw = request.get("sheet")
         return _read_impl(
             path,
             offset,
             request.get("limit"),
             max_bytes=max_bytes,
+            documents=request.get("documents") is True,
+            sheet=sheet_raw if isinstance(sheet_raw, str) else None,
         )
 
     if op == "write":
@@ -2194,6 +2204,8 @@ def _read_impl(
     offset: int,
     limit: JsonValue,
     max_bytes: int | None = None,
+    documents: bool = False,
+    sheet: str | None = None,
 ) -> OpResult:
     """
     Read a file as UTF-8 text, or as base64-encoded bytes when it is binary.
@@ -2223,6 +2235,10 @@ def _read_impl(
         :data:`_DEFAULT_READ_LIMIT` explicitly.  Ignored for binary files.
     :param max_bytes: Byte cap applied before text line-windowing. ``None``
         leaves text uncapped and returns a descriptor only for binary files.
+    :param documents: Read ``.docx``/``.xlsx``/``.pptx`` as text, with *offset*
+        and *limit* counting paragraphs, sheet rows or slides (the agent tool
+        path); other callers get the binary descriptor.
+    :param sheet: Excel sheet to read; an error for other files.
     :returns: For text, an :class:`OpResult` with ``encoding="utf-8"``,
         ``content``, ``offset``, ``limit``, ``returned_lines``, and
         ``total_lines`` (unknown when byte-truncated), and ``truncated``.
@@ -2238,6 +2254,12 @@ def _read_impl(
     if max_bytes is not None and max_bytes < 1:
         return {"error": "max_bytes must be >= 1"}
 
+    document_kind = document_format(path) if documents and max_bytes is None else None
+    if document_kind is not None:
+        document_limit = limit if isinstance(limit, int) else None
+        return read_document(path, document_kind, offset, document_limit, sheet)
+    if sheet is not None:
+        return {"error": "sheet applies only to .xlsx files"}
     if _is_binary_file(path):
         return _read_binary_impl(path, max_bytes)
 

@@ -41,6 +41,7 @@ from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
 )
+from tests.inner.test_os_env_office import word_paragraph, write_docx, write_xlsx
 
 
 def _inactive_policy() -> SandboxPolicy:
@@ -341,6 +342,22 @@ def test_read_impl_binary_truncated_at_cap(tmp_path: Path) -> None:
     assert result["returned_bytes"] == 4
     assert result["total_bytes"] == len(_BINARY)
     assert result["truncated"] is True
+
+
+def test_read_impl_reads_documents_as_text_only_for_the_agent_tool(tmp_path: Path) -> None:
+    """Office documents become text only when asked; viewer and ACP reads keep the bytes."""
+    path = write_docx(tmp_path / "report.docx", word_paragraph("Hello"))
+    (tmp_path / "notes.txt").write_text("plain\n")
+
+    agent = _read_impl(path, offset=1, limit=2_000, documents=True)
+    acp = _read_impl(path, offset=1, limit=2_000)
+    viewer = _read_impl(path, offset=1, limit=2_000, max_bytes=1024, documents=True)
+    sheet_on_text = _read_impl(tmp_path / "notes.txt", 1, 2_000, documents=True, sheet="Data")
+
+    assert (agent["format"], agent["content"]) == ("docx", "Hello")
+    assert acp["encoding"] == "base64" and acp["content"] == ""
+    assert viewer["encoding"] == "base64" and viewer["content"]
+    assert sheet_on_text == {"error": "sheet applies only to .xlsx files"}
 
 
 @pytest.mark.parametrize("kind", ["text", "binary", "large", "fifo", "outside"])
@@ -694,6 +711,24 @@ def _helper_env(
     )
     assert isinstance(os_env, CallerProcessOSEnvironment)
     return os_env
+
+
+@pytest.mark.parametrize("backend", _HELPER_BACKENDS)
+def test_helper_reads_a_chosen_spreadsheet_sheet(tmp_path: Path, backend: str) -> None:
+    """``documents`` and ``sheet`` travel through the helper process to the reader."""
+    workspace = tmp_path.resolve()
+    rows = '<row r="3"><c r="B3" t="inlineStr"><is><t>second</t></is></c></row>'
+    write_xlsx(workspace / "book.xlsx", {"First": "", "Second": rows})
+    os_env = _helper_env(workspace, backend)
+    try:
+        result = asyncio.run(os_env.read("book.xlsx", documents=True, sheet="Second"))
+        default = asyncio.run(os_env.read("book.xlsx"))
+    finally:
+        os_env.close()
+
+    assert result["content"] == "row\tA\tB\n3\t\tsecond", result
+    assert result["sheet"] == "Second"
+    assert default["encoding"] == "base64"
 
 
 @pytest.mark.parametrize("declares_stability", [False, True])
