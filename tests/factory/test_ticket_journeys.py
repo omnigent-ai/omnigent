@@ -16,6 +16,7 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from omnigent.errors import OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server import github_pr_status
@@ -665,12 +666,42 @@ async def test_number_search_puts_the_named_ticket_first_without_longer_numbers(
             if not (cursor := page["next_cursor"]):
                 break
         assert pages == expected, filtered
-    # A filtered cursor keeps main's fingerprint, so old and new servers accept each other's.
+    # Servers that predate number search refuse its cursors with their usual 400.
     first = await call("GET", f"/search?q=T-{number}&limit=1&owner={ALICE}")
-    scope = [0, board.project, ALICE, "search", None, [f"t-{number}"], None, ALICE]
-    mark = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
-    assert first["next_cursor"].startswith(f"f1.{mark}.")
+    plain = await call("GET", f"/search?q=T-{number}&limit=1")
+    old_mark = _main_search_mark(board.project, f"t-{number}", ALICE)
+    for refused, fingerprint in ((first, old_mark), (plain, None)):
+        with pytest.raises(OmnigentError):
+            tickets._store_cursor(refused["next_cursor"], fingerprint)
     await call("GET", f"/search?q=T-{number}", user=AS_BOB, status=404)
+
+
+def _main_search_mark(project: str, term: str, owner: str | None) -> str:
+    """The filtered-search cursor fingerprint servers without number search compute."""
+    scope = [0, project, ALICE, "search", None, [term], None, owner]
+    return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+async def test_number_search_continues_an_older_servers_cursor_without_skipping(
+    board: Any,
+) -> None:
+    """Guards rolling deploys: an older server's search cursor loses no ticket here."""
+    call = board.request
+    for number in range(1, 16):
+        title = "Work T-12" if number in (12, 14, 15) else f"Filler {number}"
+        assert (await call("POST", title=title))["number"] == number
+    board_order = (await call("GET", "?limit=100"))["data"]
+    matches = [item["id"] for item in board_order if item["title"] == "Work T-12"]
+    first = next(item for item in board_order if item["id"] == matches[0])
+    resume = f"{first['created_at']}:{first['id']}"
+    mark = _main_search_mark(board.project, "t-12", ALICE)
+    for filtered, cursor in (("", resume), (f"&owner={ALICE}", f"f1.{mark}.{resume}")):
+        delivered = [matches[0]]
+        while cursor:
+            page = await call("GET", f"/search?q=T-12&limit=1{filtered}&after={cursor}")
+            delivered += [item["id"] for item in page["data"]]
+            cursor = page["next_cursor"]
+        assert delivered == matches, filtered
 
 
 async def test_activity_capacity_preserves_stage_moves_and_final_updates(

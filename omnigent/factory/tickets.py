@@ -1595,6 +1595,29 @@ def _store_cursor(after: str | None, fingerprint: str | None) -> str | None:
     raise _invalid("This cursor belongs to a different filter; start again from the first page")
 
 
+def _number_mark(mark: str, number: int) -> str:
+    """A number search's cursor fingerprint. Servers that predate number search refuse it."""
+    return hashlib.sha256(f"{mark}:number:{number}".encode()).hexdigest()[:16]
+
+
+def _number_cursor(after: str | None, mark: str, legacy: str | None) -> tuple[str | None, bool]:
+    """The store cursor a number search's *after* carries, and whether the named ticket
+    was already shown. A cursor marked *legacy*, or an unmarked one when *legacy* is
+    ``None``, comes from an older server that never showed it.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a cursor from a different filter.
+    """
+    if after is None:
+        return None, True
+    if after.startswith(_FILTER_CURSOR_PREFIX):
+        found, _, cursor = after.removeprefix(_FILTER_CURSOR_PREFIX).partition(".")
+        if found in (mark, legacy):
+            return cursor, found == mark
+    elif legacy is None:
+        return after, False
+    raise _invalid("This cursor belongs to a different filter; start again from the first page")
+
+
 @dataclass(frozen=True)
 class _BoardFilter:
     needs: str | None = None
@@ -1778,6 +1801,11 @@ def _board_listing(
         _require_exact(factory, "owner")
     mark = _board_mark(caller, selected, mode, stage_id, owner, kind)
     number = selected.number if mode == "search" and kind is None else None
+    if number is None:
+        store_after, shown = _store_cursor(after, mark), False
+    else:
+        legacy, mark = mark, _number_mark(mark, number)
+        store_after, shown = _number_cursor(after, mark, legacy)
     named = (
         _named_board_hit(factory, caller, selected, number, stage_id=stage_id, owner=owner)
         if number is not None and after is None
@@ -1792,11 +1820,11 @@ def _board_listing(
             selected,
             stage_id=stage_id,
             owner=owner,
-            after=_store_cursor(after, mark),
+            after=store_after,
             limit=size,
             budget=budget,
             kind=kind,
-            skip_number=number,
+            skip_number=number if shown else None,
         ),
         _page(limit),
     )
@@ -2415,25 +2443,33 @@ def _number_search(
     limit: int,
 ) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
     """The ticket numbered *number* first on the first page, read directly, then the
-    newest tickets that mention that number."""
+    newest tickets that mention that number. Its cursors carry a number-search mark."""
+    mark = _number_mark(
+        _board_mark(caller, _board_filter(caller, None, f"t-{number}"), "search", stage_id, None),
+        number,
+    )
+    store_after, shown = _number_cursor(after, mark, None)
     named = None
     if after is None:
         with _store_errors():
             named = factory.tickets.get_ticket_by_number(caller.project.id, number)
         if named is not None and stage_id is not None and named.stage_id != stage_id:
             named = None
-    return _named_first(
+    found, cursor = _named_first(
         (named, {"field": "number", "snippet": ""}) if named is not None else None,
         lambda size: _scan(
             factory,
             caller,
-            lambda ticket: None if ticket.number == number else _query_match(ticket, [], number),
+            lambda ticket: (
+                None if shown and ticket.number == number else _query_match(ticket, [], number)
+            ),
             stage_id=stage_id,
-            after=after,
+            after=store_after,
             limit=size,
         ),
         limit,
     )
+    return found, f"{_FILTER_CURSOR_PREFIX}{mark}.{cursor}" if cursor else None
 
 
 def search_tickets(
