@@ -252,7 +252,12 @@ class SqlAlchemyPolicyStore(PolicyStore):
     ) -> int:
         """Bring the session's managed policies to *policies* in one transaction."""
         now = now_epoch()
-        wanted = {normalize_uuid(policy.policy_id): policy for policy in policies}
+        wanted: dict[str, ManagedSessionPolicy] = {}
+        for policy in policies:
+            policy_id = normalize_uuid(policy.policy_id)
+            if policy_id is None:
+                raise ValueError("A managed policy needs an ID")
+            wanted[policy_id] = policy
 
         def write(session: Session) -> int:
             rows = (
