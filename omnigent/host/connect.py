@@ -1505,7 +1505,8 @@ class HostProcess:
         from omnigent.host.chrome_browser_host import saved_profile_setup
 
         self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
-        self._chrome_profile_setup_save_lock = asyncio.Lock()
+        # One rewrite of config.yaml's host: section at a time; both Chrome settings live there.
+        self._host_config_save_lock = asyncio.Lock()
         from omnigent.onboarding.provider_config import load_config
 
         config = load_config()
@@ -4063,7 +4064,7 @@ class HostProcess:
         self._chrome_browser = chrome_browser
 
     def _new_chrome_browser(self, data_dir: Path) -> ChromeBrowserHost:
-        """The Chrome the Settings switch starts; tests swap in a fake."""
+        """The Chrome the Settings switch starts, unprepared; tests swap in a fake."""
         from omnigent.host.chrome_browser_host import ChromeBrowserHost
 
         return ChromeBrowserHost(data_dir)
@@ -4094,30 +4095,23 @@ class HostProcess:
         from omnigent.host.chrome_browser_host import (
             CHROME_NOT_INSTALLED,
             ChromeProfileInUseError,
-            configure_chrome_browser_host,
             find_chrome_binary,
+            uses_own_chrome,
         )
         from omnigent.process_logging import data_dir
 
+        if uses_own_chrome():
+            return _CHROME_BROWSER_EXTERNAL
         if await asyncio.to_thread(find_chrome_binary) is None:
             return CHROME_NOT_INSTALLED
+        chrome_browser = self._new_chrome_browser(data_dir())
         try:
-            # The same checks as at host start; a copy, as runners get the address at launch.
-            chrome_browser = await asyncio.to_thread(
-                configure_chrome_browser_host,
-                data_dir(),
-                config_path=self._chrome_browser_config_file(),
-                requested=True,
-                environ=dict(os.environ),
-                host_factory=self._new_chrome_browser,
-            )
+            await asyncio.to_thread(chrome_browser.prepare)
         except ChromeProfileInUseError as exc:
             return str(exc)
         except OSError as exc:
             _logger.exception("Could not prepare the host-owned Chrome")
             return f"The host couldn't start its Chrome: {exc}"
-        if chrome_browser is None:
-            return _CHROME_BROWSER_EXTERNAL
         self._attach_chrome_browser(chrome_browser)
         try:
             await self._run_chrome_browser()
@@ -4187,13 +4181,17 @@ class HostProcess:
 
         config_file = self._chrome_browser_config_file()
 
-        def result(status: str, error: str | None = None) -> HostChromeBrowserConfigResultFrame:
+        async def result(
+            status: str, error: str | None = None
+        ) -> HostChromeBrowserConfigResultFrame:
+            # Only the config.yaml read blocks; the rest is the host's own state.
+            saved = await asyncio.to_thread(chrome_browser_enabled, config_file)
             chrome_browser = self._chrome_browser
             return HostChromeBrowserConfigResultFrame(
                 request_id=frame.request_id,
                 status=status,
                 enabled=chrome_browser is not None,
-                saved=chrome_browser_enabled(config_file),
+                saved=saved,
                 requested_by_flag=self._chrome_browser_requested,
                 external=chrome_browser is None and configured_cdp_url() is not None,
                 error=error,
@@ -4201,39 +4199,36 @@ class HostProcess:
 
         # A read doesn't wait for a switch in progress, which may take a while to start Chrome.
         if not frame.save:
-            return await asyncio.to_thread(result, "ok")
+            return await result("ok")
         async with self._chrome_browser_switch_lock:
             if frame.enabled and self._chrome_browser is None:
                 error = await self._turn_chrome_browser_on()
                 if error is not None:
-                    return await asyncio.to_thread(result, "unavailable", error)
+                    return await result("unavailable", error)
             elif not frame.enabled and self._chrome_browser is not None:
                 setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
                 if (setup is not None and setup.busy) or (copier is not None and copier.copying):
-                    return await asyncio.to_thread(
-                        result,
+                    return await result(
                         "busy",
                         "Browser setup, a reset or a sign-in copy is running. Try again when "
                         "it finishes.",
                     )
                 error = await self._turn_chrome_browser_off(must_record=True)
                 if error is not None:
-                    return await asyncio.to_thread(result, "failed", error)
-            # Shares the profile setup's lock: both rewrite the host: section of config.yaml.
-            async with self._chrome_profile_setup_save_lock:
+                    return await result("failed", error)
+            async with self._host_config_save_lock:
                 try:
                     await asyncio.to_thread(
                         save_chrome_browser_enabled, config_file, frame.enabled
                     )
                 except (OSError, yaml.YAMLError, ValueError):
                     _logger.warning("Could not save the Chrome browser setting")
-                    return await asyncio.to_thread(
-                        result,
+                    return await result(
                         "failed",
                         "The Chrome browser changed, but the host couldn't save it to its "
                         "config.yaml, so it won't last a restart.",
                     )
-            return await asyncio.to_thread(result, "ok")
+            return await result("ok")
 
     def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
         """The server's profile setup setting, the host's saved one, then its env's."""
@@ -4288,7 +4283,7 @@ class HostProcess:
                     error=profile_setup_error(exc),
                 )
             # One save at a time, so the file and the value runners get always agree.
-            async with self._chrome_profile_setup_save_lock:
+            async with self._host_config_save_lock:
                 try:
                     await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
                 except (OSError, yaml.YAMLError, ValueError):
@@ -7642,9 +7637,8 @@ def _serve_host_until_exit(
 
     chrome_browser_host: ChromeBrowserHost | None = None
     try:
-        # A copy: HostProcess gives runners Chrome's address at launch while Chrome is on.
         chrome_browser_host = configure_chrome_browser_host(
-            data_dir(), config_path=path, requested=chrome_browser, environ=dict(os.environ)
+            data_dir(), config_path=path, requested=chrome_browser
         )
     except ChromeProfileInUseError as exc:
         # Launching would kill the other host's Chrome and wipe its tab records.
