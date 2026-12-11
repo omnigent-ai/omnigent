@@ -1504,8 +1504,7 @@ class ManagedStartupInputs:
                 ).count
             ):
                 return False
-            await self._catch_up(app, session_id)
-            return True
+            return await self._catch_up(app, session_id)
         except Exception:
             _logger.exception("Unable to prepare catch-up for session %s", session_id)
             return False
@@ -1537,8 +1536,11 @@ class ManagedStartupInputs:
                 _logger.exception("Unable to count a dropped input for session %s", session_id)
         return dropped
 
-    async def _catch_up(self, app: Any, session_id: str) -> None:
-        """Save a trigger-derived note and reset its count in one append transaction."""
+    async def _catch_up(self, app: Any, session_id: str) -> bool:
+        """Save a trigger-derived note and reset its count in one append transaction.
+
+        :returns: Whether the session now holds the note, saved here or already.
+        """
         from omnigent.server.routes._auth_helpers import get_session_owner_id
 
         key = (current_workspace_id(), session_id)
@@ -1550,15 +1552,15 @@ class ManagedStartupInputs:
             )
             if conv is None or conv.archived or _settled_startup(conv) is not None:
                 self._catch_up_refusals.pop(key, None)
-                return
+                return False
             raw = await asyncio.to_thread(self.conversations.get_automatic_expiry, session_id)
             if raw is None:
                 self._catch_up_refusals.pop(key, None)
-                return
+                return False
             ledger = parse_automatic_expiry(raw)
             if not ledger.count:
                 self._catch_up_refusals.pop(key, None)
-                return
+                return False
             if ledger.previous:
                 previous = await asyncio.to_thread(
                     self.conversations.get_item, session_id, ledger.previous
@@ -1568,7 +1570,7 @@ class ManagedStartupInputs:
                     and previous.response_id == PENDING_INPUT_RESPONSE_ID
                     and previous.status != "failed"
                 ):
-                    return
+                    return False
             input_id = uuid5(NAMESPACE_URL, f"catch-up:{session_id}:{ledger.trigger}").hex
             text = catch_up_message(
                 since=ledger.since,
@@ -1611,7 +1613,7 @@ class ManagedStartupInputs:
                         is not None
                     ):
                         self._catch_up_refusals.pop(key, None)
-                        return
+                        return True
                     if current != raw:
                         continue
                 if (
@@ -1622,9 +1624,9 @@ class ManagedStartupInputs:
                         "Admission refused catch-up for session %s: %s", session_id, exc
                     )
                     self._catch_up_refusals[key] = ledger.previous
-                return
+                return False
             self._catch_up_refusals.pop(key, None)
-            return
+            return True
 
     async def _waits_out_session_move(self, session_id: str, exc: Exception) -> bool:
         """Whether *exc* refused delivery only while ``/clear`` moves the session.

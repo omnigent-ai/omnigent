@@ -2544,11 +2544,15 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
         monkeypatch.setattr(
             startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": idle_sleep})
         )
+        pending_reads = Mock(wraps=env.conv_store.list_pending_inputs)
+        monkeypatch.setattr(env.conv_store, "list_pending_inputs", pending_reads)
         with recorded_statements(db_uri) as runner_statements:
             startup.runner_changed(env.app, runner_id)
             if failed_reads != "housekeeping_off":
                 [(_, worker)] = startup._runner_workers.values()
                 await asyncio.wait_for(worker, timeout=10)
+        # A refused catch-up saves no note, so each scan reads the queue once.
+        assert pending_reads.call_count == len(blocked_delays)
         if failed_reads == "housekeeping_off":
             record_property("runner_scan_sql", json.dumps(runner_statements))
             assert runner_statements == []
