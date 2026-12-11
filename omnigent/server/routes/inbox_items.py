@@ -296,7 +296,10 @@ def create_inbox_items_router(
         )
         retire = match.expired.id if match.expired is not None else None
         try:
-            item = await asyncio.to_thread(lambda: store.create(new_item, retire_item_id=retire))
+            created = await asyncio.to_thread(
+                lambda: store.create_with_result(new_item, retire_item_id=retire)
+            )
+            item = created.item
         except DuplicateInboxItemError:
             # A concurrent post with the same key won the insert.
             existing = await asyncio.to_thread(store.get_by_dedupe_key, owner, new_item.dedupe_key)
@@ -323,7 +326,7 @@ def create_inbox_items_router(
                     session_id=source_session_id,
                     item_id=item.id,
                     kind=item.kind,
-                    replaced_expired=retire is not None,
+                    replaced_expired=created.replaced_expired,
                 ),
             )
         return {"item": _item_json(item), "duplicate": False}
