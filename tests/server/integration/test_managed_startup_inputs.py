@@ -35,6 +35,7 @@ from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled.telemetry import scheduled_run_scope
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
+    SENT_AT_LABEL,
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
@@ -2629,6 +2630,14 @@ async def test_restart_keeps_a_withheld_echo_holding_later_inputs(
     )
     await startup.deliver_pending(env.app, session_id)
     await poll_until_async(lambda: len(forwarded) == 1, timeout_s=10)
+    # The dispatch records the send before its send time is persisted; restart only after that.
+    await poll_until_async(
+        lambda: (
+            (conv := env.conv_store.get_conversation(session_id)) is not None
+            and SENT_AT_LABEL in conv.labels
+        ),
+        timeout_s=10,
+    )
     await startup.shutdown()
 
     restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
