@@ -361,6 +361,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
@@ -5986,6 +5987,13 @@ def _truncate_error_message_label(message: str) -> str:
     return f"{summary}{_ELIDED_LOG_LINES_MARKER}{cause_line}"
 
 
+# Failures that stop a turn because its host or runner went away, not because the
+# task failed; the Inbox asks the user to resume these.
+RUN_INTERRUPTION_ERROR_CODES = frozenset(
+    {"runner_disconnected", "runner_interrupted", "session_recovery_failed"}
+)
+
+
 async def _persist_session_status_error_labels(
     session_id: str,
     error: ErrorDetail | None,
@@ -5994,6 +6002,7 @@ async def _persist_session_status_error_labels(
     owner_runner_id: str | None = None,
     agent_name: str | None = None,
     item_id: str | None = None,
+    keep_run_interruption: bool = False,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -6014,6 +6023,8 @@ async def _persist_session_status_error_labels(
     :param agent_name: Agent responsible for this failure, captured before a rebind.
     :param item_id: Persisted item a ``runner_rejected_event`` failure refers to, so
         a client whose POST answer was lost can match the refusal to its own send.
+    :param keep_run_interruption: Leave the run-interruption marker when clearing,
+        because the runner's return does not show that the turn continued.
     """
     # Structured fields are optional (present only when the runner classified
     # the failure). Always write all keys — empty when absent — because the
@@ -6044,6 +6055,13 @@ async def _persist_session_status_error_labels(
             _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY: "",
         }
     )
+    if error is not None:
+        interrupted = error.code in RUN_INTERRUPTION_ERROR_CODES
+        updates[RUN_INTERRUPTED_AT_LABEL_KEY] = (
+            updates[_LAST_TASK_ERROR_AT_LABEL_KEY] if interrupted else ""
+        )
+    elif not keep_run_interruption:
+        updates[RUN_INTERRUPTED_AT_LABEL_KEY] = ""
     try:
         await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001
