@@ -1,7 +1,7 @@
 // Rules deep links must survive navigation and provide usable clipboard feedback.
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { Toaster, toast } from "sonner";
 import { afterEach, expect, it, vi } from "vitest";
 import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
@@ -16,6 +16,34 @@ const settings: FactorySettings = {
   stages: { stages: [] },
   permission_level: LEVEL_READ,
 };
+const identities = [
+  {
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    instructions: "Coordinate this project.",
+    agent_id: null,
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    router: true,
+    reviewer: false,
+    retired: null,
+  },
+  {
+    id: "reviewer",
+    name: "Reviewer",
+    is_lead: false,
+    instructions: "Review changes.",
+    agent_id: null,
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    router: false,
+    reviewer: true,
+    retired: null,
+  },
+];
 const execCommandDescriptor = Object.getOwnPropertyDescriptor(document, "execCommand");
 
 afterEach(() => {
@@ -30,7 +58,18 @@ afterEach(() => {
 
 function Location() {
   const location = useLocation();
-  return <output data-testid="location">{location.pathname + location.search}</output>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <output data-testid="location">{location.pathname + location.search}</output>
+      <button type="button" onClick={() => void navigate(-1)}>
+        Back once
+      </button>
+      <button type="button" onClick={() => void navigate(1)}>
+        Forward once
+      </button>
+    </>
+  );
 }
 
 function renderRules(
@@ -43,28 +82,45 @@ function renderRules(
     pages: [{ data: [], next_cursor: null }],
     pageParams: [null],
   });
-  const tree = (current: Partial<FactorySettings>) => (
+  client.setQueryData(factoryKeys.identities(projectId), {
+    data: identities,
+    next_cursor: null,
+    router_identity_id: "orchestrator",
+    reviewer_identity_id: "reviewer",
+    reviewer_identity_ids: ["reviewer"],
+  });
+  let currentSettings = extra;
+  let visibility = { active: true, viewActive: true };
+  const tree = () => (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[`${projectPath}?tab=rules&${search}`]}>
         <FactoryProjectRules
           projectId={projectId}
-          settings={{ ...settings, permission_level: permissionLevel, ...current }}
-          active
+          projectName="Example"
+          settings={{ ...settings, permission_level: permissionLevel, ...currentSettings }}
+          active={visibility.active}
+          viewActive={visibility.viewActive}
           owner={false}
+          reviewWorkflow
           onMandate={() => undefined}
           onShare={() => undefined}
-          onTeam={() => undefined}
         />
         <Location />
         <Toaster />
       </MemoryRouter>
     </QueryClientProvider>
   );
-  const view = render(tree(extra));
+  const view = render(tree());
   // A settings refresh, as when another Manager saves; the page keeps its state.
-  const refreshSettings = (changed: Partial<FactorySettings>) =>
-    view.rerender(tree({ ...extra, ...changed }));
-  return { client, refreshSettings };
+  const refreshSettings = (changed: Partial<FactorySettings>) => {
+    currentSettings = { ...extra, ...changed };
+    view.rerender(tree());
+  };
+  const setVisibility = (active: boolean, viewActive: boolean) => {
+    visibility = { active, viewActive };
+    view.rerender(tree());
+  };
+  return { client, refreshSettings, setVisibility };
 }
 
 const sessionDefaults = {
@@ -252,6 +308,7 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
   let reads = 0;
   const writes: unknown[] = [];
   let current = { model: "example-model", effort: "medium" };
+  let failReload = false;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const catalog = serveAgentCatalog(url);
@@ -263,14 +320,19 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
       writes.push(JSON.parse(String(init.body)));
       if (writes.length === 1) {
         current = { model: "another-model", effort: "high" };
+        failReload = true;
         return new Response(JSON.stringify({ current }), { status: 409 });
       }
       return new Response(JSON.stringify(current), { status: 403 });
     }
     reads++;
+    if (failReload) {
+      failReload = false;
+      return new Response(JSON.stringify({ detail: "Reload failed" }), { status: 500 });
+    }
     return new Response(JSON.stringify({ ...sessionDefaults, ...current }), { status: 200 });
   });
-  renderRules("rules_section=mandate", LEVEL_MANAGE);
+  const { client } = renderRules("rules_section=mandate", LEVEL_MANAGE);
   expect(reads).toBe(0);
   fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
   const model = await screen.findByRole("combobox", { name: "Default model" });
@@ -307,12 +369,21 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
     { model: "opus", effort: "high", expected: { model: "example-model", effort: "medium" } },
   ]);
   fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
+  await waitFor(() => expect(reads).toBe(2));
+  await waitFor(() =>
+    expect(client.getQueryState(["factory", projectId, "session-defaults"])?.fetchStatus).toBe(
+      "idle",
+    ),
+  );
+  expect(screen.getByRole("button", { name: "Reload session defaults" })).toBeVisible();
+  expect(screen.getByText("Couldn't reload session defaults. Try again.")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
   await waitFor(() =>
     expect(screen.getByRole("combobox", { name: "Default model" }).textContent).toContain(
       "another-model",
     ),
   );
-  expect(reads).toBe(2);
+  expect(reads).toBe(3);
   await pick("Default model", "Agent default");
   fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
   await screen.findByText(
@@ -324,6 +395,55 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
     expected: { model: "another-model", effort: "high" },
   });
   expect(screen.queryByRole("button", { name: "Save session defaults" })).toBeNull();
+});
+
+it("adopts a saved baseline but requires reload when its verification read fails", async () => {
+  let reads = 0;
+  let failVerification = false;
+  let current: { model: string | null; effort: string | null } = {
+    model: "example-model",
+    effort: "medium",
+  };
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const catalog = serveAgentCatalog(url);
+    if (catalog) return catalog;
+    if (!url.endsWith("/factory/session-defaults")) {
+      return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
+    }
+    if (init?.method === "PATCH") {
+      writes.push(JSON.parse(String(init.body)));
+      failVerification = true;
+      current = { model: "confirmed-model", effort: "medium" };
+      return new Response(JSON.stringify(current), { status: 200 });
+    }
+    reads++;
+    if (failVerification) {
+      failVerification = false;
+      return new Response(JSON.stringify({ detail: "Reload failed" }), { status: 500 });
+    }
+    return new Response(JSON.stringify({ ...sessionDefaults, ...current }), { status: 200 });
+  });
+  renderRules("rules_section=advanced", LEVEL_MANAGE);
+  await screen.findByRole("combobox", { name: "Default model" });
+  await pick("Default model", "Agent default");
+  await pick("Default effort", "High");
+  fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
+  expect(
+    await screen.findByText("Saved, but couldn't reload session defaults. Reload to continue."),
+  ).toBeVisible();
+  expect(writes).toEqual([
+    { model: null, effort: "high", expected: { model: "example-model", effort: "medium" } },
+  ]);
+  expect(screen.getByRole("combobox", { name: "Default model" })).toHaveTextContent(
+    "confirmed-model",
+  );
+  expect(screen.getByRole("combobox", { name: "Default effort" })).toHaveTextContent("Medium");
+  fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
+  await waitFor(() => expect(screen.queryByText(/couldn't reload session defaults/)).toBeNull());
+  expect(screen.getByRole("button", { name: "Save session defaults" })).toBeVisible();
+  expect(reads).toBe(3);
 });
 
 /** Serves session defaults with *extra*, records writes, and lists no agents to this Manager. */
@@ -492,6 +612,136 @@ it("opens legacy Project tools links as Advanced and preserves query parameters"
     ticket: "ticket-1",
     chat: "chat-1",
     filter: "needs review",
+  });
+});
+
+// The Team editor is a normal Rules section: its role selection is history-backed while
+// project and unrelated query state survive each selection.
+it("opens Agent teams at a direct member URL and restores selections with history", async () => {
+  renderRules(
+    "rules_section=team&team_member=reviewer&section=insights&projectId=project-rules&filter=needs+review",
+  );
+  expect(screen.getByRole("link", { name: "Agent teams" })).toHaveAttribute("aria-current", "page");
+  const heading = screen.getByRole("heading", { name: "Agent teams" });
+  expect(heading).toBeVisible();
+  expect(heading).not.toHaveFocus();
+  expect(await screen.findByRole("heading", { name: "Reviewer" })).toBeVisible();
+
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Team" })).getByRole("button", {
+      name: "Routing",
+    }),
+  );
+  expect(screen.getByRole("heading", { name: "Routing" })).toBeVisible();
+  let url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({
+    tab: "rules",
+    rules_section: "team",
+    team_member: "routing",
+    section: "insights",
+    projectId: "project-rules",
+    filter: "needs review",
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Back once" }));
+  expect(await screen.findByRole("heading", { name: "Reviewer" })).toBeVisible();
+  url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
+  expect(url.searchParams.get("team_member")).toBe("reviewer");
+  fireEvent.click(screen.getByRole("button", { name: "Forward once" }));
+  expect(await screen.findByRole("heading", { name: "Routing" })).toBeVisible();
+});
+
+it("focuses Routing when a read-only user opens Agent teams from the overview", async () => {
+  renderRules("rules_section=approvals", LEVEL_READ);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Team" }));
+  expect(await screen.findByRole("heading", { name: "Routing" })).toHaveFocus();
+  expect(screen.getByTestId("location")).toHaveTextContent(
+    "tab=rules&rules_section=team&team_member=routing",
+  );
+});
+
+it("replaces a created member's URL while a phone panel covers the Rules page", async () => {
+  let finishCreate: () => void = () => undefined;
+  const pendingCreate = new Promise<void>((resolve) => {
+    finishCreate = resolve;
+  });
+  let createStarted = false;
+  let createdOnServer = false;
+  let proposalReads = 0;
+  const created = {
+    id: "created-member",
+    name: "Builder",
+    is_lead: false,
+    instructions: "Build what's planned.",
+    agent_id: null,
+    session_overrides: {},
+    active_session_id: null,
+    created_by_session_id: null,
+    router: false,
+    reviewer: false,
+    retired: null,
+  };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/identities") && init?.method === "POST") {
+      createStarted = true;
+      await pendingCreate;
+      createdOnServer = true;
+      return new Response(JSON.stringify(created), { status: 201 });
+    }
+    if (url.endsWith("/identities")) {
+      return new Response(
+        JSON.stringify({
+          data: createdOnServer ? [...identities, created] : identities,
+          next_cursor: null,
+          router_identity_id: null,
+          reviewer_identity_id: null,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/factory/session-defaults")) {
+      return new Response(JSON.stringify(sessionDefaults), { status: 200 });
+    }
+    if (url.endsWith("/factory/mandate-proposals")) {
+      proposalReads += 1;
+      return new Response(JSON.stringify({ items: [], next_cursor: null }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
+  });
+
+  const { client, setVisibility } = renderRules("rules_section=team", LEVEL_MANAGE);
+  await act(() =>
+    client.invalidateQueries({
+      queryKey: factoryKeys.mandateProposals(projectId),
+      exact: true,
+    }),
+  );
+  expect(proposalReads).toBe(0);
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Team" })).getByRole("button", {
+      name: "New team member",
+    }),
+  );
+  fireEvent.change(screen.getByRole("textbox", { name: "Name" }), {
+    target: { value: created.name },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+    target: { value: created.instructions },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Add member" }));
+  await waitFor(() => expect(createStarted).toBe(true));
+
+  // The Rules view remains selected while a phone panel temporarily covers its main area.
+  setVisibility(false, true);
+  await act(async () => {
+    finishCreate();
+    await pendingCreate;
+  });
+
+  await waitFor(() => {
+    const url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
+    expect(url.searchParams.get("team_member")).toBe(created.id);
   });
 });
 

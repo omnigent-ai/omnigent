@@ -38,6 +38,7 @@ export function FactorySessionDefaults({
     queryFn: () => getFactorySessionDefaults(projectId),
     enabled: enabled && !refused,
     retry: false,
+    staleTime: Infinity,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
@@ -51,13 +52,13 @@ export function FactorySessionDefaults({
       </p>
     );
   }
-  if (defaults.isError) {
+  if (defaults.isError && !defaults.data) {
     return <p role="status">Couldn't load session defaults. Reopen Advanced to try again.</p>;
   }
   if (!defaults.data) return <p>Session defaults are not loaded yet.</p>;
   return (
     <DefaultsForm
-      key={`${projectId}:${defaults.data.model}:${defaults.data.effort}:${defaults.dataUpdatedAt}`}
+      key={projectId}
       projectId={projectId}
       defaults={defaults.data}
       enabled={enabled}
@@ -69,7 +70,7 @@ export function FactorySessionDefaults({
 
 function DefaultsForm({
   projectId,
-  defaults,
+  defaults: initialDefaults,
   enabled,
   reload,
   refuse,
@@ -77,9 +78,10 @@ function DefaultsForm({
   projectId: string;
   defaults: Defaults;
   enabled: boolean;
-  reload: () => Promise<unknown>;
+  reload: () => Promise<{ data: Defaults | undefined; isSuccess: boolean }>;
   refuse: () => void;
 }) {
+  const [defaults, setDefaults] = useState(initialDefaults);
   // Project config isn't typed, so an empty or non-text saved value reads as no default.
   const [model, setModel] = useState(textOrNull(defaults.model));
   const [effort, setEffort] = useState(textOrNull(defaults.effort));
@@ -106,16 +108,36 @@ function DefaultsForm({
   const [message, setMessage] = useState("");
   const [conflict, setConflict] = useState(false);
   const editable = enabled && !busy && !conflict;
+  function adoptDefaults(next: Defaults) {
+    setDefaults(next);
+    setModel(textOrNull(next.model));
+    setEffort(textOrNull(next.effort));
+    setMessage("");
+    setConflict(false);
+  }
+  async function reloadDefaults() {
+    const result = await reload();
+    if (!result.isSuccess || !result.data) return false;
+    adoptDefaults(result.data);
+    return true;
+  }
+  async function reloadAfterConflict() {
+    if (!(await reloadDefaults())) setMessage("Couldn't reload session defaults. Try again.");
+  }
   async function save() {
     setBusy(true);
     setMessage("");
     try {
-      await updateFactorySessionDefaults(projectId, {
+      const confirmed = await updateFactorySessionDefaults(projectId, {
         model,
         effort,
         expected: { model: defaults.model, effort: defaults.effort },
       });
-      await reload();
+      if (!(await reloadDefaults())) {
+        adoptDefaults({ ...defaults, ...confirmed });
+        setConflict(true);
+        setMessage("Saved, but couldn't reload session defaults. Reload to continue.");
+      }
     } catch (error) {
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         refuse();
@@ -221,7 +243,7 @@ function DefaultsForm({
       </div>
       {message && <p role="status">{message}</p>}
       {conflict ? (
-        <Button variant="outline" onClick={() => void reload()}>
+        <Button variant="outline" onClick={() => void reloadAfterConflict()}>
           Reload session defaults
         </Button>
       ) : (
