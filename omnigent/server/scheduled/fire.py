@@ -1217,6 +1217,7 @@ async def _run_fire_for_task(
     await recorder.check()
     # Before this run provisions its sandbox, so the new sandbox gets quota an earlier one freed.
     await _free_earlier_run_sandboxes(deps, task, recorder.run_id)
+    rollback = _Rollback()
     try:
         start_fire_stage("session_create")
         effective, agent = await _own_task_agent(deps, effective)
@@ -1235,6 +1236,7 @@ async def _run_fire_for_task(
                 **({SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id} if task.policies else {}),
             },
             workflow=workflow,
+            rollback=rollback,
         )
         log_session_created(conv.id)
     except _CannotLaunchScheduledFire as exc:
@@ -1245,10 +1247,10 @@ async def _run_fire_for_task(
         return
     except Exception as exc:
         _logger.exception("scheduled fire: failed to create session for task %s", task.id)
-        failure = await _throttled_start(deps, exc) or {
-            "error": "session creation failed",
-            "error_code": "session_create_failed",
-        }
+        failure = {"error": "session creation failed", "error_code": "session_create_failed"}
+        # Deferred only if no session this try made was left behind.
+        if not rollback.session_left:
+            failure = await _throttled_start(deps, exc) or failure
         await recorder.finish("failed", **failure)
         return
     try:
@@ -2834,6 +2836,13 @@ def _session_labels(
     return labels
 
 
+@dataclass
+class _Rollback:
+    """What a failed session creation's rollback couldn't remove."""
+
+    session_left: bool = False
+
+
 async def _create_session(
     deps: FireDeps,
     task: ScheduledTask,
@@ -2843,6 +2852,7 @@ async def _create_session(
     manager_project: Project | None = None,
     manager_project_active: bool = False,
     agent: Agent | None = None,
+    rollback: _Rollback | None = None,
 ) -> Conversation:
     # Host operations and database threads can commit after caller cancellation.
     creation = asyncio.create_task(
@@ -2854,6 +2864,7 @@ async def _create_session(
             manager_project=manager_project,
             manager_project_active=manager_project_active,
             agent=agent,
+            rollback=rollback,
         )
     )
     try:
@@ -2885,6 +2896,7 @@ async def _create_session_resources(
     manager_project: Project | None = None,
     manager_project_active: bool = False,
     agent: Agent | None = None,
+    rollback: _Rollback | None = None,
 ) -> Conversation:
     """Create a conversation bound to the task's agent, carrying the stored spec.
 
@@ -3025,7 +3037,8 @@ async def _create_session_resources(
         return conv
     except Exception:
         if conv is not None:
-            await _discard_session(deps, conv)
+            if not await _discard_session(deps, conv) and rollback is not None:
+                rollback.session_left = True
         elif worktree is not None:
             from omnigent.server.routes._sessions.helpers import (
                 _remove_session_worktree_best_effort,
@@ -4225,6 +4238,8 @@ class _ClaimedRunRecorder:
         self._registration_timeout_s = registration_timeout_s
         # Set once a step picks the run's outcome, even if recording it then fails.
         self.outcome_chosen = False
+        # Set once the run's new session is kept, even if attaching it then fails.
+        self.session_made = False
 
     @property
     def run_id(self) -> str:
@@ -4238,6 +4253,7 @@ class _ClaimedRunRecorder:
         await self._lease.check()
 
     async def session_created(self, conversation_id: str) -> None:
+        self.session_made = True
         set_current_session_id(conversation_id)
         await self._lease.attach_session(conversation_id)
 
@@ -4754,11 +4770,12 @@ class ClaimedRunExecutor:
                 )
             except Exception as exc:
                 # A throttle no step records, such as one reading the session a run continues.
-                # Never one raised recording an outcome a step chose, nor once the lease shows
-                # the prompt began to leave; recovery settles those runs.
+                # Not once a step chose an outcome, the run kept a new session, or the lease
+                # shows the prompt began to leave; recovery settles those runs.
                 throttled = None
                 if (
                     not recorder.outcome_chosen
+                    and not recorder.session_made
                     and lease.run.status == "starting"
                     and lease.run.prompt_dispatch == "not_started"
                 ):
