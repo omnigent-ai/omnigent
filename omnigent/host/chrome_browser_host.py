@@ -47,6 +47,7 @@ from omnigent.runner.chrome_browser_state import (
     ChromeBrowserState,
     ChromeTabRequestsFile,
     chrome_browser_dir,
+    read_state,
     state_file_path,
     update_state,
     update_tab_requests,
@@ -667,13 +668,25 @@ class ChromeBrowserHost:
         """
         pages = await self._list_pages()
         closing: list[str] = []
-        ended: list[str] = []
+
+        def ended(state: ChromeBrowserState) -> list[str]:
+            current = {**state.session_runners, **launches}
+            return [session for session, runner in current.items() if runner == runner_id]
+
+        # Their requests' answers go first, with their tabs to follow, so a request asked again
+        # opens a tab again. The other order could fail between the two, leaving tabs marked
+        # closing, which no session may claim, while answers still name them.
+        stopping = ended(await asyncio.to_thread(read_state, self._state_file))
+
+        def forget_requests(requests: ChromeTabRequestsFile) -> None:
+            for session in stopping:
+                requests.sessions.pop(session, None)
+
+        await asyncio.to_thread(update_tab_requests, self._state_file, forget_requests)
 
         def mark(state: ChromeBrowserState) -> None:
-            current = {**state.session_runners, **launches}
-            for session in [s for s, runner in current.items() if runner == runner_id]:
+            for session in ended(state):
                 state.session_runners.pop(session, None)
-                ended.append(session)
                 for target_id in state.tabs.pop(session, []):
                     if target_id not in state.closing_tabs:
                         state.closing_tabs.append(target_id)
@@ -693,13 +706,6 @@ class ChromeBrowserHost:
             closing.extend(state.closing_tabs)
 
         await asyncio.to_thread(update_state, self._state_file, mark)
-
-        # Their requests' answers go with their tabs, so a request asked again opens a tab again.
-        def forget_requests(requests: ChromeTabRequestsFile) -> None:
-            for session in ended:
-                requests.sessions.pop(session, None)
-
-        await asyncio.to_thread(update_tab_requests, self._state_file, forget_requests)
         if not closing or self._port is None:
             return
         closed = await self._close_targets(closing)

@@ -256,7 +256,7 @@ interface RailConnection {
    * Whether the rail lists the host's tabs: it opens and closes them, and answers each new tab
    * by its request id. An older host gets one rail tab, and the pane's dropdown.
    */
-  tabControls: boolean;
+  railTabs: boolean;
   /**
    * Whether this connection has sent the session's state. Until then the pane's state is the
    * last connection's, which may list tabs the host has since lost.
@@ -272,7 +272,7 @@ interface RailConnection {
 function newRailConnection(): RailConnection {
   return {
     ready: false,
-    tabControls: false,
+    railTabs: false,
     stateSeen: false,
     reported: false,
     pickSent: null,
@@ -398,7 +398,7 @@ export function ChromeBrowserPane({
   }, []);
 
   /** Tell the rail the session's tabs, once the host has said whether it opens and closes them. */
-  const reportTabs = useCallback((news: Pick<ChromeBrowserTabsReport, "failed"> = {}) => {
+  const reportTabs = useCallback((failed?: ChromeBrowserTabsReport["failed"]) => {
     const state = browserRef.current;
     const rail = railRef.current;
     if (!rail.ready || !rail.stateSeen || state === null) return;
@@ -407,10 +407,10 @@ export function ChromeBrowserPane({
     onTabsChangeRef.current?.({
       tabs: state.tabs,
       shownTabId: state.tabId,
-      tabControls: rail.tabControls,
+      tabControls: rail.railTabs,
       firstOfConnection,
       requests: state.requests ?? { opened: {}, failed: [] },
-      ...news,
+      ...(failed && { failed }),
     });
   }, []);
 
@@ -434,7 +434,7 @@ export function ChromeBrowserPane({
       return;
     }
     if (!rail.ready || !rail.stateSeen || state === null || !onTabsChangeRef.current) return;
-    if (!liveRef.current || !rail.tabControls) {
+    if (!liveRef.current || !rail.railTabs) {
       dropNewTabs();
       return;
     }
@@ -665,7 +665,7 @@ export function ChromeBrowserPane({
           const railTabs = message.tabControls && message.tabRequests;
           setTabControls(railTabs);
           railRef.current.ready = true;
-          railRef.current.tabControls = railTabs;
+          railRef.current.railTabs = railTabs;
           // The profile was reset on connect; the runner may have reported it before ready.
           sendViewport();
           liveRef.current = !message.readOnly;
@@ -725,7 +725,7 @@ export function ChromeBrowserPane({
             if (failed.action === "select_tab" && failed.tabId === rail.pickSent) {
               rail.pickSent = null;
             }
-            reportTabs({ failed });
+            reportTabs(failed);
           }
         }
       });

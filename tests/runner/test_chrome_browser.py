@@ -1454,10 +1454,12 @@ async def test_a_new_tab_opens_blank_or_at_its_address_and_is_shown() -> None:
     chrome = _FakeChrome(created_id="page-2")
     viewer, task = await _start(chrome)
 
-    viewer.say(type="new_tab")
+    # A request id the runner can't use is left out, as from a viewer that sends none.
+    viewer.say(type="new_tab", request_id="not an id!")
     await _settle()
     state = viewer.of_type("state")[-1]
     assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
+    assert state["opened_requests"] == {}
     assert state["tab_id"] == "page-2"
     assert [tab["id"] for tab in state["tabs"]] == ["page-1", "page-2"]
 
@@ -1532,6 +1534,29 @@ async def test_a_request_answered_on_one_connection_is_known_on_the_next() -> No
     await _finish(viewer, task)
 
 
+async def test_an_answer_whose_tab_is_gone_opens_the_tab_again(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    chrome = _FakeChrome(created_id="page-2")
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+    viewer.say(type="new_tab", url="https://example.org/docs", request_id="r1")
+    await poll_until_async(lambda: chrome.sent("Page.navigate"), timeout_s=5)
+    await _finish(viewer, task)
+
+    # A host too old to know of the answers restarted Chrome: the tabs are gone, the answer isn't.
+    write_state(state_file, ChromeBrowserState())
+    again = _FakeChrome(targets=[_PAGE], created_id="page-9")
+    viewer, task = await _start_owned(again, state_file, "session-a")
+    assert viewer.of_type("ready")[0]["opened_requests"] == {}
+    viewer.say(type="new_tab", url="https://example.org/docs", request_id="r1")
+
+    await poll_until_async(lambda: again.sent("Page.navigate"), timeout_s=5)
+    assert again.sent("Target.createTarget") == [{"url": "about:blank", "newWindow": True}]
+    await poll_until_async(
+        lambda: viewer.of_type("state")[-1]["opened_requests"] == {"r1": "page-9"}, timeout_s=5
+    )
+    await _finish(viewer, task)
+
+
 def test_a_restarted_chrome_remembers_no_answers_for_the_session() -> None:
     one = "ws://127.0.0.1:9222/devtools/browser/one"
     first = chrome_browser.remembered_tab_requests("session-a", one)
@@ -1549,7 +1574,7 @@ async def test_a_request_asked_on_two_connections_at_once_opens_one_tab(
     monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
     requests = MemoryTabRequests("session-a")
     slow = _FakeChrome(created_id="page-2")
-    slow.unanswered = {"Target.createTarget"}
+    slow.held = {"Target.createTarget"}
     first, first_task = await _start(slow, tab_requests=requests)
     first.say(type="new_tab", request_id="r1")
     await poll_until_async(lambda: slow.sent("Target.createTarget"), timeout_s=5)
@@ -1561,17 +1586,71 @@ async def test_a_request_asked_on_two_connections_at_once_opens_one_tab(
     await _settle()
     assert other.sent("Target.createTarget") == []
 
-    await requests.record("r1", "page-2")
-    # The second connection hears the first's answer.
+    # The first finishes opening it, and the second connection hears its answer.
+    slow.release_held()
     await poll_until_async(
         lambda: second.of_type("state")[-1].get("opened_requests") == {"r1": "page-2"},
         timeout_s=5,
     )
+    assert (await requests.read()).opened == {"r1": "page-2"}
     assert other.sent("Target.createTarget") == []
+    assert len(slow.sent("Target.createTarget")) == 1
+    await _finish(first, first_task)
     await _finish(second, second_task)
-    first_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await first_task
+
+
+def _session_of(chrome: _FakeChrome, target_id: str) -> str:
+    """The DevTools session the bridge got when it last attached to *target_id*."""
+    attached = _attached_targets(chrome)
+    return f"session-{len(attached) - attached[::-1].index(target_id)}"
+
+
+async def test_a_tab_closed_elsewhere_mid_new_tab_leaves_the_page_to_the_new_tab() -> None:
+    requests = MemoryTabRequests("session-a")
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE], created_id="new-1")
+    viewer, task = await _start(chrome, tab_requests=requests)
+    # The new tab's setup waits, so an event can come mid new_tab.
+    asked = len(chrome.sent("Page.getFrameTree"))
+    chrome.held = {"Page.getFrameTree"}
+    viewer.say(type="new_tab", url="https://example.org/docs", request_id="r1")
+    await poll_until_async(lambda: len(chrome.sent("Page.getFrameTree")) > asked, timeout_s=5)
+
+    # An agent closes the tab on screen meanwhile.
+    chrome.emit("Target.targetDestroyed", {"targetId": "page-1"}, in_page=False)
+    await _settle()
+    chrome.release_held()
+
+    await poll_until_async(lambda: chrome.sent("Page.navigate"), timeout_s=5)
+    await poll_until_async(lambda: viewer.of_type("state")[-1]["tab_id"] == "new-1", timeout_s=5)
+    # The page loaded in the new tab, which the answer names, and the stream stays there.
+    navigations = [c for c in chrome.commands if c["method"] == "Page.navigate"]
+    assert [(c["params"]["url"], c.get("sessionId")) for c in navigations] == [
+        ("https://example.org/docs", _session_of(chrome, "new-1"))
+    ]
+    assert (await requests.read()).opened == {"r1": "new-1"}
+    assert _attached_targets(chrome) == ["page-1", "new-1"]
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize(
+    "stage", ["Page.getNavigationHistory", "Page.navigate"], ids=["reporting", "loading"]
+)
+async def test_a_new_tab_cut_short_once_shown_still_gets_its_page_and_answer(stage: str) -> None:
+    requests = MemoryTabRequests("session-a")
+    chrome = _FakeChrome(created_id="new-1")
+    viewer, task = await _start(chrome, tab_requests=requests)
+    asked = len(chrome.sent(stage))
+    chrome.held = {stage}
+    viewer.say(type="new_tab", url="https://example.org/docs", request_id="r1")
+    # Shown, and reporting it or loading its page, when the connection goes.
+    await poll_until_async(lambda: len(chrome.sent(stage)) > asked, timeout_s=5)
+
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert chrome.sent("Page.navigate") == [{"url": "https://example.org/docs"}]
+    assert (await requests.read()).opened == {"r1": "new-1"}
 
 
 async def test_a_requested_tab_that_fails_says_so_in_a_state_soon(
@@ -1629,18 +1708,6 @@ async def test_the_stream_moves_to_a_neighbor_when_its_tab_is_closed_elsewhere()
     await poll_until_async(lambda: viewer.of_type("state")[-1]["tab_id"] == "page-1", timeout_s=5)
     assert not task.done()
     assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "page-3"]
-    await _finish(viewer, task)
-
-
-async def test_a_request_without_a_usable_id_opens_a_tab_as_before() -> None:
-    chrome = _FakeChrome(created_id="page-2")
-    viewer, task = await _start(chrome)
-
-    viewer.say(type="new_tab", request_id="not an id!")
-    await _settle()
-
-    assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
-    assert viewer.of_type("state")[-1]["opened_requests"] == {}
     await _finish(viewer, task)
 
 
@@ -2087,6 +2154,7 @@ async def test_a_new_tab_that_cannot_be_recorded_is_closed_again(
     await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
     assert chrome.sent("Target.closeTarget") == [{"targetId": "orphan"}]
     assert _attached_targets(chrome) == ["page-1"]
+    assert read_state(state_file).tabs == {"session-a": ["page-1"]}
     await _finish(viewer, task)
 
 

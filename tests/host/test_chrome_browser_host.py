@@ -27,6 +27,7 @@ from click.testing import CliRunner
 
 from omnigent.cli import cli as cli_group
 from omnigent.cli_diagnostics import suppresses_recovery_hint
+from omnigent.host import chrome_browser_host
 from omnigent.host.chrome_browser_host import (
     ChromeBrowserHost,
     ChromeBrowserInUseError,
@@ -52,10 +53,12 @@ from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserSetup,
     ChromeBrowserState,
+    ChromeTabRequests,
     read_state,
     read_tab_requests,
     state_file_path,
     update_state,
+    update_tab_requests,
 )
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
@@ -397,6 +400,36 @@ async def test_holding_for_setup_stops_chrome_until_it_is_released(
     await poll_until_async(lambda: host.pid not in {None, first_pid}, timeout_s=15)
     assert host.mode is ChromeBrowserMode.RUNNING
     assert await _answers(host.cdp_url)
+
+
+async def test_stopping_drops_a_sessions_answers_before_giving_up_its_tabs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _new_host(tmp_path)
+    update_state(
+        host.state_file,
+        lambda state: (
+            state.tabs.update({"session-a": ["TAB1"]}),
+            state.session_runners.update({"session-a": "runner-a"}),
+        ),
+    )
+    update_tab_requests(
+        host.state_file,
+        lambda requests: requests.sessions.update(
+            {"session-a": ChromeTabRequests().with_answer("r1", "TAB1")}
+        ),
+    )
+
+    def state_file_busy(path: Path, change: Any) -> None:
+        raise TimeoutError("the state file stayed locked")
+
+    monkeypatch.setattr(chrome_browser_host, "update_state", state_file_busy)
+    with pytest.raises(TimeoutError):
+        await host.close_runner_tabs("runner-a", {"session-a": "runner-a"})
+
+    # The tabs stay the session's, to claim and close later; no answer names them any more.
+    assert read_state(host.state_file).tabs == {"session-a": ["TAB1"]}
+    assert read_tab_requests(host.state_file).sessions == {}
 
 
 async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -> None:

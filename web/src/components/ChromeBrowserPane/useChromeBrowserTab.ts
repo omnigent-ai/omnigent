@@ -7,7 +7,6 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { randomUUID } from "@/lib/randomUUID";
 import {
-  isChromeTabRequestId,
   isPersistableBrowserUrl,
   readSessionWorkspaceState,
   type RestoringChromeBrowserTab,
@@ -134,8 +133,8 @@ function inRailOrder(
  * tab, so every window and device of the session asks the same and the host opens it once.
  */
 function restoreRequestId(tabId: string, attempt: number): string {
-  const id = `restore-${tabId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40)}-${attempt}`;
-  return isChromeTabRequestId(id) ? id : `restore-${attempt}`;
+  // Within the host's id rule: its characters, and at most 64 of them.
+  return `restore-${tabId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40)}-${attempt}`;
 }
 
 /** The request for *tab*'s next try, once the host answered its last one with no tab. */
@@ -457,7 +456,9 @@ export function useChromeBrowserTab(conversationId: string) {
           // no second tab. A refused page is tried again below. One taken off the rail isn't
           // asked again, but is kept until an answer says which tab to close, however late.
           opening = opening.flatMap((tab) => {
-            if ((!tab.sent && !tab.failed) || tab.cancelled) return [tab];
+            // With every tab lost, the host has no answer left to give one taken off the rail.
+            if (tab.cancelled) return lostAll ? [] : [tab];
+            if (!tab.sent && !tab.failed) return [tab];
             if (tab.failed) return [];
             resend.push(tab);
             return [{ ...tab, sent: false }];
@@ -474,15 +475,17 @@ export function useChromeBrowserTab(conversationId: string) {
             if (lost.some((tab) => tab.id === previous.shown)) restoringShown = previous.shown;
           }
           if (restoring.length === 0) restoringShown = null;
-          restoring = restoring.map((tab) =>
-            tab.requestId === undefined ? { ...tab, requestId: restoreRequestId(tab.id, 0) } : tab,
-          );
+          const named = restoring.map((tab) => ({
+            ...tab,
+            requestId: tab.requestId ?? restoreRequestId(tab.id, 0),
+          }));
+          restoring = named;
           const underway = new Set(opening.map((tab) => tab.restoreId));
-          const again = restoring.filter((tab) => !underway.has(tab.id));
+          const again = named.filter((tab) => !underway.has(tab.id));
           if (again.length > 0) {
             const reopening = again.map((tab) => ({
               key: `opening-${++lastOpeningKey}`,
-              requestId: tab.requestId ?? restoreRequestId(tab.id, 0),
+              requestId: tab.requestId,
               title: tab.title,
               show: tab.id === restoringShown,
               cancelled: false,
