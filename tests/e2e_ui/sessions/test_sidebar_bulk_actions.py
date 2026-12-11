@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import httpx
-from playwright.sync_api import Locator, Page, expect
+from playwright.sync_api import Locator, Page, Request, expect
 
+from tests._helpers.session import bind_session_runner
 from tests.e2e_ui.sessions._sidebar_helpers import enable_grouping_ui
 
 # Longer than the tooltip's 600 ms hover delay (TooltipProvider in
@@ -252,4 +254,97 @@ def test_bulk_delete_removes_sessions(
         time.sleep(0.25)
     assert last_status == 404, (
         f"deleted session should be gone from the store (404), got {last_status}"
+    )
+
+
+# More than the bulk-delete cap, and few enough to list on the sidebar's first page.
+_BULK_DELETE_COUNT = 16
+# The most sessions a bulk delete may be stopping or deleting at once.
+_MAX_SESSIONS_IN_FLIGHT = 8
+
+
+def test_bulk_delete_works_on_a_few_sessions_at_a_time(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """Deleting many runner-bound sessions stops then deletes each, at most a few at once."""
+    base_url, session_id = seeded_session
+    seeded = httpx.get(
+        f"{base_url}/v1/sessions/{session_id}", params={"include_usage": "false"}, timeout=10.0
+    ).json()
+    prefix = f"e2e-bulk-delete-many-{uuid.uuid4().hex[:6]}"
+    member_ids: list[str] = []
+    for index in range(_BULK_DELETE_COUNT):
+        created = httpx.post(
+            f"{base_url}/v1/sessions", json={"agent_id": seeded["agent_id"]}, timeout=30.0
+        )
+        created.raise_for_status()
+        member_id = created.json()["id"]
+        bind_session_runner(httpx.patch, base_url, member_id, seeded["runner_id"], timeout=10.0)
+        _set_title(base_url, member_id, f"{prefix}-{index:02d}")
+        member_ids.append(member_id)
+
+    steps: list[tuple[str, str]] = []
+    open_sessions: set[str] = set()
+    peak = 0
+
+    def step_of(request: Request) -> tuple[str, str] | None:
+        path = urlsplit(request.url).path
+        if "/v1/sessions/" not in path:
+            return None
+        member = path.split("/v1/sessions/", 1)[1].split("/", 1)[0]
+        if member not in member_ids:
+            return None
+        if request.method == "POST" and path.endswith("/events"):
+            return "stop", member
+        if request.method == "DELETE":
+            return "delete", member
+        return None
+
+    def started(request: Request) -> None:
+        nonlocal peak
+        step = step_of(request)
+        if step:
+            steps.append(step)
+            open_sessions.add(step[1])
+            peak = max(peak, len(open_sessions))
+
+    def ended(request: Request) -> None:
+        step = step_of(request)
+        if step and step[0] == "delete":
+            open_sessions.discard(step[1])
+
+    # A delete is done for the page once its response arrives; the page never reads the body.
+    page.on("request", started)
+    page.on("response", lambda response: ended(response.request))
+    page.on("requestfailed", ended)
+
+    page.goto(f"{base_url}/c/{session_id}")
+    newest = _row_link(page, f"{prefix}-{_BULK_DELETE_COUNT - 1:02d}")
+    oldest = _row_link(page, f"{prefix}-00")
+    expect(newest).to_be_visible(timeout=30_000)
+    expect(oldest).to_be_visible()
+    page.get_by_test_id("toggle-selection-mode").first.click()
+    newest.click()
+    expect(page.get_by_text("1 selected")).to_be_visible()
+    oldest.click(modifiers=["Shift"])
+    expect(page.get_by_text(f"{_BULK_DELETE_COUNT} selected")).to_be_visible()
+    page.get_by_test_id("bulk-delete").click()
+    page.get_by_role("dialog").get_by_role(
+        "button", name=f"Delete {_BULK_DELETE_COUNT} session(s)"
+    ).click()
+
+    # Sync Playwright delivers events only inside its own calls, so wait with one.
+    deadline = time.monotonic() + 60
+    while sum(1 for kind, _ in steps if kind == "delete") < _BULK_DELETE_COUNT or open_sessions:
+        assert time.monotonic() < deadline, (steps, open_sessions)
+        page.wait_for_timeout(200)
+
+    # The real path ran: each member was stopped, then deleted, and is gone.
+    for member in member_ids:
+        assert steps.index(("delete", member)) > steps.index(("stop", member)), member
+        status = httpx.get(f"{base_url}/v1/sessions/{member}", timeout=10.0).status_code
+        assert status == 404, (member, status)
+    assert peak <= _MAX_SESSIONS_IN_FLIGHT, (
+        f"{peak} sessions stopping or deleting at once (limit {_MAX_SESSIONS_IN_FLIGHT})"
     )

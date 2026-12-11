@@ -15,6 +15,7 @@ import * as identity from "@/lib/identity";
 import * as projectsApi from "@/lib/projectsApi";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import {
+  type BulkConversationMutationError,
   deleteConversation,
   fetchConversationsPage,
   markSessionsDeleting,
@@ -3558,6 +3559,73 @@ describe("useBulkDeleteConversations", () => {
     return { queryClient, rendered };
   }
 
+  it("still stops then deletes every session when the first eight stops and deletes fail", async () => {
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+    const firstEight = new Set(ids.slice(0, 8));
+    const events: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]!.split(/[/?]/)[0]!;
+      const step = init?.method === "DELETE" ? "delete" : "stop";
+      events.push(`${step}:${id}`);
+      if (step === "stop" && firstEight.has(id)) throw new TypeError("Failed to fetch");
+      // conv_7's stop is rejected but its delete succeeds; best-effort stop must not fail it.
+      if (step === "delete" && ((firstEight.has(id) && id !== "conv_7") || id === "conv_15")) {
+        return mockResponse({}, { ok: false, status: 500 });
+      }
+      return mockResponse(step === "stop" ? { queued: false } : { deleted: true });
+    });
+
+    const { rendered } = renderBulkDeleteHook();
+    rendered.result.current.mutate({ ids });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    // A failed stop is best-effort: every session is still stopped once, then deleted once.
+    for (const id of ids) {
+      expect(events.filter((event) => event === `stop:${id}`)).toHaveLength(1);
+      expect(events.filter((event) => event === `delete:${id}`)).toHaveLength(1);
+      expect(events.indexOf(`delete:${id}`)).toBeGreaterThan(events.indexOf(`stop:${id}`));
+    }
+    const error = rendered.result.current.error as BulkConversationMutationError;
+    expect(error.failed).toEqual([...ids.slice(0, 7), "conv_15"]);
+    expect(error.succeeded).toEqual(
+      ids.filter((id) => (!firstEight.has(id) || id === "conv_7") && id !== "conv_15"),
+    );
+    expect(error.succeeded).toContain("conv_7");
+  });
+
+  it("works on at most 8 sessions at once, each stopped before it is deleted", async () => {
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+    const events: string[] = [];
+    const open = new Set<string>();
+    let peak = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]!.split(/[/?]/)[0]!;
+      const step = init?.method === "DELETE" ? "delete" : "stop";
+      events.push(`${step}:${id}`);
+      if (step === "stop") open.add(id);
+      peak = Math.max(peak, open.size);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1);
+      });
+      if (step === "delete") open.delete(id);
+      if (step === "delete" && id === "conv_3") return mockResponse({}, { ok: false, status: 500 });
+      return mockResponse(step === "stop" ? { queued: false } : { deleted: true });
+    });
+
+    const { rendered } = renderBulkDeleteHook();
+    rendered.result.current.mutate({ ids });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    expect(peak).toBe(8);
+    for (const id of ids) {
+      expect(events.indexOf(`stop:${id}`)).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf(`delete:${id}`)).toBeGreaterThan(events.indexOf(`stop:${id}`));
+    }
+    const error = rendered.result.current.error as BulkConversationMutationError;
+    expect(error.failed).toEqual(["conv_3"]);
+    expect(error.succeeded).toHaveLength(19);
+  });
+
   it("stops and deletes each session, then removes them from cache", async () => {
     // For each id: stop (POST) then delete (DELETE) = 4 calls for 2 ids.
     fetchMock
@@ -3639,6 +3707,30 @@ describe("useBulkStopSessions", () => {
     return { invalidateSpy, rendered };
   }
 
+  it("still stops the rest when the first eight stops fail", async () => {
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+    const failing = new Set([...ids.slice(0, 8), "conv_12"]);
+    const stopped: string[] = [];
+    fetchMock.mockImplementation(async (url: string) => {
+      const id = url.split("/v1/sessions/")[1]!.split(/[/?]/)[0]!;
+      stopped.push(id);
+      return failing.has(id)
+        ? mockResponse({}, { ok: false, status: 500 })
+        : mockResponse({ queued: false });
+    });
+
+    const { rendered } = renderBulkStopHook();
+    rendered.result.current.mutate(ids);
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    expect(fetchMock).toHaveBeenCalledTimes(ids.length);
+    expect([...stopped].sort()).toEqual([...ids].sort());
+    const error = rendered.result.current.error as BulkConversationMutationError;
+    expect(error.failed).toEqual(ids.filter((id) => failing.has(id)));
+    expect(error.succeeded).toEqual(ids.filter((id) => !failing.has(id)));
+    expect(error.total).toBe(ids.length);
+  });
+
   it("POSTs stop_session for each id and invalidates the list", async () => {
     fetchMock
       .mockResolvedValueOnce(mockResponse({ queued: false }))
@@ -3655,6 +3747,87 @@ describe("useBulkStopSessions", () => {
       expect(JSON.parse(init.body as string)).toEqual({ type: "stop_session", data: {} });
     }
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
+  });
+
+  it("lets a message sent after a bulk stop land after that session's stop", async () => {
+    const { sendUserMessage } = await import("@/lib/sessionsApi");
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const posts: [string, string][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]?.split(/[/?]/)[0] ?? "";
+      const { type } = JSON.parse((init?.body as string) ?? "{}") as { type?: string };
+      posts.push([id, type ?? ""]);
+      if (type !== "stop_session") return Promise.resolve(mockResponse({ queued: true }));
+      return new Promise((resolve) => {
+        held.push(() => resolve(mockResponse({ queued: false })));
+      });
+    });
+
+    const { rendered } = renderBulkStopHook();
+    rendered.result.current.mutate(ids);
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    // The user sends to the last session while the bulk stop is still working through the list.
+    const sent = sendUserMessage("conv_8", "keep going");
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held stop in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await sent;
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+    // Sent last, so it lands last: the stop doesn't cut off the turn the user just started.
+    expect(posts.filter(([id]) => id === "conv_8").map(([, type]) => type)).toEqual([
+      "stop_session",
+      "message",
+    ]);
+  });
+
+  it("deletes a session only after its queued bulk archive of it", async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const steps: [string, string][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]?.split(/[/?]/)[0] ?? "";
+      const step =
+        init?.method === "PATCH" ? "archive" : init?.method === "DELETE" ? "delete" : "post";
+      steps.push([id, step]);
+      if (step !== "archive")
+        return Promise.resolve(mockResponse({ queued: false, deleted: true }));
+      return new Promise((resolve) => {
+        held.push(() => resolve(mockResponse(conversation({ id, archived: true, updated_at: 1 }))));
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const both = renderHook(
+      () => ({ archive: useBulkArchiveConversations(), remove: useBulkDeleteConversations() }),
+      { wrapper },
+    );
+    both.result.current.archive.mutate({ ids, archived: true });
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    both.result.current.remove.mutate({ ids: ["conv_8"] });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held archive in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await waitFor(() => expect(both.result.current.remove.isIdle).toBe(false));
+    await waitFor(() =>
+      expect(both.result.current.archive.isPending || both.result.current.remove.isPending).toBe(
+        false,
+      ),
+    );
+    const order = steps.filter(([id]) => id === "conv_8").map(([, step]) => step);
+    expect(order.indexOf("archive")).toBeLessThan(order.indexOf("delete"));
   });
 
   it("throws with failed ids when some stops fail", async () => {

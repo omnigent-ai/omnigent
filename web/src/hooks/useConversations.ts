@@ -2019,15 +2019,22 @@ export function useBulkDeleteConversations() {
       ids: string[];
       deleteBranchIds?: ReadonlySet<string>;
     }) => {
+      const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
+      // Each session's stop and delete share one slot, so the delete still follows its stop,
+      // and wait behind any of that session's archive or filing writes still queued.
       const results = await Promise.allSettled(
-        ids.map(async (id) => {
-          try {
-            await stopSession(id);
-          } catch {
-            // Best-effort stop
-          }
-          await deleteConversation(id, deleteBranchIds?.has(id) ?? false);
-        }),
+        ids.map((id) =>
+          inSessionWriteOrder(id, () =>
+            limit(async () => {
+              try {
+                await stopSession(id);
+              } catch {
+                // Best-effort stop
+              }
+              await deleteConversation(id, deleteBranchIds?.has(id) ?? false);
+            }),
+          ),
+        ),
       );
       const succeeded: string[] = [];
       const failed: string[] = [];
