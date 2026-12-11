@@ -323,7 +323,7 @@ slack = [
 # `omnigent-a2ui` there (not yet wired into the release pipeline).
 # `scripts/update_versions.py` keeps this pin in lockstep.
 a2ui = [
-    "omnigent-a2ui==0.25.0.dev0",
+    "omnigent-a2ui==0.26.0.dev0",
 ]
 # PostgreSQL storage backend. The server builds a psycopg engine whenever
 # the database URI is Postgres (``OMNIGENT_DATABASE_URI=postgresql+psycopg://…``
