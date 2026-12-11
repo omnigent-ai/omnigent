@@ -27,8 +27,8 @@ export interface PaneCornersState {
 }
 
 /**
- * The server's `floating_panes` policy (which follows `workspace_sidebar_v2` by default) combined
- * with this device's choice. Touch clients keep the edge-to-edge layout, as they keep the classic sidebar.
+ * The server's `floating_panes` policy (off unless a deployment turns it on) combined with this
+ * device's choice. Touch clients keep the edge-to-edge layout, as they keep the classic sidebar.
  */
 export function usePaneCorners(): PaneCornersState {
   const serverInfo = useServerInfo();

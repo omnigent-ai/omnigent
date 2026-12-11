@@ -570,7 +570,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
         review_by_release="0.27.0",
-        follows=Feature.WORKSPACE_SIDEBAR_V2,
     ),
     FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,

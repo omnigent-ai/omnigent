@@ -69,7 +69,7 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     feature: "workspace_sidebar_v2",
     label: "Workspace sidebar v2",
     description:
-      "Show the workspace sidebar as tabs, with the session's panes floating as cards. Pane corners turns the floating off.",
+      "Show the workspace sidebar as tabs, with sharp pane corners. Pane corners can float the panes as cards.",
   },
   {
     feature: "pull_requests_v2",
@@ -90,11 +90,11 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
 ];
 
 /**
- * Features that take another's override, as they follow it on the server: `floating_panes`
- * comes with Workspace sidebar v2, and `pull_request_open_in_omnigent` with Pull Requests v2. Each mirrors a server `follows`; a server test checks.
+ * Features that take another's override, as they follow it on the server:
+ * `pull_request_open_in_omnigent` comes with Pull Requests v2. Each mirrors a server `follows`;
+ * a server test checks.
  */
 export const UI_FEATURE_FOLLOWS: Readonly<Partial<Record<FeatureKey, FeatureKey>>> = {
-  floating_panes: "workspace_sidebar_v2",
   pull_request_open_in_omnigent: "pull_requests_v2",
 };
 

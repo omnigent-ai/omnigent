@@ -77,9 +77,8 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
-  **Workspace sidebar v2** also turns floating panes on or off where the server
-  reports both flags with equal values; unequal server values stand (**Pane
-  corners** still turns the floating off on a device). On touch devices, and for
+  **Workspace sidebar v2** brings sharp pane corners; floating panes are their
+  own server flag, and **Pane corners** floats them on a device. On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
   **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
