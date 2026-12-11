@@ -8,18 +8,24 @@ SQLite database.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from sqlalchemy import create_engine, make_url
+from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
-from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+    SqlAlchemyScheduledTaskStore,
+    SqlScheduledTask,
+)
 
 pytestmark = pytest.mark.usefixtures("frozen_recurrence_clock")
 
@@ -3845,6 +3851,35 @@ def test_deleted_task_purge_pages_are_bounded_and_leave_other_claims_free(store,
     assert not store.delete(deleted.id)
     assert store.purge_deleted_tasks() is None
     assert len(store.list_runs(other.id)[0]) == 1
+
+
+def test_deleted_task_purge_skips_a_task_another_replica_is_purging(store, db_uri):
+    if make_url(db_uri).get_backend_name() not in ("postgresql", "mysql"):
+        pytest.skip("row locks need PostgreSQL or MySQL (OMNIGENT_TEST_DB_URI)")
+    page = store._deleted_task_purge_batch_size
+    deleted = _due_task(store, "held")
+    for index in range(page + 5):
+        store.create_run(_uid(f"held-{index}"), deleted.id, "succeeded", index)
+    # The delete itself purges one page; the rest stays for the replica holding the lock.
+    assert store.delete(deleted.id, drain_history=False)
+    assert len(store.list_runs(deleted.id)[0]) == 5
+    engine = create_engine(db_uri)
+    try:
+        with Session(engine) as other_replica:
+            # Another replica holds the task row while it purges a page.
+            other_replica.get(
+                SqlScheduledTask, (current_workspace_id(), deleted.id), with_for_update=True
+            )
+            purge = threading.Thread(target=store.purge_deleted_tasks)
+            purge.start()
+            purge.join(timeout=10)
+            assert not purge.is_alive(), "the purge waited on another replica's row lock"
+    finally:
+        engine.dispose()
+    assert len(store.list_runs(deleted.id)[0]) == 5
+    assert not store.delete(deleted.id)
+    assert store.get(deleted.id) is None
+    assert store.list_runs(deleted.id)[0] == []
 
 
 def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, monkeypatch):

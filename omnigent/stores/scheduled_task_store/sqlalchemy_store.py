@@ -1458,8 +1458,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         self, task_id: str, *, after: tuple[int, str] | None = None
     ) -> tuple[int, str] | None:
         def write(session: Session) -> tuple[int, str] | None:
+            # Another replica holds this lock and is purging the task; skip rather than queue.
             task = session.get(
-                SqlScheduledTask, (current_workspace_id(), task_id), with_for_update=True
+                SqlScheduledTask,
+                (current_workspace_id(), task_id),
+                with_for_update={"skip_locked": True},
             )
             if task is None or task.state != encode_scheduled_task_state("deleted"):
                 return None
