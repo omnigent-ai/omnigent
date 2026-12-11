@@ -74,9 +74,21 @@ _SDK_TOO_OLD = (
 #: server again, to limit store reads while polling state.
 _OWNER_TOKEN_CACHE_S: float = 60.0
 
-# Stops a previous host supervisor. `[o]` keeps the pattern from matching this
-# very bash -c argv; the pause, for the old host to exit, only follows a kill.
-_STOP_PREVIOUS_HOST_COMMAND = "pkill -f '[o]mnigent host' >/dev/null 2>&1 && sleep 1; true"
+# Stops a previous host supervisor; the pause, for it to exit, only follows a kill.
+# The exec's own script can mention a host too (e.g. in the operator's bootstrap),
+# so its shells are spared: its ancestors, and forks sharing its command line.
+_STOP_PREVIOUS_HOST_COMMAND = """\
+own=" $$ "; pid=$$
+while [ "${pid:-0}" -gt 1 ]; do
+  pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' '); own="$own$pid "
+done
+stopped=
+for pid in $(pgrep -f '[o]mnigent host' 2>/dev/null); do
+  case "$own" in *" $pid "*) continue ;; esac
+  cmp -s "/proc/$pid/cmdline" "/proc/$$/cmdline" 2>/dev/null && continue
+  kill "$pid" 2>/dev/null && stopped=1
+done
+[ -z "$stopped" ] || sleep 1; true"""
 _PROXY_BEARER_VALUE_ENV_VAR = "OMNIGENT_PROXY_BEARER_VALUE"
 _PROXY_BEARER_HOME_PATH = ".omnigent/proxy-bearer"
 # Atomically (re)writes the bearer the exec carries in its environment.
