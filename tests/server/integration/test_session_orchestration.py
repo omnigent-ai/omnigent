@@ -1756,6 +1756,7 @@ async def test_launches_from_a_run_tree_get_the_automations_policies(
     policies = SqlAlchemyPolicyStore(db_uri)
     monkeypatch.setattr(auth_app.state, "policy_store", policies)
 
+    conversations = SqlAlchemyConversationStore(db_uri)
     launcher = source["id"]
     # From the automation's session, then from a session it launched.
     for _depth in range(2):
@@ -1766,9 +1767,10 @@ async def test_launches_from_a_run_tree_get_the_automations_policies(
             (policy.name, policy.handler, policy.enabled)
             for policy in policies.list_for_session(worker_id)
         ] == [(_ASK_POLICY.name, _ASK_POLICY.handler, True)]
-        if launcher_is != "a_run_session":
-            # A launch from a picked session is not one of the automation's runs'.
-            break
+        # Named on each launched session, shared with the automation's grantees or not,
+        # so the sessions it launches are given the policies too.
+        worker = conversations.get_conversation(worker_id)
+        assert worker.labels[SCHEDULED_TASK_POLICIES_LABEL_KEY] == task.id
         auth_client.headers.update(_bind_runner(db_uri, worker_id))
         launcher = worker_id
 
@@ -1786,12 +1788,16 @@ async def test_a_launch_from_a_deleted_automations_run_still_gets_its_policies(
     # The automation is deleted while its run's session is still working.
     auth_app.state.scheduled_task_store.update(task.id, state="deleted")
 
-    result = await _launch_worker(auth_client, source["agent_id"], source["id"])
-
-    assert result.get("conversation_id"), result
-    assert [policy.name for policy in policies.list_for_session(result["conversation_id"])] == [
-        _ASK_POLICY.name
-    ]
+    launcher = source["id"]
+    # A deleted automation shares nothing, and its policies still pass down the launches.
+    for _depth in range(2):
+        result = await _launch_worker(auth_client, source["agent_id"], launcher)
+        assert result.get("conversation_id"), result
+        launcher = result["conversation_id"]
+        assert [policy.name for policy in policies.list_for_session(launcher)] == [
+            _ASK_POLICY.name
+        ]
+        auth_client.headers.update(_bind_runner(db_uri, launcher))
 
 
 @pytest.mark.parametrize("failure", ["policies_cannot_be_set", "automation_lookup_fails"])

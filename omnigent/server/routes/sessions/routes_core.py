@@ -2330,6 +2330,7 @@ def register_core_routes(
                     await set_launched_session_policies(
                         launch_tree,
                         resp.id,
+                        conversation_store=conversation_store,
                         policy_store=getattr(request.app.state, "policy_store", None),
                     )
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)

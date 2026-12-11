@@ -190,7 +190,7 @@ def _found(
     source: Conversation,
     conversations: SqlAlchemyConversationStore,
     tasks: Any,
-    store: SqlAlchemyPolicyStore,
+    store: Any,
 ) -> tuple[str, tuple[ScheduledTaskPolicy, ...]] | None:
     tree = resolve_launch_tree(
         source, conversation_store=conversations, scheduled_task_store=tasks
@@ -234,10 +234,25 @@ def test_a_launch_gets_the_policies_of_the_automation_its_tree_belongs_to(
     assert _found(run, conversations, tasks, store) == ("origin", (_ASK_POLICY,))
 
 
+def test_a_launch_from_a_run_whose_automation_never_had_policies_reads_none(
+    db_uri: str, conversations: SqlAlchemyConversationStore
+) -> None:
+    # The automation's row is gone, and nothing says it set policies on its run's session.
+    run = _run_session(conversations, _RUN_LABELS)
+
+    class _NeverRead:
+        def list_managed(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("a policy-free tree must not read the policy table")
+
+    found = _found(run, conversations, SqlAlchemyScheduledTaskStore(db_uri), _NeverRead())
+
+    assert found == ("origin", ())
+
+
 async def test_a_launch_from_a_run_whose_automation_is_gone_gets_the_run_sessions_policies(
     db_uri: str, conversations: SqlAlchemyConversationStore, store: _CountingStore
 ) -> None:
-    run = _run_session(conversations, _RUN_LABELS)
+    run = _run_session(conversations, {**_RUN_LABELS, SCHEDULED_TASK_POLICIES_LABEL_KEY: _TASK_ID})
     await sync_task_policies(store, _TASK_ID, (_BLOCK_POLICY,), run.id)
     store.create(policy_id="f" * 32, session_id=run.id, name="mine", type="python", handler=_ASK)
 

@@ -166,13 +166,17 @@ def launch_policies(tree: LaunchTree, policy_store: Any | None) -> tuple[Schedul
 
     The automation's own while its row exists, deleted or not. Once the row is
     gone they are the ones it left on the tree's root session, so a run that
-    outlives its automation still hands its policies on. Blocking; a store that
-    fails raises.
+    outlives its automation still hands its policies on. That root is read only
+    when its label says the automation set policies on it, so a tree whose
+    automation never had any costs no policy read. Blocking; a store that fails
+    raises.
     """
     if tree.task is not None:
         return tree.task.policies
-    if policy_store is None:
+    if tree.root.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY) != tree.task_id:
         return ()
+    if policy_store is None:
+        raise TaskPoliciesNotSet
     root_id = tree.root.id
     return tuple(
         ScheduledTaskPolicy(
@@ -188,12 +192,18 @@ def launch_policies(tree: LaunchTree, policy_store: Any | None) -> tuple[Schedul
 
 
 async def set_launched_session_policies(
-    tree: LaunchTree | Exception | None, session_id: str, *, policy_store: Any | None
+    tree: LaunchTree | Exception | None,
+    session_id: str,
+    *,
+    conversation_store: Any,
+    policy_store: Any | None,
 ) -> None:
     """Give a session launched from an automation run's tree that automation's policies.
 
     Such a session is its own root, so it inherits nothing from the run's
-    session; its own children inherit from it.
+    session; its own children inherit from it. It is labelled with the
+    automation first, whether or not the launch is shared with the automation's
+    grantees, so a session it launches in turn is given the policies too.
 
     :param tree: What :func:`resolve_launch_tree` found for the launching
         session, or the error it raised.
@@ -207,6 +217,11 @@ async def set_launched_session_policies(
             raise tree
         policies = await asyncio.to_thread(launch_policies, tree, policy_store)
         if policies:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {SCHEDULED_TASK_POLICIES_LABEL_KEY: tree.task_id},
+            )
             await sync_task_policies(policy_store, tree.task_id, policies, session_id)
     except Exception as exc:
         raise OmnigentError(
