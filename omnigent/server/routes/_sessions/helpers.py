@@ -1358,8 +1358,9 @@ class _SharedSseEncodings:
     event dict, so without this each viewer's stream validated and JSON-encoded
     the same event again on the event loop: a large item cost milliseconds per
     megabyte per viewer. Entries are keyed by the event object's identity and
-    keep the event alive, so an id can't be reused while its entry is cached; a
-    published event is never modified. Bounded by entry count and by the size of
+    keep the event alive, so an id can't be reused while its entry is cached.
+    Viewers already share the published dict, so it isn't changed after
+    publish. Bounded by entry count and by the size of
     the cached strings, oldest first; a miss just encodes again. Only the event
     loop uses it.
     """
