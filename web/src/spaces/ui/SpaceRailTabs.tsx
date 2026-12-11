@@ -136,6 +136,11 @@ const MAX_SHOW_ATTEMPTS = 5;
 // A shown request is kept this long, in case the session's saved tab restores after it.
 const SHOWN_GRACE_MS = 1500;
 
+/** A location's path and query, with the query in one form however it was written. */
+function urlOf(pathname: string, search: string | URLSearchParams): string {
+  return `${pathname}?${new URLSearchParams(search).toString()}`;
+}
+
 /** The space's tab content: its controls above it, or in the panel's bar in full screen. */
 function SpaceRailPane({
   space,
@@ -692,13 +697,38 @@ export function useSpaceRailTabState(
     },
     [location.key, conversationId],
   );
+  // The URL this panel last wrote naming its full screen space, and the location it replaced.
+  const fullScreenUrlWriteRef = useRef<{ fromKey: string; url: string } | null>(null);
   useEffect(() => {
+    // The first location after that write is the write itself, not a link asking for the space.
+    const write = fullScreenUrlWriteRef.current;
+    const writeLanded = write !== null && write.fromKey !== location.key;
+    if (writeLanded) fullScreenUrlWriteRef.current = null;
+    const isOwnWrite = writeLanded && write.url === urlOf(location.pathname, location.search);
     if (urlSpace === null) {
       handledUrlRef.current = null;
       return;
     }
     const marker = `${location.key}\n${urlSpace}`;
     if (handledUrlRef.current === marker) return;
+    if (isOwnWrite) {
+      handledUrlRef.current = marker;
+      // The full screen changed before the write landed, as when its space went: the URL follows
+      // it, so a reload or Back doesn't show a gone space again.
+      if (fullScreenSpaceId !== urlSpace) {
+        const params = new URLSearchParams(location.search);
+        if (fullScreenSpaceId === null) params.delete(SPACE_FULL_SCREEN_PARAM);
+        else {
+          params.set(SPACE_FULL_SCREEN_PARAM, fullScreenSpaceId);
+          fullScreenUrlWriteRef.current = {
+            fromKey: location.key,
+            url: urlOf(location.pathname, params),
+          };
+        }
+        replaceSearchParams(params);
+      }
+      return;
+    }
     // Asked for only once the session's spaces are known, and only with spaces on: a stale
     // link, or one on a server without spaces, never opens the workspace for nothing.
     if (loading || !enabled) return;
@@ -735,8 +765,11 @@ export function useSpaceRailTabState(
   }, [
     urlSpace,
     location.key,
+    location.pathname,
+    location.search,
     conversationId,
     fullScreenSpaceId,
+    replaceSearchParams,
     keepSidebar,
     mobile,
     loading,
@@ -754,6 +787,10 @@ export function useSpaceRailTabState(
     const current = params.get(SPACE_FULL_SCREEN_PARAM);
     if (fullScreenSpaceId !== null && current !== fullScreenSpaceId) {
       params.set(SPACE_FULL_SCREEN_PARAM, fullScreenSpaceId);
+      fullScreenUrlWriteRef.current = {
+        fromKey: location.key,
+        url: urlOf(location.pathname, params),
+      };
       replaceSearchParams(params);
     } else if (fullScreenSpaceId === null && previous !== null && current === previous) {
       params.delete(SPACE_FULL_SCREEN_PARAM);
