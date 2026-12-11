@@ -38,6 +38,7 @@ export type { ActiveSelection };
 export interface CommentsPanelProps {
   projectOptions?: {
     level: number;
+    pendingEdits?: Set<string>;
     selectionTooLong: boolean;
     selectionUnavailable: boolean;
     paging?: {
@@ -170,8 +171,9 @@ export function CommentsPanel({
     () => () => {
       selectionGeneration.current += 1;
       bodyRevision.current += 1;
+      if (projectComment && pendingBodyRef) pendingBodyRef.current = "";
     },
-    [],
+    [projectComment, pendingBodyRef],
   );
   // While a save is in flight the draft is read-only, so its completion can't erase newer text.
   const [saving, setSaving] = useState(false);
@@ -538,6 +540,7 @@ export function CommentsPanel({
                     }
                     onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
                     projectComment={!!projectOptions}
+                    pendingEdits={projectOptions?.pendingEdits}
                     now={currentTime}
                   />
                 );
@@ -576,6 +579,7 @@ export function CommentsPanel({
                   }
                   onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
                   projectComment={!!projectOptions}
+                  pendingEdits={projectOptions?.pendingEdits}
                   now={currentTime}
                 />
               );
@@ -592,6 +596,7 @@ export function CommentsPanel({
 // ---------------------------------------------------------------------------
 
 interface CommentCardProps {
+  pendingEdits?: Set<string>;
   onReply?: () => void;
   projectComment?: boolean;
   unanchored?: boolean;
@@ -608,6 +613,7 @@ interface CommentCardProps {
 }
 
 function CommentCard({
+  pendingEdits,
   projectComment,
   onReply,
   unanchored,
@@ -624,6 +630,13 @@ function CommentCard({
   const [editing, setEditing] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
   const [editBody, setEditBody] = useState(c.body);
+  useLayoutEffect(() => {
+    if (!pendingEdits || !editing || editBody === c.body) return;
+    pendingEdits.add(c.id);
+    return () => {
+      pendingEdits.delete(c.id);
+    };
+  }, [pendingEdits, editing, editBody, c.body, c.id]);
   const editGeneration = useRef(0);
   useEffect(
     () => () => {
