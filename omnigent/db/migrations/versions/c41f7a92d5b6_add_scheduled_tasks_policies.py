@@ -1,7 +1,7 @@
 """Add a policies column to scheduled tasks.
 
 Revision ID: c41f7a92d5b6
-Revises: 6f11a0d98172
+Revises: oe1a2b3c4d5f
 
 Adds a nullable ``policies`` column to ``scheduled_tasks``: the policies every
 session a run starts is given, as a compressed JSON list of policy specs.
@@ -20,7 +20,7 @@ Deploy it before the application change that reads and writes the column; until
 then nothing uses it. Servers already running keep working; an older server
 that starts after the migration refuses the database revision it doesn't know.
 For rollback, stop every server that has this migration, downgrade to
-``6f11a0d98172`` with one of their builds, then start the older release. The
+``oe1a2b3c4d5f`` with one of their builds, then start the older release. The
 downgrade drops the column and every task's saved policies with it.
 """
 
@@ -31,7 +31,7 @@ from alembic import op
 from sqlalchemy.dialects.mysql import VARBINARY
 
 revision: str = "c41f7a92d5b6"
-down_revision: str | None = "6f11a0d98172"
+down_revision: str | None = "oe1a2b3c4d5f"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 

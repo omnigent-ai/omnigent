@@ -68,7 +68,7 @@ _RUN_SETTINGS_REVISION = "130b0e8d0e13"
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _NOTIFICATIONS_REVISION = "8e1a06fad781"
-_POLICIES_PREVIOUS = "6f11a0d98172"
+_POLICIES_PREVIOUS = "oe1a2b3c4d5f"
 _POLICIES_REVISION = "c41f7a92d5b6"
 _SCHEMA_PATHS = [
     "migration",
