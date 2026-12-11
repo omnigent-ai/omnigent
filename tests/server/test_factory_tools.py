@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -1463,6 +1464,21 @@ async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(
             client, chat, "ticket_comment", ticket_id=ticket["id"], text="Looks good."
         )
         assert not failed, output
+        # It messages only the role's own session, which acts for the role.
+        message = {"type": "session_message", "data": {"message": "Can you file this?"}}
+        refused = await client.post(
+            f"/v1/sessions/{owner_agent[ORCHESTRATION_SOURCE_HEADER]}/events",
+            json=message,
+            headers=chat,
+        )
+        assert refused.status_code == 403, refused.text
+        assert "role's own session" in refused.text
+        factory = client._transport.app.state.factory
+        factory.require_message_target(session.id, started["session_id"])
+        with pytest.raises(OmnigentError, match="role's own session"):
+            factory.require_message_target(session.id, owner_agent[ORCHESTRATION_SOURCE_HEADER])
+    # The role's own session messages anyone it may.
+    factory.require_message_target(started["session_id"], owner_agent[ORCHESTRATION_SOURCE_HEADER])
 
 
 async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agent(

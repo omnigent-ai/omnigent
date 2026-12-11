@@ -7193,11 +7193,16 @@ async def test_agents_cannot_reach_an_automations_permissions(
     assert _task_grantees(db_uri, task_id) == ["bob@example.com"]
 
 
-def _agent_headers(db_uri: str) -> dict[str, str]:
-    """Headers of an agent tool call from a session Alice owns, on its bound runner."""
-    token = "scheduled-approval-token"
+def _agent_headers(
+    db_uri: str, *, token: str = "scheduled-approval-token", **fields: Any
+) -> dict[str, str]:
+    """Headers of an agent tool call from a session Alice owns, on its bound runner.
+
+    :param token: The runner's tunnel token.
+    :param fields: Fields of the calling session, e.g. its ``labels``.
+    """
     conversations = SqlAlchemyConversationStore(db_uri)
-    source = conversations.create_conversation()
+    source = conversations.create_conversation(**fields)
     SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", source.id, 4)
     conversations.set_runner_id(source.id, token_bound_runner_id(token))
     return {
@@ -7326,6 +7331,173 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
         "scheduled_tasks"
     ]
     assert [task["id"] for task in tasks] == [task_id]
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("operation", ["create", "clone", "update", "run", "delete"])
+@pytest.mark.parametrize("allowed_caller", ["role", "unnamed_ordinary_runner"])
+async def test_only_a_roles_own_session_changes_automations_for_it(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    operation: str,
+    allowed_caller: str,
+) -> None:
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    task_id = await _create_task(auth_client)
+    url = f"/v1/scheduled-tasks/{task_id}"
+    before = (await auth_client.get(url, headers=_headers())).json()
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    role = _agent_headers(db_uri, labels={PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex})
+    side_chat = _agent_headers(db_uri, side_chat_parent_id=role[ORCHESTRATION_SOURCE_HEADER])
+    helper = _agent_headers(db_uri, parent_conversation_id=side_chat[ORCHESTRATION_SOURCE_HEADER])
+
+    async def request(headers: dict[str, str]) -> httpx.Response:
+        if operation == "create":
+            return await auth_client.post(
+                "/v1/scheduled-tasks", json=_create_body(), headers=headers
+            )
+        if operation in {"clone", "run"}:
+            return await auth_client.post(f"{url}/{operation}", headers=headers)
+        if operation == "update":
+            return await auth_client.patch(url, json={"name": "Renamed"}, headers=headers)
+        return await auth_client.delete(url, headers=headers)
+
+    for caller in (side_chat, helper):
+        refused = await request(caller)
+        assert refused.status_code == 403, refused.text
+        assert "role's own session" in refused.text
+        assert role[ORCHESTRATION_SOURCE_HEADER] in refused.text
+    # A request naming no session speaks for every session on its runner, side chat included.
+    unnamed = {k: v for k, v in side_chat.items() if k != ORCHESTRATION_SOURCE_HEADER}
+    refused = await request(unnamed)
+    assert refused.status_code == 403, refused.text
+    assert "Update the runner" in refused.text
+    assert (await auth_client.get(url, headers=_headers())).json() == before
+    listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
+    assert [task["id"] for task in listed["scheduled_tasks"]] == [task_id]
+    assert SqlAlchemyScheduledTaskStore(db_uri).list_pending_runs() == []
+    if allowed_caller == "role":
+        allowed = await request(role)
+    else:
+        # An older runner that names no session still works when it hosts no side chat.
+        ordinary = _agent_headers(db_uri, token="ordinary-runner-token")
+        allowed = await request(
+            {k: v for k, v in ordinary.items() if k != ORCHESTRATION_SOURCE_HEADER}
+        )
+    assert allowed.status_code in (200, 202), allowed.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("in_a_roles_lineage", [False, True])
+async def test_a_worker_whose_creator_is_gone_keeps_its_automations_outside_a_roles_lineage(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, in_a_roles_lineage: bool
+) -> None:
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    task_id = await _create_task(auth_client)
+    labels = {CREATED_BY_SESSION_LABEL_KEY: uuid.uuid4().hex}
+    if in_a_roles_lineage:
+        labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    worker = _agent_headers(db_uri, labels=labels)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task_id}", headers=worker)
+    if in_a_roles_lineage:
+        assert deleted.status_code == 403, deleted.text
+    else:
+        assert deleted.status_code == 200, deleted.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("factory_on", [False, True])
+@pytest.mark.parametrize("runner", ["crowded", "allow_listed"])
+@pytest.mark.parametrize("continued", ["ordinary", "role_session"])
+async def test_an_older_runner_naming_no_session_deletes_where_factory_is_off(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    factory_on: bool,
+    runner: str,
+    continued: str,
+) -> None:
+    """An older runner whose sessions can't all be listed can't say which one is asking,
+    and a role's side chat shares its role session's runner, so with Factory on no session
+    it hosts is assumed. Without Factory, nothing changes."""
+    from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    token = "older-runner-token"
+    target = _agent_headers(
+        db_uri,
+        token=token,
+        **(
+            {"labels": {PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex}}
+            if continued == "role_session"
+            else {}
+        ),
+    )
+    # A role's side chat on the same runner, which the request might come from.
+    role = (
+        target
+        if continued == "role_session"
+        else _agent_headers(
+            db_uri, token=token, labels={PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex}
+        )
+    )
+    _agent_headers(
+        db_uri,
+        token=token,
+        side_chat_parent_id=role[ORCHESTRATION_SOURCE_HEADER],
+        labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+    )
+    if runner == "crowded":
+        for _ in range(MAX_RUNNER_SESSIONS):
+            _agent_headers(db_uri, token=token)
+    else:
+        auth_app.state.runner_tunnel_tokens = {token}
+    task = SqlAlchemyScheduledTaskStore(db_uri).create(
+        scheduled_task_id=uuid.uuid4().hex,
+        user_id="alice@example.com",
+        **{
+            **_create_body(),
+            "session_mode": "continue",
+            "session_id": target[ORCHESTRATION_SOURCE_HEADER],
+        },
+    )
+    unnamed = {k: v for k, v in target.items() if k != ORCHESTRATION_SOURCE_HEADER}
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": f"{'' if factory_on else '-'}factory,automations_v2"}
+    )
+    if not factory_on:
+
+        def unexpected(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("without Factory the guard reads nothing")
+
+        # The check runs no query, not even resolving the caller.
+        monkeypatch.setattr(scheduled_tasks_routes, "resolve_agent_origin", unexpected)
+    for operation in ("run", "delete"):
+        response = await auth_client.request(
+            "POST" if operation == "run" else "DELETE",
+            f"/v1/scheduled-tasks/{task.id}" + ("/run" if operation == "run" else ""),
+            headers=unnamed,
+        )
+        if factory_on:
+            assert response.status_code == 403, (operation, response.text)
+            assert "Update the runner" in response.text
+        else:
+            assert response.status_code in (200, 202), (operation, response.text)
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)

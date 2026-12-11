@@ -335,6 +335,11 @@ def require_orchestration_source(
             and source_root.project_id
             and source_root.project_id == target.project_id
         )
+        # A role's side chat reports to the role's session; only that session acts for it.
+        # Check the requested session, not its root.
+        factory = getattr(request.app.state, "factory", None)
+        if factory is not None and factory.enabled_for(user_id):
+            factory.require_message_target(source.id, target_id)
     return source
 
 

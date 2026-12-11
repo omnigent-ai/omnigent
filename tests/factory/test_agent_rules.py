@@ -10,12 +10,14 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.agent_rules import require_spec_keeps_approval, role_spec_launch_args
+from omnigent.factory.role_launch import continuation_creator
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.spec import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationStore,
 )
@@ -142,6 +144,138 @@ def test_role_sdk_permission_uses_the_effective_harness(
         assert rejected.value.code == ErrorCode.INVALID_INPUT
 
 
+def _message_runtime(sessions: dict[str, Conversation]) -> FactoryRuntime:
+    conversations = Mock(spec=ConversationStore)
+    conversations.get_conversation.side_effect = lambda session_id, **_: sessions.get(session_id)
+    return FactoryRuntime(
+        "sqlite://",
+        enabled_for=lambda owner: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=conversations,
+        session_owner=lambda session: "owner",
+    )
+
+
+def _sessions(*names: str) -> dict[str, Conversation]:
+    return {
+        name: Conversation(
+            id=name, root_conversation_id=name, created_at=0, updated_at=0, project_id="project"
+        )
+        for name in names
+    }
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_a_worker_whose_creator_is_gone_messages_unless_it_is_in_a_roles_lineage(
+    restricted: bool,
+) -> None:
+    """An ordinary worker outlives its creator; one a role's side chat started carries
+    the role's approval label, so its unreadable ancestry still refuses."""
+    sessions = _sessions("worker", "other")
+    sessions["worker"].labels[CREATED_BY_SESSION_LABEL_KEY] = "deleted-creator"
+    if restricted:
+        sessions["worker"].labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    runtime = _message_runtime(sessions)
+    if restricted:
+        with pytest.raises(OmnigentError) as refused:
+            runtime.require_message_target("worker", "other")
+        assert refused.value.code == ErrorCode.FORBIDDEN
+    else:
+        runtime.require_message_target("worker", "other")
+
+
+def test_a_side_chat_of_a_helper_under_a_role_side_chat_may_message_the_role() -> None:
+    """role -> side chat -> its execution helper -> a side chat of the helper."""
+    sessions = _sessions("role", "side", "helper", "helper_side", "other")
+    sessions["role"].labels[PROJECT_IDENTITY_LABEL_KEY] = "identity"
+    sessions["helper"].parent_conversation_id = "side"
+    for name, source in (("side", "role"), ("helper_side", "helper")):
+        sessions[name].labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source
+    for name in ("side", "helper", "helper_side"):
+        sessions[name].labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    runtime = _message_runtime(sessions)
+    runtime.require_message_target("helper_side", "role")
+    for target in ("helper", "side", "other"):
+        with pytest.raises(OmnigentError, match="role's own session, role;"):
+            runtime.require_message_target("helper_side", target)
+
+
+@pytest.mark.parametrize("root_holds_role", [True, False])
+def test_a_nested_side_chat_may_message_only_the_role_it_came_from(root_holds_role: bool) -> None:
+    """Forks inherit the approval label, so the target is the role up the chain."""
+    sessions = _sessions("role", "side", "nested", "other")
+    if root_holds_role:
+        sessions["role"].labels[PROJECT_IDENTITY_LABEL_KEY] = "identity"
+    for name, source in (("side", "role"), ("nested", "side")):
+        sessions[name].labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source
+        sessions[name].labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    runtime = _message_runtime(sessions)
+    for target in ("side", "other") if root_holds_role else ("role", "side", "other"):
+        with pytest.raises(OmnigentError, match="role's own session") as refused:
+            runtime.require_message_target("nested", target)
+        assert refused.value.code == ErrorCode.FORBIDDEN
+    if root_holds_role:
+        runtime.require_message_target("nested", "role")
+        runtime.require_message_target("side", "role")
+        with pytest.raises(OmnigentError, match="role's own session, role;"):
+            runtime.require_coordination("nested", "Editing stages")
+
+
+@pytest.mark.parametrize(
+    ("source", "refused"),
+    [
+        ("side", True),
+        ("side_helper", True),
+        ("side_worker", True),
+        ("role_helper", False),
+        ("role_worker", False),
+    ],
+)
+def test_a_cleared_chat_keeps_the_role_limits_of_the_chat_it_replaced(
+    source: str, refused: bool
+) -> None:
+    """role -> side chat -> its helper and worker; a /clear's replacement has only a creator."""
+    sessions = _sessions(
+        "role", "side", "side_helper", "side_worker", "role_helper", "role_worker", "other"
+    )
+    sessions["role"].labels[PROJECT_IDENTITY_LABEL_KEY] = "identity"
+    sessions["side"].labels[SIDE_CHAT_SOURCE_LABEL_KEY] = "role"
+    sessions["side_helper"].parent_conversation_id = "side"
+    sessions["side_worker"].labels[CREATED_BY_SESSION_LABEL_KEY] = "side"
+    sessions["role_helper"].parent_conversation_id = "role"
+    sessions["role_worker"].labels[CREATED_BY_SESSION_LABEL_KEY] = "role"
+    for name in sessions:
+        if name != "other":
+            sessions[name].labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    # Thirty-one clears in a row, each replacing the last.
+    previous = sessions[source]
+    for turn in range(31):
+        replacement = _sessions(f"replacement_{turn}")[f"replacement_{turn}"]
+        replacement.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+        creator = continuation_creator(previous)
+        if creator is not None:
+            replacement.labels[CREATED_BY_SESSION_LABEL_KEY] = creator
+        sessions[replacement.id] = replacement
+        previous = replacement
+    if source != "side":
+        # The chat it replaced is gone, which neither lifts nor adds a limit.
+        del sessions[source]
+    runtime = _message_runtime(sessions)
+    checks = (
+        lambda: runtime.require_coordination(previous.id, "Editing stages"),
+        lambda: runtime.require_role_lineage_limits(previous.id, "Changing automations"),
+        lambda: runtime.require_message_target(previous.id, "other"),
+    )
+    for check in checks:
+        if refused:
+            with pytest.raises(OmnigentError, match="role's own session, role;"):
+                check()
+        else:
+            check()
+    # Like the chat it replaced, it may always ask the role.
+    runtime.require_message_target(previous.id, "role")
+
+
 @pytest.mark.parametrize(
     ("lineage", "allowed"),
     [
@@ -203,7 +337,7 @@ def test_role_coordination_checks_bounded_creation_provenance(
     elif lineage == "foreign-creator":
         owners["ordinary"] = "other-owner"
     conversations = Mock(spec=ConversationStore)
-    conversations.get_conversation.side_effect = sessions.get
+    conversations.get_conversation.side_effect = lambda session_id, **_: sessions.get(session_id)
     runtime = FactoryRuntime(
         "sqlite://",
         enabled_for=lambda owner: True,

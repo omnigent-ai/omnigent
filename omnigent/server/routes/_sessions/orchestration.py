@@ -14662,10 +14662,17 @@ async def _create_session_from_existing_agent(
     if project_identity_id is not None:
         initial_labels[PROJECT_IDENTITY_LABEL_KEY] = project_identity_id
         initial_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
-    if continuation is not None and CREATED_BY_SESSION_LABEL_KEY in continuation.labels:
-        initial_labels[CREATED_BY_SESSION_LABEL_KEY] = continuation.labels[
-            CREATED_BY_SESSION_LABEL_KEY
-        ]
+    if continuation is not None:
+        from omnigent.factory.role_launch import continuation_creator
+
+        # A replacement keeps its source's lineage, and so a role's restrictions.
+        creator = (
+            continuation_creator(continuation)
+            if approval_required
+            else continuation.labels.get(CREATED_BY_SESSION_LABEL_KEY)
+        )
+        if creator is not None:
+            initial_labels[CREATED_BY_SESSION_LABEL_KEY] = creator
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
     if launched_by_scheduled_task_id is not None:

@@ -71,6 +71,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     DeletedConversation,
 )
@@ -88,6 +89,7 @@ from omnigent.stores.project_store.access import (
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
+from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
@@ -109,6 +111,13 @@ _logger = logging.getLogger(__name__)
 _ROLE_FINISH_TTL = 600.0
 _ROLE_FINISH_LIMIT = 1024
 _ROLE_LINEAGE_MAX = 32
+# The labels a role-lineage walk reads from each session it loads.
+_ROLE_LINEAGE_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+)
 
 #: Most ticket batches one project delete removes, so a delete request stays bounded.
 PROJECT_DELETE_MAX_BATCHES = 50
@@ -157,6 +166,24 @@ class IdentitySessionLive(OmnigentError):
             code=ErrorCode.CONFLICT,
         )
         self.session_id = session_id
+
+
+class RoleSideChatRefused(OmnigentError):
+    """A side chat of a role, or a session under one, tried to act for the role.
+
+    :param action: What was refused, e.g. ``"Filing tickets"``.
+    :param source_id: The session the side chat was forked from.
+    :param role_session_id: The role's own session, which it may ask, or ``None`` when no
+        session up its side-chat sources holds a role.
+    """
+
+    def __init__(self, action: str, source_id: str, role_session_id: str | None) -> None:
+        super().__init__(
+            f"{action} is for the role's own session, {role_session_id or source_id}; "
+            "a side chat of it can read and comment. Ask that session instead",
+            code=ErrorCode.FORBIDDEN,
+        )
+        self.role_session_id = role_session_id
 
 
 @dataclass(frozen=True)
@@ -1193,8 +1220,33 @@ class FactoryRuntime:
                 if len(sessions) >= _ROLE_LINEAGE_MAX:
                     raise unavailable()
                 assert self._sessions is not None
-                sessions[session_id] = self._sessions.get_conversation(session_id)
+                sessions[session_id] = self._sessions.get_conversation(
+                    session_id, label_keys=_ROLE_LINEAGE_LABEL_KEYS
+                )
             return sessions[session_id]
+
+        def role_session(source_id: str) -> str | None:
+            """The session holding the role up *source_id*'s lineage, if any.
+
+            Follows side-chat sources, then execution parents, then creators, as the
+            restriction does.
+            """
+            walked: set[str] = set()
+            current_id: str | None = source_id
+            while current_id and current_id not in walked:
+                walked.add(current_id)
+                current = load(current_id)
+                if current is None:
+                    return None
+                if PROJECT_IDENTITY_LABEL_KEY in current.labels:
+                    return current.id
+                current_id = (
+                    current.side_chat_parent_id
+                    or current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+                    or current.parent_conversation_id
+                    or current.labels.get(CREATED_BY_SESSION_LABEL_KEY)
+                )
+            return None
 
         def visit(current: Conversation) -> None:
             if current.id in visiting:
@@ -1212,11 +1264,7 @@ class FactoryRuntime:
                 if role_requires_approval(current.labels) or (
                     source is not None and role_requires_approval(source.labels)
                 ):
-                    raise OmnigentError(
-                        f"{action} is for the role's own session, {source_id}; "
-                        "a side chat of it can read and comment. Ask that session instead",
-                        code=ErrorCode.FORBIDDEN,
-                    )
+                    raise RoleSideChatRefused(action, source_id, role_session(source_id))
                 if source is not None:
                     visit(source)
             creator_id = current.labels.get(CREATED_BY_SESSION_LABEL_KEY)
@@ -1240,6 +1288,46 @@ class FactoryRuntime:
         source = load(source_session_id)
         if source is not None:
             visit(source)
+
+    def require_role_lineage_limits(self, source_session_id: str, action: str) -> None:
+        """:meth:`require_coordination` for an agent's change outside Factory's own routes.
+
+        A session in a role's lineage carries the role's approval label, so an ancestry
+        that can't be read, such as a worker whose creator was deleted, restricts only a
+        session that carries it.
+
+        :raises OmnigentError: ``FORBIDDEN`` as :meth:`require_coordination` decides,
+            except an unreadable ancestry for a session without the label.
+        """
+        try:
+            self.require_coordination(source_session_id, action)
+        except RoleSideChatRefused:
+            raise
+        except OmnigentError:
+            source = (
+                self._sessions.get_conversation(
+                    source_session_id,
+                    label_keys=(PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY),
+                )
+                if self._sessions
+                else None
+            )
+            if source is None or role_requires_approval(source.labels):
+                raise
+
+    def require_message_target(self, source_session_id: str, target_session_id: str) -> None:
+        """Let a role's side chat, or a session under one, message only that role's session.
+
+        :raises OmnigentError: ``FORBIDDEN`` for any other target, as
+            :meth:`require_role_lineage_limits` decides.
+        """
+        try:
+            self.require_role_lineage_limits(source_session_id, "Messaging other sessions")
+        except RoleSideChatRefused as refused:
+            if refused.role_session_id is None or normalize_uuid(
+                refused.role_session_id
+            ) != normalize_uuid(target_session_id):
+                raise
 
     def check_identity_start(
         self,
