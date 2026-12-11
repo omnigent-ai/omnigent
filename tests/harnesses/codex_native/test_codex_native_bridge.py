@@ -24,6 +24,7 @@ from omnigent.harnesses.codex_native.bridge import (
     codex_home_for_bridge_dir,
     codex_mcp_config_overrides,
     codex_terminal_interactive,
+    fail_pending_mcp_startup,
     mcp_startup_waiting_detail,
     pending_mcp_servers,
     prepare_bridge_dir,
@@ -54,6 +55,7 @@ from omnigent.harnesses.codex_native.bridge import (
     write_policy_hook_config,
 )
 from omnigent.process_logging import data_dir
+from tests._helpers.native_bridge import write_dead_owner_marker
 
 
 def test_codex_terminal_interactive_requires_thread_and_enabled_composer(
@@ -98,12 +100,28 @@ def test_codex_mcp_config_overrides_isolate_the_bridge_relay(tmp_path: Path) -> 
     assert json.loads(raw)[:4] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.codex_native.mcp_bridge",
         "serve-mcp",
     ]
     env_prefix = "mcp_servers.omnigent.env.OMNIGENT_DATA_DIR="
     raw_data_dir = next(o[len(env_prefix) :] for o in overrides if o.startswith(env_prefix))
     assert json.loads(raw_data_dir) == str(data_dir())
+
+
+def test_codex_gives_omnigent_tools_longer_than_the_runner_waits_for_a_person(
+    tmp_path: Path,
+) -> None:
+    """A tool waiting on a person, such as a workflow question, outlives Codex's 60 s default.
+
+    :param tmp_path: Stands in for the per-session bridge dir.
+    """
+    from omnigent.runner import pending_approvals
+
+    overrides = codex_mcp_config_overrides(tmp_path)
+
+    prefix = "mcp_servers.omnigent.tool_timeout_sec="
+    timeout = next(int(o[len(prefix) :]) for o in overrides if o.startswith(prefix))
+    assert timeout > pending_approvals._DEFAULT_WAIT_SECONDS
 
 
 def test_codex_mcp_config_overrides_pin_a_relative_data_dir_as_absolute(
@@ -1200,6 +1218,29 @@ def test_settle_pending_mcp_startup_drops_only_starting(bridge_dir: Path) -> Non
     assert settle_pending_mcp_startup(bridge_dir) == (servers, False)
 
 
+def test_fail_pending_mcp_startup_marks_only_starting(bridge_dir: Path) -> None:
+    """
+    Failing the round records the reason on ``starting`` entries only.
+
+    Ready and cancelled servers keep their outcome; once nothing is
+    ``starting`` the band has nothing to spin on, so a second call is a no-op.
+    """
+    update_mcp_server_startup(bridge_dir, "safe", "starting")
+    update_mcp_server_startup(bridge_dir, "omnigent", "ready")
+    update_mcp_server_startup(bridge_dir, "storage-console", "cancelled")
+
+    servers, changed = fail_pending_mcp_startup(bridge_dir, "app-server stopped")
+
+    assert changed is True
+    assert servers == {
+        "safe": {"status": "failed", "error": "app-server stopped"},
+        "omnigent": {"status": "ready", "error": None},
+        "storage-console": {"status": "cancelled", "error": None},
+    }
+    assert read_mcp_startup(bridge_dir) == servers
+    assert fail_pending_mcp_startup(bridge_dir, "app-server stopped") == (servers, False)
+
+
 def test_read_mcp_startup_ignores_malformed_entries(bridge_dir: Path) -> None:
     """
     Malformed or unknown-status entries are dropped on read.
@@ -1288,7 +1329,9 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("bridge_owner")
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").splitlines()[0] == str(
+        os.getpid()
+    )
 
 
 def test_prune_orphaned_bridge_dirs_retains_recent_dead_owner_bridge(
@@ -1306,7 +1349,7 @@ def test_prune_orphaned_bridge_dirs_retains_recent_dead_owner_bridge(
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
     owner_marker = dead_dir / "owner.pid"
-    owner_marker.write_text("999999", encoding="utf-8")
+    original_owner = write_dead_owner_marker(owner_marker)
     rollout = (
         dead_dir
         / "codex-home"
@@ -1334,7 +1377,7 @@ def test_prune_orphaned_bridge_dirs_retains_recent_dead_owner_bridge(
     monkeypatch.setattr(codex_native_bridge.os, "walk", _unexpected_walk)
 
     assert codex_native_bridge.prune_orphaned_bridge_dirs() == 0
-    assert owner_marker.read_text(encoding="utf-8") == "999999"
+    assert owner_marker.read_text(encoding="utf-8") == original_owner
     assert rollout.read_text(encoding="utf-8") == '{"type":"session_meta"}\n'
     assert bridge_config.read_text(encoding="utf-8") == "secret"
     assert policy_config.read_text(encoding="utf-8") == "secret"
@@ -1368,7 +1411,7 @@ def test_prune_orphaned_bridge_dirs_removes_expired_bridge(
     unrelated_jsonl = rollout.parent / "metadata.jsonl"
     unrelated_jsonl.write_text('{"recent":true}\n', encoding="utf-8")
     owner_marker = dead_dir / "owner.pid"
-    owner_marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(owner_marker)
     (dead_dir / "bridge.json").write_text("secret", encoding="utf-8")
     expired_at = now - codex_native_bridge._ORPHAN_RETENTION_SECONDS
     for activity_path in (owner_marker, rollout):
@@ -1404,7 +1447,7 @@ def test_prune_orphaned_bridge_dirs_uses_latest_rollout_activity(
     rollout.parent.mkdir(parents=True)
     rollout.write_text('{"type":"session_meta"}\n', encoding="utf-8")
     owner_marker = dead_dir / "owner.pid"
-    owner_marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(owner_marker)
     expired_at = now - codex_native_bridge._ORPHAN_RETENTION_SECONDS - 1
     os.utime(owner_marker, (expired_at, expired_at))
     os.utime(rollout, (now - 60, now - 60))
@@ -1430,7 +1473,7 @@ def test_prune_orphaned_bridge_dirs_retains_bridge_when_rollout_scan_fails(
     sessions_dir = dead_dir / "codex-home" / "sessions"
     sessions_dir.mkdir(parents=True)
     owner_marker = dead_dir / "owner.pid"
-    owner_marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(owner_marker)
     expired_at = now - codex_native_bridge._ORPHAN_RETENTION_SECONDS - 1
     os.utime(owner_marker, (expired_at, expired_at))
 
@@ -1465,7 +1508,7 @@ def test_prune_orphaned_bridge_dirs_keeps_live_and_unmarked_bridges(
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
     dead_marker = dead_dir / "owner.pid"
-    dead_marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(dead_marker)
     os.utime(dead_marker, (expired_at, expired_at))
 
     live_dir = root / "liveowner"

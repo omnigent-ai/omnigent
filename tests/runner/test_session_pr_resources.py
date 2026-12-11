@@ -4,26 +4,34 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
+import omnigent.git_providers.github as github_provider
 from omnigent.runner import create_runner_app, pr_resource
 from omnigent.runner import github_resource as github
 from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
 from omnigent.runner.slow_io import run_slow_io
 from omnigent.workspace_fs import WorkspaceReader
-from tests._helpers.polling import poll_until_async
+from tests._helpers.polling import poll_until, poll_until_async
 from tests.budgets import budget
-from tests.runner.helpers import NullServerClient
+from tests.runner.helpers import NullServerClient, gh_argument_hosts
 
 A = "https://github.com/example/one/pull/42"
 B = "https://github.com/example/two/pull/42"
@@ -64,6 +72,8 @@ def test_explicit_repo_is_used_for_all_pr_reads(
     monkeypatch.setattr(pr_resource, "_git_output", forbidden_git)
     info = github.github_info(tracked, session_id="session", pr_url=B)
     assert info["pr"]["title"] == "Second repository"
+    # Explicit PR reads omit the workspace repo.
+    assert "workspace_repo" not in info
     assert {pr["url"] for pr in info["prs"]} == {A, B}
     assert (
         github.github_changed_files(tracked, session_id="session", pr_url=B)["data"][0]["path"]
@@ -74,7 +84,16 @@ def test_explicit_repo_is_used_for_all_pr_reads(
         == "second-repo-patch"
     )
     assert calls[0][calls[0].index("-R") + 1] == "github.com/example/two"
-    assert calls[1] == ["pr", "view", "42", "-R", "github.com/example/one", "--json", "title"]
+    # The title refresh reads the state in the same call.
+    assert calls[1] == [
+        "pr",
+        "view",
+        "42",
+        "-R",
+        "github.com/example/one",
+        "--json",
+        github._PR_STATUS_FIELDS,
+    ]
     assert calls[2][-1] == "repos/example/two/pulls/42/files?per_page=100"
     assert calls[3][-2:] == ["-R", "github.com/example/two"]
 
@@ -97,7 +116,7 @@ def test_titles_include_unselected_prs_and_are_cached_between_polls(
     }
     assert [call[-1] for call in calls] == [
         github._PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
-        "title",
+        github._PR_STATUS_FIELDS,
     ]
     registry = SessionPrRegistry("session")
     assert {pr.url: pr.title for pr in registry.list()} == {A: "First repository", B: "Second"}
@@ -111,6 +130,49 @@ def test_titles_include_unselected_prs_and_are_cached_between_polls(
     assert {pr["url"]: pr["title"] for pr in info["prs"]}[B] == "Renamed second PR"
     assert {pr.url: pr.title for pr in registry.list()}[B] == "Renamed second PR"
     assert len(calls) == 4
+
+
+def test_a_title_refresh_reports_each_unselected_prs_state(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server stores every listed PR's state; only PRs looked up now carry one."""
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if args[-1] == github._PR_STATUS_FIELDS:
+            return 0, json.dumps({"title": "First", "state": "MERGED", "isDraft": False}), ""
+        return 0, json.dumps({"number": 42, "title": "Second", "state": "OPEN"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    info = github.github_info(tracked, session_id="session", pr_url=B)
+    listed = {pr["url"]: pr for pr in info["prs"]}
+    assert (listed[A]["title"], listed[A]["state"], listed[A]["is_draft"]) == (
+        "First",
+        "MERGED",
+        False,
+    )
+    # The selected PR's state is the full read's, outside its listed entry.
+    assert "state" not in listed[B]
+    # Cached titles are not looked up again, so they carry no state.
+    info = github.github_info(tracked, session_id="session", pr_url=B)
+    assert all("state" not in pr for pr in info["prs"])
+
+
+def test_a_provider_without_status_lookups_reports_titles_alone(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class TitleOnly:
+        def titles_available(self, _root: str) -> bool:
+            return True
+
+        def pr_title(self, _root: str, _reference: object, _deadline: float) -> tuple[str, bool]:
+            return "Title only", False
+
+    monkeypatch.setattr(pr_resource, "_facet", lambda _provider: TitleOnly())
+    registry = SessionPrRegistry("session")
+    rows = pr_resource._session_prs_with_titles(
+        tracked, {}, registry, registry.list(), time.monotonic() + 5
+    )
+    assert [(row["title"], "state" in row) for row in rows] == [("Title only", False)] * 2
 
 
 def test_titles_refresh_after_cache_expiry_and_keep_last_known_on_failure(
@@ -219,7 +281,7 @@ def test_slow_title_lookups_preserve_metadata_and_leave_queued_prs_for_next_poll
 
     def run(argv: list[str], *, timeout: float, **_kwargs: object) -> tuple[int | None, str, str]:
         nonlocal clock
-        if argv[-1] != "title":
+        if argv[-1] != github._PR_STATUS_FIELDS:
             assert github._gh_deadline.get() is None
             assert timeout == github._gh_timeout_seconds()
             return 0, '{"title": "Selected PR"}', ""
@@ -265,7 +327,7 @@ def test_title_retries_do_not_starve_queued_prs_after_backoff_expires(
 
     def run(argv: list[str], *, timeout: float, **_kwargs: object) -> tuple[int | None, str, str]:
         nonlocal clock
-        if argv[-1] != "title":
+        if argv[-1] != github._PR_STATUS_FIELDS:
             return 0, '{"title": "Selected PR"}', ""
         attempted.append(argv[3])
         clock += timeout
@@ -292,9 +354,10 @@ def test_title_retries_do_not_starve_queued_prs_after_backoff_expires(
 
 
 @pytest.mark.parametrize("command_seconds", [0.6, 3])
-def test_title_deadline_is_shared_across_enterprise_auth_and_view(
+def test_title_deadline_is_shared_across_enterprise_token_and_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command_seconds: float
 ) -> None:
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "github.example.org")
     clock = 10.0
     timeouts: list[float] = []
     monkeypatch.setattr(github.time, "monotonic", lambda: clock)
@@ -305,8 +368,7 @@ def test_title_deadline_is_shared_across_enterprise_auth_and_view(
         nonlocal clock
         timeouts.append(timeout)
         clock += command_seconds
-        if argv[1:3] == ["auth", "status"]:
-            return 0, '{"hosts": {"github.example.org": [{"login": "work"}]}}', ""
+        assert argv[1:3] != ["auth", "status"], "a configured host needs no sign-in check"
         if argv[1:3] == ["auth", "token"]:
             return 0, "test-token", ""
         return 0, '{"title": "Enterprise PR"}', ""
@@ -325,7 +387,7 @@ def test_title_deadline_is_shared_across_enterprise_auth_and_view(
         github._gh_timed_out.reset(timeout_token)
         github._gh_deadline.reset(token)
     if command_seconds == 0.6:
-        assert timeouts == pytest.approx([2.0, 1.4, 0.8])
+        assert timeouts == pytest.approx([2.0, 1.4])
         assert result == {"title": "Enterprise PR"}
         assert timed_out is False
     else:
@@ -343,7 +405,7 @@ def test_slow_selected_metadata_does_not_get_extra_title_work(
 
     def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
         nonlocal clock
-        assert args[-1] != "title"
+        assert args[-1] != github._PR_STATUS_FIELDS
         clock += pr_resource._PR_TITLE_REQUEST_SECONDS + 0.1
         return 0, '{"title": "Selected PR"}', ""
 
@@ -367,7 +429,7 @@ def test_title_timeout_at_request_deadline_retries_after_short_backoff(
 
     def run(argv: list[str], *, timeout: float, **_kwargs: object) -> tuple[int | None, str, str]:
         nonlocal clock
-        if argv[-1] != "title":
+        if argv[-1] != github._PR_STATUS_FIELDS:
             clock += 6.5
             return 0, '{"title": "Selected PR"}', ""
         timeouts.append(timeout)
@@ -421,7 +483,7 @@ def test_non_deadline_failures_keep_normal_title_cache(
 
     def run(argv: list[str], **_kwargs: object) -> tuple[int | None, str, str]:
         nonlocal clock, attempted
-        if argv[-1] != "title":
+        if argv[-1] != github._PR_STATUS_FIELDS:
             return 0, '{"title": "Selected PR"}', ""
         attempted += 1
         clock += command_seconds
@@ -557,6 +619,10 @@ def test_commit_ids_must_be_full_lowercase_shas(
         pr_resource.pr_commits(tracked, session_id="session", pr_url=B, head_sha=bad_sha)
     with pytest.raises(ValueError, match="full commit SHA"):
         pr_resource.pr_commit_diff(tracked, session_id="session", pr_url=B, commit_sha=bad_sha)
+    with pytest.raises(ValueError, match="full commit SHA"):
+        pr_resource.pr_compare_diff(
+            tracked, session_id="session", pr_url=B, head_sha="a" * 40, from_sha=bad_sha
+        )
 
 
 async def test_commits_route_pins_head_and_diff_route_reads_one_commit(
@@ -583,6 +649,10 @@ async def test_commits_route_pins_head_and_diff_route_reads_one_commit(
             return 0, json.dumps(pr), ""
         if args[-1] == "repos/example/two/pulls/42/commits?per_page=100":
             return 0, json.dumps(listing), ""
+        if args[-1] == f"repos/example/two/compare/{commit}...{head}":
+            return 0, "compare-patch", ""
+        if "graphql" in args:
+            return 1, "", "no associated PRs here"
         assert args[-1] == f"repos/example/two/commits/{commit}"
         return 0, "commit-patch", ""
 
@@ -617,6 +687,10 @@ async def test_commits_route_pins_head_and_diff_route_reads_one_commit(
             "/v1/sessions/session/resources/github/commit-diff",
             params={"pr_url": B, "commit_sha": "e" * 40},
         )
+        compared = await client.get(
+            "/v1/sessions/session/resources/github/compare-diff",
+            params={"pr_url": B, "head_sha": head, "from_sha": commit},
+        )
 
     assert commits.status_code == 200, commits.text
     assert commits.json() == {
@@ -638,6 +712,8 @@ async def test_commits_route_pins_head_and_diff_route_reads_one_commit(
     assert "pull request changed" in moved.json()["detail"]
     assert patch.status_code == 200, patch.text
     assert patch.json() == {"object": "session.github.pr_diff", "patch": "commit-patch"}
+    assert compared.status_code == 200, compared.text
+    assert compared.json() == {"object": "session.github.pr_diff", "patch": "compare-patch"}
     assert any("Accept: application/vnd.github.diff" in args for args in gh_args)
     assert malformed.status_code == 400
     assert foreign.status_code == 400
@@ -789,6 +865,692 @@ async def test_runner_serves_a_pr_the_server_vouches_for(
     assert SessionPrRegistry("fresh").list() == []
 
 
+def _is_panel_view(args: list[str]) -> bool:
+    """Whether a ``gh`` call is the selected PR's full panel read."""
+    return args[:2] == ["pr", "view"] and "statusCheckRollup" in args[-1]
+
+
+# What GitHub says the host's account may do with a conversation comment, or did there.
+_ACCOUNT_RIGHTS = ("can_react", "can_update", "can_delete", "viewer_did_author")
+
+
+def _comment_rights_gh(views: list[str]) -> Any:
+    """A ``gh`` whose selected PR has one conversation comment the host's account wrote."""
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        url = B if any("example/two" in arg for arg in args) else A
+        comment = {
+            "id": "IC_1",
+            "author": {"login": "amy"},
+            "body": "Looks good",
+            "createdAt": "2026-11-01T00:00:00Z",
+            "url": f"{url}#issuecomment-501",
+            "isMinimized": False,
+        }
+        if _is_panel_view(args):
+            views.append(url)
+            return 0, json.dumps({"number": 42, "url": url, "comments": [comment]}), ""
+        if "graphql" in args:
+            node = {
+                **comment,
+                "viewerCanReact": True,
+                "viewerCanUpdate": True,
+                "viewerCanDelete": True,
+                "viewerDidAuthor": True,
+                "reactionGroups": [
+                    {"content": "HEART", "viewerHasReacted": True, "reactors": {"totalCount": 1}}
+                ],
+            }
+            pull_request = {
+                "comments": {"nodes": [node]},
+                "timelineItems": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},
+            }
+            return 0, json.dumps({"data": {"repository": {"pullRequest": pull_request}}}), ""
+        return 0, json.dumps({"title": "Listed"}), ""
+
+    return gh
+
+
+def _shows_account_rights(info: dict[str, Any]) -> bool:
+    """Whether any of the five account fields reach the caller; IDs and counts always do."""
+    (comment,) = info["pr"]["comments"]
+    assert comment["id"] == "IC_1"
+    assert comment["database_id"] == 501
+    assert [reaction["count"] for reaction in comment["reactions"]] == [1]
+    fields = [name for name in _ACCOUNT_RIGHTS if name in comment]
+    fields += [
+        "viewer_reacted" for reaction in comment["reactions"] if "viewer_reacted" in reaction
+    ]
+    assert fields in ([], [*_ACCOUNT_RIGHTS, "viewer_reacted"]), fields
+    return bool(fields)
+
+
+def test_a_panel_read_hands_out_the_accounts_rights_only_when_asked_whatever_it_cached(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One cached read serves both, so neither reader's ask decides what the other gets."""
+    views: list[str] = []
+    monkeypatch.setattr(github, "_gh", _comment_rights_gh(views))
+    SessionPrRegistry("session").update_titles({A: "Listed", B: "Selected"})
+    read = functools.partial(pr_resource.cached_pr_info, tracked, session_id="session")
+
+    # The owner reads first; a poll that didn't ask answers from that read without them.
+    assert _shows_account_rights(read(pr_url=B, account_rights=True))
+    assert not _shows_account_rights(read(pr_url=B, allow_cached=True))
+    # A read that didn't ask comes first; the owner's poll from it still gets them.
+    assert not _shows_account_rights(read(pr_url=A))
+    assert _shows_account_rights(read(pr_url=A, allow_cached=True, account_rights=True))
+    assert views == [B, A]
+
+
+def test_the_hosts_overview_reads_and_changes_hand_out_the_accounts_rights_only_when_asked(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github, "_gh", _comment_rights_gh([]))
+    reader = WorkspaceReader(Path(tracked))
+    assert not _shows_account_rights(reader.github_info("session", B))
+    assert _shows_account_rights(reader.github_info("session", B, account_rights=True))
+    preference = functools.partial(
+        pr_resource.set_pr_preference, tracked, session_id="session", pr_url=B
+    )
+    assert not _shows_account_rights(preference())
+    assert _shows_account_rights(preference(account_rights=True))
+    assert not _shows_account_rights(
+        pr_resource.update_session_pr(tracked, "session", B, "attach")
+    )
+
+
+@pytest.mark.parametrize("transport", ["runner", "host"])
+@pytest.mark.parametrize("account_rights", [False, True], ids=["older-server", "owner-asks"])
+async def test_the_overview_reaches_its_caller_with_the_accounts_rights_only_when_asked(
+    tracked: str, monkeypatch: pytest.MonkeyPatch, transport: str, account_rights: bool
+) -> None:
+    monkeypatch.setattr(github, "_gh", _comment_rights_gh([]))
+    params: dict[str, Any] = {"pr_url": B}
+    if transport == "runner":
+        if account_rights:
+            params["account_rights"] = "true"
+        app = create_runner_app(runner_workspace=Path(tracked), server_client=NullServerClient())  # type: ignore[arg-type]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            response = await client.get("/v1/sessions/session/resources/github", params=params)
+        assert response.status_code == 200, response.text
+        info = response.json()
+    else:
+        from omnigent.host.connect import HostProcess
+
+        if account_rights:
+            params["account_rights"] = True
+        info = HostProcess._dispatch_fs_op(
+            WorkspaceReader(Path(tracked)), "github_info", "session", params
+        )
+    assert _shows_account_rights(info) is account_rights
+
+
+def test_panel_polls_share_a_recent_read_and_refresh_an_older_one_in_the_background(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    views: list[int] = []
+    second_read_may_finish = threading.Event()
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if _is_panel_view(args):
+            views.append(len(views) + 1)
+            if len(views) == 2:
+                second_read_may_finish.wait(budget(5))
+            body = f"Read {len(views)}"
+            return 0, json.dumps({"number": 42, "title": "Selected", "body": body}), ""
+        return 0, json.dumps({"title": "Listed"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    SessionPrRegistry("session").update_titles({A: "Listed", B: "Selected"})
+    poll = functools.partial(
+        pr_resource.cached_pr_info, tracked, session_id="session", pr_url=B, allow_cached=True
+    )
+    first = poll()
+    assert first["pr"]["body"] == "Read 1"
+    assert "cache_age_s" not in first
+    again = poll()
+    assert again["pr"]["body"] == "Read 1"
+    assert again["cache_age_s"] >= 0
+    assert views == [1]
+
+    monkeypatch.setattr(pr_resource, "_PANEL_READ_FRESH_SECONDS", 0.0)
+    # Older results answer at once while one background read replaces them.
+    assert poll()["pr"]["body"] == "Read 1"
+    poll_until(lambda: views == [1, 2], timeout_s=budget(5), interval_s=0.01)
+    assert poll()["pr"]["body"] == "Read 1"
+    assert views == [1, 2]
+    second_read_may_finish.set()
+    poll_until(lambda: poll()["pr"]["body"] != "Read 1", timeout_s=budget(5), interval_s=0.01)
+
+    # An expired result is never served: the request waits for the newest read.
+    monkeypatch.setattr(pr_resource, "_PANEL_READ_STALE_SECONDS", 0.0)
+    assert poll()["pr"]["body"] == f"Read {len(views)}"
+
+
+def _count_polls_waiting_on_reads(monkeypatch: pytest.MonkeyPatch) -> threading.Semaphore:
+    """Release the returned semaphore each time a request waits for, or takes, a shared read."""
+    waiting = threading.Semaphore(0)
+    served = pr_resource._served
+
+    def counting(read: object, requested_at: float) -> dict[str, object]:
+        waiting.release()
+        return served(read, requested_at)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pr_resource, "_served", counting)
+    return waiting
+
+
+def test_concurrent_identical_panel_reads_share_one_forge_read(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    views: list[list[str]] = []
+    read_started = threading.Event()
+    read_may_finish = threading.Event()
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if _is_panel_view(args):
+            views.append(args)
+            read_started.set()
+            read_may_finish.wait(budget(5))
+        return 0, json.dumps({"number": 42, "title": "Shared"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    waiting = _count_polls_waiting_on_reads(monkeypatch)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        reads = [
+            pool.submit(
+                pr_resource.cached_pr_info,
+                tracked,
+                session_id="session",
+                pr_url=B,
+                allow_cached=True,
+            )
+            for _ in range(3)
+        ]
+        assert read_started.wait(budget(5))
+        # The other two requests are waiting on the running read before it may finish.
+        assert all(waiting.acquire(timeout=budget(5)) for _ in range(2))
+        read_may_finish.set()
+        payloads = [read.result(timeout=budget(5)) for read in reads]
+    assert [payload["pr"]["title"] for payload in payloads] == ["Shared"] * 3
+    assert len(views) == 1
+
+
+def test_a_failed_shared_read_reaches_every_waiting_poll_and_the_next_poll_retries(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads_started: list[dict[str, object]] = []
+    first_read_started = threading.Event()
+    first_read_may_fail = threading.Event()
+    read_pr_info = pr_resource.pr_info
+
+    def first_read_fails(root: str, **kwargs: Any) -> dict[str, Any]:
+        reads_started.append(kwargs)
+        if len(reads_started) == 1:
+            first_read_started.set()
+            first_read_may_fail.wait(budget(5))
+            raise ValueError("PR tracking is busy; try again.")
+        return read_pr_info(root, **kwargs)
+
+    monkeypatch.setattr(github, "_gh", _forge({"value": "OPEN"}))
+    monkeypatch.setattr(pr_resource, "pr_info", first_read_fails)
+    waiting = _count_polls_waiting_on_reads(monkeypatch)
+    poll = functools.partial(
+        pr_resource.cached_pr_info, tracked, session_id="session", pr_url=B, allow_cached=True
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        polls = [pool.submit(poll) for _ in range(2)]
+        assert first_read_started.wait(budget(5))
+        assert waiting.acquire(timeout=budget(5))
+        first_read_may_fail.set()
+        for result in polls:
+            with pytest.raises(ValueError, match="busy"):
+                result.result(timeout=budget(5))
+    assert poll()["pr"]["state"] == "OPEN"
+    assert len(reads_started) == 2
+
+
+def test_panel_writes_and_new_tracked_prs_make_the_next_poll_read_again(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    views: list[list[str]] = []
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if _is_panel_view(args):
+            views.append(args)
+        return 0, json.dumps({"number": 42, "title": "Tracked"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    SessionPrRegistry("session").update_titles({A: "Tracked", B: "Tracked"})
+    poll = functools.partial(
+        pr_resource.cached_pr_info, tracked, session_id="session", pr_url=B, allow_cached=True
+    )
+    poll()
+    poll()
+    assert len(views) == 1
+    # A failed write may still have changed the PR.
+    with suppress(ValueError, KeyError):
+        pr_resource.create_pr_comment(tracked, session_id="session", pr_url=B, body="Done")
+    poll()
+    assert len(views) == 2
+    SessionPrRegistry("session").record(
+        [PullRequestRef.from_url("https://github.com/example/three/pull/7")],
+        relationship="worked_on",
+        source="test",
+    )
+    assert len(poll()["prs"]) == 3
+    assert len(views) == 3
+
+
+def test_a_poll_after_a_panel_write_does_not_join_or_keep_a_read_begun_before_it(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    views: list[int] = []
+    first_read_started = threading.Event()
+    first_read_may_finish = threading.Event()
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if _is_panel_view(args):
+            views.append(number := len(views) + 1)
+            if number == 1:
+                first_read_started.set()
+                first_read_may_finish.wait(budget(5))
+            body = f"Read {number}"
+            return 0, json.dumps({"number": 42, "title": "Selected", "body": body}), ""
+        return 0, json.dumps({"title": "Listed"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    SessionPrRegistry("session").update_titles({A: "Listed", B: "Selected"})
+    poll = functools.partial(
+        pr_resource.cached_pr_info, tracked, session_id="session", pr_url=B, allow_cached=True
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        earlier = pool.submit(poll)
+        assert first_read_started.wait(budget(5))
+        # A failed write may still have changed the PR.
+        with suppress(ValueError, KeyError):
+            pr_resource.create_pr_comment(tracked, session_id="session", pr_url=B, body="Done")
+        later = pool.submit(poll)
+        assert later.result(timeout=budget(5))["pr"]["body"] == "Read 2"
+        first_read_may_finish.set()
+        assert earlier.result(timeout=budget(5))["pr"]["body"] == "Read 1"
+    assert poll()["pr"]["body"] == "Read 2"
+
+
+def test_a_failed_registry_check_after_a_read_lets_the_next_poll_read_again(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    views: list[list[str]] = []
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if _is_panel_view(args):
+            views.append(args)
+        return 0, json.dumps({"number": 42, "title": "Selected"}), ""
+
+    def unreadable_registry(*_args: object) -> bool:
+        raise PermissionError("registry unreadable")
+
+    monkeypatch.setattr(github, "_gh", gh)
+    monkeypatch.setattr(pr_resource, "_lists_tracked_prs", unreadable_registry)
+    poll = functools.partial(
+        pr_resource.cached_pr_info, tracked, session_id="session", pr_url=B, allow_cached=True
+    )
+    # Uncached titles make the read write the registry, so the check after it runs.
+    assert poll()["pr"]["title"] == "Selected"
+    assert not [key for key in pr_resource._RUNNING_PANEL_READS if key[0] == tracked]
+    poll()
+    assert len(views) == 2
+
+
+async def test_a_reconnected_runner_reads_the_forge_after_an_edit_it_could_not_see(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host serves panel edits while this runner is offline; reconnecting drops older reads."""
+    from omnigent.runner._entry import _on_tunnel_reconnect
+
+    views: list[list[str]] = []
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if _is_panel_view(args):
+            views.append(args)
+        return 0, json.dumps({"number": 42, "title": "Selected"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    SessionPrRegistry("session").update_titles({A: "Listed", B: "Selected"})
+    poll = functools.partial(
+        pr_resource.cached_pr_info, tracked, session_id="session", pr_url=B, allow_cached=True
+    )
+    poll()
+    poll()
+    assert len(views) == 1
+    # The host served an edit that this process never saw.
+    caught_up: list[bool] = []
+
+    async def catch_up_scan() -> None:
+        caught_up.append(True)
+
+    await _on_tunnel_reconnect(catch_up_scan)()
+    poll()
+    assert len(views) == 2
+    assert caught_up == [True]
+    await _on_tunnel_reconnect(None)()
+
+
+def test_a_read_without_allow_cached_reads_the_forge_even_while_a_poll_runs(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refresh and the other one-shot reads never take an earlier read, finished or running."""
+    views: list[int] = []
+    first_read_started = threading.Event()
+    first_read_may_finish = threading.Event()
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if _is_panel_view(args):
+            views.append(number := len(views) + 1)
+            if number == 1:
+                first_read_started.set()
+                first_read_may_finish.wait(budget(5))
+            body = f"Read {number}"
+            return 0, json.dumps({"number": 42, "title": "Selected", "body": body}), ""
+        return 0, json.dumps({"title": "Listed"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    SessionPrRegistry("session").update_titles({A: "Listed", B: "Selected"})
+    read = functools.partial(pr_resource.cached_pr_info, tracked, session_id="session", pr_url=B)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        poll = pool.submit(read, allow_cached=True)
+        assert first_read_started.wait(budget(5))
+        fresh = read()
+        first_read_may_finish.set()
+        assert poll.result(timeout=budget(5))["pr"]["body"] == "Read 1"
+    assert fresh["pr"]["body"] == "Read 2"
+    assert "cache_age_s" not in fresh
+    assert read()["pr"]["body"] == "Read 3"
+
+
+def test_a_poll_after_a_pr_is_tracked_does_not_take_an_earlier_read(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A poll that starts after the agent links a PR lists it, and so do the polls after it."""
+    monkeypatch.setattr(github, "_gh", _forge({"value": "OPEN"}))
+    listed = threading.Event()
+    release = threading.Event()
+    list_prs = pr_resource._session_prs_with_titles
+
+    def held_first_listing(*args: Any, **kwargs: Any) -> Any:
+        if not listed.is_set():
+            listed.set()
+            release.wait(budget(5))
+        return list_prs(*args, **kwargs)
+
+    monkeypatch.setattr(pr_resource, "_session_prs_with_titles", held_first_listing)
+    poll = functools.partial(
+        pr_resource.cached_pr_info, tracked, session_id="session", pr_url=B, allow_cached=True
+    )
+    linked = "https://github.com/example/three/pull/7"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        earlier = pool.submit(poll)
+        assert listed.wait(budget(5))
+        SessionPrRegistry("session").record(
+            [PullRequestRef.from_url(linked)], relationship="created", source="test"
+        )
+        later = poll()
+        release.set()
+        assert {pr["url"] for pr in earlier.result(timeout=budget(5))["prs"]} == {A, B}
+    assert linked in {pr["url"] for pr in later["prs"]}
+    assert linked in {pr["url"] for pr in poll()["prs"]}
+
+
+def _forge(state: dict[str, str]) -> object:
+    """A ``gh`` stub whose PR views report ``state["value"]``, as the forge holds it now."""
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        return 0, json.dumps({"number": 42, "title": "Selected", "state": state["value"]}), ""
+
+    return gh
+
+
+async def test_a_panel_merge_shows_on_the_next_panel_read(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The panel refetches after its own merge; that read must show the merge."""
+    forge = {"value": "OPEN"}
+    monkeypatch.setattr(github, "_gh", _forge(forge))
+    monkeypatch.setattr(github, "_run_pr_merge", lambda *_a, **_kw: forge.update(value="MERGED"))
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    path = "/v1/sessions/session/resources/github"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        before = await client.get(path, params={"pr_url": B})
+        merged = await client.post(
+            f"{path}/merge",
+            json={"pr_url": B, "merge_method": "squash", "expected_head": "a" * 40},
+        )
+        after = await client.get(path, params={"pr_url": B})
+    assert before.json()["pr"]["state"] == "OPEN"
+    assert merged.status_code == 200, merged.text
+    assert after.json()["pr"]["state"] == "MERGED"
+
+
+async def test_a_panel_merge_answers_and_shows_when_its_write_cannot_be_recorded(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write that can't leave its cross-process record still succeeds, and polls still see it."""
+    forge = {"value": "OPEN"}
+    monkeypatch.setattr(github, "_gh", _forge(forge))
+    monkeypatch.setattr(github, "_run_pr_merge", lambda *_a, **_kw: forge.update(value="MERGED"))
+    # A directory where the write record would go makes recording it fail.
+    SessionPrRegistry("session").path.with_suffix(".panel-writes").mkdir(parents=True)
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    path = "/v1/sessions/session/resources/github"
+    poll = {"pr_url": B, "allow_cached": "true"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        before = [await client.get(path, params=poll) for _ in range(2)]
+        merged = await client.post(
+            f"{path}/merge",
+            json={"pr_url": B, "merge_method": "squash", "expected_head": "a" * 40},
+        )
+        after = await client.get(path, params=poll)
+    assert [response.json()["pr"]["state"] for response in before] == ["OPEN", "OPEN"]
+    assert merged.status_code == 200, merged.text
+    assert after.json()["pr"]["state"] == "MERGED"
+
+
+_PANEL_COMMENT_IN_ANOTHER_PROCESS = """
+import sys
+from omnigent.runner import github_resource, pr_resource
+github_resource._gh = lambda *_args, **_kwargs: (0, "{}", "")
+try:
+    pr_resource.create_pr_comment(sys.argv[1], session_id="session", pr_url=sys.argv[2], body="Hi")
+except Exception:
+    pass  # A failed write may still have changed the PR.
+"""
+
+
+async def test_a_poll_reads_the_forge_after_another_process_writes_through_the_panel(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host serves panel edits while the runner is offline, in its own process."""
+    from omnigent.runner._entry import _on_tunnel_reconnect
+
+    views: list[list[str]] = []
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if _is_panel_view(args):
+            views.append(args)
+        return 0, json.dumps({"number": 42, "title": "Selected"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    SessionPrRegistry("session").update_titles({A: "Listed", B: "Selected"})
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    path = "/v1/sessions/session/resources/github"
+    poll = {"pr_url": B, "allow_cached": "true"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        await client.get(path, params=poll)
+        other_process = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", _PANEL_COMMENT_IN_ANOTHER_PROCESS, tracked, B],
+            cwd=Path(__file__).resolve().parents[2],
+            capture_output=True,
+            text=True,
+            timeout=budget(60),
+        )
+        reads_before = len(views)
+        # The runner was offline while the host served the edit, so it reconnects first.
+        await _on_tunnel_reconnect(None)()
+        after = await client.get(path, params=poll)
+    assert other_process.returncode == 0, other_process.stderr
+    assert after.status_code == 200, after.text
+    assert len(views) == reads_before + 1
+
+
+async def test_panel_reads_answer_for_their_own_session_and_selected_pr(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sessions sharing a workspace, and PRs within one session, never answer for each other."""
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        repository = args[args.index("-R") + 1] if "-R" in args else "workspace"
+        return 0, json.dumps({"number": 42, "title": repository.rsplit("/", 1)[-1]}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    other = "https://github.com/example/three/pull/42"
+    SessionPrRegistry("other").record(
+        [PullRequestRef.from_url(other)], relationship="created", source="test"
+    )
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        reads = [
+            await client.get(f"/v1/sessions/{session}/resources/github", params={"pr_url": url})
+            for session, url in [("session", A), ("session", B), ("other", other), ("session", A)]
+        ]
+    assert [read.status_code for read in reads] == [200] * 4
+    assert [read.json()["pr"]["title"] for read in reads] == ["one", "two", "three", "one"]
+    assert {pr["url"] for pr in reads[2].json()["prs"]} == {other}
+    assert {pr["url"] for pr in reads[3].json()["prs"]} == {A, B}
+
+
+async def test_a_panel_read_shows_a_forge_change_made_before_it(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refresh, the turn-end refetch and focus refetches are one-shot reads of the forge.
+
+    A PR merged outside the app before such a read must show as merged in it: a
+    merged PR stops the panel's poll, so no later poll would correct an older answer.
+    """
+    forge = {"value": "OPEN"}
+    monkeypatch.setattr(github, "_gh", _forge(forge))
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    path = "/v1/sessions/session/resources/github"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        before = await client.get(path, params={"pr_url": B})
+        forge["value"] = "MERGED"
+        refreshed = await client.get(path, params={"pr_url": B})
+    assert before.json()["pr"]["state"] == "OPEN"
+    assert refreshed.json()["pr"]["state"] == "MERGED"
+
+
+def test_a_read_after_a_pr_is_tracked_lists_it_while_an_earlier_read_runs(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that starts after the agent links a PR lists it, even if an older read is busy."""
+    monkeypatch.setattr(github, "_gh", _forge({"value": "OPEN"}))
+    listed = threading.Event()
+    release = threading.Event()
+    list_prs = pr_resource._session_prs_with_titles
+
+    def held_first_listing(*args: Any, **kwargs: Any) -> Any:
+        if not listed.is_set():
+            listed.set()
+            release.wait(budget(5))
+        return list_prs(*args, **kwargs)
+
+    monkeypatch.setattr(pr_resource, "_session_prs_with_titles", held_first_listing)
+    reader = WorkspaceReader(Path(tracked))
+    linked = "https://github.com/example/three/pull/7"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        earlier = pool.submit(reader.github_info, session_id="session", pr_url=B)
+        assert listed.wait(budget(5))
+        SessionPrRegistry("session").record(
+            [PullRequestRef.from_url(linked)], relationship="created", source="test"
+        )
+        later = pool.submit(reader.github_info, session_id="session", pr_url=B)
+        release.set()
+        assert {pr["url"] for pr in earlier.result(timeout=budget(5))["prs"]} == {A, B}
+        assert linked in {pr["url"] for pr in later.result(timeout=budget(5))["prs"]}
+
+
+async def test_a_poll_after_the_agent_links_a_pr_shows_it_not_an_earlier_setup_state(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A poll may answer with an earlier setup state, but never after the session tracks a PR."""
+    monkeypatch.setattr(github, "_git", lambda *_a, **_kw: (128, "", "not a git repository"))
+    monkeypatch.setattr(github, "_gh", _forge({"value": "OPEN"}))
+    app = create_runner_app(
+        runner_workspace=Path(tracked),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    path = "/v1/sessions/untracked/resources/github"
+    poll = {"allow_cached": "true"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        before = [await client.get(path, params=poll) for _ in range(2)]
+        SessionPrRegistry("untracked").record(
+            [PullRequestRef.from_url(A)], relationship="created", source="test"
+        )
+        linked = await client.get(path, params=poll)
+    assert [response.json()["reason"] for response in before] == ["not_a_git_repo"] * 2
+    assert linked.status_code == 200, linked.text
+    assert linked.json()["selected_pr_url"] == A
+    assert linked.json()["pr"]["state"] == "OPEN"
+
+
+def test_host_pr_reads_without_the_poll_flag_reflect_the_forge_now(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host serves an offline runner's panel; its one-shot reads stay fresh after a poll."""
+    from omnigent.host.connect import HostProcess
+
+    forge = {"value": "OPEN"}
+    monkeypatch.setattr(github, "_gh", _forge(forge))
+    reader = WorkspaceReader(Path(tracked))
+    polled = HostProcess._dispatch_fs_op(
+        reader, "github_info", "session", {"pr_url": B, "allow_cached": True}
+    )
+    forge["value"] = "MERGED"
+    fresh = HostProcess._dispatch_fs_op(reader, "github_info", "session", {"pr_url": B})
+    assert polled["pr"]["state"] == "OPEN"  # type: ignore[index]
+    assert fresh["pr"]["state"] == "MERGED"  # type: ignore[index]
+
+
 async def test_pr_panel_reads_answer_while_changed_file_listings_hold_the_slow_pool(
     tracked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -921,12 +1683,119 @@ def test_manual_attach_and_exclusion(tracked: str, monkeypatch: pytest.MonkeyPat
     assert url not in {entry.url for entry in SessionPrRegistry("session").list()}
 
 
+def test_an_association_attach_makes_only_the_access_check(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check's one read also carries the title and state, which the reply and cache keep."""
+    url = B.replace("42", "99")
+    calls: list[list[str]] = []
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        calls.append(args)
+        answer = {"number": 99, "url": url, "title": " Faster links ", "state": "OPEN"}
+        return 0, json.dumps(answer), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    reply = pr_resource.update_session_pr(tracked, "session", url, "attach", reply="association")
+    assert calls == [
+        [
+            "pr",
+            "view",
+            "99",
+            "-R",
+            "github.com/example/two",
+            "--json",
+            "number,url,title,state,isDraft",
+        ]
+    ]
+    assert reply["reply"] == "association"
+    assert reply["selected_pr_url"] == url
+    assert "pr" not in reply
+    listed = {entry["url"]: entry for entry in reply["prs"]}
+    assert set(listed) == {A, B, url}
+    assert (listed[url]["title"], listed[url]["state"], listed[url]["is_draft"]) == (
+        "Faster links",
+        "OPEN",
+        False,
+    )
+    # The panel's next read takes the title from the cache rather than asking gh again.
+    cached = {entry.url: entry for entry in SessionPrRegistry("session").list()}[url]
+    assert cached.title == "Faster links"
+    assert cached.title_checked_at > 0
+
+
+def test_an_association_attach_still_refuses_a_pr_the_host_cannot_read(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = B.replace("42", "99")
+    monkeypatch.setattr(github, "_gh", lambda *_args, **_kwargs: (1, "", "Not Found"))
+    with pytest.raises(ValueError, match="Cannot access this pull request"):
+        pr_resource.update_session_pr(tracked, "session", url, "attach", reply="association")
+    assert url not in {entry.url for entry in SessionPrRegistry("session").list()}
+
+
+def test_an_association_remove_never_calls_the_provider(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        github, "_gh", lambda *args, **_kwargs: pytest.fail(f"unexpected gh call {args}")
+    )
+    monkeypatch.setattr(github, "_git", lambda *args, **_kwargs: pytest.fail("unexpected git"))
+    reply = pr_resource.update_session_pr(tracked, "session", A, "remove", reply="association")
+    assert reply["reply"] == "association"
+    assert "selected_pr_url" not in reply
+    assert [entry["url"] for entry in reply["prs"]] == [B]
+    assert [entry.url for entry in SessionPrRegistry("session").list()] == [B]
+
+
+def test_an_unknown_reply_reads_the_whole_panel(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the one known value narrows the answer, so a typo can't skip a read silently."""
+    reads: list[str | None] = []
+    monkeypatch.setattr(
+        pr_resource,
+        "pr_info",
+        lambda _root, *, session_id=None, pr_url=None: reads.append(pr_url) or {"prs": []},
+    )
+    pr_resource.update_session_pr(tracked, "session", A, "remove", reply="associations")
+    assert reads == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["association", None])
+async def test_the_runner_route_passes_the_reply_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str | None
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    received: list[str | None] = []
+
+    def update(_root: str, *, session_id: str, url: str, action: str, reply: str | None):
+        received.append(reply)
+        return {"prs": [], "session": session_id, "url": url, "action": action}
+
+    monkeypatch.setattr(pr_resource, "update_session_pr", update)
+    app = create_runner_app(
+        runner_workspace=tmp_path,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        response = await client.post(
+            "/v1/sessions/session/resources/github/prs",
+            json={"url": A, "action": "remove", **({"reply": reply} if reply else {})},
+        )
+    assert response.status_code == 200, response.text
+    assert received == [reply]
+
+
 def test_default_selection_matches_metadata_and_all_pages(
     tracked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
         if args[:2] == ["pr", "view"]:
-            if args[-1] == "title":
+            if args[-1] == github._PR_STATUS_FIELDS:
                 assert args[args.index("-R") + 1] == "github.com/example/two"
                 return 0, json.dumps({"title": "Second repository"}), ""
             assert args[args.index("-R") + 1] == "github.com/example/one"
@@ -949,9 +1818,10 @@ def test_default_selection_matches_metadata_and_all_pages(
     ] == ["a.py", "b.py"]
 
 
-def test_enterprise_without_auth_retains_selection(
+def test_an_enterprise_host_never_set_up_retains_selection_without_gh(
     tracked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "dummy-enterprise-token")
     url = A.replace("github.com", "github.example.org")
     SessionPrRegistry("session").record(
         [PullRequestRef.from_url(url)], relationship="created", source="test"
@@ -959,6 +1829,7 @@ def test_enterprise_without_auth_retains_selection(
     monkeypatch.setattr(github, "_list_accounts", lambda _: (True, []))
 
     def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        assert "github.example.org" not in gh_argument_hosts(args), args
         assert args[args.index("-R") + 1] in {
             "github.com/example/one",
             "github.com/example/two",
@@ -973,3 +1844,110 @@ def test_enterprise_without_auth_retains_selection(
     assert info["selected_account"] is None
     assert info["pr"] is None
     assert len(info["prs"]) == 3
+
+
+@pytest.mark.parametrize("setting", ["GH_HOST", "OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS"])
+@pytest.mark.parametrize(
+    "json_supported", [True, False], ids=["listing_omits_host", "gh_without_json"]
+)
+def test_a_set_up_enterprise_host_missing_from_gh_listing_can_attach_and_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, json_supported: bool, setting: str
+) -> None:
+    """The user named the host, so it's read without asking gh about it first."""
+    monkeypatch.setenv(setting, "github.example.org")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(github.shutil, "which", lambda _: "/bin/gh")
+    monkeypatch.setattr(github._config, "github_account_preference", lambda _: None)
+    url = A.replace("github.com", "github.example.org")
+    listed = {"hosts": {"github.com": [{"login": "octocat", "active": True, "state": "success"}]}}
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        if args[:4] == ["auth", "status", "--json", "hosts"]:
+            if json_supported:
+                return 0, json.dumps(listed), ""
+            return 1, "", "unknown flag: --json"
+        if args == ["auth", "status"]:
+            return 0, "Logged in to github.com account octocat", ""
+        assert args[:3] != ["auth", "status", "-h"], args
+        if args[:2] == ["pr", "view"]:
+            assert args[args.index("-R") + 1] == "github.example.org/example/one"
+            return 0, json.dumps({"number": 42, "url": url, "title": "Enterprise PR"}), ""
+        assert args[:3] == ["api", "--hostname", "github.example.org"], args
+        if "graphql" in args:
+            return 1, "", "not needed"
+        return 0, json.dumps([[{"filename": "enterprise.py", "status": "added"}]]), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    info = github.update_session_pr(str(tmp_path), "session", url, "attach")
+    assert info["selected_pr_url"] == url
+    assert info["authenticated"] is True
+    assert info["pr"]["title"] == "Enterprise PR"
+    files = github.github_changed_files(str(tmp_path), session_id="session", pr_url=url)
+    assert [entry["path"] for entry in files["data"]] == ["enterprise.py"]
+
+
+# A gh that logs each call and the names of the token variables it saw, never their values.
+# Its ``auth status -h`` accepts any host, as a gh signed in through an environment token does.
+_LOGGING_GH = """#!/bin/sh
+printf '%s' "$*" >> "$GH_CALL_LOG"
+for name in GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN; do
+  eval "value=\\${$name:-}"
+  [ -n "$value" ] && printf ' [%s]' "$name" >> "$GH_CALL_LOG"
+done
+printf '\\n' >> "$GH_CALL_LOG"
+case "$*" in
+  "auth status --json hosts") echo '{"hosts": {}}' ;;
+  "auth status"*) exit 0 ;;
+  *) echo '{}' ;;
+esac
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake gh is a shell script")
+@pytest.mark.parametrize(
+    ("host", "gh_host"), [("pr-host.example", None), ("ghe.example", "ghe.example")]
+)
+def test_a_linked_pr_reaches_gh_only_on_a_host_the_user_set_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str, gh_host: str | None
+) -> None:
+    """Through real processes: with only an enterprise token, a linked PR on an unknown host
+    makes no gh call; on GH_HOST it's read as before."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(_LOGGING_GH, encoding="utf-8")
+    fake_gh.chmod(0o755)
+    call_log = tmp_path / "gh-calls.log"
+    call_log.touch()
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_REPO", "GH_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", raising=False)
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "dummy-enterprise-token")
+    if gh_host:
+        monkeypatch.setenv("GH_HOST", gh_host)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GH_CALL_LOG", str(call_log))
+    (tmp_path / "gh-config").mkdir()
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(github_provider, "_hosts_cache", None)
+    monkeypatch.setattr(github, "_in_sandbox", lambda: False)
+    monkeypatch.setattr(github._config, "github_account_preference", lambda _: None)
+    url = f"https://{host}/example/one/pull/7"
+    # The way an agent's gh output links a PR.
+    SessionPrRegistry("session").record(
+        [PullRequestRef.from_url(url)], relationship="worked_on", source="test"
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    info = github.github_info(str(workspace), session_id="session", pr_url=url)
+
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert info["selected_pr_url"] == url
+    if gh_host is None:
+        assert calls == []
+        assert info["authenticated"] is False
+    else:
+        assert any(call.startswith(f"pr view 7 -R {host}/example/one ") for call in calls)
+        assert not [call for call in calls if call.startswith("auth status -h")]

@@ -17,14 +17,15 @@ import base64
 import binascii
 import contextlib
 import logging
+import math
 import os
 import random
 import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from typing import TypeAlias, TypedDict
+from dataclasses import dataclass, replace
+from typing import TypeAlias, TypedDict, cast
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from starlette.types import ASGIApp, Message, Scope
@@ -74,6 +75,7 @@ from omnigent.runtime.websocket_metrics import (
     record_websocket_disconnected,
     websocket_close_code,
     websocket_close_reason,
+    websocket_rate_limit_hint,
 )
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -82,6 +84,7 @@ from omnigent.util.tunnel_limits import (
     RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    tunnel_auth_retry_delay_s,
 )
 
 _logger = logging.getLogger(__name__)
@@ -110,7 +113,8 @@ _FATAL_SERVER_CLOSE_CODES = {4001, 4002, 4004, 4500}
 # Both 401 and 403 are treated as refreshable: the server may return 403
 # (not 401) when a previously-valid token expires while the machine is
 # offline or sleeping. A fresh token from the factory is obtained and the
-# connection is retried with normal backoff. After
+# connection is retried with normal backoff (a connected runner's later retries
+# wait the slower auth backoff, tunnel_auth_retry_delay_s). After
 # _HTTP_AUTH_REJECTION_FATAL_ATTEMPTS consecutive rejections a runner that
 # never upgraded gives up — a genuinely-forbidden runner must not
 # busy-reconnect forever.
@@ -136,6 +140,13 @@ _TUNNEL_RECYCLE_HTTP_STATUSES = {502}
 # while staying far inside the server's 10-20s disconnect grace window.
 _RECYCLE_RECONNECT_MIN_S = 0.5
 _RECYCLE_RECONNECT_MAX_S = 3.0
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute with
+# jitter, waiting at least the server's hint plus up to 20%.
+_RATE_LIMIT_BACKOFF_BASE_S = 1.0
+_RATE_LIMIT_BACKOFF_CAP_S = 60.0
+_RATE_LIMIT_HINT_JITTER = 0.2
+# Longest server hint honored, so a bad header can't park a runner for hours.
+_RATE_LIMIT_MAX_HINT_S = 120.0
 _RUNNER_TUNNEL_CLOSE_TIMEOUT_S = 0.25
 _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
 # In-flight requests can own inference; preserve their existing keepalive tolerance.
@@ -156,6 +167,10 @@ _GRACEFUL_SHUTDOWN_CLOSE_TIMEOUT_S = 5.0
 # end-of-stream sentinel is enqueued. A task still running past this is
 # cancelled — a stuck stream must not wedge shutdown forever.
 _GRACEFUL_SHUTDOWN_DRAIN_TIMEOUT_S = 5.0
+# Leave time for credential retries before a proxy's 24-hour hard close.
+_DEFAULT_TUNNEL_RENEWAL_S = 23 * 3600.0 + 50 * 60.0
+_TUNNEL_RENEWAL_RETRY_S = 60.0
+_TUNNEL_RENEWAL_REASON = "scheduled tunnel renewal"
 RUNNER_TUNNEL_REJECTION_PREFIX = "runner tunnel rejected by server "
 # Raised instead of the rejection above when the runner had no credential
 # to send, so the message names the local cause rather than the server.
@@ -211,6 +226,34 @@ _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 # for credentials is not reported as hung.
 _SIGN_IN_PENDING_WAIT_S = RUNNER_SIGN_IN_PENDING_WAIT_S
 _SIGN_IN_PENDING_POLL_INTERVAL_S = 2.0
+
+
+def _tunnel_renewal_interval_s() -> float | None:
+    """Read the connection age limit; zero disables proactive renewal."""
+    raw = os.environ.get("OMNIGENT_RUNNER_TUNNEL_RENEWAL_S")
+    if raw is None:
+        return _DEFAULT_TUNNEL_RENEWAL_S
+    try:
+        value = float(raw)
+        if math.isfinite(value) and value >= 0:
+            return value or None
+    except ValueError:
+        pass
+    _logger.warning(
+        "Invalid OMNIGENT_RUNNER_TUNNEL_RENEWAL_S; using the default connection age",
+        extra={"session_id": runner_primary_session_id()},
+    )
+    return _DEFAULT_TUNNEL_RENEWAL_S
+
+
+def _tunnel_renewal_delay_s(interval_s: float) -> float:
+    """Pick this connection's renewal age; jitter only shortens the interval.
+
+    Subtracts up to the smaller of five minutes or 1% so a fleet started
+    together does not renew in lockstep.
+    """
+    jitter_s = min(300.0, interval_s * 0.01)
+    return random.uniform(interval_s - jitter_s, interval_s)
 
 
 async def dispatch_via_asgi(
@@ -431,6 +474,10 @@ async def serve_tunnel(
         otherwise never returns during normal operation.
     """
     delay_s = _INITIAL_RECONNECT_DELAY_S
+    # Separate from delay_s: only a healthy connection resets it, not an unrelated failure.
+    rate_limit_delay_s = 0.0
+    renewal_interval_s = _tunnel_renewal_interval_s()
+    auth_prepared = False
     tunnel_url = _tunnel_url(server_url, runner_id)
     # Set on the first accepted WS upgrade. Distinguishes a runner that
     # never authenticated (login redirects turn fatal after a short
@@ -440,7 +487,7 @@ async def serve_tunnel(
     ever_connected = False
     # Consecutive login-page redirects; reset by a successful upgrade.
     login_redirect_streak = 0
-    # Consecutive HTTP 401/403 rejections; reset by a successful upgrade.
+    # HTTP 401/403 rejections; only a successful upgrade resets it. Paces the auth backoff.
     http_auth_rejection_streak = 0
     connected_this_attempt = False
     connect_monotonic: float | None = None
@@ -505,7 +552,9 @@ async def serve_tunnel(
         disconnect_error: BaseException | None = None
         close_details: _CloseDetails | None = None
         try:
-            auth_token = await _refresh_auth_token(auth_token, auth_token_factory)
+            if not auth_prepared:
+                auth_token = await _refresh_auth_token(auth_token, auth_token_factory)
+            auth_prepared = False
             pending = (
                 await _sign_in_pending(auth_token_factory)
                 if not ever_connected and not sign_in_wait_ended
@@ -556,12 +605,55 @@ async def serve_tunnel(
         reconnecting = ever_connected
         retry_reason = "connection closed cleanly"
         recycle = False
+        # Set when this attempt's upgrade was refused with 401/403 after the runner had
+        # connected; a runner that never connected keeps its quick fatal exit.
+        auth_refused = False
         # True only for a server-initiated recycle (close code or 502 status);
         # unlike ``recycle``, the suspend-resume case never sets this, so it
         # keeps the tight ±50% jitter instead of the wide recycle spread.
         server_recycle = False
         attempt += 1
         connection_id = uuid.uuid4().hex
+
+        async def _prepare_renewal(connection_id: str = connection_id) -> bool:
+            nonlocal auth_token, auth_prepared
+            fresh = auth_token
+            failure: str | None = None
+            error_type: str | None = None
+            if auth_token_factory is not None:
+                try:
+                    # Bootstrap factories must resolve a replacement instead of
+                    # returning the initial bearer they retain until rejection.
+                    refresh = getattr(auth_token_factory, "refresh", None)
+                    provider = (
+                        cast("Callable[[], str | None]", refresh)
+                        if callable(refresh)
+                        else auth_token_factory
+                    )
+                    fresh = await asyncio.to_thread(provider)
+                    if not fresh and auth_token is not None:
+                        failure = "credential_unavailable"
+                except Exception as exc:  # noqa: BLE001 — keep a working socket open
+                    failure = "credential_refresh_failed"
+                    error_type = type(exc).__name__
+            if failure is not None:
+                _logger.warning(
+                    "runner tunnel renewal deferred: %s",
+                    failure,
+                    extra=debug_event(
+                        "runner_tunnel_renewal_deferred",
+                        session_id=runner_primary_session_id(),
+                        runner_id=runner_id,
+                        connection_id=connection_id,
+                        reason=failure,
+                        error_type=error_type,
+                    ),
+                )
+                return False
+            auth_token = fresh
+            auth_prepared = True
+            return True
+
         diagnostics = TunnelDiagnostics()
         try:
             activity_kwargs: _TunnelActivityKwargs = {}
@@ -590,13 +682,27 @@ async def serve_tunnel(
                 disconnected_monotonic=disconnected_monotonic,
                 event_dispatcher=event_dispatcher,
                 diagnostics=diagnostics,
+                renewal_interval_s=renewal_interval_s,
+                on_prepare_renewal=_prepare_renewal,
                 **activity_kwargs,
             )
             # A graceful shutdown drains and closes the connection cleanly,
             # then returns here; stop looping instead of reconnecting.
             if shutdown_event is not None and shutdown_event.is_set():
                 return
-            delay_s = _INITIAL_RECONNECT_DELAY_S
+            # Any other clean close keeps the ladder; a healthy connection resets it below.
+            if close_details is not None and close_details.scheduled_renewal:
+                delay_s = _INITIAL_RECONNECT_DELAY_S
+                recycle = True
+                retry_reason = f"{_TUNNEL_RENEWAL_REASON}; reconnecting promptly"
+            elif close_details is not None and close_details.code in _TUNNEL_RECYCLE_CLOSE_CODES:
+                delay_s = _INITIAL_RECONNECT_DELAY_S
+                recycle = True
+                server_recycle = True
+                retry_reason = (
+                    f"server recycled the tunnel (close {close_details.code}); "
+                    "reconnecting promptly"
+                )
         except asyncio.CancelledError as exc:
             disconnect_error = exc
             raise
@@ -666,6 +772,7 @@ async def serve_tunnel(
                             f"{http_auth_rejection_streak} attempts); "
                             f"{_reauth_hint(server_url)}"
                         ) from exc
+                    auth_refused = ever_connected
                     # The rejection proves the server requires auth: drop the cached token
                     # and any recoverable mint decline so the guarded loop-top refresh re-mints.
                     await asyncio.to_thread(_prepare_auth_retry, auth_token_factory)
@@ -676,9 +783,12 @@ async def serve_tunnel(
                         # the upgrade, and the base delay would retry every ~0.5s for
                         # the whole outage.
                         _logger.warning(
-                            "HTTP %d after a successful upgrade; retrying — "
-                            "check VPN/network connectivity",
+                            "HTTP %d after a successful upgrade (%d in a row); sign-in "
+                            "required if it persists: %s, or check VPN/network "
+                            "connectivity. Retrying, backing off to about every 5 minutes",
                             http_status,
+                            http_auth_rejection_streak,
+                            _reauth_hint(server_url),
                             extra={"session_id": runner_primary_session_id()},
                         )
                     else:
@@ -727,12 +837,14 @@ async def serve_tunnel(
             local_shutdown = (
                 shutdown_event is not None and shutdown_event.is_set()
             ) or isinstance(disconnect_error, asyncio.CancelledError)
+            scheduled_renewal = close_details is not None and close_details.scheduled_renewal
             if connected_this_attempt:
                 record_websocket_disconnected(
                     "runner",
                     disconnect_error,
                     local_shutdown=local_shutdown,
                     resumed_from_suspend=woke_from_suspend,
+                    scheduled_renewal=scheduled_renewal,
                 )
             terminal_error = sys.exception()
             if terminal_error is not None or (
@@ -795,11 +907,33 @@ async def serve_tunnel(
             # Reset the backoff so accumulated failures from previous sessions do
             # not delay a reconnect after an abrupt drop (e.g. close 1006).
             delay_s = _INITIAL_RECONNECT_DELAY_S
-        if server_recycle:
+            rate_limit_delay_s = 0.0
+        auth_wait_s = (
+            tunnel_auth_retry_delay_s(http_auth_rejection_streak) if auth_refused else None
+        )
+        rate_limited, hint_s = websocket_rate_limit_hint(disconnect_error)
+        if rate_limited:
+            rate_limit_delay_s = min(
+                max(rate_limit_delay_s * 2, _RATE_LIMIT_BACKOFF_BASE_S),
+                _RATE_LIMIT_BACKOFF_CAP_S,
+            )
+            retry_reason = f"rate limited by the server ({retry_reason})"
+            jittered = rate_limit_delay_s * (1.0 + random.random()) / 2
+            if hint_s is not None:
+                # The hint is a floor: a repeated short hint still backs off.
+                jittered = max(
+                    jittered,
+                    min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                    * (1.0 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                )
+        elif server_recycle:
             # A rollout retires many tunnels within the same short window;
             # spread reconnects uniformly across it instead of the ±50%
             # jitter, which clusters them into a much narrower band.
             jittered = random.uniform(_RECYCLE_RECONNECT_MIN_S, _RECYCLE_RECONNECT_MAX_S)
+        elif auth_wait_s is not None:
+            # Refused credentials: after the prompt refreshed retry, the slower auth backoff.
+            jittered = auth_wait_s
         else:
             jittered = delay_s * (
                 1.0 + random.uniform(-_RECONNECT_JITTER_FRACTION, _RECONNECT_JITTER_FRACTION)
@@ -818,7 +952,7 @@ async def serve_tunnel(
             "runner tunnel disconnected: %s; retrying in %.2fs (jittered from %.2fs)",
             retry_reason,
             jittered,
-            delay_s,
+            max(hint_s or 0.0, rate_limit_delay_s) if rate_limited else delay_s,
             extra=debug_event(
                 "runner_tunnel_disconnected",
                 session_id=runner_primary_session_id(),
@@ -831,6 +965,7 @@ async def serve_tunnel(
                     disconnect_error,
                     local_shutdown=local_shutdown,
                     resumed_from_suspend=resumed_from_suspend,
+                    scheduled_renewal=scheduled_renewal,
                 ),
                 error_type=(
                     type(disconnect_error).__name__ if disconnect_error is not None else None
@@ -843,6 +978,8 @@ async def serve_tunnel(
                 backoff_reset=backoff_reset,
                 delay_s=delay_s,
                 retry_in_s=round(jittered, 3),
+                rate_limited=rate_limited,
+                retry_after_hint_s=hint_s,
                 **diagnostics.snapshot(),
             ),
         )
@@ -852,7 +989,7 @@ async def serve_tunnel(
         # Match the host tunnel (connect.py): escalate the backoff only on
         # non-recycle failures. A routine ingress recycle keeps reconnecting
         # promptly at the base delay instead of doubling toward the cap.
-        if not recycle:
+        if not recycle and not rate_limited:
             delay_s = min(delay_s * 2, _MAX_RECONNECT_DELAY_S)
 
 
@@ -1069,6 +1206,8 @@ async def _serve_tunnel_once(
     disconnected_monotonic: float | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
+    renewal_interval_s: float | None = None,
+    on_prepare_renewal: Callable[[], Awaitable[bool]] | None = None,
 ) -> _CloseDetails:
     """Serve one WebSocket connection until it closes.
 
@@ -1115,6 +1254,10 @@ async def _serve_tunnel_once(
         connection ended, or ``None``. The gap to this connect is the
         outage the server saw.
     :param diagnostics: This attempt's observations, retained for disconnect logging.
+    :param renewal_interval_s: Connection age for proactive renewal; ``None``
+        disables it. Jitter only shortens this interval.
+    :param on_prepare_renewal: Prepare credentials while the old socket works;
+        ``False`` defers renewal without interrupting its traffic.
     :returns: The close details the connection retained once it ended.
     """
     import websockets
@@ -1130,6 +1273,7 @@ async def _serve_tunnel_once(
     # name the workspace or it routes to the account. Both empty for
     # single-workspace hosts / local unauthenticated runs.
     from omnigent.cli_auth import databricks_request_headers
+    from omnigent.telemetry.request_headers import pop_client_user_agent
 
     headers: dict[str, str] = {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
     # Co-locate this runner's tunnel with its host's on one server replica: the
@@ -1141,6 +1285,8 @@ async def _serve_tunnel_once(
     )
     if tunnel_token:
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = tunnel_token
+    # websockets adds its own User-Agent on top of additional_headers; send only ours.
+    user_agent = pop_client_user_agent(headers)
     # Verifying SSL context from a real CA bundle for wss:// — a bare default
     # context loads zero roots on uv / python-build-standalone Pythons (no
     # OpenSSL default cert path). Local runners use ws:// and pass ssl=None.
@@ -1177,6 +1323,7 @@ async def _serve_tunnel_once(
         websockets.connect(
             tunnel_url,
             additional_headers=headers,
+            user_agent_header=user_agent,
             open_timeout=_RUNNER_TUNNEL_OPEN_TIMEOUT_S,
             close_timeout=close_timeout,
             max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
@@ -1195,6 +1342,7 @@ async def _serve_tunnel_once(
             protocol_ping_timeout_s=getattr(ws, "ping_timeout", None),
             protocol_keepalive_source="websockets_connection",
         )
+        connected_at = time.monotonic()
 
         async def send_text(data: str) -> None:
             await diagnostics.send(ws.send, data)
@@ -1275,6 +1423,10 @@ async def _serve_tunnel_once(
         downtime_s = (
             None if disconnected_monotonic is None else time.monotonic() - disconnected_monotonic
         )
+        from omnigent.inner._proc import process_age_ms
+
+        # Spawn-to-connected time of a fresh runner (fork or exec included).
+        first_connect_age_ms = None if reconnect else process_age_ms()
         await _send_hello(
             send_text,
             runner_version,
@@ -1282,6 +1434,7 @@ async def _serve_tunnel_once(
             direct_attach_token=direct_attach_token,
             connection_id=connection_id,
             event_dispatcher=event_dispatcher,
+            process_age_ms=first_connect_age_ms,
         )
         if event_dispatcher is not None:
             event_dispatcher.connected(send_text)
@@ -1301,8 +1454,7 @@ async def _serve_tunnel_once(
                 reconnect=reconnect,
                 attempt=attempt,
                 downtime_s=_round_seconds(downtime_s),
-                # Spawn-to-connected time of a fresh runner (fork or exec included).
-                process_age_ms=None if reconnect else _process_age_ms(),
+                process_age_ms=first_connect_age_ms,
                 pid=os.getpid(),
                 **diagnostics.snapshot(),
             ),
@@ -1334,13 +1486,51 @@ async def _serve_tunnel_once(
             watch_for_resume(_on_resume_from_suspend),
             name=f"runner-suspend-watch:{runner_id}",
         )
+
+        renewal_requested = False
+
+        async def _renew_connection() -> None:
+            nonlocal renewal_requested
+            assert renewal_interval_s is not None and on_prepare_renewal is not None
+            delay = _tunnel_renewal_delay_s(renewal_interval_s)
+            await asyncio.sleep(max(0.0, connected_at + delay - time.monotonic()))
+            while shutdown_event is None or not shutdown_event.is_set():
+                if await on_prepare_renewal():
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        return
+                    _logger.info(
+                        "renewing runner tunnel before its maximum lifetime",
+                        extra=debug_event(
+                            "runner_tunnel_renewal_started",
+                            session_id=runner_primary_session_id(),
+                            runner_id=runner_id,
+                            connection_id=connection_id,
+                            connection_age_s=_round_seconds(time.monotonic() - connected_at),
+                        ),
+                    )
+                    # A transport recycle must not invoke the idle-shutdown hook,
+                    # which finishes session streams and stops reconnecting.
+                    renewal_requested = True
+                    await ws.close(code=1001, reason=_TUNNEL_RENEWAL_REASON)
+                    return
+                await asyncio.sleep(_TUNNEL_RENEWAL_RETRY_S)
+
+        renewal_task = (
+            asyncio.create_task(_renew_connection(), name=f"runner-tunnel-renewal:{runner_id}")
+            if renewal_interval_s is not None and on_prepare_renewal is not None
+            else None
+        )
         try:
             if shutdown_event is None:
                 while True:
                     try:
                         await receive_frame()
                     except ConnectionClosedOK as exc:
-                        if _websocket_close_code(exc) in _TUNNEL_RECYCLE_CLOSE_CODES:
+                        # The server echoes our renewal 1001; it is not a recycle.
+                        if (
+                            not renewal_requested
+                            and _websocket_close_code(exc) in _TUNNEL_RECYCLE_CLOSE_CODES
+                        ):
                             # A server recycle (e.g. 1001) must reach
                             # serve_tunnel's handler for the spread-jitter
                             # reconnect, not end quietly like an ordinary
@@ -1404,7 +1594,10 @@ async def _serve_tunnel_once(
                             # ``ws.recv()`` loop above: ends silently unless
                             # the code is a server recycle (e.g. 1001), which
                             # must reach serve_tunnel's handler instead.
-                            if _websocket_close_code(exc) in _TUNNEL_RECYCLE_CLOSE_CODES:
+                            if (
+                                not renewal_requested
+                                and _websocket_close_code(exc) in _TUNNEL_RECYCLE_CLOSE_CODES
+                            ):
                                 raise
                             break
                 finally:
@@ -1416,6 +1609,10 @@ async def _serve_tunnel_once(
                         await shutdown_wait
         finally:
             diagnostics.freeze()
+            if renewal_task is not None:
+                renewal_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await renewal_task
             if event_dispatcher is not None:
                 event_dispatcher.disconnected()
             if reconnect_task is not None:
@@ -1429,7 +1626,8 @@ async def _serve_tunnel_once(
             await _cancel_ws_channels(ws_channels)
     # Read after the context closed the socket: a clean 1000/1001 close ends
     # the iteration without an exception, and only the connection knows its frames.
-    return _CloseDetails.from_connection(ws)
+    details = _CloseDetails.from_connection(ws)
+    return replace(details, scheduled_renewal=True) if renewal_requested else details
 
 
 async def _graceful_drain(
@@ -1495,6 +1693,7 @@ async def _send_hello(
     direct_attach_token: str | None = None,
     connection_id: str | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    process_age_ms: int | None = None,
 ) -> None:
     """Send the runner's opening hello frame.
 
@@ -1509,6 +1708,8 @@ async def _send_hello(
         travels only alongside *direct_attach_port*.
     :param connection_id: Runner-minted id for this connection attempt,
         echoed on both ends' debug-log rows.
+    :param process_age_ms: This process's age on its first connection, e.g.
+        ``850``; ``None`` on a reconnect.
     :returns: None.
     """
     # Signal host-side telemetry opt-out to the server so it can honour
@@ -1522,7 +1723,7 @@ async def _send_hello(
         pass
 
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
-    from omnigent.host.frames import CAP_MCP_REGISTRY
+    from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, CAP_MCP_REGISTRY, CAP_TCP_EGRESS
     from omnigent.inner.native_attachments import (
         CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
         CAP_FILESYSTEM_ATTACHMENTS,
@@ -1538,7 +1739,9 @@ async def _send_hello(
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
                     CAP_MCP_REGISTRY,
+                    CAP_TCP_EGRESS,
                     CAP_SIDE_CHAT_SETTINGS,
+                    CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
@@ -1546,6 +1749,7 @@ async def _send_hello(
                 direct_attach_port=direct_attach_port,
                 direct_attach_token=direct_attach_token,
                 connection_id=connection_id,
+                process_age_ms=process_age_ms,
                 harnesses=[
                     "claude-native",
                     "claude-sdk",
@@ -1995,12 +2199,14 @@ class _CloseDetails:
     :param reason: The connection's close reason.
     :param rcvd_code: Code of the close frame the peer sent, if any.
     :param sent_code: Code of the close frame this side sent, if any.
+    :param scheduled_renewal: Whether this side closed it for a planned renewal.
     """
 
     code: int | None = None
     reason: str | None = None
     rcvd_code: int | None = None
     sent_code: int | None = None
+    scheduled_renewal: bool = False
 
     @classmethod
     def from_error(cls, exc: BaseException) -> _CloseDetails:
@@ -2033,39 +2239,3 @@ class _CloseDetails:
 def _round_seconds(value: float | None) -> float | None:
     """Round a duration for a debug-log attribute; ``None`` passes through."""
     return None if value is None else round(value, 3)
-
-
-def _process_age_ms() -> int | None:
-    """Milliseconds since this process was created, or ``None`` if unknown.
-
-    On Linux both readings come from the kernel's boot-relative clock, so the
-    age is exact to a clock tick. psutil's creation time there is built on a
-    whole-second boot timestamp, which can be off by up to a second.
-    """
-    linux_age = _linux_process_age_ms()
-    if linux_age is not None:
-        return linux_age
-    import psutil
-
-    try:
-        created_at = psutil.Process().create_time()
-    except psutil.Error:
-        return None
-    return round((time.time() - created_at) * 1000)
-
-
-def _linux_process_age_ms(proc_root: str = "/proc") -> int | None:
-    """Process age from ``/proc/uptime`` and ``/proc/self/stat``; ``None`` off Linux.
-
-    :param proc_root: The procfs mount, e.g. ``"/proc"``; tests point it elsewhere.
-    """
-    try:
-        with open(f"{proc_root}/uptime", encoding="ascii") as uptime_file:
-            uptime_s = float(uptime_file.read().split()[0])
-        with open(f"{proc_root}/self/stat", encoding="ascii") as stat_file:
-            # Field 22 (starttime), counted after the parenthesized command name.
-            start_ticks = int(stat_file.read().rsplit(")", 1)[1].split()[19])
-        ticks_per_s = os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, IndexError):
-        return None
-    return round((uptime_s - start_ticks / ticks_per_s) * 1000)

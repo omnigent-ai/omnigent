@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 
 import anyio
 import pytest
@@ -62,7 +65,7 @@ from omnigent.server.routes.skill_content import create_skill_content_router
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
-from tests.server.helpers import FakeSandboxLauncher
+from tests.server.helpers import FakeSandboxLauncher, wait_for_tunnel_registration
 
 pytestmark = pytest.mark.asyncio
 
@@ -117,16 +120,18 @@ def _make_hello(
     name: str = "test-laptop",
     runners: list[str] | None = None,
     connection_id: str | None = None,
+    version: str = "0.1.0-test",
 ) -> str:
     """Encode a HostHelloFrame for tests.
 
     :param name: Human-readable host name.
     :param runners: Live runner IDs, defaults to empty.
+    :param version: Host software version, e.g. ``"0.24.0"``.
     :returns: JSON-encoded hello frame string.
     """
     return encode_host_frame(
         HostHelloFrame(
-            version="0.1.0-test",
+            version=version,
             frame_protocol_version=1,
             name=name,
             runners=runners or [],
@@ -160,6 +165,7 @@ async def _send_hello_and_wait(
     name: str = "test-laptop",
     runners: list[str] | None = None,
     connection_id: str | None = None,
+    version: str = "0.1.0-test",
 ) -> None:
     """Send hello and wait for registration.
 
@@ -168,14 +174,59 @@ async def _send_hello_and_wait(
     :param host_id: Expected host_id in the registry.
     :param name: Host name for the hello frame.
     :param runners: Live runner IDs for the hello frame.
+    :param version: Host software version for the hello frame.
     """
     await communicator.send_input(
-        {"type": "websocket.receive", "text": _make_hello(name, runners, connection_id)},
+        {
+            "type": "websocket.receive",
+            "text": _make_hello(name, runners, connection_id, version),
+        },
     )
-    await asyncio.wait_for(
-        _wait_registered(registry, host_id),
-        timeout=budget(2.0),
-    )
+    await wait_for_tunnel_registration(communicator, registry, host_id)
+
+
+async def test_connected_log_line_reports_the_host_process_age(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The connect line reports the host's process age, the hello wait and registration time."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.host_tunnel")
+    app, registry, store = host_app
+    upsert_on_connect = store.upsert_on_connect
+
+    def slow_upsert(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.05)
+        return upsert_on_connect(*args, **kwargs)
+
+    monkeypatch.setattr(store, "upsert_on_connect", slow_upsert)
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    # The host is slow to say hello, then the server is slow to register it.
+    await asyncio.sleep(0.1)
+    hello = {**json.loads(_make_hello()), "process_age_ms": 850}
+    await comm.send_input({"type": "websocket.receive", "text": json.dumps(hello)})
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    try:
+        (connected,) = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "host_tunnel"
+            and record.attributes.get("phase") == "connected"
+        ]
+        assert connected.attributes["process_age_ms"] == 850
+        assert "process_age_ms=850" in connected.getMessage()
+        # Each delay lands in its own number, so a slow connect names its side.
+        hello_wait_ms = connected.attributes["hello_wait_ms"]
+        registration_ms = connected.attributes["registration_ms"]
+        assert hello_wait_ms >= 100
+        assert registration_ms >= 50
+        assert (
+            f"hello_wait_ms={hello_wait_ms}, registration_ms={registration_ms})"
+            in connected.getMessage()
+        )
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2.0))
 
 
 async def _receive_ping_and_pong(communicator: ApplicationCommunicator) -> PingFrame:
@@ -194,19 +245,6 @@ async def _receive_ping_and_pong(communicator: ApplicationCommunicator) -> PingF
             }
         )
         return frame
-
-
-async def _wait_registered(
-    registry: HostRegistry,
-    host_id: str,
-) -> None:
-    """Poll until the host appears in the registry.
-
-    :param registry: Host registry to poll.
-    :param host_id: Host id to wait for.
-    """
-    while registry.get(host_id) is None:
-        await asyncio.sleep(0.01)
 
 
 async def _wait_offline(
@@ -486,6 +524,7 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
     wall_clock_step: float,
 ) -> None:
     import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
     from omnigent.server import host_registry
 
     monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
@@ -493,21 +532,45 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
     caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
     app, registry, store = host_app
 
+    loop = asyncio.get_running_loop()
+    heartbeat_failed = asyncio.Event()
+
     def fail_heartbeat(_host_id: str) -> None:
+        loop.call_soon_threadsafe(heartbeat_failed.set)
         raise RuntimeError("temporary store failure")
 
     monkeypatch.setattr(store, "heartbeat", fail_heartbeat)
-    comm = await _connect_route(app, _TUNNEL_PATH)
-    await _send_hello_and_wait(comm, registry, connection_id="host-silent")
+    # Freeze the clock so the silence starts after one ping and the failed heartbeat,
+    # however slowly the test runs.
+    monotonic_now = time.monotonic()
+    wall_clock_offset = 0.0
     shifted_clock = SimpleNamespace(
-        time=lambda: time.time() + wall_clock_step, monotonic=time.monotonic
+        time=lambda: time.time() + wall_clock_offset, monotonic=lambda: monotonic_now
     )
     monkeypatch.setattr(tunnel_mod, "time", shifted_clock)
     monkeypatch.setattr(host_registry, "time", shifted_clock)
+    # This case models a responsive local loop. Separate diagnostics tests cover local stalls.
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-silent")
+    wall_clock_offset = wall_clock_step
+    silence_started = False
     try:
+        # This wait only catches a hang while the simulated silence closes the connection.
         async with asyncio.timeout(budget(2.0)):
             while True:
                 message = await comm.receive_output(timeout=budget(2.0))
+                if (
+                    not silence_started
+                    and message["type"] == "websocket.send"
+                    and isinstance(decode_frame(message["text"]), PingFrame)
+                ):
+                    # Start the silence only after the heartbeat write has failed.
+                    await heartbeat_failed.wait()
+                    monotonic_now += (
+                        tunnel_mod.PING_INTERVAL_S * tunnel_mod.PING_MISS_THRESHOLD + 0.001
+                    )
+                    silence_started = True
                 if message["type"] == "websocket.close":
                     assert message["code"] == 4003
                     assert message["reason"] == "ping timeout"
@@ -658,6 +721,57 @@ async def test_host_replacement_names_retirement_without_inventing_close_code(
         await asyncio.gather(old.future, return_exceptions=True)
 
 
+async def test_older_duplicate_host_cannot_replace_live_newer_host(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+) -> None:
+    """A forgotten older daemon sharing the host id must not take over launches."""
+    app, registry, store = host_app
+    current = await _connect_route(app, _TUNNEL_PATH)
+    stale = await _connect_route(app, _TUNNEL_PATH)
+    try:
+        await _send_hello_and_wait(
+            current,
+            registry,
+            name="current-host",
+            connection_id="current-host-socket",
+            version="0.24.0",
+        )
+        await stale.send_input(
+            {
+                "type": "websocket.receive",
+                "text": _make_hello(
+                    name="stale-host", connection_id="stale-host-socket", version="0.3.0"
+                ),
+            }
+        )
+
+        sent = await stale.receive_output(timeout=budget(1.0))
+        assert sent["type"] == "websocket.send"
+        error = decode_host_frame(sent["text"])
+        assert isinstance(error, HostConnectionErrorFrame)
+        assert error.stage == "duplicate_host"
+        assert error.retryable is False
+        assert "0.24.0" in error.error
+        assert "0.3.0" in error.error
+        close = await stale.receive_output(timeout=budget(1.0))
+        assert close["type"] == "websocket.close"
+        assert close.get("code") == 4009
+
+        conn = registry.get(_HOST_ID)
+        assert conn is not None
+        assert conn.hello.connection_id == "current-host-socket"
+        assert conn.retirement_reason is None
+        host = store.get_host(_HOST_ID)
+        assert host is not None
+        assert host.name == "current-host"
+        assert store.is_online(_HOST_ID)
+    finally:
+        await current.send_input({"type": "websocket.disconnect", "code": 1000})
+        await current.wait(timeout=budget(2.0))
+        stale.stop(exceptions=False)
+        await asyncio.gather(stale.future, return_exceptions=True)
+
+
 @pytest.mark.parametrize(
     ("offline_result", "cancellation"),
     [
@@ -731,6 +845,9 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         monkeypatch.setattr(
             host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", budget(0.5), raising=False
         )
+    else:
+        # The blocked cases check deadlines; other cases let shielded cleanup finish.
+        monkeypatch.setattr(host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", math.inf)
     if offline_result == "blocked":
         # Reconnects within one timestamp tick still need protection from a stale write.
         frozen_time = now_epoch()
@@ -784,8 +901,9 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         else:
             # ASGI middleware can keep cancelling at every await during teardown.
             cancel_scopes[0].cancel()
+        # This wait catches a hang even when the cleanup scopes have no deadline.
         done, _ = await asyncio.wait({comm.future}, timeout=budget(2.0))
-        assert done
+        assert done, "Host tunnel cleanup did not finish within the outer wait"
         if cancellation == "task":
             with pytest.raises(asyncio.CancelledError):
                 comm.future.result()
@@ -973,9 +1091,12 @@ async def test_registry_failure_marks_persisted_host_offline(
         raise RuntimeError("registry unavailable")
 
     monkeypatch.setattr(registry, "register", _fail_register)
+    # Wait until the route accepts the socket before queueing the hello frame.
     comm = await _connect_route(app, _TUNNEL_PATH)
     await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
 
+    # Wait for registration and cleanup, then check for a missing error frame.
+    await comm.wait(timeout=budget(5.0))
     sent = await comm.receive_output(timeout=budget(1.0))
     error = decode_host_frame(sent["text"])
     assert error == HostConnectionErrorFrame(
@@ -983,7 +1104,6 @@ async def test_registry_failure_marks_persisted_host_offline(
         error="registry unavailable",
         retryable=True,
     )
-    await _wait_offline(store, _HOST_ID)
     host = store.get_host(_HOST_ID)
     assert host is not None
     assert host.status == "offline"
@@ -1023,7 +1143,7 @@ async def test_host_tunnel_refreshes_harness_readiness_without_reconnect(
             ),
         }
     )
-    await asyncio.wait_for(_wait_registered(registry, _HOST_ID), timeout=budget(2.0))
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
 
     await comm.send_input(
         {
@@ -1037,7 +1157,11 @@ async def test_host_tunnel_refreshes_harness_readiness_without_reconnect(
     async def _wait_until_ready() -> None:
         while True:
             host = store.get_host(_HOST_ID)
-            if host is not None and host.configured_harnesses == {"pi": True}:
+            if (
+                host is not None
+                and host.configured_harnesses == {"pi": True}
+                and updates == [_HOST_ID]
+            ):
                 return
             await asyncio.sleep(0.01)
 
@@ -2380,3 +2504,50 @@ async def test_malformed_mcp_tools_reply_returns_502(
     assert response.json() == {"detail": "host MCP tools lookup failed"}
     assert not conn.pending_mcp_tools
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_host_requests_recovery_without_blocking_tunnel(
+    db_uri: str, enabled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.frames import HostRecoverSessionsFrame
+
+    monkeypatch.setattr("omnigent.server.routes.host_tunnel.PING_INTERVAL_S", 0.02)
+    registry, store = HostRegistry(), HostStore(db_uri)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def recover(connection, runners):
+        calls.append((connection.host_id, runners))
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    app = FastAPI()
+    app.include_router(
+        create_host_tunnel_router(registry, store, on_session_recovery=recover), prefix="/v1"
+    )
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    hello = decode_host_frame(_make_hello())
+    assert isinstance(hello, HostHelloFrame)
+    hello.recover_interrupted_sessions = enabled
+    await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(hello)})
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    request = {
+        "type": "websocket.receive",
+        "text": encode_host_frame(HostRecoverSessionsFrame(runners=["alive"])),
+    }
+    await comm.send_input(request)
+    if enabled:
+        await asyncio.wait_for(started.wait(), timeout=budget(2))
+    await comm.send_input(request)
+    await _receive_ping_and_pong(comm)
+    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2))
+    if enabled:
+        await asyncio.wait_for(cancelled.wait(), timeout=budget(2))
+        assert calls == [(_HOST_ID, ["alive"])]
+    else:
+        assert calls == []

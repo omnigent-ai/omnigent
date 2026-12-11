@@ -1,15 +1,20 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ReactNode } from "react";
 import type { MessageContentBlock } from "@/lib/blocks";
 import type { Bubble } from "@/lib/renderItems";
 import { AUTOMATION_CONTEXT_NOTE } from "@/lib/systemMessage";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { SessionSharedContext } from "@/components/chat/chatBubbleParts";
+import { buildRateLimitedBubbles, SessionSharedContext } from "@/components/chat/chatBubbleParts";
+import type { QueuedMessage } from "@/store/chatStore";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { EditSentMessageContext, type SentMessage } from "@/components/chat/editSentMessage";
 import type * as IdentityModule from "@/lib/identity";
-import { BubbleView, buildPendingBubbles } from "./ChatPage";
+import { BtwSidechatAnswer, BubbleView, buildPendingBubbles } from "./ChatPage";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { usePublishComposerCommands } from "@/components/composer/composerHighlight";
 
 // Unmocked, the viewer id is null in jsdom; Edit tests pin who is signed in.
 const viewer = vi.hoisted(() => ({ id: null as string | null }));
@@ -61,11 +66,14 @@ function assistantBubble(
 }
 
 function renderBubble(bubble: Bubble) {
-  // File mention pills check the workspace through a query.
+  // File mention pills check the workspace through a query; a /loop run's label
+  // explains itself in a tooltip.
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-        <BubbleView bubble={bubble} />
+        <TooltipProvider>
+          <BubbleView bubble={bubble} />
+        </TooltipProvider>
       </FileViewerContext.Provider>
     </QueryClientProvider>,
   );
@@ -158,6 +166,66 @@ describe("UserBubble markdown rendering", () => {
     expect(katex.querySelector(".sqrt")).not.toBeNull();
     expect(katex.textContent).toContain("x");
     expect(katex.textContent).toContain("1");
+  });
+});
+
+const PR_REF_FILE_VIEWER = { ...FILE_VIEWER_NOOP, conversationId: "conv_pr" };
+
+function renderWithSessionRepo(children: ReactNode) {
+  // GitHub info never arrives over the network; the test seeds the cache.
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise<Response>(() => {})),
+  );
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(["github-info", "conv_pr"], {
+    object: "session.github.info",
+    available: true,
+    repo: { name_with_owner: "acme/app", host: "github.com" },
+    workspace_repo: { name_with_owner: "acme/app", host: "github.com" },
+    prs: [{ url: "https://github.com/acme/app/pull/4242", host: "github.com", number: 4242 }],
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <FileViewerContext.Provider value={PR_REF_FILE_VIEWER}>{children}</FileViewerContext.Provider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("UserBubble pull request references", () => {
+  it("links a PR reference to the PR the session links", () => {
+    renderWithSessionRepo(<BubbleView bubble={userBubble("See #4242 and acme/lib#7")} />);
+    expect(screen.getByRole("link", { name: /#4242/ })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/app/pull/4242",
+    );
+    expect(screen.getByRole("link", { name: /acme\/lib#7/ })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/lib/pull/7",
+    );
+  });
+});
+
+describe("/btw answer pull request references", () => {
+  it("links a PR reference to the PR the session links", () => {
+    renderWithSessionRepo(<BtwSidechatAnswer answer="Fixed in #4242." />);
+    expect(screen.getByRole("link", { name: /#4242/ })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/app/pull/4242",
+    );
+  });
+});
+
+describe("UserBubble loop runs", () => {
+  it("labels a message a /loop sent, beside the bubble", () => {
+    renderBubble(userBubble("check CI", { origin: "loop" }));
+    expect(screen.getByTestId("message-origin")).toHaveTextContent("Loop");
+    expect(screen.getByText("check CI")).toBeInTheDocument();
+  });
+
+  it("leaves a typed message unlabelled", () => {
+    renderBubble(userBubble("check CI"));
+    expect(screen.queryByTestId("message-origin")).toBeNull();
   });
 });
 
@@ -402,9 +470,14 @@ describe("UserBubble entrance motion", () => {
 
 describe("UserBubble awaiting-agent marker", () => {
   const content: MessageContentBlock[] = [{ type: "input_text", text: "steer" }];
+  const hoverReveal = [
+    "md:opacity-0",
+    "md:group-hover:opacity-100",
+    "md:group-focus-within:opacity-100",
+  ];
 
   it.each([false, true])(
-    "shares the timestamp row while keeping mobile pending status visible (mobile=%s)",
+    "dims unread content and reveals an aligned footer on desktop hover or touch (mobile=%s)",
     (mobile) => {
       vi.stubGlobal("matchMedia", () => ({
         matches: mobile,
@@ -419,57 +492,97 @@ describe("UserBubble awaiting-agent marker", () => {
       renderBubble({ ...pending, createdAtS: 1_762_000_000 });
       const explanation = screen.getByTestId("message-awaiting-agent");
       expect(explanation).toHaveTextContent("The agent will read this after its current step");
-      const footer = screen.getByTestId("message-timestamp").parentElement;
-      expect(explanation.parentElement).toBe(footer);
-      expect(explanation.nextElementSibling).toBe(screen.getByTestId("message-timestamp"));
-      expect(footer).toContainElement(screen.getByRole("button", { name: "Copy" }));
-      expect(footer).toHaveClass("pt-1");
-      if (mobile) {
-        expect(footer).toHaveClass("opacity-100");
-        expect(footer).not.toHaveClass("invisible");
-      } else {
-        expect(footer).toHaveClass(
-          "md:opacity-0",
-          "md:group-hover:opacity-100",
-          "md:group-focus-within:opacity-100",
-        );
+      const row = explanation.parentElement;
+      const actions = screen.getByTestId("message-timestamp").parentElement;
+      expect(explanation.nextElementSibling).toBe(actions);
+      expect(actions).not.toContainElement(explanation);
+      expect(actions).toContainElement(screen.getByRole("button", { name: "Copy" }));
+      expect(row).toHaveClass("items-center", "justify-end", "gap-3", "pt-1");
+      expect(row).not.toHaveClass("flex-col");
+      for (const element of [explanation, actions]) {
+        expect(element).toHaveClass(...(mobile ? ["opacity-100"] : hoverReveal));
+        expect(element).not.toHaveClass("opacity-70");
       }
-      expect(explanation).toHaveClass("truncate");
+      expect(explanation).toHaveClass("max-w-full", "text-balance", "text-right");
+      expect(explanation).not.toHaveClass("truncate");
+      expect(explanation).not.toHaveAttribute("tabindex");
       expect(explanation.querySelector("svg")).toBeNull();
+      expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+      expect(screen.getByTestId("message-bubble")).not.toHaveClass("opacity-70");
+      if (mobile) {
+        fireEvent.click(screen.getByTestId("user-message-content"));
+        expect(actions).toHaveClass("invisible", "opacity-0");
+        expect(explanation).toHaveClass("opacity-100");
+        expect(explanation).not.toHaveClass("invisible");
+      }
     },
   );
 
-  it("keeps an attachment-only explanation visible without a focusable footer control", () => {
-    const [pending] = buildPendingBubbles(
-      [
-        {
-          tempId: "pend_attachment",
-          content: [{ type: "input_file", file_id: "file_1", filename: "notes.txt" }],
-          sentMidTurn: true,
-        },
-      ],
-      null,
-    );
-    if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
-    renderBubble({ ...pending, createdAtS: 1_762_000_000 });
-    const explanation = screen.getByTestId("message-awaiting-agent");
-    const footer = explanation.parentElement;
-    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
-    expect(screen.getByTestId("copy-message-link")).toBeDisabled();
-    expect(footer).toHaveClass("opacity-100");
-    expect(footer).not.toHaveClass("md:opacity-0");
-  });
+  it.each<MessageContentBlock>([
+    { type: "input_file", file_id: "file_1", filename: "notes.txt" },
+    { type: "input_image", file_id: "image_1", filename: "photo.png" },
+  ])(
+    "also dims an attachment-only $type message with a keyboard-accessible explanation",
+    async (attachment) => {
+      const user = userEvent.setup();
+      const [pending] = buildPendingBubbles(
+        [
+          {
+            tempId: "pend_attachment",
+            content: [attachment],
+            sentMidTurn: true,
+          },
+        ],
+        null,
+      );
+      if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
+      renderBubble({ ...pending, createdAtS: 1_762_000_000 });
+      const explanation = screen.getByTestId("message-awaiting-agent");
+      const actions = screen.getByTestId("message-timestamp").parentElement;
+      expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+      expect(screen.getByTestId("copy-message-link")).toBeDisabled();
+      expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+      expect(explanation).toHaveClass(...hoverReveal);
+      expect(actions).toHaveClass(...hoverReveal);
+      await user.tab({ shift: true });
+      expect(explanation).toHaveFocus();
+    },
+  );
 
   it("stays hidden for a send that started a turn and for committed history", () => {
     const [pending] = buildPendingBubbles([{ tempId: "pend_2", content }], null);
-    const { rerender } = renderBubble(pending!);
+    if (pending.kind !== "user") throw new Error("Expected a pending user bubble");
+    const { rerender } = renderBubble({ ...pending, createdAtS: 1_762_000_000 });
     expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
+    expect(screen.getByTestId("message-timestamp").parentElement).toHaveClass(...hoverReveal);
     // A promoted bubble drops the marker even if a stale flag were carried over.
     rerender(
       <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-        <BubbleView bubble={userBubble("steer", { awaitingAgent: true })} />
+        <BubbleView
+          bubble={userBubble("steer", { awaitingAgent: true, createdAtS: 1_762_000_000 })}
+        />
       </FileViewerContext.Provider>,
     );
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
+    expect(screen.getByTestId("message-timestamp").parentElement).toHaveClass(...hoverReveal);
+  });
+
+  it("restores full opacity and removes the explanation when the agent reads the message", () => {
+    const [pending] = buildPendingBubbles(
+      [{ tempId: "pend_read", content, sentMidTurn: true }],
+      null,
+    );
+    const { rerender } = renderBubble(pending);
+    expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
+
+    rerender(
+      <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+        <BubbleView bubble={userBubble("steer")} />
+      </FileViewerContext.Provider>,
+    );
+    expect(screen.getByTestId("user-message-body")).not.toHaveClass("opacity-70");
     expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
   });
 });
@@ -483,9 +596,7 @@ describe("UserBubble copy button", () => {
     renderBubble(userBubble("copy me please"));
 
     expect(screen.getByRole("button", { name: "Copy" })).toHaveAttribute("data-size", "icon-xxs");
-    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass(
-      "[@media(pointer:coarse)]:size-8",
-    );
+    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass("max-md:size-8");
   });
 
   it("copies the message text to the clipboard when clicked", async () => {
@@ -841,5 +952,337 @@ describe("UserBubble still-sending note", () => {
       </FileViewerContext.Provider>,
     );
     expect(screen.queryByTestId("message-still-sending")).toBeNull();
+  });
+});
+
+describe("UserBubble rate-limited note", () => {
+  const queued = (overrides: Partial<QueuedMessage> = {}): QueuedMessage => ({
+    queueId: "q_1",
+    text: "ship it",
+    conversationId: "conv_x",
+    ...overrides,
+  });
+  const actions = () => ({ retry: vi.fn(), remove: vi.fn() });
+
+  it("keeps a refused send in the transcript, counting down to its resend", () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const [bubble] = buildRateLimitedBubbles(
+        [queued({ rateLimit: { retries: 1, since: 1_000_000, resendAt: 1_002_500, order: 1 } })],
+        null,
+        actions(),
+      );
+      renderBubble(bubble!);
+      expect(screen.getByText("ship it")).toBeInTheDocument();
+      const note = screen.getByTestId("message-rate-limited");
+      expect(note).toHaveTextContent("Rate limited, retrying in 3s");
+      // While it waits it can be dropped, but there's nothing to retry yet.
+      expect(screen.getByRole("button", { name: "Remove this unsent message" })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "Retry sending this message" })).toBeNull();
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(note).toHaveTextContent("Rate limited, retrying in 2s");
+      act(() => vi.advanceTimersByTime(2_000));
+      expect(note).toHaveTextContent("Rate limited, sending…");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers Retry and Remove, calmly, once a send ran out of tries", () => {
+    const handlers = actions();
+    const [bubble] = buildRateLimitedBubbles(
+      [
+        queued({
+          requiresRetry: true,
+          rateLimit: { retries: 4, since: 1, resendAt: null, order: 1 },
+        }),
+      ],
+      null,
+      handlers,
+    );
+    renderBubble(bubble!);
+    const note = screen.getByTestId("message-rate-limited");
+    expect(note).toHaveTextContent("Rate limited: not sent.");
+    expect(note).not.toHaveClass("text-destructive");
+    fireEvent.click(screen.getByRole("button", { name: "Retry sending this message" }));
+    expect(handlers.retry).toHaveBeenCalledWith("q_1");
+    fireEvent.click(screen.getByRole("button", { name: "Remove this unsent message" }));
+    expect(handlers.remove).toHaveBeenCalledWith("q_1");
+  });
+
+  it("reads as a failure when a resend failed for another reason", () => {
+    const [bubble] = buildRateLimitedBubbles(
+      [
+        queued({
+          requiresRetry: true,
+          rateLimit: { retries: 1, since: 1, resendAt: null, order: 1, failed: true },
+        }),
+      ],
+      null,
+      actions(),
+    );
+    renderBubble(bubble!);
+    const note = screen.getByTestId("message-rate-limited");
+    expect(note).toHaveTextContent("Not sent.");
+    expect(note).toHaveClass("text-destructive");
+  });
+
+  it("shows a send held behind a refused one as sending", () => {
+    const bubbles = buildRateLimitedBubbles(
+      [
+        queued({
+          queueId: "q_a",
+          rateLimit: { retries: 1, since: 1, resendAt: Date.now() + 5_000, order: 1 },
+        }),
+        queued({
+          queueId: "q_b",
+          text: "after it",
+          rateLimit: { retries: 0, resendAt: null, order: 2 },
+        }),
+      ],
+      null,
+      actions(),
+    );
+    expect(bubbles).toHaveLength(2);
+    renderBubble(bubbles[1]!);
+    expect(screen.getByTestId("message-rate-limited")).toHaveTextContent("Sending…");
+    expect(screen.getByTestId("message-rate-limited")).not.toHaveTextContent("Rate limited");
+  });
+
+  it("leaves a send that was held behind a refused one to the queue once that one went", () => {
+    const held = queued({ rateLimit: { retries: 0, resendAt: null, order: 2 } });
+    expect(buildRateLimitedBubbles([held], null, actions())).toEqual([]);
+  });
+
+  it("leaves a message queued behind a running turn to the composer's queue", () => {
+    expect(buildRateLimitedBubbles([queued()], null, actions())).toEqual([]);
+  });
+});
+
+const SCOPED_FILE_VIEWER = { ...FILE_VIEWER_NOOP, conversationId: "conv_cmd" };
+
+describe("UserBubble command tint", () => {
+  function PublishCommands({
+    commands = PUBLISHED_COMMANDS,
+    nativeShell = null,
+  }: {
+    commands?: string[];
+    nativeShell?: string | null;
+  }) {
+    usePublishComposerCommands("conv_cmd", commands, nativeShell);
+    return null;
+  }
+  const PUBLISHED_COMMANDS = ["/team"];
+  const TINTED_TEAM = '<span class="text-brand-accent">/team</span>';
+  let queryClient: QueryClient;
+
+  beforeEach(() => {
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // Bubbles may ask for session info; keep it pending instead of hitting the network.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+  });
+  afterEach(() => {
+    queryClient.clear();
+    vi.unstubAllGlobals();
+  });
+
+  function scopedTree(bubble: Bubble, publish: ReactNode) {
+    return (
+      <QueryClientProvider client={queryClient}>
+        <ConversationScopeContext.Provider value="conv_cmd">
+          {publish}
+          <FileViewerContext.Provider value={SCOPED_FILE_VIEWER}>
+            <BubbleView bubble={bubble} />
+          </FileViewerContext.Provider>
+        </ConversationScopeContext.Provider>
+      </QueryClientProvider>
+    );
+  }
+  function renderScoped(bubble: Bubble, publish: ReactNode) {
+    return render(scopedTree(bubble, publish));
+  }
+
+  it("tints a known command the composer published, keeping the args in its paragraph", () => {
+    renderScoped(userBubble("/team fix **the** bug"), <PublishCommands />);
+    const token = screen.getByText("/team");
+    expect(token).toHaveClass("text-brand-accent");
+    expect(token.closest("p")).toHaveTextContent("/team fix the bug");
+  });
+
+  it("tints the command and links a PR reference in the same paragraph", () => {
+    queryClient.setQueryData(["github-info", "conv_cmd"], {
+      object: "session.github.info",
+      available: true,
+      repo: { name_with_owner: "acme/app", host: "github.com" },
+      workspace_repo: { name_with_owner: "acme/app", host: "github.com" },
+      prs: [{ url: "https://github.com/acme/app/pull/4242", host: "github.com", number: 4242 }],
+    });
+    renderScoped(userBubble("/team review #4242"), <PublishCommands />);
+    expect(screen.getByText("/team")).toHaveClass("text-brand-accent");
+    expect(screen.getByRole("link", { name: /#4242/ })).toHaveAttribute(
+      "href",
+      "https://github.com/acme/app/pull/4242",
+    );
+  });
+
+  it("tints the command and pills a tagged file in the same paragraph", () => {
+    renderScoped(userBubble("/team review [Attached: src/a.ts] now"), <PublishCommands />);
+    const token = screen.getByText("/team");
+    expect(token).toHaveClass("text-brand-accent");
+    expect(pills()).toEqual(["@src/a.ts"]);
+    expect(token.closest("p")).toHaveTextContent("/team review @src/a.ts now");
+  });
+
+  it.each([
+    ["a reply quote", userBubble("/team fix it\n\n> the quoted line")],
+    [
+      "a file",
+      userBubble("", {
+        content: [
+          { type: "input_text", text: "/team fix it" },
+          { type: "input_file", file_id: "file_1", filename: "notes.txt" },
+        ],
+      }),
+    ],
+    [
+      "an image",
+      userBubble("", {
+        content: [
+          { type: "input_text", text: "/team fix it" },
+          { type: "input_image", file_id: "file_2", filename: "shot.png" },
+        ],
+      }),
+    ],
+  ])(
+    "leaves a command untinted when the send carries %s, as the composer does",
+    (_label, bubble) => {
+      renderScoped(bubble, <PublishCommands />);
+      expect(screen.getByTestId("user-message-content")).toHaveTextContent("/team fix it");
+      expect(document.querySelector(".text-brand-accent")).toBeNull();
+    },
+  );
+
+  // A known limit: Markdown makes a four-space indent a code block, so the token never leads a
+  // paragraph and stays plain, while the text renders unchanged.
+  it("leaves an indented command untinted and its text unchanged", () => {
+    renderScoped(userBubble("    /team fix it"), <PublishCommands />);
+    expect(screen.getByTestId("user-message-content")).toHaveTextContent("/team fix it");
+    expect(document.querySelector(".text-brand-accent")).toBeNull();
+  });
+
+  it("follows the catalog as it is replaced and removed under an existing bubble", () => {
+    const bubble = userBubble("/team fix it");
+    const view = renderScoped(bubble, <PublishCommands />);
+    const tinted = () => screen.queryByText("/team", { selector: ".text-brand-accent" });
+    const text = () => screen.getByTestId("user-message-content").textContent;
+    expect(tinted()).not.toBeNull();
+
+    const rerender = (publish: ReactNode) => view.rerender(scopedTree(bubble, publish));
+    rerender(<PublishCommands commands={["/help"]} />);
+    expect(tinted()).toBeNull();
+    expect(text()).toBe("/team fix it");
+
+    rerender(<PublishCommands commands={["/help", "/team"]} />);
+    expect(tinted()).not.toBeNull();
+
+    rerender(null);
+    expect(tinted()).toBeNull();
+    expect(text()).toBe("/team fix it");
+  });
+
+  it("adds no trailing space after a command sent without args", () => {
+    renderScoped(userBubble("/team"), <PublishCommands />);
+    expect(screen.getByText("/team")).toHaveClass("text-brand-accent");
+    expect(screen.getByTestId("user-message-content").textContent).toBe("/team");
+  });
+
+  it.each([
+    ["a skill", "$review fix it", "$review"],
+    ["leading whitespace", "  /team fix it", "/team"],
+  ])("tints a command after %s", (_label, text, token) => {
+    renderScoped(userBubble(text), <PublishCommands commands={["/team", "$review"]} />);
+    expect(screen.getByText(token)).toHaveClass("text-brand-accent");
+    expect(screen.getByTestId("message-bubble")).toHaveTextContent(text.trim());
+  });
+
+  // The parse-equivalence matrix lives with FilePathAwareMessageResponse; this one goes through
+  // the bubble, whose raw HTML renders as text.
+  it("renders a tinted command with raw HTML args like the untinted text", () => {
+    const text = "/team <details>more</details>";
+    const plain = renderScoped(userBubble(text), null);
+    const untinted = screen.getByTestId("user-message-content").innerHTML;
+    plain.unmount();
+
+    renderScoped(userBubble(text), <PublishCommands />);
+    const tinted = screen.getByTestId("user-message-content").innerHTML;
+    expect(tinted).toContain(TINTED_TEAM);
+    expect(tinted.replace(TINTED_TEAM, "/team")).toBe(untinted);
+    expect(screen.getByTestId("message-bubble")).toHaveTextContent(text);
+  });
+
+  it.each([
+    ["an unknown command", "/typo fix it", "/typo", <PublishCommands key="p" />],
+    ["no published commands", "/team fix it", "/team", null],
+  ])("leaves %s untinted", (_label, text, token, publish) => {
+    renderScoped(userBubble(text), publish);
+    expect(screen.queryByText(token)).toBeNull();
+    expect(screen.getByTestId("message-bubble")).toHaveTextContent(text);
+  });
+
+  it("renders a pending `!cmd` literally only when the session runs native shell input", () => {
+    const bubble = userBubble("!echo **hi**", { pending: true });
+    const view = renderScoped(bubble, <PublishCommands nativeShell="codex-native" />);
+    expect(screen.getByText("!echo **hi**").tagName).toBe("CODE");
+    view.unmount();
+
+    renderScoped(bubble, <PublishCommands />);
+    expect(screen.queryByText("!echo **hi**")).toBeNull();
+    const rendered = screen.getByTestId("message-bubble");
+    expect(within(rendered).getByText("hi")).toHaveAttribute("data-streamdown", "strong");
+    expect(rendered.querySelector("pre")).toBeNull();
+    expect(rendered).toHaveTextContent("!echo hi");
+  });
+
+  it("classifies a pending peer message by its raw text, keeping the sender", () => {
+    renderScoped(
+      userBubble("[Message from session s_source]\n!echo **hi**", { pending: true }),
+      <PublishCommands nativeShell="codex-native" />,
+    );
+    expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("expand-session-message"));
+    const bubble = screen.getByTestId("message-bubble");
+    expect(within(bubble).getByTestId("message-origin")).toBeInTheDocument();
+    expect(bubble.querySelector("pre")).toBeNull();
+    expect(within(bubble).getByText("hi")).toHaveAttribute("data-streamdown", "strong");
+  });
+
+  it("does not tint a known command in another session's message", () => {
+    renderScoped(userBubble("[Message from session s_source]\n/team fix it"), <PublishCommands />);
+    fireEvent.click(screen.getByTestId("expand-session-message"));
+    const bubble = screen.getByTestId("message-bubble");
+    expect(within(bubble).getByTestId("message-origin")).toBeInTheDocument();
+    expect(bubble).toHaveTextContent("/team fix it");
+    expect(bubble.querySelector(".text-brand-accent")).toBeNull();
+  });
+
+  it.each([
+    ["a committed bubble", userBubble("!echo **hi**")],
+    [
+      "a multi-block bubble",
+      userBubble("", {
+        pending: true,
+        content: [
+          { type: "input_text", text: "!echo " },
+          { type: "input_text", text: "**hi**" },
+        ],
+      }),
+    ],
+  ])("renders `!cmd` as markdown for %s", (_label, bubble) => {
+    renderScoped(bubble, <PublishCommands nativeShell="codex-native" />);
+    expect(screen.queryByText("!echo **hi**")).toBeNull();
+    expect(screen.getByTestId("message-bubble")).toHaveTextContent("!echo hi");
   });
 });

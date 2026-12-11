@@ -281,7 +281,7 @@ def _parse_agent_def(
     if "cancellable" in data:
         agent.cancellable = bool(data["cancellable"])
     agent.runtime = data.get("runtime", False)
-    agent.timers = data.get("timers", False)
+    agent.timers = data.get("timers", True)
     agent.spawn = data.get("spawn", False)
     agent.agent_session_sharing = data.get("agent_session_sharing", "none")
     agent.os_env = _parse_os_env_spec(data.get("os_env"))
@@ -371,7 +371,7 @@ def _parse_agent_def(
         if effective_sandbox is not None and effective_sandbox.requires_network_enforcement:
             raise ValueError(
                 f"terminal {term_name!r}: allow_sandbox_override=true is "
-                "incompatible with egress_rules or git_ssh on the effective sandbox. "
+                "incompatible with egress_rules, git_ssh, or tcp_egress on the effective sandbox. "
                 "An override of sandbox.type to 'none' "
                 "drops hard network enforcement while network policy remains "
                 "as inert decoration on the policy, so the LLM could "
@@ -615,7 +615,14 @@ def _parse_policy(name: str, data: YamlData | str | bool | None, *, expand_env: 
         factory: DynamicCallable | None = None
         if has_factory_params and callable_obj is not None:
             factory = callable_obj
-            factory_result = callable_obj(**factory_params)
+            try:
+                factory_result = callable_obj(**factory_params)
+            except (TypeError, ValueError) as exc:
+                if type(exc) not in (TypeError, ValueError):
+                    # Subclasses may not accept a single message; keep them untouched.
+                    raise
+                # Preserve exception types while identifying the policy.
+                raise type(exc)(f"guardrails policy {name!r} is invalid: {exc}") from exc
             if not callable(factory_result):
                 raise ValueError(
                     f"Policy factory '{callable_path}' returned non-callable: "
@@ -821,6 +828,8 @@ def _parse_terminal_env_spec(data: YamlData | str | bool | None) -> TerminalEnvS
 
 
 def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandboxSpec:
+    from .datamodel import parse_docker_build
+
     if isinstance(data, str):
         from .sandbox import _resolve_sandbox_type
 
@@ -881,10 +890,15 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
         _parse_git_ssh,
     )
 
+    from .tcp_egress_policy import parse_tcp_egress
+
     credential_proxy = _parse_credential_proxy(data.get("credential_proxy"))
     git_ssh = _parse_git_ssh(data.get("git_ssh"))
+    tcp_egress = parse_tcp_egress(data.get("tcp_egress"), egress_rules=egress_rules or ())
     if git_ssh and sandbox_type not in ("linux_bwrap", "darwin_seatbelt"):
         raise ValueError("os_env.sandbox.git_ssh requires linux_bwrap or darwin_seatbelt")
+    if tcp_egress and sandbox_type not in ("linux_bwrap", "darwin_seatbelt"):
+        raise ValueError("os_env.sandbox.tcp_egress requires linux_bwrap or darwin_seatbelt")
     if credential_proxy is not None and sandbox_type not in ("linux_bwrap", "darwin_seatbelt"):
         raise ValueError(
             "os_env.sandbox.credential_proxy requires sandbox.type=linux_bwrap "
@@ -912,6 +926,7 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
     mask_paths_raw = data.get("mask_paths")
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=parse_docker_build(data.get("docker_build", False)),
         read_paths=data.get("read_paths"),
         write_paths=parsed_write_paths,
         write_files=(
@@ -942,6 +957,7 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
         egress_allow_private_destinations=allow_private,
         credential_proxy=credential_proxy,
         git_ssh=git_ssh,
+        tcp_egress=tcp_egress,
     )
 
 

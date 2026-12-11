@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC
-from typing import Any
+from typing import Any, TypeVar
 
 import cachetools
 
@@ -30,9 +31,11 @@ from omnigent.entities import Conversation
 from omnigent.entities import Policy as StoredPolicy
 from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
 from omnigent.llms.context_window import fetch_model_pricing_with_provider
+from omnigent.models.model_override import is_databricks_model_id
 from omnigent.policies.base import Policy
 from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
 from omnigent.policies.function import resolve_function_policy
+from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
     SESSION_COST_ASK_APPROVED_STATE_KEY,
     SESSION_COST_UNPRICED_APPROVED_KEY,
@@ -40,6 +43,7 @@ from omnigent.policies.schema import (
 from omnigent.policies.types import PolicyLLMClient
 from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     AgentSpec,
@@ -50,7 +54,12 @@ from omnigent.spec.types import (
     Phase,
     PolicySpec,
 )
-from omnigent.stores.conversation_store import ConversationStore, DailyCostState
+from omnigent.stores.conversation_store import (
+    SPAWN_TREE_READ_CAP,
+    ConversationStore,
+    DailyCostState,
+    SpawnTreeUsage,
+)
 from omnigent.stores.policy_store import PolicyStore
 
 _logger = logging.getLogger(__name__)
@@ -85,8 +94,8 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
     ),
 )
 
-# Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS:
-# an agent cannot create or update unattended work without user approval.
+# Same posture for the scheduled-task tools in SCHEDULED_TASK_APPROVAL_TOOLS, except in a
+# session whose harness doesn't ask a person (see _required_approval_specs).
 # Listing and deleting tasks stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
@@ -97,11 +106,66 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     ),
 )
 
-# Appended to every engine after the session, agent, and admin policies.
+# Where the session's harness doesn't ask a person: the same malformed changes
+# are refused, and most valid ones run without the review.
+_CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
+    name="__check_scheduled_task_change",
+    on=None,
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.check_scheduled_task_change",
+        arguments=None,
+    ),
+)
+
+# Appended after the session, agent, and admin policies (see _required_approval_specs).
 _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
     _ASK_ON_ADD_POLICY_SPEC,
     _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
 )
+
+
+def _required_approval_specs(
+    conversation: Conversation | None, harness: str | None
+) -> tuple[FunctionPolicySpec, ...]:
+    """
+    The approval guards appended to *conversation*'s engine.
+
+    Adding a policy always asks. A session whose harness doesn't ask a person, in a
+    mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
+    check instead of the review, so malformed changes are still refused.
+
+    :param conversation: The refreshed conversation row, or ``None`` when there is none.
+    :param harness: The harness the session runs, e.g. ``"claude-native"``.
+    :returns: The guard specs, in evaluation order.
+    """
+    from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
+
+    if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
+        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
+    return _REQUIRED_APPROVAL_SPECS
+
+
+def _session_harness(conversation: Conversation | None, spec: AgentSpec) -> str | None:
+    """
+    The harness *conversation* runs, as the server resolves a native session's.
+
+    A native wrapper's label wins, since a wrapper-only session can keep a non-native
+    agent declaration; then the session's harness override, then the agent's executor.
+
+    :param conversation: The refreshed conversation row, or ``None`` when there is none.
+    :param spec: The agent spec the session runs, the child's for a sub-agent.
+    :returns: The harness, e.g. ``"claude-native"``.
+    """
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+
+    if conversation is None:
+        return spec.executor.harness_kind
+    wrapper = native_coding_agent_for_wrapper_label(conversation.labels.get(WRAPPER_LABEL_KEY))
+    if wrapper is not None:
+        return wrapper.harness
+    return conversation.harness_override or spec.executor.harness_kind
+
 
 # The policy caches below are pure caches over the DB and are reached from
 # ``asyncio.to_thread`` workers, so they reset themselves if the backing
@@ -448,7 +512,7 @@ def any_policies_apply(
     :returns: ``False`` when the engine would have an empty policy list and
         ``evaluate()`` would unconditionally return ALLOW/UNSPECIFIED.
     """
-    # The engine unconditionally injects _REQUIRED_APPROVAL_SPECS, so their
+    # The engine appends the approval guards (_required_approval_specs), so their
     # TOOL_CALL events must always reach it: never fast-path sys_add_policy
     # or the scheduled-task mutation tools.
     if phase == Phase.TOOL_CALL and (
@@ -648,11 +712,6 @@ def build_policy_engine(
     admin_policy_specs: list[PolicySpec] = db_default_policy_specs + list(default_policies or [])
     all_policy_specs = session_policy_specs + agent_policy_specs + admin_policy_specs
 
-    # Mandatory approval guards: appended unconditionally so sys_add_policy
-    # and scheduled-task create/update always ask the user, even when no
-    # other guardrails are declared.
-    all_policy_specs.extend(_REQUIRED_APPROVAL_SPECS)
-
     label_defs = dict((guardrails.labels or {}) if guardrails else {})
     # One conversation read (``conv``, resolved above for policy
     # inheritance) and ONE spawn-tree load feed everything below: labels,
@@ -739,14 +798,15 @@ def build_policy_engine(
     # ``sub_agent_name`` is a display label resolve to no spec and are
     # unaffected.
     child_spec = _resolve_sub_agent_spec(spec, conv)
+    # Mandatory approval guards, appended even when no guardrails are declared.
+    # Chosen from the refreshed row: the scheduled-task review follows its mode.
+    required_specs = _required_approval_specs(conv, _session_harness(conv, child_spec or spec))
+    all_policy_specs.extend(required_specs)
     child_guardrails = child_spec.guardrails if child_spec is not None else None
     if child_guardrails is not None and child_guardrails.policies:
         agent_policy_specs = agent_policy_specs + list(child_guardrails.policies)
         all_policy_specs = (
-            session_policy_specs
-            + agent_policy_specs
-            + admin_policy_specs
-            + list(_REQUIRED_APPROVAL_SPECS)
+            session_policy_specs + agent_policy_specs + admin_policy_specs + list(required_specs)
         )
         if child_guardrails.labels:
             # Child label schemas ADD keys; the parent's schema wins on a
@@ -765,10 +825,7 @@ def build_policy_engine(
         child_policy_specs = [p for p in session_policy_specs if p not in root_policy_specs]
         session_policy_specs = root_policy_specs + child_policy_specs
         all_policy_specs = (
-            session_policy_specs
-            + agent_policy_specs
-            + admin_policy_specs
-            + list(_REQUIRED_APPROVAL_SPECS)
+            session_policy_specs + agent_policy_specs + admin_policy_specs + list(required_specs)
         )
     root_conv = (
         conv
@@ -866,8 +923,43 @@ def build_policy_engine(
         harness = (
             conv.harness_override if conv is not None and conv.harness_override else spec_harness
         )
+        # Price sessions on non-default providers at their configured rate,
+        # not the harness default's. A sub-agent session runs the CHILD
+        # spec's executor, so its auth decides the provider identity.
+        from omnigent.spec.types import ProviderAuth
+
+        _executor = child_spec.executor if child_spec is not None else spec.executor
+        _provider_entry = None
+        if (
+            isinstance(_executor.auth, ProviderAuth)
+            and _executor.auth.name
+            and harness is not None
+        ):
+            try:
+                from omnigent.inference_config import load_runtime_inference_config
+                from omnigent.onboarding.detected import resolve_named_provider
+
+                _provider_entry = resolve_named_provider(
+                    _executor.auth.name, load_runtime_inference_config(provider_config)
+                )
+                if _provider_entry is None:
+                    # A declared provider absent from config silently reverts
+                    # to default-provider pricing; surface the misconfiguration.
+                    _logger.warning(
+                        "session executor names provider %r but it is not "
+                        "configured; pricing falls back to the default provider",
+                        _executor.auth.name,
+                    )
+            except Exception:
+                # Provider resolution must never break policy pricing; fall back
+                # to the default-provider lookup. Warn, not debug: this runs once
+                # per policy build, so a broken config is worth surfacing.
+                _logger.warning("named-provider lookup failed for pricing", exc_info=True)
         token_pricing = fetch_model_pricing_with_provider(
-            initial_model, provider_config=provider_config, harness=harness
+            initial_model,
+            provider_config=provider_config,
+            harness=harness,
+            provider_entry=_provider_entry,
         )
     server_connection = _resolve_server_llm_connection(server_llm)
     # host_connection carries the per-request caller token (billed to
@@ -994,10 +1086,10 @@ def _build_policy_llm_client(
 
 def _normalize_policy_model(model: str) -> str:
     """
-    Apply the ``databricks-`` → ``databricks/`` provider-prefix fixup.
+    Apply the ``databricks/`` provider-prefix fixup to bare Databricks ids.
 
-    Models prefixed with ``databricks-`` (e.g.
-    ``databricks-claude-sonnet-4-6``) need the ``databricks/``
+    Bare Databricks models (e.g. ``databricks-claude-sonnet-4-6`` or the
+    Unity Catalog ``system.ai.claude-sonnet-4-6``) need the ``databricks/``
     provider prefix so the LLM adapter routes through
     ``DatabricksAdapter`` (Chat Completions) rather than
     ``OpenAIAdapter`` (Responses API). Without this, the request
@@ -1006,11 +1098,11 @@ def _normalize_policy_model(model: str) -> str:
     fallback path routes the same way as the primary.
 
     :param model: A model id from the server ``llm:`` config,
-        possibly a bare ``databricks-`` name.
+        possibly a bare ``databricks-`` or ``system.ai.`` name.
     :returns: The model id with the ``databricks/`` prefix applied
         when needed; otherwise unchanged.
     """
-    if "/" not in model and model.startswith("databricks-"):
+    if "/" not in model and is_databricks_model_id(model):
         return f"databricks/{model}"
     return model
 
@@ -1152,6 +1244,7 @@ def _seed_and_load_labels(
     :returns: Full post-seed snapshot of the conversation's
         labels.
     """
+    reject_level_cap_labels(label_defs)
     if existing is None:
         existing = _load_existing_labels(conversation_id, conversation_store)
     to_seed = {
@@ -1213,10 +1306,10 @@ def _load_session_state(
     return dict(conv.session_state)
 
 
-# Page size for walking a spawn tree when summing sub-agent usage.
-# Sub-agent trees are small in practice, but we still paginate so a
-# large tree is not silently truncated (see load_session_usage).
-_SUBTREE_USAGE_PAGE_SIZE = 100
+# Page size for summing a spawn tree's usage: the root plus the sub-agents one
+# bounded tree read covers, so nearly every policy check reads its tree once.
+# Bigger trees still page, so none is silently truncated.
+_SUBTREE_USAGE_PAGE_SIZE = SPAWN_TREE_READ_CAP + 1
 
 # Usage counters summed across a conversation subtree. Restricted to the
 # known numeric keys the PolicyEngine reads so an unexpected key in one
@@ -1309,8 +1402,10 @@ def load_session_usage(
         the policy seed (:func:`_policy_usage_seed`) reads
         ``policy_cost_usd`` (both unaffected by ``by_model``).
     """
-    tree = load_session_tree(conversation_id, conversation_store, root_conversation_id)
-    return _sum_subtree_usage(tree, conversation_id)
+    usage, _tree = load_session_usage_and_tree_usage(
+        conversation_id, conversation_store, root_conversation_id=root_conversation_id
+    )
+    return usage
 
 
 def load_session_usage_and_tree(
@@ -1338,6 +1433,37 @@ def load_session_usage_and_tree(
         the tree it was summed from.
     """
     tree = load_session_tree(conversation_id, conversation_store, root_conversation_id)
+    return _sum_subtree_usage(tree, conversation_id), tree
+
+
+def load_session_usage_and_tree_usage(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    *,
+    root_conversation_id: str | None = None,
+) -> tuple[dict[str, Any], list[SpawnTreeUsage]]:
+    """
+    Load a conversation's subtree usage with its tree's hierarchy and usage.
+
+    The sums-only counterpart of :func:`load_session_usage_and_tree`, for
+    callers that also sum other nodes of the same tree (each ancestor's
+    subtree) but need no other row data. The tree comes from
+    :meth:`ConversationStore.list_spawn_tree_usage_page` when the store
+    offers it, and otherwise from the full rows :func:`load_session_tree`
+    lists.
+
+    :param conversation_id: The conversation to sum, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store to read from.
+    :param root_conversation_id: The conversation's tree root, when the
+        caller already holds the row — validated as in
+        :func:`load_session_usage`.
+    :returns: ``(usage, tree)`` — the subtree usage dict
+        :func:`load_session_usage` returns, and every member of the tree it
+        was summed from.
+    """
+    tree, _root, _paged = _load_verified_tree(
+        conversation_id, conversation_store, root_conversation_id, _load_tree_usage_pages
+    )
     return _sum_subtree_usage(tree, conversation_id), tree
 
 
@@ -1412,30 +1538,59 @@ def load_verified_session_tree(
     :param root_conversation_id: Caller-supplied root, treated as a hint.
     :returns: The rows, the root they came from, and whether it paged.
     """
+    rows, root, paged = _load_verified_tree(
+        conversation_id, conversation_store, root_conversation_id, _load_tree_pages
+    )
+    return VerifiedSessionTree(rows, root, paged)
+
+
+_TreeRow = TypeVar("_TreeRow", Conversation, SpawnTreeUsage)
+
+
+def _load_verified_tree(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    root_conversation_id: str | None,
+    load_pages: Callable[[str, ConversationStore], tuple[list[_TreeRow], bool]],
+) -> tuple[list[_TreeRow], str, bool]:
+    """
+    Load a spawn tree with *load_pages*, verifying a caller-supplied root.
+
+    The root check :func:`load_verified_session_tree` describes, shared by
+    the full-row and the usage-only tree reads.
+
+    :param conversation_id: The conversation whose tree is wanted.
+    :param conversation_store: Store to read from.
+    :param root_conversation_id: Caller-supplied root, treated as a hint.
+    :param load_pages: Reads every member of the tree under a given root,
+        returning ``(rows, paged)``.
+    :returns: ``(rows, root, paged)`` — the members, the root they came
+        from, and whether the read paged.
+    """
     if root_conversation_id is None:
         conv = conversation_store.get_conversation(conversation_id)
         if conv is None:
-            return VerifiedSessionTree([], conversation_id, False)
+            return [], conversation_id, False
         root_conversation_id = conv.root_conversation_id
-        rows, paged = _load_tree_pages(root_conversation_id, conversation_store)
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
+        rows, paged = load_pages(root_conversation_id, conversation_store)
+        return rows, root_conversation_id, paged
 
-    rows, paged = _load_tree_pages(root_conversation_id, conversation_store)
+    rows, paged = load_pages(root_conversation_id, conversation_store)
     if any(c.id == conversation_id for c in rows):
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
+        return rows, root_conversation_id, paged
     # Not in the tree the supplied root produced: either this conversation
     # is gone, or it now lives in a different tree. Resolve it once.
     conv = conversation_store.get_conversation(conversation_id)
     if conv is None:
-        return VerifiedSessionTree([], root_conversation_id, paged)
+        return [], root_conversation_id, paged
     if conv.root_conversation_id == root_conversation_id:
-        return VerifiedSessionTree(rows, root_conversation_id, paged)
-    rows, paged = _load_tree_pages(conv.root_conversation_id, conversation_store)
-    return VerifiedSessionTree(rows, conv.root_conversation_id, paged)
+        return rows, root_conversation_id, paged
+    rows, paged = load_pages(conv.root_conversation_id, conversation_store)
+    return rows, conv.root_conversation_id, paged
 
 
 def _sum_subtree_usage(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> dict[str, Any]:
     """
@@ -1449,8 +1604,8 @@ def _sum_subtree_usage(
     conversation id. See :func:`load_session_usage` for the shape of the
     returned dict.
 
-    :param tree: All conversations in the spawn tree (from
-        :func:`_load_tree_conversations`); order-independent.
+    :param tree: All members of the spawn tree, as full rows or as
+        :class:`SpawnTreeUsage`; order-independent.
     :param conversation_id: The subtree root to sum from.
     :returns: Summed usage dict (see :func:`load_session_usage`).
     """
@@ -1628,8 +1783,63 @@ def _load_tree_pages(
     return convs, pages > 1
 
 
+def _load_tree_usage_pages(
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+) -> tuple[list[SpawnTreeUsage], bool]:
+    """
+    Page through a spawn tree's hierarchy and usage, reporting whether it paged.
+
+    Reads :meth:`ConversationStore.list_spawn_tree_usage_page` when the store
+    offers it, and otherwise lists full rows with :func:`_load_tree_pages`.
+
+    :param root_conversation_id: The tree's root conversation id.
+    :param conversation_store: Store to read from.
+    :returns: ``(rows, paged)`` as :func:`_load_tree_pages` returns them.
+    """
+    loaded = _read_tree_usage_pages(root_conversation_id, conversation_store)
+    if loaded is not None:
+        return loaded
+    rows, paged = _load_tree_pages(root_conversation_id, conversation_store)
+    return [SpawnTreeUsage(c.id, c.parent_conversation_id, c.session_usage) for c in rows], paged
+
+
+@restart_on_stale_cursor
+def _read_tree_usage_pages(
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+) -> tuple[list[SpawnTreeUsage], bool] | None:
+    """
+    Page a tree through the store's usage read, or report that it has none.
+
+    A store that declines partway through also yields ``None``, so the caller
+    lists the whole tree again instead of combining two reads. A cursor that
+    leaves the tree mid-walk restarts the walk, as in :func:`_load_tree_pages`.
+
+    :param root_conversation_id: The tree's root conversation id.
+    :param conversation_store: Store to read from. Test doubles that predate
+        the read are treated as declining it.
+    :returns: ``(rows, paged)``, or ``None`` when the store declines.
+    """
+    read_page = getattr(conversation_store, "list_spawn_tree_usage_page", None)
+    if read_page is None:
+        return None
+    rows: list[SpawnTreeUsage] = []
+    after: str | None = None
+    pages = 0
+    while True:
+        page = read_page(root_conversation_id, limit=_SUBTREE_USAGE_PAGE_SIZE, after=after)
+        if page is None:
+            return None
+        pages += 1
+        rows.extend(page.data)
+        if not page.has_more or page.last_id is None:
+            return rows, pages > 1
+        after = page.last_id
+
+
 def _subtree_conversation_ids(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> set[str]:
     """
@@ -1666,7 +1876,7 @@ def _subtree_conversation_ids(
 
 
 def ancestor_ids_from_tree(
-    tree: list[Conversation],
+    tree: Sequence[Conversation | SpawnTreeUsage],
     conversation_id: str,
 ) -> list[str]:
     """
@@ -1757,6 +1967,16 @@ def _load_default_policy_specs(
                 policy.name,
                 policy.id,
                 policy.type,
+            )
+            continue
+        if not function_policy_handler_allowed(policy.handler, policy.factory_params):
+            # A row whose handler is no longer registered would fail engine construction
+            # for every session; skip it so one stale row cannot take the server down.
+            _logger.warning(
+                "Skipping default policy %r (id=%r): handler %r is not registered.",
+                policy.name,
+                policy.id,
+                policy.handler,
             )
             continue
         specs.append(_stored_policy_to_spec(policy))
@@ -1894,6 +2114,12 @@ def _stored_policy_to_spec(policy: StoredPolicy) -> PolicySpec:
         (e.g. ``type="url"``).
     """
     if policy.type == "python":
+        # Persisted rows can predate the API handler allowlist.
+        if not function_policy_handler_allowed(policy.handler, policy.factory_params):
+            raise OmnigentError(
+                f"Policy handler {policy.handler!r} is not a registered policy handler",
+                code=ErrorCode.INVALID_INPUT,
+            )
         return FunctionPolicySpec(
             name=policy.name,
             # Session policies self-select: on=None means the

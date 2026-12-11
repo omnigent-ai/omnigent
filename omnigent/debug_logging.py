@@ -50,7 +50,8 @@ CAPTURED_STACK_TRACE_FIELD = "captured_stack_trace"
 
 # ── environment contract ────────────────────────────────────────────────────
 # The insert endpoint carries the table (in its path) and the workspace id (in
-# its host), so only four values are needed. See config_from_env.
+# its host), so only four values are needed; the secret command can also supply
+# the client id. See config_from_env.
 CLIENT_ID_ENV_VAR = "OMNIGENT_DEBUG_LOG_CLIENT_ID"
 CLIENT_SECRET_ENV_VAR = "OMNIGENT_DEBUG_LOG_CLIENT_SECRET"
 CLIENT_SECRET_COMMAND_ENV_VAR = "OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND"
@@ -114,6 +115,11 @@ _QUEUE_MAX_RECORDS = 10_000
 _TOKEN_REFRESH_SKEW_S = 300.0
 _HTTP_TIMEOUT_S = 10.0
 _SECRET_COMMAND_TIMEOUT_S = 30.0
+# Backoff between token mints after a failure; rows wait, bounded, meanwhile.
+_MINT_RETRY_INITIAL_S = 5.0
+_MINT_RETRY_MAX_S = 120.0
+# Held rows stay in memory until a mint succeeds, so keep the cap small.
+_HELD_MAX_RECORDS = 1_000
 # At shutdown, don't start a request with less time than this left.
 _MIN_POST_BUDGET_S = 0.1
 # Transport errors raised before the request was fully sent, so a retry can't
@@ -178,7 +184,7 @@ def _is_ignored_logger(name: str) -> bool:
 class DebugLogConfig:
     """Resolved configuration for the debug-log sink."""
 
-    client_id: str
+    client_id: str | None  # optional when the secret command supplies it
     client_secret: str | None
     client_secret_command: tuple[str, ...] | None
     workspace_url: str  # OIDC token-mint host, e.g. https://dbc-….cloud.databricks.com
@@ -216,8 +222,12 @@ def config_from_env() -> DebugLogConfig | None:
 
     The client secret may be supplied directly or by a command. The command is
     invoked lazily by the uploader thread, so a slow credential provider never
-    delays process startup. When no variables are set the sink stays silently
-    off; a partial or ambiguous configuration logs one warning and disables it.
+    delays process startup. Its stdout is either a bare secret or a JSON object
+    ``{"client_id": ..., "client_secret": ...}``; a returned client id overrides
+    ``OMNIGENT_DEBUG_LOG_CLIENT_ID``, which is then optional. A static secret
+    still requires the client id variable. When no variables are set the sink
+    stays silently off; a partial or ambiguous configuration logs one warning
+    and disables it.
     """
     client_id = os.environ.get(CLIENT_ID_ENV_VAR)
     client_secret = os.environ.get(CLIENT_SECRET_ENV_VAR)
@@ -235,8 +245,7 @@ def config_from_env() -> DebugLogConfig | None:
         )
         return None
     if not (
-        client_id
-        and (client_secret or client_secret_command_text)
+        ((client_id and client_secret) or client_secret_command_text)
         and workspace_url
         and insert_url
     ):
@@ -260,7 +269,7 @@ def config_from_env() -> DebugLogConfig | None:
         return None
     table, workspace_id = parsed
     return DebugLogConfig(
-        client_id=client_id,
+        client_id=client_id or None,
         client_secret=client_secret,
         client_secret_command=client_secret_command,
         workspace_url=workspace_url.rstrip("/"),
@@ -494,7 +503,13 @@ def _probe_workspace_id(api_base: str) -> str | None:
         return _probed_workspace_ids[api_base]
     workspace_id: str | None = None
     try:
-        resp = httpx.get(f"{api_base}/v1/me", timeout=_WORKSPACE_ID_PROBE_TIMEOUT_S)
+        from omnigent.telemetry.request_headers import client_identity_headers
+
+        resp = httpx.get(
+            f"{api_base}/v1/me",
+            headers=client_identity_headers(),
+            timeout=_WORKSPACE_ID_PROBE_TIMEOUT_S,
+        )
         header = _clean(resp.headers.get("x-databricks-org-id"))
         workspace_id = header if header and header.isdecimal() else None
     except httpx.HTTPError:
@@ -735,6 +750,30 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
     }
 
 
+def _parse_credential_output(output: str) -> tuple[str | None, str]:
+    """Split secret-command output into ``(client_id, client_secret)``.
+
+    A JSON object with a non-empty string ``client_secret`` (and, optionally, a
+    non-empty string ``client_id``) supplies a matched pair; any other output is
+    a bare secret.
+    """
+    if output.startswith("{"):
+        try:
+            payload = json.loads(output)
+        except (ValueError, RecursionError):  # e.g. pathologically nested output
+            payload = None
+        if isinstance(payload, dict):
+            client_id = payload.get("client_id")
+            client_secret = payload.get("client_secret")
+            if (
+                isinstance(client_secret, str)
+                and client_secret
+                and (client_id is None or (isinstance(client_id, str) and client_id))
+            ):
+                return client_id, client_secret
+    return None, output
+
+
 class _TokenSource:
     """Mints and caches a ZeroBus-audience OAuth token from the SP creds.
 
@@ -749,7 +788,10 @@ class _TokenSource:
         self._lock = threading.Lock()
         self._token: str | None = None
         self._expires_at = 0.0
-        self._client_secret = config.client_secret
+        # (client_id, client_secret), replaced together whenever the command reruns.
+        self._credentials: tuple[str, str] | None = None
+        if config.client_id and config.client_secret:
+            self._credentials = (config.client_id, config.client_secret)
 
     def token(self, *, deadline: float | None = None) -> str | None:
         """Return a cached token or mint one.
@@ -762,7 +804,7 @@ class _TokenSource:
             if self._token and time.time() < self._expires_at - _TOKEN_REFRESH_SKEW_S:
                 return self._token
             if deadline is not None and (
-                self._client_secret is None and self._config.client_secret_command is not None
+                self._credentials is None and self._config.client_secret_command is not None
             ):
                 return None
             minted = self._mint(deadline=deadline)
@@ -776,11 +818,12 @@ class _TokenSource:
             self._token = None
             self._expires_at = 0.0
             if self._config.client_secret_command is not None:
-                self._client_secret = None
+                self._credentials = None
 
-    def _resolve_client_secret(self) -> str | None:
-        if self._client_secret is not None:
-            return self._client_secret
+    def _resolve_credentials(self) -> tuple[str, str] | None:
+        """Return the ``(client_id, client_secret)`` pair for the next mint."""
+        if self._credentials is not None:
+            return self._credentials
         command = self._config.client_secret_command
         if command is None:
             return None
@@ -803,12 +846,21 @@ class _TokenSource:
                 completed.returncode,
             )
             return None
-        secret = completed.stdout.strip()
-        if not secret:
+        output = completed.stdout.strip()
+        if not output:
             _diag("secret_command_empty", "client-secret command returned no credential")
             return None
-        self._client_secret = secret
-        return secret
+        client_id, secret = _parse_credential_output(output)
+        client_id = client_id or self._config.client_id
+        if client_id is None:
+            _diag(
+                "secret_command_client_id",
+                "client-secret command returned no client id and %s is unset",
+                CLIENT_ID_ENV_VAR,
+            )
+            return None
+        self._credentials = (client_id, secret)
+        return self._credentials
 
     def _authorization_details(self) -> str:
         parts = self._config.table.split(".")
@@ -838,14 +890,14 @@ class _TokenSource:
         )
 
     def _mint(self, *, deadline: float | None = None) -> tuple[str, float] | None:
-        client_secret = self._resolve_client_secret()
-        if client_secret is None:
+        credentials = self._resolve_credentials()
+        if credentials is None:
             return None
         resource = f"api://databricks/workspaces/{self._config.workspace_id}/zerobusDirectWriteApi"
         try:
             response = self._client.post(
                 f"{self._config.workspace_url}/oidc/v1/token",
-                auth=(self._config.client_id, client_secret),
+                auth=credentials,
                 data={
                     "grant_type": "client_credentials",
                     "scope": "all-apis",
@@ -867,7 +919,7 @@ class _TokenSource:
                 response.status_code in (401, 403)
                 and self._config.client_secret_command is not None
             ):
-                self._client_secret = None
+                self._credentials = None
             # The body carries the OAuth error (invalid_client, unauthorized
             # authorization_details, …) — the actionable part.
             _diag(
@@ -882,11 +934,18 @@ class _TokenSource:
         except ValueError:
             _diag("token_decode", "token mint returned a non-JSON body")
             return None
+        if not isinstance(body, dict):
+            _diag("token_decode", "token mint returned a non-object JSON body")
+            return None
         token = body.get("access_token")
         if not token:
             _diag("token_missing", "token mint response had no access_token")
             return None
-        expires_in = float(body.get("expires_in", 3600))
+        try:
+            expires_in = float(body.get("expires_in", 3600))
+        except (TypeError, ValueError):
+            _diag("token_expiry", "token mint response had an invalid expires_in")
+            return None
         return token, time.time() + expires_in
 
 
@@ -1007,7 +1066,7 @@ class DebugLogHandler(logging.Handler):
             while not self._stop.is_set():
                 try:
                     batch = self._collect_batch(self._FLUSH_WAIT)
-                    if batch:
+                    if batch or self._has_held_rows():
                         self._send(batch)
                 except _ShutdownDeadline as exc:
                     dropped += exc.rows
@@ -1027,6 +1086,11 @@ class DebugLogHandler(logging.Handler):
                     self._send(remaining)
                 except _ShutdownDeadline as exc:
                     dropped += exc.rows
+            if self._has_held_rows():
+                try:
+                    self._send([])
+                except _ShutdownDeadline as exc:
+                    dropped += exc.rows
         except Exception:  # noqa: BLE001 — shutdown drain is best-effort
             pass
         if dropped:
@@ -1035,6 +1099,14 @@ class DebugLogHandler(logging.Handler):
     _FLUSH_WAIT = _FLUSH_INTERVAL_S
     # Set per worker by close(); None outside the shutdown drain.
     _drain_deadline: float | None = None
+
+    def _has_held_rows(self) -> bool:
+        """Whether ``send`` holds rows from an earlier batch for a retry.
+
+        A sender that defers delivery overrides this so the worker calls
+        ``send`` with an empty batch on idle ticks and during the final drain.
+        """
+        return False
 
     def _collect_batch(self, wait: float) -> list[DebugLogRow]:
         batch: list[DebugLogRow] = []
@@ -1089,6 +1161,11 @@ class DebugLogHandler(logging.Handler):
 class ZerobusLogHandler(DebugLogHandler):
     """Default batched debug-log handler that delivers through ZeroBus."""
 
+    # Rows kept across a failed token mint, oldest first, and the mint backoff.
+    _held_rows: tuple[DebugLogRow, ...]
+    _mint_retry_at: float
+    _mint_backoff_s: float
+
     def __init__(self, config: DebugLogConfig, source: str) -> None:
         self._config = config
         self._delivered_any = False
@@ -1099,7 +1176,17 @@ class ZerobusLogHandler(DebugLogHandler):
         # httpx/token locks may be indeterminate and must not be reused.
         self._client = httpx.Client(timeout=_HTTP_TIMEOUT_S)
         self._tokens = _TokenSource(self._config, self._client)
+        # A forked child must not resend its parent's held rows.
+        self._reset_held_rows()
         super()._start_worker()
+
+    def _reset_held_rows(self) -> None:
+        self._held_rows = ()
+        self._mint_retry_at = 0.0
+        self._mint_backoff_s = 0.0
+
+    def _has_held_rows(self) -> bool:
+        return bool(self._held_rows)
 
     def _run(self) -> None:
         # The worker owns the client captured at start, so close() never shuts
@@ -1117,11 +1204,71 @@ class ZerobusLogHandler(DebugLogHandler):
             raise _ShutdownDeadline(len(batch))
 
     def _post(self, batch: list[DebugLogRow]) -> None:
+        """Send *batch* after any rows held from a failed token mint.
+
+        Without a token the rows are held, bounded, and retried after a backoff
+        on a later batch or idle tick, so a slow or failing credential helper
+        delays delivery instead of losing the runner's startup rows.
+        """
+        if self._drain_deadline is None and time.monotonic() < self._mint_retry_at:
+            if batch:
+                self._hold([*self._held_rows, *batch])
+            return
+        rows = [*self._held_rows, *batch]
+        self._held_rows = ()
+        for start in range(0, len(rows), _BATCH_MAX_RECORDS):
+            chunk = rows[start : start + _BATCH_MAX_RECORDS]
+            try:
+                sent = self._post_chunk(chunk)
+            except _ShutdownDeadline:
+                raise _ShutdownDeadline(len(rows) - start) from None
+            except Exception as exc:  # noqa: BLE001 — lose only the chunk that failed
+                _diag(
+                    "post_error",
+                    "dropped %d row(s) after an unexpected upload error: %s",
+                    len(chunk),
+                    type(exc).__name__,
+                )
+                continue
+            if not sent:
+                self._hold_after_mint_failure(rows[start:])
+                return
+
+    def _hold(self, rows: list[DebugLogRow]) -> None:
+        overflow = len(rows) - _HELD_MAX_RECORDS
+        if overflow > 0:
+            _diag(
+                "held_overflow", "token still unavailable; dropped %d oldest held row(s)", overflow
+            )
+            rows = rows[overflow:]
+        self._held_rows = tuple(rows)
+
+    def _hold_after_mint_failure(self, rows: list[DebugLogRow]) -> None:
+        if self._drain_deadline is not None:
+            # Shutting down: there is no later attempt to wait for.
+            # Own key, so a recent "holding" diag cannot throttle this one away.
+            _diag("held_dropped", "no auth token at shutdown; dropping %d held row(s)", len(rows))
+            raise _ShutdownDeadline(len(rows))  # so the worker counts every lost row
+        self._hold(rows)
+        self._mint_backoff_s = min(
+            max(self._mint_backoff_s * 2, _MINT_RETRY_INITIAL_S), _MINT_RETRY_MAX_S
+        )
+        self._mint_retry_at = time.monotonic() + self._mint_backoff_s
+        _diag(
+            "no_token",
+            "no auth token (mint failing); holding %d row(s), retrying in %.0fs",
+            len(self._held_rows),
+            self._mint_backoff_s,
+        )
+
+    def _post_chunk(self, batch: list[DebugLogRow]) -> bool:
         """POST *batch*, retrying only while ZeroBus cannot have accepted it.
 
         Once close() sets a deadline, new requests and backoffs use the
         remaining budget; an in-flight request is not cancelled. Running out
         raises :class:`_ShutdownDeadline` for the worker to count.
+
+        :returns: ``False`` when no token could be minted, so nothing was sent.
         """
         payload = json.dumps(batch)
         for attempt in range(3):
@@ -1129,9 +1276,8 @@ class ZerobusLogHandler(DebugLogHandler):
             token = self._tokens.token(deadline=self._drain_deadline)
             self._require_budget(batch)  # a slow mint may have used it up
             if not token:
-                # Mint failed — _mint already logged why; note the data loss.
-                _diag("no_token", "no auth token (mint failing); dropping %d row(s)", len(batch))
-                return
+                return False
+            self._mint_backoff_s = 0.0
             deadline = self._drain_deadline
             try:
                 response = self._client.post(
@@ -1156,7 +1302,7 @@ class ZerobusLogHandler(DebugLogHandler):
                     exc,
                     len(batch),
                 )
-                return
+                return True
             if response.status_code == 200:
                 if not self._delivered_any:
                     self._delivered_any = True
@@ -1165,7 +1311,7 @@ class ZerobusLogHandler(DebugLogHandler):
                         self._config.table,
                         len(batch),
                     )
-                return
+                return True
             if response.status_code in (401, 403):
                 # Wrong/expired token audience shows up here (not at mint).
                 _diag(
@@ -1184,6 +1330,7 @@ class ZerobusLogHandler(DebugLogHandler):
             )
             _bounded_sleep(min(0.5 * 2**attempt, 3.0), self._drain_deadline)
         _diag("post_dropped", "dropped %d row(s) after 3 failed insert attempts", len(batch))
+        return True
 
 
 @dataclass(frozen=True, slots=True)

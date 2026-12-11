@@ -1,3 +1,4 @@
+import type { ApprovalSendFailure } from "./approvalSendFailure";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Block walker — converts a flat `AnyBlock[]` into a list of bubble
 // groups for the JSX layer to map over.
@@ -28,7 +29,7 @@ import type {
   ToolExecution,
   ToolResultBlock,
 } from "./blocks";
-import { isTerminalCommandInput, LIVE_ITEM_PREFIX } from "./blocks";
+import { isTerminalCommandInput, itemIdsShownBy, LIVE_ITEM_PREFIX } from "./blocks";
 import { isUserInputElicitation } from "./askUserQuestion";
 import {
   type RoutingDecisionExtras,
@@ -37,8 +38,9 @@ import {
 } from "./routingDecision";
 import type { AssistantMessagePhase } from "./conversationItems";
 import { isSystemUserContent } from "./systemMessage";
+import { readTaskActivity, repeatsTaskMarker } from "./taskActivity";
 import type { AgyPermission, CodexPersistMode, FileEditRequest, RememberScope } from "./types";
-import type { ActiveResponse } from "@/store/types";
+import type { ActiveResponse, UploadFailure } from "@/store/types";
 
 /**
  * UI states for a tool card. The first three line up with values in
@@ -103,7 +105,17 @@ export type RenderItem =
       label: string;
       data: Record<string, unknown>;
     }
-  | { kind: "subagent_activity"; itemId: string | null; data: Record<string, unknown> }
+  | {
+      kind: "subagent_activity";
+      itemId: string | null;
+      data: Record<string, unknown>;
+      /**
+       * Seconds into the turn's work when this task marker landed, on the clock
+       * `Bubble.workedForS` spans, so the marker can split that duration. Only task
+       * markers carry it, and only when the turn's first work shares their clock.
+       */
+      turnElapsedS?: number;
+    }
   | {
       kind: "slash_command";
       itemId: string | null;
@@ -153,14 +165,17 @@ export type RenderItem =
         content?: Record<string, unknown>;
         _meta?: Record<string, unknown>;
       } | null;
+      sendFailure?: ApprovalSendFailure | null;
       askUserQuestion?: Record<string, unknown> | null;
       exitPlanMode?: Record<string, unknown> | null;
       fileEdit?: FileEditRequest | null;
+      cwd?: string | null;
       codexCommand?: {
         command: string;
         cwd: string | null;
         reason: string | null;
         execPolicyAmendment: string[] | null;
+        requestFingerprint?: string | null;
       } | null;
       allowAllEdits?: boolean;
       allowAutoMode?: boolean;
@@ -171,6 +186,20 @@ export type RenderItem =
     };
 
 /** A bubble cluster. The page maps over these. */
+/** A rate-limited send still in the transcript, and what the user can do about it. */
+export interface RateLimitedSend {
+  /** When it goes again on its own; `null` once it's due, or once it waits for Retry. */
+  resendAt: number | null;
+  /** The limit refused this send itself, not only one sent before it. */
+  refused: boolean;
+  /** It ran out of automatic tries, or failed otherwise after one: it waits for Retry. */
+  waitsForRetry: boolean;
+  /** Its last try failed for a reason other than a rate limit. */
+  failed: boolean;
+  retry: () => void;
+  remove: () => void;
+}
+
 export type Bubble =
   | {
       kind: "user";
@@ -188,6 +217,8 @@ export type Bubble =
       content: MessageContentBlock[];
       /** Shell input is literal command text, not Markdown or attachment markers. */
       shellCommand?: string;
+      /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+      origin?: string;
       /** Human author email, when known. */
       createdBy?: string;
       /** Epoch seconds of this message, when known — server-stamped from
@@ -200,12 +231,18 @@ export type Bubble =
        * optimistic→committed swap (no remount/flink).
        */
       stableKey?: string;
+      /** Set when this send's upload failed before posting; its attachment offers Retry. */
+      uploadFailure?: UploadFailure;
+      /** Set on a send a rate limit refused: it waits to go again, or for the user's Retry. */
+      rateLimited?: RateLimitedSend;
     }
   | {
       kind: "assistant";
       responseId: string;
       // Stable, sibling-unique identifier for React keying
       stableId: string;
+      /** Ids of the transcript items this bubble shows; `stableId` need not be one of them. */
+      itemIds?: string[];
       /** Response id of the streamed block that opened this bubble; it keys the bubble. */
       liveOpener?: string;
       lifecycle: ActiveResponse["state"];
@@ -913,6 +950,7 @@ function walkBubbles(
         content:
           b.type === "user_message" ? b.content : [{ type: "input_text", text: `!${b.input}` }],
         ...(b.type === "terminal_command" ? { shellCommand: b.input } : {}),
+        ...(b.type === "user_message" && b.origin !== undefined ? { origin: b.origin } : {}),
         ...(b.ctx.createdBy !== undefined ? { createdBy: b.ctx.createdBy } : {}),
         // Server stamp on cold load, client stamp while live — display
         // only, so either clock is correct here.
@@ -1166,6 +1204,7 @@ function walkBubbles(
       kind: "assistant",
       responseId: groupResponseId,
       stableId,
+      itemIds: groupBlocks.flatMap(itemIdsShownBy),
       ...(liveOpener !== undefined ? { liveOpener } : {}),
       lifecycle,
       error,
@@ -1177,6 +1216,7 @@ function walkBubbles(
         lifecycle,
         crossBubbleResults,
         liveTurnId !== null && groupResponseId === liveTurnId,
+        workBlocks,
       ),
       ...(workedForS !== undefined ? { workedForS } : {}),
       ...(lastActivityAtS !== undefined ? { lastActivityAtS } : {}),
@@ -1481,15 +1521,48 @@ function turnWorkedForS(groupBlocks: AnyBlock[]): number | undefined {
   const first = groupBlocks[0];
   const last = groupBlocks[groupBlocks.length - 1];
   if (first === undefined || last === undefined || first === last) return undefined;
-  if (first.ctx.timestamp > 0 && last.ctx.timestamp >= first.ctx.timestamp) {
-    return last.ctx.timestamp - first.ctx.timestamp;
-  }
+  const clock = sharedClock(first, last);
+  return clock === undefined ? undefined : secondsOn(clock, first, last);
+}
+
+type TurnClock = "page" | "server";
+
+/** The clock both ends of a span carry, page clock first (see `turnWorkedForS`). */
+function sharedClock(first: AnyBlock, last: AnyBlock): TurnClock | undefined {
+  if (first.ctx.timestamp > 0 && last.ctx.timestamp >= first.ctx.timestamp) return "page";
   const firstCreated = first.ctx.createdAtS;
   const lastCreated = last.ctx.createdAtS;
   if (firstCreated !== undefined && lastCreated !== undefined && lastCreated >= firstCreated) {
-    return lastCreated - firstCreated;
+    return "server";
   }
   return undefined;
+}
+
+/** Seconds from `from` to `to` on `clock`, negative when `to` came first. */
+function secondsOn(clock: TurnClock, from: AnyBlock, to: AnyBlock): number | undefined {
+  const stamp = ({ ctx }: AnyBlock): number | undefined => {
+    if (clock === "server") return ctx.createdAtS;
+    return ctx.timestamp > 0 ? ctx.timestamp : undefined;
+  };
+  const start = stamp(from);
+  const end = stamp(to);
+  return start === undefined || end === undefined ? undefined : end - start;
+}
+
+/**
+ * How far into the turn's work a task marker landed, on the clock that spans the
+ * turn. A journal write's marker can be recorded just before the call it marks,
+ * so one ahead of the turn's first work counts from its start.
+ */
+function taskMarkerElapsedS(turnWork: AnyBlock[], marker: NativeToolBlock): number | undefined {
+  const first = turnWork[0];
+  const last = turnWork[turnWork.length - 1];
+  if (first === undefined || last === undefined || readTaskActivity(marker.data) === null) {
+    return undefined;
+  }
+  const clock = sharedClock(first, last);
+  const elapsed = clock === undefined ? undefined : secondsOn(clock, first, marker);
+  return elapsed === undefined ? undefined : Math.max(0, elapsed);
 }
 
 function isSubagentActivityBlock(
@@ -1622,13 +1695,15 @@ function groupHasInterruptedText(blocks: AnyBlock[]): boolean {
  * this bubble's own results and delayed cross-turn outputs alike,
  * while a reused callId can never adopt another turn's output —
  * and tool-state derivation from bubble lifecycle plus the trailing
- * live tool phase.
+ * live tool phase. `turnWork` is the span `turnWorkedForS` measures,
+ * which task markers measure their place in the turn against.
  */
 function buildAssistantItems(
   groupBlocks: AnyBlock[],
   lifecycle: ActiveResponse["state"],
   crossBubbleResults: Map<string, ToolResultBlock>,
   sessionLive = false,
+  turnWork: AnyBlock[] = [],
 ): RenderItem[] {
   // Results render only by folding into a call's card — strip them so
   // an absorbed out-of-band result can't split a text/reasoning run.
@@ -1695,24 +1770,31 @@ function buildAssistantItems(
       // reducer only ever emits one per group, but the schema permits
       // many — preserve that shape).
       for (const ex of b.executions) {
-        items.push(
-          toolItem(
-            ex,
-            b.ctx.itemId,
-            b.ctx.timestamp,
-            // Rid-scoped lookup: a reused callId can't adopt another turn's output.
-            crossBubbleResults.get(`${b.ctx.responseId}:${ex.callId}`),
-            lifecycle,
-            liveToolCallIds.has(ex.callId),
-          ),
+        const item = toolItem(
+          ex,
+          b.ctx.itemId,
+          b.ctx.timestamp,
+          // Rid-scoped lookup: a reused callId can't adopt another turn's output.
+          crossBubbleResults.get(`${b.ctx.responseId}:${ex.callId}`),
+          lifecycle,
+          liveToolCallIds.has(ex.callId),
         );
+        // A journal write the chat marks with a task or plan line gets no row of its own.
+        if (repeatsTaskMarker(ex.name, item.output, item.state === "input-available")) continue;
+        items.push(item);
       }
       i += 1;
       continue;
     }
 
     if (isSubagentActivityBlock(b)) {
-      items.push({ kind: "subagent_activity", itemId: b.ctx.itemId, data: b.data });
+      const turnElapsedS = taskMarkerElapsedS(turnWork, b);
+      items.push({
+        kind: "subagent_activity",
+        itemId: b.ctx.itemId,
+        data: b.data,
+        ...(turnElapsedS !== undefined ? { turnElapsedS } : {}),
+      });
       i += 1;
       continue;
     }
@@ -1811,9 +1893,11 @@ function buildAssistantItems(
         url: b.url,
         status: b.status,
         response: b.response,
+        ...(b.sendFailure ? { sendFailure: b.sendFailure } : {}),
         askUserQuestion: b.askUserQuestion,
         exitPlanMode: b.exitPlanMode,
         fileEdit: b.fileEdit,
+        cwd: b.cwd,
         codexCommand: b.codexCommand,
         allowAllEdits: b.allowAllEdits,
         allowAutoMode: b.allowAutoMode,
@@ -1934,7 +2018,7 @@ function toolItem(
   result: ToolResultBlock | undefined,
   lifecycle: ActiveResponse["state"],
   isLiveToolCall: boolean,
-): RenderItem {
+): Extract<RenderItem, { kind: "tool" }> {
   const output = result?.output ?? execution.output ?? null;
   const startedAt = startedAtTimestamp > 0 ? startedAtTimestamp : null;
   const duration =
@@ -2015,7 +2099,14 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.createdBy !== b.createdBy ||
       a.createdAtS !== b.createdAtS ||
       a.stableKey !== b.stableKey ||
+      a.uploadFailure?.fileId !== b.uploadFailure?.fileId ||
+      a.uploadFailure?.message !== b.uploadFailure?.message ||
+      a.rateLimited?.resendAt !== b.rateLimited?.resendAt ||
+      a.rateLimited?.refused !== b.rateLimited?.refused ||
+      a.rateLimited?.waitsForRetry !== b.rateLimited?.waitsForRetry ||
+      a.rateLimited?.failed !== b.rateLimited?.failed ||
       a.shellCommand !== b.shellCommand ||
+      a.origin !== b.origin ||
       a.content.length !== b.content.length
     )
       return false;

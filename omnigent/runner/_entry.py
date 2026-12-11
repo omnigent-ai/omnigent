@@ -22,9 +22,9 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Generator
-from pathlib import Path
-from tempfile import TemporaryDirectory
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from tempfile import mkdtemp
 from typing import TYPE_CHECKING, cast
 
 import httpx
@@ -34,7 +34,8 @@ from omnigent._platform import IS_WINDOWS, normalize_interactive_shells
 from omnigent.debug_logging import debug_event, runner_primary_session_id
 from omnigent.inner import _proc
 from omnigent.runner.busy_check import RunnerBusyCheck
-from omnigent.runner.identity import RUNNER_AUTH_REJECTED_EXIT_CODE
+from omnigent.runner.identity import RUNNER_AUTH_REJECTED_EXIT_CODE, RUNNER_SLICE_KEY_ENV_VAR
+from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.transports.ws_tunnel.serve import (
     RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX,
     RUNNER_TUNNEL_REJECTION_PREFIX,
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from types import FrameType, TracebackType
 
     from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
+    from omnigent.inner.datamodel import OSEnvSandboxSpec
     from omnigent.runner.native import ResolvedSpec
     from omnigent.runner.transports.ws_tunnel.serve import _ASGIApp
     from omnigent.spec.types import AgentSpec
@@ -78,6 +80,17 @@ _GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S = 15.0
 # expires, so a live session's HTTP callbacks never present an expired
 # token. Well under the server-side token TTL.
 _MANAGED_MINT_REFRESH_SKEW_S = 300.0
+# A rate-limited mint waits the larger of the server's Retry-After (up to its cap) and a
+# jittered backoff that doubles per consecutive 429 from this start up to its cap.
+_MINT_RATE_LIMIT_INITIAL_BACKOFF_S = 1.0
+_MINT_RATE_LIMIT_MAX_BACKOFF_S = 60.0
+_MINT_RATE_LIMIT_MAX_RETRY_AFTER_S = 120.0
+# Callbacks wait up to this long, from a run's first 429, for a rate-limited mint
+# (under the server's 60s wait for the runner to take a message).
+_MINT_RATE_LIMIT_CALLBACK_WAIT_S = 45.0
+# The backoff never holds the mint past this long before that wait ends, so a limit
+# that lifts while callbacks wait still gets a mint in time.
+_MINT_RATE_LIMIT_LAST_TRY_LEAD_S = 2.0
 _logger = logging.getLogger(__name__)
 
 # Module-level singleton set once at runner startup. All later
@@ -113,6 +126,43 @@ def _apply_host_interactive_shells(spec: AgentSpec) -> None:
     if shells is None or native_coding_agent_for_agent_name(getattr(spec, "name", None)) is None:
         return
     spec.terminals = native_shell_terminal_specs(shells)
+
+
+def _apply_host_sandbox_grants(spec: AgentSpec) -> None:
+    """Add the host's ``runner.sandbox_grants`` to every sandbox the spec declares.
+
+    Environments without a sandbox stay unsandboxed, and a grant kind the host does
+    not list is left as authored (``None`` stays ``None``).
+    """
+    read_paths, write_paths = _load_runner_sandbox_grants_from_config()
+    if not read_paths and not write_paths:
+        return
+    for sandbox in _spec_sandboxes(spec):
+        # Sandboxes can be shared between environments, so skip paths already granted.
+        if read_paths:
+            current_reads = sandbox.read_paths or []
+            sandbox.read_paths = [
+                *current_reads,
+                *(path for path in read_paths if path not in current_reads),
+            ]
+        current_writes = {grant.path for grant in sandbox.write_path_specs}
+        added_writes = [path for path in write_paths if path not in current_writes]
+        if added_writes:
+            # Marked so an authored grant for the same resolved path keeps its mode.
+            sandbox.write_paths = [*(sandbox.write_paths or []), *added_writes]
+            sandbox.host_write_paths = [*(sandbox.host_write_paths or []), *added_writes]
+
+
+def _spec_sandboxes(spec: AgentSpec) -> Iterator[OSEnvSandboxSpec]:
+    """Yield the sandboxes of an agent, its terminals, and all nested agents."""
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    terminals = (spec.terminals or {}).values()
+    for environment in [spec.os_env, *(terminal.os_env for terminal in terminals)]:
+        if isinstance(environment, OSEnvSpec) and environment.sandbox is not None:
+            yield environment.sandbox
+    for sub_agent in spec.sub_agents:
+        yield from _spec_sandboxes(sub_agent)
 
 
 def _set_runner_auth_factory(factory: Callable[[], str | None] | None) -> None:
@@ -159,6 +209,33 @@ def _runner_config_path() -> Path:
     return Path.home() / ".omnigent" / "config.yaml"
 
 
+def _runner_config_section() -> dict[str, object]:
+    """Return the ``runner`` mapping from the global config file.
+
+    :returns: The ``runner`` mapping, or ``{}`` when the file, a top-level
+        mapping, or the ``runner`` key is missing.
+    :raises RuntimeError: If the file cannot be read or parsed, or
+        ``runner`` is not a mapping.
+    """
+    import yaml
+
+    path = _runner_config_path()
+    if not path.exists():
+        return {}
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise RuntimeError(f"failed to read runner config from {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        return {}
+    runner_cfg = raw.get("runner")
+    if runner_cfg is None:
+        return {}
+    if not isinstance(runner_cfg, dict):
+        raise RuntimeError("runner config must be a mapping")
+    return runner_cfg
+
+
 def _load_runner_idle_timeout_s_from_config() -> float:
     """Load the runner inactivity timeout from config.
 
@@ -172,23 +249,7 @@ def _load_runner_idle_timeout_s_from_config() -> float:
         the watchdog.
     :raises RuntimeError: If ``runner.idle_timeout_s`` is invalid.
     """
-    import yaml
-
-    path = _runner_config_path()
-    if not path.exists():
-        return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
-        raise RuntimeError(f"failed to read runner config from {path}: {exc}") from exc
-    if not isinstance(raw, dict):
-        return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
-    runner_cfg = raw.get("runner")
-    if runner_cfg is None:
-        return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
-    if not isinstance(runner_cfg, dict):
-        raise RuntimeError("runner config must be a mapping")
-    raw_timeout = runner_cfg.get("idle_timeout_s")
+    raw_timeout = _runner_config_section().get("idle_timeout_s")
     if raw_timeout is None:
         return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
@@ -224,28 +285,56 @@ def _runner_threadpool_max_workers() -> int:
             )
         return workers
 
-    import yaml
-
-    path = _runner_config_path()
-    if not path.exists():
-        return _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
-        raise RuntimeError(f"failed to read runner config from {path}: {exc}") from exc
-    if not isinstance(raw, dict):
-        return _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS
-    runner_cfg = raw.get("runner")
-    if runner_cfg is None:
-        return _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS
-    if not isinstance(runner_cfg, dict):
-        raise RuntimeError("runner config must be a mapping")
-    raw_workers = runner_cfg.get("threadpool_max_workers")
+    raw_workers = _runner_config_section().get("threadpool_max_workers")
     if raw_workers is None:
         return _DEFAULT_RUNNER_THREADPOOL_MAX_WORKERS
     if isinstance(raw_workers, bool) or not isinstance(raw_workers, int) or raw_workers < 1:
         raise RuntimeError("runner.threadpool_max_workers must be a positive integer")
     return raw_workers
+
+
+def _load_runner_sandbox_grants_from_config() -> tuple[list[str], list[str]]:
+    """Load the host's extra sandbox grants from ``runner.sandbox_grants``.
+
+    Uploaded bundles cannot grant host paths, so the trusted host lists them in its
+    own config instead. Every entry must be an absolute path; ``~`` is rejected, and
+    on Windows the path needs a drive or UNC share.
+
+    :returns: ``(read_paths, write_paths)``, each deduplicated in config order and
+        empty when not configured, e.g. ``(["/srv/example/repo/.git"], [])``.
+    :raises RuntimeError: If ``runner.sandbox_grants`` is not a mapping, has an
+        unknown key, or a field is not a list of absolute path strings.
+    """
+    raw_grants = _runner_config_section().get("sandbox_grants")
+    if raw_grants is None:
+        return [], []
+    if not isinstance(raw_grants, dict):
+        raise RuntimeError("runner.sandbox_grants must be a mapping")
+    for key in raw_grants:
+        if key not in ("read_paths", "write_paths"):
+            raise RuntimeError(
+                f"runner.sandbox_grants.{key} is not supported; expected read_paths or write_paths"
+            )
+    return (
+        _runner_sandbox_grant_paths("read_paths", raw_grants.get("read_paths")),
+        _runner_sandbox_grant_paths("write_paths", raw_grants.get("write_paths")),
+    )
+
+
+def _runner_sandbox_grant_paths(field: str, raw_paths: object) -> list[str]:
+    """Validate one ``runner.sandbox_grants`` field as a list of absolute paths."""
+    if raw_paths is None:
+        return []
+    if not isinstance(raw_paths, list):
+        raise RuntimeError(f"runner.sandbox_grants.{field} must be a list of absolute paths")
+    # On Windows, Python 3.12's os.path.isabs also accepts drive-less paths like \data.
+    host_path_type = PureWindowsPath if IS_WINDOWS else PurePosixPath
+    for path in raw_paths:
+        if not isinstance(path, str) or not host_path_type(path).is_absolute():
+            raise RuntimeError(
+                f"runner.sandbox_grants.{field} entries must be absolute paths; got {path!r}"
+            )
+    return list(dict.fromkeys(raw_paths))
 
 
 def _runner_last_activity(
@@ -323,6 +412,22 @@ async def _run_inactivity_monitor(
         await asyncio.sleep(min(poll_interval_s, idle_timeout_s - elapsed_s))
 
 
+class RunnerAuthRateLimitedError(httpx.RequestError):
+    """The runner's token mint is rate limited, so the request was not sent.
+
+    :param retry_after_s: Seconds until the mint may be retried, e.g. ``3.4``.
+    :param limited_for_s: How long the mint has been rate limited, e.g. ``12.0``.
+    """
+
+    def __init__(self, retry_after_s: float, limited_for_s: float) -> None:
+        super().__init__(
+            f"runner token mint rate limited for {limited_for_s:.1f}s; "
+            f"retry in {retry_after_s:.1f}s"
+        )
+        self.retry_after_s = retry_after_s
+        self.limited_for_s = limited_for_s
+
+
 class _RunnerDatabricksAuth(ThreadedAuth):
     """httpx Auth that mints a fresh Databricks OAuth token per request.
 
@@ -353,6 +458,39 @@ class _RunnerDatabricksAuth(ThreadedAuth):
         self._factory = factory
         self._server_url = server_url or os.environ.get(_RUNNER_SERVER_URL_ENV_VAR)
 
+    async def async_auth_flow(
+        self,
+        request: httpx.Request,
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        """Run :meth:`auth_flow`, first waiting out a rate-limited token mint.
+
+        Nothing is sent while the mint is rate limited: the request waits until
+        the mint may be retried. Once the mint has been limited for
+        ``_MINT_RATE_LIMIT_CALLBACK_WAIT_S`` the request raises
+        :class:`RunnerAuthRateLimitedError`.
+
+        :param request: The outgoing httpx request.
+        :yields: The authenticated request, then any retry :meth:`auth_flow` makes.
+        """
+        while True:
+            flow = super().async_auth_flow(request)
+            try:
+                next_request = await anext(flow)
+                break
+            except RunnerAuthRateLimitedError as error:
+                wait_left_s = _MINT_RATE_LIMIT_CALLBACK_WAIT_S - error.limited_for_s
+                if wait_left_s <= 0:
+                    raise
+                await asyncio.sleep(min(error.retry_after_s, wait_left_s))
+        try:
+            while True:
+                response = yield next_request
+                next_request = await flow.asend(response)
+        except StopAsyncIteration:
+            return
+        finally:
+            await flow.aclose()
+
     def auth_flow(
         self,
         request: httpx.Request,
@@ -377,15 +515,17 @@ class _RunnerDatabricksAuth(ThreadedAuth):
         :param request: The outgoing httpx request.
         :yields: The request with the auth header set, or
             unmodified when no factory is configured.
+        :raises RunnerAuthRateLimitedError: When the factory has no token
+            because its mint is rate limited.
         :raises httpx.RequestError: When the factory is configured
-            but returns no token.
+            but returns no token for another reason.
         """
         # Workspace routing: name the workspace or the request routes to the
         # account (the forwarder's POST /events otherwise 403s). Empty when
         # none recorded. Set once here; it persists across the retry yield.
         if self._server_url:
             from omnigent.cli_auth import databricks_request_headers
-            from omnigent.runner.session_requests import REQUEST_HOST_EXTENSION
+            from omnigent.session_host import REQUEST_HOST_EXTENSION
 
             request.headers.update(
                 databricks_request_headers(
@@ -393,7 +533,7 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                 )
             )
         if self._factory is not None:
-            token, declined = _call_factory_with_declined(self._factory)
+            token, declined, rate_limit = _call_factory_with_declined(self._factory)
             if not token:
                 if declined:
                     # The mint declined (400/404 no-auth, intermediary 5xx, or a
@@ -411,6 +551,8 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                         request.headers["Authorization"] = f"Bearer {token}"
                         yield request
                     return
+                if rate_limit is not None:
+                    raise RunnerAuthRateLimitedError(*rate_limit)
                 raise httpx.RequestError("Databricks token refresh returned no token")
             request.headers["Authorization"] = f"Bearer {token}"
         response = yield request
@@ -458,22 +600,29 @@ def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
 
 def _call_factory_with_declined(
     factory: Callable[[], str | None],
-) -> tuple[str | None, bool]:
-    """Fetch a token and the factory's ``declined`` state as one snapshot.
+) -> tuple[str | None, bool, tuple[float, float] | None]:
+    """Fetch a token, the factory's ``declined`` state and any mint rate limit as one snapshot.
 
     Factories that expose ``call_with_declined`` produce the pair atomically
     (under their own lock), so a concurrent decline-reset+mint can't leave a
     caller seeing ``(None, False)`` when a token exists or a decline is
-    latched. Plain factories fall back to two reads.
+    latched. ``call_with_rate_limit`` adds the mint's rate limit to that
+    snapshot, so a concurrent mint can't clear it between reads. Plain
+    factories fall back to two reads and report no rate limit.
 
     :param factory: Runner auth token factory.
-    :returns: ``(token, declined)`` — the token (or ``None``) and whether the
-        factory has definitively declined.
+    :returns: ``(token, declined, rate_limit)`` — the token (or ``None``),
+        whether the factory has definitively declined, and
+        ``(retry_after_s, limited_for_s)`` while its mint is rate limited.
     """
+    with_rate_limit = getattr(factory, "call_with_rate_limit", None)
+    if callable(with_rate_limit):
+        return cast("tuple[str | None, bool, tuple[float, float] | None]", with_rate_limit())
     snapshot = getattr(factory, "call_with_declined", None)
     if callable(snapshot):
-        return cast("tuple[str | None, bool]", snapshot())
-    return factory(), getattr(factory, "declined", False)
+        token, declined = cast("tuple[str | None, bool]", snapshot())
+        return token, declined, None
+    return factory(), getattr(factory, "declined", False), None
 
 
 def _invalidate_auth_token_factory(factory: Callable[[], str | None]) -> bool:
@@ -494,7 +643,7 @@ def _invalidate_auth_token_factory(factory: Callable[[], str | None]) -> bool:
 
 
 class _InitialAuthTokenFactory:
-    """Use a host bearer until rejection, then lazily resolve runner auth."""
+    """Use a host bearer until rejection or a successful proactive refresh."""
 
     def __init__(self, token: str, server_url: str) -> None:
         """
@@ -508,11 +657,66 @@ class _InitialAuthTokenFactory:
         self._retry_discovery_at = 0.0
         self._no_credential_logged = False
         self._lock = threading.Lock()
+        # Serializes renewal resolution, which runs outside ``_lock``.
+        self._renewal_lock = threading.Lock()
 
     def __call__(self) -> str | None:
         """Return the host bearer or a token from the lazy local fallback."""
         with self._lock:
             return self._call_locked()
+
+    def refresh(self) -> str | None:
+        """Resolve renewal credentials without losing a usable bootstrap on failure.
+
+        Resolution runs outside :attr:`_lock`: a reconnect that still has the
+        usable bootstrap must not wait on a slow provider, including one whose
+        renewal was cancelled. A failure keeps the bootstrap and, unlike a real
+        rejection, emits no re-login error.
+        """
+        with self._lock:
+            if self._initial_token is None:
+                return self._call_locked()
+            discovered = self._fallback_factory
+        with self._renewal_lock:
+            fallback, token = self._resolve_fallback(discovered)
+        with self._lock:
+            # Keep a source a concurrent rejection installed meanwhile.
+            if self._fallback_factory is discovered:
+                self._fallback_factory = fallback
+            if token:
+                self._initial_token = None
+                self._no_credential_logged = False
+        return token
+
+    def _resolve_fallback(
+        self, factory: Callable[[], str | None] | None
+    ) -> tuple[Callable[[], str | None] | None, str | None]:
+        """Discover the runner-local credential source if needed and ask it for a token.
+
+        Reads only state fixed at construction, so :meth:`refresh` runs it unlocked.
+
+        :param factory: The source discovered earlier, or ``None`` to discover one.
+        :returns: The source to keep (``None`` when none exists) and its token.
+        """
+        if factory is None:
+            factory = _make_auth_token_factory(
+                self._server_url,
+                _allow_initial_token=False,
+                _proxy_bearer=self._last_initial_token,
+            )
+        token = factory() if factory is not None else None
+        # Managed mint cannot renew itself when its proxy bearer expires —
+        # the injected host bearer before a first mint, or the minted JWT
+        # once a session outlives it. Re-resolve SDK/OIDC in the same call
+        # so the request that hit the failure still gets a credential.
+        if token is None and getattr(factory, "proxy_auth_failed", False):
+            factory = _make_auth_token_factory(
+                self._server_url,
+                _allow_initial_token=False,
+                _allow_delegated_mint=False,
+            )
+            token = factory() if factory is not None else None
+        return factory, token
 
     def _call_locked(self) -> str | None:
         """Body of :meth:`__call__`, run under :attr:`_lock`.
@@ -521,26 +725,9 @@ class _InitialAuthTokenFactory:
         """
         if self._initial_token is not None:
             return self._initial_token
-        if self._fallback_factory is None:
-            if time.monotonic() < self._retry_discovery_at:
-                return None
-            self._fallback_factory = _make_auth_token_factory(
-                self._server_url,
-                _allow_initial_token=False,
-                _proxy_bearer=self._last_initial_token,
-            )
-        token = self._fallback_factory() if self._fallback_factory is not None else None
-        # Managed mint cannot renew itself when its proxy bearer expires —
-        # the injected host bearer before a first mint, or the minted JWT
-        # once a session outlives it. Re-resolve SDK/OIDC in the same call
-        # so the request that hit the failure still gets a credential.
-        if token is None and getattr(self._fallback_factory, "proxy_auth_failed", False):
-            self._fallback_factory = _make_auth_token_factory(
-                self._server_url,
-                _allow_initial_token=False,
-                _allow_delegated_mint=False,
-            )
-            token = self._fallback_factory() if self._fallback_factory is not None else None
+        if self._fallback_factory is None and time.monotonic() < self._retry_discovery_at:
+            return None
+        self._fallback_factory, token = self._resolve_fallback(self._fallback_factory)
         if self._fallback_factory is None:
             self._retry_discovery_at = time.monotonic() + _AUTH_DISCOVERY_RETRY_INTERVAL_S
             if not self._no_credential_logged:
@@ -625,12 +812,13 @@ def _make_auth_token_factory(
     _allow_initial_token: bool = True,
     _allow_delegated_mint: bool = True,
     _proxy_bearer: str | None = None,
+    credential_deadline: float | None = None,
 ) -> Callable[[], str | None] | None:
     """Build a callable that mints fresh auth tokens.
 
     Resolution order:
-      1. Host's current bearer, when injected for runner bootstrap. This is
-         used until rejection; local refreshable auth resolves lazily.
+      1. Host's current bearer, when injected for runner bootstrap. Local
+         refreshable auth resolves on rejection or proactive tunnel renewal.
       2. Host-delegated runner token, when the host launch marker and
          binding token are present.
       3. Stored OIDC token from ``~/.omnigent/auth_tokens.json``
@@ -657,6 +845,8 @@ def _make_auth_token_factory(
     - ``omnigent/host/connect.py`` for the host tunnel's WS upgrade
       headers.
 
+    :param credential_deadline: Optional monotonic deadline for policy-hook credentials.
+        Other callers retain their existing refresh and lock behavior.
     :returns: A sync callable returning a bearer token string, or
         ``None`` when no refresh mechanism is available.
     """
@@ -671,6 +861,7 @@ def _make_auth_token_factory(
     _runner_url = os.environ.get(_RUNNER_SERVER_URL_ENV_VAR)
     if (
         _runner_auth_factory is not None
+        and credential_deadline is None
         and _allow_initial_token
         and _allow_delegated_mint
         and _proxy_bearer is None
@@ -766,9 +957,17 @@ def _make_auth_token_factory(
             # grant when one exists. This is what keeps an unattended host
             # alive past session-JWT expiry — the tunnel rebuilds headers
             # through this factory on every reconnect.
-            refreshed = refresh_stored_token(resolved_server_url)
+            if credential_deadline is None:
+                refreshed = refresh_stored_token(resolved_server_url)
+            else:
+                remaining = credential_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                refreshed = refresh_stored_token(resolved_server_url, lock_timeout=remaining)
             if refreshed:
                 return refreshed
+            if credential_deadline is not None and time.monotonic() >= credential_deadline:
+                return None
             # Nothing to renew with: a near-expiry token that has NOT
             # actually lapsed still authenticates, so prefer it over
             # falling through to no credential at all.
@@ -789,6 +988,9 @@ def _make_auth_token_factory(
             return _factory
     except (ValueError, OSError, ImportError):
         pass
+
+    if credential_deadline is not None and time.monotonic() >= credential_deadline:
+        return None
 
     # Managed-sandbox fallback: no user credential resolved (no stored
     # OIDC token, no Databricks config), but a managed runner still holds
@@ -903,6 +1105,10 @@ class _ManagedMintTokenFactory:
     it), so callers should re-resolve SDK/OIDC rather than send bare requests.
     A bearer-less 401/403 may precede session binding, so it latches a
     recoverable :attr:`declined` and :attr:`declined_without_proxy_bearer`.
+
+    A 429 is neither a refusal nor an auth failure: no mint is sent again
+    until the server's ``Retry-After`` (or a jittered backoff that resets only
+    after a successful mint) has passed. See :meth:`call_with_rate_limit`.
     """
 
     def __init__(
@@ -944,6 +1150,11 @@ class _ManagedMintTokenFactory:
         # True when ``declined`` was latched by a 401/403 sent without a proxy
         # bearer; recoverable via :meth:`reset_decline` like a 5xx decline.
         self.declined_without_proxy_bearer = False
+        # While the mint is rate limited: the monotonic times before which no mint is
+        # sent, and of the first 429 in this run. Both None otherwise.
+        self._rate_limited_until: float | None = None
+        self._rate_limited_since: float | None = None
+        self._rate_limit_backoff_s = _MINT_RATE_LIMIT_INITIAL_BACKOFF_S
 
     def __call__(self) -> str | None:
         """Return a fresh owner JWT, or ``None``.
@@ -952,8 +1163,8 @@ class _ManagedMintTokenFactory:
             definitive server decline, a 5xx with no prior successful mint,
             or a 401/403 with no proxy bearer (sets :attr:`declined`), after
             a mint 401/403 with no still-valid cached token (sets
-            :attr:`proxy_auth_failed`), or on a transient mint failure with
-            no still-valid cached token.
+            :attr:`proxy_auth_failed`), or on a transient mint failure (a 429
+            included) with no still-valid cached token.
         """
         with self._lock:
             return self._call_locked()
@@ -971,6 +1182,10 @@ class _ManagedMintTokenFactory:
             and now < self._cached_expires_at - _MANAGED_MINT_REFRESH_SKEW_S
         ):
             return self._cached_token
+        if self._rate_limited_until is not None and time.monotonic() < self._rate_limited_until:
+            return self._still_valid_cached_token(now)
+        rate_limited_since = self._rate_limited_since
+        self._rate_limited_until = self._rate_limited_since = None
         try:
             token, expires_at = _mint_managed_owner_token(
                 self._mint_url,
@@ -980,6 +1195,9 @@ class _ManagedMintTokenFactory:
             )
         except httpx.HTTPStatusError as exc:
             response = exc.response
+            if response.status_code == 429:
+                self._hold_after_rate_limit(response, rate_limited_since)
+                return self._still_valid_cached_token(now)
             if (
                 response.status_code in (400, 404)
                 or response.is_server_error
@@ -1021,6 +1239,7 @@ class _ManagedMintTokenFactory:
             return self._still_valid_cached_token(now)
         self._cached_token = token
         self._cached_expires_at = expires_at
+        self._rate_limit_backoff_s = _MINT_RATE_LIMIT_INITIAL_BACKOFF_S
         # Promote the minted JWT to proxy bearer so subsequent refreshes
         # through the Apps proxy are authenticated with a valid credential.
         self._proxy_bearer = token
@@ -1035,6 +1254,52 @@ class _ManagedMintTokenFactory:
         """
         with self._lock:
             return self._call_locked(), self.declined
+
+    def call_with_rate_limit(self) -> tuple[str | None, bool, tuple[float, float] | None]:
+        """Return ``(token, declined, rate_limit)`` as one atomic snapshot.
+
+        :returns: The token (or ``None``), the ``declined`` latch, and, while
+            the mint is rate limited, ``(retry_after_s, limited_for_s)``:
+            seconds until the next mint may be sent (``0.0`` once due) and how
+            long the mint has been limited; ``None`` otherwise.
+        """
+        with self._lock:
+            token = self._call_locked()
+            if self._rate_limited_until is None or self._rate_limited_since is None:
+                return token, self.declined, None
+            now = time.monotonic()
+            limited = (max(0.0, self._rate_limited_until - now), now - self._rate_limited_since)
+            return token, self.declined, limited
+
+    def _hold_after_rate_limit(self, response: httpx.Response, since: float | None) -> None:
+        """Hold the next mint until ``Retry-After``, else a jittered backoff that grows per 429.
+
+        While callbacks still wait for this run of 429s, the backoff (never the hint)
+        is cut short so one mint goes out just before their wait ends.
+
+        :param response: The mint's 429 response.
+        :param since: When this run of 429s began, or ``None`` for its first.
+        """
+        from omnigent.util.http_retry import bounded_retry_after_seconds, jittered_retry_delay
+
+        hint = bounded_retry_after_seconds(
+            response, fallback=0.0, max_delay=_MINT_RATE_LIMIT_MAX_RETRY_AFTER_S
+        )
+        delay = jittered_retry_delay(
+            response, backoff=self._rate_limit_backoff_s, max_delay=_MINT_RATE_LIMIT_MAX_BACKOFF_S
+        )
+        if delay is None:  # A hint past the backoff cap holds the mint, up to its own cap.
+            delay = hint
+        now = time.monotonic()
+        since = now if since is None else since
+        last_try_at = since + _MINT_RATE_LIMIT_CALLBACK_WAIT_S - _MINT_RATE_LIMIT_LAST_TRY_LEAD_S
+        if now < last_try_at:
+            delay = max(hint, min(delay, last_try_at - now))
+        self._rate_limited_since = since
+        self._rate_limited_until = now + delay
+        self._rate_limit_backoff_s = min(
+            self._rate_limit_backoff_s * 2, _MINT_RATE_LIMIT_MAX_BACKOFF_S
+        )
 
     def reset_decline(self) -> None:
         """Clear the ``declined`` latch so the next call re-attempts a mint.
@@ -1397,9 +1662,36 @@ def _agent_cache_dest(spec_cache_root: Path, agent_id: str, version: str) -> Pat
     return dest
 
 
+class _SessionSpecWorkdirs:
+    """Extraction directories leased by each session, removed when the session is deleted."""
+
+    def __init__(self) -> None:
+        self._workdirs: dict[str, set[Path]] = {}
+
+    def lease(self, session_id: str) -> set[Path]:
+        return self._workdirs.setdefault(session_id, set())
+
+    async def retain(self, session_id: str, lease: set[Path], workdir: Path) -> bool:
+        """Keep *workdir* for *session_id*; discard it if the session was released meanwhile."""
+        if self._workdirs.get(session_id) is not lease:
+            await asyncio.to_thread(shutil.rmtree, workdir, ignore_errors=True)
+            return False
+        lease.add(workdir)
+        return True
+
+    async def release(self, session_id: str) -> None:
+        workdirs = self._workdirs.pop(session_id, set())
+        for workdir in workdirs:
+            await asyncio.to_thread(shutil.rmtree, workdir, ignore_errors=True)
+
+
 # The server waits 10s for session init, so throttled spec fetches retry well inside that.
 _SPEC_FETCH_429_RETRY_DELAYS_S = (0.5, 1.0, 2.0)
 _SPEC_FETCH_MAX_RETRY_AFTER_S = 2.0
+
+
+class AgentSpecFetchError(RuntimeError):
+    """The session's agent bundle could not be retrieved after a transient failure."""
 
 
 class _AgentSpecCache:
@@ -1410,27 +1702,48 @@ class _AgentSpecCache:
         self._admission = asyncio.Lock()
         self._lock = threading.Lock()
         self._closed = False
+        self._policy_modules: tuple[str, ...] | None = None
 
-    async def resolve(
-        self, response: httpx.Response, agent_id: str, session_id: str
-    ) -> ResolvedSpec:
+    async def resolve(self, response: httpx.Response, agent_id: str) -> ResolvedSpec:
         """Queue before occupying a worker, and retain admission through cancellation."""
         await self._admission.acquire()
-        worker = asyncio.create_task(asyncio.to_thread(self._load, response, agent_id, session_id))
+        worker = asyncio.create_task(asyncio.to_thread(self._load, response, agent_id))
         worker.add_done_callback(self._load_finished)
-        return await asyncio.shield(worker)
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            worker.add_done_callback(self._discard_cancelled_result)
+            raise
 
     def _load_finished(self, worker: asyncio.Task[ResolvedSpec]) -> None:
         self._admission.release()
         if not worker.cancelled():
             worker.exception()
 
-    def _load(self, response: httpx.Response, agent_id: str, session_id: str) -> ResolvedSpec:
+    def _discard_cancelled_result(self, worker: asyncio.Task[ResolvedSpec]) -> None:
+        """Remove the extraction of a resolution whose caller was cancelled."""
+        if worker.cancelled() or worker.exception() is not None:
+            return
+        resolved = worker.result()
+        if resolved.workdir is not None:
+            shutil.rmtree(resolved.workdir, ignore_errors=True)
+
+    def _load(self, response: httpx.Response, agent_id: str) -> ResolvedSpec:
         """Keep cache mutation owned until the worker ends, even after cancellation."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("spec_resolver: agent bundle cache is closed")
-            return _load_agent_spec_bundle(self.root, response, agent_id, session_id)
+            self._register_policy_modules(_policy_modules_from_response(response))
+            return _load_agent_spec_bundle(self.root, response, agent_id)
+
+    def _register_policy_modules(self, modules: tuple[str, ...]) -> None:
+        """Match the registry to the server's module list; no list means no custom handlers."""
+        if modules == self._policy_modules:
+            return
+        from omnigent.policies.registry import load_registry
+
+        load_registry(extra_modules=list(modules))
+        self._policy_modules = modules
 
     def close(self) -> None:
         """Retire the cache before deleting it so queued workers cannot recreate it."""
@@ -1439,12 +1752,42 @@ class _AgentSpecCache:
             shutil.rmtree(self.root, ignore_errors=True)
 
 
+def _policy_modules_from_response(resp: httpx.Response) -> tuple[str, ...]:
+    """Decode the server's configured policy modules; an absent header yields none."""
+    from omnigent.policies.registry import POLICY_MODULES_HEADER
+
+    raw = resp.headers.get(POLICY_MODULES_HEADER)
+    if raw is None:
+        return ()
+    try:
+        decoded = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError("spec_resolver: malformed policy modules header") from exc
+    if not isinstance(decoded, list) or not all(isinstance(item, str) for item in decoded):
+        raise RuntimeError("spec_resolver: malformed policy modules header")
+    return tuple(decoded)
+
+
 def _load_agent_spec_bundle(
-    spec_cache_root: Path, resp: httpx.Response, agent_id: str, session_id: str
+    spec_cache_root: Path, resp: httpx.Response, agent_id: str
 ) -> ResolvedSpec:
-    """Hash, load and publish a validated bundle while its cache lock is held."""
-    from omnigent.automations_availability import AUTOMATIONS_HEADER, without_scheduled_task_tools
+    """Extract and load a fresh bundle while the runner's worker lock is held."""
+    from omnigent.automations_availability import (
+        AUTOMATIONS_HEADER,
+        SPACES_HEADER,
+        USER_INBOX_HEADER,
+        without_scheduled_task_tools,
+        without_space_tools,
+        without_user_inbox_tools,
+    )
     from omnigent.mcp_selection import MCP_SELECTION_HEADER, selected_mcp_spec
+    from omnigent.memory_availability import (
+        MEMORY_HEADER,
+        MEMORY_SEARCH_HEADER,
+        without_memory_search,
+        without_memory_tools,
+    )
+    from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER
     from omnigent.runner.native import ResolvedSpec
     from omnigent.spec import load
 
@@ -1452,34 +1795,46 @@ def _load_agent_spec_bundle(
     # Missing or unknown provenance stays tenant-scoped.
     session_scoped_header = resp.headers.get("X-Agent-Session-Scoped", "true").strip().lower()
     expand_env = session_scoped_header == "false"
-    # The digest keeps a reused agent/version id off a previous bundle's directory.
+    # The bundle identity names the directory for diagnostics only. Every fetch
+    # extracts into a new directory, so files left by earlier resolutions are never parsed.
     version = resp.headers.get("X-Agent-Version", "0")
     digest = hashlib.sha256(resp.content).hexdigest()[:16]
-    dest = _agent_cache_dest(spec_cache_root, agent_id, f"{version}-{digest}")
-    # An older runner may not support sub-agents validated by a newer server.
+    cache_key = _agent_cache_dest(spec_cache_root, agent_id, f"{version}-{digest}")
+    spec_cache_root.mkdir(parents=True, exist_ok=True)
+    dest = Path(mkdtemp(prefix=f"{cache_key.name}-", dir=spec_cache_root))
     try:
-        spec = load(dest, expand_env=expand_env, prune_invalid_sub_agents=True)
-    except Exception:  # noqa: BLE001 — the downloaded bundle must validate before replacement
-        # Cached files can be missing, truncated, or malformed. Validate the
-        # downloaded bundle privately before replacing any cached files.
-        spec_cache_root.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".spec-", dir=spec_cache_root) as staging_dir:
-            staging = Path(staging_dir)
-            load(resp.content, dest=staging, expand_env=expand_env, prune_invalid_sub_agents=True)
-            if dest.exists():
-                shutil.rmtree(dest)
-                _logger.warning(
-                    "Rebuilding incomplete agent bundle cache for %s",
-                    agent_id,
-                    extra={"session_id": session_id},
-                )
-            staging.rename(dest)
-        spec = load(dest, expand_env=expand_env, prune_invalid_sub_agents=True)
-    spec = selected_mcp_spec(spec, json.loads(resp.headers.get(MCP_SELECTION_HEADER, "{}")))
-    # Older servers send no header; keep the tools there, as before.
-    if resp.headers.get(AUTOMATIONS_HEADER) == "0":
-        spec = without_scheduled_task_tools(spec)
-    _apply_host_interactive_shells(spec)
+        # An older runner may not support sub-agents validated by a newer server.
+        # Same rule as the server: only tenant bundles on a multi-user server are checked.
+        local_single_user = resp.headers.get(LOCAL_SINGLE_USER_HEADER) == "1"
+        enforce_handler_allowlist = not expand_env and not local_single_user
+        spec = load(
+            resp.content,
+            dest=dest,
+            expand_env=expand_env,
+            enforce_handler_allowlist=enforce_handler_allowlist,
+            prune_invalid_sub_agents=True,
+        )
+        spec = selected_mcp_spec(spec, json.loads(resp.headers.get(MCP_SELECTION_HEADER, "{}")))
+        # Older servers send no header; keep the tools there, as before.
+        if resp.headers.get(AUTOMATIONS_HEADER) == "0":
+            spec = without_scheduled_task_tools(spec)
+        # Servers that predate the Inbox routes send no header either, so the Inbox
+        # tools need the server to turn them on.
+        if resp.headers.get(USER_INBOX_HEADER) != "1":
+            spec = without_user_inbox_tools(spec)
+        # Only a server with spaces on sends "1"; older ones send nothing.
+        if resp.headers.get(SPACES_HEADER) != "1":
+            spec = without_space_tools(spec)
+        if resp.headers.get(MEMORY_HEADER) != "1":
+            spec = without_memory_tools(spec)
+        elif resp.headers.get(MEMORY_SEARCH_HEADER) != "1":
+            spec = without_memory_search(spec)
+        _apply_host_interactive_shells(spec)
+        # After the shells hook so replaced native-wrapper terminals get the grants too.
+        _apply_host_sandbox_grants(spec)
+    except Exception:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     return ResolvedSpec(spec=spec, workdir=dest)
 
 
@@ -1504,9 +1859,15 @@ async def _resolve_agent_spec_from_server(
     :returns: The parsed :class:`AgentSpec` plus its extracted bundle
         directory, or ``None`` when the server returns 404 for the
         requested agent.
-    :raises RuntimeError: If the server returns a non-200 status
-        other than 404, including a 429 that outlasts the retries.
+    :raises AgentSpecFetchError: For transport errors, credential failures, 5xx
+        responses or exhausted throttling.
+    :raises RuntimeError: For other non-200 responses except 404.
     """
+    from omnigent.automations_availability import (
+        ACCEPTED_TOOL_GROUPS_HEADER,
+        NEGOTIATED_TOOL_GROUPS,
+    )
+    from omnigent.inner.databricks_executor import DatabricksAuthError
     from omnigent.mcp_selection import MCP_SELECTION_HEADER
     from omnigent.native.native_terminal import request_with_429_retry
 
@@ -1520,11 +1881,23 @@ async def _resolve_agent_spec_from_server(
     path = f"/v1/sessions/{session_id}/agent/contents"
     # Every runner re-initializes its sessions when the server restarts, and the
     # resulting burst gets throttled; a failed fetch here fails the session's init.
-    resp = await request_with_429_retry(
-        lambda: server_client.get(path, headers={MCP_SELECTION_HEADER: "1"}),
-        delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,
-        max_retry_after_s=_SPEC_FETCH_MAX_RETRY_AFTER_S,
-    )
+    try:
+        resp = await request_with_429_retry(
+            lambda: server_client.get(
+                path,
+                headers={
+                    MCP_SELECTION_HEADER: "1",
+                    # This runner parses every group, so the bundle comes as written.
+                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                },
+            ),
+            delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,
+            max_retry_after_s=_SPEC_FETCH_MAX_RETRY_AFTER_S,
+        )
+    except (httpx.TransportError, DatabricksAuthError) as error:
+        raise AgentSpecFetchError(
+            f"spec_resolver: GET {path} failed ({type(error).__name__})"
+        ) from error
     if resp.status_code == 404:
         _logger.info(
             "spec_resolver: GET %s returned 404 for missing agent",
@@ -1533,8 +1906,11 @@ async def _resolve_agent_spec_from_server(
         )
         return None
     if resp.status_code != 200:
-        raise RuntimeError(f"spec_resolver: GET {path} failed with HTTP {resp.status_code}")
-    return await spec_cache.resolve(resp, agent_id, session_id)
+        message = f"spec_resolver: GET {path} failed with HTTP {resp.status_code}"
+        if resp.is_server_error or resp.status_code == 429:
+            raise AgentSpecFetchError(message)
+        raise RuntimeError(message)
+    return await spec_cache.resolve(resp, agent_id)
 
 
 def create_app(
@@ -1556,6 +1932,7 @@ def create_app(
     from omnigent.cli_auth import open_server_client
     from omnigent.runner.app import create_runner_app
     from omnigent.runner.identity import (
+        EXECUTION_SOURCE_ENV_VAR,
         OMNIGENT_INTERNAL_WS_ORIGIN,
         OMNIGENT_SESSION_ENV_VALUE,
         OMNIGENT_SESSION_ENV_VAR,
@@ -1580,6 +1957,9 @@ def create_app(
     # claude-sdk SDK merges os.environ. The deny-by-default env scrubbers
     # (os_env, codex, pi) allowlist it so it survives their scrub.
     os.environ[OMNIGENT_SESSION_ENV_VAR] = OMNIGENT_SESSION_ENV_VALUE
+    # Only the server's per-session value may reach a harness, never one this
+    # runner inherited (for example from a session that launched it).
+    os.environ.pop(EXECUTION_SOURCE_ENV_VAR, None)
 
     # Keep the harness manager on its default /tmp/omnigent root.
     # Nesting harness UDS paths under caller-provided temp dirs can
@@ -1601,50 +1981,55 @@ def create_app(
     if auth_token_factory is None and not auth_resolved:
         auth_token_factory = _make_auth_token_factory()
     binding_token = _runner_tunnel_binding_token_from_env()
-    server_client = open_server_client(
-        server_url,
-        auth=_RunnerDatabricksAuth(auth_token_factory),
-        # Announce the runner as a first-party non-browser client via the
-        # sentinel Origin. The server's require_trusted_origin CSRF guard on
-        # the multipart routes (POST /v1/sessions bundle create, file upload
-        # — both reached from tool_dispatch over this client) requires a
-        # trusted Origin; the runner sends none otherwise, so the sentinel is
-        # what lets sys_session_create / sys_upload_file through. The factory
-        # folds the routing/slice-key headers in on top; we pass only the
-        # runner's tunnel-binding token (when present) alongside the Origin.
-        headers={
-            "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
-            **({RUNNER_TUNNEL_TOKEN_HEADER: binding_token} if binding_token is not None else {}),
-        },
-        timeout=httpx.Timeout(5.0, read=None),
-        # NOTE: ``follow_redirects`` deliberately stays False.
-        # ``_RunnerDatabricksAuth.auth_flow`` needs to *see* the
-        # Databricks Apps OAuth login redirect (302 →
-        # ``/oidc/...authorize``) to know it should re-mint the bearer
-        # and retry the original POST. With ``follow_redirects=True``,
-        # httpx walks the redirect chain inside the auth loop and
-        # hands the auth flow only the terminal HTML login page,
-        # defeating the retry. See ``_is_login_redirect_or_unauthorized``.
-        follow_redirects=False,
-    )
+
+    def _server_client_factory() -> httpx.AsyncClient:
+        return open_server_client(
+            server_url,
+            auth=_RunnerDatabricksAuth(auth_token_factory),
+            # Announce the runner as a first-party non-browser client via the
+            # sentinel Origin. The server's require_trusted_origin CSRF guard on
+            # the multipart routes (POST /v1/sessions bundle create, file upload
+            # — both reached from tool_dispatch over this client) requires a
+            # trusted Origin; the runner sends none otherwise, so the sentinel is
+            # what lets sys_session_create / sys_files_upload through. The factory
+            # folds the routing/slice-key headers in on top; we pass only the
+            # runner's tunnel-binding token (when present) alongside the Origin.
+            headers={
+                "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
+                **(
+                    {RUNNER_TUNNEL_TOKEN_HEADER: binding_token}
+                    if binding_token is not None
+                    else {}
+                ),
+            },
+            timeout=httpx.Timeout(5.0, read=None),
+            # NOTE: ``follow_redirects`` deliberately stays False.
+            # ``_RunnerDatabricksAuth.auth_flow`` needs to *see* the
+            # Databricks Apps OAuth login redirect (302 →
+            # ``/oidc/...authorize``) to know it should re-mint the bearer
+            # and retry the original POST. With ``follow_redirects=True``,
+            # httpx walks the redirect chain inside the auth loop and
+            # hands the auth flow only the terminal HTML login page,
+            # defeating the retry. See ``_is_login_redirect_or_unauthorized``.
+            follow_redirects=False,
+        )
+
+    server_client = _server_client_factory()
+    # The runner already knows the host of its own session.
+    remember_session_host(runner_primary_session_id(), os.environ.get(RUNNER_SLICE_KEY_ENV_VAR))
 
     mcp_manager = RunnerMcpManager(
         stdio_cwd=runner_workspace,
         server_client=server_client,
     )
 
-    # Stable extraction root for spec_resolver; bundles get
-    # extracted under here keyed by agent id + version. Lives for
-    # the runner's lifetime (cleaned up in the shutdown handler
-    # below) so AgentSpec path references (skills, bundled files,
-    # etc.) stay valid after spec_resolver returns. Earlier impl
-    # used ``tempfile.TemporaryDirectory()`` inside spec_resolver,
-    # which deleted the dir on return, leaving downstream tools
-    # (terminal dispatch, skill resolution) holding broken Path
-    # references.
+    # Each resolution extracts into a fresh directory under this root; session
+    # teardown removes a session's directories, and shutdown clears the rest.
+    # A temporary root inside spec_resolver would break AgentSpec Path references.
     import tempfile
 
     _spec_cache = _AgentSpecCache(Path(tempfile.mkdtemp(prefix=f"runner-specs-{_runner_id}-")))
+    _session_spec_workdirs = _SessionSpecWorkdirs()
 
     async def spec_resolver(agent_id: str, session_id: str | None = None) -> ResolvedSpec | None:
         """
@@ -1667,12 +2052,22 @@ def create_app(
         :returns: The parsed :class:`AgentSpec`, or ``None`` if
             the server doesn't have the agent.
         """
-        return await _resolve_agent_spec_from_server(
+        lease = _session_spec_workdirs.lease(session_id) if session_id is not None else None
+        resolved = await _resolve_agent_spec_from_server(
             server_client,
             _spec_cache,
             agent_id,
             session_id=session_id,
         )
+        if (
+            resolved is not None
+            and resolved.workdir is not None
+            and lease is not None
+            and session_id is not None
+        ):
+            if not await _session_spec_workdirs.retain(session_id, lease, resolved.workdir):
+                return None
+        return resolved
 
     host_owns_global_cleanup = _runner_host_owns_global_cleanup_from_env()
 
@@ -1711,7 +2106,9 @@ def create_app(
     app = create_runner_app(
         process_manager=pm,
         spec_resolver=spec_resolver,
+        spec_workdir_cleanup=_session_spec_workdirs.release,
         server_client=server_client,
+        mcp_reattach_client_factory=_server_client_factory,
         terminal_registry=_terminal_registry,
         runner_workspace=runner_workspace,
         per_session_workspace=isolate_session,
@@ -1753,6 +2150,14 @@ def create_app(
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.start()
+        # Files staged for terminals: dead terminals' at start, then anything stale hourly.
+        from omnigent.process_logging import data_dir
+        from omnigent.terminals.file_staging import run_terminal_file_sweeper
+
+        app.state.terminal_file_sweeper = asyncio.create_task(
+            run_terminal_file_sweeper(_terminal_registry, data_dir=data_dir()),
+            name="runner-terminal-file-sweeper",
+        )
         if not host_owns_global_cleanup:
             from omnigent.harnesses.codex_native.process_registry import (
                 reconcile_codex_native_process_registry,
@@ -1780,11 +2185,17 @@ def create_app(
 
         :returns: None.
         """
+        await app.state.withdraw_session_compactions()
         _launch_reaper = getattr(app.state, "subagent_launch_reaper", None)
         if _launch_reaper is not None:
             _launch_reaper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await _launch_reaper
+        _file_sweeper = getattr(app.state, "terminal_file_sweeper", None)
+        if _file_sweeper is not None:
+            _file_sweeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _file_sweeper
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.shutdown()
@@ -1866,6 +2277,25 @@ def _handle_loop_exception(
         _logger.error("asyncio callback or task failed", exc_info=exc, extra=extra)
     else:
         _logger.error("asyncio reported an unhandled failure", extra=extra)
+
+
+def _on_tunnel_reconnect(
+    catch_up_scan: Callable[[], Awaitable[None]] | None,
+) -> Callable[[], Awaitable[None]]:
+    """Return the tunnel's reconnect callback: drop PR panel reads, then run *catch_up_scan*.
+
+    While this runner was offline the host served the session's PR panel edits,
+    which this process's cached reads predate.
+    """
+
+    async def reconnected() -> None:
+        from omnigent.runner import pr_resource
+
+        pr_resource.drop_panel_reads()
+        if catch_up_scan is not None:
+            await catch_up_scan()
+
+    return reconnected
 
 
 async def _run_tunnel_from_env() -> None:
@@ -2092,7 +2522,7 @@ async def _run_tunnel_from_env() -> None:
             tunnel_token=binding_token,
             auth_token_factory=auth_token_factory,
             event_dispatcher=event_dispatcher,
-            on_reconnect=getattr(app.state, "catch_up_scan", None),
+            on_reconnect=_on_tunnel_reconnect(getattr(app.state, "catch_up_scan", None)),
             on_activity=_mark_activity,
             report_keep_warm=lambda: sandbox_busy.keep_warm(keep_warm_grace_s),
             shutdown_event=tunnel_shutdown_event,
@@ -2404,6 +2834,9 @@ def main() -> None:
     # hangup cannot kill the runner while they run.
     _ignore_finish_work_signal_until_handled()
     from omnigent.process_logging import configure_process_logging
+    from omnigent.telemetry.request_headers import set_client_component
+
+    set_client_component("runner")
 
     configure_process_logging("runner", force=True)
     _install_crash_logging()

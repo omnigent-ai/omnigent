@@ -17,7 +17,6 @@
   "tests/e2e/test_host_codex_native_e2e.py": 1,
   "tests/e2e/test_native_subagent_terminal_status_e2e.py": 2,
   "tests/e2e/test_pi_interrupt_reap_budget_race_e2e.py": 1,
-  "tests/e2e_ui/agents/test_add_agent_focus_ring_clipping.py": 1,
   "tests/e2e_ui/agents/test_spawn_bounds_fanout_cap.py": 1,
   "tests/e2e_ui/base_path/test_base_path.py": 1,
   "tests/e2e_ui/browser/test_browser_priority_guidance.py": 1,
@@ -41,7 +40,6 @@
   "tests/e2e_ui/sessions/test_reconnect_arca_from_app.py": 2,
   "tests/e2e_ui/sessions/test_sidebar_awaiting_tag_layout.py": 1,
   "tests/e2e_ui/shells/test_new_shell.py": 1,
-  "tests/e2e_ui/test_recorded_page_clip_screenshots.py": 1,
   "tests/e2e_ui/test_sync_fixture_recording.py": 1,
   "tests/frontends/sdk/test_ctrl_c.py": 1,
   "tests/harnesses/claude_native/test_claude_native_bridge.py": 1,
@@ -82,6 +80,5 @@
   "tests/test_opencode_native_mcp_timeout.py": 1,
   "tests/test_opencode_native_provider.py": 1,
   "tests/test_process_logging.py": 1,
-  "tests/test_qwen_native_permissions.py": 1,
-  "tests/testing/test_process_reaper.py": 1
+  "tests/test_qwen_native_permissions.py": 1
 }

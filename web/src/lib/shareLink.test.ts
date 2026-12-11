@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as host from "@/lib/host";
 import { basenamedRouting, reactRouterRouting } from "@/lib/routing";
-import { getShareableSessionLink } from "./shareLink";
+import { getShareableAppLink, getShareableSessionLink } from "./shareLink";
 
 vi.mock("@/lib/host", async (importOriginal) => ({
   ...(await importOriginal<typeof host>()),
@@ -17,6 +17,76 @@ afterEach(() => {
 });
 
 describe("getShareableSessionLink", () => {
+  it("encodes a fullscreen file target under the deployment base path", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    const filePath = "artifacts/财务 report #1 & + %.html";
+    const url = new URL(getShareableSessionLink("conv_1", standalone, filePath));
+
+    expect(url.pathname).toBe("/proxy/6767/c/conv_1");
+    expect([...url.searchParams]).toEqual([
+      ["file", filePath],
+      ["fullscreen", "1"],
+    ]);
+  });
+
+  it("preserves host query parameters when adding a file target", () => {
+    vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue(
+      (path: string) => `https://host.example.com${path}?o=42`,
+    );
+    const url = new URL(getShareableSessionLink("conv_1", embedded, "report.html"));
+
+    expect(url.pathname).toBe("/ml/omnigent-embed/c/conv_1");
+    expect([...url.searchParams]).toEqual([
+      ["o", "42"],
+      ["file", "report.html"],
+      ["fullscreen", "1"],
+    ]);
+  });
+
+  it("falls back to the deployment URL when the host returns an invalid URL", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue(() => "https://[");
+
+    const url = new URL(getShareableSessionLink("conv_1", embedded, "report #1.html"));
+
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe("/proxy/6767/ml/omnigent-embed/c/conv_1");
+    expect([...url.searchParams]).toEqual([
+      ["file", "report #1.html"],
+      ["fullscreen", "1"],
+    ]);
+  });
+
+  it("preserves a relative host transform's prefix and query", () => {
+    vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue((path) => `/embed${path}?host=1`);
+
+    const url = new URL(getShareableSessionLink("conv_1", embedded, "report #1.html"));
+
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe("/embed/ml/omnigent-embed/c/conv_1");
+    expect([...url.searchParams]).toEqual([
+      ["host", "1"],
+      ["file", "report #1.html"],
+      ["fullscreen", "1"],
+    ]);
+  });
+
+  it("preserves hash-router queries and outer host queries for file links", () => {
+    vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue(
+      (path: string) => `https://host.example.com/embed?host=1#${path}?o=42`,
+    );
+    const url = new URL(getShareableSessionLink("conv_1", embedded, "report #1.html"));
+    const route = new URL(url.hash.slice(1), url.origin);
+
+    expect(url.searchParams.get("host")).toBe("1");
+    expect(route.pathname).toBe("/ml/omnigent-embed/c/conv_1");
+    expect([...route.searchParams]).toEqual([
+      ["o", "42"],
+      ["file", "report #1.html"],
+      ["fullscreen", "1"],
+    ]);
+  });
+
   it("prefixes a standalone deployment's origin and base path", () => {
     expect(getShareableSessionLink("conv_1", standalone)).toBe(
       `${window.location.origin}/c/conv_1`,
@@ -42,4 +112,58 @@ describe("getShareableSessionLink", () => {
       "https://host.example.com/embed#/ml/omnigent-embed/c/conv_1?o=42",
     );
   });
+});
+
+describe("getShareableAppLink", () => {
+  // Copied links must be absolute for every transform shape, with or without query parameters.
+  it.each([
+    ["no transform", false, undefined, "ORIGIN/ml/omnigent-embed/projects/web"],
+    ["no transform", true, undefined, "ORIGIN/ml/omnigent-embed/projects/web?ticket=t-1"],
+    [
+      "absolute",
+      false,
+      (path: string) => `https://host.example.com/embed${path}?o=42`,
+      "https://host.example.com/embed/ml/omnigent-embed/projects/web?o=42",
+    ],
+    [
+      "absolute",
+      true,
+      (path: string) => `https://host.example.com/embed${path}?o=42`,
+      "https://host.example.com/embed/ml/omnigent-embed/projects/web?o=42&ticket=t-1",
+    ],
+    [
+      "absolute hash",
+      false,
+      (path: string) => `https://host.example.com/app?o=42#${path}`,
+      "https://host.example.com/app?o=42#/ml/omnigent-embed/projects/web",
+    ],
+    [
+      "absolute hash",
+      true,
+      (path: string) => `https://host.example.com/app?o=42#${path}`,
+      "https://host.example.com/app?o=42#/ml/omnigent-embed/projects/web?ticket=t-1",
+    ],
+    [
+      "relative",
+      false,
+      (path: string) => `/embed${path}?host=1`,
+      "ORIGIN/embed/ml/omnigent-embed/projects/web?host=1",
+    ],
+    [
+      "relative",
+      true,
+      (path: string) => `/embed${path}?host=1`,
+      "ORIGIN/embed/ml/omnigent-embed/projects/web?host=1&ticket=t-1",
+    ],
+  ] as const)(
+    "returns an absolute link for a %s transform (params: %s)",
+    (_kind, withParams, transform, expected) => {
+      vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue(transform);
+      const params = withParams ? new URLSearchParams({ ticket: "t-1" }) : undefined;
+
+      expect(getShareableAppLink("/projects/web", embedded, params)).toBe(
+        expected.replace("ORIGIN", window.location.origin),
+      );
+    },
+  );
 });

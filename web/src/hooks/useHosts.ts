@@ -5,18 +5,33 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
 
+export interface HostDiskStatus {
+  level: "normal" | "low" | "critical";
+  checked_at: number;
+  volumes: {
+    path: string;
+    free_bytes: number;
+    total_bytes: number;
+    level: "normal" | "low" | "critical";
+  }[];
+}
+
 export interface Host {
   host_id: string;
   name: string;
   owner: string;
   status: "online" | "offline";
+  /** Absent on older servers; null until a connected host reports disk usage. */
+  disk_status?: HostDiskStatus | null;
+  /** Browser receipt time for disk reports; client cache metadata, not an API field. */
+  diskStatusReceivedAt?: number;
   /**
    * Sandbox provider backing a server-managed host (e.g. "modal");
    * null for user-connected hosts. Optional because older servers
@@ -30,12 +45,18 @@ export interface Host {
    * "nothing configured".
    */
   configured_harnesses?: Record<string, boolean | string> | null;
+  workspace_file_mentions?: Record<string, boolean> | null;
   /** Non-secret account metadata reported by newer hosts. */
   harness_accounts?: Record<string, HarnessAccount> | null;
   /** Whether this connected host supports on-demand account probes. */
   harness_accounts_supported?: boolean;
   /** Whether this connected host supports the interactive login/logout routes. */
   harness_login_supported?: boolean;
+  /**
+   * Whether this host's runners accept session messages over 8,000 characters.
+   * False when the server can't confirm it; absent from older servers.
+   */
+  long_session_messages_supported?: boolean;
   /**
    * Whether each harness family's launch on this host resolves an
    * AI-Gateway-backed inference config, e.g. `{"claude-native": true,
@@ -68,18 +89,73 @@ interface HostsResponse {
 export async function fetchHosts(
   includeSandbox: boolean,
   sourceHostId?: string | null,
+  signal?: AbortSignal,
 ): Promise<Host[]> {
-  const res = await authenticatedFetch("/v1/hosts");
+  const res = await authenticatedFetch("/v1/hosts", signal ? { signal } : undefined);
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const body = (await res.json()) as HostsResponse;
-  // Hide server-managed sandbox hosts from every host picker: they
-  // are launch targets the server creates on demand (and relaunches
-  // at will), not user-connectable machines, so offering them as
-  // manual targets is misleading. Hosts from older servers lack the
-  // field and are kept. `includeSandbox` opts a caller (the chat-header
-  // HostBadge) back into seeing them so it can label sandbox sessions.
-  if (includeSandbox) return body.hosts;
-  return body.hosts.filter((h) => !h.sandbox_provider || h.host_id === sourceHostId);
+  const receivedAt = Date.now();
+  const hosts = body.hosts.map((host) =>
+    host.disk_status ? { ...host, diskStatusReceivedAt: receivedAt } : host,
+  );
+  return includeSandbox ? hosts : withoutSandboxHosts(hosts, sourceHostId);
+}
+
+// Hide server-managed sandbox hosts from every host picker: they
+// are launch targets the server creates on demand (and relaunches
+// at will), not user-connectable machines, so offering them as
+// manual targets is misleading. Hosts from older servers lack the
+// field and are kept. `includeSandbox` opts a caller (the chat-header
+// HostBadge) back into seeing them so it can label sandbox sessions.
+export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null): Host[] {
+  return hosts.filter((h) => !h.sandbox_provider || h.host_id === sourceHostId);
+}
+
+/** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */
+const HOSTS_QUERY_KEY = ["hosts", { includeSandbox: true }] as const;
+
+export async function fetchHostDetail(hostId: string, signal: AbortSignal): Promise<Host> {
+  const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export function useHostFileMentions(hostId: string | null) {
+  const query = useQuery({
+    queryKey: ["host-file-mentions", hostId, getOmnigentServerIdentity()],
+    queryFn: async ({ signal }) => {
+      const deadline = AbortSignal.timeout(5_000);
+      const host = await fetchHostDetail(
+        hostId!,
+        AbortSignal.any?.([signal, deadline]) ?? deadline,
+      );
+      return host.host_id === hostId && host.status === "online"
+        ? (host.workspace_file_mentions ?? null)
+        : null;
+    },
+    enabled: !!hostId,
+    staleTime: 60_000,
+    refetchInterval: ({ state }) =>
+      state.status === "success" && Object.values(state.data ?? {}).includes(true) ? 60_000 : false,
+    retry: false,
+    retryOnMount: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  });
+  return hostId && query.isSuccess ? query.data : null;
+}
+
+/**
+ * Fetch the host list now and store it where every `useHosts` consumer reads it,
+ * so a host the caller just found shows in the pickers without another poll.
+ * Unfiltered; pass it through `withoutSandboxHosts` for picker semantics.
+ */
+export function fetchHostsNow(queryClient: QueryClient): Promise<Host[]> {
+  return queryClient.fetchQuery({
+    queryKey: HOSTS_QUERY_KEY,
+    queryFn: () => fetchHosts(true),
+    staleTime: 0,
+  });
 }
 
 interface UseHostsOptions {
@@ -97,12 +173,17 @@ export function useHosts(options: UseHostsOptions = {}) {
   const enabled = options.enabled ?? true;
   const includeSandbox = options.includeSandbox ?? false;
   const refetchOnFocus = options.refetchOnFocus ?? false;
+  const sourceHostId = options.sourceHostId;
+  const select = useCallback(
+    (hosts: Host[]) => withoutSandboxHosts(hosts, sourceHostId),
+    [sourceHostId],
+  );
   return useQuery({
-    // Distinct cache key per filtering mode so the picker's filtered
-    // list and the header's unfiltered list don't overwrite each other.
-    // A bare ["hosts"] invalidation still prefix-matches both.
-    queryKey: ["hosts", { includeSandbox, sourceHostId: options.sourceHostId }],
-    queryFn: () => fetchHosts(includeSandbox, options.sourceHostId),
+    // Every consumer shares the one unfiltered list, so a page mixing pickers
+    // and badges polls /v1/hosts once; pickers filter it in `select`.
+    queryKey: HOSTS_QUERY_KEY,
+    queryFn: () => fetchHosts(true),
+    select: includeSandbox ? undefined : select,
     enabled,
     // Readiness is pushed live via WS (hosts_changed → invalidate in
     // SessionUpdatesProvider), so the badge normally clears within seconds of

@@ -8,9 +8,10 @@ from typing import Literal, Protocol
 
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.util.types import Attributes
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from omnigent.runtime.telemetry import telemetry_enabled
+from omnigent.util.http_retry import parse_retry_after, rate_limit_close_hint
 
 _logger = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ DisconnectReason = Literal[
     "peer_closed",
     "ping_timeout",
     "protocol_error",
+    "scheduled_renewal",
     "server_rehome",
     "server_restart",
     "suspend_resume",
@@ -103,11 +105,30 @@ def websocket_close_reason(error: BaseException | None) -> str | None:
     return None
 
 
+def websocket_rate_limit_hint(error: BaseException | None) -> tuple[bool, float | None]:
+    """Return whether *error* is a server rate limit, and the wait the server asked for.
+
+    :param error: The failure that ended a WebSocket attempt, or ``None``.
+    :returns: ``(True, seconds)`` for an HTTP 429 upgrade rejection (``Retry-After``)
+        or a 1013 close with a rate-limit JSON reason (``retry_after_s``), with
+        ``None`` seconds when the server sent no usable hint; ``(False, None)``
+        otherwise.
+    """
+    if isinstance(error, InvalidStatus) and error.response.status_code == 429:
+        # A repeated header is legal on the wire; the first value wins.
+        values = error.response.headers.get_all("Retry-After")
+        return True, parse_retry_after(values[0] if values else None)
+    if websocket_close_code(error) == 1013:
+        return rate_limit_close_hint(websocket_close_reason(error))
+    return False, None
+
+
 def classify_disconnect_reason(
     error: BaseException | None,
     *,
     local_shutdown: bool = False,
     resumed_from_suspend: bool = False,
+    scheduled_renewal: bool = False,
 ) -> DisconnectReason:
     """Map tunnel termination details to a bounded reason.
 
@@ -119,12 +140,16 @@ def classify_disconnect_reason(
     :param local_shutdown: Whether the local process requested shutdown.
     :param resumed_from_suspend: Whether a suspend watcher dropped the stale
         socket to reconnect.
+    :param scheduled_renewal: Whether this side closed a healthy socket to
+        renew it before a proxy's connection lifetime ran out.
     :returns: A stable low-cardinality disconnect reason.
     """
     if local_shutdown:
         return "local_shutdown"
     if resumed_from_suspend:
         return "suspend_resume"
+    if scheduled_renewal:
+        return "scheduled_renewal"
 
     code = websocket_close_code(error)
     close_reason = websocket_close_reason(error) or ""
@@ -205,6 +230,7 @@ class ClientWebSocketMetrics:
         *,
         local_shutdown: bool = False,
         resumed_from_suspend: bool = False,
+        scheduled_renewal: bool = False,
     ) -> None:
         """Record one ended established WebSocket connection.
 
@@ -213,6 +239,7 @@ class ClientWebSocketMetrics:
         :param local_shutdown: Whether the local process requested shutdown.
         :param resumed_from_suspend: Whether the stale socket was dropped after
             system resume.
+        :param scheduled_renewal: Whether this side closed it for a planned renewal.
         """
         attributes: dict[str, str | int] = {
             "tunnel.kind": kind,
@@ -220,6 +247,7 @@ class ClientWebSocketMetrics:
                 error,
                 local_shutdown=local_shutdown,
                 resumed_from_suspend=resumed_from_suspend,
+                scheduled_renewal=scheduled_renewal,
             ),
         }
         close_code = websocket_close_code(error)
@@ -250,6 +278,7 @@ def record_websocket_disconnected(
     *,
     local_shutdown: bool = False,
     resumed_from_suspend: bool = False,
+    scheduled_renewal: bool = False,
 ) -> None:
     """Best-effort record of an ended client WebSocket connection."""
     if not telemetry_enabled():
@@ -260,6 +289,7 @@ def record_websocket_disconnected(
             error,
             local_shutdown=local_shutdown,
             resumed_from_suspend=resumed_from_suspend,
+            scheduled_renewal=scheduled_renewal,
         )
     except Exception:  # Telemetry must never disrupt the tunnel.
         _logger.debug("failed to record WebSocket disconnection metric", exc_info=True)

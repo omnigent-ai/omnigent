@@ -4,9 +4,25 @@ import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-quer
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import { authenticatedFetch } from "@/lib/identity";
+import { muteReadMarker, reconcileMuteLabel } from "@/lib/sessionMute";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
-import { findCachedListRow, LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
+import {
+  findCachedListRow,
+  LIST_ROW_QUERY_ROOTS,
+  sessionReadPatches,
+} from "@/lib/sessionListCache";
+
+// Only GET outcomes establish readability; optimistic row writes cannot change it.
+const sessionReadOutcomes = new WeakMap<object, boolean>();
+const sessionReadGenerations = new WeakMap<object, number>();
+
+export function sessionReadSucceeded(queryClient: QueryClient, id: string | null): boolean {
+  const query = queryClient
+    .getQueryCache()
+    .find({ queryKey: ["conversation-backfill", id], exact: true });
+  return query !== undefined && sessionReadOutcomes.get(query) === true;
+}
 
 /**
  * Fetch a single session as a sidebar-shaped ``Conversation`` object.
@@ -16,44 +32,77 @@ import { findCachedListRow, LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache"
  *
  * @param id - Session id, e.g. ``"conv_abc123"``.
  */
-export async function fetchConversationById(id: string): Promise<Conversation | null> {
+export async function fetchConversationById(
+  id: string,
+  queryClient?: QueryClient,
+): Promise<Conversation | null> {
+  const query = queryClient
+    ?.getQueryCache()
+    .find({ queryKey: ["conversation-backfill", id], exact: true });
+  const generation = query ? (sessionReadGenerations.get(query) ?? 0) + 1 : 0;
+  if (query) sessionReadGenerations.set(query, generation);
+  const streamed = query?.meta?.sessionUpdates ? ({} as Partial<Conversation>) : undefined;
+  if (query) sessionReadPatches.set(query, streamed);
+  const recordOutcome = (readable: boolean) => {
+    if (query && sessionReadGenerations.get(query) === generation) {
+      sessionReadOutcomes.set(query, readable);
+    }
+  };
   const params = new URLSearchParams({ include_items: "false", include_usage: "false" });
+  const readMarker = muteReadMarker();
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}?${params}`);
+  if ([401, 403, 404].includes(res.status)) recordOutcome(false);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const wire = await res.json();
+  recordOutcome(true);
   // This row can be the only way the session enters client state, and
   // session-scoped requests key their replica off the host map.
   setSessionHost(wire.id, sessionRoutingHostId(wire.host_id, wire.labels));
   setSessionParent(wire.id, wire.parent_session_id, wire.labels);
-  return {
-    id: wire.id,
-    object: "conversation",
-    title: wire.title ?? null,
-    created_at: wire.created_at,
-    updated_at: wire.updated_at ?? wire.created_at,
-    labels: wire.labels ?? {},
-    permission_level: wire.permission_level ?? null,
-    family: wire.family,
-    owner: wire.owner ?? null,
-    runner_id: wire.runner_id ?? null,
-    host_id: wire.host_id ?? null,
-    workspace: wire.workspace ?? null,
-    agent_id: wire.agent_id,
-    agent_name: wire.agent_name ?? null,
-    harness: wire.harness ?? null,
-    // The detail response lists the outstanding prompts instead of counting them.
-    pending_elicitations_count: Array.isArray(wire.pending_elicitations)
-      ? wire.pending_elicitations.length
-      : 0,
-    status: wire.status ?? "idle",
-    runner_online: wire.runner_online ?? undefined,
-    host_online: wire.host_online ?? undefined,
-    git_branch: wire.git_branch ?? null,
-    archived: wire.archived ?? false,
-    parent_session_id: wire.parent_session_id ?? null,
-    project_id: wire.project_id ?? null,
-  };
+  return reconcileMuteLabel<Conversation>(
+    {
+      id: wire.id,
+      object: "conversation",
+      title: wire.title ?? null,
+      created_at: wire.created_at,
+      updated_at: wire.updated_at ?? wire.created_at,
+      labels: wire.labels ?? {},
+      permission_level: wire.permission_level ?? null,
+      family: wire.family,
+      owner:
+        wire.owner ??
+        queryClient?.getQueryData<Conversation | null>(["conversation-backfill", id])?.owner ??
+        null,
+      runner_id: wire.runner_id ?? null,
+      host_id: wire.host_id ?? null,
+      workspace: wire.workspace ?? null,
+      agent_id: wire.agent_id,
+      agent_name: wire.agent_name ?? null,
+      harness: wire.harness ?? null,
+      // The detail response lists the outstanding prompts instead of counting them.
+      pending_elicitations_count: Array.isArray(wire.pending_elicitations)
+        ? wire.pending_elicitations.length
+        : 0,
+      status: wire.status ?? "idle",
+      runner_online: wire.runner_online ?? undefined,
+      host_online: wire.host_online ?? undefined,
+      git_branch: wire.git_branch ?? null,
+      archived: wire.archived ?? false,
+      parent_session_id: wire.parent_session_id ?? null,
+      project_id: wire.project_id ?? null,
+      ...streamed,
+    },
+    readMarker,
+  );
+}
+
+/**
+ * Whether `row` says who owns it. A fetched row has no ``owner``, so one the viewer
+ * doesn't own at owner level can't tell whose it is and mustn't stand in for a listed row.
+ */
+export function rowKnowsItsOwner(row: Conversation): boolean {
+  return (row.owner !== null && row.owner !== undefined) || isOwnerLevel(row.permission_level);
 }
 
 /**
@@ -107,22 +156,9 @@ export function useOpenSessionRow(id: string | null): Conversation | null {
     staleTime: 30_000,
     // A 404 resolves to null and is not retried; a failed request is.
     retry: 2,
-    queryFn: async () => {
-      const fetched = await fetchConversationById(id as string);
-      // The detail response has no owner, so keep the one a list row gave.
-      const knownOwner = queryClient.getQueryData<Conversation | null>([
-        "conversation-backfill",
-        id,
-      ])?.owner;
-      return fetched && fetched.owner === null && knownOwner
-        ? { ...fetched, owner: knownOwner }
-        : fetched;
-    },
+    queryFn: () => fetchConversationById(id as string, queryClient),
   });
   const row = listRow ?? data;
   if (id === null || !row || row.id !== id) return null;
-  if ((row.owner === null || row.owner === undefined) && !isOwnerLevel(row.permission_level)) {
-    return null;
-  }
-  return row;
+  return rowKnowsItsOwner(row) ? row : null;
 }
