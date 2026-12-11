@@ -31,9 +31,11 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.CLAUDE_OSC_STATUS,
             Feature.CODEX_PLAN_AT_LAUNCH,
             Feature.GRID_SESSIONS_DISPLAY_UI,
+            Feature.HOST_SAVED_INPUT_SCAN,
             Feature.PEER_SESSION_MESSAGING,
             Feature.PROJECT_KANBAN,
             Feature.PROJECT_REPOSITORY_CREATION,
+            Feature.REDUCED_UI_POLLING,
             Feature.SCRIPTED_SESSIONS,
             Feature.SESSION_ORCHESTRATION,
             Feature.SIBLING_SESSIONS,
@@ -76,6 +78,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "chrome_browser": False,
         "floating_panes": False,
         "shared_session_updates_socket": False,
+        "reduced_ui_polling": True,
         "pull_requests_v2": False,
         "pull_request_open_in_omnigent": False,
         "factory": False,
@@ -96,9 +99,11 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
         "harness_install",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
+        "reduced_ui_polling",
         "scripted_sessions",
         "session_orchestration",
         "sibling_sessions",
@@ -126,9 +131,11 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "automations_v2",
         "claude_osc_status",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
+        "reduced_ui_polling",
         "scripted_sessions",
         "session_orchestration",
         "sibling_sessions",
@@ -149,9 +156,11 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
+        "reduced_ui_polling",
         "scripted_sessions",
         "session_orchestration",
         "sibling_sessions",
@@ -164,7 +173,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
     } - {feature}
 
 
-@pytest.mark.parametrize("feature", ["usage_page", "canvas"])
+@pytest.mark.parametrize("feature", ["usage_page", "canvas", "claude_empty_stdin_shell"])
 def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: f"{feature},-{feature}"})
 
@@ -174,9 +183,11 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
+        "reduced_ui_polling",
         "scripted_sessions",
         "session_orchestration",
         "sibling_sessions",
@@ -237,9 +248,11 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "claude_osc_status",
         "codex_plan_at_launch",
         "grid_sessions_display_ui",
+        "host_saved_input_scan",
         "peer_session_messaging",
         "project_kanban",
         "project_repository_creation",
+        "reduced_ui_polling",
         "scripted_sessions",
         "session_orchestration",
         "sibling_sessions",
@@ -371,6 +384,24 @@ def test_pull_request_open_in_omnigent_follows_pull_requests_v2_unless_named(
     assert flags.frontend_dict()["pull_request_open_in_omnigent"] is enabled
 
 
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("serving_capacity", True),
+        ("serving_capacity,-automation_deferred_starts", False),
+        ("automation_deferred_starts", True),
+    ],
+)
+def test_automation_deferred_starts_follow_serving_capacity_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.AUTOMATION_DEFERRED_STARTS) is enabled
+    assert "automation_deferred_starts" not in flags.frontend_dict()
+
+
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
     # The followed feature turning on by default carries Automatic along, but not an explicit off.
     ramped = tuple(
@@ -420,27 +451,47 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
 
 
 @pytest.mark.parametrize(
-    ("override", "enabled", "intent"),
+    ("feature", "override", "enabled", "intent"),
     [
-        ("", False, FeatureIntent.AUTOMATIC),
-        ("factory", True, FeatureIntent.AUTOMATIC),
-        ("factory,-factory_digest_writes", False, FeatureIntent.OFF),
-        ("factory_digest_writes", True, FeatureIntent.ON),
-        ("factory,-factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_DIGEST_WRITES, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_DIGEST_WRITES, "factory", True, FeatureIntent.AUTOMATIC),
+        (
+            Feature.FACTORY_DIGEST_WRITES,
+            "factory,-factory_digest_writes",
+            False,
+            FeatureIntent.OFF,
+        ),
+        (Feature.FACTORY_DIGEST_WRITES, "factory_digest_writes", True, FeatureIntent.ON),
+        (Feature.FACTORY_DIGEST_WRITES, "factory,-factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_OUTBOX_ELECTION, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_OUTBOX_ELECTION, "factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_OUTBOX_ELECTION, "factory_outbox_election", True, FeatureIntent.ON),
+        (
+            Feature.FACTORY_OUTBOX_ELECTION,
+            "factory,-factory_outbox_election",
+            False,
+            FeatureIntent.OFF,
+        ),
     ],
 )
-def test_digest_writes_follow_factory_unless_explicitly_overridden(
-    override: str, enabled: bool, intent: FeatureIntent
+def test_factory_backend_feature_policies(
+    feature: Feature, override: str, enabled: bool, intent: FeatureIntent
 ) -> None:
     """The deployment policy keeps explicit intents distinct from inherited defaults."""
     flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
-    assert flags.enabled(Feature.FACTORY_DIGEST_WRITES) is enabled
-    assert flags.intent(Feature.FACTORY_DIGEST_WRITES) is intent
-    assert "factory_digest_writes" not in flags.frontend_dict()
+    assert flags.enabled(feature) is enabled
+    assert flags.intent(feature) is intent
+    assert feature.value not in flags.frontend_dict()
 
 
 @pytest.mark.parametrize(
-    "feature", [Feature.AUTOMATIONS, Feature.CLAUDE_OSC_STATUS, Feature.PEER_SESSION_MESSAGING]
+    "feature",
+    [
+        Feature.AUTOMATIONS,
+        Feature.CLAUDE_OSC_STATUS,
+        Feature.CLAUDE_EMPTY_STDIN_SHELL,
+        Feature.PEER_SESSION_MESSAGING,
+    ],
 )
 def test_backend_features_are_not_frontend_visible(feature: Feature) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: feature.value})

@@ -1,0 +1,195 @@
+// Rail journeys guard the Lead toggle, URL state, keyboard controls and attention labels.
+import { useRef, type ComponentProps } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes, useLocation, useSearchParams } from "react-router-dom";
+import { afterEach, expect, it } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { factoryKeys } from "@/lib/factoryApi";
+import { FactoryProjectToolsRail, availableProjectTool } from "./FactoryProjectToolsRail";
+import { projectToolSearch } from "./projectHomeNavigation";
+
+const PROJECT_ID = "example-project";
+const SESSION_ID = "example-lead-session";
+
+function RailJourney({
+  attention,
+}: Pick<ComponentProps<typeof FactoryProjectToolsRail>, "attention">) {
+  const boardAndTicketRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const [search, setSearch] = useSearchParams();
+  const location = useLocation();
+  return (
+    <>
+      <output aria-label="Location">{location.pathname + location.search}</output>
+      <FactoryProjectToolsRail
+        boardAndTicketRef={boardAndTicketRef}
+        innerRef={innerRef}
+        tabsRef={tabsRef}
+        selectedTool={availableProjectTool(search.get("tool"))}
+        onSelectTool={(tool) => setSearch(projectToolSearch(search, tool!))}
+        ticketPanelWidthPx={undefined}
+        attention={attention}
+        renderTool={(tool) => <h2>{tool}</h2>}
+      >
+        <p>Project board</p>
+      </FactoryProjectToolsRail>
+    </>
+  );
+}
+
+afterEach(cleanup);
+
+it("opens the existing Lead URL from the rail, shows pressed state, and toggles it closed", async () => {
+  const user = userEvent.setup();
+  const client = new QueryClient();
+  client.setQueryData(["projects"], [{ id: PROJECT_ID, name: "Example" }]);
+  const identitiesKey = factoryKeys.identities(PROJECT_ID);
+  client.setQueryData(identitiesKey, {
+    data: [{ is_lead: true, active_session_id: SESSION_ID }],
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider delayDuration={0}>
+        <MemoryRouter initialEntries={["/projects/Example?tool=team&folder=notes"]}>
+          <Routes>
+            <Route path="/projects/:projectName" element={<RailJourney />} />
+          </Routes>
+        </MemoryRouter>
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  const lead = screen.getByRole("button", { name: "Lead chat" });
+  const files = screen.getByRole("tab", { name: "Files" });
+  expect(lead.compareDocumentPosition(files) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(lead).toHaveAttribute("aria-pressed", "false");
+  await user.hover(lead);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Lead chat");
+  await user.click(lead);
+  expect(lead).toHaveAttribute("aria-pressed", "true");
+  expect(lead).toHaveAttribute("aria-controls", "project-session-panel");
+  expect(screen.getByLabelText("Location")).toHaveTextContent(
+    `/projects/Example?folder=notes&session=${SESSION_ID}`,
+  );
+  expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+  expect(screen.getByText("Project board")).toBeVisible();
+  await user.click(files);
+  expect(lead).toHaveAttribute("aria-pressed", "false");
+  expect(screen.getByLabelText("Location")).not.toHaveTextContent("session=");
+  expect(screen.getByRole("tabpanel", { name: "Files" })).toBeVisible();
+  await user.click(lead);
+  expect(lead).toHaveAttribute("aria-pressed", "true");
+  await user.keyboard("{Enter}");
+  expect(lead).toHaveAttribute("aria-pressed", "false");
+  expect(screen.getByLabelText("Location")).toHaveTextContent("/projects/Example?folder=notes");
+  expect(
+    within(screen.getByRole("tablist", { name: "Project tools" })).getAllByRole("tab"),
+  ).toHaveLength(3);
+  act(() => client.setQueryData(identitiesKey, { data: [] }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Lead chat" })).toBeNull());
+});
+
+it("preserves attention dots and reason labels for every tool, including Lead chat", async () => {
+  const user = userEvent.setup();
+  const client = new QueryClient();
+  client.setQueryData(["projects"], [{ id: PROJECT_ID, name: "Example" }]);
+  client.setQueryData(factoryKeys.identities(PROJECT_ID), {
+    data: [{ is_lead: true, active_session_id: SESSION_ID }],
+  });
+  const attention = {
+    lead: "Needs response",
+    files: "New files",
+    team: "No reviewer set",
+    automations: "Needs repair",
+  };
+  function journey(marked: boolean) {
+    return (
+      <QueryClientProvider client={client}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={["/projects/Example"]}>
+            <Routes>
+              <Route
+                path="/projects/:projectName"
+                element={<RailJourney attention={marked ? attention : undefined} />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>
+    );
+  }
+  const view = render(journey(true));
+  async function checkAttention(role: string, label: string, reason: string) {
+    const control = screen.getByRole(role, { name: `${label}: ${reason}` });
+    expect(within(control).getByTestId("attention-dot")).toBeInTheDocument();
+    act(() => control.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(`${label}: ${reason}`);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  }
+  await checkAttention("button", "Lead chat", attention.lead);
+  await checkAttention("tab", "Files", attention.files);
+  await checkAttention("tab", "Team", attention.team);
+  await checkAttention("tab", "Automations", attention.automations);
+  view.rerender(journey(false));
+  expect(screen.queryAllByTestId("attention-dot")).toHaveLength(0);
+  expect(screen.getByRole("button", { name: "Lead chat" })).toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: "Team" })).toBeInTheDocument();
+});
+
+// Guards the Lead button's avatar: icon until the Lead is known, then the Lead's initials with no new requests.
+it("shows the Lead's avatar, falling back to the chat icon, without new requests", async () => {
+  const user = userEvent.setup();
+  const requests: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    requests.push(String(input));
+    return Response.json({}, { status: 404 });
+  }) as typeof fetch;
+  try {
+    const client = new QueryClient();
+    client.setQueryData(["projects"], [{ id: PROJECT_ID, name: "Example" }]);
+    const identitiesKey = factoryKeys.identities(PROJECT_ID);
+    client.setQueryData(identitiesKey, {
+      data: [{ is_lead: true, active_session_id: SESSION_ID }],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={["/projects/Example"]}>
+            <Routes>
+              <Route
+                path="/projects/:projectName"
+                element={<RailJourney attention={{ lead: "Needs response" }} />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    const lead = screen.getByRole("button", { name: "Lead chat: Needs response" });
+    expect(within(lead).queryByTestId("rail-lead-avatar")).toBeNull();
+    act(() => {
+      client.setQueryData(identitiesKey, {
+        data: [{ id: "lead-role", name: "Lead", is_lead: true, active_session_id: SESSION_ID }],
+      });
+      client.setQueryData(["session", SESSION_ID], {
+        id: SESSION_ID,
+        harness: "claude-native",
+        agentName: "claude-native-ui",
+      });
+    });
+    const avatar = await within(lead).findByTestId("rail-lead-avatar");
+    expect(avatar).toHaveTextContent("L");
+    expect(within(lead).getByTestId("attention-dot")).toBeInTheDocument();
+    expect(lead).toHaveAccessibleName("Lead chat: Needs response");
+    await user.click(lead);
+    expect(lead).toHaveAttribute("aria-pressed", "true");
+    expect(within(lead).getByTestId("rail-lead-avatar")).toBeInTheDocument();
+    expect(requests).toEqual([]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

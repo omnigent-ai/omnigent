@@ -26,7 +26,6 @@ import {
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { useMenuCloseHandOff } from "@/hooks/useMenuCloseHandOff";
 import { copyText } from "@/lib/clipboard";
-import { hasCommandModifier } from "@/lib/hotkeys";
 import { openLink } from "@/lib/openLinkInApp";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import type { ReviewComment, ReviewThread } from "@/lib/pullRequestReviewThreads";
@@ -47,6 +46,7 @@ import {
   commentReactionActions,
   commentActionRowsKey,
   commentPermalink,
+  opensCommentLink,
 } from "./commentActions";
 import { type CommentEditing, usePullRequestCommentEditing } from "./usePullRequestCommentEditing";
 import { type CommentReactionsModel, useCommentReactions } from "./useCommentReactions";
@@ -78,7 +78,9 @@ export interface PullRequestCommentActions {
   rows: CommentActionRow[];
   /** Make this the comment ⌘K acts on; the card calls it on focus and when its menu opens. */
   claim: () => void;
-  /** ⌘-click (Ctrl-click off macOS) on the comment's time opens it; a plain click does nothing. */
+  /** The comment's own link, which its time links to; null where it has none. */
+  permalink: string | null;
+  /** A click on the comment's time, plain or ⌘-click (Ctrl-click off macOS), opens its link. */
   onTimeClick: (event: MouseEvent) => void;
 }
 
@@ -144,11 +146,11 @@ export function usePullRequestCommentActions(
   }, [scope, release, claimToken]);
   useEffect(() => () => release(claimToken), [release, claimToken]);
   const onTimeClick = (event: MouseEvent) => {
-    if (!permalink || !hasCommandModifier(event)) return;
+    if (!permalink || !opensCommentLink(event)) return;
     event.preventDefault();
     openLink(conversationId, permalink);
   };
-  return { rows, claim, onTimeClick };
+  return { rows, claim, permalink, onTimeClick };
 }
 
 /**

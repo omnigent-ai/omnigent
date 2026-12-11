@@ -169,6 +169,13 @@ class _ResumeSnapshotServerClient(NullServerClient):
         return _Response()
 
 
+def _fresh_claude_startup_prompt(args: list[str]) -> str:
+    flag = "--append-system-prompt-file"
+    assert args.count(flag) == 1
+    assert "--append-system-prompt" not in args
+    return Path(args[args.index(flag) + 1]).read_text(encoding="utf-8")
+
+
 def _load_claude_invocation_settings(args: list[str]) -> dict[str, Any]:
     settings_path = Path(args[args.index("--settings") + 1])
     return json.loads(settings_path.read_text(encoding="utf-8"))
@@ -2585,7 +2592,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Host-spawned launch emits ``--append-system-prompt`` with the agent's
+    Host-spawned launch emits ``--append-system-prompt-file`` with the agent's
     author instructions and stable image guidance.
 
     The managed-host wiring in ``runner/native/orchestration.py``
@@ -2655,9 +2662,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     )
 
     args = captured["spec"].args
-    assert "--append-system-prompt" in args, f"missing --append-system-prompt in {args!r}"
-    idx = args.index("--append-system-prompt")
-    assert args[idx + 1] == (
+    assert _fresh_claude_startup_prompt(args) == (
         f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )
 
@@ -2807,7 +2812,7 @@ async def test_auto_create_claude_terminal_offers_its_own_notes_on_the_first_lau
             agent_spec=agent_spec,
         )
         args = captured["spec"].args
-        prompts.append(args[args.index("--append-system-prompt") + 1])
+        prompts.append(_fresh_claude_startup_prompt(args))
 
     offers = [("Claude Code's own memory" in prompt) for prompt in prompts]
     assert offers == ([True, False] if offered else [False, False])
@@ -2883,7 +2888,7 @@ async def test_auto_create_claude_terminal_keeps_the_offer_for_a_retry_after_a_f
     prompts = []
     for _ in range(2):
         args = (await _launch())["spec"].args
-        prompts.append(args[args.index("--append-system-prompt") + 1])
+        prompts.append(_fresh_claude_startup_prompt(args))
     assert [("Claude Code's own memory" in prompt) for prompt in prompts] == [True, False]
 
 
@@ -2954,7 +2959,7 @@ async def test_auto_create_claude_terminal_offers_the_notes_of_the_launched_clau
     )
 
     args = captured["spec"].args
-    prompt = args[args.index("--append-system-prompt") + 1]
+    prompt = _fresh_claude_startup_prompt(args)
     assert str(tmp_path / "runner-config") not in prompt
     offers = tmp_path / "omnigent-data" / "memory-import-offers"
     if case == "wrapper-config-dir":
@@ -3988,12 +3993,10 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
     startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     if resumed:
         assert "--append-system-prompt" not in launched_args
+        assert "--append-system-prompt-file" not in launched_args
         assert startup_context.read_text(encoding="utf-8") == WORKSPACE_IMAGE_INSTRUCTION
     else:
-        assert (
-            launched_args[launched_args.index("--append-system-prompt") + 1]
-            == WORKSPACE_IMAGE_INSTRUCTION
-        )
+        assert _fresh_claude_startup_prompt(launched_args) == WORKSPACE_IMAGE_INSTRUCTION
         assert not startup_context.exists()
 
     permission_mode_index = launched_args.index("--permission-mode")
@@ -7431,7 +7434,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
     # early no longer cascades into "no server running" (#540).
     assert spec.keep_alive_after_exit is True
     args = spec.args
-    assert args[args.index("--append-system-prompt") + 1] == WORKSPACE_IMAGE_INSTRUCTION
+    assert _fresh_claude_startup_prompt(args) == WORKSPACE_IMAGE_INSTRUCTION
     settings = _load_claude_invocation_settings(args)
     assert "PermissionRequest" in settings["hooks"]
     permission_hook = settings["hooks"]["PermissionRequest"][0]["hooks"][0]
@@ -7658,7 +7661,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
     )
     # A pinned session's spawns stay on the claude family, so it gets neither
     # the routed-spawn note nor the pre-approvals the cross-family hop needs.
-    assert spec.args[spec.args.index("--append-system-prompt") + 1] == WORKSPACE_IMAGE_INSTRUCTION
+    assert _fresh_claude_startup_prompt(spec.args) == WORKSPACE_IMAGE_INSTRUCTION
 
 
 async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_routed(
@@ -7687,7 +7690,7 @@ async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_rout
     # The custom-slot pin tracks the launched 1M-capable Opus and carries [1m].
     assert spec.env["ANTHROPIC_CUSTOM_MODEL_OPTION"] == "databricks-claude-opus-4-7[1m]"
     # And the auto-harness extras, which only make sense alongside the router.
-    assert "--append-system-prompt" in spec.args
+    assert "mcp__omnigent__sys_session_create" in _fresh_claude_startup_prompt(spec.args)
     allowed = spec.args[spec.args.index("--allowedTools") + 1]
     assert "mcp__omnigent__sys_session_create" in allowed
 

@@ -11,6 +11,7 @@ folder, never an everyday Chrome profile::
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import threading
 from collections.abc import AsyncIterator, Iterator
@@ -18,11 +19,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from omnigent.host.chrome_browser_host import ChromeBrowserHost
 from omnigent.runner.chrome_browser import bridge_chrome_browser_to_websocket
 from omnigent.runner.chrome_browser_state import read_state
-from tests._helpers.chrome_browser import FakeChromeBrowserViewer
+from tests._helpers.chrome_browser import FakeChromeBrowserViewer, decode_viewer_frame
 from tests._helpers.polling import poll_until_async
 
 _BINARY_ENV = "OMNIGENT_TEST_CHROME_BINARY"
@@ -72,13 +74,13 @@ async def real_chrome(tmp_path: Path) -> AsyncIterator[ChromeBrowserHost]:
 
 
 async def _attach(
-    chrome_host: ChromeBrowserHost, session_id: str
+    chrome_host: ChromeBrowserHost, session_id: str, *, read_only: bool = False
 ) -> tuple[FakeChromeBrowserViewer, asyncio.Task[None]]:
     viewer = FakeChromeBrowserViewer()
     bridge = asyncio.create_task(
         bridge_chrome_browser_to_websocket(
             viewer,
-            read_only=False,
+            read_only=read_only,
             cdp_url=chrome_host.cdp_url,
             session_id=session_id,
             state_file=chrome_host.state_file,
@@ -115,3 +117,45 @@ async def test_real_chrome_loads_a_page_and_gives_each_session_its_own_tab(
     for viewer in (first, second):
         viewer.disconnect()
     await asyncio.wait_for(asyncio.gather(first_bridge, second_bridge), timeout=10)
+
+
+async def test_real_chrome_streams_frames_at_the_viewers_pixel_density(
+    real_chrome: ChromeBrowserHost, page_url: str
+) -> None:
+    driver, driver_bridge = await _attach(real_chrome, "session-a")
+    driver.say(type="navigate", url=page_url)
+    # A read-only viewer of the same session watches the same tab.
+    watcher, watcher_bridge = await _attach(real_chrome, "session-a", read_only=True)
+    assert watcher.of_type("state")[-1]["tab_id"] == driver.of_type("state")[-1]["tab_id"]
+    frame_headers: dict[int, dict[tuple[int, int], dict[str, int]]] = {}
+
+    def has_frame(viewer: FakeChromeBrowserViewer, size: tuple[int, int]) -> bool:
+        seen = frame_headers.setdefault(id(viewer), {})
+        while viewer.frames:
+            header, jpeg = decode_viewer_frame(viewer.frames.pop(0))
+            viewer.say(type="frame_ack", seq=header["seq"])
+            seen[Image.open(io.BytesIO(jpeg)).size] = header
+        return size in seen
+
+    # Chrome runs at 2x, so frames are 2x until a 1x viewer's cap scales them down; frames
+    # seen before each request are dropped, since uncapped ones are already 2x.
+    for driver_density, driver_size in ((1, (800, 600)), (2, (1600, 1200))):
+        driver.say(type="resize", width=800, height=600, device_scale_factor=driver_density)
+        watcher.say(type="resize", width=800, height=600, device_scale_factor=1)
+        # A screencast sends frames as the page repaints, and this page is static.
+        driver.say(type="reload")
+        frame_headers.clear()
+        await poll_until_async(
+            lambda size=driver_size: has_frame(driver, size) and has_frame(watcher, (800, 600)),
+            timeout_s=30,
+        )
+        # Pointer coordinates stay in CSS pixels.
+        for viewer, size in ((driver, driver_size), (watcher, (800, 600))):
+            header = frame_headers[id(viewer)][size]
+            assert (header["width"], header["height"]) == (800, 600)
+    # The driver's 2x never enlarges the watcher's frames.
+    assert (1600, 1200) not in frame_headers[id(watcher)]
+
+    for viewer in (driver, watcher):
+        viewer.disconnect()
+    await asyncio.wait_for(asyncio.gather(driver_bridge, watcher_bridge), timeout=10)

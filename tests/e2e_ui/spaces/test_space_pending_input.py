@@ -17,6 +17,7 @@ dedicated server with the ``spaces`` feature on; no LLM runs.
 from __future__ import annotations
 
 import os
+import re
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -213,8 +214,16 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     base = spaces_server
     question_id = _session(base)
     permission_id = _session(base)
+    for session_id in (question_id, permission_id):
+        response = httpx.patch(
+            f"{base}/v1/sessions/{session_id}", json={"title": session_id}, timeout=10.0
+        )
+        response.raise_for_status()
     inbox = page.context.new_page()
     inbox.goto(f"{base}/inbox")
+    inbox_items = inbox.locator(_INBOX_ITEM).filter(
+        has_text=re.compile(f"{re.escape(question_id)}|{re.escape(permission_id)}")
+    )
 
     space_id = _create_where_was_i(page, base)
     _seed_scan(base, space_id, question_id, permission_id)
@@ -240,7 +249,7 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     # from the space's own poll; these runner-less sessions read as idle there.)
     for card in (question_card, push_card):
         expect(card.get_by_role("button", name="Answer")).to_be_visible(timeout=_UI_MS)
-    expect(inbox.locator(_INBOX_ITEM)).to_have_count(2, timeout=_UI_MS)
+    expect(inbox_items).to_have_count(2, timeout=_UI_MS)
 
     # The question: Escape closes without answering and returns focus to the Answer button.
     question_answer = question_card.get_by_role("button", name="Answer")
@@ -269,7 +278,7 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     # Submitting hands focus to the space frame container (not body or the iframe itself).
     expect(page.locator("iframe[sandbox]").first.locator("..")).to_be_focused(timeout=10_000)
     expect(question_card.get_by_role("button", name="Answer")).to_have_count(0, timeout=10_000)
-    expect(inbox.locator(_INBOX_ITEM)).to_have_count(1, timeout=_UI_MS)
+    expect(inbox_items).to_have_count(1, timeout=_UI_MS)
 
     # The approval: approving from the space drains the Inbox and allows the hook.
     push_card.get_by_role("button", name="Answer").click()
@@ -279,14 +288,18 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     approval.get_by_role("button", name="Approve", exact=True).click()
     decision = _answered(push, push_sink)["hookSpecificOutput"]["decision"]
     assert decision["behavior"] == "allow", decision
-    expect(inbox.locator(_INBOX_ITEM)).to_have_count(0, timeout=_UI_MS)
+    expect(inbox_items).to_have_count(0, timeout=_UI_MS)
     expect(push_card.get_by_role("button", name="Answer")).to_have_count(0, timeout=10_000)
 
     # Reverse: a new question answered in the Inbox clears the space's card.
     again, again_sink = _park(base, question_id, _question(_FLAG_QUESTION, "call_q2"))
     expect(question_card.get_by_role("button", name="Answer")).to_be_visible(timeout=_UI_MS)
     # The Inbox that was open through the first question shows the new one, not that answer.
-    inbox_form = inbox.locator(_INBOX_ITEM).locator(_FORM).first
+    inbox_question = inbox_items.filter(has_text=question_id)
+    expect(inbox_question).to_be_visible(timeout=_UI_MS)
+    if inbox_question.get_attribute("data-expanded") == "false":
+        inbox_question.get_by_role("button", expanded=False).click()
+    inbox_form = inbox_question.locator(_FORM)
     expect(inbox_form.get_by_text(_FLAG_QUESTION)).to_be_visible(timeout=_UI_MS)
     inbox_form.get_by_role("radio", name="CSV").check()
     inbox_form.locator(_SUBMIT).click()

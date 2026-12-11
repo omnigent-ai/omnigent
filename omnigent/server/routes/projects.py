@@ -283,23 +283,22 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         expected_runtime_config: dict[str, Any] | None = None
         if body.config is not None:
-            current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-            if current is None:
-                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-            settings = current.config.get("factory")
-            runtime_changed = factory_project_runtime_target(
-                body.config
-            ) != factory_project_runtime_target(current.config)
             factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
-            if (
-                runtime_changed
-                and isinstance(settings, dict)
-                and settings.get("enabled") is True
-                and callable(factory_enabled_for)
-                and factory_enabled_for(user_id)
-            ):
-                await _validate_factory_runtime(request, user_id, body.config)
-            expected_runtime_config = current.config
+            if callable(factory_enabled_for) and factory_enabled_for(user_id):
+                current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                if current is None:
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                settings = current.config.get("factory")
+                runtime_changed = factory_project_runtime_target(
+                    body.config
+                ) != factory_project_runtime_target(current.config)
+                if (
+                    runtime_changed
+                    and isinstance(settings, dict)
+                    and settings.get("enabled") is True
+                ):
+                    await _validate_factory_runtime(request, user_id, body.config)
+                expected_runtime_config = current.config
         update_kwargs: dict[str, Any] = {
             "user_id": user_id,
             "name": body.name,

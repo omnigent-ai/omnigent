@@ -23,8 +23,14 @@ export function ChatPullRequestLinkMenu({
   sessionId,
   url,
   pullRequest,
+  disabled = false,
   children,
 }: {
+  /**
+   * Keeps the menu shut and ⌘K's actions off, as for a link in a reply still streaming in; the
+   * link stays the same.
+   */
+  disabled?: boolean;
   /** The chat's session; without one the link keeps the platform's menu. */
   sessionId: string | undefined;
   url: string;
@@ -32,9 +38,10 @@ export function ChatPullRequestLinkMenu({
   pullRequest?: CodeHostPullRequest;
   children: ReactElement;
 }) {
+  // ⌘K offers nothing for a disabled link either; once it's enabled, a focused one gets it in place.
   const focusTarget = useMemo(
-    () => (sessionId ? { sessionId, url, pullRequest } : null),
-    [sessionId, url, pullRequest],
+    () => (sessionId && !disabled ? { sessionId, url, pullRequest } : null),
+    [sessionId, url, pullRequest, disabled],
   );
   const onFocus = useFocusedPullRequestLinkSource(focusTarget);
   // A link finishing later shows its pull request in this chat's own pane.
@@ -42,7 +49,7 @@ export function ChatPullRequestLinkMenu({
   if (!sessionId) return children;
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild onFocus={onFocus}>
+      <ContextMenuTrigger asChild onFocus={onFocus} disabled={disabled}>
         {children}
       </ContextMenuTrigger>
       <ContextMenuContent data-testid="chat-pull-request-link-menu">

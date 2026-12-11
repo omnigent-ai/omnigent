@@ -30,6 +30,9 @@ from omnigent.api.workspace.v1alpha1.workspace_connect import (
     WorkspaceService as WorkspaceServiceMethods,
 )
 from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
+    CapturePhase,
+    CaptureProblem,
+    CaptureWorkingCopyResponse,
     GetCapabilitiesRequest,
     GetCapabilitiesResponse,
     PullRequestFailure,
@@ -41,6 +44,7 @@ from omnigent.host.frames import (
     PullRequestVouch,
     encode_host_frame,
 )
+from omnigent.host.workspace_git.snapshot_subscriptions import SessionStreams
 from omnigent.host.workspace_methods import (
     CANCELLABLE_STREAMS,
     PULL_REQUEST_FINDERS,
@@ -131,6 +135,9 @@ _VIEWER_SHAPES: dict[str, Callable[[dict[str, Any], PullRequestViewer], dict[str
 VIEWER_SHAPED_METHODS = frozenset(_VIEWER_SHAPES)
 # Served only while the workspace_content_search flag is on.
 _CONTENT_SEARCH_METHOD = "SearchText"
+_CAPTURE_METHOD = "CaptureWorkingCopy"
+# Capture streams each session holds open through this server, counted before the host.
+_CAPTURE_STREAMS = SessionStreams()
 
 
 @dataclass(frozen=True)
@@ -426,18 +433,27 @@ def _host_forwarder(method: WorkspaceMethod) -> Callable[..., object]:
             self: HostWorkspaceService, request: Message, _ctx: RequestContext
         ) -> AsyncIterator[Message]:
             self._check_served(method)
-            messages = (
-                self._pull_request_stream(method, request)
-                if method.pull_request
-                else self._forward(
-                    method.name,
-                    request,
-                    cancel_when_abandoned=method.name in CANCELLABLE_STREAMS,
+            route = self._pull_requests
+            counted = route.session_id if method.name == _CAPTURE_METHOD and route else None
+            with _CAPTURE_STREAMS.hold(counted) as allowed:
+                if not allowed:
+                    yield CaptureWorkingCopyResponse(
+                        phase=CapturePhase.CAPTURE_PHASE_FAILED,
+                        problem=CaptureProblem.CAPTURE_PROBLEM_BUSY,
+                    )
+                    return
+                messages = (
+                    self._pull_request_stream(method, request)
+                    if method.pull_request
+                    else self._forward(
+                        method.name,
+                        request,
+                        cancel_when_abandoned=method.name in CANCELLABLE_STREAMS,
+                    )
                 )
-            )
-            async with aclosing(messages) as replies:
-                async for message in replies:
-                    yield method.response_type.FromString(message)
+                async with aclosing(messages) as replies:
+                    async for message in replies:
+                        yield method.response_type.FromString(message)
 
         forward_stream.__name__ = method.python_name
         return forward_stream

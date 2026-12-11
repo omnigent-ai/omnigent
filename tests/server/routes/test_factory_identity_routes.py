@@ -30,6 +30,7 @@ from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import (
     NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_PENDING,
@@ -113,9 +114,18 @@ MANAGER_OVERRIDES: dict[str, Any] = {
 }
 
 
+async def _remove_creation_session(client: httpx.AsyncClient, identity: dict[str, Any]) -> None:
+    if session_id := identity["active_session_id"]:
+        factory = client._transport.app.state.factory
+        assert await factory.conversation_store.delete_conversation(session_id)
+        stored = factory.identities.get_identity(identity["project_id"], identity["id"])
+        assert stored is not None and stored.active_session_id is None
+
+
 async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body: Any) -> str:
     created = await client.post(_url(project_id), json={"name": name, **body}, headers=AS_ALICE)
     assert created.status_code == 200, created.text
+    await _remove_creation_session(client, created.json())
     return created.json()["id"]
 
 
@@ -436,16 +446,16 @@ async def test_retired_identities_start_no_sessions_and_the_router_has_a_default
     assert pages.json()["next_cursor"] and pages.json()["router_identity_id"] == LEAD
 
 
-async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri: str) -> None:
+async def test_an_owner_or_manager_in_person_chooses_the_reviewer(board: Any, db_uri: str) -> None:
     client, _app, project_id = board
     url = f"/v1/projects/{project_id}/factory/reviewer"
     checker = await _create(client, project_id, "Checker")
     other = await _create(client, project_id, "Other")
     _share(db_uri, project_id, LEVEL_MANAGE)
-    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+    for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         refused = await client.put(url, json={"identity_id": checker}, headers=headers)
         assert refused.status_code == 403, refused.text
-    chosen = await client.put(url, json={"identity_id": checker}, headers=AS_ALICE)
+    chosen = await client.put(url, json={"identity_id": checker}, headers=AS_BOB)
     assert chosen.status_code == 200
     assert chosen.json() == {
         "object": "project.reviewer",
@@ -620,7 +630,7 @@ def _stored_reviewers(db_uri: str, project_id: str) -> object:
     return project_settings.factory_settings(project.config).get(REVIEWER_SETTING)
 
 
-async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
+async def test_an_owner_or_manager_lists_up_to_five_current_identities_as_reviewers(
     board: Any, db_uri: str
 ) -> None:
     client, _app, project_id = board
@@ -630,13 +640,17 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
         for n in range(REVIEWER_IDENTITY_MAX + 1)
     ]
     first, second = ids[:2]
-    _share(db_uri, project_id, LEVEL_MANAGE)
     both = {"identity_ids": [first, second]}
-    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+    for level in (LEVEL_READ, LEVEL_EDIT):
+        _share(db_uri, project_id, level)
+        refused = await client.put(url, json=both, headers=AS_BOB)
+        assert refused.status_code == 403, refused.text
+    for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         refused = await client.put(url, json=both, headers=headers)
         assert refused.status_code == 403, refused.text
     assert _stored_reviewers(db_uri, project_id) is None
-    chosen = await client.put(url, json=both, headers=AS_ALICE)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    chosen = await client.put(url, json=both, headers=AS_BOB)
     assert chosen.status_code == 200, chosen.text
     assert chosen.json() == {
         "object": "project.reviewer",
@@ -649,6 +663,14 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
     assert {entry["id"] for entry in listing["data"] if entry["reviewer"]} == {first, second}
     shown = await client.get(_url(project_id, f"/{second}"), headers=AS_BOB)
     assert shown.json()["reviewer"] is True
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
+    revoked = await client.put(url, json={"identity_ids": [first]}, headers=AS_BOB)
+    assert revoked.status_code == 404, revoked.text
+    assert (await client.get(_url(project_id), headers=AS_ALICE)).json()[
+        "reviewer_identity_ids"
+    ] == [first, second]
     # Each list is checked as a whole, and a refused one leaves the stored list alone.
     retired = await _create(client, project_id, "Retired")
     retire = {"reason": "Done"}
@@ -675,19 +697,18 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
     # A listed reviewer can't be retired until it's off the list.
     busy = await client.post(_url(project_id, f"/{second}/retire"), json=retire, headers=AS_ALICE)
     assert busy.status_code == 409, busy.text
-    # The settings store keeps both settings the owner's, whoever calls it.
-    for changes in (
-        {REVIEWER_SETTING: second},
-        {EXTRA_REVIEWERS_SETTING: {"first": first, "ids": [ids[2]]}},
-    ):
-        with pytest.raises(OmnigentError) as forbidden:
-            SqlAlchemyFactorySettingsStore(db_uri).update(
-                project_id,
-                actor_user_id=BOB,
-                actor_level=LEVEL_MANAGE,
-                changes=changes,
-            )
-        assert forbidden.value.code == ErrorCode.FORBIDDEN
+    # The locked settings write applies the same narrow Manager rule as the route.
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    managed = SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id,
+        actor_user_id=BOB,
+        actor_level=LEVEL_MANAGE,
+        changes={
+            REVIEWER_SETTING: first,
+            EXTRA_REVIEWERS_SETTING: {"first": first, "ids": [ids[2]]},
+        },
+    )
+    assert managed is not None
     # An empty list leaves approving to the owner alone.
     cleared = await client.put(url, json={"identity_ids": []}, headers=AS_ALICE)
     assert cleared.json() == {
@@ -696,6 +717,52 @@ async def test_the_owner_lists_up_to_five_current_identities_as_reviewers(
         "identity_ids": [],
     }
     assert _stored_reviewers(db_uri, project_id) is None
+
+
+async def test_a_manager_keeps_reviewer_creation_eligibility_and_live_access(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, app, project_id = board
+    url = _reviewer_url(project_id)
+    person_created = await _create(client, project_id, "Person-created reviewer")
+    agent_headers = _from_agent(db_uri, ALICE)
+    created = await client.post(
+        _url(project_id), json={"name": "Agent-created reviewer"}, headers=agent_headers
+    )
+    assert created.status_code == 200, created.text
+    await _remove_creation_session(client, created.json())
+    agent_created = created.json()["id"]
+    _share(db_uri, project_id, LEVEL_MANAGE)
+
+    refused = await client.put(
+        url,
+        json={"identity_ids": [person_created, agent_created]},
+        headers=AS_BOB,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "Extra reviewers must be identities created by a person" in refused.text
+    assert _stored_reviewers(db_uri, project_id) is None
+
+    chosen = await client.put(
+        url,
+        json={"identity_ids": [agent_created, person_created]},
+        headers=AS_BOB,
+    )
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["identity_ids"] == [agent_created, person_created]
+
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    original_update = app.state.factory.settings.update
+
+    def revoke_then_update(*args: Any, **kwargs: Any) -> Any:
+        SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
+        return original_update(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.factory.settings, "update", revoke_then_update)
+    revoked = await client.put(url, json={"identity_ids": [person_created]}, headers=AS_BOB)
+    assert revoked.status_code == 404, revoked.text
+    assert _stored_reviewers(db_uri, project_id) == agent_created
 
 
 async def test_a_single_stored_reviewer_reads_as_a_list_of_one(
@@ -855,6 +922,20 @@ async def test_the_service_rechecks_levels_for_callers_that_skip_the_routes(
         (FactoryCaller(None, project, LEVEL_MANAGE), identities.restore_identity),
         (agent_of_owner, identities.restore_identity),
         (agent_of_owner, identities.set_router),
+        (
+            FactoryCaller(
+                ALICE,
+                project,
+                LEVEL_MANAGE,
+                uuid.uuid4().hex,
+                level_cap=LEVEL_MANAGE,
+            ),
+            identities.set_reviewer,
+        ),
+        (
+            FactoryCaller(ALICE, project, LEVEL_MANAGE, level_cap=LEVEL_MANAGE),
+            identities.set_reviewer,
+        ),
     ):
         argument = {"name": "X"} if call is identities.create_identity else {}
         positional = () if argument else (LEAD,)
@@ -1021,6 +1102,7 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     )
     assert response.status_code == 200, response.text
     role = response.json()
+    await _remove_creation_session(client, role)
     assert role["agent_id"] == agent_id and role["session_overrides"] == {}
     if legacy:
         store = SqlAlchemyProjectIdentityStore(db_uri)
@@ -1175,16 +1257,18 @@ async def _alice_host(
     app: Any,
     db_uri: str,
     *,
+    host_id: str | None = None,
     fail_worktrees: int = 0,
     release_worktrees: asyncio.Event | None = None,
     removed_worktrees: list[Any] | None = None,
     cleanup_sessions: tuple[set[str], list[set[str]]] | None = None,
+    received_frames: list[Any] | None = None,
 ) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
     :returns: The host's id and the worktree-create frames it receives.
     """
-    host_id = uuid.uuid4().hex
+    host_id = host_id or uuid.uuid4().hex
     _check_host_owners(app, db_uri)
     HostStore(db_uri).upsert_on_connect(host_id, "alice-host", ALICE)
     hello = HostHelloFrame(
@@ -1202,6 +1286,8 @@ async def _alice_host(
         nonlocal fail_worktrees
         while (queued := await conn.outbound_queue.get()) is not None:
             frame = decode_host_frame(queued.data)
+            if received_frames is not None:
+                received_frames.append(frame)
             if isinstance(frame, HostStatFrame):
                 pending, reply = conn.pending_stats, {"status": "ok", "exists": True}
                 reply |= {"type": "directory", "canonical_path": frame.path, "error": None}
@@ -1300,6 +1386,8 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
     removed = []
     live: set[str] = set()
     cleanup_snapshots: list[set[str]] = []
+    overrides = {"use_worktree": True} if worktree_from == "identity" else {}
+    builder = await _create(client, project_id, "Builder", session_overrides=overrides)
     async with _alice_host(
         app,
         db_uri,
@@ -1311,8 +1399,6 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
             {"git": {"branch_name": "feature/project"}} if worktree_from == "project" else {}
         )
         await _save_launch_defaults(client, project_id, host_id=host_id, **saved_git)
-        overrides = {"use_worktree": True} if worktree_from == "identity" else {}
-        builder = await _create(client, project_id, "Builder", session_overrides=overrides)
         if starts <= 0:
             # Owner input and post-launch failures cross lifecycle boundaries a diff can miss.
             from omnigent.db.query_context import current_query_name
@@ -1549,24 +1635,35 @@ async def test_with_factory_off_an_identity_create_takes_no_saved_host(
     """With the factory flag off the server ignores the identity, as before, so the
     create takes neither its overrides nor the project's saved host."""
     client, app, project_id = board
-    async with _alice_host(app, db_uri) as (host_id, worktrees):
+    received_frames: list[Any] = []
+    async with _alice_host(app, db_uri, received_frames=received_frames) as (host_id, worktrees):
         await _save_launch_defaults(client, project_id, host_id=host_id)
         builder = await _create(
             client, project_id, "Builder", session_overrides={"use_worktree": True}
         )
+        worktree_baseline = list(worktrees)
+        host_work_baseline = list(received_frames)
         off, _provider = _app(db_uri, tmp_path / "off", "")
+        off_frames: list[Any] = []
         try:
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=off), base_url="http://test"
-            ) as off_client:
-                created = await off_client.post(
-                    "/v1/sessions",
-                    json={"project_id": project_id, "project_identity_id": builder},
-                    headers=AS_ALICE,
-                )
+            async with _alice_host(off, db_uri, host_id=host_id, received_frames=off_frames) as (
+                _,
+                off_worktrees,
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=off), base_url="http://test"
+                ) as off_client:
+                    created = await off_client.post(
+                        "/v1/sessions",
+                        json={"project_id": project_id, "project_identity_id": builder},
+                        headers=AS_ALICE,
+                    )
         finally:
             off.state.factory.close()
     assert created.status_code == 201, created.text
     session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
     assert session is not None and session.host_id is None and session.git_branch is None
-    assert worktrees == []
+    assert worktrees == worktree_baseline
+    assert received_frames == host_work_baseline
+    assert off_frames == []
+    assert off_worktrees == []

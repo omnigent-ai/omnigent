@@ -50,6 +50,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import create_test_agent, create_test_session
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 
@@ -507,12 +508,20 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
 ) -> None:
     wakes: list[FactoryNotifications] = []
     original_wake = FactoryNotifications.wake
+    startup_complete = asyncio.Event()
+    original_run_pass = FactoryNotifications.run_pass
+
+    async def record_pass(worker: FactoryNotifications) -> bool:
+        result = await original_run_pass(worker)
+        startup_complete.set()
+        return result
 
     def record_wake(worker: FactoryNotifications) -> None:
         wakes.append(worker)
         original_wake(worker)
 
     monkeypatch.setattr(FactoryNotifications, "wake", record_wake)
+    monkeypatch.setattr(FactoryNotifications, "run_pass", record_pass)
     app = _app(db_uri, tmp_path, features)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
@@ -526,6 +535,9 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
             conversations.set_conversation_project(session_id, project)
             conversation = conversations.get_conversation(session_id)
             assert conversation is not None
+            # The worker's own startup scan must finish before counting the hook's SQL.
+            if app.state.factory is not None:
+                await asyncio.wait_for(startup_complete.wait(), timeout=budget(1))
             wakes.clear()
             with recorded_statements(db_uri) as statements:
                 await session_hooks.notify_stored_turn_end(

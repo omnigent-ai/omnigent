@@ -2572,49 +2572,88 @@ describe("CreateScheduledTaskDialog submit", () => {
     );
   });
 
-  it("applies custom weekdays, validates intervals and submits the selected timezone and end count", async () => {
-    renderDialog();
-    selectSchedulePreset("Custom schedule");
-    fireEvent.change(screen.getByLabelText("Repeat every"), { target: { value: "0" } });
-    expect(screen.getByTestId("schedule-error")).toHaveTextContent("at least 1");
-    fireEvent.change(screen.getByLabelText("Repeat every"), { target: { value: "2" } });
-    fireEvent.keyDown(screen.getByLabelText("Repeat unit"), { key: "Enter" });
-    fireEvent.click(await screen.findByRole("option", { name: "Weekly" }));
-    await userEvent.click(screen.getByRole("button", { name: "Days of the week" }));
-    fireEvent.click(screen.getByRole("button", { name: "Wednesday" }));
-    fireEvent.keyDown(screen.getByRole("button", { name: "Wednesday" }), { key: "Escape" });
+  it("applies custom weekdays, validates intervals and preserves the recurrence through ending changes", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      collapseAdvanced: true,
+    });
+    const dialog = within(screen.getByTestId("create-scheduled-task-dialog"));
+    const schedule = () => within(screen.getByTestId("schedule-fields"));
+    const ending = () => within(screen.getByTestId("schedule-ending-fields"));
+    openTopLevelPopover("task-schedule-trigger");
+    fireEvent.click(schedule().getByRole("radio", { name: "Custom schedule" }));
+    fireEvent.change(schedule().getByLabelText("Repeat every"), { target: { value: "0" } });
+    expect(schedule().getByTestId("schedule-error")).toHaveTextContent("at least 1");
+    fireEvent.change(schedule().getByLabelText("Repeat every"), { target: { value: "2" } });
+    fireEvent.keyDown(schedule().getByLabelText("Repeat unit"), { key: "Enter" });
+    fireEvent.click(
+      await within(screen.getByRole("listbox")).findByRole("option", { name: "Weekly" }),
+    );
+    await userEvent.click(schedule().getByRole("button", { name: "Days of the week" }));
+    const weekdays = within(screen.getByRole("group", { name: "Weekdays" }));
+    fireEvent.click(weekdays.getByRole("button", { name: "Wednesday" }));
+    fireEvent.keyDown(weekdays.getByRole("button", { name: "Wednesday" }), { key: "Escape" });
     expect(screen.queryByRole("group", { name: "Weekdays" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Days of the week" }));
+    await userEvent.click(schedule().getByRole("button", { name: "Days of the week" }));
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("group", { name: "Weekdays" })).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Repeat every")).toHaveValue(2);
-    const recurrenceSummary = screen.getByTestId("schedule-preset-trigger").textContent;
+    expect(schedule().getByLabelText("Repeat every")).toHaveValue(2);
+    const recurrenceSummary = schedule().getByTestId("schedule-preset-trigger").textContent;
     expect(recurrenceSummary).not.toContain("Select schedule");
-    await userEvent.click(screen.getByLabelText("Timezone"));
-    fireEvent.change(screen.getByLabelText("Search timezones"), { target: { value: "Singapore" } });
-    await waitFor(() => expect(screen.getAllByRole("menuitemradio")).toHaveLength(1));
-    await userEvent.click(screen.getByRole("menuitemradio", { name: "Asia/Singapore" }));
-    await waitFor(() =>
-      expect(screen.getByLabelText("Timezone")).toHaveTextContent("Asia/Singapore"),
-    );
-    selectScheduleEnding("After");
-    fireEvent.change(screen.getByLabelText("Occurrences"), { target: { value: "1" } });
-    const occurrences = screen.getByLabelText("Occurrences");
-    const endingError = within(screen.getByTestId("schedule-ending-fields")).getByRole("alert");
+    openAutomationSection("Controls");
+    openTopLevelPopover("task-ending-trigger");
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: "After" }));
+    fireEvent.change(ending().getByLabelText("Occurrences"), { target: { value: "1" } });
+    const occurrences = ending().getByLabelText("Occurrences");
+    const endingError = ending().getByRole("alert");
     expect(endingError).toHaveTextContent("at least 2");
     expect(occurrences).toHaveAttribute("aria-invalid", "true");
     expect(occurrences).toHaveAccessibleDescription(endingError.textContent!);
     expect(screen.queryByTestId("schedule-error")).not.toBeInTheDocument();
-    openAutomationSection("Schedule");
-    expect(screen.getByTestId("schedule-preset-trigger")).toHaveTextContent(recurrenceSummary!);
-    selectScheduleEnding("On date");
-    openAutomationSection("Schedule");
-    expect(screen.getByTestId("schedule-preset-trigger")).toHaveTextContent(recurrenceSummary!);
-    selectScheduleEnding("After");
-    fireEvent.change(screen.getByLabelText("Occurrences"), { target: { value: "6" } });
-    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "T" } });
-    fireEvent.change(screen.getByTestId("task-prompt-input"), { target: { value: "P" } });
-    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    openTopLevelPopover("task-schedule-trigger");
+    expect(schedule().getByTestId("schedule-preset-trigger")).toHaveTextContent(recurrenceSummary!);
+    openTopLevelPopover("task-ending-trigger");
+    fireEvent.click(
+      within(screen.getByRole("menu")).getByRole("menuitemradio", { name: "On date" }),
+    );
+    openTopLevelPopover("task-schedule-trigger");
+    expect(schedule().getByTestId("schedule-preset-trigger")).toHaveTextContent(recurrenceSummary!);
+    openTopLevelPopover("task-ending-trigger");
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: "After" }));
+    fireEvent.change(ending().getByLabelText("Occurrences"), { target: { value: "6" } });
+    fireEvent.change(dialog.getByTestId("task-name-input"), { target: { value: "T" } });
+    fireEvent.change(dialog.getByTestId("task-prompt-input"), { target: { value: "P" } });
+    fireEvent.click(dialog.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].rrule).toBe(
+      "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0;COUNT=6",
+    );
+  });
+
+  it("submits the selected timezone with custom weekdays and an end count", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        initialSchedule="FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0;COUNT=6"
+      />,
+      { collapseAdvanced: true },
+    );
+    const dialog = within(screen.getByTestId("create-scheduled-task-dialog"));
+    const schedule = () => within(screen.getByTestId("schedule-fields"));
+    openTopLevelPopover("task-schedule-trigger");
+    await userEvent.click(schedule().getByLabelText("Timezone"));
+    const timezoneMenu = within(screen.getByRole("menu"));
+    fireEvent.change(timezoneMenu.getByLabelText("Search timezones"), {
+      target: { value: "Singapore" },
+    });
+    await waitFor(() => expect(timezoneMenu.getAllByRole("menuitemradio")).toHaveLength(1));
+    await userEvent.click(timezoneMenu.getByRole("menuitemradio", { name: "Asia/Singapore" }));
+    await waitFor(() =>
+      expect(schedule().getByLabelText("Timezone")).toHaveTextContent("Asia/Singapore"),
+    );
+    fireEvent.change(dialog.getByTestId("task-name-input"), { target: { value: "T" } });
+    fireEvent.change(dialog.getByTestId("task-prompt-input"), { target: { value: "P" } });
+    fireEvent.click(dialog.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     expect(mutateAsync.mock.calls[0][0]).toMatchObject({
       rrule: "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0;COUNT=6",

@@ -245,8 +245,9 @@ describe("Files tab", () => {
     ]);
   });
 
-  it("gives a file tab the same tree, whose picks step that tab", () => {
+  it("gives a file tab the same tree, whose picks step that tab", async () => {
     const { onNavigate, onOpen } = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
     expect(captured.tree?.activePath).toBe("b.ts");
     captured.tree!.onFileSelect("src/a.ts");
     expect(onNavigate).toHaveBeenCalledWith(
@@ -339,6 +340,22 @@ describe("Files tab", () => {
     renderView({ kind: "files", path: "a.ts" });
     expect(screen.queryByTestId("file-tree")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+  });
+
+  it("opens a file tab without the tree, and remembers its choice apart from the Files tab", async () => {
+    // The Files tab docks its tree; a file opened on its own, e.g. by the agent, shows alone.
+    renderView({ kind: "files", path: "a.ts" }, { filesTab: false });
+    expect(screen.queryByTestId("file-tree")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+    cleanup();
+    renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
+    cleanup();
+    // Hiding it in a file tab leaves the Files tab's tree where it was.
+    renderView({ kind: "files", path: "a.ts" });
     expect(screen.getByTestId("file-tree")).toBeInTheDocument();
   });
 

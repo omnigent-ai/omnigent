@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
 from omnigent.factory.beta.slack_link import SlackLinkBody
-from omnigent.factory.beta.store import WORKSPACE_SCOPE, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import WORKSPACE_SCOPE
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_MANAGE
@@ -41,15 +41,9 @@ async def make(
         async def build(
             *args: Any,
             _base: Any = base,
-            lead_started: bool = True,
-            clock: list[float] | None = None,
             **kwargs: Any,
         ) -> Any:
             app, client, project, session = await _base(*args, **kwargs)
-            if clock is not None:
-                app.state.factory._stores["beta"] = SqlAlchemyBetaFactoryStore(
-                    db_uri, gate=app.state.factory.beta_open, clock=lambda: clock[0]
-                )
             app.state.factory.start_beta_hooks()
             app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
             host_id = _connect_manager_host(
@@ -62,7 +56,7 @@ async def make(
             conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
             agent = app.state.agent_store.get(conversation.agent_id)
             app.state.agent_store.create(uuid.uuid4().hex, "slack-default", agent.bundle_location)
-            if lead_started and kwargs.get("opted_in"):
+            if kwargs.get("opted_in"):
                 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
                 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -215,14 +209,6 @@ def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
     ):
         with pytest.raises(OmnigentError):
             slack_link._cleaned(SlackLinkBody(**bad))
-
-
-async def _edit(client: httpx.AsyncClient, task_id: str, fields: dict[str, Any]) -> httpx.Response:
-    return await client.patch(f"/v1/scheduled-tasks/{task_id}", json=fields)
-
-
-async def _repair(client: httpx.AsyncClient, project: str, binding_id: str) -> httpx.Response:
-    return await client.post(f"{_links(project)}/{binding_id}/repair")
 
 
 async def _manager(make: Any, **kwargs: Any) -> tuple[Any, Any, str, dict[str, Any], Any]:
@@ -662,6 +648,8 @@ async def test_closed_link_routes_do_no_factory_work(make: Any, mode: str) -> No
             ("GET", "/links"),
             ("DELETE", f"/links/{uuid.uuid4().hex}"),
             ("POST", f"/links/{uuid.uuid4().hex}/repair"),
+            ("POST", f"/links/{uuid.uuid4().hex}/pause"),
+            ("POST", f"/links/{uuid.uuid4().hex}/resume"),
             ("GET", "/audit"),
         ):
             response = await client.request(

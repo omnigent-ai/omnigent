@@ -283,6 +283,9 @@ instead of treating one comparison clip as complete feature verification.
 - Reference-style links (`[text][label]`, `[text][]`, `[text]`) save in that
   form while their URL, title and label still match a definition; otherwise
   they save inline. Link definition lines show read-only, like footnotes.
+- Raw HTML blocks (`<div align>`, `<details>`, comments) save byte-for-byte
+  and show only their text, read-only, with a `<summary>` as a dim `▸` line;
+  comments and bare wrapper tags show nothing. Edit their markup in Source.
 - Saves write top-level blocks the user did not change from the file's source,
   byte-for-byte; only edited blocks are re-serialized, so an edit inside a list
   or table rewrites that whole list or table. Changed definitions, or a kept

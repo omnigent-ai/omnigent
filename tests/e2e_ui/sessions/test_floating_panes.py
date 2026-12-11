@@ -811,7 +811,8 @@ _TOP_ROW_JS = """() => {
 }"""
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
+# Light only: every check is geometry, which the color scheme doesn't change.
+@pytest.mark.parametrize("scheme", ["light"])
 @pytest.mark.parametrize("zoom", [None, 1.0, 1.25], ids=["older-preload", "zoom-100", "zoom-125"])
 def test_the_mac_top_row_is_the_title_bar_beside_the_window_buttons(
     page: Page, seeded_session: tuple[str, str], zoom: float | None, scheme: str

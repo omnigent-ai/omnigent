@@ -83,6 +83,7 @@ from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
+from tests._helpers.native_bridge import isolated_subprocess_bridge_root, write_dead_owner_marker
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
 
 
@@ -129,25 +130,10 @@ def _load_invocation_settings(args: list[str]) -> dict[str, Any]:
 
 
 @pytest.fixture
-def subprocess_bridge_root() -> Iterator[Path]:
-    """
-    Yield a bridge root accepted by subprocess bridge tests.
-
-    :yields: Temporary directory path under the production trusted
-        Claude bridge root, so a child
-        ``python -m omnigent.harnesses.claude_native.bridge`` accepts bridge
-        writes without inheriting pytest monkeypatches.
-    """
-    production_root = (
-        Path(tempfile.gettempdir())
-        / f"omnigent-{claude_native_bridge.stable_user_id()}"
-        / "claude-native"
-    )
-    production_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(production_root.parent, 0o700)
-    os.chmod(production_root, 0o700)
-    with tempfile.TemporaryDirectory(prefix="bridge-test-", dir=production_root) as raw:
-        yield Path(raw)
+def subprocess_bridge_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Yield a private bridge root that child interpreters trust through TMPDIR."""
+    with isolated_subprocess_bridge_root(monkeypatch) as root:
+        yield root
 
 
 class _NoPrefixReadFile:
@@ -5042,6 +5028,7 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 # changes get Omnigent's human review, and a workflow run's timer and journal calls happen
 # unattended.
 _OMNIGENT_ALLOW_RULES = (
+    "mcp__omnigent__sys_session_compact",
     "mcp__omnigent__sys_scheduled_task_create",
     "mcp__omnigent__sys_scheduled_task_update",
     "mcp__omnigent__sys_timer_set",
@@ -5194,64 +5181,127 @@ def test_augment_claude_args_uses_last_repeated_launch_override(
 
 
 _FRAMEWORK_PROMPT = "Keep framework metadata separate."
+_GENERATED_PROMPT_PATH = "<generated-prompt-path>"
 
 
 @pytest.mark.parametrize(
-    ("user_args", "merged_args"),
+    ("user_args", "caller_prompt", "expected_user_args"),
     [
-        ((), None),
+        ((), "", None),
         (
             ("--append-system-prompt", "--- Reviewer profile ---"),
-            ("--append-system-prompt", f"{_FRAMEWORK_PROMPT}\n\n--- Reviewer profile ---"),
+            "--- Reviewer profile ---",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
         (
             ("--append-system-prompt=Review carefully.",),
-            (f"--append-system-prompt={_FRAMEWORK_PROMPT}\n\nReview carefully.",),
+            "Review carefully.",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
         (
-            ("--append-system-prompt", "Earlier.", "--append-system-prompt=Later."),
             (
+                "--model",
+                "claude-test",
                 "--append-system-prompt",
                 "Earlier.",
-                f"--append-system-prompt={_FRAMEWORK_PROMPT}\n\nLater.",
+                "--append-system-prompt=Later.",
+                "--effort",
+                "high",
+            ),
+            "Later.",
+            (
+                "--model",
+                "claude-test",
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--effort",
+                "high",
             ),
         ),
         (
+            ("--append-system-prompt", "--", "--model", "claude-test"),
+            "--",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH, "--model", "claude-test"),
+        ),
+        (
             ("--append-system-prompt=Earlier.", "--append-system-prompt", ""),
-            ("--append-system-prompt=Earlier.", "--append-system-prompt", _FRAMEWORK_PROMPT),
+            "",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
         (
             ("--append-system-prompt=Earlier.", "--append-system-prompt="),
-            ("--append-system-prompt=Earlier.", f"--append-system-prompt={_FRAMEWORK_PROMPT}"),
+            "",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
-        (("--", "--append-system-prompt=Positional."), None),
-        (("--", "--append-system-prompt-file=missing.md"), None),
-        (("--", "--resume", "session-id"), None),
+        (
+            ("--", "--append-system-prompt=Positional."),
+            "",
+            (
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--",
+                "--append-system-prompt=Positional.",
+            ),
+        ),
+        (
+            ("--", "--append-system-prompt-file=missing.md"),
+            "",
+            (
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--",
+                "--append-system-prompt-file=missing.md",
+            ),
+        ),
+        (
+            ("--", "--resume", "session-id"),
+            "",
+            (
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--",
+                "--resume",
+                "session-id",
+            ),
+        ),
+        (
+            ("--model", "claude-test", "--effort", "high", "--", "--permission-mode", "plan"),
+            "",
+            (
+                "--model",
+                "claude-test",
+                "--effort",
+                "high",
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--",
+                "--permission-mode",
+                "plan",
+            ),
+        ),
     ],
     ids=[
         "no-user-prompt",
         "user-prompt-separate-value",
         "user-prompt-joined-value",
         "repeated-flags-last-wins",
+        "literal-end-of-options-as-prompt",
         "final-empty-value-clears",
         "final-empty-joined-value-clears",
         "after-end-of-options",
         "file-after-end-of-options",
         "resume-after-end-of-options",
+        "unrelated-options-and-positional-suffix",
     ],
 )
 def test_augment_claude_args_appends_caller_system_prompt(
     tmp_path: Path,
     user_args: tuple[str, ...],
-    merged_args: tuple[str, ...] | None,
+    caller_prompt: str,
+    expected_user_args: tuple[str, ...] | None,
 ) -> None:
-    """Omnigent's prompt joins the caller's last prompt value, or is added when there is none."""
-    omnigent_args = augment_claude_args(
-        (),
-        bridge_dir=tmp_path,
-        python_executable="/venv/bin/python",
-        append_system_prompt=_FRAMEWORK_PROMPT,
-    )
+    """Fresh launches transport the composed append prompt through a private file."""
+    base_args = augment_claude_args((), bridge_dir=tmp_path, python_executable="/venv/bin/python")
     startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     startup_context.write_text("Stale startup context", encoding="utf-8")
 
@@ -5263,15 +5313,70 @@ def test_augment_claude_args_appends_caller_system_prompt(
     )
     assert not startup_context.exists()
 
-    prompt_index = omnigent_args.index("--append-system-prompt")
-    assert omnigent_args.count("--append-system-prompt") == 1
-    assert omnigent_args[prompt_index + 1] == _FRAMEWORK_PROMPT
-    if merged_args is None:
-        assert args == [*user_args, *omnigent_args]
+    prompt_file_flag = "--append-system-prompt-file"
+    expected_prompt_file = tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
+    prompt_file = Path(args[args.index(prompt_file_flag) + 1])
+    assert prompt_file == expected_prompt_file
+    if expected_user_args is None:
+        expected_args = [*user_args, *base_args, prompt_file_flag, str(expected_prompt_file)]
     else:
-        # The caller's prompt is sent once, so the launch command does not grow by its size.
-        del omnigent_args[prompt_index : prompt_index + 2]
-        assert args == [*merged_args, *omnigent_args]
+        expected_prefix = [
+            str(expected_prompt_file) if arg == _GENERATED_PROMPT_PATH else arg
+            for arg in expected_user_args
+        ]
+        expected_args = [*expected_prefix, *base_args]
+    assert args == expected_args
+    expected_prompt = (
+        f"{_FRAMEWORK_PROMPT}\n\n{caller_prompt}" if caller_prompt else _FRAMEWORK_PROMPT
+    )
+    assert prompt_file.read_text(encoding="utf-8") == expected_prompt
+
+
+def test_augment_claude_args_writes_large_unicode_prompt_privately_and_replaces_it(
+    tmp_path: Path,
+) -> None:
+    prompt = "Memory: 雪と café 🧠\n" * 100_000
+    args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=prompt,
+    )
+    prompt_path = Path(args[args.index("--append-system-prompt-file") + 1])
+
+    assert prompt_path == tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
+    assert prompt_path != tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert prompt_path.read_text(encoding="utf-8") == prompt
+    if os.name != "nt":
+        assert prompt_path.stat().st_mode & 0o777 == 0o600
+
+    replacement = "Updated instructions."
+    replacement_args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=replacement,
+    )
+    replacement_path = Path(
+        replacement_args[replacement_args.index("--append-system-prompt-file") + 1]
+    )
+    assert replacement_path == prompt_path
+    assert replacement_path.read_text(encoding="utf-8") == replacement
+
+
+def test_augment_claude_args_propagates_startup_prompt_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_write(path: Path, text: str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(claude_native_bridge, "_write_private_file", fail_write)
+
+    with pytest.raises(OSError, match="disk full"):
+        claude_native_bridge._merge_append_system_prompt(
+            [], _FRAMEWORK_PROMPT, bridge_dir=tmp_path
+        )
+    assert not (tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE).exists()
 
 
 @pytest.mark.parametrize(
@@ -5309,6 +5414,8 @@ def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
     omnigent_args = augment_claude_args(
         (), bridge_dir=tmp_path, python_executable="/venv/bin/python"
     )
+    startup_prompt = tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
+    startup_prompt.write_text("Stale startup prompt", encoding="utf-8")
 
     args = augment_claude_args(
         user_args,
@@ -5320,6 +5427,7 @@ def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
     assert args == [*user_args, *omnigent_args]
     startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
+    assert not startup_prompt.exists()
 
 
 @pytest.mark.parametrize(
@@ -5344,8 +5452,12 @@ def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
     ],
     ids=["file-separate", "file-joined", "file-and-inline", "last-values-win", "empty-inline"],
 )
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
 def test_augment_claude_args_leaves_caller_prompt_files_to_claude(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user_args: tuple[str, ...]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_args: tuple[str, ...],
+    resumed: bool,
 ) -> None:
     """Only generated instructions enter the bridge; caller files stay unopened."""
     workspace = tmp_path / "workspace"
@@ -5373,17 +5485,19 @@ def test_augment_claude_args_leaves_caller_prompt_files_to_claude(
     monkeypatch.setattr(io, "open", refuse_caller_prompt_file(io.open))
     monkeypatch.setattr(os, "open", refuse_caller_prompt_file(os.open))
 
+    launch_prefix = ("--resume", "session-id") if resumed else ()
     args = augment_claude_args(
-        ("--resume", "session-id", *user_args),
+        (*launch_prefix, *user_args),
         bridge_dir=bridge_dir,
         workspace=workspace,
         python_executable="/venv/bin/python",
         append_system_prompt=_FRAMEWORK_PROMPT,
     )
 
-    assert args == ["--resume", "session-id", *user_args, *omnigent_args]
+    assert args == [*launch_prefix, *user_args, *omnigent_args]
     startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
+    assert not (bridge_dir / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE).exists()
     if os.name != "nt":
         assert startup_context.stat().st_mode & 0o777 == 0o600
 
@@ -5430,7 +5544,9 @@ def test_augment_claude_args_omits_unsupplied_system_prompt(
 ) -> None:
     """The bridge does not invent framework policy on its own."""
     startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    startup_prompt = tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
     startup_context.write_text("Stale startup context", encoding="utf-8")
+    startup_prompt.write_text("Stale startup prompt", encoding="utf-8")
     args = augment_claude_args(
         user_args,
         bridge_dir=tmp_path,
@@ -5440,6 +5556,7 @@ def test_augment_claude_args_omits_unsupplied_system_prompt(
     assert "--append-system-prompt" not in args
     assert args[: len(user_args)] == list(user_args)
     assert not startup_context.exists()
+    assert not startup_prompt.exists()
 
 
 def test_augment_claude_args_merges_user_disallowed_tools(tmp_path: Path) -> None:
@@ -5690,7 +5807,7 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
     """
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT",
-        Path(tempfile.gettempdir()),
+        subprocess_bridge_root.parent.parent,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
@@ -8559,7 +8676,7 @@ async def test_channel_server_relays_active_omnigent_tools(
     """
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT",
-        Path(tempfile.gettempdir()),
+        subprocess_bridge_root.parent.parent,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
@@ -8834,7 +8951,7 @@ async def test_serve_mcp_survives_handler_exception_and_keeps_serving(
     """
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT",
-        Path(tempfile.gettempdir()),
+        subprocess_bridge_root.parent.parent,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
@@ -9503,10 +9620,9 @@ async def test_relay_close_keeps_advertisement_owned_by_newer_relay(
     and leave it in place. Unconditional unlinking here would erase the
     still-active newer session's ``list_comments`` / ``update_comment``.
     """
-    # gettempdir(), not a literal /tmp: the fixture root lives under the
-    # platform temp dir (/var/folders/… on macOS), which /tmp never contains.
     monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", Path(tempfile.gettempdir())
+        "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT",
+        subprocess_bridge_root.parent.parent,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
@@ -17692,7 +17808,9 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("conv_owner", workspace=tmp_path)
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").splitlines()[0] == str(
+        os.getpid()
+    )
 
 
 def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
@@ -17706,11 +17824,9 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     root.mkdir(parents=True)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", root)
 
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / "owner.pid").write_text(str(dead.pid), encoding="utf-8")
+    write_dead_owner_marker(dead_dir / "owner.pid")
 
     live_dir = root / "liveowner"
     live_dir.mkdir()
@@ -18780,7 +18896,9 @@ async def test_relay_mcp_cancellation_releases_pending_approval(
     """A real stdio bridge releases the approval when its caller cancels or leaves."""
     from omnigent.runner import pending_approvals
 
-    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", Path(tempfile.gettempdir()))
+    monkeypatch.setattr(
+        claude_native_bridge, "_TRUSTED_PARENT", subprocess_bridge_root.parent.parent
+    )
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", subprocess_bridge_root)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_HEARTBEAT_S", 0.02)
     bridge_dir = prepare_bridge_dir("conv_cancel_relay", workspace=tmp_path)

@@ -1,7 +1,7 @@
 import type * as UseUnseenConversationsModule from "./useUnseenConversations";
 
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 // `authenticatedFetch` is mocked so we can assert the read-state PUT
 // round-trips without a server (the read path is the conversation list, fed
@@ -251,6 +251,24 @@ describe("markConversationUnread", () => {
     mod.seedReadState([]);
     mod.markConversationUnread("conv-1", 5_000);
     expect(mod.isConversationUnseen("conv-1", 5_000, "running")).toBe(false);
+  });
+
+  it("says so when the server refuses it; an automatic mark-seen stays quiet", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([]);
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    authFetch.mockResolvedValue({ ok: false, status: 429, json: async () => ({}) });
+
+    mod.markConversationSeen("conv-2", 6_000);
+    mod.markConversationUnread("conv-1", 5_000);
+    await vi.waitFor(() => expect(authFetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(toasts).not.toEqual([]));
+
+    expect(toasts).toEqual(["Couldn't sync the unread mark: rate limited. Try again shortly."]);
   });
 
   it("survives an automatic mark-seen (the active-thread clobber guard)", async () => {

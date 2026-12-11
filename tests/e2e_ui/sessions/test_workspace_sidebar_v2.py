@@ -21,6 +21,7 @@ A tab's Switch app, from its menu or ⌘K, closes it and shows a New tab in its 
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ from playwright.sync_api import Locator, Page, Request, Route, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.pull_request_ui import open_session_pull_requests
 from tests._helpers.server_runner import server_runner
+from tests.e2e_ui.chat.test_tasks_preview import _PLAN, _publish_todos
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
 from tests.e2e_ui.files.test_file_autosave import (
     _cleanup_session_workdir,
@@ -43,6 +45,7 @@ from tests.e2e_ui.files.test_file_autosave import (
     _wait_for_persisted,
 )
 from tests.e2e_ui.github.test_github_tab import _PR_NUMBER, _stub_github
+from tests.e2e_ui.shells.test_panes_view import _capture_both_schemes
 
 _VIEWPORTS = {
     "desktop": {"width": 1440, "height": 900},
@@ -450,7 +453,8 @@ def test_files_menu_copies_the_path_and_a_link_to_the_file(
 def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
-    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen.
+    """A ``?file=`` link with ``comment`` and ``fullscreen=1`` shows that thread, full screen,
+    in a file tab that starts without the Files tree.
 
     Settings stay as shipped, so the strip takes its pinned pages as the link opens; the
     linked file keeps the selection.
@@ -484,6 +488,11 @@ def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     file_tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(_FILE)}"))
     expect(file_tab).to_have_attribute("aria-selected", "true")
     expect(viewer).to_contain_text("Say goodbye too")
+    # A file opened on its own shows without the Files tree, until the toolbar docks it.
+    tree_header = sidebar.get_by_test_id("files-page-tree-header")
+    expect(tree_header).to_have_count(0)
+    sidebar.get_by_role("button", name="Show Files tree", exact=True).click()
+    expect(tree_header).to_be_visible(timeout=15_000)
 
 
 def test_tabs_sidebar_shell_tab_connects_then_shows_its_terminal(
@@ -806,8 +815,12 @@ def test_changes_compare_branches_and_tags_through_the_workspace_api(
 
     expect_first("feature_first.txt", "feature_last.txt")
     sidebar.get_by_role("button", name="Diff options").click()
-    page.get_by_role("menuitemradio", name="By size, largest first").click()
-    expect(page.get_by_role("menu", name="Diff options")).to_have_count(0)
+    panel = page.get_by_role("dialog", name="Diff options")
+    panel.get_by_role("radio", name="By size, largest first").click()
+    # The panel stays open to show the choice, and Escape closes it.
+    expect(panel.get_by_role("radio", name="By size, largest first")).to_be_checked()
+    page.keyboard.press("Escape")
+    expect(panel).to_have_count(0)
     expect_first("feature_last.txt", "feature_first.txt")
     page.reload()
     open_right_rail(page)
@@ -944,6 +957,35 @@ def test_files_lists_git_ignored_files_marked_as_ignored_only_once_switched_on(
 
     switch_ignored_files()
     expect(build).to_have_count(0, timeout=30_000)
+
+
+def test_files_hides_git_ignored_folders_where_other_folders_rules_are_slow_to_read(
+    page: Page, git_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """In a checkout with two million files, the ignore check outran its deadline and the tree
+    showed every ignored folder. A folder whose rules never finish reading stands in for it."""
+    base_url, session_id = git_session
+    repository = tmp_path / "repository"
+    (repository / ".gitignore").write_text("build/\n")
+    (repository / "build").mkdir()
+    (repository / "build" / "app.bin").write_text("x")
+    (repository / "docs").mkdir()
+    _commit(repository, "docs/guide.md", "Add the guide")
+    os.mkfifo(repository / "docs" / ".gitignore")
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    page.get_by_role("button", name="Full screen", exact=True).click()
+    # An ignore check reading every folder's rules would block on the FIFO and list `build`.
+    expect(sidebar.get_by_role("treeitem", name="docs", exact=True)).to_be_visible(timeout=30_000)
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        sidebar.screenshot(path=str(tmp_path / f"files-tree-{scheme}.png"))
+
+    expect(sidebar.get_by_role("treeitem", name=re.compile(r"^build\b"))).to_have_count(0)
 
 
 def _add_worktree(tmp_path: Path) -> None:
@@ -1168,3 +1210,57 @@ def test_diff_file_link_opens_its_diff_in_diffs(
     expect(sidebar.get_by_text("edited for the link")).to_be_visible(timeout=30_000)
     # The link is handed to the tab, so a reload doesn't open it again.
     expect(page).not_to_have_url(re.compile(r"[?&](?:file|diff)="))
+
+
+# Records the tabs sidebar's selected tab on every frame, until stopped.
+_RECORD_SELECTED_TAB = """() => {
+  window.__selectedTabs = [];
+  window.__recording = true;
+  const sample = () => {
+    if (!window.__recording) return;
+    const sidebar = document.querySelector('aside[aria-label="Workspace"]');
+    const tab = sidebar?.querySelector('[role="tab"][aria-selected="true"]');
+    window.__selectedTabs.push(tab?.textContent?.trim() ?? null);
+    requestAnimationFrame(sample);
+  };
+  requestAnimationFrame(sample);
+}"""
+
+
+def test_switching_back_to_a_session_with_tasks_keeps_its_own_tab(
+    page: Page, seeded_session_pair: tuple[str, str, str]
+) -> None:
+    """A session with tasks keeps the tab its sidebar last showed when you switch back to it;
+    the switch doesn't select Tasks or move the keyboard into the sidebar."""
+    base_url, tasks_id, other_id = seeded_session_pair
+    _publish_todos(base_url, tasks_id, _PLAN)
+    _set_flag(page, True)
+    _open_session(page, base_url, tasks_id, "desktop")
+    expect(page.get_by_test_id("tasks-preview")).to_be_visible(timeout=30_000)
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    _open_app(page, sidebar, "Files")
+    expect(sidebar.get_by_role("tab", selected=True)).to_contain_text("Files", timeout=10_000)
+    _capture_both_schemes(page, "tasks-session-on-files")
+
+    page.locator(f'a[href$="/c/{other_id}"]').first.click()
+    expect(page).to_have_url(re.compile(f"/c/{other_id}"), timeout=30_000)
+    expect(page.get_by_test_id("tasks-preview")).to_have_count(0, timeout=30_000)
+
+    page.evaluate(_RECORD_SELECTED_TAB)
+    row = page.locator(f'a[href$="/c/{tasks_id}"]').first
+    row.click()
+    expect(page).to_have_url(re.compile(f"/c/{tasks_id}"), timeout=30_000)
+    expect(page.get_by_test_id("tasks-preview")).to_be_visible(timeout=30_000)
+    # Keep sampling well past the moment the session's tasks are known.
+    sampled = page.evaluate("window.__selectedTabs.length")
+    page.wait_for_function(f"window.__selectedTabs.length >= {sampled + 60}", timeout=30_000)
+    page.evaluate("window.__recording = false")
+    selected = page.evaluate("window.__selectedTabs")
+    _capture_both_schemes(page, "tasks-session-after-switch")
+    assert not [name for name in selected if name and name.startswith("Tasks")], selected
+    expect(sidebar.get_by_role("tab", selected=True)).to_contain_text("Files")
+    assert not page.evaluate(
+        "document.querySelector('aside[aria-label=\"Workspace\"]')"
+        "?.contains(document.activeElement) ?? false"
+    )

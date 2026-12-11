@@ -21,6 +21,7 @@ import click
 import httpx
 import psutil
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from omnigent.cli import cli as cli_group
@@ -33,6 +34,8 @@ from omnigent.host.chrome_browser_host import (
     chrome_command,
     configure_chrome_browser_host,
     reset_chrome_browser_profile,
+    save_profile_setup,
+    saved_profile_setup,
 )
 from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
 from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -47,11 +50,13 @@ from omnigent.runner.chrome_browser import (
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserSetup,
+    ChromeBrowserState,
     read_state,
     state_file_path,
     update_state,
 )
 from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 from tests.runner.test_chrome_browser import _FakeViewer
 
 _FAKE_CHROME = Path(__file__).with_name("fake_chrome.py")
@@ -503,7 +508,10 @@ def test_host_owned_chrome_is_off_unless_turned_on(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("requested", [True, False], ids=["flag", "setting"])
-def test_turning_it_on_points_runners_at_the_host_chrome(tmp_path: Path, requested: bool) -> None:
+def test_turning_it_on_prepares_the_host_chrome_and_leaves_the_env_alone(
+    tmp_path: Path, requested: bool
+) -> None:
+    """The host gives runners Chrome's address at each launch, not through its own env."""
     config = tmp_path / "config.yaml"
     config.write_text("host:\n  chrome_browser: host\n" if not requested else "")
     environ: dict[str, str] = {}
@@ -513,7 +521,7 @@ def test_turning_it_on_points_runners_at_the_host_chrome(tmp_path: Path, request
     )
 
     assert chrome_host is not None
-    assert environ == chrome_host.runner_env()
+    assert environ == {}
     assert read_state(state_file_path(tmp_path)).port == chrome_host.port
 
 
@@ -542,6 +550,12 @@ def test_the_saved_port_is_reused(tmp_path: Path) -> None:
 def test_covered_windows_keep_painting_so_every_session_streams(tmp_path: Path) -> None:
     command = chrome_command("chrome", port=9, profile_dir=tmp_path, profile_directory=None)
     assert "--disable-backgrounding-occluded-windows" in command
+
+
+def test_chrome_renders_at_the_densest_viewer_scale(tmp_path: Path) -> None:
+    command = chrome_command("chrome", port=9, profile_dir=tmp_path, profile_directory=None)
+    # Headless Chrome screencasts at its launch scale; viewers only scale frames down.
+    assert "--force-device-scale-factor=2" in command
 
 
 def _signed_in_profile(data_dir: Path) -> ChromeBrowserHost:
@@ -696,3 +710,107 @@ def test_host_reset_chrome_browser_flag_runs_on_its_own(
     assert result.exit_code == 2
     assert "run it on its own" in result.output
     assert (chrome_host.profile_dir / "Local State").exists()
+
+
+def test_the_saved_profile_setup_lives_under_host_and_keeps_the_rest_of_config_yaml(
+    tmp_path: Path,
+) -> None:
+    from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
+
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "server: https://omnigent.example.com\nhost:\n  chrome_browser: host\n  name: laptop\n",
+        encoding="utf-8",
+    )
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        setup_done_pattern="https://app.example.com/home",
+        setup_done_match="prefix",
+    )
+
+    assert saved_profile_setup(config) is None
+    save_profile_setup(config, setting)
+
+    assert saved_profile_setup(config) == setting
+    saved = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert saved["server"] == "https://omnigent.example.com"
+    assert (saved["host"]["chrome_browser"], saved["host"]["name"]) == ("host", "laptop")
+    # Matching defaults stay out, so the saved value reads like the setting's JSON.
+    assert "needs_setup_match" not in saved["host"]["chrome_browser_profile_setup"]
+    save_profile_setup(config, None)
+    assert "chrome_browser_profile_setup" not in yaml.safe_load(config.read_text())["host"]
+
+
+def test_an_invalid_saved_profile_setup_reads_as_none(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "host:\n  chrome_browser_profile_setup:\n    setup_done_pattern: '('\n", encoding="utf-8"
+    )
+
+    assert saved_profile_setup(config) is None
+    assert saved_profile_setup(tmp_path / "missing.yaml") is None
+
+
+async def test_a_launch_failure_the_state_file_cant_record_still_reaches_the_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The supervisor reports the first launch's failure and keeps supervising."""
+    import socket
+
+    chrome_host = _new_host(tmp_path)
+    chrome_host.prepare()
+
+    def unwritable(*_args: object, **_kwargs: object) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr("omnigent.host.chrome_browser_host.update_state", unwritable)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as squatter:
+        # Another program takes the port the host saved for its Chrome.
+        squatter.bind(("127.0.0.1", chrome_host.port))
+        squatter.listen()
+        try:
+            await chrome_host.start()
+            error = await chrome_host.first_launch_error(timeout=budget(10))
+            assert error is not None and "in use by another program" in error
+            assert chrome_host._supervisor is not None and not chrome_host._supervisor.done()
+        finally:
+            await chrome_host.stop()
+
+
+async def test_chrome_keeps_running_when_its_start_cant_be_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host import chrome_browser_host
+
+    real_update_state = chrome_browser_host.update_state
+
+    def success_record_fails(path: Path, change: Any) -> ChromeBrowserState:
+        if getattr(change, "__name__", "") == "launched":
+            raise OSError("No space left on device")
+        return real_update_state(path, change)
+
+    monkeypatch.setattr(chrome_browser_host, "update_state", success_record_fails)
+    chrome_host = _new_host(tmp_path)
+    try:
+        await chrome_host.start()
+        assert await chrome_host.first_launch_error(timeout=budget(15)) is None
+        assert chrome_host.pid is not None and await _answers(chrome_host.cdp_url)
+        assert chrome_host._supervisor is not None and not chrome_host._supervisor.done()
+    finally:
+        await chrome_host.stop()
+
+
+async def test_a_supervisor_that_stops_before_chrome_starts_is_a_failed_first_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken_supervisor(_self: ChromeBrowserHost) -> None:
+        raise RuntimeError("supervisor broke")
+
+    monkeypatch.setattr(ChromeBrowserHost, "_supervise", broken_supervisor)
+    chrome_host = _new_host(tmp_path)
+    try:
+        await chrome_host.start()
+        error = await asyncio.wait_for(chrome_host.first_launch_error(timeout=30), budget(5))
+        assert error is not None and "supervisor broke" in error
+    finally:
+        await chrome_host.stop()

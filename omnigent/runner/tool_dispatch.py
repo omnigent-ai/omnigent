@@ -41,7 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
 from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -114,6 +114,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_rrule,
     resolve_reminder_time,
 )
+from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
@@ -375,7 +376,7 @@ _SESSION_QUERY_TOOLS = frozenset(
     }
 )
 
-_SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name()})
+_SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name(), SysSessionCompactTool.name()})
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -721,6 +722,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionListTool,
             SysSessionGetHistoryTool,
             SysSessionGetInfoTool,
+            SysSessionCompactTool,
             SysSessionRenameTool,
             SysSessionMessageTool,
             SysProjectListTool,
@@ -6693,6 +6695,21 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     }
 
 
+def _session_input_ids(value: object) -> tuple[list[str] | None, bool]:
+    """Project receipt IDs without content; missing or malformed evidence stays unknown."""
+    if not isinstance(value, list):
+        return None, False
+    identifiers: list[str] = []
+    truncated = len(value) > MAX_PENDING_INPUTS
+    for raw in value[:MAX_PENDING_INPUTS]:
+        entry = _string_object_dict(raw)
+        pending_id = entry.get("pending_id") if entry is not None else None
+        if not isinstance(pending_id, str) or not 1 <= len(pending_id) <= 128:
+            return None, truncated
+        identifiers.append(pending_id)
+    return identifiers, truncated
+
+
 async def _session_get_info_via_rest(
     args: _JsonObject,
     conversation_id: str,
@@ -6766,6 +6783,8 @@ async def _session_get_info_via_rest(
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
     usage = {"usage": _session_usage_projection(snap)} if include_usage else {}
+    pending_input_ids, pending_truncated = _session_input_ids(snap.get("pending_inputs"))
+    failed_input_ids, failed_truncated = _session_input_ids(snap.get("failed_inputs"))
     return json.dumps(
         {
             "session_id": snap.get("id"),
@@ -6776,6 +6795,10 @@ async def _session_get_info_via_rest(
             # status: repeated polls with an unchanged value let an
             # orchestrator detect a running session that is not advancing.
             "last_activity_at": snap.get("updated_at"),
+            "pending_input_ids": pending_input_ids,
+            "pending_input_ids_truncated": pending_truncated,
+            "failed_input_ids": failed_input_ids,
+            "failed_input_ids_truncated": failed_truncated,
             "title": snap.get("title"),
             "agent_id": snap.get("agent_id"),
             # Present the public agent name: a native-UI wrapper session
@@ -8631,6 +8654,7 @@ async def execute_tool(
     filesystem_registry: FilesystemRegistry | None = None,
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
+    request_compaction: Callable[[str], _JsonObject] | None = None,
     call_id: str | None = None,
     invocation_id: str | None = None,
     caller_user_id: str | None = None,
@@ -8665,6 +8689,8 @@ async def execute_tool(
     :param wake_on_async_result: Callback a ``sys_call_async`` background
         task invokes after queueing its completed or failed result, so the
         runner can wake a session that is no longer in a turn.
+    :param request_compaction: Queue compaction for the calling session once its
+        current turn finishes; unavailable when the runner cannot schedule it.
     :param call_id: The harness's tool call ID, when the caller has one; the
         journal tools key their writes on it.
     :param invocation_id: The harness's output item ID for this call (see
@@ -8831,7 +8857,16 @@ async def execute_tool(
             )
         elif tool_name in _UI_TOOLS:
             output = await _open_file_via_rest(args, conversation_id, server_client)
-        elif tool_name in _SESSION_SELF_WRITE_TOOLS:
+        elif tool_name == SysSessionCompactTool.name():
+            if args:
+                output = json.dumps({"error": "sys_session_compact takes no arguments"})
+            elif not conversation_id:
+                output = json.dumps({"error": "sys_session_compact requires a session id"})
+            elif request_compaction is None:
+                output = json.dumps({"error": "sys_session_compact is unavailable on this runner"})
+            else:
+                output = json.dumps(request_compaction(conversation_id))
+        elif tool_name == SysSessionRenameTool.name():
             output = await _rename_current_session_via_rest(
                 args,
                 conversation_id,
@@ -10854,6 +10889,8 @@ def _spawn_async_tool(
         return 'Error: sys_call_async requires string "args" argument'
     if target_tool == SysCallAsyncTool.name():
         return "Error: sys_call_async cannot dispatch itself"
+    if target_tool == SysSessionCompactTool.name():
+        return "Error: call sys_session_compact directly so compaction follows the current turn"
     if session_inbox is None or session_async_tasks is None:
         return "Error: async inbox not initialized for this session"
     if mcp_manager is None:

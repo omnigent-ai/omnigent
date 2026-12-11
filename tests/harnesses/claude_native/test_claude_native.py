@@ -4643,6 +4643,120 @@ async def test_attach_with_reconnect_retries_after_websocket_exception(
     )
 
 
+def _runner_not_connected() -> ConnectionClosedError:
+    """The close the terminal-attach route sends while the session's runner is offline."""
+    return ConnectionClosedError(Close(1013, "session runner is not connected"), None)
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_backs_off_to_a_minute_while_the_runner_is_offline(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Repeated 1013 closes wait longer each time, up to a minute, and are reported once.
+
+    The loop used to redial every 5 s and print a reconnect line each time, for as long as
+    a CLI stayed open against an offline runner.
+    """
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    attach = _ScriptedAttach(script=[*(_runner_not_connected() for _ in range(9)), True])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    steps = [0.5, 1, 2, 4, 8, 16, 32, 60, 60]
+    assert len(sleeps) == len(steps), sleeps
+    # Jittered over half to all of each step, so waiting CLIs don't redial together.
+    jittered = zip(sleeps, steps, strict=True)
+    assert all(step / 2 <= slept < step for slept, step in jittered), sleeps
+    err = capsys.readouterr().err
+    assert err.count("Claude session unavailable (session runner is not connected)") == 1, err
+    assert "reconnecting..." not in err
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_starts_over_after_a_healthy_attach(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once an attach has stayed up, the next offline runner waits briefly again."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    async def attach(attach_url: str, *, headers: dict[str, str]) -> bool:
+        calls.append(attach_url)
+        if len(calls) == 5:
+            return True
+        if len(calls) == 4:
+            now[0] += 600  # the runner came back, and this attach stayed up ten minutes
+        raise _runner_not_connected()
+
+    calls: list[str] = []
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    monkeypatch.setattr(claude_native, "_attach_clock", lambda: now[0])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    assert len(sleeps) == 4, sleeps
+    assert 0.25 <= sleeps[0] <= 0.5 and 0.5 <= sleeps[1] <= 1 and 1 <= sleeps[2] <= 2, sleeps
+    assert 0.25 <= sleeps[3] <= 0.5, sleeps
+    # One notice per offline spell.
+    assert capsys.readouterr().err.count("session unavailable") == 2
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_keeps_the_backoff_after_a_slow_failed_handshake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handshake that times out after 10 s attached nothing, so the backoff isn't reset."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    async def attach(attach_url: str, *, headers: dict[str, str]) -> bool:
+        calls.append(attach_url)
+        if len(calls) == 5:
+            return True
+        if len(calls) == 4:
+            now[0] += 10
+            raise TimeoutError("timed out during opening handshake")
+        raise _runner_not_connected()
+
+    calls: list[str] = []
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    monkeypatch.setattr(claude_native, "_attach_clock", lambda: now[0])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    # Three refusals left the next step at 4 s; the failed handshake waits that, not 0.5 s.
+    assert len(sleeps) == 4, sleeps
+    assert sleeps[3] == 4, sleeps
+
+
 @pytest.mark.asyncio
 async def test_attach_with_reconnect_uses_session_name_in_clean_close_message(
     monkeypatch: pytest.MonkeyPatch,

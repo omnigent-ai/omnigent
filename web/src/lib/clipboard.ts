@@ -1,3 +1,5 @@
+import { escapeHtmlAttr } from "./html";
+
 /** A clipboard payload offered in more than one flavor. */
 export interface RichTextPayload {
   /** Rendered HTML, taken by rich-text targets such as Slack or Google Docs. */
@@ -21,6 +23,13 @@ export async function copyText(text: string): Promise<void> {
   if (copyWithExecCommand({ text })) return;
 
   throw new Error("Clipboard API not available");
+}
+
+/** Copy a linked label, falling back to plain text when rich copying is unavailable. */
+export async function copyLink(label: string, url: string): Promise<void> {
+  const html = `<a href="${escapeHtmlAttr(url)}">${escapeHtmlAttr(label)}</a>`;
+  if (await writeFlavorsWithClipboardApi({ html, text: label })) return;
+  await copyText(label);
 }
 
 /**

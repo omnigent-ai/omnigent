@@ -38,6 +38,13 @@ import {
   SERVER_SETUP_NOT_SUPPORTED_TEXT,
   SETUP_NOT_SUPPORTED_TEXT,
 } from "./ChromeBrowserSetupCard";
+import { ChromeBrowserAddSignInsDialog, type SignInMethod } from "./ChromeBrowserAddSignInsDialog";
+import { ChromeBrowserNotConfiguredHint } from "./ChromeBrowserNotConfiguredHint";
+import {
+  CopyingSignInsCard,
+  CopyRefusedCard,
+  CopySignInsBanner,
+} from "./ChromeBrowserCopyFromChrome";
 import {
   decodeFrame,
   fitPage,
@@ -60,11 +67,22 @@ import {
 } from "./chromeBrowserProtocol";
 import {
   type ChromeBrowserSetupResult,
+  type CopySignInsResult,
   cancelChromeBrowserSetup,
+  chromeBrowserMenuOptions,
+  copySignIns,
   getChromeBrowserSetup,
+  previewCopySignIns,
   resetChromeBrowser,
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
+import {
+  actsOnPage,
+  chromeBrowserDesignTabId,
+  isChromeBrowserDrawing,
+  useChromeBrowserDrawing,
+} from "./chromeBrowserDrawing";
+import { ChromeBrowserDrawTools } from "./LazyChromeBrowserDrawTools";
 
 type Status =
   | "connecting"
@@ -98,7 +116,21 @@ interface PendingSetup {
   baseline: string | null;
   /** The user's page-action count when it started; any later action keeps them where they are. */
   userActions: number;
+  /** The chosen start page from the Add sign-ins dialog; absent for the host's configured setup. */
+  startUrl?: string;
 }
+
+/** Why a setup started at a chosen start page failed, and that page, which Try again reuses. */
+interface SignInFailure {
+  message: string;
+  startUrl: string;
+}
+
+/** A copy of cookies started from this pane: running, or how it ended. */
+type CopyState =
+  | { kind: "copying" }
+  | { kind: "copied"; result: CopySignInsResult }
+  | { kind: "refused"; result: CopySignInsResult };
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -228,6 +260,18 @@ export function ChromeBrowserPane({
   const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
+  // Whether the host can open a sign-in window at a chosen start page, asked on each connect.
+  const [signInAvailable, setSignInAvailable] = useState(false);
+  const [signInOpen, setSignInOpen] = useState(false);
+  // A failed setup started from the Add sign-ins dialog; without a setting the runner shows none.
+  const [signInFailure, setSignInFailure] = useState<SignInFailure | null>(null);
+  // Whether the host can copy sign-ins from the owner's everyday Chrome, asked with the above.
+  const [copySignInsAvailable, setCopySignInsAvailable] = useState(false);
+  // The "Add sign-ins…" choice picked when the dialog opens; the first offered when null.
+  const [signInMethod, setSignInMethod] = useState<SignInMethod | null>(null);
+  // What the dialog's copy would use, or why it can't run; null while the host is asked.
+  const [copyPreview, setCopyPreview] = useState<CopySignInsResult | null>(null);
+  const [copyState, setCopyState] = useState<CopyState | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -240,6 +284,8 @@ export function ChromeBrowserPane({
   const moveFrameRef = useRef<number | null>(null);
   const stopTrackingPressRef = useRef<(() => void) | null>(null);
   const heldKeysRef = useRef(new Map<string, KeyboardEvent>());
+  // Each mouse button held down on the page, by the press that sent it.
+  const heldButtonsRef = useRef(new Map<string, ChromeBrowserClientMessage>());
   const browserRef = useRef<ChromeBrowserState | null>(null);
   // A sign-in redirect leaves no trace of the page asked for, so remember what was
   // typed, and every page shown after it.
@@ -261,8 +307,15 @@ export function ChromeBrowserPane({
   // A page this tab couldn't open, offered as a link where nothing else can take it.
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
 
-  /** Send on the current connection; false when there is none open to take it. */
-  const send = useCallback((message: ChromeBrowserClientMessage): boolean => {
+  /**
+   * Send on the current connection; false when there is none open to take it. While Draw is
+   * open nothing that acts on the page goes, whatever asks; only `settling` (letting go of
+   * keys and buttons held as it opened) does, so nothing stays pressed in Chrome.
+   */
+  const send = useCallback((message: ChromeBrowserClientMessage, settling = false): boolean => {
+    if (!settling && actsOnPage(message) && isChromeBrowserDrawing(sessionRef.current)) {
+      return false;
+    }
     const socket = socketRef.current;
     if (socket?.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify(message));
@@ -271,7 +324,9 @@ export function ChromeBrowserPane({
 
   const sendViewport = useCallback(() => {
     const { width, height } = stageSizeRef.current;
-    if (width > 0 && height > 0) send({ type: "resize", width, height });
+    if (width > 0 && height > 0) {
+      send({ type: "resize", width, height, device_scale_factor: window.devicePixelRatio || 1 });
+    }
   }, [send]);
 
   const drawFrame = useCallback(async (buffer: ArrayBuffer, source: WebSocket) => {
@@ -314,6 +369,13 @@ export function ChromeBrowserPane({
     // A confirmation or reset asked for one session's host never acts on another's.
     setResetConfirmOpen(false);
     setResetBusy(false);
+    setSignInAvailable(false);
+    setSignInOpen(false);
+    setSignInFailure(null);
+    setCopySignInsAvailable(false);
+    setSignInMethod(null);
+    setCopyPreview(null);
+    setCopyState(null);
     setSetupBusy(false);
     setSetupError(null);
     setSetupNotSupported(false);
@@ -346,7 +408,13 @@ export function ChromeBrowserPane({
 
   const openLinkHere = useCallback(() => {
     const link = linkRef.current;
-    if (link === null || link.navigated || !liveRef.current) return;
+    if (link === null || link.navigated) return;
+    // Draw holds a still of this page, so the link opens elsewhere rather than moving it.
+    if (isChromeBrowserDrawing(sessionRef.current)) {
+      fallBackFromLink();
+      return;
+    }
+    if (!liveRef.current) return;
     // Counts as opened only once a live connection took it; else the next ready opens it.
     if (!send({ type: "navigate", url: link.url })) return;
     link.navigated = true;
@@ -358,7 +426,7 @@ export function ChromeBrowserPane({
     // A sign-in the page needs shows soon after; past that the page counts as opened.
     if (linkTimerRef.current !== null) clearTimeout(linkTimerRef.current);
     linkTimerRef.current = setTimeout(clearLink, LINK_WAIT_MS);
-  }, [clearLink, send]);
+  }, [clearLink, fallBackFromLink, send]);
 
   useEffect(() => {
     const take = () => {
@@ -397,6 +465,13 @@ export function ChromeBrowserPane({
     // No answer yet: keep it, so the next ready profile asks again.
     if (setup.status === "error" || setup.status === "running") return;
     pendingSetupRef.current = null;
+    if (setup.status === "failed" && pending.startUrl !== undefined) {
+      setSignInFailure({
+        message: setup.error ?? "Browser setup didn't finish.",
+        startUrl: pending.startUrl,
+      });
+      return;
+    }
     const signedIn =
       setup.status === "idle" &&
       setup.setupCompletedAt !== undefined &&
@@ -462,6 +537,14 @@ export function ChromeBrowserPane({
           const blocksLink =
             message.profile.status === "needs_setup" || message.profile.status === "setup_failed";
           if (blocksLink && linkRef.current?.navigated) fallBackFromLink();
+          // A newer setup, or a ready profile no setup of this pane waits on, supersedes
+          // an earlier sign-in failure.
+          if (
+            message.profile.status === "setting_up" ||
+            (message.profile.status === "ready" && pendingSetupRef.current === null)
+          ) {
+            setSignInFailure(null);
+          }
           if (message.profile.status === "setting_up") {
             noteSetupRunning();
           } else if (setupSeenRef.current || pendingSetupRef.current !== null) {
@@ -564,8 +647,21 @@ export function ChromeBrowserPane({
       settleTimer = setTimeout(sendViewport, RESIZE_SETTLE_MS);
     });
     observer.observe(stage);
+    // Moving the window to a screen of another density changes it without a resize.
+    let density: MediaQueryList | null = null;
+    const watchDensity = () => {
+      density?.removeEventListener("change", onDensityChange);
+      density = window.matchMedia?.(`(resolution: ${window.devicePixelRatio || 1}dppx)`) ?? null;
+      density?.addEventListener("change", onDensityChange);
+    };
+    const onDensityChange = () => {
+      watchDensity();
+      sendViewport();
+    };
+    watchDensity();
     return () => {
       observer.disconnect();
+      density?.removeEventListener("change", onDensityChange);
       if (settleTimer !== null) clearTimeout(settleTimer);
     };
   }, [sendViewport]);
@@ -576,9 +672,52 @@ export function ChromeBrowserPane({
     return () => clearTimeout(timer);
   }, [notice]);
 
-  const cardProfile = setupCardProfile(status, profile, viewOnly, dismissedUrl, browser?.url ?? "");
-  // The card hides the page, so input must not reach it.
-  const interactive = status === "live" && !viewOnly && cardProfile === null;
+  const runnerCardProfile = setupCardProfile(
+    status,
+    profile,
+    viewOnly,
+    dismissedUrl,
+    browser?.url ?? "",
+  );
+  // An older server has no setup routes, so it offers neither setup nor reset.
+  const serverHasSetup = info !== "loading" && info.chrome_browser_profile_setup === true;
+  const canAskSignIn = status === "live" && !viewOnly && !readOnly && serverHasSetup;
+  // Asked each time the stream goes live, so a reconnected or upgraded host is asked again.
+  useEffect(() => {
+    if (!canAskSignIn) return;
+    const session = conversationId;
+    void chromeBrowserMenuOptions(session).then((options) => {
+      // No answer (offline, timeout) keeps what's known; the next connection asks again.
+      if (sessionRef.current !== session || options === null) return;
+      setSignInAvailable(options.signIn);
+      setCopySignInsAvailable(options.copySignIns);
+    });
+  }, [canAskSignIn, conversationId]);
+
+  const cardProfile: ChromeBrowserProfile | null =
+    runnerCardProfile ??
+    (signInFailure !== null && status === "live" && !viewOnly
+      ? { status: "setup_failed", message: signInFailure.message }
+      : null);
+  // A copy shows its own card while it runs or after it was refused.
+  const copyCovers = copyState !== null && copyState.kind !== "copied";
+  const shownProfile: ChromeBrowserProfile =
+    status === "setting-up" && profile.status !== "setting_up" ? { status: "setting_up" } : profile;
+  const profileMessage =
+    viewOnly && (status === "live" || status === "setting-up") ? profileText(shownProfile) : null;
+  // The live page, with no card or message over it.
+  const pageVisible =
+    status === "live" && cardProfile === null && !copyCovers && profileMessage === null;
+  // Draw holds a still of the page, so nothing reaches the page until it closes.
+  const drawing = useChromeBrowserDrawing(conversationId);
+  useEffect(() => {
+    if (!drawing) return;
+    // Opening Draw is the user acting on this page, so a setup finishing later doesn't offer
+    // to reopen another (send() wouldn't let it go).
+    userActionsRef.current += 1;
+  }, [drawing]);
+  // Input reaches the page only while it's visible, editable and not held still by Draw.
+  const interactive = pageVisible && !viewOnly && !drawing;
 
   // Move focus off the hidden page onto the card, unless the user is typing elsewhere.
   const cardStatus = cardProfile?.status ?? null;
@@ -641,15 +780,19 @@ export function ChromeBrowserPane({
     if (kind === "down") userActionsRef.current += 1;
     // A queued move must land before the press it led up to.
     flushPendingMove();
-    send({
+    const button = mouseButtonName(event.button);
+    const message: ChromeBrowserClientMessage = {
       type: "mouse",
       event: kind,
       ...pointFor(event),
-      button: mouseButtonName(event.button),
+      button,
       buttons: event.buttons,
       modifiers: modifierMask(event),
       click_count: Math.min(Math.max(event.detail, 1), 3),
-    });
+    };
+    if (kind === "down") heldButtonsRef.current.set(button, message);
+    else heldButtonsRef.current.delete(button);
+    send(message);
   };
 
   const sendMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
@@ -698,13 +841,25 @@ export function ChromeBrowserPane({
 
   // Release keys still held when focus leaves, so no modifier stays stuck in Chrome.
   const releaseHeldKeys = useCallback(() => {
-    for (const held of heldKeysRef.current.values()) send(keyMessage(held, "up"));
+    for (const held of heldKeysRef.current.values()) send(keyMessage(held, "up"), true);
     heldKeysRef.current.clear();
   }, [send]);
 
+  // When input stops (Draw, a card), buttons still held are let go now, and their later
+  // release isn't sent: nothing stays pressed in Chrome, and nothing reaches it after.
+  const releaseHeldButtons = useCallback(() => {
+    stopTrackingPressRef.current?.();
+    for (const press of heldButtonsRef.current.values()) {
+      send({ ...press, event: "up", buttons: 0 } as ChromeBrowserClientMessage, true);
+    }
+    heldButtonsRef.current.clear();
+  }, [send]);
+
   useEffect(() => {
-    if (!interactive) releaseHeldKeys();
-  }, [interactive, releaseHeldKeys]);
+    if (interactive) return;
+    releaseHeldKeys();
+    releaseHeldButtons();
+  }, [interactive, releaseHeldKeys, releaseHeldButtons]);
 
   useEffect(() => () => stopTrackingPressRef.current?.(), []);
 
@@ -718,7 +873,8 @@ export function ChromeBrowserPane({
     sendUserAction({ type: "navigate", url });
   };
 
-  const startSetup = async () => {
+  /** Start setup, at *startUrl* when given; resolves true once it runs. */
+  const startSetup = async (startUrl?: string): Promise<boolean> => {
     const session = conversationId;
     const returnUrl = pageAskedFor(
       typedUrlRef.current,
@@ -730,30 +886,68 @@ export function ChromeBrowserPane({
     setSetupError(null);
     // The last completion before this setup, to tell afterwards whether it signed in.
     const before = await getChromeBrowserSetup(session);
-    if (sessionRef.current !== session) return;
+    if (sessionRef.current !== session) return false;
     if (before.status === "error") {
       setSetupBusy(false);
       setSetupError(before.error ?? "Browser setup couldn't start.");
-      return;
+      return false;
     }
-    const result = await startChromeBrowserSetup(session);
-    if (sessionRef.current !== session) return;
+    const result = await (startUrl === undefined
+      ? startChromeBrowserSetup(session)
+      : startChromeBrowserSetup(session, startUrl));
+    if (sessionRef.current !== session) return false;
     setSetupBusy(false);
     if (result.status === "started" || result.status === "already_running") {
       pendingSetupRef.current = {
         returnUrl,
         baseline: before.setupCompletedAt ?? null,
         userActions,
+        startUrl,
       };
+      setSignInFailure(null);
       noteSetupRunning();
       if (result.status === "started") {
-        setProfile({ status: "setting_up", startedBySession: session });
+        setProfile({
+          status: "setting_up",
+          startedBySession: session,
+          ...(result.closeWhenDone ? { closeWhenDone: true } : {}),
+        });
       }
-    } else if (result.status === "not_supported") {
+      return true;
+    }
+    if (result.status === "not_supported" && startUrl === undefined) {
       setSetupNotSupported(true);
     } else {
       setSetupError(result.error ?? "Browser setup couldn't start.");
     }
+    return false;
+  };
+
+  const signIn = async (startUrl: string) => {
+    if (await startSetup(startUrl)) setSignInOpen(false);
+  };
+
+  const openAddSignIns = (method: SignInMethod | null = null) => {
+    const session = conversationId;
+    setSetupError(null);
+    setSignInMethod(method);
+    setSignInOpen(true);
+    setCopyPreview(null);
+    // Reads only Chrome's Local State on the host; the Keychain waits for the copy itself.
+    if (copySignInsAvailable) {
+      void previewCopySignIns(session).then((preview) => {
+        if (sessionRef.current === session) setCopyPreview(preview);
+      });
+    }
+  };
+
+  const copySignInsHere = async (domains: string[]) => {
+    const session = conversationId;
+    setSignInOpen(false);
+    setCopyState({ kind: "copying" });
+    const result = await copySignIns(session, domains);
+    if (sessionRef.current !== session) return;
+    setCopyState(result.status === "ok" ? { kind: "copied", result } : { kind: "refused", result });
   };
 
   const cancelSetup = async () => {
@@ -776,6 +970,7 @@ export function ChromeBrowserPane({
     setResetConfirmOpen(false);
     if (result.status === "ok") {
       setDismissedUrl(null);
+      setSignInFailure(null);
       typedUrlRef.current = null;
       pendingSetupRef.current = null;
       setNotice("The browser was signed out and its profile deleted.");
@@ -787,12 +982,6 @@ export function ChromeBrowserPane({
   };
 
   const drawn = fitPage(pageSize, stageSize);
-  const shownProfile: ChromeBrowserProfile =
-    status === "setting-up" && profile.status !== "setting_up" ? { status: "setting_up" } : profile;
-  const profileMessage =
-    viewOnly && (status === "live" || status === "setting-up") ? profileText(shownProfile) : null;
-  // An older server has no setup routes, so it offers neither setup nor reset.
-  const serverHasSetup = info !== "loading" && info.chrome_browser_profile_setup === true;
   let setupUnsupportedText: string | null = null;
   if (!serverHasSetup) setupUnsupportedText = SERVER_SETUP_NOT_SUPPORTED_TEXT;
   else if (setupNotSupported) setupUnsupportedText = SETUP_NOT_SUPPORTED_TEXT;
@@ -877,6 +1066,15 @@ export function ChromeBrowserPane({
             </SelectContent>
           </Select>
         )}
+        <ChromeBrowserDrawTools
+          tabId={chromeBrowserDesignTabId(conversationId)}
+          url={browser?.url ?? ""}
+          page={`${browser?.tabId ?? ""} ${browser?.url ?? ""}`}
+          frame={canvasRef}
+          stage={stageRef}
+          usable={pageVisible && pageSize.width > 0}
+          active={active}
+        />
         {status === "live" && viewOnly && (
           <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs">
             View only
@@ -893,13 +1091,41 @@ export function ChromeBrowserPane({
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem variant="destructive" onSelect={() => setResetConfirmOpen(true)}>
+                {(signInAvailable || copySignInsAvailable) && status === "live" && (
+                  <DropdownMenuItem
+                    onSelect={() => openAddSignIns()}
+                    disabled={copyState?.kind === "copying"}
+                  >
+                    Add sign-ins…
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={() => setResetConfirmOpen(true)}
+                  disabled={copyState?.kind === "copying"}
+                >
                   Reset browser…
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           )}
       </div>
+      <ChromeBrowserAddSignInsDialog
+        open={signInOpen && !viewOnly && status === "live"}
+        onOpenChange={(open) => {
+          setSignInOpen(open);
+          if (!open) setSetupError(null);
+        }}
+        currentUrl={browser?.url ?? ""}
+        busy={setupBusy}
+        error={setupError}
+        windowAvailable={signInAvailable}
+        copyAvailable={copySignInsAvailable}
+        initialMethod={signInMethod ?? undefined}
+        copyPreview={copyPreview}
+        onOpenWindow={(startUrl) => void signIn(startUrl)}
+        onCopy={(domains) => void copySignInsHere(domains)}
+      />
       <Dialog
         open={resetConfirmOpen && !viewOnly}
         onOpenChange={(open) => !resetBusy && setResetConfirmOpen(open)}
@@ -945,6 +1171,9 @@ export function ChromeBrowserPane({
           {notice}
         </p>
       )}
+      {copyState?.kind === "copied" && (
+        <CopySignInsBanner result={copyState.result} onDismiss={() => setCopyState(null)} />
+      )}
       <div
         ref={stageRef}
         className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-muted"
@@ -977,7 +1206,22 @@ export function ChromeBrowserPane({
             <p role="status">{profileMessage}</p>
           </div>
         )}
-        {cardProfile !== null && (
+        {copyState?.kind === "copying" && !viewOnly && <CopyingSignInsCard />}
+        {copyState?.kind === "refused" && !viewOnly && (
+          <CopyRefusedCard
+            result={copyState.result}
+            onDone={() => setCopyState(null)}
+            onUseWindow={
+              signInAvailable
+                ? () => {
+                    setCopyState(null);
+                    openAddSignIns("window");
+                  }
+                : undefined
+            }
+          />
+        )}
+        {cardProfile !== null && !copyCovers && (
           <ChromeBrowserSetupCard
             profile={cardProfile}
             startedHere={startedHere}
@@ -985,8 +1229,16 @@ export function ChromeBrowserPane({
             busy={setupBusy}
             unsupportedText={setupUnsupportedText}
             error={setupError}
-            onStart={() => void startSetup()}
-            onDismiss={() => setDismissedUrl(browser?.url ?? "")}
+            onStart={() =>
+              // A failure of this pane's chosen-page setup retries at that page.
+              void startSetup(
+                cardProfile.status === "setup_failed" ? signInFailure?.startUrl : undefined,
+              )
+            }
+            onDismiss={() => {
+              setDismissedUrl(browser?.url ?? "");
+              setSignInFailure(null);
+            }}
             onCancel={() => void cancelSetup()}
             focusRef={cardRef}
           />
@@ -994,6 +1246,12 @@ export function ChromeBrowserPane({
         {status !== "live" && status !== "setting-up" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground text-sm">
             <p role="status">{STATUS_TEXT[status]}</p>
+            {status === "not-configured" && !viewOnly && (
+              <ChromeBrowserNotConfiguredHint
+                sessionId={conversationId}
+                onRetry={() => setAttempt((count) => count + 1)}
+              />
+            )}
             {status === "offline" && (
               <button
                 type="button"

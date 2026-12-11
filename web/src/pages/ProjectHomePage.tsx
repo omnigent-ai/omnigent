@@ -22,6 +22,7 @@ import {
   projectHomePath,
 } from "@/projectHome/projectHomeNavigation";
 import { FactoryProjectGate } from "@/projectHome/FactoryTicketBoard";
+import { FACTORY_BOARD_EXTRA_TOP } from "@/projectHome/FactoryProjectToolsRail";
 import { useFactoryProject } from "@/projectHome/useFactoryProject";
 import { ProjectKanbanBoard } from "@/projectHome/ProjectKanbanBoard";
 import { ProjectSessionPanel } from "@/projectHome/ProjectSessionPanel";
@@ -117,7 +118,7 @@ export function ProjectHomePage() {
           isMobile
             ? "0.75rem"
             : projectId !== null
-              ? "0.5rem"
+              ? FACTORY_BOARD_EXTRA_TOP
               : "calc(3rem - var(--project-board-header-offset, 0px))"
         }
         extraBottom="0px"

@@ -92,7 +92,7 @@ jobs:
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
     # coreutils on ubuntu-26.04 differs from what host env-wrapper tests compare against; keep 24.04 until tests are updated.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.group == 'server-rest' && 40 || 30 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.python_matrix) }}
@@ -302,6 +302,7 @@ jobs:
 
       - name: Upload Claude CLI test report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: claude-containment-${{ github.run_id }}
@@ -383,6 +384,7 @@ jobs:
 
       - name: Upload Seatbelt test report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: seatbelt-containment-${{ github.run_id }}
@@ -424,7 +426,7 @@ jobs:
         env:
           OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py tests/server/test_plane_processes.py \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py tests/server/test_plane_processes.py tests/factory/test_ticket_journeys.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \
