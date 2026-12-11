@@ -3727,7 +3727,7 @@ async def _project_without_agents(client: Any, db_uri: str) -> tuple[str, str]:
     return project_id, identity_id
 
 
-async def test_a_role_with_no_agent_shows_unknown_permission_fields(
+async def test_a_role_with_no_agent_keeps_its_saved_mode_and_leaves_the_rest_unknown(
     client_for: Any, db_uri: str
 ) -> None:
     client = client_for("factory")
