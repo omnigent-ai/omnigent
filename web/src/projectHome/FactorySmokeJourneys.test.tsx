@@ -752,6 +752,7 @@ it.each([
   fireEvent.click(screen.getByRole("button", { name: "Connections" }));
   if (mode.startsWith("shared")) {
     expect(await screen.findByText("1 configured · active")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(screen.getByText("1 linked")).toBeVisible();
     expect(screen.getByText(/read-only for your project role/)).toBeVisible();
     expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
