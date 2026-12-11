@@ -30,8 +30,10 @@ that makes it grow. Awaiting a genuinely async API is not a finding. Do not
 report a guess about what a function might do.
 
 **Clearing a blocker.** A finding clears when the PR shows one of:
-- the work is bounded and small, with the bound named (a `limit` cap, a size
-  cap, a fixed-size key lookup) and its cost on the loop stated;
+- for CPU or in-memory work, the work is bounded and small, with the bound
+  named (a `limit` cap, a size cap, a fixed-size key lookup) and its cost on
+  the loop stated. A bound doesn't clear synchronous I/O: even a one-row read
+  blocks the loop for as long as the database takes, so it must leave the loop;
 - the work runs off the loop, safely under rule 4, and does not scale with an
   unbounded collection (rule 3);
 - a test proves it: an end-to-end test where a concurrent `/health` request
@@ -82,7 +84,10 @@ A page capped at about 100 small rows, or a payload of a few kilobytes, is
 small. A whole file, a full runner or tool response, a log, or an unbounded
 tree is not. Fixes:
 - forward the upstream bytes instead of parsing and re-encoding them;
-- encode with pydantic-core (`model_dump_json`) instead of `jsonable_encoder`;
+- encode with pydantic-core (`model_dump_json`) instead of `jsonable_encoder`.
+  That's much cheaper, but it still runs on the loop and grows with the
+  input, so the payload must also be small or the encode must move off the
+  loop;
 - encode once per message, not once per viewer;
 - move the work off the loop under rules 3 and 4.
 
