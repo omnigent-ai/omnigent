@@ -134,6 +134,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -316,6 +317,8 @@ _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
 )
+# Labels an agent-output append reads under the row lock it already takes.
+_AGENT_OUTPUT_LABEL_KEYS = (*_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS, RUN_INTERRUPTED_AT_LABEL_KEY)
 
 
 def _is_agent_output(item: NewConversationItem) -> bool:
@@ -4213,13 +4216,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
-        # Only agent output can latch scheduled-run activity, so other appends
-        # skip loading those labels. Output racing a run's start predates its
-        # prompt, so the snapshot read need not see that run's label.
+        # Only agent output can latch scheduled-run activity or end a run
+        # interruption, so other appends skip loading those labels. Output racing
+        # a run's start predates its prompt, so the snapshot read need not see
+        # that run's label.
         activity_label_keys = (
-            _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS
-            if any(_is_agent_output(item) for item in items)
-            else ()
+            _AGENT_OUTPUT_LABEL_KEYS if any(_is_agent_output(item) for item in items) else ()
         )
 
         def write(session: Session) -> list[ConversationItem]:
@@ -4484,6 +4486,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._record_scheduled_run_activity(
                 session, conversation_id, fresh_items, scheduled_run_labels, now
             )
+            self._clear_run_interruption(
+                session, conversation_id, fresh_items, scheduled_run_labels, now
+            )
 
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
@@ -4523,6 +4528,30 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stamp,
                 known_changed=True,
             )
+
+    @staticmethod
+    def _clear_run_interruption(
+        session: Session,
+        conversation_id: str,
+        fresh_items: list[tuple[int, NewConversationItem]],
+        labels: Mapping[str, str],
+        stamp: int,
+    ) -> None:
+        """New agent output means an interrupted run continued, so its marker ends.
+
+        ``labels`` holds the conversation's agent-output labels, read under its lock.
+        """
+        if not labels.get(RUN_INTERRUPTED_AT_LABEL_KEY):
+            return
+        if not any(_is_agent_output(item) for _, item in fresh_items):
+            return
+        _upsert_prepared_labels(
+            session,
+            conversation_id,
+            {RUN_INTERRUPTED_AT_LABEL_KEY: ""},
+            stamp,
+            known_changed=True,
+        )
 
     def _fold_latest_activity_error(
         self,

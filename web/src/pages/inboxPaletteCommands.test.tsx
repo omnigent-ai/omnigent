@@ -59,6 +59,12 @@ const automation = {
   at: 1,
   item: { runId: "r1", taskId: "t1", taskName: "Daily digest" },
 } as unknown as InboxEntry;
+const interrupted = {
+  kind: "interrupted",
+  key: "interrupted:s4",
+  at: 1,
+  item: { row: row("s4", "Migrate tables"), interruptedAt: 50 },
+} as unknown as InboxEntry;
 const suggestion = {
   kind: "suggestion",
   key: "suggestion:x",
@@ -76,7 +82,7 @@ function state(overrides: Partial<InboxPaletteState> = {}): InboxPaletteState {
   return {
     filter: "all",
     tabs: TABS,
-    entries: [approval, fileComment, unread(), automation, suggestion],
+    entries: [interrupted, approval, fileComment, unread(), automation, suggestion],
     taskDetailsEnabled: true,
     replySending: () => false,
     canReply: () => false,
@@ -90,6 +96,7 @@ function handlers(): InboxPaletteHandlers {
     navigate: vi.fn(),
     markUnreadRead: vi.fn(),
     markAutomationRead: vi.fn(),
+    dismissInterruptedRun: vi.fn(),
     replyTo: vi.fn(),
   };
 }
@@ -105,6 +112,8 @@ describe("inboxPaletteCommands", () => {
   it("lists the filter, then each card's actions in the page's order, and none for suggestions", () => {
     expect(labels(build().commands)).toEqual([
       INBOX_FILTER_SETTING_LABEL,
+      "Open interrupted “Migrate tables”",
+      "Dismiss interrupted “Migrate tables”",
       "Open “Fix the parser” to respond",
       "Open file in “Review docs”",
       "Open “Nightly build”",
@@ -181,7 +190,7 @@ describe("InboxPaletteCommands", () => {
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label)!;
 
-  it("runs each card's handlers: open links, unread opens are reads, and both mark-reads", () => {
+  it("runs each card's handlers: open links, unread opens are reads, and the mark-reads", () => {
     const run = handlers();
     render(mount({ ...state(), handlers: run }));
     act(() => command("Open file in “Review docs”").run());
@@ -193,6 +202,13 @@ describe("InboxPaletteCommands", () => {
     expect(run.markAutomationRead).toHaveBeenCalledWith("r1");
     act(() => command("Open automation “Daily digest”").run());
     expect(run.navigate).toHaveBeenLastCalledWith("/tasks/t1");
+    act(() => command("Open interrupted “Migrate tables”").run());
+    expect(run.navigate).toHaveBeenLastCalledWith("/c/s4");
+    expect(run.dismissInterruptedRun).not.toHaveBeenCalled();
+    act(() => command("Dismiss interrupted “Migrate tables”").run());
+    expect(run.dismissInterruptedRun).toHaveBeenCalledWith(
+      expect.objectContaining({ interruptedAt: 50 }),
+    );
   });
 
   it("runs Reply as the card's reply handler, without reading or leaving the page", () => {

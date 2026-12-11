@@ -97,6 +97,29 @@ export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): 
         },
       ];
     }
+    case "interrupted": {
+      const sessionId = entry.item.row.id;
+      const title = conversationDisplayLabel(entry.item.row);
+      return [
+        {
+          id: actionId("open", entry, sessionId, entry.item.interruptedAt),
+          kind: "open",
+          label: `Open interrupted “${title}”`,
+          keywords: ["inbox", "interrupted", "disconnected", "resume", "session", title],
+          availability: AVAILABLE,
+          href: `/c/${sessionId}`,
+          entry,
+        },
+        {
+          id: actionId("mark-read", entry, sessionId, entry.item.interruptedAt),
+          kind: "mark-read",
+          label: `Dismiss interrupted “${title}”`,
+          keywords: ["inbox", "interrupted", "disconnected", "dismiss", "read", title],
+          availability: AVAILABLE,
+          entry,
+        },
+      ];
+    }
     case "approval": {
       const sessionId = entry.item.row.id;
       const title = conversationDisplayLabel(entry.item.row);
@@ -179,6 +202,8 @@ export interface InboxPaletteHandlers {
   /** The unread card's Mark as read, which also drops its toggle and reply state. */
   markUnreadRead: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
   markAutomationRead: (runId: string) => void;
+  /** The interrupted run's Dismiss. */
+  dismissInterruptedRun: (item: Extract<InboxEntry, { kind: "interrupted" }>["item"]) => void;
   /** Expands the unread card and focuses its reply field. */
   replyTo: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
 }
@@ -198,6 +223,7 @@ export function runInboxCardAction(action: InboxCardAction, handlers: InboxPalet
   }
   if (entry.kind === "unread") handlers.markUnreadRead(entry);
   else if (entry.kind === "automation") handlers.markAutomationRead(entry.item.runId);
+  else if (entry.kind === "interrupted") handlers.dismissInterruptedRun(entry.item);
 }
 
 export interface InboxPaletteState extends InboxCardContext {

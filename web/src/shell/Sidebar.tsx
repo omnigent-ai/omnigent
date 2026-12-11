@@ -1101,6 +1101,7 @@ function SidebarImpl({
         (id, updatedAt, status) =>
           isConversationUnseen(id, updatedAt, status) &&
           (id !== activeConversationId || isExplicitlyUnread(id)),
+        sidebarData.interruptedRuns.sessionIds,
       ).length,
   );
   const inboxCount = sidebarData.inboxCount + unreadInboxCount;
