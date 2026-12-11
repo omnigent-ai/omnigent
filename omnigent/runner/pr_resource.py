@@ -128,8 +128,10 @@ _PANEL_READ_LOCK = Lock()
 # Only the runner caches; the host serves edits only while it is offline (see drop_panel_reads).
 _panel_read_generation = 0
 
-# The server's ``github_read_budget`` flag for the running request; on when it sent none.
-_GITHUB_READ_BUDGET: ContextVar[bool] = ContextVar("github_read_budget", default=True)
+# The server's ``github_read_budget`` flag for the running request; unset outside one.
+_GITHUB_READ_BUDGET: ContextVar[bool | None] = ContextVar("github_read_budget", default=None)
+# The last stamp a server request brought, for work no request started.
+_last_read_budget = True
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -345,7 +347,10 @@ def github_read_budget_scope(stamp: object) -> Iterator[None]:
         ``"0"`` in a query string) turns it off; anything else, including an older server's
         missing value, leaves it on.
     """
+    global _last_read_budget
     off = stamp is False or (isinstance(stamp, str) and stamp.strip().lower() in ("false", "0"))
+    if stamp is not None:
+        _last_read_budget = not off
     token = _GITHUB_READ_BUDGET.set(not off)
     try:
         yield
@@ -354,9 +359,21 @@ def github_read_budget_scope(stamp: object) -> Iterator[None]:
 
 
 def github_read_budget_on() -> bool:
-    """Whether the running request may read GitHub sparingly; see
-    :func:`github_read_budget_scope`."""
-    return _GITHUB_READ_BUDGET.get()
+    """Whether GitHub is read sparingly now.
+
+    Inside a server request, as its stamp says (see :func:`github_read_budget_scope`). Work no
+    request started, such as an agent's tool call, a background title lookup or the reconnect
+    catch-up, follows the last stamp any request brought, so the flag turned off reaches it
+    with the server's next GitHub request; before any, it is on, the flag's default.
+    """
+    stamped = _GITHUB_READ_BUDGET.get()
+    return _last_read_budget if stamped is None else stamped
+
+
+def forget_read_budget() -> None:
+    """Forget the last stamp, as before any request; for tests."""
+    global _last_read_budget
+    _last_read_budget = True
 
 
 @contextmanager

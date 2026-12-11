@@ -731,6 +731,21 @@ def test_the_read_budget_scope_is_on_unless_the_server_says_off(stamp: object, o
     assert pr_resource.github_read_budget_on() is True
     with pr_resource.github_read_budget_scope(stamp):
         assert pr_resource.github_read_budget_on() is on
+    # Work no request started follows the last stamp a request brought; an older server's
+    # unstamped request leaves it as it was.
+    assert pr_resource.github_read_budget_on() is (True if stamp is None else on)
+
+
+def test_work_outside_a_request_follows_the_last_stamp() -> None:
+    with pr_resource.github_read_budget_scope(False):
+        pass
+    assert pr_resource.github_read_budget_on() is False
+    with pr_resource.github_read_budget_scope(None):
+        # An older server's request is on, whatever came before.
+        assert pr_resource.github_read_budget_on() is True
+    assert pr_resource.github_read_budget_on() is False
+    with pr_resource.github_read_budget_scope("true"):
+        pass
     assert pr_resource.github_read_budget_on() is True
 
 

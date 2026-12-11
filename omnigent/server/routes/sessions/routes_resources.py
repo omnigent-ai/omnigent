@@ -1434,6 +1434,10 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
+        # The runner reads a GitHub request's read-budget stamp from its query, for every method.
+        stamp = Feature.GITHUB_READ_BUDGET.value
+        if isinstance(body.get(stamp), bool):
+            path = f"{path}?{stamp}={'true' if body[stamp] else 'false'}"
         try:
             resp = await runner_client.post(
                 path,

@@ -13452,6 +13452,7 @@ async def test_dispatch_fs_write_op_routes_github_set_preference(
 def test_host_reads_github_under_the_servers_read_budget_stamp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, params: dict[str, object], on: bool
 ) -> None:
+    from omnigent.host.frames import HostFsWriteFrame
     from omnigent.runner import github_resource, pr_resource
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
@@ -13464,24 +13465,38 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
 
     monkeypatch.setattr(github_resource, "_gh", gh)
     host = _make_host_process()
+    stamped = {
+        "pr_url": "https://github.com/example/one/pull/42",
+        "server_tracked": True,
+        **params,
+    }
     try:
+        # The write first, so it can't take the stamp the read leaves behind for later work.
+        written = host._handle_fs_write(
+            HostFsWriteFrame(
+                request_id="disable-auto-merge",
+                op="github_disable_auto_merge",
+                workspace=str(tmp_path),
+                session_id="session",
+                params=stamped,
+            )
+        )
+        write_seen, seen[:] = list(seen), []
         served = host._handle_fs_request(
             HostFsRequestFrame(
                 request_id="merge-options",
                 op="github_merge_options",
                 workspace=str(tmp_path),
                 session_id="session",
-                params={
-                    "pr_url": "https://github.com/example/one/pull/42",
-                    "server_tracked": True,
-                    **params,
-                },
+                params=stamped,
             )
         )
     finally:
         _cleanup_host(host)
     assert served.status == "ok", served
     assert seen and set(seen) == {on}
+    # A write's own reads, such as its account checks, follow the stamp too.
+    assert write_seen and set(write_seen) == {on}, written
 
 
 def test_host_serves_a_pr_the_server_vouches_for(

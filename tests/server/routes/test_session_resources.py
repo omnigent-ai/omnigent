@@ -3816,6 +3816,13 @@ async def test_the_server_stamps_its_read_budget_on_every_github_request(
         assert (await pr_client.get(read)).status_code == 200
         assert (runner.get_params[-1] or {}).get("github_read_budget") is stamp
 
+    # A write's stamp also goes in the runner's query, where the runner reads it.
+    labels = {"pr_url": _FIRST_PR, "add": ["bug"], "remove": []}
+    await pr_client.post(f"{path}/prs", json={"url": _FIRST_PR, "action": "attach"})
+    assert (await pr_client.post(f"{path}/labels", json=labels)).status_code == 200
+    expected = "" if stamp is None else f"?github_read_budget={str(stamp).lower()}"
+    assert runner.post_json_calls[-1][0] == f"{path}/labels{expected}"
+
 
 def _association_reply(selected: str | None = None) -> dict[str, object]:
     """A newer runner's answer to a link or unlink that asked for only the session's links."""
