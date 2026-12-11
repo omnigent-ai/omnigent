@@ -157,17 +157,11 @@ SEED = {
 
 
 def _context(seed: dict) -> dict:
-    return {
-        "protocol": 1,
-        "app": {"id": "preview-app", "name": "Preview"},
-        "revisionId": "preview-revision",
-        "viewer": {"id": "viewer-preview", "displayName": None},
-        "capabilities": ["data.read", "data.write"],
-        "permissions": seed["permissions"],
-        "colorScheme": "light",
-        "preview": False,
-        "theme": {"colorScheme": "light", "tokens": {}},
-    }
+    """The SDK's init context, built by the driver's own ``build_context``."""
+    preview = _preview()
+    palette = json.loads((SCRIPTS_DIR / "palette.json").read_text())
+    palette.pop("_note", None)
+    return preview.build_context(preview.effective_seed(seed, read_only=False), "light", palette)
 
 
 def _run_stand_in(
@@ -498,6 +492,49 @@ def test_an_empty_render_matrix_is_refused_before_any_browser_work(
     assert not out.exists()
 
 
+@pytest.mark.parametrize("count", ["0", "-1"])
+def test_a_failure_count_below_one_is_refused_in_the_cli(count: str) -> None:
+    preview = _preview()
+    with pytest.raises(preview.PreviewError, match="at least 1"):
+        preview.parse_failures([f"data.v1.list:UNAVAILABLE:{count}"])
+    assert preview.parse_failures(["data.v1.list:UNAVAILABLE:2"])[0]["count"] == 2
+
+
+def test_a_failure_count_below_one_is_refused_in_a_host_step() -> None:
+    preview = _preview()
+    with pytest.raises(preview.PreviewError, match="at least 1"):
+        preview.checked_failures([{"method": "data.v1.list", "code": "UNAVAILABLE", "count": 0}])
+
+
+def test_the_stand_in_refuses_a_zero_failure_count(tmp_path: Path) -> None:
+    # The stand-in must not turn 0 into one failure; the harness fails instead of answering.
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_stand_in(
+            tmp_path,
+            SEED,
+            [_list()],
+            [{"method": "data.v1.list", "code": "UNAVAILABLE", "count": 0}],
+        )
+
+
+def test_a_screenshot_name_must_be_a_plain_word(tmp_path: Path) -> None:
+    preview = _preview()
+
+    class RecordingPage:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def screenshot(self, path: str, full_page: bool) -> None:
+            self.calls.append(path)
+
+    page = RecordingPage()
+    ctx = {"out": tmp_path, "label": "light-1440", "shots": [], "sync_height": lambda: None}
+    (refused,) = preview.run_step({"screenshot": "../escape"}, 0, page, None, ctx)
+    assert refused.ok is False and page.calls == []
+    assert preview.run_step({"screenshot": "after-add"}, 1, page, None, ctx) == []
+    assert page.calls == [str(tmp_path / "light-1440-after-add.png")]
+
+
 def test_text_expectations_return_the_first_matching_state() -> None:
     preview = _preview()
     reads = iter(["Pending", "Done"])
@@ -520,17 +557,33 @@ def test_text_expectations_time_out_with_the_last_text() -> None:
 
 def test_console_errors_after_the_probe_boundary_count_unless_expected() -> None:
     preview = _preview()
-    before = ["TypeError: earlier application error"]
-    after = ["Refused to connect to https://preview.invalid/ping", "Error: late application error"]
-    # The probe starts after the first message: its refusal is expected, the later error is not.
-    assert preview.unexpected_console_errors(before + after, probe_start=len(before)) == [
-        "TypeError: earlier application error",
-        "Error: late application error",
+    token = "probe0123abcd"
+    probe_refusal = f"Fetch API cannot load https://preview.invalid/ping?probe={token}. Refused"
+    application = "Application request failed: Failed to fetch"
+    before = "TypeError: earlier application error"
+    # The probe's own refusal is exempt; an application failure in the same window still counts.
+    assert preview.unexpected_console_errors([before, probe_refusal, application], token) == [
+        before,
+        application,
     ]
-    # The same refusal text before the probe is an application error.
-    assert preview.unexpected_console_errors(
-        ["Refused to connect to https://preview.invalid/ping"], probe_start=1
-    ) == ["Refused to connect to https://preview.invalid/ping"]
+    assert preview.unexpected_console_errors([probe_refusal], token) == []
+    # A refusal for another URL, with the same wording, is an application error.
+    other = "Fetch API cannot load https://app.invalid/x. Refused to connect"
+    assert preview.unexpected_console_errors([other], token) == [other]
+
+
+def test_frame_reports_in_the_probe_window_exempt_only_the_probes_own_refusal() -> None:
+    preview = _preview()
+    refusal = {"category": "policy_blocked", "detail": "connect-src"}
+    script = {"category": "script_error", "detail": "TypeError"}
+    # Reports before the window, the probe's refusal, then an application connect-src refusal.
+    reports = [script, refusal, {"category": "policy_blocked", "detail": "connect-src"}]
+    assert preview.unexpected_reports(reports, window_start=1, window_end=2) == [
+        script,
+        {"category": "policy_blocked", "detail": "connect-src"},
+    ]
+    # Without a probe window, nothing is exempt.
+    assert preview.unexpected_reports([refusal], window_start=0, window_end=0) == [refusal]
 
 
 class _FakeFrame:

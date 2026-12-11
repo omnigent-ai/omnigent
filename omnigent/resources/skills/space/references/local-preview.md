@@ -68,7 +68,7 @@ Options:
 | `--width` | `1440` | comma-separated viewport widths; `390` is a phone; an empty list exits 2 |
 | `--height` | `900` | viewport height |
 | `--latency-ms` | `0` | delay every host answer |
-| `--fail METHOD:CODE[:COUNT]` | none | fail the next COUNT calls of METHOD (repeatable) |
+| `--fail METHOD:CODE[:COUNT]` | none | fail the next COUNT (at least 1) calls of METHOD (repeatable) |
 | `--read-only` | off | the viewer may not change records |
 | `--browser PATH` | bundled | use this Chrome or Chromium executable |
 | `--allow-console-errors` | off | do not fail on console errors |
@@ -124,18 +124,24 @@ A JSON list, run in order in each rendering. Each step is one key:
 - `{"expect_count": {"selector", "min"?, "max"?}}`
 - `{"expect_enabled": {"selector", "enabled": true|false}}`: fails when the control does not exist,
   so a missing button never passes a disabled-state check.
-- `{"screenshot": "name"}`: saves `<scheme>-<width>-<name>.png`.
+- `{"screenshot": "name"}`: saves `<scheme>-<width>-<name>.png`. The name is a plain word: letters,
+  digits, `_` and `-`, up to 64 characters, so the file stays in `--out`.
 - `{"evaluate": "() => ..."}`: its value goes to the report.
 - `{"theme": "dark"}`: switches the rendering's colour scheme in the frame.
 - `{"host": {...}}`: changes the stand-in host for later calls. Keys:
   - `latencyMs`: delay each answer (pending states);
   - `hold: true`, then later `release: true`: hold answers, then deliver them (in-flight states);
-  - `failures`: `[{"method", "code", "count", "message"?, "appliedButLost"?}]`. Codes are the SDK's
+  - `failures`: `[{"method", "code", "count", "message"?, "appliedButLost"?}]`. `count` is at least 1;
+    zero or a negative count is an error, not one failure. Codes are the SDK's
     (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CONFLICT`, `CONSTRAINT_VIOLATION`, ...). `appliedButLost`
     applies the write and then fails the answer with `mayHaveApplied`, which checks retries and
     idempotency keys;
   - `outcomes`: as in the seed's `actions`, for later requests;
   - `height`: the frame's height in pixels (the driver sets it to the content otherwise).
+
+The sandbox probe makes one `fetch` to a URL that carries a per-run token. Only console messages and
+frame reports that name that URL, or the one connect-src report the probe produces, are exempt. An
+application failure during the probe counts like any other.
 
 Checks the driver runs by itself, in every rendering: the SDK connected; no frame script errors,
 CSP violations or navigation reports; no outbound request from the preview and no navigation of the
@@ -168,6 +174,19 @@ Run `--width 1440,390` (desktop and phone) and `--scheme light,dark`. The report
 `horizontal_overflow_px` should be 0 at both widths; it is measured after the steps. Also look at the
 PNGs: the kit's tokens follow the scheme, so colours that do not change between schemes usually mean
 a hard-coded colour in the page.
+
+## The stand-in's API
+
+The page `window.OmnigentPreviewHost` is what the driver drives; the calls below are for maintainers
+and for tests that load the stand-in directly:
+
+- `mount({ contract, frameId, nonce, srcdoc, context, seed })`: builds the frame and seeds records;
+- `configure({ latencyMs, failures, hold, outcomes, height, theme })`: sets faults and delays; a
+  failure rule's `count` must be at least 1;
+- `release()`: delivers the answers held by `hold`;
+- `connected()`: true once the frame's SDK has its port;
+- `log()`, `reports()`, `navigations()`, `received()`: what the host saw, in order;
+- `state()`: the collections' current documents.
 
 ## Limits of the stand-in
 

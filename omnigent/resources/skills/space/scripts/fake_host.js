@@ -1,16 +1,6 @@
-// Stand-in for the Omnigent host side of a space frame: it answers the SDK's calls from in-memory
-// records, with the documented result shapes (sdk.md). Rules the real server enforces (record
-// schemas, constraints, session and ticket data) are not simulated; inject them with `failures`.
-//
-// Exposed as window.OmnigentPreviewHost:
-//   mount({ contract, frameId, nonce, srcdoc, context, seed })
-//   configure({ latencyMs, failures, hold, outcomes, height, theme })
-//   release()                       answers the calls held by `hold`
-//   connected()                     true once the frame's SDK has its port
-//   log()                           every call and its outcome, in order
-//   reports()                       frame error reports (script errors, CSP violations)
-//   navigations()                   navigation calls the page made
-//   state()                         the collections' current documents
+// In-memory host for the space preview: it answers the SDK's calls over the frame's MessagePort.
+// It does not enforce record schemas, constraints, or session and ticket access; inject those
+// with `failures`. The API is documented in references/local-preview.md.
 (function () {
   'use strict';
 
@@ -501,8 +491,12 @@
       if (typeof settings.latencyMs === 'number') state.latencyMs = settings.latencyMs;
       if (Array.isArray(settings.failures)) {
         settings.failures.forEach(function (rule) {
+          var count = rule.count === undefined ? 1 : rule.count;
+          if (typeof count !== 'number' || !(count >= 1)) {
+            throw new Error('a failure rule count must be at least 1');
+          }
           state.failures.push({
-            method: rule.method, code: rule.code, count: rule.count || 1,
+            method: rule.method, code: rule.code, count: count,
             message: rule.message, appliedButLost: rule.appliedButLost === true,
           });
         });

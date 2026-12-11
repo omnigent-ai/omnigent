@@ -66,7 +66,7 @@ BROWSER_UNAVAILABLE = "Chromium is not available to Playwright"
 CHECK_FRAME_SCRIPT = """async () => {
   const result = { origin: location.origin };
   try {
-    await fetch('https://preview.invalid/ping');
+    await fetch('__PROBE_URL__');
     result.fetch = 'ok';
   } catch (error) {
     result.fetch = 'rejected:' + error.name;
@@ -97,18 +97,43 @@ class BrowserUnavailable(Exception):
     """Chromium could not be launched; the only failure that exits with the install hint."""
 
 
-def unexpected_console_errors(messages: list[str], probe_start: int) -> list[str]:
-    """The console errors that are not the sandbox probe's expected refusals.
+def unexpected_console_errors(messages: list[str], probe_token: str) -> list[str]:
+    """The console errors that are not the sandbox probe's own refusals.
 
-    ``probe_start`` is the index where the sandbox probe began. Only messages from that point on
-    can be expected refusals; the same text earlier in the run is an application error.
+    The probe's request URL carries ``probe_token``, so only a refusal that names that URL is
+    exempt. An application failure, even one with the same wording, is counted.
     """
     return [
         text
-        for index, text in enumerate(messages)
+        for text in messages
         if not (
-            index >= probe_start and any(phrase in text for phrase in EXPECTED_SANDBOX_REFUSALS)
+            probe_token in text and any(phrase in text for phrase in EXPECTED_SANDBOX_REFUSALS)
         )
+    ]
+
+
+def unexpected_reports(
+    reports: list[dict[str, Any]], window_start: int, window_end: int
+) -> list[dict[str, Any]]:
+    """The failing frame reports, excluding the one connect-src refusal the probe produced.
+
+    The probe makes one fetch, so it produces at most one connect-src report, and that report
+    falls inside ``[window_start, window_end)``. Only the first such report is exempt; any other
+    connect-src report, in the window or outside it, counts.
+    """
+    probe_index = next(
+        (
+            index
+            for index in range(window_start, min(window_end, len(reports)))
+            if reports[index].get("category") == "policy_blocked"
+            and reports[index].get("detail") == "connect-src"
+        ),
+        None,
+    )
+    return [
+        report
+        for index, report in enumerate(reports)
+        if report.get("category") in FAILING_REPORT_CATEGORIES and index != probe_index
     ]
 
 
@@ -194,6 +219,17 @@ def host_page(host_policy: str) -> str:
 
 
 LOCAL_URL_PREFIXES = ("about:", "data:", "blob:")
+SCREENSHOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def checked_failures(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Failure rules with a positive count; zero or negative would be silently one failure."""
+    for rule in rules:
+        if not isinstance(rule.get("count", 1), int) or rule.get("count", 1) < 1:
+            raise PreviewError(
+                f"a failure rule's count must be at least 1, got {rule.get('count')!r}"
+            )
+    return rules
 
 
 def parse_failures(values: list[str]) -> list[dict[str, Any]]:
@@ -208,7 +244,7 @@ def parse_failures(values: list[str]) -> list[dict[str, Any]]:
             "count": int(parts[2]) if len(parts) == 3 else 1,
         }
         failures.append(rule)
-    return failures
+    return checked_failures(failures)
 
 
 class Check:
@@ -302,6 +338,11 @@ def run_step(step: dict[str, Any], index: int, page: Any, frame: Any, ctx: dict)
         scheme = value
         ctx["host_eval"]({"theme": {"colorScheme": scheme, "tokens": ctx["palette"][scheme]}})
     elif kind == "screenshot":
+        if not SCREENSHOT_NAME.fullmatch(str(value)):
+            checks.append(
+                Check(f"step {index}: screenshot name", False, "a plain name, letters and digits")
+            )
+            return checks
         path = ctx["out"] / f"{ctx['label']}-{value}.png"
         ctx["sync_height"]()
         page.screenshot(path=str(path), full_page=True)
@@ -418,6 +459,8 @@ def run_combination(
 
         def host_eval(settings: dict[str, Any]) -> None:
             settings = dict(settings)
+            if "failures" in settings:
+                settings["failures"] = checked_failures(settings["failures"])
             release = settings.pop("release", False)
             if settings:
                 page.evaluate("s => window.OmnigentPreviewHost.configure(s)", settings)
@@ -492,13 +535,19 @@ def run_combination(
             page.screenshot(path=str(out / f"{label}.png"), full_page=True)
             shots.insert(0, str(out / f"{label}.png"))
 
-            reports_before_probe = page.evaluate("() => window.OmnigentPreviewHost.reports()")
-            errors_before_probe = list(console_errors)
+            # The probe's own request carries this token, so only its messages are exempt.
+            probe_token = secrets.token_hex(8)
+            probe_url = f"https://preview.invalid/ping?probe={probe_token}"
+            window_start = len(page.evaluate("() => window.OmnigentPreviewHost.reports()"))
             probe = None
+            probe_ran = False
             if not args.skip_sandbox_check and overflow is not None:
                 probing["active"] = True
+                probe_ran = True
                 try:
-                    probe = frame_page.evaluate(CHECK_FRAME_SCRIPT)
+                    probe = frame_page.evaluate(
+                        CHECK_FRAME_SCRIPT.replace("__PROBE_URL__", probe_url)
+                    )
                 except Exception as error:  # noqa: BLE001 - reported as the check's detail
                     checks.append(
                         Check(
@@ -530,7 +579,12 @@ def run_combination(
                     )
                 )
 
-            result["reports"] = reports_before_probe
+            # The probe's own report arrives asynchronously; read the window after it has landed.
+            if probe_ran:
+                page.wait_for_timeout(500)
+            reports_final = page.evaluate("() => window.OmnigentPreviewHost.reports()")
+            window_end = len(reports_final) if probe_ran else window_start
+            result["reports"] = reports_final
             result["navigations"] = page.evaluate("() => window.OmnigentPreviewHost.navigations()")
             result["calls"] = page.evaluate("() => window.OmnigentPreviewHost.log()")
             result["received"] = page.evaluate("() => window.OmnigentPreviewHost.received()")
@@ -538,20 +592,13 @@ def run_combination(
             result["evaluated"] = evaluated
             result["screenshots"] = shots
             result["page_errors"] = page_errors
-            result["console_errors"] = errors_before_probe
+            result["console_errors"] = list(console_errors)
             result["blocked_requests"] = egress_attempts
             result["probe_requests"] = probe_attempts
             result["navigation_attempts"] = navigation_attempts
-            probe_start = (
-                len(errors_before_probe) if not args.skip_sandbox_check else len(console_errors)
-            )
-            unexpected_console = unexpected_console_errors(console_errors, probe_start)
+            unexpected_console = unexpected_console_errors(console_errors, probe_token)
             result["console_errors_after_probe"] = unexpected_console
-            report_errors = [
-                report
-                for report in reports_before_probe
-                if report.get("category") in FAILING_REPORT_CATEGORIES
-            ]
+            report_errors = unexpected_reports(reports_final, window_start, window_end)
             checks.append(
                 Check(
                     "no frame script errors, CSP violations or navigation reports",
