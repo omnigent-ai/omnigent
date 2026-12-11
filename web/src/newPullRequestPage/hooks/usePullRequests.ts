@@ -45,6 +45,7 @@ import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import {
+  keepsShownPullRequest,
   PullRequestRefreshFailedError,
   refreshFailureReason,
 } from "@/lib/pullRequestRefreshFailure";
@@ -1159,13 +1160,16 @@ export function usePullRequestInfo(
   // useQuery hands back a new result object each render, so the merge keys on the data
   // itself: a new object every render would re-run every effect that watches it.
   const keepSelection = !!options?.prUrl;
-  // With no PR loaded, a newer failed read shows what it found, such as a rate limit after a
-  // refusal; the failure still paces the retries. A loaded PR stays, with the failure beside it.
-  const failedAnswer =
+  // A newer failed read shows what it found, such as a rate limit after a refusal, unless it read
+  // the PR on screen, which stays with the failure beside it; the failure still paces the retries.
+  const failure =
     query.error instanceof PullRequestRefreshFailedError &&
-    query.errorUpdatedAt >= query.dataUpdatedAt &&
-    !query.data?.pr
+    query.errorUpdatedAt >= query.dataUpdatedAt
       ? query.error.answer
+      : undefined;
+  const failedAnswer =
+    failure && !keepsShownPullRequest(query.data && normalizePullRequestInfo(query.data), failure)
+      ? failure
       : undefined;
   const latest = failedAnswer ?? query.data;
   const data = useMemo(() => {

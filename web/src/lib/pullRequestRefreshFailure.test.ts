@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  keepsShownPullRequest,
   lostLoadedPullRequest,
   lostPullRequestReason,
   refreshFailureReason,
@@ -93,6 +94,18 @@ describe("lostLoadedPullRequest", () => {
     ["the answer is another PR's", { ...UNOPENED, selected_pr_url: `${PR}0` }, false],
   ] as const)("when %s: %s", (_case, overrides, lost) => {
     expect(lostLoadedPullRequest(SHOWN, info(overrides as Partial<PullRequestInfo>))).toBe(lost);
+  });
+
+  it.each([
+    ["no answer", "no_answer", "rate_limited"],
+    ["a refusal", "failed", "not_found"],
+  ])("never keeps the shown PR for %s about another PR", (_case, pr_read, pr_read_reason) => {
+    const other = info({ ...UNOPENED, selected_pr_url: `${PR}0`, pr_read, pr_read_reason });
+    expect(keepsShownPullRequest(SHOWN, other)).toBe(false);
+    // The same PR's failed read keeps it, whatever the case of its URL.
+    const same = info({ ...UNOPENED, selected_pr_url: PR.toUpperCase(), pr_read, pr_read_reason });
+    expect(keepsShownPullRequest(SHOWN, same)).toBe(true);
+    expect(keepsShownPullRequest(info(UNOPENED), same)).toBe(false);
   });
 
   it("lets the next read through once the page forgot the PR's account", () => {

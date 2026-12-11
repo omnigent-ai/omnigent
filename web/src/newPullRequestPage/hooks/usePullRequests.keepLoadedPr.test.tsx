@@ -76,9 +76,11 @@ let answers: Record<string, unknown>[] = [];
 let seen: { info?: PullRequestInfo; error?: unknown } = {};
 
 let poll = false;
+// The session's own read, whose PR is the session's default, rather than one PR's.
+let sessionWide = false;
 
 function Probe() {
-  const info = usePullRequestInfo("conv_1", { prUrl: PR, poll });
+  const info = usePullRequestInfo("conv_1", sessionWide ? { poll } : { prUrl: PR, poll });
   seen = { info: info.data, error: info.error };
   return null;
 }
@@ -96,6 +98,7 @@ function renderProbe() {
 beforeEach(() => {
   seen = {};
   poll = false;
+  sessionWide = false;
   resetHostTransportRecovery();
   vi.stubGlobal(
     "fetch",
@@ -274,6 +277,26 @@ describe("a PR read the host classified", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("shows the new default PR's no-answer read, not the PR it replaced, still failing", async () => {
+    sessionWide = true;
+    // A was the session's default; once it's unlinked, B is, and GitHub rate limits B's read.
+    const other = `${PR}0`;
+    answers = [
+      loaded("Add offline PRs"),
+      { ...classified("no_answer", "rate_limited"), selected_pr_url: other },
+    ];
+    const client = renderProbe();
+    await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
+
+    await act(() => client.refetchQueries());
+
+    await waitFor(() => expect(seen.info?.selected_pr_url).toBe(other));
+    expect(seen.info?.pr).toBeNull();
+    expect(seen.info?.pr_read_reason).toBe("rate_limited");
+    // Still a failed read, so the failure backoff paces the next.
+    expect(seen.error).toBeInstanceOf(PullRequestRefreshFailedError);
   });
 
   it("shows a refused first read as the host's answer", async () => {

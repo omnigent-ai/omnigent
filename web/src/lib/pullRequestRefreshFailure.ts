@@ -27,6 +27,20 @@ export class PullRequestRefreshFailedError extends Error {
   }
 }
 
+/**
+ * Whether a failed read keeps the PR `previous` shows: it's a read of that PR, not of another one
+ * such as a session's new default. The read's failure paces the retries either way.
+ */
+export function keepsShownPullRequest(
+  previous: NormalizedPullRequestInfo | undefined,
+  failed: Pick<NormalizedPullRequestInfo, "selected_pr_url">,
+): boolean {
+  const shown = previous?.pr?.url;
+  if (!shown) return false;
+  const selected = failed.selected_pr_url;
+  return !selected || selected.toLowerCase() === shown.toLowerCase();
+}
+
 /** Whether `next` is a GitHub read, with no PR, of the same PR `previous` showed. */
 function readOfShownPullRequest(
   previous: NormalizedPullRequestInfo | undefined,
@@ -38,8 +52,7 @@ function readOfShownPullRequest(
   if (!shown || next.pr || !next.available || next.reason === "no_remote") return false;
   // Other providers answer a sign-out, and only a sign-out, as not authenticated.
   if (next.provider !== "github") return false;
-  const selected = next.selected_pr_url;
-  return !selected || selected.toLowerCase() === shown.toLowerCase();
+  return keepsShownPullRequest(previous, next);
 }
 
 /**

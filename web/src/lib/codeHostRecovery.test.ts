@@ -201,9 +201,16 @@ describe("signInHostEvidence", () => {
     ).toBeNull();
   });
 
-  it("names the evidenced host in the sign-in command", () => {
+  it.each([
+    ["a host too old to say why", {}],
+    // gh isn't set up for the host, so the host read nothing and lists no account for it.
+    [
+      "a read the host refused for a host gh isn't set up for",
+      { pr_read: "failed", pr_read_reason: "other" },
+    ],
+  ])("names the evidenced host in the sign-in command, from %s", (_case, read) => {
     const recovery = githubRecovery(
-      info({ accounts: [], selected_pr_url: "https://ghe.example.com/o/r/pull/1" }),
+      info({ accounts: [], selected_pr_url: "https://ghe.example.com/o/r/pull/1", ...read }),
     )!;
     expect(githubRecoveryCopy(recovery).hint).toContain(
       "`gh auth login --hostname ghe.example.com`",

@@ -143,14 +143,11 @@ export type CodeHostRecovery =
   /** Every account's check timed out: GitHub didn't answer the host in time. */
   | { kind: "check-timed-out" }
   /**
-   * An account works, but the repository didn't open, from a host too old to say why.
-   * @deprecated Hosts that send `pr_read` get `read-failed`; remove in 0.27.0.
+   * An account works, but the repository didn't open, and the host didn't say why: the
+   * workspace branch's read, or a host too old to classify one PR's read.
    */
   | { kind: "repo-check-failed"; accounts: RecoveryAccount[]; canPickAccount: boolean }
-  /**
-   * Signed in, but gh didn't say which accounts it has (an older gh).
-   * @deprecated Hosts that send `pr_read` get `read-failed`; remove in 0.27.0.
-   */
+  /** Signed in, but gh didn't say which accounts it has (an older gh). */
   | { kind: "repo-unreachable" }
   /** A host too old to list accounts; it may not even know whether gh is signed in. */
   | { kind: "unknown" };
@@ -270,7 +267,9 @@ function pullRequestReadRecovery(
     return { kind: "read-no-answer", reason: read.reason, canPickAccount };
   }
   const { reason } = read;
-  if (reason === "auth_required" || reason === "bad_credentials") {
+  // No account for the host and no reason given: gh isn't set up for it, so the host read nothing.
+  const noAccount = accounts.length === 0 && reason === "other";
+  if (reason === "auth_required" || reason === "bad_credentials" || noAccount) {
     return accounts.length
       ? {
           kind: "sign-in-not-working",
