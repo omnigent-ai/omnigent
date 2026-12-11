@@ -79,7 +79,6 @@ import {
   isModelFile,
   isNotebookPath,
   isPdfFile,
-  lineOverlapsSelection,
   rehypeChunkBlocks,
 } from "./codeViewerHelpers";
 import { NotebookPreview } from "./NotebookPreview";
@@ -1433,18 +1432,15 @@ function CodeViewerBody({
             rawLines[idx].toLowerCase().includes(searchQuery.toLowerCase());
           const isCurrentMatch = isMatchLine && matches[safeMatchIdx] === idx;
           const commentOnLine = commentByLine.get(lineNum);
+          const lineAbsStart = lineStarts[idx] ?? 0;
+          const overlapsSelection = (start: number, end: number) =>
+            start <= lineAbsStart + rawLine.length && end > lineAbsStart;
           const isActiveRange =
             activeSelection != null &&
-            lineOverlapsSelection(
-              idx,
-              rawLines,
-              activeSelection.start_index,
-              activeSelection.end_index,
-            );
+            overlapsSelection(activeSelection.start_index, activeSelection.end_index);
           const tokens = tokenLines?.[idx] ?? null;
 
           // Column offsets within this line for character-level highlight overlay.
-          const lineAbsStart = lineStarts[idx] ?? 0;
           const selStartCol = isActiveRange
             ? Math.max(0, activeSelection!.start_index - lineAbsStart)
             : 0;
@@ -1454,7 +1450,7 @@ function CodeViewerBody({
 
           // Per-comment overlays for this line (shown whenever comments exist).
           const commentOverlays = comments
-            .filter((c) => lineOverlapsSelection(idx, rawLines, c.start_index, c.end_index))
+            .filter((c) => overlapsSelection(c.start_index, c.end_index))
             .map((c) => ({
               id: c.id,
               startCol: Math.max(0, c.start_index - lineAbsStart),
