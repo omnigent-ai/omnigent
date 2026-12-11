@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "omnigent-a2ui"
-version = "0.25.0.dev0"
+version = "0.26.0.dev0"
 description = "Interactive A2UI surfaces for Omnigent sessions."
 readme = "README.md"
 license = "Apache-2.0"
