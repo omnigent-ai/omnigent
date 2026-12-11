@@ -105,6 +105,7 @@ from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
+    SANDBOX_REGISTRATION_TIMEOUT_S,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
@@ -283,8 +284,6 @@ _LEGACY_LAUNCH_ERRORS = _LaunchErrorCodes("launch_failed", "launch_failed")
 # Claimed runs record the failure stage: creating the sandbox, or starting its runner.
 _STAGED_LAUNCH_ERRORS = _LaunchErrorCodes("sandbox_create_failed", "runner_start_failed")
 
-# How long a claimed managed fire waits for its sandbox to register and bind.
-SANDBOX_REGISTRATION_TIMEOUT_S = 12 * 60
 # How long an abandoned launch gets to stop before its sandbox is torn down.
 _ABANDONED_LAUNCH_SETTLE_S = 30.0
 

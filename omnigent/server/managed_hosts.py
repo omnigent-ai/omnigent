@@ -392,6 +392,10 @@ SANDBOX_LOG_CAPTURE_TIMEOUT_S = 15.0
 # genuinely slow launch.
 MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S = MANAGED_HOST_ONLINE_TIMEOUT_S + 120
 
+# How long an unattended managed launch (a scheduled fire, or a session another
+# session started) waits for its sandbox to register and bind.
+SANDBOX_REGISTRATION_TIMEOUT_S = 12 * 60
+
 # Server-internal sandbox lifecycle labels — currently the repository a relaunch
 # re-clones. A client seed would forge that reconstruction, so session
 # create/patch reject any client label here, closing future keys by default.
@@ -674,6 +678,8 @@ class ManagedLaunch:
     superseded: bool = False
     # The sandbox host this launch bound the session to, once it has.
     host_id: str | None = None
+    # The host a first launch registers its sandbox under, from before it binds.
+    registering_host_id: str | None = None
     host_online_failure_hint: Callable[[], str | None] | None = None
     # The scheduled-task run that began this launch, if one did. The tracker keeps one
     # entry per session, so that run tells its own launch from a later one by this.
@@ -4363,7 +4369,8 @@ async def launch_managed_host(
         ``host_id`` — or ``None`` to mint one. A requested id also makes the
         host route by it (see :func:`host_slice_key_enabled`).
     :param launch_state: In-flight state for callers with an independent
-        registration deadline. Retains provider recovery guidance while launching.
+        registration deadline. Retains provider recovery guidance while launching,
+        and the host id, so an abandoned launch's sandbox can be torn down.
     :returns: The registered host id + in-sandbox workspace path
         (the cloned repository directory when *repo* is set).
     :raises HTTPException: 400 when *provider* is not configured or the
@@ -4376,6 +4383,8 @@ async def launch_managed_host(
     repos = _apply_git_clone_options(launcher, repos, entry.git_clone)
     slice_key_enabled = host_id is not None
     host_id = host_id or uuid.uuid4().hex
+    if launch_state is not None:
+        launch_state.registering_host_id = host_id
     host_name = managed_host_name(host_id)
     try:
         await asyncio.to_thread(launcher.prepare_for_launch, agent_name=agent_name)

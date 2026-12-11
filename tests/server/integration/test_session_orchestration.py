@@ -2263,6 +2263,277 @@ async def test_a_launch_the_automation_shares_with_no_one_stays_private(
     )
 
 
+async def test_a_worker_sandbox_that_never_registers_fails_its_task(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    """No one waits on a sandbox another session starts, so a launch that never binds a
+    host fails the worker's task and tears its sandbox down, as a scheduled fire's does;
+    a person's create still waits."""
+    import asyncio
+
+    from omnigent.entities.conversation import ErrorData
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+    from tests.server.helpers import FakeSandboxLauncher, install_fake_modal_launcher
+
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    # The fake sandbox's host never dials in, so each launch waits for it to come online.
+    sandboxes = FakeSandboxLauncher()
+    install_fake_modal_launcher(monkeypatch, sandboxes)
+    launch_managed = routes_core._run_managed_launch
+    launches = {}
+
+    async def track_launch(*, session_id, **kwargs):
+        launches[session_id] = asyncio.current_task()
+        await launch_managed(session_id=session_id, **kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", track_launch)
+    deadline = budget(1)
+    monkeypatch.setattr("omnigent.server.managed_hosts.SANDBOX_REGISTRATION_TIMEOUT_S", deadline)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    try:
+        created = await auth_client.post(
+            "/v1/sessions", json={"agent_id": worker_agent_id, "host_type": "managed"}
+        )
+        assert created.status_code == 201, created.text
+        own_id = created.json()["id"]
+        await poll_until_async(lambda: len(sandboxes.host_starts) == 1, timeout_s=5)
+        result = await _launch_worker(auth_client, worker_agent_id, source["id"], message="Start")
+        worker_id = result.get("conversation_id")
+        assert worker_id, result
+
+        def failure_recorded():
+            worker = conversations.get_conversation(worker_id)
+            return (
+                worker.labels.get(STARTUP_LABEL) == "failed"
+                and conversations.list_items(worker_id).data
+            )
+
+        await poll_until_async(failure_recorded, timeout_s=deadline + budget(5))
+        [own_host, worker_host] = [start.host_id for start in sandboxes.host_starts]
+        await poll_until_async(lambda: sandboxes.terminated == ["sb-fake-2"], timeout_s=budget(5))
+        assert auth_app.state.host_store.get_host(worker_host) is None
+        assert auth_app.state.host_store.get_host(own_host) is not None
+        [pending] = conversations.list_pending_inputs(worker_id)
+        assert pending.status == "failed"
+        [error] = conversations.list_items(worker_id).data
+        assert isinstance(error.data, ErrorData) and error.data.message == (
+            "The message could not be delivered: "
+            f"the sandbox did not register within {deadline:g} seconds"
+        )
+        worker = conversations.get_conversation(worker_id)
+        assert not await auth_app.state.startup_inputs.accepts(worker, auth_app)
+        # The earlier create's deadline would have run first; it has none.
+        assert conversations.get_conversation(own_id).labels.get(STARTUP_LABEL) == "pending"
+        assert not launches[own_id].done() and not launches[own_id].cancelling()
+    finally:
+        for launch in launches.values():
+            launch.cancel()
+        await asyncio.gather(*launches.values(), return_exceptions=True)
+
+
+async def test_a_worker_sandbox_that_binds_outlives_the_registration_deadline(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    """Once a worker's host binds, its replica finishes the launch, so the deadline leaves it."""
+    import asyncio
+
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+    from tests.server.helpers import FakeSandboxLauncher, install_fake_modal_launcher
+    from tests.server.integration.test_managed_launch_failure_teardown import _sandbox_host
+
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    loop = asyncio.get_running_loop()
+    hosts = []
+
+    def start_host(invocation):
+        host = _sandbox_host(
+            auth_app,
+            invocation.host_id,
+            invocation.host_name,
+            invocation.token,
+            refuse_launch=False,
+        )
+        hosts.append(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(host, loop), loop=loop))
+
+    sandboxes = FakeSandboxLauncher(on_host_start=start_host)
+    install_fake_modal_launcher(monkeypatch, sandboxes)
+    launch_managed = routes_core._run_managed_launch
+    launches = {}
+
+    async def track_launch(*, session_id, **kwargs):
+        launches[session_id] = asyncio.current_task()
+        await launch_managed(session_id=session_id, **kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", track_launch)
+    # The fake host acknowledges the runner launch, but no runner ever connects.
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", budget(60)
+    )
+    deadline = budget(1)
+    monkeypatch.setattr("omnigent.server.managed_hosts.SANDBOX_REGISTRATION_TIMEOUT_S", deadline)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    try:
+        result = await _launch_worker(auth_client, worker_agent_id, source["id"], message="Start")
+        worker_id = result["conversation_id"]
+        await poll_until_async(lambda: len(hosts) == 1, timeout_s=budget(10))
+        tunnels = [await asyncio.wait_for(host, budget(10)) for host in hosts]
+        await asyncio.sleep(deadline)
+        launch = auth_app.state.managed_launches.get(worker_id)
+        assert launch.bound.is_set() and not launch.settled.is_set()
+        assert not launches[worker_id].done() and not launches[worker_id].cancelling()
+        # The fixture's stub runner fails delivery on its own; the deadline adds nothing.
+        errors = [item.data.message for item in conversations.list_items(worker_id).data]
+        assert not [error for error in errors if "did not register" in error], errors
+        assert not sandboxes.terminated
+        del tunnels
+    finally:
+        for task in launches.values():
+            task.cancel()
+        await asyncio.gather(*launches.values(), return_exceptions=True)
+
+
+async def test_a_worker_host_that_binds_as_the_deadline_passes_is_handed_over(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    """A binding that commits while the deadline cancels the launch keeps the session's host
+    and saved input, and settles the launch so a later wake relaunches the sandbox."""
+    import asyncio
+    import threading
+
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+    from tests.server.helpers import FakeSandboxLauncher, install_fake_modal_launcher
+    from tests.server.integration.test_managed_launch_failure_teardown import _sandbox_host
+
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    loop = asyncio.get_running_loop()
+    hosts = []
+
+    def start_host(invocation):
+        host = _sandbox_host(
+            auth_app,
+            invocation.host_id,
+            invocation.host_name,
+            invocation.token,
+            refuse_launch=False,
+        )
+        hosts.append(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(host, loop), loop=loop))
+
+    sandboxes = FakeSandboxLauncher(on_host_start=start_host)
+    install_fake_modal_launcher(monkeypatch, sandboxes)
+    launch_managed = routes_core._run_managed_launch
+    launches = {}
+
+    async def track_launch(*, session_id, **kwargs):
+        launches[session_id] = asyncio.current_task()
+        await launch_managed(session_id=session_id, **kwargs)
+
+    binding_started = threading.Event()
+    release_binding = threading.Event()
+    set_host_id = SqlAlchemyConversationStore.set_host_id
+
+    def bind_after_the_deadline(store, session_id, host_id, *args, **kwargs):
+        if host_id == sandboxes.host_starts[0].host_id:
+            binding_started.set()
+            release_binding.wait(budget(30))
+        return set_host_id(store, session_id, host_id, *args, **kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", track_launch)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_host_id", bind_after_the_deadline)
+    deadline = budget(1)
+    monkeypatch.setattr("omnigent.server.managed_hosts.SANDBOX_REGISTRATION_TIMEOUT_S", deadline)
+    tracker = auth_app.state.managed_launches
+    conversations = SqlAlchemyConversationStore(db_uri)
+    relaunch = None
+    try:
+        result = await _launch_worker(auth_client, worker_agent_id, source["id"], message="Start")
+        worker_id = result["conversation_id"]
+        await poll_until_async(binding_started.is_set, timeout_s=deadline)
+        launch = tracker.get(worker_id)
+        await poll_until_async(launches[worker_id].cancelling, timeout_s=deadline + budget(5))
+        release_binding.set()
+        await asyncio.wait({launches[worker_id]}, timeout=budget(10))
+        assert launches[worker_id].cancelled()
+
+        worker_host = sandboxes.host_starts[0].host_id
+        assert launch.settled.is_set() and launch.error is None
+        assert tracker.get(worker_id) is None
+        assert conversations.get_conversation(worker_id).host_id == worker_host
+        assert not sandboxes.terminated
+        # The host's replica starts the runner for the saved input.
+        [tunnel] = [await asyncio.wait_for(host, budget(10)) for host in hosts]
+        # The fixture's stub runner fails delivery on its own; the deadline adds nothing.
+        errors = [item.data.message for item in conversations.list_items(worker_id).data]
+        assert not [error for error in errors if "did not register" in error], errors
+
+        await tunnel.send_input({"type": "websocket.disconnect", "code": 1000})
+        await poll_until_async(
+            lambda: auth_app.state.host_store.get_host(worker_host).status == "offline",
+            timeout_s=budget(5),
+        )
+        relaunch = asyncio.create_task(
+            orchestration._maybe_relaunch_managed_sandbox(
+                session_id=worker_id,
+                conv=conversations.get_conversation(worker_id),
+                app_state=auth_app.state,
+                conversation_store=conversations,
+            )
+        )
+        await poll_until_async(lambda: len(hosts) == 2, timeout_s=budget(10))
+        assert sandboxes.host_starts[1].host_id == worker_host
+        await asyncio.wait_for(hosts[1], budget(10))
+    finally:
+        release_binding.set()
+        pending_tasks = [*launches.values(), *([relaunch] if relaunch is not None else [])]
+        for task in pending_tasks:
+            task.cancel()
+        await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+
+async def test_a_worker_launch_failure_is_recorded_when_the_deadline_passes_meanwhile(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    """A launch that has already failed keeps its own error while it is being recorded."""
+    import asyncio
+
+    from omnigent.entities.conversation import ErrorData
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.polling import poll_until_async
+
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+
+    async def fails(*, session_id, tracker, **kwargs):
+        tracker.fail(session_id, "managed sandbox launch failed: quota exceeded")
+
+    startup = auth_app.state.startup_inputs
+    record_launch_failure = startup.record_launch_failure
+
+    async def record_after_the_deadline(*args, **kwargs):
+        await asyncio.sleep(0.4)
+        return await record_launch_failure(*args, **kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", fails)
+    monkeypatch.setattr(startup, "record_launch_failure", record_after_the_deadline)
+    monkeypatch.setattr("omnigent.server.managed_hosts.SANDBOX_REGISTRATION_TIMEOUT_S", 0.1)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    result = await _launch_worker(auth_client, worker_agent_id, source["id"], message="Start")
+    worker_id = result["conversation_id"]
+    await poll_until_async(lambda: conversations.list_items(worker_id).data, timeout_s=5)
+    [error] = conversations.list_items(worker_id).data
+    assert isinstance(error.data, ErrorData) and "quota exceeded" in error.data.message
+
+
 @pytest.mark.parametrize("placement", ["same_host", "managed"])
 @pytest.mark.parametrize("siblings_enabled", [False, True])
 @pytest.mark.parametrize(
