@@ -19,6 +19,7 @@ import {
 } from "@/shell/fileTree/revealActiveFile";
 import { showTreeRoot } from "@/shell/fileTree/treeRoot";
 import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
+import type * as SessionPullRequestsModule from "@/hooks/useSessionPullRequests";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
@@ -75,24 +76,22 @@ vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
 // Pull Requests v2: off unless a test turns it on.
 const pullRequestsV2 = vi.hoisted(() => ({ on: false }));
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestsV2.on }));
-// The session's PRs as the server lists them; undefined while the list loads.
+// The session's PRs as the server lists them: each read answers `urls`, or waits while unset.
 const sessionPrs = vi.hoisted(() => ({
   urls: undefined as string[] | undefined,
-  enabled: [] as boolean[],
+  reads: 0,
+  answer: null as ((urls: string[]) => void) | null,
 }));
-vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", () => ({
-  useSessionPullRequests: (
-    _session: string | undefined,
-    _live: unknown,
-    { enabled = true }: { enabled?: boolean } = {},
-  ) => {
-    sessionPrs.enabled.push(enabled);
-    return {
-      data:
-        enabled && sessionPrs.urls
-          ? { prs: sessionPrs.urls.map((url) => ({ url })), synced: true }
-          : undefined,
-    };
+vi.mock("@/hooks/useSessionPullRequests", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionPullRequestsModule>()),
+  storesSessionPullRequests: () => true,
+  fetchSessionPullRequests: () => {
+    sessionPrs.reads += 1;
+    const toList = (urls: string[]) => ({ prs: urls.map((url) => ({ url })), synced: true });
+    if (sessionPrs.urls) return Promise.resolve(toList(sessionPrs.urls));
+    return new Promise((resolve) => {
+      sessionPrs.answer = (urls) => resolve(toList(urls));
+    });
   },
 }));
 const newPage = vi.hoisted(() => ({ props: null as Record<string, unknown> | null, loads: 0 }));
@@ -208,7 +207,7 @@ function renderView(
     </QueryClientProvider>
   );
   const rendered = render(tree());
-  return { onNavigate, onOpen, fileSettings, rerender: () => rendered.rerender(tree()) };
+  return { onNavigate, onOpen, fileSettings, client, rerender: () => rendered.rerender(tree()) };
 }
 
 const toggleCommands = () =>
@@ -229,7 +228,8 @@ beforeEach(() => {
   pageRoute.asked = 0;
   pullRequestsV2.on = false;
   sessionPrs.urls = undefined;
-  sessionPrs.enabled = [];
+  sessionPrs.reads = 0;
+  sessionPrs.answer = null;
   newPage.props = null;
   window.localStorage.clear();
   for (const key of Object.keys(captured) as (keyof typeof captured)[]) captured[key] = null;
@@ -565,6 +565,8 @@ describe("which pull request page a tab shows", () => {
 
   beforeEach(() => {
     pullRequestsV2.on = true;
+    // No PRs yet, so the list shows as the list.
+    sessionPrs.urls = [];
   });
 
   it.each([
@@ -637,38 +639,46 @@ describe("the Pull Requests app with the session's only pull request", () => {
     const { onNavigate } = renderView({ kind: "pulls" });
     await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
     expect(onNavigate).toHaveBeenCalledTimes(1);
+    // The list never showed before the move.
+    expect(screen.queryByTestId("pull-request-list")).toBeNull();
   });
 
-  it("waits for a list that loads late, then opens it", async () => {
-    const { onNavigate, rerender } = renderView({ kind: "pulls" });
-    expect(onNavigate).not.toHaveBeenCalled();
-    sessionPrs.urls = [ONLY];
-    rerender();
-    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
-  });
-
-  it.each([
-    ["none", []],
-    ["two", [ONLY, PR]],
-  ])("keeps the list with %s", (_label, urls) => {
-    sessionPrs.urls = urls;
+  it("holds the list until the session's PRs answer, then shows it for two", async () => {
     const { onNavigate } = renderView({ kind: "pulls" });
+    await waitFor(() => expect(sessionPrs.answer).not.toBeNull());
+    expect(screen.queryByTestId("pull-request-list")).toBeNull();
+    act(() => sessionPrs.answer!([ONLY, PR]));
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
     expect(onNavigate).not.toHaveBeenCalled();
   });
 
-  it("keeps a list the person asked for, and doesn't read the session's PRs for it", () => {
+  it("decides once: a list that showed none stays the list when a PR is linked later", async () => {
+    sessionPrs.urls = [];
+    const { onNavigate, rerender, client } = renderView({ kind: "pulls" });
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    sessionPrs.urls = [ONLY];
+    await act(() => client.invalidateQueries());
+    rerender();
+    await waitFor(() => expect(sessionPrs.reads).toBe(2));
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+  });
+
+  it("keeps a list the person asked for, without reading the session's PRs", () => {
     sessionPrs.urls = [ONLY];
     const { onNavigate } = renderView({ kind: "pulls", chosen: true });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
     expect(onNavigate).not.toHaveBeenCalled();
-    expect(sessionPrs.enabled.every((enabled) => !enabled)).toBe(true);
+    expect(sessionPrs.reads).toBe(0);
   });
 
-  it("keeps the list with Pull Requests v2 off", () => {
+  it("keeps the list with Pull Requests v2 off, without reading the session's PRs", () => {
     pullRequestsV2.on = false;
     sessionPrs.urls = [ONLY];
     const { onNavigate } = renderView({ kind: "pulls" });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
     expect(onNavigate).not.toHaveBeenCalled();
-    expect(sessionPrs.enabled.every((enabled) => !enabled)).toBe(true);
+    expect(sessionPrs.reads).toBe(0);
   });
 });
 

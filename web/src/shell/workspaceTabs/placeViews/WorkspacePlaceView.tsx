@@ -4,6 +4,7 @@
 // follows what it shows.
 
 import { SearchIcon } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -21,8 +22,14 @@ import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import { useSessionPullRequests } from "@/newPullRequestPage/hooks/useSessionPullRequests";
-import { sessionPullRequestsTarget } from "./pullRequestListBeside";
+import {
+  fetchSessionPullRequests,
+  sessionPullRequestsKey,
+  storesSessionPullRequests,
+} from "@/hooks/useSessionPullRequests";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { onlyLinkedPullRequest } from "./pullRequestListBeside";
 import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
@@ -185,11 +192,19 @@ function PlaceView(props: WorkspacePlaceViewProps) {
  */
 function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
   const pullRequestsV2 = usePullRequestsV2();
-  useOnlyPullRequestOpens(props.conversationId, props.place, pullRequestsV2, props.onNavigate);
-  if (!pullRequestsV2) return <ClassicPullRequestPlaceView {...props} />;
+  // A tab in the background decides once it shows.
+  const holding = useOnlyPullRequestOpens(
+    props.conversationId,
+    props.place,
+    pullRequestsV2 && props.active,
+    props.onNavigate,
+  );
   const pending = (
     <div className="flex min-h-0 flex-1" data-testid="workspace-pull-request-place" />
   );
+  // The list waits for the session's PRs, so it never shows before its only PR replaces it.
+  if (holding) return pending;
+  if (!pullRequestsV2) return <ClassicPullRequestPlaceView {...props} />;
   return (
     <Suspense fallback={pending}>
       <RoutedPullRequestPlaceView
@@ -203,28 +218,47 @@ function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequ
 
 /**
  * The list a person didn't ask for moves to the session's only pull request, as the classic
- * panel opens one PR's details: in place, so Back leaves the app as from any first page.
+ * panel opens one PR's details: in place, so Back leaves the app as from any first page. It's
+ * decided once a visit, on the list's first answer, so a list on screen never moves away.
+ *
+ * @returns Whether the list waits: for that answer, or for the move to its only PR.
  */
 function useOnlyPullRequestOpens(
   conversationId: string,
   place: PullRequestPlace,
   enabled: boolean,
   onNavigate: WorkspacePlaceViewProps["onNavigate"],
-) {
+): boolean {
   const listing = enabled && place.kind === "pulls" && place.chosen !== true;
-  // The server's list, branch-inferred PRs included; a host's read that finds one refreshes it.
-  const { data } = useSessionPullRequests(conversationId, undefined, { enabled: listing });
-  const target = data ? sessionPullRequestsTarget(data.prs.map((pr) => pr.url)) : null;
-  const only = listing && target?.kind === "pull" ? target.url : null;
+  const sessionId = isTempConvId(conversationId) ? undefined : conversationId;
+  const serverStores = storesSessionPullRequests(useServerInfo());
+  const reads = listing && !!sessionId && serverStores;
+  // The server's list, branch-inferred PRs included, under the key the list itself reads.
+  const query = useQuery({
+    queryKey: sessionPullRequestsKey(sessionId),
+    queryFn: () => fetchSessionPullRequests(sessionId!),
+    enabled: reads,
+    staleTime: 30_000,
+  });
+  // undefined: not decided yet; null: the list; a URL: its only PR.
+  const decided = useRef<string | null | undefined>(undefined);
+  if (!listing) decided.current = undefined;
+  else if (decided.current === undefined) {
+    if (!reads || query.isError) decided.current = null;
+    else if (query.data)
+      decided.current = onlyLinkedPullRequest(query.data.prs.map((pr) => pr.url));
+  }
+  const only = listing ? decided.current : undefined;
   const latestNavigate = useRef(onNavigate);
   latestNavigate.current = onNavigate;
   useEffect(() => {
-    if (only === null) return;
+    if (!only) return;
     latestNavigate.current(
       { kind: "pull", url: only, view: "summary", list: true },
       { replace: true },
     );
   }, [only]);
+  return listing && only !== null;
 }
 
 function FilesPlaceView({
