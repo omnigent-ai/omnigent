@@ -296,7 +296,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Save policies on automations, which every session a run starts is given "
             "before its prompt is sent. Servers that have it are safe in any on/off mix: "
-            "off, they do no policy reads or writes, an automation that has policies "
+            "off, they do no policy reads or writes at run start or launch, an automation "
+            "that has policies "
             "fails its runs, and its sessions cannot launch others, until it is back on "
             "or the policies are removed. A process from before it starts those sessions "
             "without the policies, so turn it on once a rolling upgrade has replaced "
