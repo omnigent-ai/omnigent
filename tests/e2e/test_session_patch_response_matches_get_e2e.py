@@ -1,18 +1,17 @@
 """E2E: a session PATCH answers with what a fresh GET then shows, for every caller and kind.
 
-``PATCH /v1/sessions/{id}`` reads the session once after its access check and checks every
-precondition against that row, then answers with a snapshot whose level is re-resolved on
+``PATCH /v1/sessions/{id}`` reads the session in its access check and checks its
+preconditions against that row, then answers with a snapshot whose level is re-resolved on
 the written row. This test pins what callers see. For each PATCH kind the web client and
 agents send (rename, pin, label, archive, model, project move, nest move) and each kind of
 caller (the owner, editors and viewers granted on the session, an editor granted through a
-Factory project, an administrator, whose access check reads no row, and a stranger), the
-PATCH response must equal a GET issued right after it, ``permission_level`` included.
-The response must also show the change, since equal answers alone would pass a PATCH that
+Factory project, an administrator, who needs no grant, a stranger, and an editor of a
+parent session acting on its sub-agent, which has no grants of its own), the PATCH
+response must equal a GET issued right after it, ``permission_level`` included. The
+response must also show the change, since equal answers alone would pass a PATCH that
 changed nothing. Requests the caller may not make keep their 403 or 404. A second test pins
 that a PATCH checks the caller's grants live: a grant another replica changes refuses the
-very next PATCH, even while this server's cached reads still show the old level. A third
-pins that a sub-agent, which has no grants of its own, is still reached through its
-parent's grant.
+very next PATCH, even while this server's cached reads still show the old level.
 
 Everything runs through a real server process in multi-user header-auth mode with the
 access cache off, so every request reads its grants. No turn runs, so no LLM credentials
@@ -205,7 +204,7 @@ def test_patch_answers_like_a_fresh_get_for_every_kind_and_caller(tmp_path: Path
         for body in ({"title": "renamed by a stranger"}, {"labels": {"omnigent.pinned": "1"}}):
             _assert_refused(client, shared, STRANGER, body, 404)
 
-        # An administrator: their access check reads no row, so the PATCH reads it itself.
+        # An administrator needs no grant, so nothing about their access comes from the row.
         # Header auth has no login step; the admin list promotes them on /v1/me.
         assert client.get("/v1/me", headers=_as(ADMIN)).json()["is_admin"] is True
         admin_level = client.get(
@@ -247,6 +246,31 @@ def test_patch_answers_like_a_fresh_get_for_every_kind_and_caller(tmp_path: Path
             _assert_answers_like_a_fresh_get(client, filed, PROJECT_EDITOR, body, level=LEVEL_EDIT)
         _assert_refused(client, filed, PROJECT_EDITOR, {"archived": True}, 403)
 
+        # A sub-agent, reached through its parent's grant.
+        root = create_native_session(
+            client,
+            str(client.base_url),
+            harness="claude",
+            metadata={"title": "root"},
+            headers=_as(OWNER),
+        )
+        root_id = str(root["session_id"])
+        child = client.post(
+            "/v1/sessions",
+            json={"agent_id": root["agent_id"], "parent_session_id": root_id},
+            headers=_as(OWNER),
+        )
+        assert child.status_code == 201, child.text
+        child_id = str(child.json()["id"])
+        _grant(client, root_id, EDITOR, LEVEL_EDIT)
+
+        # A sub-agent has no grants of its own: the editor reaches it through its parent, and
+        # its snapshot carries no permission level of its own.
+        _assert_answers_like_a_fresh_get(
+            client, child_id, EDITOR, {"title": "child renamed by the editor"}, level=None
+        )
+        _assert_refused(client, child_id, STRANGER, {"title": "child renamed by a stranger"}, 404)
+
 
 def test_patch_checks_grants_live_while_reads_still_show_a_cached_level(tmp_path: Path) -> None:
     with (
@@ -278,30 +302,3 @@ def test_patch_checks_grants_live_while_reads_still_show_a_cached_level(tmp_path
         _assert_refused(client, session, EDITOR, {"title": "renamed after a downgrade"}, 403)
         other_replica.revoke(EDITOR, session)
         _assert_refused(client, session, EDITOR, {"labels": {"omnigent.pinned": "1"}}, 404)
-
-
-def test_patch_reaches_a_sub_agent_through_its_parents_grant(tmp_path: Path) -> None:
-    with _server(tmp_path) as client:
-        root = create_native_session(
-            client,
-            str(client.base_url),
-            harness="claude",
-            metadata={"title": "root"},
-            headers=_as(OWNER),
-        )
-        root_id = str(root["session_id"])
-        child = client.post(
-            "/v1/sessions",
-            json={"agent_id": root["agent_id"], "parent_session_id": root_id},
-            headers=_as(OWNER),
-        )
-        assert child.status_code == 201, child.text
-        child_id = str(child.json()["id"])
-        _grant(client, root_id, EDITOR, LEVEL_EDIT)
-
-        # A sub-agent has no grants of its own: the editor reaches it through its parent. Its
-        # snapshot carries no permission level of its own, on main as here.
-        _assert_answers_like_a_fresh_get(
-            client, child_id, EDITOR, {"title": "child renamed by the editor"}, level=None
-        )
-        _assert_refused(client, child_id, STRANGER, {"title": "child renamed by a stranger"}, 404)

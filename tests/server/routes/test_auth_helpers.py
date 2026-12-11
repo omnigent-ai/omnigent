@@ -227,7 +227,7 @@ async def test_access_check_returns_its_row_without_changing_a_decision(
     child = conv_store.create_conversation(
         kind="sub_agent", parent_conversation_id=parent.id, sub_agent_name="summarizer"
     )
-    stranger = "carol@test.com"
+    stranger = "carol@example.test"
     for user in (ALICE, BOB, stranger):
         perm_store.ensure_user(user)
     perm_store.grant(ALICE, parent.id, LEVEL_EDIT)
