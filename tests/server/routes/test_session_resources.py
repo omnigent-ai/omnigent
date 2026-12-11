@@ -13080,6 +13080,34 @@ async def test_folder_listing_relays_the_runners_filesystem_refusals(
 
 
 @pytest.mark.asyncio
+async def test_routes_that_do_not_opt_in_still_report_a_runner_refusal_as_502(
+    runner_globals_reset: None,
+) -> None:
+    """Only the folder listing relays the runner's refusals; other proxied reads keep their 502."""
+    del runner_globals_reset
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", session_id, LEVEL_OWNER)
+    refusal = {"error": {"code": "path_unreachable", "message": _RUNNER_REFUSAL}}
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=refusal, status_code=403)))  # type: ignore[arg-type]
+    app = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        resp = await client.get(
+            f"/v1/sessions/{session_id}/resources/environments/default/changes",
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+
+    assert resp.status_code == 502, resp.text
+    assert resp.json() == {"detail": _RUNNER_REFUSAL}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("runner_status", "runner_body", "logged_code"),
     [

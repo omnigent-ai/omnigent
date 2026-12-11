@@ -360,13 +360,22 @@ describe("WorkspaceFolderTree", () => {
     const reason = "This folder is outside what this session can open.";
     await routeListingsForReal();
     serveListings({ ...SRC_LISTINGS, "src/lib": { status: 403, detail: reason } });
-    renderTree("src", "shell/viewer.ts");
+    // Retries are on, as in the app, so only the picker's own retry option keeps it to one request.
+    renderTree(
+      "src",
+      "shell/viewer.ts",
+      new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 0 } } }),
+    );
     await screen.findByTestId("file-tree");
 
     tree.rows = [{ kind: "directory", path: "lib/", isExpanded: true }];
     act(() => tree.listeners.forEach((listener) => listener()));
 
     expect(await screen.findByText(`Couldn’t load lib: ${reason}`)).toBeInTheDocument();
+    const asked = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([input]) => String(input).includes("/filesystem/src/lib?"));
+    expect(asked).toHaveLength(1);
   });
 
   it("says why the folder it opens on was refused", async () => {
