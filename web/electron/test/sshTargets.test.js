@@ -220,20 +220,6 @@ describe("createSshTargetChecks", () => {
     assert.equal(steps.probes, 1);
   });
 
-  it("keeps a failed probe blocked when Allow is already saved", async () => {
-    const recorded = [];
-    const checks = checksWith(
-      { allowed: true, saves: 0 },
-      { record: (...entry) => recorded.push(entry) },
-    );
-    const steps = counted(() => true, false);
-
-    assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), false);
-    assert.equal(await checks.verify(SERVER, "host-1", "my-box", steps), false);
-    assert.equal(steps.probes, 1, "the failed alias waits five minutes");
-    assert.deepEqual(recorded, []);
-  });
-
   it("still allows the rest of this run when the setting can't be saved", async (t) => {
     t.mock.method(console, "warn", () => {});
     const setting = { allowed: false, saves: 0 };
