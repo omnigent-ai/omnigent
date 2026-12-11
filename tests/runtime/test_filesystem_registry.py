@@ -2137,6 +2137,7 @@ def test_workspace_registry_survives_a_commondir_git_cannot_use(
     reader = registry.with_git_runner(_trusted_test_git)
     assert reader.list_changed_files("session", limit=100) == []
     assert reader.needs_snapshot("file.txt")
+    assert reader.get_baseline("file.txt") is None
 
 
 @pytest.mark.parametrize("target", ["absolute", "relative"])
