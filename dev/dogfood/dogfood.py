@@ -256,13 +256,19 @@ def saved_settings(config: Config, environ: Mapping[str, str]) -> dict[str, str]
     return {**previous, **values, "OMNIGENT_DOGFOOD_HOME": str(config.home)}
 
 
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# The host's own setting naming extra variables to forward; not a session identity.
+RUNNER_PASSTHROUGH_ENV = "OMNIGENT_RUNNER_ENV_PASSTHROUGH"
+
+
 def caller_environment(environ: Mapping[str, str]) -> dict[str, str]:
     """The caller's environment minus the calling session's own identity."""
     return {
         key: value
         for key, value in environ.items()
-        if key not in SESSION_ENV_NAMES
-        and not key.startswith(SESSION_ENV_PREFIXES)
+        if ENV_NAME.fullmatch(key)
+        and key not in SESSION_ENV_NAMES
+        and (key == RUNNER_PASSTHROUGH_ENV or not key.startswith(SESSION_ENV_PREFIXES))
         and "\n" not in value
         and "\x00" not in value
     }
@@ -931,7 +937,8 @@ def switch_to(
 ) -> tuple[bool, bool]:
     """Make *release* current; on any failure put both links back and restart the old one.
 
-    :returns: ``(healthy, rolled_back)``.
+    :returns: ``(healthy, outcome)``, where *outcome* is ``None`` on success, else
+        ``"failed"`` (nothing to go back to), ``"rolled back"`` or ``"rollback failed"``.
     """
     old_current = resolve_link(config.current)
     old_previous = resolve_link(config.previous)
@@ -940,14 +947,17 @@ def switch_to(
     new_previous = old_current if old_current not in (None, release) else old_previous
     options = {"regenerate": regenerate, "force_host": force_host}
     if try_switch(config, runner, environ, (release, new_previous), old_pid=old_pid, **options):
-        return True, False
+        return True, None
     if old_current is None or old_current == release:
-        return False, False
+        return False, "failed"
     runner.say(f"rolling back to {old_current.name}")
     failed_pid = host_pid(host_status(config, runner, environ))
     options["force_host"] = True
-    try_switch(config, runner, environ, (old_current, old_previous), old_pid=failed_pid, **options)
-    return False, True
+    back = (old_current, old_previous)
+    if try_switch(config, runner, environ, back, old_pid=failed_pid, **options):
+        return False, "rolled back"
+    runner.say(f"rolling back to {old_current.name} failed too; the host may be down")
+    return False, "rollback failed"
 
 
 def session_summary(
@@ -989,15 +999,13 @@ def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, for
                 raise DogfoodError("The host service isn't the one setup installed; run setup.")
             release = build_release(config, sha, runner, environ)
             started, timed_out = drain(config, runner, environ)
-            healthy, rolled_back = switch_to(config, release, runner, environ)
+            healthy, outcome = switch_to(config, release, runner, environ)
         except SWITCH_ERRORS as exc:
             runner.say(f"update failed: {exc}")
             write_state(config, last_update={"finished": now_iso(), "result": f"failed: {exc}"})
             return 1
-        if rolled_back:
-            write_state(
-                config, last_update={"finished": now_iso(), "result": "rolled back", "sha": sha}
-            )
+        if outcome in ("rolled back", "rollback failed"):
+            write_state(config, last_update={"finished": now_iso(), "result": outcome, "sha": sha})
             return 1
         prune(config, runner)
         write_state(
@@ -1019,7 +1027,7 @@ def do_rollback(config: Config, runner: Runner, environ: Mapping[str, str]) -> i
         target = resolve_link(config.previous)
         if target is None or not target.exists():
             raise DogfoodError("There is no previous release to roll back to.")
-        healthy, rolled_back = switch_to(config, target, runner, environ, force_host=False)
+        healthy, outcome = switch_to(config, target, runner, environ)
         current = resolve_link(config.current)
         write_state(
             config,
@@ -1028,7 +1036,7 @@ def do_rollback(config: Config, runner: Runner, environ: Mapping[str, str]) -> i
                 "finished": now_iso(),
                 "release": target.name,
                 "healthy": healthy,
-                "undone": rolled_back,
+                "outcome": outcome or "ok",
             },
         )
         return 0 if healthy else 1
@@ -1176,6 +1184,22 @@ def detach_environment(config: Config, environ: Mapping[str, str]) -> dict[str, 
     }
 
 
+def setup_environment(config: Config, environ: Mapping[str, str]) -> dict[str, str]:
+    """What a detached setup inherits: the allowlist plus names `host enable` can keep.
+
+    That is ``DATABRICKS_*``, ``OMNIGENT_*`` and the names listed in
+    ``OMNIGENT_RUNNER_ENV_PASSTHROUGH``; other provider keys need ``OMNIGENT_DOGFOOD_PASS_ENV``.
+    """
+    caller = caller_environment(environ)
+    forwarded = {name.strip() for name in caller.get(RUNNER_PASSTHROUGH_ENV, "").split(",")}
+    kept = {
+        key: value
+        for key, value in caller.items()
+        if key.startswith(("DATABRICKS_", "OMNIGENT_")) or key in forwarded
+    }
+    return {**detach_environment(config, environ), **kept}
+
+
 def detach_command(
     script: Path, unit: str, names: Sequence[str], args: Sequence[str]
 ) -> list[str]:
@@ -1201,16 +1225,20 @@ def detach_command(
 def detach(config: Config, environ: Mapping[str, str], args: Sequence[str]) -> int:
     """Start this command in the background, outside the host service.
 
-    Setup hands `host enable` the caller's environment, which it filters into the unit;
-    everything else gets only the allowlist.
+    Setup also passes the variables `host enable` can keep in the unit; everything else
+    gets only the allowlist. A purge deletes the home, so its log goes next to it.
     """
     script = install_self(config)
     stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"{stamp}-{secrets.token_hex(3)}"
-    config.logs.mkdir(parents=True, exist_ok=True)
-    log_path = config.logs / f"{args[0]}-{run_id}.log"
+    if "--purge" in args:
+        log_path = config.home.parent / f"dogfood-{args[0]}-{run_id}.log"
+    else:
+        log_path = config.logs / f"{args[0]}-{run_id}.log"
     inherited = (
-        caller_environment(environ) if args[0] == "setup" else detach_environment(config, environ)
+        setup_environment(config, environ)
+        if args[0] == "setup"
+        else detach_environment(config, environ)
     )
     env = {**inherited, "OMNIGENT_DOGFOOD_LOG": str(log_path)}
     if platform.system() == "Darwin" or shutil.which("systemd-run") is None:

@@ -49,7 +49,7 @@ setup stops and explains what a host run from source drops. Set
 | `status [--fetch]` | Releases, service states, last update; `--fetch` adds commits behind. |
 | `logs [-n N]` | Tail the latest setup, update or rollback log. |
 | `settings` | List the settings below with their current values. |
-| `uninstall [--purge]` | Remove the dogfood services and restore your own host service (detached). |
+| `uninstall [--purge]` | Remove the dogfood services and restore your own host service (detached). With `--purge` its log goes next to the deleted home, at the path it prints. |
 
 `setup`, `update`, `rollback` and `uninstall` start themselves in a transient
 `systemd-run --user` unit (macOS: a new session) and return at once; add
@@ -58,8 +58,11 @@ kill them, or the agent and terminal that started them, and the starting agent's
 turn can finish instead of holding up the drain. Setup checks its inputs before it
 detaches, so refusals still show up where you ran it.
 
-Setup passes `omnigent host enable` the environment you ran it in. `host enable`
-keeps the variables it allows in the host unit, as when you run it yourself. Updates
+Setup passes `omnigent host enable` only the variables it can keep in the host
+unit: the allowlist below, `DATABRICKS_*`, `OMNIGENT_*`, and the names listed in
+`OMNIGENT_RUNNER_ENV_PASSTHROUGH`. Other provider keys reach the host only if you
+name them in `OMNIGENT_DOGFOOD_PASS_ENV` when you run setup. Variables whose names
+aren't valid identifiers, such as exported shell functions, are skipped. Updates
 and rollbacks don't rewrite the unit: its ExecStart goes through `current`, so they
 only restart it and keep the environment setup installed. Run setup again to change
 it. Updates and rollbacks inherit only an allowlist of variable names (paths,
@@ -79,7 +82,8 @@ URLs is hidden from them. Each update:
    `OMNIGENT_DOGFOOD_SERVER`; hosts for other servers don't count. If none
    appears, or any step after switching `current` fails (including file and
    process errors), it puts `current` and `previous` back and restarts the old
-   release.
+   release. If that restart fails too, `status` shows `rollback failed`: the host
+   may be down.
 6. Deletes releases beyond `OMNIGENT_DOGFOOD_KEEP`, never `current` or `previous`.
 
 ## Restarts and running sessions

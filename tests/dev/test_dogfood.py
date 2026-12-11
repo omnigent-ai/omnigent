@@ -72,12 +72,15 @@ def test_host_enable_environment_drops_a_wrapper_unless_configured(tmp_path: Pat
         "HARNESS_CLAUDE_NATIVE_REQUEST_SESSION_ID": "s1",
         "TMUX": "/tmp/tmux.sock",
         "OMNIGENT_DATABRICKS_ORG_PIN": "https://omnigent.example.com?o=1",
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "PROVIDER_KEY",
+        "BASH_FUNC_helper%%": "() { true; }",
     }
 
     plain = dogfood.host_enable_environment(make_config(tmp_path), caller)
     assert plain == {
         "PATH": "/usr/bin",
         "OMNIGENT_DATABRICKS_ORG_PIN": "https://omnigent.example.com?o=1",
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "PROVIDER_KEY",
     }
 
     wrapped = dogfood.host_enable_environment(
@@ -265,6 +268,8 @@ class FakeSystem:
         self.returncodes: dict[str, int] = {}
         self.launchd_loaded = 0
         self.commands: list[list[str]] = []
+        self.envs: list[dict[str, str]] = []
+        self.restart_fails: set[str] = set()
 
     def code(self, key: str) -> int:
         return self.returncodes.get(key, 0)
@@ -331,6 +336,7 @@ class FakeSystem:
     def __call__(self, argv, cwd=None, env=None, **kwargs):
         argv = [str(part) for part in argv]
         self.commands.append(argv)
+        self.envs.append(dict(env or {}))
         code, out = 0, ""
         if argv[0] == "git":
             if "clone" in argv:
@@ -348,7 +354,7 @@ class FakeSystem:
         elif "-m" in argv and "omnigent" in argv:
             code, out = self.omnigent(argv[argv.index("omnigent") + 1 :], dict(env or {}))
         elif argv[0] == "systemctl" and "restart" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
-            code = self.code("restart")
+            code = 1 if self.running_release() in self.restart_fails else 0
             if not code:
                 self.host_pid = (self.host_pid or 100) + 1
         elif argv[0] == "loginctl":
@@ -433,21 +439,26 @@ def test_an_unrelated_healthy_host_does_not_hide_a_failed_update(system, tmp_pat
     assert all("--server" in argv for argv in system.commands if "status" in argv)
 
 
-@pytest.mark.parametrize("failure", ["restart", "unit-dir"])
-def test_any_failure_after_the_switch_rolls_both_links_back(system, tmp_path, failure) -> None:
+@pytest.mark.parametrize(
+    ("failure", "result"),
+    [("restart", "rolled back"), ("unit-dir", "rollback failed")],
+)
+def test_any_failure_after_the_switch_rolls_both_links_back(
+    system, tmp_path, failure, result
+) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
     if failure == "restart":
-        system.returncodes["restart"] = 1
+        system.restart_fails.add("b" * 12)
     else:
-        # The UI unit path can't be written: an OSError, not a DogfoodError.
+        # The UI unit path can't be written: an OSError, and the rollback hits it too.
         object.__setattr__(system.config, "ui", True)
         dogfood.ui_service_path(environ_for(tmp_path)).mkdir(parents=True)
 
     assert update(system, tmp_path, "b") == 1
 
     assert links(system.config) == ("a", "z")
-    assert dogfood.read_state(system.config)["last_update"]["result"] == "rolled back"
+    assert dogfood.read_state(system.config)["last_update"]["result"] == result
 
 
 def test_failed_build_leaves_the_running_release_alone(system, tmp_path) -> None:
@@ -480,7 +491,7 @@ def test_a_failed_rollback_undoes_itself(system, tmp_path) -> None:
     assert dogfood.do_rollback(system.config, runner(), environ_for(tmp_path)) == 1
 
     assert links(system.config) == ("a", "z")
-    assert dogfood.read_state(system.config)["last_rollback"]["undone"] is True
+    assert dogfood.read_state(system.config)["last_rollback"]["outcome"] == "rolled back"
 
 
 def test_each_installation_keeps_its_own_backup(system, tmp_path) -> None:
@@ -632,3 +643,59 @@ def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
     assert path.stat().st_mode & 0o777 == 0o600
     text = path.read_text()
     assert "hunter2" not in text and "https://***@mirror.example.com" in text
+
+
+def test_a_rollback_that_fails_too_is_reported_as_such(system, tmp_path) -> None:
+    install(system, tmp_path, "a")
+    system.broken.update({"a" * 12, "b" * 12})
+
+    assert update(system, tmp_path, "b") == 1
+
+    assert links(system.config) == ("a", None)
+    assert dogfood.read_state(system.config)["last_update"]["result"] == "rollback failed"
+
+
+def test_detached_setup_passes_what_host_enable_keeps_and_no_other_secrets(
+    system, tmp_path, monkeypatch
+) -> None:
+    caller = {
+        **environ_for(tmp_path),
+        "HOME": str(tmp_path),
+        "OMNIGENT_DOGFOOD_HOME": str(system.config.home),
+        "OMNIGENT_DOGFOOD_SERVER": system.config.server,
+        "OMNIGENT_DISABLE_KEYRING": "1",
+        "DATABRICKS_HOST": "https://workspace.example.com",
+        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "PROVIDER_KEY",
+        "PROVIDER_KEY": "listed-for-the-host",
+        "GITHUB_TOKEN": "tok-secret-1",
+        "OPENAI_API_KEY": "tok-secret-2",
+        "BASH_FUNC_helper%%": "() { true; }",
+    }
+    monkeypatch.setattr(dogfood.os, "environ", caller)
+
+    assert dogfood.main(["setup"]) == 0
+
+    (index,) = [i for i, argv in enumerate(system.commands) if argv[0] == "systemd-run"]
+    argv, env = system.commands[index], system.envs[index]
+    names = {part.removeprefix("--setenv=") for part in argv if part.startswith("--setenv=")}
+    assert names == set(env)
+    assert {"OMNIGENT_DISABLE_KEYRING", "DATABRICKS_HOST", "PROVIDER_KEY"} <= names
+    assert "OMNIGENT_RUNNER_ENV_PASSTHROUGH" in names
+    assert not names & {"GITHUB_TOKEN", "OPENAI_API_KEY", "BASH_FUNC_helper%%"}
+    assert not any("tok-secret" in part for part in argv)
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert b"tok-secret" not in path.read_bytes(), path
+
+
+def test_a_detached_purge_logs_outside_the_home_it_deletes(system, tmp_path) -> None:
+    dogfood.detach(system.config, environ_for(tmp_path), ["uninstall", "--purge"])
+
+    (env,) = [
+        env
+        for argv, env in zip(system.commands, system.envs, strict=True)
+        if argv[0] == "systemd-run"
+    ]
+    log = Path(env["OMNIGENT_DOGFOOD_LOG"])
+    assert system.config.home not in log.parents
+    assert log.parent == system.config.home.parent
